@@ -3,8 +3,9 @@
 Date: 2026-11-28. Issues: #141 (this record), #131 (the whole task), #142 (`dyne-sim2d`), #143 (`node-esp32`),
 #144 (hardware test). Decided by the maintainer on 2026-11-28 (physical-edge-native/pena-meta, `decisions/2026-11-28-leaving-and-rejoining.md`:
 two modes, chosen per run). This replaces the single-mode choice of 2026-11-23 recorded in #131 and #141. The
-details below were written by an AI assistant (Claude Code); the two points marked **level 1** are recommendations
-waiting for the coordinator.
+details below were written by an AI assistant (Claude Code). The points marked **level 1** were decided by the
+coordinator: the join step and the snapshot location on 2026-11-28 (#141), and who detects a leave on 2026-11-29
+(#142), each as recommended (option (a)).
 
 ## Why
 
@@ -28,7 +29,7 @@ The run configuration chooses one, for the whole run: `mode.rejoin` = `"wait"` (
 
 ## Continue and rejoin as new
 
-1. **Detecting the leave (amended 2026-11-28, #142; level 1, waiting for the coordinator).** The first version
+1. **Detecting the leave (amended 2026-11-28, #142; level 1, decided by the coordinator on 2026-11-29: (a)).** The first version
    of this record let each neighbour decide on its own after waiting `mode.stall_ms`. The simulator showed that this
    cascades:
    - while the failed device's neighbours wait `stall_ms` for it, *their* neighbours wait just as long for them;
@@ -37,7 +38,7 @@ The run configuration chooses one, for the whole run: `mode.rejoin` = `"wait"` (
      neighbour`, pinned in CI as `detect_cascade`).
 
    A device cannot tell a failed neighbour from one that is only waiting, because a waiting device sends nothing new.
-   - **Recommended: the PC decides, from the devices' heartbeats.** A device that publishes nothing for
+   - **(a) Decided: the PC decides, from the devices' heartbeats.** A device that publishes nothing for
      `mode.stall_ms` is gone; a device that is only waiting keeps publishing its status (and its `stall` reports).
      The PC announces to each neighbour of the gone device `{"leave": {"node": i}}`. Each neighbour closes the face
      from the first step for which it does not have that device's values:
@@ -46,10 +47,16 @@ The run configuration chooses one, for the whole run: `mode.rejoin` = `"wait"` (
 
      This uses the same role of the PC as the join announcement (item 5) and no new message kind.
      `dyne-sim2d --detect pc` (the default) does this.
-   - Alternative: a liveness reply in the receive rules. A waiting device answers a message for a future step with its
+
+     **Limit:** without the PC, a failed device is not dropped. Its neighbours wait (they stall and report it) and
+     do not compute wrong values. This limit is to be stated in the documentation's Status and limits when the
+     firmware side (#143) lands.
+   - (b) Not chosen for now: a liveness reply in the receive rules. It can be proposed later as its own issue, if
+     running without the PC must handle a leave. A waiting device answers a message for a future step with its
      copy for the current step, and a device closes a face only after receiving nothing at all on it for `stall_ms`.
      This keeps the decision on the devices, but changes the receive rules that the firmware and the simulator share
-     (`docs/2026-11-15-sim2d-loss-jitter.md`).
+     (`docs/2026-11-15-sim2d-loss-jitter.md`), and would need its own design record. `dyne-sim2d --detect neighbour`
+     and the pinned CI case `detect_cascade` stay as the record of why each neighbour must not decide alone.
 
    Either way, two neighbours of the same device may close at different steps, for example when the device sent
    step `s` to one of them before it lost power. This is allowed: what is recorded and replayed is the step per
@@ -68,9 +75,9 @@ The run configuration chooses one, for the whole run: `mode.rejoin` = `"wait"` (
    region holds the run's initial values (for the shape solver: no information yet). This is the 1D simulator's
    `--join-init blank`. Starting from the neighbours' border values (the 1D `warm` join) is left for later, because
    its result has no simple bit-exact check.
-5. **Agreeing on the join step (level 1, recommendation (a)).** The returning device and its neighbours must start
+5. **Agreeing on the join step (level 1, decided by the coordinator on 2026-11-28: (a)).** The returning device and its neighbours must start
    exchanging at the same step `J`. Otherwise one side would use the closed edge and the other the exchanged values.
-   - **(a) Recommended: the PC announces `J` in a configuration update.** After the reboot the device reports
+   - **(a) Decided: the PC announces `J` in a configuration update.** After the reboot the device reports
      `configured`, as it does today. The PC reads the neighbours' latest reported step `k`. It sends the device and
      its neighbours `{"join": {"node": i, "step": J}}` with `J = k + mode.join_margin` (default: steps covering
      5 s). The device runs no steps before `J`. From `J` on, the neighbours switch the face back to `interface` and
@@ -99,9 +106,9 @@ The run configuration chooses one, for the whole run: `mode.rejoin` = `"wait"` (
 ## Wait and restore
 
 1. **While away.** The neighbours wait, as today, and keep publishing `stall` reports every `stall_ms`.
-2. **Snapshots (level 1, recommendation (a)).** A device saves its state every `mode.snapshot_every` steps (default
+2. **Snapshots (level 1, decided by the coordinator on 2026-11-28: (a)).** A device saves its state every `mode.snapshot_every` steps (default
    0 = off; this mode requires it).
-   - **(a) Recommended: in its own flash.** A dedicated partition holds two slots, written in turn, so that a power
+   - **(a) Decided: in its own flash.** A dedicated partition holds two slots, written in turn, so that a power
      loss during a write leaves the older slot valid. Each slot holds the step, the solver's state and a CRC-32 over
      both. For about 50 steps between snapshots, the number of flash writes stays far within the flash's endurance.
    - (b) On the PC, sent over MQTT. Uses no flash, but the restore then depends on the PC, and the transfer competes
