@@ -11,7 +11,8 @@
 #   3. 1D: a 16-node split solution must match the single-node solution bit for bit; with --steps 0 neither
 #      side computes a step, so both keep the initial field (issue #138); the per-device solver option --wasm-node,
 #      given the same solver, must stay bit-exact too (issue #197)
-#   4. 2D: several partitions with packet loss / latency / pauses must match bit for bit;
+#   4. 2D: several partitions with packet loss / latency / pauses must match bit for bit; a device leaving and
+#      rejoining (--leave/--rejoin, issue #142) must match the same blocks run in lockstep with the same steps;
 #      a ring of waiting nodes (2x2, heavy loss) finishes within a time limit (issue #26); --steps 0
 #      computes no step on either side (issue #138)
 #   5. determinism: two runs with the same arguments produce identical output
@@ -160,6 +161,11 @@ expect_pass "2d-steps0"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 0
 expect_pass "loss10_lat" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --loss 0.1 --lat-ms 5 --lat-jitter-ms 3
 expect_pass "3x2_uneven" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
 expect_pass "pause_part" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --loss 0.1 --pause 3@2000:6000 --partition 0-1@10000:15000 --partition 1-3@12000:20000
+# Issue #142: a device leaves and rejoins as a new device (continue mode); the reference is the same blocks in lockstep
+# with the same leave and rejoin steps. 2x2 and 3x2 (one device rejoins, one stays away), also with loss and delay.
+expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300
+expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
+expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
 
 # Issue #26: in a 2x2 partition the four nodes form a ring. Each node could wait at the same step for exactly
 # one neighbour while that neighbour ignored its resends, and the run never finished. Both cases must end
