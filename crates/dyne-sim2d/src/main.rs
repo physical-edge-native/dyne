@@ -35,6 +35,12 @@
 //!     --loss 0.10 --lat-ms 5 --lat-jitter-ms 3 --seed 42 \
 //!     --pause 3@2000:6000 --partition 0-1@10000:15000
 //!   (pause: ノード3を仮想2〜6秒停止。partition: ノード0と1の間を仮想10〜15秒分断)
+//!   --leave 1@100 --rejoin 1@300 (issue #142, continue mode of docs/design/2026-11-28-leave-and-rejoin.md):
+//!   device 1 computes no steps from step 100; its neighbours close the shared faces (zero gradient) for those
+//!   steps; at step 300 it comes back as a new device (initial values, dyne_set_step). Without --rejoin it stays
+//!   away and its region is left out of the result. The reference is then the same blocks stepped in lockstep with
+//!   the same leave and rejoin steps (not the single-domain solution). So far for the heat and wave solvers without
+//!   sensors, replay or readings; --rejoin needs dyne_set_step (heat2d-actor).
 //!   dyne-sim2d --wasm sdf2d_grid_actor.wasm --scene scenes/empty.txt --px 2 --py 2 --steps 300
 //!   dyne-sim2d --wasm heat2d_mlp_actor.wasm --model field.dynm --px 2 --py 2 --steps 500
 //!   (--model: 外部で学習したモデル (ONNX → scripts/onnx_import.py → .dynm) を各ノードに配り、
@@ -129,6 +135,11 @@ struct Config {
     seed: u64,
     /// (node, start_us, end_us)
     pauses: Vec<(usize, u64, u64)>,
+    /// --leave node@step / --rejoin node@step (issue #142, continue mode of docs/design/2026-11-28-leave-and-rejoin.md):
+    /// the device computes no steps from `leave` on; its neighbours close the shared faces (zero gradient) for those
+    /// steps; from `rejoin` on it is a new device (initial values, step number set with dyne_set_step)
+    leaves: Vec<(usize, u64)>,
+    rejoins: Vec<(usize, u64)>,
     /// (node a, node b, start_us, end_us): 期間中 a⇔b 間の通信を遮断
     partitions: Vec<(usize, usize, u64, u64)>,
     /// 外周の面の種類 (BC_DIRICHLET / BC_ZERO_GRAD)。熱拡散のみ
@@ -234,6 +245,8 @@ fn parse_args() -> Config {
         resend_min_us: 20_000,
         seed: 42,
         pauses: Vec::new(),
+        leaves: Vec::new(),
+        rejoins: Vec::new(),
         partitions: Vec::new(),
         outer_kind: BC_DIRICHLET,
         outer_value: 0.0,
@@ -307,6 +320,12 @@ fn parse_args() -> Config {
                 let (n, r) = val.split_once('@').expect("--pause node@start:end");
                 let (a, b) = r.split_once(':').expect("--pause node@start:end");
                 c.pauses.push((n.parse().unwrap(), parse_ms(a), parse_ms(b)));
+            }
+            "--leave" | "--rejoin" => {
+                // node@step
+                let (n, st) = val.split_once('@').expect("--leave/--rejoin node@step");
+                let e = (n.parse().expect("--leave/--rejoin node@step"), st.parse().expect("--leave/--rejoin node@step"));
+                if key == "--leave" { c.leaves.push(e) } else { c.rejoins.push(e) }
             }
             "--partition" => {
                 // a-b@start_ms:end_ms
@@ -433,6 +452,8 @@ struct Actor2d {
     set: Option<wasmi::TypedFunc<(u32, f64), ()>>,
     /// dyne_observe(k, y, gamma) -> y - u before nudging
     observe: Option<wasmi::TypedFunc<(u32, f64, f64), f64>>,
+    /// dyne_set_step(step) -> i32 (issue #142; a rejoining device starts at its neighbours' step)
+    set_step: Option<wasmi::TypedFunc<u64, i32>>,
     /// dyne_cfg の呼び出しの控え (--replay-record の actor_setup 用)
     cfg_trace: Vec<(u32, f64)>,
     buf: u32,
@@ -504,6 +525,7 @@ impl Actor2d {
             imu_push: opt!("dyne_imu_push", (i64, f64, f64, f64, f64, f64, f64), i32),
             set: opt!("dyne_set", (u32, f64), ()),
             observe: opt!("dyne_observe", (u32, f64, f64), f64),
+            set_step: opt!("dyne_set_step", u64, i32),
             cfg_trace: Vec::new(),
             memory,
             store,
@@ -670,6 +692,54 @@ struct GridGeom {
 struct ShapeCfg {
     mu: f64,
     delay: u64,
+}
+
+/// Whether a device computes step `step` (issue #142): false from its --leave step until its --rejoin step
+fn present(cfg: &Config, node: usize, step: u64) -> bool {
+    match cfg.leaves.iter().find(|&&(n, _)| n == node) {
+        Some(&(_, l)) if step >= l => cfg.rejoins.iter().any(|&(n, j)| n == node && step >= j),
+        _ => true,
+    }
+}
+
+/// The step from which a device is away (its last computed step is one before), if it leaves
+fn leave_of(cfg: &Config, node: usize) -> Option<u64> {
+    cfg.leaves.iter().find(|&&(n, _)| n == node).map(|&(_, l)| l)
+}
+
+/// Face settings for step `step` (issue #142): like `face_settings`, but a face whose neighbour is away at
+/// that step is closed with zero gradient (docs/design/2026-11-28-leave-and-rejoin.md, continue mode)
+fn face_settings_at(b: &Block, cfg: &Config, step: u64) -> [(u32, u64); 4] {
+    let mut out = face_settings(b, cfg);
+    for (face, o) in out.iter_mut().enumerate() {
+        if let Some((_, peer)) = b.faces[face] {
+            if !present(cfg, peer, step) {
+                *o = (BC_ZERO_GRAD, 0);
+            }
+        }
+    }
+    out
+}
+
+/// Applies `face_settings_at` and returns the border ids that are open at that step (face order W, E, S, N)
+fn apply_faces_at(a: &mut Actor2d, b: &Block, cfg: &Config, step: u64) -> Vec<usize> {
+    let mut open = Vec::new();
+    for (face, (kind, param)) in face_settings_at(b, cfg, step).into_iter().enumerate() {
+        a.set_face.call(&mut a.store, (face as u32, kind, param)).unwrap();
+        if kind == BC_INTERFACE {
+            open.push(param as usize);
+        }
+    }
+    open
+}
+
+/// A new device for a rejoin at step `step` (issue #142): set up as at the start of the run, then given the step
+fn rejoin_actor(engine: &wasmi::Engine, module: &wasmi::Module, b: &Block, cfg: &Config, g: &GridGeom, step: u64) -> Actor2d {
+    let mut a = Actor2d::load(engine, module);
+    setup_actor(&mut a, b, cfg, g, None, &[], None);
+    let f = a.set_step.expect("--rejoin needs a solver with dyne_set_step (heat2d-actor)");
+    assert_eq!(f.call(&mut a.store, step).unwrap(), 0, "dyne_set_step failed");
+    a
 }
 
 /// 区画の面ごと (W, E, S, N) の (種類, 値): 界面なら (BC_INTERFACE, 界面ID)、外周なら --outer-bc の値
@@ -920,6 +990,8 @@ struct Node {
     /// --perf-log: start of the current step and end of its wait (virtual µs)
     perf_t0: u64,
     perf_t1: u64,
+    /// The device has left and does not come back (issue #142): its values are not part of the result
+    gone: bool,
 }
 
 struct Sim {
@@ -953,6 +1025,8 @@ struct Sim {
     perf: Option<String>,
     /// Last innovation y - u (before nudging) of each reading
     innov: Vec<f64>,
+    /// For --rejoin (issue #142): what a new device is built from
+    rejoin_ctx: Option<(wasmi::Engine, wasmi::Module, GridGeom)>,
 }
 
 /// 進まないことの検出の猶予 (仮想時刻)。最後の計算の開始と、最後の一時停止・分断の終わりの
@@ -1029,6 +1103,12 @@ impl Sim {
     /// センサのあるノードには測距フレームを渡し、待ち状態に入る
     fn start_step(&mut self, node: usize, step: u64) {
         self.nodes[node].perf_t0 = self.now_us;
+        if !self.cfg.leaves.is_empty() {
+            // issue #142: close the faces of neighbours that are away at this step, reopen the others
+            let n = &mut self.nodes[node];
+            let b = n.block.clone();
+            n.ifaces = apply_faces_at(&mut n.actor, &b, &self.cfg, step);
+        }
         let bundle = self.nodes[node].actor.collect_outbox();
         // (界面ID) → 配送単位。並びは送信メールボックスに出た順のまま
         let mut units: Vec<Msg> = Vec::new();
@@ -1055,7 +1135,13 @@ impl Sim {
             let n = &mut self.nodes[node];
             n.stat_max_unit = n.stat_max_unit.max(m.raw.len());
             n.sent.insert((m.iface, step), m.clone());
-            n.sent.retain(|&(_, s), _| s + 2 > step);
+            // Keep the last copy before a leave (issue #142): the neighbour, or this device, may still be finishing
+            // that step while the other side has gone on with the face closed
+            let keep = |j: usize, s: u64| {
+                let (a, b) = self.iface_nodes[&j];
+                [a, b].iter().any(|&x| leave_of(&self.cfg, x) == Some(s + 1))
+            };
+            n.sent.retain(|&(j, s), _| s + 2 > step || keep(j, s));
             self.transmit(node, m, false);
         }
         // 測距フレーム (ノード内のセンサからの入力。ネットワークを通らない)
@@ -1217,7 +1303,20 @@ impl Sim {
             .unwrap();
         }
         let Some(k) = self.nodes[node].ifaces.iter().position(|&j| j == msg.iface) else {
-            panic!("ノード{node}に無い界面{}宛のメッセージ", msg.iface);
+            // issue #142: a face closed at this step (its neighbour is away, or has come back at a later step)
+            assert!(
+                self.nodes[node].block.faces.iter().flatten().any(|&(j, _)| j == msg.iface),
+                "ノード{node}に無い界面{}宛のメッセージ",
+                msg.iface
+            );
+            let n = &mut self.nodes[node];
+            if msg.step > n.cur_step || (msg.step == n.cur_step && matches!(n.phase, Phase::Computing)) {
+                n.pending.insert((msg.iface, msg.step), msg);
+            } else if let Some(m) = n.sent.get(&(msg.iface, msg.step)).cloned() {
+                n.stat_replay += 1;
+                self.transmit(node, m, false);
+            }
+            return;
         };
         match self.nodes[node].phase {
             Phase::Waiting { step } if msg.step == step => {
@@ -1287,7 +1386,23 @@ impl Sim {
             )
             .unwrap();
         }
-        let next = self.nodes[node].cur_step + 1;
+        let mut next = self.nodes[node].cur_step + 1;
+        if next < self.cfg.steps && !present(&self.cfg, node, next) {
+            // issue #142: the device leaves. With --rejoin it comes back as a new device at that step (it then waits
+            // there for its neighbours); without, it stays away and its values are left out of the result
+            match self.cfg.rejoins.iter().find(|&&(n, _)| n == node).map(|&(_, j)| j) {
+                Some(j) if j < self.cfg.steps => {
+                    let (engine, module, g) = self.rejoin_ctx.clone().expect("rejoin context");
+                    let b = self.nodes[node].block.clone();
+                    self.nodes[node].actor = rejoin_actor(&engine, &module, &b, &self.cfg, &g, j);
+                    next = j;
+                }
+                _ => {
+                    self.nodes[node].gone = true;
+                    next = self.cfg.steps;
+                }
+            }
+        }
         if next >= self.cfg.steps {
             // ドレイン不要: プロセス内に居続けるので過去分の replay には常時応答できる
             self.nodes[node].phase = Phase::Done;
@@ -1690,6 +1805,76 @@ fn replay_setup_diff(ni: usize, r: &replay::ReplayNode, b: &Block, cfg: &Config,
     out
 }
 
+/// Border id -> the two devices it joins
+fn iface_lookup(blocks: &[Block]) -> HashMap<usize, (usize, usize)> {
+    let mut m = HashMap::new();
+    for (node, b) in blocks.iter().enumerate() {
+        for &(iface, peer) in b.faces.iter().flatten() {
+            m.entry(iface).or_insert((node.min(peer), node.max(peer)));
+        }
+    }
+    m
+}
+
+/// Reference for --leave/--rejoin (issue #142): the same blocks, set up the same way, stepped together over a
+/// perfect network (every message delivered in its step), with the faces of away neighbours closed and rejoining
+/// devices rebuilt at the same steps as in the simulated run. Returns the final field; away devices are NaN.
+fn lockstep_reference(
+    engine: &wasmi::Engine,
+    module: &wasmi::Module,
+    blocks: &[Block],
+    cfg: &Config,
+    g: &GridGeom,
+    ifaces: &HashMap<usize, (usize, usize)>,
+) -> Fields {
+    let n = blocks.len();
+    let mut actors: Vec<Option<Actor2d>> = (0..n)
+        .map(|i| {
+            let mut a = Actor2d::load(engine, module);
+            setup_actor(&mut a, &blocks[i], cfg, g, None, &[], None);
+            Some(a)
+        })
+        .collect();
+    for step in 0..cfg.steps {
+        for i in 0..n {
+            if !present(cfg, i, step) {
+                actors[i] = None;
+            } else if actors[i].is_none() {
+                actors[i] = Some(rejoin_actor(engine, module, &blocks[i], cfg, g, step));
+            }
+        }
+        let mut inbox: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let Some(a) = actors[i].as_mut() else { continue };
+            apply_faces_at(a, &blocks[i], cfg, step);
+            let bundle = a.collect_outbox();
+            for item in MailboxReader::new(&bundle) {
+                let (hdr, _, raw) = item.expect("outbox format");
+                let (x, y) = ifaces[&(hdr.src as usize)];
+                let peer = if x == i { y } else { x };
+                let mut unit = Vec::new();
+                push_framed(&mut unit, raw);
+                inbox[peer].push(unit);
+            }
+        }
+        for i in 0..n {
+            let Some(a) = actors[i].as_mut() else { continue };
+            for unit in &inbox[i] {
+                assert_eq!(a.deliver(unit), INBOX_OK, "lockstep reference: inbox rejected (device {i}, step {step})");
+            }
+            assert_eq!(a.step.call(&mut a.store, ()).unwrap(), STEP_OK, "lockstep reference: a border was missing");
+        }
+    }
+    let total = cfg.nx * cfg.ny;
+    let mut f = Fields { phi: vec![f64::NAN; total], d: vec![0.0; total], w: vec![0.0; total] };
+    for i in 0..n {
+        if let Some(a) = actors[i].as_mut() {
+            read_block(a, &blocks[i], cfg.nx, &mut f);
+        }
+    }
+    f
+}
+
 fn main() {
     let mut cfg = parse_args();
     let (px, py) = (cfg.px, cfg.py);
@@ -1700,6 +1885,15 @@ fn main() {
     }
     for &(a, b, _, _) in &cfg.partitions {
         assert!(a < n_nodes && b < n_nodes && a != b, "--partition のノード番号が不正");
+    }
+    // issue #142: at most one leave and one rejoin per device, the rejoin after the leave
+    for &(n, l) in &cfg.leaves {
+        assert!(n < n_nodes && l >= 1, "--leave node@step: node in range, step >= 1");
+        assert_eq!(cfg.leaves.iter().filter(|&&(m, _)| m == n).count(), 1, "one --leave per device");
+    }
+    for &(n, j) in &cfg.rejoins {
+        assert!(leave_of(&cfg, n).is_some_and(|l| j > l), "--rejoin {n}@{j} needs an earlier --leave of the same device");
+        assert_eq!(cfg.rejoins.iter().filter(|&&(m, _)| m == n).count(), 1, "one --rejoin per device");
     }
 
     let bytes = std::fs::read(&cfg.wasm).expect("wasmの読み込み");
@@ -1716,6 +1910,12 @@ fn main() {
     assert!(!cfg.replay_single || cfg.replay.is_some(), "--replay-single は --replay と使う");
     assert!(!(cfg.replay_single && is_imu), "IMU の融合のアクターの再生では単一ノード解と比べられない (--replay-single を外す)");
     assert!(cfg.extra_cfg.is_empty() || (!is_shape && probe.cfg.is_some()), "--cfg は dyne_cfg を持つ格子型以外のアクター用");
+    if !cfg.leaves.is_empty() {
+        // issue #142, first stage: field solvers without sensor input; the shape solver and replay come later
+        assert!(!is_shape && !is_imu && cfg.replay.is_none() && cfg.replay_record.is_none() && cfg.temp_sensors.is_none(),
+            "--leave/--rejoin: so far for the heat and wave solvers without sensors, replay or readings");
+        assert!(cfg.rejoins.is_empty() || probe.set_step.is_some(), "--rejoin needs a solver with dyne_set_step (heat2d-actor)");
+    }
     if let Some(path) = &cfg.model {
         assert!(!is_shape, "--model は熱拡散のアクター用");
         assert!(
@@ -1866,6 +2066,7 @@ fn main() {
             wait_since: 0,
             perf_t0: 0,
             perf_t1: 0,
+            gone: false,
         });
     }
     let mem_pages = nodes[0].actor.memory_pages;
@@ -1895,6 +2096,7 @@ fn main() {
         innov: vec![f64::NAN; temp.len()],
         temp: temp.clone(),
         perf: cfg.perf_log.as_ref().map(|_| String::new()),
+        rejoin_ctx: if cfg.rejoins.is_empty() { None } else { Some((engine.clone(), module.clone(), geom)) },
     };
     sim.run();
     if let (Some(path), Some(lines)) = (&cfg.perf_log, &sim.perf) {
@@ -1909,13 +2111,23 @@ fn main() {
     }
     let replaying = sim.replay.is_some();
     // 単一ノード解は、再生のときは --replay-single を指定したときだけ解く (実機の再生の確かめは実機とシミュレータの比較)
-    let do_single = !replaying || cfg.replay_single;
+    let do_single = (!replaying || cfg.replay_single) && cfg.leaves.is_empty();
+    // issue #142: with --leave/--rejoin the reference is the same blocks run in lockstep over a perfect network,
+    // applying the same leave and rejoin steps (the single-domain solution no longer applies)
+    let lockstep_f = if cfg.leaves.is_empty() {
+        None
+    } else {
+        Some(lockstep_reference(&engine, &module, &blocks, &cfg, &geom, &iface_lookup(&blocks)))
+    };
 
     // 分割解を全域に組み立てる
     let total = cfg.nx * cfg.ny;
     let blank = || Fields { phi: vec![f64::NAN; total], d: vec![0.0; total], w: vec![0.0; total] };
     let mut split_f = blank();
     for n in sim.nodes.iter_mut() {
+        if n.gone {
+            continue; // issue #142: away at the end; its region has no values (NaN), as in the reference
+        }
         let b = n.block.clone();
         read_block(&mut n.actor, &b, cfg.nx, &mut split_f);
     }
@@ -2038,6 +2250,8 @@ fn main() {
         read_block(&mut single, &whole, cfg.nx, &mut single_f);
         single_late = single.count(single.late);
         single_overflow = single.count(single.overflow);
+    } else if let Some(f) = lockstep_f {
+        single_f = f;
     } else {
         // 再生で単一ノード解を解かない: 比較の相手を分割解そのものにして、分割解と単一ノード解の判定を出さない
         assert!(cfg.track_csv.is_none(), "--track-csv は単一ノード解を使う (再生では --replay-single と使う)");
@@ -2057,7 +2271,7 @@ fn main() {
     // 領域が正方形 (nx=ny) のときだけ厳密解になる
     let pi = std::f64::consts::PI;
     let t_end = cfg.steps as f64 * cfg.dt;
-    let analytic_linf = if !is_shape && !is_wave && !is_imu && temp.is_empty() && cfg.init_value.is_none() && cfg.outer_kind == BC_DIRICHLET && cfg.outer_value == 0.0 && cfg.nx == cfg.ny {
+    let analytic_linf = if cfg.leaves.is_empty() && !is_shape && !is_wave && !is_imu && temp.is_empty() && cfg.init_value.is_none() && cfg.outer_kind == BC_DIRICHLET && cfg.outer_value == 0.0 && cfg.nx == cfg.ny {
         let h = geom.h;
         let decay = libm::exp(-2.0 * pi * pi * cfg.alpha * t_end);
         let mut e = 0.0f64;
@@ -2354,7 +2568,15 @@ fn main() {
             writeln!(out, "REPLAY PASS: {} node hashes bit-exact ({} nodes)", k, n_nodes).unwrap();
         }
     }
-    if !do_single {
+    if !cfg.leaves.is_empty() {
+        let away: Vec<usize> = (0..n_nodes).filter(|&i| sim.nodes[i].gone).collect();
+        writeln!(out, "leave/rejoin: leaves {:?} rejoins {:?}; away at the end: {:?} (their regions are left out)", cfg.leaves, cfg.rejoins, away).unwrap();
+        if mismatch == 0 {
+            writeln!(out, "PASS (bit-exact): {} points, against the same blocks run in lockstep with the same leave and rejoin steps", total).unwrap();
+        } else {
+            writeln!(out, "FAIL: {} values differ from the lockstep run, max |diff| = {:e}", mismatch, max_diff).unwrap();
+        }
+    } else if !do_single {
         pass = true; // 単一ノード解との比較をしていない (判定は上の REPLAY の行)
     } else if mismatch == 0 && pass {
         writeln!(out, "PASS (bit-exact): {} points", total).unwrap();
