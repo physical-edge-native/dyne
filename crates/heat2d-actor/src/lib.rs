@@ -513,6 +513,21 @@ pub extern "C" fn dyne_set(k: u32, value: f64) {
     s.u[idx] = value;
 }
 
+/// Sets the number of the next step (issue #142): a device that rejoins a running computation as a new
+/// device starts from its initial values at the neighbours' step `step` instead of step 0. Call it after
+/// `dyne_init2d` and before the first `dyne_step`; outgoing messages then carry `step` and incoming
+/// messages are accepted for `step`. Returns 0, or −1 if the solver is not initialised or has already
+/// computed a step. It changes only the step number, not the values.
+#[no_mangle]
+pub extern "C" fn dyne_set_step(step: u64) -> i32 {
+    let s = state();
+    if s.nx == 0 || s.step != 0 {
+        return -1;
+    }
+    s.step = step;
+    0
+}
+
 /// Nudges grid point k = j·nx + i towards a reading y (issue #96; the same rule as the 1D actor,
 /// docs/2026-09-18-nudging-report.md): u_k ← u_k + γ·(y − u_k). Returns d = y − u_k before nudging
 /// (the innovation), or NaN when k is out of range. γ (0 < γ ≤ 1) and how often to observe are

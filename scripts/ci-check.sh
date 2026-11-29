@@ -9,13 +9,17 @@
 #      run only here, not again as a separate step) (issue #43)
 #   2. build the WebAssembly actors (heat1d, heat1d-pinn, heat2d)
 #   3. 1D: a 16-node split solution must match the single-node solution bit for bit; with --steps 0 neither
-#      side computes a step, so both keep the initial field (issue #138)
-#   4. 2D: several partitions with packet loss / latency / pauses must match bit for bit;
+#      side computes a step, so both keep the initial field (issue #138); the per-device solver option --wasm-node,
+#      given the same solver, must stay bit-exact too (issue #197)
+#   4. 2D: several partitions with packet loss / latency / pauses must match bit for bit; a device leaving and
+#      rejoining (--leave/--rejoin, issue #142) must match the same blocks run in lockstep with the same steps; in the
+#      detection mode (--fail/--return) the schedule a run produces is pinned as well;
 #      a ring of waiting nodes (2x2, heavy loss) finishes within a time limit (issue #26); --steps 0
 #      computes no step on either side (issue #138)
 #   5. determinism: two runs with the same arguments produce identical output
 #   6. firmware host tests, built with the host C compiler: the node id selection of node-esp32, and the
-#      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29), and the
+#      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29),
+#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), and the
 #      cooperative-run log kept on the devices (records, JSON, batches; issue #167)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
 #      a one-bit change in an input is detected (needs Python 3.8+, standard library only)
@@ -79,16 +83,27 @@
 #  20b. the 2026-11-21 IMU hardware record (measured/2026-11-21-siteA-imu) replayed through the IMU fusion solver,
 #      seven devices in a ring, first 120 s (scripts/imu_record_replay.py): the WebAssembly solver and its Python
 #      reference agree bit for bit on every output and message, each fused mean equals the one-place mean within 1e-6,
-#      and the CRC-32 of the outputs is pinned. Needs numpy and wasmtime: skipped locally when they are missing,
-#      required when REQUIRE_ONNX=1 (CI) (issue #158).
+#      and the CRC-32 of outputs 0..21 is pinned (unchanged by the output added in issue #194). Then the same replay with
+#      per-device zero offsets removed (CFG_OFFSET_EPOCHS = 10, issue #194): bit-exact against the reference, the
+#      device count of every fused window equals the record's, the fused gyroscope mean is near zero, gravity is kept,
+#      the fused noise is at least 2x lower than one device's, and the CRC-32 is pinned. Needs numpy and wasmtime:
+#      skipped locally when they are missing, required when REQUIRE_ONNX=1 (CI) (issues #158, #194).
 #  21. learned-solver path (ONNX -> .dynm -> crates/mlp-actor): unit tests of mlp-core, mlp-actor and
 #      mlp-train-actor; their WebAssembly modules (full, and --features small for mlp-actor); then
 #      scripts/onnx_check.py: onnxruntime, a same-order reference and the WebAssembly actor agree (tanh and sigmoid
 #      models within 1e-14, from libm differences in the last digit); a ReLU-only model must match the reference in
 #      every output and give the pinned CRC-32 of its .dynm file and outputs; full and small builds agree bit for
-#      bit; truncated files and unsupported operators are rejected. Needs numpy, onnx, onnxruntime and wasmtime:
+#      bit; truncated files and unsupported operators are rejected. Networks laid out exactly as torch.onnx.export
+#      (opset 17, dynamo=False) writes erg's policy (Linear/ReLU, 67->48->48->8; float64 without and with input
+#      normalisation (x - mean) / std folded into the first layer, and float32) must match the reference of the
+#      folded network in every output, give pinned CRC-32 values, and stay within relative 1e-12 (float64) / 1e-5
+#      (float32) of onnxruntime running the unfolded graph; other normalisation forms, single-row Flatten/Reshape,
+#      and the rejection of forms that cannot be folded are checked too (issue #201). Needs numpy, onnx, onnxruntime and wasmtime:
 #      skipped locally when they are missing, required when REQUIRE_ONNX=1 (CI). The PyTorch steps of
-#      scripts/check-onnx.ps1 are not run here (issue #155).
+#      scripts/check-onnx.ps1 are not run here (issue #155). Also: the values the ESP32 benchmark firmware must report
+#      (bench-c5/tools/bench_ref.py expect), with the committed assets and with the mlp-actor rebuilt from this tree,
+#      equal bench-c5/expected.txt, including networks of erg's policy shapes on the full mlp-actor, whose outputs
+#      also equal the Python reference bit for bit (bench_ref.py check-ref; issue #156).
 #  22. how the room twin grows (issue #157): the shape grid solver with panning distance sensors
 #      (crates/dyne-sim2d/scenes/room6_move_pan4h.txt, 2x2 split, 64 steps) with --growth-csv and --snapshot-every;
 #      the split solution must be bit-exact, the surfaces covered and the free points without a distance yet must be
@@ -98,15 +113,26 @@
 #  23. error bound when learned regions leave a residual (theory/guarantee/residual_bound.py, issue #159): on the
 #      idealised map of mixed classical and learned regions (r = 0.1, 0.3, 0.5; fixed-value and zero-gradient ends;
 #      nudging), ||Phi||_inf <= 1 and 200 steps with defects up to delta keep the error under initial error + n·delta,
-#      and a constant defect reaches it; then the learned solver (heat1d-pinn-actor) on one device in dyne-sim: its
+#      and a constant defect reaches it; then the learned solver (heat1d-pinn-actor) on one and on four devices in
+#      dyne-sim, and on two of four devices mixed with the classical solver (--wasm-node; issue #197; the classical
+#      devices must match the idealised map up to rounding): its
 #      distance from the exact backward-Euler sequence stays under the sum of its one-step defects, and each defect is
-#      at most the end deviation plus the grid residual. Needs numpy (required when REQUIRE_NUMPY=1, CI).
+#      at most the end deviation plus the grid residual (per device). The same synthetic check in 2D and 3D (theory/guarantee/heat_nd.py,
+#      issue #197; r up to 1/4 and 1/6), and a classical grid just above that limit must have ||Phi||_inf > 1.
+#      Needs numpy (required when REQUIRE_NUMPY=1, CI).
 #  24. cooperative-run log (issue #167): dyne-sim2d --perf-log on a 2x2 heat run with 5 ms latency, 10 ms jitter and
 #      10 % loss (300 steps, seed 42); the split result must stay bit-exact, scripts/coop_perf.py --check-sim must find
 #      the latency inside the configured range with the expected median, and the counts of messages sent and received
 #      must be the pinned ones (3552 / 3204). Standard library only. Device side: the batches written by the host test of
 #      step 6 with the firmware's C code (node-esp32/main/dyne_perf_core.c) must be put back into one log by
 #      coop_perf.py --from-mqtt and give the latency the test used (median 5 ms, 3..7 ms).
+#  25. room shape as MJCF for MuJoCo (dyne-mjcf, crates/dyne-export/src/mjcf.rs, issue #193): from the shape of the
+#      room tutorial (step 19), the .vti file and the CSV file must give the same bytes with the pinned CRC-32 (MJCF
+#      158 geoms, crc32 3fbbe905; spawn JSON 10968 points, crc32 39f2dcfa); from the 2026-11-21 real room
+#      (docs/demo/siteA-openfoam/shape.csv) the files must equal docs/demo/siteA-mujoco/ byte for byte (line ends
+#      aside). If the mujoco package is installed, scripts/mjcf_room_check.py loads both rooms (geom count, static boxes
+#      on the floor, spawn points outside every box, a dropped ball rests on the floor); skipped with a note when it is
+#      missing, required when REQUIRE_MUJOCO=1 (CI).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -143,6 +169,8 @@ expect_pass() { # name, command...
 echo "== [3] 1D split vs single node (bit-exact) =="
 expect_pass "1d-16nodes" "$SIM1" --wasm "$W1" --nodes 16 --points 65 --steps 2000
 expect_pass "1d-steps0"  "$SIM1" --wasm "$W1" --nodes 16 --points 65 --steps 0
+# --wasm-node (issue #197): the per-device solver path, here with the same solver, must stay bit-exact
+expect_pass "1d-wasm-node" "$SIM1" --wasm "$W1" --wasm-node 3="$W1" --wasm-node 9="$W1" --nodes 16 --points 65 --steps 2000
 
 echo "== [4] 2D partitions under loss/latency/pause (bit-exact) =="
 expect_pass "basic2x2"   "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500
@@ -150,6 +178,26 @@ expect_pass "2d-steps0"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 0
 expect_pass "loss10_lat" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --loss 0.1 --lat-ms 5 --lat-jitter-ms 3
 expect_pass "3x2_uneven" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
 expect_pass "pause_part" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --loss 0.1 --pause 3@2000:6000 --partition 0-1@10000:15000 --partition 1-3@12000:20000
+# Issue #142: a device leaves and rejoins as a new device (continue mode); the reference is the same blocks in lockstep
+# with the same leave and rejoin steps. 2x2 and 3x2 (one device rejoins, one stays away), also with loss and delay.
+expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300
+expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
+expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+# Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
+# leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
+# lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
+# leave and join steps are the same on every OS. --detect neighbour shows why the PC decides: a neighbour that only
+# waits for another waiting device looks failed, and the closures cascade (pinned too).
+expect_sched() { # name, expected schedule, command...
+  local name="$1" want="$2"; shift 2
+  local out; out="$("$@" 2>&1 || true)"
+  local got; got="$(printf '%s\n' "$out" | sed -n 's/^schedule: closed faces (device\/face:from-to) //p')"
+  if printf '%s\n' "$out" | grep -q "^PASS (bit-exact)" && [ "$got" = "$want" ]; then printf '%-16s PASS (bit-exact), schedule %s\n' "$name" "$got"
+  else printf '%-16s FAIL (schedule "%s", expected "%s")\n' "$name" "$got" "$want"; printf '%s\n' "$out" | tail -n 5; fail=1; fi
+}
+expect_sched "detect_2x2_loss" "0/1:100-110 3/2:100-110" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --fail 1@100 --return 1@20000 --detect-ms 2000 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
+expect_sched "detect_3x2_loss" "1/0:200-end 1/3:120-130 3/1:120-130 3/2:199-end 5/0:120-130" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --fail 4@120 --return 4@25000 --fail 0@200 --detect-ms 3000 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+expect_sched "detect_cascade" "0/1:100-211 0/3:102-end 2/1:101-end 2/2:101-end 3/0:102-end 3/2:100-211" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --fail 1@100 --return 1@20000 --detect-ms 2000 --detect neighbour
 
 # Issue #26: in a 2x2 partition the four nodes form a ring. Each node could wait at the same step for exactly
 # one neighbour while that neighbour ignored its resends, and the run never finished. Both cases must end
@@ -202,11 +250,14 @@ host_test() { # name, test source, core source
 if [ -z "$cc_bin" ]; then
   echo "node_id          SKIP (no C compiler)"
   echo "sync             SKIP (no C compiler)"
+  echo "member           SKIP (no C compiler)"
   echo "perf             SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
   host_test sync node-esp32/host_test/sync_test.c node-esp32/main/dyne_sync_core.c
+  # issue #143: a device leaving and rejoining, the per-face schedule and the PC's leave/join announcements
+  host_test member node-esp32/host_test/member_test.c node-esp32/main/dyne_member_core.c
   host_test perf node-esp32/host_test/perf_test.c node-esp32/main/dyne_perf_core.c
   # the device log's batches, put back together on the PC side in step 24 (issue #167)
   "$tdir/perf_test${EXE}" --emit > target/ci-perf-mqtt.jsonl || fail=1
@@ -482,7 +533,7 @@ echo "== [20b] IMU hardware record replayed through the fusion solver (issue #15
 if [ -n "$PY" ] && "$PY" -c "import numpy, wasmtime" > /dev/null 2>&1; then
   (cd crates/imu-fusion-actor && cargo build --release --target wasm32-unknown-unknown)
   if "$PY" scripts/imu_record_replay.py --check > target/ci-imu-record.log 2>&1; then
-    tail -n 5 target/ci-imu-record.log
+    tail -n 7 target/ci-imu-record.log
   else
     cat target/ci-imu-record.log; echo "imu-record       FAIL"; fail=1
   fi
@@ -492,7 +543,7 @@ else
   echo "imu-record       SKIP (numpy or wasmtime not installed)"
 fi
 
-echo "== [21] learned-solver path: ONNX -> .dynm -> mlp-actor (issue #155) =="
+echo "== [21] learned-solver path: ONNX -> .dynm -> mlp-actor (issues #155, #201) =="
 for c in mlp-core mlp-actor mlp-train-actor; do
   if ! (cd "crates/$c" && cargo test --release --quiet > /dev/null 2>&1); then
     echo "$c unit tests  FAIL"; fail=1
@@ -507,10 +558,33 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx, onnxruntime, wasmtime" > /dev/n
   else
     cat target/ci-onnx-check.log; echo "onnx-check       FAIL"; fail=1
   fi
+  # erg's policy shapes in the benchmark firmware (issue #156): the mlp-actor output equals the Python reference
+  if ! PYTHONIOENCODING=utf-8 "$PY" bench-c5/tools/bench_ref.py check-ref; then
+    echo "bench-ref        FAIL"; fail=1
+  fi
 elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "onnx-check       FAIL (needs: pip install numpy onnx onnxruntime wasmtime)"; fail=1
 else
   echo "onnx-check       SKIP (numpy, onnx, onnxruntime or wasmtime not installed)"
+fi
+# ESP32 benchmark firmware (bench-c5, issue #156): the values the boards must report, computed on the PC with the
+# committed assets and with the mlp-actor rebuilt from this tree, must equal bench-c5/expected.txt
+if [ -n "$PY" ] && "$PY" -c "import numpy, wasmtime" > /dev/null 2>&1; then
+  MLPS="crates/mlp-actor/target/small/wasm32-unknown-unknown/release/mlp_actor.wasm"
+  MLPF="crates/mlp-actor/target/wasm32-unknown-unknown/release/mlp_actor.wasm"
+  # (carriage returns removed: Python on Windows prints CRLF)
+  if diff -q <("$PY" bench-c5/tools/bench_ref.py expect | tr -d '\r') <(tr -d '\r' < bench-c5/expected.txt) > /dev/null \
+     && diff -q <("$PY" bench-c5/tools/bench_ref.py expect --mlp-wasm "$MLPS" --mlp-full-wasm "$MLPF" | tr -d '\r') \
+                <(tr -d '\r' < bench-c5/expected.txt) > /dev/null; then
+    echo "bench-expected   PASS ($(wc -l < bench-c5/expected.txt | tr -d ' ') values, committed and rebuilt mlp-actor)"
+  else
+    "$PY" bench-c5/tools/bench_ref.py expect --mlp-wasm "$MLPS" --mlp-full-wasm "$MLPF" | diff - bench-c5/expected.txt
+    echo "bench-expected   FAIL (bench-c5/expected.txt)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "bench-expected   FAIL (needs: pip install numpy wasmtime)"; fail=1
+else
+  echo "bench-expected   SKIP (numpy or wasmtime not installed)"
 fi
 
 echo "== [22] how the room twin grows: coverage per step and snapshots (issue #157) =="
@@ -551,8 +625,8 @@ echo "== [23] error bound with residuals of the learned solver (issue #159) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown)
   WP="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
-  if "$PY" theory/guarantee/residual_bound.py --sim "$SIM1" --wasm "$WP" > target/ci-residual-bound.log 2>&1; then
-    grep -E "worst case|learned solver on one device|defect <=|PASS" target/ci-residual-bound.log
+  if "$PY" theory/guarantee/residual_bound.py --sim "$SIM1" --wasm "$WP" --fd-wasm "$W1" > target/ci-residual-bound.log 2>&1; then
+    grep -E "worst case|just above the limit|learned solver on|defect <=|classical devices|PASS" target/ci-residual-bound.log
   else
     cat target/ci-residual-bound.log; echo "residual-bound   FAIL"; fail=1
   fi
@@ -587,6 +661,42 @@ elif [ -n "$PY" ] && "$PY" scripts/coop_perf.py target/ci-perf-mqtt.jsonl --from
   echo "coop-perf-mqtt   PASS ($(head -n 1 target/ci-perf-mqtt.log))"
 else
   cat target/ci-perf-mqtt.log 2>/dev/null; echo "coop-perf-mqtt   FAIL"; fail=1
+fi
+
+echo "== [25] room shape as MJCF for MuJoCo, tutorial room and 2026-11-21 real room (issue #193) =="
+MJ="target/release/dyne-mjcf${EXE}"
+MD="target/ci-mjcf"
+rm -rf "$MD"; mkdir -p "$MD"
+MJ_TUT_XML=3fbbe905; MJ_TUT_SPAWN=39f2dcfa; MJ_TUT_GEOMS=158; MJ_REAL_GEOMS=56
+mj_ok=1
+if [ ! -f "$TL/out/shape.vti" ] || [ ! -f "$TL/out/shape.csv" ]; then
+  echo "mjcf room        FAIL (no tutorial shape from step 19)"; mj_ok=0
+elif ! "$MJ" --shape "$TL/out/shape.vti" --out "$MD/tut_vti.xml" > "$MD/tut_vti.log" 2>&1 \
+     || ! "$MJ" --shape "$TL/out/shape.csv" --out "$MD/tut_csv.xml" > "$MD/tut_csv.log" 2>&1 \
+     || ! "$MJ" --shape docs/demo/siteA-openfoam/shape.csv --out "$MD/real.xml" > "$MD/real.log" 2>&1; then
+  cat "$MD"/*.log; echo "mjcf room        FAIL (export)"; mj_ok=0
+elif ! grep -q "tut_vti.xml: $MJ_TUT_GEOMS geoms .* crc32 $MJ_TUT_XML\$" "$MD/tut_vti.log" \
+     || ! grep -q "tut_vti_spawn.json: 10968 spawn points .* crc32 $MJ_TUT_SPAWN\$" "$MD/tut_vti.log" \
+     || ! cmp -s "$MD/tut_vti.xml" "$MD/tut_csv.xml" || ! cmp -s "$MD/tut_vti_spawn.json" "$MD/tut_csv_spawn.json"; then
+  cat "$MD/tut_vti.log"; echo "mjcf room        FAIL (expected $MJ_TUT_GEOMS geoms, crc32 $MJ_TUT_XML / $MJ_TUT_SPAWN, same files from .vti and CSV)"; mj_ok=0
+elif ! diff -q <(tr -d '\r' < docs/demo/siteA-mujoco/room.xml) "$MD/real.xml" > /dev/null \
+     || ! diff -q <(tr -d '\r' < docs/demo/siteA-mujoco/room_spawn.json) "$MD/real_spawn.json" > /dev/null; then
+  cat "$MD/real.log"; echo "mjcf room        FAIL (real room differs from docs/demo/siteA-mujoco/)"; mj_ok=0
+else
+  echo "mjcf room        OK (tutorial: $MJ_TUT_GEOMS geoms, crc32 $MJ_TUT_XML, spawn $MJ_TUT_SPAWN, same from .vti and CSV; real room equals docs/demo/siteA-mujoco/)"
+fi
+[ "$mj_ok" -eq 1 ] || fail=1
+if [ "$mj_ok" -eq 1 ] && [ -n "$PY" ] && "$PY" -c "import mujoco, numpy" > /dev/null 2>&1; then
+  if "$PY" scripts/mjcf_room_check.py "$MD/tut_vti.xml" "$MD/tut_vti_spawn.json" --geoms "$MJ_TUT_GEOMS" \
+     && "$PY" scripts/mjcf_room_check.py "$MD/real.xml" "$MD/real_spawn.json" --geoms "$MJ_REAL_GEOMS"; then
+    :
+  else
+    echo "mjcf-mujoco      FAIL"; fail=1
+  fi
+elif [ "$mj_ok" -eq 1 ] && [ "${REQUIRE_MUJOCO:-0}" = "1" ]; then
+  echo "mjcf-mujoco      FAIL (the mujoco package is required here: pip install mujoco)"; fail=1
+elif [ "$mj_ok" -eq 1 ]; then
+  echo "mjcf-mujoco      SKIP (the mujoco Python package is not installed; pip install mujoco to load the rooms in MuJoCo)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

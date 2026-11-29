@@ -35,6 +35,18 @@
 //!     --loss 0.10 --lat-ms 5 --lat-jitter-ms 3 --seed 42 \
 //!     --pause 3@2000:6000 --partition 0-1@10000:15000
 //!   (pause: ノード3を仮想2〜6秒停止。partition: ノード0と1の間を仮想10〜15秒分断)
+//!   --leave 1@100 --rejoin 1@300 (issue #142, continue mode of docs/design/2026-11-28-leave-and-rejoin.md):
+//!   device 1 computes no steps from step 100; its neighbours close the shared faces (zero gradient) for those
+//!   steps; at step 300 it comes back as a new device (initial values, dyne_set_step). Without --rejoin it stays
+//!   away and its region is left out of the result. The reference is then the same blocks stepped in lockstep with
+//!   the same leave and rejoin steps (not the single-domain solution). So far for the heat and wave solvers without
+//!   sensors, replay or readings; --rejoin needs dyne_set_step (heat2d-actor).
+//!   --fail 1@100 --return 1@20000 [--detect-ms 2000] [--detect pc|neighbour] [--join-margin 10] (detection mode,
+//!   issue #142): device 1 stops before step 100 and sends and answers nothing; after --detect-ms of virtual time the
+//!   PC announces the leave and each neighbour closes the face from the first step it lacks the device's values (with
+//!   --detect neighbour each neighbour decides alone after waiting --detect-ms, which cascades); at 20 s the device
+//!   comes back and joins at the neighbours' latest step + --join-margin. The report prints the events and the
+//!   resulting schedule (closed faces, device/face:from-to); the reference is a lockstep run of that schedule.
 //!   dyne-sim2d --wasm sdf2d_grid_actor.wasm --scene scenes/empty.txt --px 2 --py 2 --steps 300
 //!   dyne-sim2d --wasm heat2d_mlp_actor.wasm --model field.dynm --px 2 --py 2 --steps 500
 //!   (--model: 外部で学習したモデル (ONNX → scripts/onnx_import.py → .dynm) を各ノードに配り、
@@ -129,6 +141,24 @@ struct Config {
     seed: u64,
     /// (node, start_us, end_us)
     pauses: Vec<(usize, u64, u64)>,
+    /// --leave node@step / --rejoin node@step (issue #142, continue mode of docs/design/2026-11-28-leave-and-rejoin.md):
+    /// the device computes no steps from `leave` on; its neighbours close the shared faces (zero gradient) for those
+    /// steps; from `rejoin` on it is a new device (initial values, step number set with dyne_set_step)
+    leaves: Vec<(usize, u64)>,
+    rejoins: Vec<(usize, u64)>,
+    /// Detection mode (issue #142): --fail node@step (the device stops before that step: it sends and answers nothing),
+    /// --return node@ms (it comes back at that virtual time), --detect-ms (a neighbour that waited this long closes
+    /// the missing faces from the step it waits for; default 10 s, as the firmware's stall_ms), --join-margin (steps
+    /// added to the neighbours' latest step to give the join step; default 10)
+    fails: Vec<(usize, u64)>,
+    returns: Vec<(usize, u64)>,
+    detect_us: u64,
+    join_margin: u64,
+    /// --detect pc|neighbour: who decides that a failed device is gone. `pc` (default): the PC, from the device's
+    /// missing heartbeat after --detect-ms, announces to each neighbour the first step without the device's values.
+    /// `neighbour`: each neighbour on its own after waiting --detect-ms (a neighbour that is only waiting for another
+    /// waiting device looks the same, so closures cascade; kept to show this)
+    detect_pc: bool,
     /// (node a, node b, start_us, end_us): 期間中 a⇔b 間の通信を遮断
     partitions: Vec<(usize, usize, u64, u64)>,
     /// 外周の面の種類 (BC_DIRICHLET / BC_ZERO_GRAD)。熱拡散のみ
@@ -234,6 +264,13 @@ fn parse_args() -> Config {
         resend_min_us: 20_000,
         seed: 42,
         pauses: Vec::new(),
+        leaves: Vec::new(),
+        rejoins: Vec::new(),
+        fails: Vec::new(),
+        returns: Vec::new(),
+        detect_us: 10_000_000,
+        join_margin: 10,
+        detect_pc: true,
         partitions: Vec::new(),
         outer_kind: BC_DIRICHLET,
         outer_value: 0.0,
@@ -308,6 +345,29 @@ fn parse_args() -> Config {
                 let (a, b) = r.split_once(':').expect("--pause node@start:end");
                 c.pauses.push((n.parse().unwrap(), parse_ms(a), parse_ms(b)));
             }
+            "--leave" | "--rejoin" => {
+                // node@step
+                let (n, st) = val.split_once('@').expect("--leave/--rejoin node@step");
+                let e = (n.parse().expect("--leave/--rejoin node@step"), st.parse().expect("--leave/--rejoin node@step"));
+                if key == "--leave" { c.leaves.push(e) } else { c.rejoins.push(e) }
+            }
+            "--fail" => {
+                let (n, st) = val.split_once('@').expect("--fail node@step");
+                c.fails.push((n.parse().expect("--fail node@step"), st.parse().expect("--fail node@step")));
+            }
+            "--return" => {
+                let (n, t) = val.split_once('@').expect("--return node@ms");
+                c.returns.push((n.parse().expect("--return node@ms"), parse_ms(t)));
+            }
+            "--detect-ms" => c.detect_us = parse_ms(&val),
+            "--detect" => {
+                c.detect_pc = match val.as_str() {
+                    "pc" => true,
+                    "neighbour" => false,
+                    _ => panic!("--detect pc | neighbour"),
+                }
+            }
+            "--join-margin" => c.join_margin = val.parse().expect("--join-margin <steps>"),
             "--partition" => {
                 // a-b@start_ms:end_ms
                 let (ab, r) = val.split_once('@').expect("--partition a-b@start:end");
@@ -433,6 +493,8 @@ struct Actor2d {
     set: Option<wasmi::TypedFunc<(u32, f64), ()>>,
     /// dyne_observe(k, y, gamma) -> y - u before nudging
     observe: Option<wasmi::TypedFunc<(u32, f64, f64), f64>>,
+    /// dyne_set_step(step) -> i32 (issue #142; a rejoining device starts at its neighbours' step)
+    set_step: Option<wasmi::TypedFunc<u64, i32>>,
     /// dyne_cfg の呼び出しの控え (--replay-record の actor_setup 用)
     cfg_trace: Vec<(u32, f64)>,
     buf: u32,
@@ -504,6 +566,7 @@ impl Actor2d {
             imu_push: opt!("dyne_imu_push", (i64, f64, f64, f64, f64, f64, f64), i32),
             set: opt!("dyne_set", (u32, f64), ()),
             observe: opt!("dyne_observe", (u32, f64, f64), f64),
+            set_step: opt!("dyne_set_step", u64, i32),
             cfg_trace: Vec::new(),
             memory,
             store,
@@ -670,6 +733,93 @@ struct GridGeom {
 struct ShapeCfg {
     mu: f64,
     delay: u64,
+}
+
+/// Which devices are away and which faces are closed, step by step (issue #142). Intervals are [from, to);
+/// `to` = u64::MAX while the end is not known. Built from --leave/--rejoin before the run, or filled during the run
+/// by the detection mode (--fail/--return); the lockstep reference replays the final schedule.
+#[derive(Clone, Debug)]
+struct Sched {
+    away: Vec<Vec<(u64, u64)>>,
+    /// (from, to, sent_at_from): with `sent_at_from` the device had already sent its values of step `from` on that
+    /// face when it closed it (it closed while waiting), so only receiving stops at `from`
+    closed: Vec<[Vec<(u64, u64, bool)>; 4]>,
+}
+
+impl Sched {
+    fn new(n: usize) -> Self {
+        Sched { away: vec![Vec::new(); n], closed: (0..n).map(|_| Default::default()).collect() }
+    }
+
+    /// --leave/--rejoin: the device is away from its leave step until its rejoin step, and every neighbour closes the
+    /// face it shares with it for exactly those steps
+    fn from_cfg(cfg: &Config, blocks: &[Block]) -> Self {
+        let mut s = Sched::new(blocks.len());
+        for &(n, l) in &cfg.leaves {
+            let j = cfg.rejoins.iter().find(|&&(m, _)| m == n).map_or(u64::MAX, |&(_, j)| j);
+            s.away[n].push((l, j));
+            for (p, b) in blocks.iter().enumerate() {
+                for f in 0..4 {
+                    if b.faces[f].is_some_and(|(_, q)| q == n) {
+                        s.closed[p][f].push((l, j, false));
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn present(&self, node: usize, step: u64) -> bool {
+        !self.away[node].iter().any(|&(a, b)| step >= a && step < b)
+    }
+
+    /// Whether the device uses the values it receives on this face at this step
+    fn open(&self, node: usize, face: usize, step: u64) -> bool {
+        !self.closed[node][face].iter().any(|&(a, b, _)| step >= a && step < b)
+    }
+
+    /// Whether the device sends its values on this face at this step
+    fn open_send(&self, node: usize, face: usize, step: u64) -> bool {
+        !self.closed[node][face].iter().any(|&(a, b, sent)| step >= a && step < b && !(sent && step == a))
+    }
+
+    /// Whether `step` is the last step a device computes before being away
+    fn last_before_away(&self, node: usize, step: u64) -> bool {
+        self.away[node].iter().any(|&(a, _)| a == step + 1)
+    }
+}
+
+/// Face settings for step `step` (issue #142): like `face_settings`, but a face that the schedule closes at that step
+/// gets zero gradient (docs/design/2026-11-28-leave-and-rejoin.md, continue mode)
+fn face_settings_at(b: &Block, cfg: &Config, sched: &Sched, node: usize, step: u64) -> [(u32, u64); 4] {
+    let mut out = face_settings(b, cfg);
+    for (face, o) in out.iter_mut().enumerate() {
+        if b.faces[face].is_some() && !sched.open(node, face, step) {
+            *o = (BC_ZERO_GRAD, 0);
+        }
+    }
+    out
+}
+
+/// Applies `face_settings_at` and returns the border ids that are open at that step (face order W, E, S, N)
+fn apply_faces_at(a: &mut Actor2d, b: &Block, cfg: &Config, sched: &Sched, node: usize, step: u64) -> Vec<usize> {
+    let mut open = Vec::new();
+    for (face, (kind, param)) in face_settings_at(b, cfg, sched, node, step).into_iter().enumerate() {
+        a.set_face.call(&mut a.store, (face as u32, kind, param)).unwrap();
+        if kind == BC_INTERFACE {
+            open.push(param as usize);
+        }
+    }
+    open
+}
+
+/// A new device for a rejoin at step `step` (issue #142): set up as at the start of the run, then given the step
+fn rejoin_actor(engine: &wasmi::Engine, module: &wasmi::Module, b: &Block, cfg: &Config, g: &GridGeom, step: u64) -> Actor2d {
+    let mut a = Actor2d::load(engine, module);
+    setup_actor(&mut a, b, cfg, g, None, &[], None);
+    let f = a.set_step.expect("--rejoin needs a solver with dyne_set_step (heat2d-actor)");
+    assert_eq!(f.call(&mut a.store, step).unwrap(), 0, "dyne_set_step failed");
+    a
 }
 
 /// 区画の面ごと (W, E, S, N) の (種類, 値): 界面なら (BC_INTERFACE, 界面ID)、外周なら --outer-bc の値
@@ -882,6 +1032,10 @@ enum Ev {
     Deliver { node: usize, msg: Msg },
     Wake { node: usize },
     StepDone { node: usize },
+    /// Detection mode: a failed device comes back (issue #142)
+    Return { node: usize },
+    /// Detection mode, --detect pc: the PC announces that the device is gone (issue #142)
+    Announce { node: usize },
 }
 
 #[derive(PartialEq)]
@@ -889,6 +1043,8 @@ enum Phase {
     Waiting { step: u64 },
     Computing,
     Done,
+    /// Detection mode: failed; sends and answers nothing until it returns (issue #142)
+    Dead,
 }
 
 struct Node {
@@ -920,6 +1076,8 @@ struct Node {
     /// --perf-log: start of the current step and end of its wait (virtual µs)
     perf_t0: u64,
     perf_t1: u64,
+    /// The device has left and does not come back (issue #142): its values are not part of the result
+    gone: bool,
 }
 
 struct Sim {
@@ -953,6 +1111,17 @@ struct Sim {
     perf: Option<String>,
     /// Last innovation y - u (before nudging) of each reading
     innov: Vec<f64>,
+    /// For --rejoin (issue #142): what a new device is built from
+    rejoin_ctx: Option<(wasmi::Engine, wasmi::Module, GridGeom)>,
+    /// Leave/rejoin schedule (issue #142) and whether it is used
+    sched: Sched,
+    leave_mode: bool,
+    /// Detection mode: per device and face, the join step announced before the device closed the face itself
+    reopen_at: Vec<[Option<u64>; 4]>,
+    /// Detection mode: what happened, in order (printed in the report)
+    events: Vec<String>,
+    /// --detect pc: whether the PC has announced a device's leave
+    announced: Vec<bool>,
 }
 
 /// 進まないことの検出の猶予 (仮想時刻)。最後の計算の開始と、最後の一時停止・分断の終わりの
@@ -1029,6 +1198,12 @@ impl Sim {
     /// センサのあるノードには測距フレームを渡し、待ち状態に入る
     fn start_step(&mut self, node: usize, step: u64) {
         self.nodes[node].perf_t0 = self.now_us;
+        if self.leave_mode {
+            // issue #142: close the faces the schedule closes at this step, reopen the others
+            let n = &mut self.nodes[node];
+            let b = n.block.clone();
+            n.ifaces = apply_faces_at(&mut n.actor, &b, &self.cfg, &self.sched, node, step);
+        }
         let bundle = self.nodes[node].actor.collect_outbox();
         // (界面ID) → 配送単位。並びは送信メールボックスに出た順のまま
         let mut units: Vec<Msg> = Vec::new();
@@ -1055,7 +1230,13 @@ impl Sim {
             let n = &mut self.nodes[node];
             n.stat_max_unit = n.stat_max_unit.max(m.raw.len());
             n.sent.insert((m.iface, step), m.clone());
-            n.sent.retain(|&(_, s), _| s + 2 > step);
+            // Keep the last copy before a leave (issue #142): the neighbour, or this device, may still be finishing
+            // that step while the other side has gone on with the face closed
+            let keep = |j: usize, s: u64| {
+                let (a, b) = self.iface_nodes[&j];
+                [a, b].iter().any(|&x| self.sched.last_before_away(x, s))
+            };
+            n.sent.retain(|&(j, s), _| s + 2 > step || keep(j, s));
             self.transmit(node, m, false);
         }
         // 測距フレーム (ノード内のセンサからの入力。ネットワークを通らない)
@@ -1208,6 +1389,9 @@ impl Sim {
     }
 
     fn on_deliver(&mut self, node: usize, msg: Msg) {
+        if self.nodes[node].phase == Phase::Dead {
+            return; // issue #142: a failed device receives nothing
+        }
         if let Some(p) = &mut self.perf {
             writeln!(
                 p,
@@ -1217,7 +1401,20 @@ impl Sim {
             .unwrap();
         }
         let Some(k) = self.nodes[node].ifaces.iter().position(|&j| j == msg.iface) else {
-            panic!("ノード{node}に無い界面{}宛のメッセージ", msg.iface);
+            // issue #142: a face closed at this step (its neighbour is away, or has come back at a later step)
+            assert!(
+                self.nodes[node].block.faces.iter().flatten().any(|&(j, _)| j == msg.iface),
+                "ノード{node}に無い界面{}宛のメッセージ",
+                msg.iface
+            );
+            let n = &mut self.nodes[node];
+            if msg.step > n.cur_step || (msg.step == n.cur_step && matches!(n.phase, Phase::Computing)) {
+                n.pending.insert((msg.iface, msg.step), msg);
+            } else if let Some(m) = n.sent.get(&(msg.iface, msg.step)).cloned() {
+                n.stat_replay += 1;
+                self.transmit(node, m, false);
+            }
+            return;
         };
         match self.nodes[node].phase {
             Phase::Waiting { step } if msg.step == step => {
@@ -1260,6 +1457,31 @@ impl Sim {
 
     fn on_wake(&mut self, node: usize) {
         if let Phase::Waiting { step } = self.nodes[node].phase {
+            if !self.cfg.fails.is_empty() && !self.cfg.detect_pc && self.now_us - self.nodes[node].wait_since >= self.cfg.detect_us {
+                // issue #142, detection mode: after detect_us without a neighbour's values for this step, close that
+                // face from this step on (the device cannot tell a failed neighbour from a silent one)
+                let b = self.nodes[node].block.clone();
+                let missing: Vec<usize> = (0..self.nodes[node].ifaces.len()).filter(|&k| !self.nodes[node].got[k]).collect();
+                for &k in missing.iter().rev() {
+                    let j = self.nodes[node].ifaces[k];
+                    let f = (0..4).find(|&f| b.faces[f].is_some_and(|(i, _)| i == j)).unwrap();
+                    let end = self.reopen_at[node][f].take().unwrap_or(u64::MAX);
+                    self.sched.closed[node][f].push((step, end, true));
+                    let n = &mut self.nodes[node];
+                    n.actor.set_face.call(&mut n.actor.store, (f as u32, BC_ZERO_GRAD, 0)).unwrap();
+                    n.ifaces.remove(k);
+                    n.got.remove(k);
+                    n.last_echo_us.remove(k);
+                    self.events.push(format!(
+                        "detect: device {node} closes face {f} from step {step} (waited {} ms)",
+                        (self.now_us - self.nodes[node].wait_since) / 1000
+                    ));
+                }
+                if self.nodes[node].got.iter().all(|&g| g) {
+                    self.begin_compute(node);
+                    return;
+                }
+            }
             if self.now_us - self.nodes[node].last_resend_us >= self.cfg.resend_min_us {
                 let missing: Vec<usize> = (0..self.nodes[node].ifaces.len())
                     .filter(|&k| !self.nodes[node].got[k])
@@ -1277,6 +1499,76 @@ impl Sim {
         }
     }
 
+    /// Detection mode, --detect pc (issue #142): the PC has missed the device's heartbeat for --detect-ms and tells each
+    /// neighbour to go on without it. A neighbour closes the face from the first step for which it does not have the
+    /// device's values: the step it is waiting at (it has already sent its own values of that step), or the next one.
+    fn on_announce(&mut self, dead: usize) {
+        if self.announced[dead] {
+            return; // already announced when the device came back first
+        }
+        self.announced[dead] = true;
+        let b = self.nodes[dead].block.clone();
+        for &(j, p) in b.faces.iter().flatten() {
+            let pf = (0..4).find(|&g| self.nodes[p].block.faces[g].is_some_and(|(_, q)| q == dead)).unwrap();
+            let end = self.reopen_at[p][pf].take().unwrap_or(u64::MAX);
+            let n = &self.nodes[p];
+            let (from, now_waiting) = match n.phase {
+                Phase::Waiting { step } => match n.ifaces.iter().position(|&i| i == j) {
+                    Some(k) if !n.got[k] => (step, true),
+                    _ => (step + 1, false),
+                },
+                Phase::Computing => (n.cur_step + 1, false),
+                Phase::Done | Phase::Dead => continue,
+            };
+            self.sched.closed[p][pf].push((from, end, now_waiting));
+            self.events.push(format!("announce: device {p} closes face {pf} from step {from} (device {dead} gone)"));
+            if now_waiting {
+                let k = self.nodes[p].ifaces.iter().position(|&i| i == j).unwrap();
+                let n = &mut self.nodes[p];
+                n.actor.set_face.call(&mut n.actor.store, (pf as u32, BC_ZERO_GRAD, 0)).unwrap();
+                n.ifaces.remove(k);
+                n.got.remove(k);
+                n.last_echo_us.remove(k);
+                if n.got.iter().all(|&g| g) {
+                    self.begin_compute(p);
+                }
+            }
+        }
+    }
+
+    /// Detection mode: the failed device comes back (issue #142). The join step is announced as the neighbours' latest
+    /// step plus --join-margin (the PC's role in the design record); the device starts there as a new device, and each
+    /// neighbour reopens the face from that step (if it has not closed it yet, it does so when it detects the silence)
+    fn on_return(&mut self, node: usize) {
+        let b = self.nodes[node].block.clone();
+        let latest = b.faces.iter().flatten().map(|&(_, p)| self.nodes[p].cur_step).max().unwrap_or(0);
+        let j = latest + self.cfg.join_margin;
+        if self.cfg.detect_pc && !self.announced[node] {
+            // the device came back before the PC announced its leave: announce it now (it ends at the join step below)
+            self.on_announce(node);
+        }
+        let a = self.sched.away[node].last_mut().expect("return without fail");
+        a.1 = j;
+        self.events.push(format!("return: device {node} at t = {} ms joins at step {j}", self.now_us / 1000));
+        for (f, o) in b.faces.iter().enumerate() {
+            let Some((_, p)) = *o else { continue };
+            let pf = (0..4).find(|&g| self.nodes[p].block.faces[g].is_some_and(|(_, q)| q == node)).unwrap();
+            match self.sched.closed[p][pf].last_mut() {
+                Some(iv) if iv.1 == u64::MAX => iv.1 = j,
+                _ => self.reopen_at[p][pf] = Some(j),
+            }
+            let _ = f;
+        }
+        if j >= self.cfg.steps {
+            self.nodes[node].phase = Phase::Done;
+            self.nodes[node].gone = true;
+            return;
+        }
+        let (engine, module, g) = self.rejoin_ctx.clone().expect("rejoin context");
+        self.nodes[node].actor = rejoin_actor(&engine, &module, &b, &self.cfg, &g, j);
+        self.start_step(node, j);
+    }
+
     fn on_step_done(&mut self, node: usize) {
         if let Some(p) = &mut self.perf {
             let n = &self.nodes[node];
@@ -1287,7 +1579,47 @@ impl Sim {
             )
             .unwrap();
         }
-        let next = self.nodes[node].cur_step + 1;
+        let mut next = self.nodes[node].cur_step + 1;
+        if next < self.cfg.steps && self.cfg.fails.iter().any(|&(n, s)| n == node && s == next) {
+            // issue #142, detection mode: the device fails before step `next`; it sends and answers nothing
+            let n = &mut self.nodes[node];
+            n.pending.clear();
+            n.sent.clear();
+            self.sched.away[node].push((next, u64::MAX));
+            self.events.push(format!("fail: device {node} before step {next} (t = {} ms)", self.now_us / 1000));
+            if self.cfg.detect_pc {
+                let t = self.now_us + self.cfg.detect_us;
+                self.schedule(t, Ev::Announce { node });
+            }
+            match self.cfg.returns.iter().find(|&&(m, _)| m == node).map(|&(_, t)| t) {
+                Some(t) => {
+                    self.nodes[node].phase = Phase::Dead;
+                    let t = t.max(self.now_us);
+                    self.schedule(t, Ev::Return { node });
+                }
+                None => {
+                    self.nodes[node].phase = Phase::Done;
+                    self.nodes[node].gone = true;
+                }
+            }
+            return;
+        }
+        if next < self.cfg.steps && !self.sched.present(node, next) {
+            // issue #142: the device leaves. With --rejoin it comes back as a new device at that step (it then waits
+            // there for its neighbours); without, it stays away and its values are left out of the result
+            match self.cfg.rejoins.iter().find(|&&(n, _)| n == node).map(|&(_, j)| j) {
+                Some(j) if j < self.cfg.steps => {
+                    let (engine, module, g) = self.rejoin_ctx.clone().expect("rejoin context");
+                    let b = self.nodes[node].block.clone();
+                    self.nodes[node].actor = rejoin_actor(&engine, &module, &b, &self.cfg, &g, j);
+                    next = j;
+                }
+                _ => {
+                    self.nodes[node].gone = true;
+                    next = self.cfg.steps;
+                }
+            }
+        }
         if next >= self.cfg.steps {
             // ドレイン不要: プロセス内に居続けるので過去分の replay には常時応答できる
             self.nodes[node].phase = Phase::Done;
@@ -1322,7 +1654,7 @@ impl Sim {
                 self.report_stall();
             }
             let target = match &ev {
-                Ev::Deliver { node, .. } | Ev::Wake { node } | Ev::StepDone { node } => *node,
+                Ev::Deliver { node, .. } | Ev::Wake { node } | Ev::StepDone { node } | Ev::Return { node } | Ev::Announce { node } => *node,
             };
             if let Some(resume) = self.in_pause(target, t) {
                 self.schedule(resume, ev);
@@ -1332,6 +1664,8 @@ impl Sim {
                 Ev::Deliver { node, msg } => self.on_deliver(node, msg),
                 Ev::Wake { node } => self.on_wake(node),
                 Ev::StepDone { node } => self.on_step_done(node),
+                Ev::Return { node } => self.on_return(node),
+                Ev::Announce { node } => self.on_announce(node),
             }
             if self.nodes.iter().all(|n| n.phase == Phase::Done) {
                 break;
@@ -1357,6 +1691,7 @@ impl Sim {
                 }
                 Phase::Computing => format!("computing step {}", n.cur_step),
                 Phase::Done => "done".to_string(),
+                Phase::Dead => "failed (detection mode)".to_string(),
             };
             eprintln!("  node {i}: {state} (sent {} lost {} resend {} replay {})", n.stat_sent, n.stat_lost, n.stat_resend, n.stat_replay);
         }
@@ -1690,6 +2025,89 @@ fn replay_setup_diff(ni: usize, r: &replay::ReplayNode, b: &Block, cfg: &Config,
     out
 }
 
+/// Border id -> the two devices it joins
+fn iface_lookup(blocks: &[Block]) -> HashMap<usize, (usize, usize)> {
+    let mut m = HashMap::new();
+    for (node, b) in blocks.iter().enumerate() {
+        for &(iface, peer) in b.faces.iter().flatten() {
+            m.entry(iface).or_insert((node.min(peer), node.max(peer)));
+        }
+    }
+    m
+}
+
+/// Reference for --leave/--rejoin (issue #142): the same blocks, set up the same way, stepped together over a
+/// perfect network (every message delivered in its step), with the faces of away neighbours closed and rejoining
+/// devices rebuilt at the same steps as in the simulated run. Returns the final field; away devices are NaN.
+fn lockstep_reference(
+    engine: &wasmi::Engine,
+    module: &wasmi::Module,
+    blocks: &[Block],
+    cfg: &Config,
+    g: &GridGeom,
+    ifaces: &HashMap<usize, (usize, usize)>,
+    sched: &Sched,
+) -> Fields {
+    let n = blocks.len();
+    let mut actors: Vec<Option<Actor2d>> = (0..n)
+        .map(|i| {
+            let mut a = Actor2d::load(engine, module);
+            setup_actor(&mut a, &blocks[i], cfg, g, None, &[], None);
+            Some(a)
+        })
+        .collect();
+    for step in 0..cfg.steps {
+        for i in 0..n {
+            if !sched.present(i, step) {
+                actors[i] = None;
+            } else if actors[i].is_none() {
+                actors[i] = Some(rejoin_actor(engine, module, &blocks[i], cfg, g, step));
+            }
+        }
+        let mut inbox: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let Some(a) = actors[i].as_mut() else { continue };
+            // sending: a face closed while waiting at this step still sent this step's values
+            for f in 0..4 {
+                if blocks[i].faces[f].is_some() {
+                    let (kind, param) = face_settings(&blocks[i], cfg)[f];
+                    let k = if sched.open_send(i, f, step) { (kind, param) } else { (BC_ZERO_GRAD, 0) };
+                    a.set_face.call(&mut a.store, (f as u32, k.0, k.1)).unwrap();
+                }
+            }
+            let bundle = a.collect_outbox();
+            apply_faces_at(a, &blocks[i], cfg, sched, i, step);
+            for item in MailboxReader::new(&bundle) {
+                let (hdr, _, raw) = item.expect("outbox format");
+                let (x, y) = ifaces[&(hdr.src as usize)];
+                let peer = if x == i { y } else { x };
+                let pf = (0..4).find(|&f| blocks[peer].faces[f].is_some_and(|(j, _)| j == hdr.src as usize)).unwrap();
+                if !sched.present(peer, step) || !sched.open(peer, pf, step) {
+                    continue; // the receiver has closed this face at this step
+                }
+                let mut unit = Vec::new();
+                push_framed(&mut unit, raw);
+                inbox[peer].push(unit);
+            }
+        }
+        for i in 0..n {
+            let Some(a) = actors[i].as_mut() else { continue };
+            for unit in &inbox[i] {
+                assert_eq!(a.deliver(unit), INBOX_OK, "lockstep reference: inbox rejected (device {i}, step {step})");
+            }
+            assert_eq!(a.step.call(&mut a.store, ()).unwrap(), STEP_OK, "lockstep reference: a border was missing (inconsistent leave/rejoin schedule at step {step})");
+        }
+    }
+    let total = cfg.nx * cfg.ny;
+    let mut f = Fields { phi: vec![f64::NAN; total], d: vec![0.0; total], w: vec![0.0; total] };
+    for i in 0..n {
+        if let Some(a) = actors[i].as_mut() {
+            read_block(a, &blocks[i], cfg.nx, &mut f);
+        }
+    }
+    f
+}
+
 fn main() {
     let mut cfg = parse_args();
     let (px, py) = (cfg.px, cfg.py);
@@ -1700,6 +2118,15 @@ fn main() {
     }
     for &(a, b, _, _) in &cfg.partitions {
         assert!(a < n_nodes && b < n_nodes && a != b, "--partition のノード番号が不正");
+    }
+    // issue #142: at most one leave and one rejoin per device, the rejoin after the leave
+    for &(n, l) in &cfg.leaves {
+        assert!(n < n_nodes && l >= 1, "--leave node@step: node in range, step >= 1");
+        assert_eq!(cfg.leaves.iter().filter(|&&(m, _)| m == n).count(), 1, "one --leave per device");
+    }
+    for &(n, j) in &cfg.rejoins {
+        assert!(cfg.leaves.iter().any(|&(m, l)| m == n && j > l), "--rejoin {n}@{j} needs an earlier --leave of the same device");
+        assert_eq!(cfg.rejoins.iter().filter(|&&(m, _)| m == n).count(), 1, "one --rejoin per device");
     }
 
     let bytes = std::fs::read(&cfg.wasm).expect("wasmの読み込み");
@@ -1716,6 +2143,21 @@ fn main() {
     assert!(!cfg.replay_single || cfg.replay.is_some(), "--replay-single は --replay と使う");
     assert!(!(cfg.replay_single && is_imu), "IMU の融合のアクターの再生では単一ノード解と比べられない (--replay-single を外す)");
     assert!(cfg.extra_cfg.is_empty() || (!is_shape && probe.cfg.is_some()), "--cfg は dyne_cfg を持つ格子型以外のアクター用");
+    for &(n, s) in &cfg.fails {
+        assert!(n < n_nodes && s >= 1, "--fail node@step: node in range, step >= 1");
+        assert_eq!(cfg.fails.iter().filter(|&&(m, _)| m == n).count(), 1, "one --fail per device");
+    }
+    for &(n, _) in &cfg.returns {
+        assert!(cfg.fails.iter().any(|&(m, _)| m == n), "--return needs a --fail of the same device");
+    }
+    assert!(cfg.leaves.is_empty() || cfg.fails.is_empty(), "use either --leave/--rejoin or --fail/--return");
+    let leave_mode = !cfg.leaves.is_empty() || !cfg.fails.is_empty();
+    if leave_mode {
+        // issue #142, first stage: field solvers without sensor input; the shape solver and replay come later
+        assert!(!is_shape && !is_imu && cfg.replay.is_none() && cfg.replay_record.is_none() && cfg.temp_sensors.is_none(),
+            "--leave/--rejoin: so far for the heat and wave solvers without sensors, replay or readings");
+        assert!((cfg.rejoins.is_empty() && cfg.returns.is_empty()) || probe.set_step.is_some(), "--rejoin/--return need a solver with dyne_set_step (heat2d-actor)");
+    }
     if let Some(path) = &cfg.model {
         assert!(!is_shape, "--model は熱拡散のアクター用");
         assert!(
@@ -1866,6 +2308,7 @@ fn main() {
             wait_since: 0,
             perf_t0: 0,
             perf_t1: 0,
+            gone: false,
         });
     }
     let mem_pages = nodes[0].actor.memory_pages;
@@ -1895,6 +2338,12 @@ fn main() {
         innov: vec![f64::NAN; temp.len()],
         temp: temp.clone(),
         perf: cfg.perf_log.as_ref().map(|_| String::new()),
+        rejoin_ctx: if cfg.rejoins.is_empty() && cfg.returns.is_empty() { None } else { Some((engine.clone(), module.clone(), geom)) },
+        sched: Sched::from_cfg(&cfg, &blocks),
+        leave_mode,
+        reopen_at: vec![[None; 4]; n_nodes],
+        events: Vec::new(),
+        announced: vec![false; n_nodes],
     };
     sim.run();
     if let (Some(path), Some(lines)) = (&cfg.perf_log, &sim.perf) {
@@ -1909,13 +2358,23 @@ fn main() {
     }
     let replaying = sim.replay.is_some();
     // 単一ノード解は、再生のときは --replay-single を指定したときだけ解く (実機の再生の確かめは実機とシミュレータの比較)
-    let do_single = !replaying || cfg.replay_single;
+    let do_single = (!replaying || cfg.replay_single) && !leave_mode;
+    // issue #142: with --leave/--rejoin the reference is the same blocks run in lockstep over a perfect network,
+    // applying the same leave and rejoin steps (the single-domain solution no longer applies)
+    let lockstep_f = if !leave_mode {
+        None
+    } else {
+        Some(lockstep_reference(&engine, &module, &blocks, &cfg, &geom, &iface_lookup(&blocks), &sim.sched))
+    };
 
     // 分割解を全域に組み立てる
     let total = cfg.nx * cfg.ny;
     let blank = || Fields { phi: vec![f64::NAN; total], d: vec![0.0; total], w: vec![0.0; total] };
     let mut split_f = blank();
     for n in sim.nodes.iter_mut() {
+        if n.gone {
+            continue; // issue #142: away at the end; its region has no values (NaN), as in the reference
+        }
         let b = n.block.clone();
         read_block(&mut n.actor, &b, cfg.nx, &mut split_f);
     }
@@ -2038,6 +2497,8 @@ fn main() {
         read_block(&mut single, &whole, cfg.nx, &mut single_f);
         single_late = single.count(single.late);
         single_overflow = single.count(single.overflow);
+    } else if let Some(f) = lockstep_f {
+        single_f = f;
     } else {
         // 再生で単一ノード解を解かない: 比較の相手を分割解そのものにして、分割解と単一ノード解の判定を出さない
         assert!(cfg.track_csv.is_none(), "--track-csv は単一ノード解を使う (再生では --replay-single と使う)");
@@ -2057,7 +2518,7 @@ fn main() {
     // 領域が正方形 (nx=ny) のときだけ厳密解になる
     let pi = std::f64::consts::PI;
     let t_end = cfg.steps as f64 * cfg.dt;
-    let analytic_linf = if !is_shape && !is_wave && !is_imu && temp.is_empty() && cfg.init_value.is_none() && cfg.outer_kind == BC_DIRICHLET && cfg.outer_value == 0.0 && cfg.nx == cfg.ny {
+    let analytic_linf = if !leave_mode && !is_shape && !is_wave && !is_imu && temp.is_empty() && cfg.init_value.is_none() && cfg.outer_kind == BC_DIRICHLET && cfg.outer_value == 0.0 && cfg.nx == cfg.ny {
         let h = geom.h;
         let decay = libm::exp(-2.0 * pi * pi * cfg.alpha * t_end);
         let mut e = 0.0f64;
@@ -2354,7 +2815,27 @@ fn main() {
             writeln!(out, "REPLAY PASS: {} node hashes bit-exact ({} nodes)", k, n_nodes).unwrap();
         }
     }
-    if !do_single {
+    if leave_mode {
+        let away: Vec<usize> = (0..n_nodes).filter(|&i| sim.nodes[i].gone).collect();
+        for e in &sim.events {
+            writeln!(out, "{e}").unwrap();
+        }
+        let mut sched_line = Vec::new();
+        for i in 0..n_nodes {
+            for f in 0..4 {
+                for &(a, b, _) in &sim.sched.closed[i][f] {
+                    sched_line.push(format!("{i}/{f}:{a}-{}", if b == u64::MAX { "end".to_string() } else { b.to_string() }));
+                }
+            }
+        }
+        writeln!(out, "schedule: closed faces (device/face:from-to) {}", sched_line.join(" ")).unwrap();
+        writeln!(out, "leave/rejoin: leaves {:?} rejoins {:?} fails {:?}; away at the end: {:?} (their regions are left out)", cfg.leaves, cfg.rejoins, cfg.fails, away).unwrap();
+        if mismatch == 0 {
+            writeln!(out, "PASS (bit-exact): {} points, against the same blocks run in lockstep with the same leave and rejoin steps", total).unwrap();
+        } else {
+            writeln!(out, "FAIL: {} values differ from the lockstep run, max |diff| = {:e}", mismatch, max_diff).unwrap();
+        }
+    } else if !do_single {
         pass = true; // 単一ノード解との比較をしていない (判定は上の REPLAY の行)
     } else if mismatch == 0 && pass {
         writeln!(out, "PASS (bit-exact): {} points", total).unwrap();
