@@ -18,7 +18,8 @@
 #      computes no step on either side (issue #138)
 #   5. determinism: two runs with the same arguments produce identical output
 #   6. firmware host tests, built with the host C compiler: the node id selection of node-esp32, and the
-#      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29)
+#      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29), and
+#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
 #      a one-bit change in an input is detected (needs Python 3.8+, standard library only)
 #   8. 1D baseline: all outputs of the 12 regression scenarios match the stored hashes of the
@@ -234,10 +235,13 @@ host_test() { # name, test source, core source
 if [ -z "$cc_bin" ]; then
   echo "node_id          SKIP (no C compiler)"
   echo "sync             SKIP (no C compiler)"
+  echo "member           SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
   host_test sync node-esp32/host_test/sync_test.c node-esp32/main/dyne_sync_core.c
+  # issue #143: a device leaving and rejoining, the per-face schedule and the PC's leave/join announcements
+  host_test member node-esp32/host_test/member_test.c node-esp32/main/dyne_member_core.c
   rm -rf "$tdir"
 fi
 
