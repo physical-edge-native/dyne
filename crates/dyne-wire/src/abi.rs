@@ -22,6 +22,12 @@
 //!    [`field2d::BC_INTERFACE`] with a border id, or [`field2d::BC_ZERO_GRAD`]);
 //! 3. `dyne_init2d(nx, ny, ix0, iy0, h, alpha, dt)`: the block of `nx × ny` points whose
 //!    first point has global indices `(ix0, iy0)`;
+//!    optionally, right after it, `dyne_set_step(step) -> i32` (added 2026-11-28, issue #142;
+//!    `heat2d-actor` so far): a device that rejoins a running computation as a new device starts
+//!    at its neighbours' step instead of step 0 (0 = done, −1 = not initialised or a step was
+//!    already computed). Faces may also be changed with `dyne_set_face` between steps, e.g. an
+//!    `interface` face closed as `zero_grad` while the neighbour is away; the solver uses a
+//!    face's kind from the next step on;
 //! 4. every step: read the region's current border values from the outbox
 //!    (`dyne_outbox_read`) and deliver them to the neighbours; write the messages received
 //!    from the neighbours into the inbox (`dyne_inbox_write`, returns `INBOX_*`); call
