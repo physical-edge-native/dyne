@@ -12,7 +12,8 @@
 #      side computes a step, so both keep the initial field (issue #138); the per-device solver option --wasm-node,
 #      given the same solver, must stay bit-exact too (issue #197)
 #   4. 2D: several partitions with packet loss / latency / pauses must match bit for bit; a device leaving and
-#      rejoining (--leave/--rejoin, issue #142) must match the same blocks run in lockstep with the same steps;
+#      rejoining (--leave/--rejoin, issue #142) must match the same blocks run in lockstep with the same steps; in the
+#      detection mode (--fail/--return) the schedule a run produces is pinned as well;
 #      a ring of waiting nodes (2x2, heavy loss) finishes within a time limit (issue #26); --steps 0
 #      computes no step on either side (issue #138)
 #   5. determinism: two runs with the same arguments produce identical output
@@ -166,6 +167,21 @@ expect_pass "pause_part" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 
 expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300
 expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
 expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+# Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
+# leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
+# lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
+# leave and join steps are the same on every OS. --detect neighbour shows why the PC decides: a neighbour that only
+# waits for another waiting device looks failed, and the closures cascade (pinned too).
+expect_sched() { # name, expected schedule, command...
+  local name="$1" want="$2"; shift 2
+  local out; out="$("$@" 2>&1 || true)"
+  local got; got="$(printf '%s\n' "$out" | sed -n 's/^schedule: closed faces (device\/face:from-to) //p')"
+  if printf '%s\n' "$out" | grep -q "^PASS (bit-exact)" && [ "$got" = "$want" ]; then printf '%-16s PASS (bit-exact), schedule %s\n' "$name" "$got"
+  else printf '%-16s FAIL (schedule "%s", expected "%s")\n' "$name" "$got" "$want"; printf '%s\n' "$out" | tail -n 5; fail=1; fi
+}
+expect_sched "detect_2x2_loss" "0/1:100-110 3/2:100-110" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --fail 1@100 --return 1@20000 --detect-ms 2000 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
+expect_sched "detect_3x2_loss" "1/0:200-end 1/3:120-130 3/1:120-130 3/2:199-end 5/0:120-130" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --fail 4@120 --return 4@25000 --fail 0@200 --detect-ms 3000 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+expect_sched "detect_cascade" "0/1:100-211 0/3:102-end 2/1:101-end 2/2:101-end 3/0:102-end 3/2:100-211" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --fail 1@100 --return 1@20000 --detect-ms 2000 --detect neighbour
 
 # Issue #26: in a 2x2 partition the four nodes form a ring. Each node could wait at the same step for exactly
 # one neighbour while that neighbour ignored its resends, and the run never finished. Both cases must end
