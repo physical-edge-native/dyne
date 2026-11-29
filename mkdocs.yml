@@ -32,6 +32,27 @@ extra:
     - icon: material/forum
       link: https://github.com/physical-edge-native/dyne/discussions
       name: Questions and ideas (GitHub Discussions)
+plugins:
+  - search
+  # Japanese versions of selected pages (issue #222; pena-meta decisions/2026-11-29-japanese-pages.md). A page
+  # `name.ja.md` next to `name.md` is served under /ja/; pages without a Japanese file fall back to English.
+  # English is canonical: each Japanese page names its base English commit in its front matter (en_base).
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      reconfigure_material: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: ja
+          name: 日本語
+          build: true
+          nav_translations:
+            Getting started: はじめる
+            Quick start: クイックスタート（機材なし）
+            Status and limits: 現状と限界
 hooks:
   - scripts/mkdocs_hooks.py
 nav:
