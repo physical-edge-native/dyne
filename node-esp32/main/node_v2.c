@@ -66,6 +66,17 @@
  *
  * 分割送信は無し (1436バイトを超える配送単位は送らず誤りで停止する)。実機用の縮小版のアクターは
  * 構造上この上限に収まる (docs/2026-11-13-firmware-nodes.md §G10)。
+ *
+ * 2026-11-29 (issue #143): a device leaving and rejoining (docs/design/2026-11-28-leave-and-rejoin.md, continue
+ * mode). The PC (scripts/rejoin_announcer.py) decides and sends ctl commands on dyne/ctl/<id>:
+ *   {"cmd":"leave","iface":j}            the neighbour on interface j is gone: close that face from the first step
+ *                                        without its values (dyne_member_core.c; the same rules as dyne-sim2d)
+ *   {"cmd":"join","iface":j,"step":J}    it comes back: the face is open again from step J (J must be ahead)
+ *   {"cmd":"join","step":J}              this device is the one that comes back: start the configured run at step J
+ *                                        as a new device (dyne_set_step after dyne_init2d)
+ * A closed face is set to zero gradient with dyne_set_face (no re-initialisation). Status messages carry
+ * "left":{"iface","step"}, "joined":{"iface","step"} and "rejoined":{"step"}; a join step already passed is
+ * reported as "err":"join_late" and not applied (the PC must announce a new one to every side).
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -91,6 +102,7 @@
 #include "dyne_sync_core.h" /* 2026-11-15: 同期の受信の判定 (issue #29) */
 #include "dyne_perf_core.h" /* 2026-11-26: 協調して動かしたときの記録 (issue #167) */
 #include "esp_heap_caps.h"  /* 2026-11-26: 記録の領域を PSRAM に取る */
+#include "dyne_member_core.h" /* 2026-11-29: leave and rejoin (issue #143) */
 
 static const char *TAG = "dyne-v2";
 
@@ -136,6 +148,7 @@ static wasm_function_inst_t f_set_face, f_init2d, f_msg_buf, f_msg_cap, f_outbox
     f_step, f_len, f_get, f_cfg, f_dropped, f_rejected, f_missing;
 static wasm_function_inst_t f_imu_push, f_imu_need; /* 2026-11-13: IMU の融合のアクター (任意) */
 static wasm_function_inst_t f_get_aux; /* 2026-11-13: 形のアクター (d・w の読み出し。任意) */
+static wasm_function_inst_t f_set_step; /* 2026-11-29: dyne_set_step (a rejoining device; optional, issue #143) */
 
 static bool alloc_cfg(void);
 
@@ -160,6 +173,7 @@ bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env)
     f_imu_push = wasm_runtime_lookup_function(inst, "dyne_imu_push");
     f_imu_need = wasm_runtime_lookup_function(inst, "dyne_imu_need_until_us");
     f_get_aux = wasm_runtime_lookup_function(inst, "dyne_get_aux");
+    f_set_step = wasm_runtime_lookup_function(inst, "dyne_set_step");
     s_active = f_set_face && f_init2d && f_msg_buf && f_msg_cap && f_step && f_len && f_get;
     if (s_active && !alloc_cfg()) { ESP_LOGE(TAG, "v2 cfg alloc"); s_active = false; }
     if (!s_active) ESP_LOGE(TAG, "mailbox exports incomplete");
@@ -459,6 +473,132 @@ static int64_t s_imu_t0_run, s_imu_late_start_ms;
 static uint64_t st_rf_fed, st_rf_skip, st_rf_rej, st_imu_pushed, st_imu_late, st_imu_early, st_imu_lost,
     st_imu_wait_to;
 
+/* ---- 2026-11-29 (issue #143): leave and rejoin. The MQTT task queues the PC's commands (dyne_v2_on_ctl); the run
+ * loop applies them (member_apply) at safe points: while waiting for a step's values, and after computing a step ---- */
+#define V2_ANN_MAX 8
+typedef struct {
+    bool join;
+    uint32_t iface;
+    uint64_t step;
+} v2ann_t;
+static portMUX_TYPE s_ann_mux = portMUX_INITIALIZER_UNLOCKED;
+static v2ann_t s_ann[V2_ANN_MAX];
+static int s_ann_n;
+static volatile bool s_running;                           /* dyne_v2_run_bsp is in its step loop */
+static volatile uint64_t s_join_self = DYNE_MEMBER_NEVER; /* this device rejoins at this step */
+static dyne_member_face_t s_mem[V2_MAX_IFACES];           /* per link: steps the face is closed */
+static bool s_mem_open[V2_MAX_IFACES];                    /* the kind last given to the actor (true = interface) */
+static int s_mem_face[V2_MAX_IFACES];                     /* per link: face index (W, E, S, N) */
+
+bool dyne_v2_on_ctl(const char *cmd, const cJSON *root)
+{
+    bool join = strcmp(cmd, "join") == 0;
+    if (!join && strcmp(cmd, "leave") != 0) return false;
+    const cJSON *jf = cJSON_GetObjectItem(root, "iface");
+    const cJSON *js = cJSON_GetObjectItem(root, "step");
+    if (join && !cJSON_IsNumber(jf)) {
+        /* this device rejoins: start the configured run at step J */
+        if (!cJSON_IsNumber(js) || js->valuedouble < 1) {
+            dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"join: step missing\"");
+        } else if (s_running) {
+            dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"join: already running\"");
+        } else if (!s_active || !g_cfg.valid) {
+            dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"join: no configuration\"");
+        } else {
+            s_join_self = (uint64_t)js->valuedouble;
+            g_stop_req = false;
+            g_start_req = true;
+        }
+        return true;
+    }
+    if (!cJSON_IsNumber(jf) || (join && (!cJSON_IsNumber(js) || js->valuedouble < 1))) {
+        dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"leave/join: iface or step missing\"");
+        return true;
+    }
+    if (!s_running) return true; /* not in a run: nothing to close or open */
+    bool full = false;
+    portENTER_CRITICAL(&s_ann_mux);
+    if (s_ann_n < V2_ANN_MAX) {
+        s_ann[s_ann_n].join = join;
+        s_ann[s_ann_n].iface = (uint32_t)jf->valuedouble;
+        s_ann[s_ann_n].step = join ? (uint64_t)js->valuedouble : 0;
+        s_ann_n++;
+    } else {
+        full = true;
+    }
+    portEXIT_CRITICAL(&s_ann_mux);
+    if (full) dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"leave/join: queue full\"");
+    return true;
+}
+
+static void v2_set_face(int f, int kind, uint64_t param)
+{
+    wasm_val_t a[3];
+    a[0].kind = WASM_I32; a[0].of.i32 = f;
+    a[1].kind = WASM_I32; a[1].of.i32 = kind;
+    a[2].kind = WASM_I64; a[2].of.i64 = (int64_t)param;
+    wasm_runtime_call_wasm_a(s_env, f_set_face, 0, NULL, 3, a);
+}
+
+/* Faces at the start of step `step`: closed ones get zero gradient, reopened ones the interface again */
+static void member_faces_at(int nl, uint64_t step)
+{
+    for (int i = 0; i < nl; i++) {
+        bool open = dyne_member_open(&s_mem[i], step);
+        if (open == s_mem_open[i]) continue;
+        int f = s_mem_face[i];
+        if (open) v2_set_face(f, F2_BC_INTERFACE, s_c.face_param[f]);
+        else v2_set_face(f, F2_BC_ZERO_GRAD, 0);
+        s_mem_open[i] = open;
+    }
+}
+
+/* Applies the queued commands. waiting: collecting the values of `step`; otherwise `step` has just been computed */
+static void member_apply(v2link_t *links, int nl, uint64_t step, bool waiting)
+{
+    v2ann_t a[V2_ANN_MAX];
+    int n;
+    portENTER_CRITICAL(&s_ann_mux);
+    n = s_ann_n;
+    memcpy(a, s_ann, sizeof(v2ann_t) * (size_t)n);
+    s_ann_n = 0;
+    portEXIT_CRITICAL(&s_ann_mux);
+    char js[192];
+    for (int k = 0; k < n; k++) {
+        int i = -1;
+        for (int m = 0; m < nl; m++) if (links[m].id == a[k].iface) i = m;
+        if (i < 0) {
+            snprintf(js, sizeof(js), "\"err\":\"leave/join: no interface %u\"", (unsigned)a[k].iface);
+            dyne_mqtt_pub_status(DYNE_ST_RUNNING, js);
+            continue;
+        }
+        if (a[k].join) {
+            if (a[k].step <= step) { /* both sides must open at the same step: refuse, the PC announces a new one */
+                snprintf(js, sizeof(js), "\"err\":\"join_late\",\"iface\":%u,\"join_step\":%llu,\"step\":%llu",
+                         (unsigned)a[k].iface, (unsigned long long)a[k].step, (unsigned long long)step);
+                dyne_mqtt_pub_status(DYNE_ST_RUNNING, js);
+                continue;
+            }
+            dyne_member_join(&s_mem[i], a[k].step);
+            snprintf(js, sizeof(js), "\"joined\":{\"iface\":%u,\"step\":%llu}", (unsigned)a[k].iface,
+                     (unsigned long long)a[k].step);
+        } else {
+            bool stop = false;
+            uint64_t from = dyne_member_leave(&s_mem[i], waiting ? DYNE_MEMBER_WAITING : DYNE_MEMBER_COMPUTING, step,
+                                              links[i].got, &stop);
+            if (stop) { /* waiting for that face now: close it at once and stop waiting for it */
+                v2_set_face(s_mem_face[i], F2_BC_ZERO_GRAD, 0);
+                s_mem_open[i] = false;
+                links[i].got = true;
+            }
+            snprintf(js, sizeof(js), "\"left\":{\"iface\":%u,\"step\":%llu}", (unsigned)a[k].iface,
+                     (unsigned long long)from);
+        }
+        dyne_mqtt_pub_status(DYNE_ST_RUNNING, js);
+        ESP_LOGW(TAG, "%s", js);
+    }
+}
+
 static uint32_t crc_update(uint32_t c, const uint8_t *d, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
@@ -627,6 +767,10 @@ static const char *send_step(int sock, v2link_t *links, int nl, uint32_t app, ui
     int64_t now = esp_timer_get_time();
     for (int i = 0; i < nl; i++) {
         v2link_t *l = &links[i];
+        if (!s_mem_open[i]) { /* 2026-11-29 (issue #143): closed face, nothing to send or wait for */
+            l->got = true;
+            continue;
+        }
         if (l->unit_len == 0) return "no message for iface";
         int si = (int)(step & 1);
         dyne_env_hdr_t h = { .sender = (uint32_t)dyne_node_id(), .seq = seq, .iface = l->id, .step = step };
@@ -913,6 +1057,25 @@ void dyne_v2_run_bsp(void)
         links[i].id = s_c.ifaces[i].id;
         links[i].peer = s_c.ifaces[i].peer;
     }
+    /* 2026-11-29 (issue #143): every face open; the face index of each link; the step this run starts at */
+    for (int i = 0; i < nl && i < V2_MAX_IFACES; i++) {
+        dyne_member_face_init(&s_mem[i]);
+        s_mem_open[i] = true;
+        s_mem_face[i] = 0;
+        for (int f = 0; f < 4; f++)
+            if (s_c.face_kind[f] == F2_BC_INTERFACE && (uint32_t)s_c.face_param[f] == links[i].id) s_mem_face[i] = f;
+    }
+    portENTER_CRITICAL(&s_ann_mux);
+    s_ann_n = 0;
+    portEXIT_CRITICAL(&s_ann_mux);
+    uint64_t first = s_join_self == DYNE_MEMBER_NEVER ? 0 : s_join_self;
+    s_join_self = DYNE_MEMBER_NEVER;
+    if (first > 0 && (!f_set_step || s_c.feed_imu)) {
+        dyne_mqtt_pub_status(DYNE_ST_ERR, f_set_step ? "\"err\":\"join: not with an IMU run\""
+                                                     : "\"err\":\"join: the actor has no dyne_set_step\"");
+        free(links); free(rb);
+        return;
+    }
 
     /* アクター初期化 (dyne_cfg → 面の設定 → dyne_init2d。dyne-sim2d と同じ順序) */
     rl_setup_begin(); /* 2026-11-15: 再生の記録 (replay.log のときだけ) */
@@ -981,6 +1144,17 @@ void dyne_v2_run_bsp(void)
         }
     }
     rl_setup_end(true); /* 2026-11-15: dyne/node/<id>/actor_setup (replay.log のときだけ) */
+    if (first > 0) { /* 2026-11-29 (issue #143): this device rejoins as a new device at step `first` */
+        wasm_val_t a[1], r[1];
+        a[0].kind = WASM_I64; a[0].of.i64 = (int64_t)first;
+        if (!wasm_runtime_call_wasm_a(s_env, f_set_step, 1, r, 1, a) || r[0].of.i32 != 0) {
+            dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"dyne_set_step failed\"");
+            free(links); free(rb);
+            return;
+        }
+        snprintf(json, sizeof(json), "\"rejoined\":{\"step\":%llu}", (unsigned long long)first);
+        dyne_mqtt_pub_status(DYNE_ST_RUNNING, json);
+    }
     if (s_c.replay_log && s_c.feed_imu && !s_rl_imu) { /* 実行の間だけ */
         s_rl_imu = malloc(RL_IMU_SZ);
         if (!s_rl_imu) st_rl_skip++; /* 記録できない (PC は imu_fed の数の食い違いでも気づく) */
@@ -1031,9 +1205,11 @@ void dyne_v2_run_bsp(void)
         imu_rd = 0; /* 開始前の標本は捨てる (t0 より前は区間に入らない) */
         { uint64_t lost; dyne_imu_sample_t tmp[1]; while (dyne_imu_take(tmp, 1, &imu_rd, &lost) > 0) { } }
     }
-    for (uint64_t step = 0; step < s_c.steps && !aborted && !fail; step++) {
+    s_running = true; /* 2026-11-29 (issue #143): leave/join commands are queued from now on */
+    for (uint64_t step = first; step < s_c.steps && !aborted && !fail; step++) {
+        member_faces_at(nl, step); /* 2026-11-29 (issue #143) */
         if (s_c.step_period_ms > 0) {
-            int64_t target = pace0 + (int64_t)step * s_c.step_period_ms * 1000;
+            int64_t target = pace0 + (int64_t)(step - first) * s_c.step_period_ms * 1000;
             int64_t now = esp_timer_get_time();
             if (now < target) vTaskDelay(pdMS_TO_TICKS((uint32_t)((target - now) / 1000) + 1));
         }
@@ -1045,7 +1221,7 @@ void dyne_v2_run_bsp(void)
         if (s_c.feed_range) feed_range(app, cap, step, &rf_seq);
         /* 2) 取り置き分の即時消費 */
         for (int i = 0; i < nl && !fail; i++) {
-            if (links[i].pend.valid && links[i].pend.step == step) {
+            if (links[i].pend.valid && links[i].pend.step == step && s_mem_open[i]) {
                 if (deliver(app, cap, links[i].pend.buf, links[i].pend.len) != F2_INBOX_OK) {
                     st_rejected++;
                     fail = "inbox rejected";
@@ -1058,6 +1234,7 @@ void dyne_v2_run_bsp(void)
         int64_t wait0 = esp_timer_get_time();
         uint32_t n_stall = 0; /* 2026-11-15: このステップで出した止まっていることの報告の数 */
         while (!fail) {
+            member_apply(links, nl, step, true); /* 2026-11-29 (issue #143) */
             bool all = true;
             for (int i = 0; i < nl; i++) all &= links[i].got;
             if (all) break;
@@ -1090,11 +1267,14 @@ void dyne_v2_run_bsp(void)
             size_t pn;
             if (dyne_env_decode(rb, (size_t)rn, &h, &pl, &pn) != 0) { st_bad_env++; continue; }
             v2link_t *l = NULL;
-            for (int i = 0; i < nl; i++) if (links[i].id == h.iface) l = &links[i];
+            int li = -1;
+            for (int i = 0; i < nl; i++) if (links[i].id == h.iface) { l = &links[i]; li = i; }
             if (!l) continue;
             if (s_perf.rec)
                 dyne_perf_rx(&s_perf, h.iface, (uint32_t)h.step, dyne_perf_unit_t_us(pl, pn), dyne_time_at_local(now),
                              (uint32_t)pn);
+            /* 2026-11-29 (issue #143): values for a step at which this face is closed are not used */
+            if (li < V2_MAX_IFACES && !dyne_member_open(&s_mem[li], h.step)) continue;
             /* 受信の扱い (dyne_sync_core.h。dyne-sim2d の on_deliver と同じ規則) */
             switch (dyne_sync_classify(step, h.step, l->got, &l->echo, now, V2_RESEND_MIN_US)) {
             case DYNE_SYNC_ACCEPT:
@@ -1150,6 +1330,7 @@ void dyne_v2_run_bsp(void)
         wasm_runtime_call_wasm_a(s_env, f_step, 1, r, 0, NULL);
         if (r[0].of.i32 != F2_STEP_OK) st_missing++;
         if (f_imu_push) publish_fused(step, &fused_epoch); /* 2026-11-13: 区間の境目ごと */
+        member_apply(links, nl, step, false); /* 2026-11-29 (issue #143): announcements between steps */
         int64_t t2 = esp_timer_get_time();
         if (s_perf.rec)
             dyne_perf_step(&s_perf, (uint32_t)step, dyne_time_at_local(t0), dyne_time_at_local(t1), dyne_time_at_local(t2));
@@ -1174,6 +1355,7 @@ void dyne_v2_run_bsp(void)
         }
     }
 
+    s_running = false; /* 2026-11-29 (issue #143) */
     if (!aborted && !fail) {
         /* 終了時ドレイン: 相手の再要求に応答してから締める */
         int64_t drain_end = esp_timer_get_time() + (int64_t)V2_DRAIN_MS * 1000;
