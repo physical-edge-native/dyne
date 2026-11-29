@@ -155,6 +155,8 @@ W1="crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm"
 W2="crates/heat2d-actor/target/wasm32-unknown-unknown/release/heat2d_actor.wasm"
 
 fail=0
+# wave2d-actor's own unit tests (not in the workspace): dyne_set_step keeps the start formula of the first step (issue #142)
+if ! (cd crates/wave2d-actor && cargo test --release --quiet > /dev/null 2>&1); then echo "wave2d-actor unit tests FAIL"; fail=1; fi
 expect_pass() { # name, command...
   local name="$1"; shift
   local line
@@ -180,6 +182,7 @@ expect_pass "pause_part" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 
 expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300
 expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
 expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+expect_pass "leave_wave_2x2" "$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 --steps 300 --leave 2@50 --rejoin 2@150 --loss 0.1 --lat-ms 3
 # Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
 # leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
 # lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
