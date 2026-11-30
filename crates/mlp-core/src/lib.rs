@@ -365,7 +365,10 @@ impl Mlp {
         if !self.ready {
             return EVAL_NO_MODEL;
         }
-        if rows * self.n_in > IO_CAP || rows * self.n_out() > IO_CAP {
+        // Checked: `rows` comes from the host, and on 32-bit targets (wasm32) an unchecked
+        // product can wrap to a small value and pass this test.
+        let fits = |w: usize| rows.checked_mul(w).is_some_and(|n| n <= IO_CAP);
+        if !fits(self.n_in) || !fits(self.n_out()) {
             return EVAL_TOO_MANY;
         }
         for r in 0..rows {

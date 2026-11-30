@@ -242,7 +242,9 @@ impl Trainer {
             return EVAL_NO_MODEL;
         }
         let (n_in, n_out) = (self.n_in(), self.n_out());
-        if rows * n_in > IO_CAP || rows * n_out > IO_CAP {
+        // Checked: `rows` comes from the host; an unchecked product can wrap on wasm32.
+        let fits = |w: usize| rows.checked_mul(w).is_some_and(|n| n <= IO_CAP);
+        if !fits(n_in) || !fits(n_out) {
             return EVAL_TOO_MANY;
         }
         let nl = self.mlp.n_layers();
@@ -268,7 +270,8 @@ impl Trainer {
             return TRAIN_EMPTY;
         }
         let (n_in, n_out) = (self.n_in(), self.n_out());
-        if rows * n_in > DATA_CAP || rows * n_out > DATA_CAP {
+        let fits = |w: usize| rows.checked_mul(w).is_some_and(|n| n <= DATA_CAP);
+        if !fits(n_in) || !fits(n_out) {
             return TRAIN_TOO_MANY;
         }
         if self.x[..rows * n_in].iter().chain(self.t[..rows * n_out].iter()).any(|v| !v.is_finite()) {
@@ -622,6 +625,16 @@ mod tests {
             t.t[k] = libm::sin(core::f64::consts::PI * x);
         }
         assert_eq!(t.train_set(21), TRAIN_OK);
+    }
+
+    /// Row counts from the host whose products with the widths overflow are refused (#230).
+    #[test]
+    fn row_counts_that_overflow_are_refused() {
+        let mut t = fresh(&build(1, &[(1, 4, ACT_TANH), (4, 2, ACT_NONE)], &net_params_n(18), false));
+        for rows in [usize::MAX, usize::MAX / 2 + 1, 1 << 31] {
+            assert_eq!(t.eval_batch(rows), EVAL_TOO_MANY, "rows = {rows}");
+            assert_eq!(t.train_set(rows), TRAIN_TOO_MANY, "rows = {rows}");
+        }
     }
 
     #[test]
