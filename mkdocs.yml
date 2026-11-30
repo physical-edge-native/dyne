@@ -52,6 +52,7 @@ plugins:
           nav_translations:
             Getting started: はじめる
             Quick start: クイックスタート（機材なし）
+            Two ESP32 boards: ESP32 の基板2枚で
             Status and limits: 現状と限界
             How it works: Dyne のしくみ
 hooks:
@@ -60,6 +61,7 @@ nav:
   - Home: index.md
   - Getting started:
       - Quick start: getting-started.md
+      - Two ESP32 boards: getting-started-hardware.md
       - Installation: guide/installation.md
   - How it works: concepts.md
   - Tutorials:
