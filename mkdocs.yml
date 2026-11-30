@@ -53,6 +53,7 @@ plugins:
             Getting started: はじめる
             Quick start: クイックスタート（機材なし）
             Status and limits: 現状と限界
+            How it works: Dyne のしくみ
 hooks:
   - scripts/mkdocs_hooks.py
 nav:
