@@ -31,6 +31,24 @@ torch を使わずに onnx.helper で試験用の MLP を作り、
   F: 正規化の書き方の変種 (5→6→3、f64): Flatten → Reshape([1, -1]、Constant ノード) → Mul (スカラー) →
      Sub ([1, n]) → Add (スカラー) → 定数 - x → Div ([n]) → Gemm。参照計算と全件ビット一致すること
   G: 畳み込めない形が拒否されること (定数 / x、最初の層より後の Sub、2行への Reshape)
+  H: 新しい活性化と出力の切り詰め (issue #201 の手順2。pena-meta decisions/2026-12-01-new-activations-in-dynm.md)。
+     重みは det_values の決定的な値、opset 17、Clip の min・max は定数の入力
+       H_leaky_clip: 4→16→16→2、LeakyRelu (alpha=0.01) → 出力を Clip(-0.5, 0.5)。f64 と f32
+         数学関数を使わないので、同じ演算順の参照計算と**全件ビット一致**し、CRC-32 が固定値と合うこと
+       H_elu_clip:   4→16→16→2、Elu (alpha=1) → 出力を Clip(max=0.75 だけ、片側)。f64 と f32
+         expm1 を使うので、参照計算 (Python の math.expm1 は OS の C ライブラリ) とは 1e-14 以内を合格とし、
+         ビット一致は「CRC-32 の固定値」で、フル版と縮小版、Linux・macOS・Windows (CI) の間で確かめる
+     さらに、alpha の違う Elu・LeakyRelu と網の途中の Clip が拒否されること
+
+H の onnxruntime との許容誤差 (試験の前に決めた値。相対誤差は rel_err と同じ定義):
+  H_leaky_clip f64: 1e-7。ONNX の alpha 属性は float32 なので、onnxruntime は 0.01 を float32 に丸めた
+    0.009999999776… を掛ける (アクターは f64 の 0.01)。差は |z|·2.2e-10 で、|z| は高々 10 程度、次の層で
+    16 項・重み高々 0.25 の和を通るので 10·2.2e-10·16·0.25 ≈ 1e-8。その10倍の余裕を取って 1e-7
+  H_elu_clip f64: 1e-12。onnxruntime の exp(z) - 1 と expm1(z) の差は 1 の近くの丸め数回分 (≈ 4e-16) で、
+    上の float64 の見積もり (モデル E) と同じ 1e-12 に収まる。
+    ただし onnxruntime の CPU 実行には float64 の Elu がない (実行して分かった。2026-12-01)。そこで f64 だけは、
+    ONNX の定義どおり alpha·(exp(z) − 1) を numpy で計算したもの (onnx_elu_def) と比べる。許容誤差は同じ 1e-12
+  f32 の両方: 1e-5 (モデル A・B・D・E の float32 と同じ。理由も同じ)
 
 畳み込んだ網と元の網 (onnxruntime・PyTorch) の許容誤差 (issue #201。試験の前に決めた値):
   正規化を重みに畳み込むと浮動小数点の演算の順と丸めの回数が変わるので、元の網とはビット一致しない。
@@ -158,6 +176,60 @@ D_PINNED_CRC = {
     "f64": (0x345CCE3D, 0x2B2E8227),
     "f32": (0x417984A5, 0x84688770),
 }
+
+
+H_DIMS = [4, 16, 16, 2]
+H_ROWS = 300
+# H の固定値 (issue #201)。.dynm の形式やアクターの演算が変わると合わなくなる。変えるときは理由を PR に書く
+H_PINNED_CRC = {
+    # (モデル, .dynm の種類): (.dynm のバイト列の CRC-32, アクターの出力 (f64 のリトルエンディアン) の CRC-32)
+    # 2026-12-01 に Linux で求めた値。macOS・Windows の CI が同じ値になることで、OS をまたぐビット一致を確かめる
+    ("H_leaky_clip", "f64"): (0x59EE4A8E, 0x04D979BE),
+    ("H_leaky_clip", "f32"): (0x33BDAD8B, 0x5A026554),
+    ("H_elu_clip", "f64"): (0x05F4D036, 0x4C58BEDA),
+    ("H_elu_clip", "f32"): (0x8217050E, 0x2CA66FD0),
+}
+H_TOL = {("H_leaky_clip", "f64"): 1e-7, ("H_elu_clip", "f64"): 1e-12,
+         ("H_leaky_clip", "f32"): 1e-5, ("H_elu_clip", "f32"): 1e-5}
+
+
+def model_new_acts(kind, np_dtype, tp_dtype, act_alpha=None, clip_mid=False):
+    """H のモデル: Gemm(transB=1)+活性化を積み、最後の層の後に Clip。kind は "leaky" か "elu"。
+    act_alpha を与えると、その alpha の属性を付ける (拒否の試験用)。clip_mid なら Clip を網の途中に置く"""
+    dims = H_DIMS
+    act = {"leaky": "LeakyRelu", "elu": "Elu"}[kind]
+    nodes, inits = [], []
+    cur = "x"
+    for k in range(len(dims) - 1):
+        w = np.array(det_values(dims[k] * dims[k + 1], 29 * k + 7, 2.0 / math.sqrt(dims[k])),
+                     dtype=np_dtype).reshape(dims[k + 1], dims[k])
+        b = np.array(det_values(dims[k + 1], 31 * k + 11, 0.3), dtype=np_dtype)
+        inits += [numpy_helper.from_array(w, f"W{k}"), numpy_helper.from_array(b, f"b{k}")]
+        nodes.append(helper.make_node("Gemm", [cur, f"W{k}", f"b{k}"], [f"z{k}"], transB=1))
+        cur = f"z{k}"
+        if k < len(dims) - 2:
+            attrs = {} if act_alpha is None else {"alpha": act_alpha}
+            nodes.append(helper.make_node(act, [cur], [f"h{k}"], **attrs))
+            cur = f"h{k}"
+        if clip_mid and k == 0:
+            inits += [numpy_helper.from_array(np.array(-1.0, dtype=np_dtype), "mlo"),
+                      numpy_helper.from_array(np.array(1.0, dtype=np_dtype), "mhi")]
+            nodes.append(helper.make_node("Clip", [cur, "mlo", "mhi"], ["cm"]))
+            cur = "cm"
+    if kind == "leaky":
+        inits += [numpy_helper.from_array(np.array(-0.5, dtype=np_dtype), "lo"),
+                  numpy_helper.from_array(np.array(0.5, dtype=np_dtype), "hi")]
+        nodes.append(helper.make_node("Clip", [cur, "lo", "hi"], ["y"]))
+    else:
+        inits.append(numpy_helper.from_array(np.array(0.75, dtype=np_dtype), "hi"))
+        nodes.append(helper.make_node("Clip", [cur, "", "hi"], ["y"]))
+    g = helper.make_graph(
+        nodes, f"mlp_{kind}_clip",
+        [helper.make_tensor_value_info("x", tp_dtype, ["N", dims[0]])],
+        [helper.make_tensor_value_info("y", tp_dtype, ["N", dims[-1]])],
+        inits,
+    )
+    return helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
 
 
 def model_unsupported():
@@ -369,8 +441,16 @@ def ref_eval(layers, x, f32w):
                 acc = acc if acc > 0.0 else 0.0
             elif l.act == "Sigmoid":
                 acc = 1.0 / (1.0 + math.exp(-acc))
+            elif l.act == "Elu":
+                acc = acc if acc > 0.0 else math.expm1(acc)
+            elif l.act == "LeakyRelu":
+                acc = acc if acc > 0.0 else 0.01 * acc
             nh.append(acc)
         h = nh
+    clip = layers[-1].clip
+    if clip is not None:
+        lo, hi = clip
+        h = [lo if v < lo else (hi if v > hi else v) for v in h]
     return h
 
 
@@ -418,17 +498,37 @@ class Actor:
         return np.vstack(out)
 
 
-def run_case(name, model, x, dtype, actor, workdir, log):
+def onnx_elu_def(layers, x):
+    """ONNX の定義どおりの計算 (Elu は alpha·(exp(z) − 1)、numpy の行列積)。onnxruntime に float64 の Elu が
+    ないときの、onnxruntime の代わりの比較相手"""
+    h = np.asarray(x, dtype=np.float64)
+    for l in layers:
+        z = h @ l.w.T + l.b
+        if l.act == "Elu":
+            z = np.where(z > 0.0, z, np.exp(z) - 1.0)
+        elif l.act == "LeakyRelu":
+            z = np.where(z > 0.0, z, 0.01 * z)
+        elif l.act != "none":
+            raise ValueError(l.act)
+        h = z
+    if layers[-1].clip is not None:
+        h = np.clip(h, *layers[-1].clip)
+    return h
+
+
+def run_case(name, model, x, dtype, actor, workdir, log, ort_missing=False):
     path = os.path.join(workdir, f"{name}.onnx")
     onnx.save(model, path)
     data, n_in, layers, n_params, f32w = onnx_import.convert(path, dtype)
     with open(os.path.join(workdir, f"{name}_{'f32' if f32w else 'f64'}.dynm"), "wb") as f:
         f.write(data)
-    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    sess = None if ort_missing else ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     in_dt = np.float64 if model.graph.input[0].type.tensor_type.elem_type == TensorProto.DOUBLE else np.float32
-    in_name = sess.get_inputs()[0].name
+    in_name = None if sess is None else sess.get_inputs()[0].name
     d0 = model.graph.input[0].type.tensor_type.shape.dim[0]
-    if d0.HasField("dim_value") and d0.dim_value == 1:
+    if ort_missing:
+        y_ort = onnx_elu_def(layers, x)
+    elif d0.HasField("dim_value") and d0.dim_value == 1:
         # 入力の形が [1, n] に固定されたモデル (PyTorch の書き出しの既定) は1行ずつ流す
         y_ort = np.vstack([sess.run(None, {in_name: x[i:i + 1].astype(in_dt)})[0] for i in range(len(x))])
     else:
@@ -445,7 +545,7 @@ def run_case(name, model, x, dtype, actor, workdir, log):
     d_ref = float(np.max(np.abs(y_wasm - y_ref)))
     n_bit = int(np.sum(y_wasm.view(np.uint64) == y_ref.view(np.uint64)))
     log(f"[{name} / .dynm {'f32' if f32w else 'f64'}] パラメータ {n_params}、{len(data)} バイト、入力 {len(x)} 組")
-    log(f"    onnxruntime との最大絶対誤差      {d_ort:.3e}")
+    log(f"    {'ONNX の定義 (numpy)' if ort_missing else 'onnxruntime'} との最大絶対誤差      {d_ort:.3e}")
     log(f"    同じ演算順の参照計算との最大誤差  {d_ref:.3e}  (ビット一致 {n_bit}/{y_wasm.size})")
     if layers[0].folded:
         log(f"    入力の正規化 {' → '.join(layers[0].folded)} を最初の層に畳み込み。"
@@ -480,6 +580,7 @@ def main():
     xE = e_inputs(E_DIMS, E_ROWS)
     mF = model_norm_variants()
     xF = np.random.default_rng(4).uniform(-3, 3, (200, 5))
+    xH = np.array(det_values(H_ROWS * H_DIMS[0], 23, 3.0), dtype=np.float64).reshape(H_ROWS, H_DIMS[0])
 
     for label, wpath in (("フル版", a.wasm), ("縮小版", a.wasm_small)):
         if not os.path.exists(wpath):
@@ -531,6 +632,30 @@ def main():
                 f"(固定値 {'と一致' if match else 'と不一致: ' + str(tuple(f'{c:08x}' if c is not None else None for c in pinned))})  "
                 f"元の網との相対誤差 {rel:.3e} (許容 {tol:g})")
             ok &= nb == y5.size and re_ == 0.0 and rel <= tol and match
+        # H: 新しい活性化と出力の切り詰め (issue #201 の手順2)
+        for hname, hkind in (("H_leaky_clip", "leaky"), ("H_elu_clip", "elu")):
+            for dyn_kind, np_dt, tp_dt in (("f64", np.float64, TensorProto.DOUBLE), ("f32", np.float32, TensorProto.FLOAT)):
+                mdl = model_new_acts(hkind, np_dt, tp_dt)
+                no_ort = hkind == "elu" and dyn_kind == "f64"  # onnxruntime に float64 の Elu がない
+                dh, rh, yh, nb, dyn, y_ort = run_case(hname, mdl, xH, dyn_kind, actor, workdir, log, ort_missing=no_ort)
+                crc_file = zlib.crc32(dyn) & 0xFFFFFFFF
+                crc_out = zlib.crc32(np.ascontiguousarray(yh, dtype="<f8").tobytes()) & 0xFFFFFFFF
+                pinned = H_PINNED_CRC[(hname, dyn_kind)]
+                match = (crc_file, crc_out) == pinned
+                tol = H_TOL[(hname, dyn_kind)]
+                rel = rel_err(yh, y_ort)
+                clipped = int(np.sum((yh == 0.5) | (yh == -0.5) | (yh == 0.75)))
+                bit_note = "はい" if nb == yh.size else ("いいえ (expm1 の参照は OS の C ライブラリなので求めない)" if hkind == "elu" else "いいえ")
+                log(f"    全件ビット一致: {bit_note}  "
+                    f"CRC-32 .dynm {crc_file:08x} 出力 {crc_out:08x}  "
+                    f"(固定値 {'と一致' if match else 'と不一致: ' + str(tuple(f'{c:08x}' if c is not None else None for c in pinned))})  "
+                    f"onnxruntime との相対誤差 {rel:.3e} (許容 {tol:g})  切り詰めた出力 {clipped}/{yh.size}")
+                if hkind == "leaky":
+                    ok &= nb == yh.size and rh == 0.0
+                else:
+                    ok &= rh < 1e-14
+                ok &= rel <= tol and match and clipped > 0
+                yd.append(yh.ravel())
         # F: 正規化の書き方の変種。参照計算と全件ビット一致、元の網との相対誤差 1e-12 以内
         df, rf, y6, nb, _, y_ort = run_case("F_norm_variants", mF, xF, "f64", actor, workdir, log)
         log(f"    全件ビット一致: {'はい' if nb == y6.size else 'いいえ'}  "
@@ -576,6 +701,19 @@ def main():
             ok = False
         except onnx_import.ImportError_ as e:
             log(f"[G_{kind}] 期待どおり拒否: {e}")
+
+    # H: alpha の違う Elu・LeakyRelu、網の途中の Clip の拒否 (issue #201)
+    for label, mdl in (("elu_alpha_0.5", model_new_acts("elu", np.float64, TensorProto.DOUBLE, act_alpha=0.5)),
+                       ("leaky_alpha_0.2", model_new_acts("leaky", np.float64, TensorProto.DOUBLE, act_alpha=0.2)),
+                       ("clip_mid", model_new_acts("leaky", np.float64, TensorProto.DOUBLE, clip_mid=True))):
+        path = os.path.join(workdir, f"H_reject_{label}.onnx")
+        onnx.save(mdl, path)
+        try:
+            onnx_import.convert(path)
+            log(f"[H_reject_{label}] 変換されてしまった (不合格)")
+            ok = False
+        except onnx_import.ImportError_ as e:
+            log(f"[H_reject_{label}] 期待どおり拒否: {e}")
 
     # E を PyTorch で実際に書き出したもの (torch があるときだけ。CI にはないので飛ばす)
     for name, (mdl, kind, tol) in e_models.items():
