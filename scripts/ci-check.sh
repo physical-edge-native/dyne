@@ -19,8 +19,9 @@
 #   5. determinism: two runs with the same arguments produce identical output
 #   6. firmware host tests, built with the host C compiler: the node id selection of node-esp32, and the
 #      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29),
-#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), and the
-#      cooperative-run log kept on the devices (records, JSON, batches; issue #167)
+#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), the
+#      cooperative-run log kept on the devices (records, JSON, batches; issue #167), and the C decoder
+#      of wire format v2: golden bytes and malformed input (issue #230)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
 #      a one-bit change in an input is detected (needs Python 3.8+, standard library only)
 #   8. 1D baseline: all outputs of the 12 regression scenarios match the stored hashes of the
@@ -266,6 +267,8 @@ if [ -z "$cc_bin" ]; then
   echo "sync             SKIP (no C compiler)"
   echo "member           SKIP (no C compiler)"
   echo "perf             SKIP (no C compiler)"
+  echo "wire2            SKIP (no C compiler)"
+  echo "wire2_malformed  SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -275,6 +278,9 @@ else
   host_test perf node-esp32/host_test/perf_test.c node-esp32/main/dyne_perf_core.c
   # the device log's batches, put back together on the PC side in step 24 (issue #167)
   "$tdir/perf_test${EXE}" --emit > target/ci-perf-mqtt.jsonl || fail=1
+  # issue #230: the firmware's C decoder of wire format v2 (golden bytes, and malformed input)
+  host_test wire2 node-esp32/host_test/wire2_selftest.c node-esp32/main/dyne_wire2.c
+  host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
   rm -rf "$tdir"
 fi
 
