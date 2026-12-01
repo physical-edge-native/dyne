@@ -12,6 +12,17 @@ the assignment of regions to devices is currently written by hand in the configu
 
 ![The twin of a real room computed by six devices, one region (3 × 2) each, shown in the dashboard](img/twin.jpg)
 
+Two words recur on the following pages:
+
+- an **interface** is the border between two neighbouring regions, where their devices exchange values;
+- the **boundary** is the edge of the whole region the devices currently compute. Boundary conditions close the
+  computation there. It is not the same as a wall: a wall or a piece of furniture inside a computed region is part
+  of the computed field, and when devices leave, the edges of the hole they leave become boundary too.
+
+![Two views of the room of the room tutorial. (a) Every region is computed: the boundary follows the room's outline, and the distance sensors' fields of view cover the room. (b) The devices of four regions in the middle have left: the boundary also runs around the hole, away from any wall.](img/boundary.png)
+
+The figure uses the room of the [room tutorial](guide/tutorial-room.md); `scripts/boundary_figure.py` draws it.
+
 ## 2. Each step, neighbours exchange only border values
 
 At every time step a device needs, from each neighbour, the values on their shared border **from the previous step**.
