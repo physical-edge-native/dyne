@@ -147,6 +147,11 @@
 #  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
 #      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
 #      and the final coverage equal pinned values (needs numpy).
+#  31. host compile check of the bench firmware (bench-c5/main/bench.c, issue #156): the host C compiler with
+#      -fsyntax-only against the stub ESP-IDF and WAMR headers in scripts/fw-stubs/, with ESP-IDF's error flags
+#      (-Werror=all, unused code only warned), for the Kconfig defaults, AOT on, and the optional parts off. Catches
+#      errors such as a function used before it is defined; it does not replace idf.py build. Skipped when no C
+#      compiler is found (required on Linux in CI) and on Windows.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -771,6 +776,28 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
 else
   echo "room-complete    SKIP (numpy not installed)"
+fi
+
+echo "== [31] host compile check of the bench firmware with stub headers (issue #156) =="
+HCC=""
+for c in cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then HCC="$c"; break; fi; done
+if [ -n "$EXE" ]; then
+  echo "fw-compile       SKIP (Windows: checked on Linux and macOS)"
+elif [ -n "$HCC" ]; then
+  FW_FLAGS="-std=gnu11 -fsyntax-only -Wall -Wextra -Werror=all -Wno-error=unused-function -Wno-error=unused-variable
+    -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -Wno-error=unused-const-variable -Wno-unused-parameter -Wno-sign-compare"
+  fw_ok=1
+  for v in "" "-DCONFIG_BENCH_USE_AOT=1" "-DCONFIG_BENCH_RUN_LEGACY=0 -DCONFIG_BENCH_RUN_ERG=0"; do
+    # shellcheck disable=SC2086
+    if ! "$HCC" $FW_FLAGS -Iscripts/fw-stubs $v bench-c5/main/bench.c > target/ci-fw-compile.log 2>&1; then
+      cat target/ci-fw-compile.log; echo "fw-compile       FAIL ($HCC, options: ${v:-defaults})"; fw_ok=0; fail=1
+    fi
+  done
+  [ "$fw_ok" = "1" ] && echo "fw-compile       PASS ($HCC; bench-c5 bench.c, 3 option sets)"
+elif [ "${CI:-}" = "true" ] && [ "$(uname -s)" = "Linux" ]; then
+  echo "fw-compile       FAIL (no C compiler)"; fail=1
+else
+  echo "fw-compile       SKIP (no C compiler)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
