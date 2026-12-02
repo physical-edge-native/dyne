@@ -141,6 +141,9 @@
 #  29. central load against the number of devices (scripts/central_load.py, issue #246): for N = 4 and 16 devices
 #      of the 2D heat solver in dyne-sim2d, the per-device neighbour traffic and the PC's monitoring traffic of PENA's
 #      form, and the PC's traffic of the central form, equal pinned values (wall times are not checked).
+#  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
+#      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
+#      and the final coverage equal pinned values (needs numpy).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -737,6 +740,19 @@ if [ -n "$PY" ] && [ -f "$HEAT2D" ]; then
   fi
 else
   echo "central-load     SKIP (no Python, or the heat2d actor was not built)"
+fi
+
+echo "== [30] time until the hardware room shape is complete, 2026-11-21 shape exports (issue #161) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if ! "$PY" scripts/room_shape_completion.py --check --quiet > target/ci-room-complete.log 2>&1; then
+    cat target/ci-room-complete.log; echo "room-complete    FAIL"; fail=1
+  else
+    echo "room-complete    PASS (67 exports, complete export and time pinned)"
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
+else
+  echo "room-complete    SKIP (numpy not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
