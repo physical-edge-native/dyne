@@ -148,3 +148,4 @@ site/
 # 文書のサイトの生成物: docs/en/ と docs/demo/tutorial/ からビルドのたびに写す(scripts/mkdocs_hooks.py、Issue #124)
 docs-site/guide/
 docs-site/demo/
+imu_fusion_out/
