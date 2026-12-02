@@ -147,6 +147,10 @@
 #  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
 #      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
 #      and the final coverage equal pinned values (needs numpy).
+#  32. layouts for the nodes' small wave2d actor (scripts/wave2d_cluster.py check-layout, issue #83): 2x2, 4x2 and 4x4
+#      fit; 1x1, 2x1 and 3x1 are refused with exit code 2 and a message naming the 48-point limit; the limits in the
+#      script equal SIDE_MAX and PAD_MAX of the small build in crates/wave2d-actor/src/lib.rs. Standard library only.
+#      Step 31 is in pull request #254.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -771,6 +775,46 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
 else
   echo "room-complete    SKIP (numpy not installed)"
+fi
+
+echo "== [32] layouts for the nodes' small wave2d actor: blocks of at most 48 points per side (issue #83) =="
+if [ -n "$PY" ]; then
+  lay_ok=1
+  for l in 2x2 4x2 4x4; do
+    if ! "$PY" scripts/wave2d_cluster.py check-layout --layout "$l" > target/ci-layout.log 2>&1; then
+      cat target/ci-layout.log; echo "wave2d-layout    FAIL ($l should fit)"; lay_ok=0
+    fi
+  done
+  for l in 1x1 2x1 3x1; do
+    set +e
+    "$PY" scripts/wave2d_cluster.py check-layout --layout "$l" > target/ci-layout.log 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 2 ] || ! grep -q "at most 48 points per side" target/ci-layout.log; then
+      cat target/ci-layout.log; echo "wave2d-layout    FAIL ($l should be refused with exit code 2, got $rc)"; lay_ok=0
+    fi
+  done
+  if ! "$PY" - <<'PYEOF'
+import re, sys
+sys.path.insert(0, "scripts")
+import wave2d_cluster as w
+src = open("crates/wave2d-actor/src/lib.rs", encoding="utf-8").read()
+small = dict(re.findall(r'#\[cfg\(feature = "small"\)\]\s*const (SIDE_MAX|PAD_MAX): usize = ([0-9 *_]+);', src))
+got = {k: eval(v.replace("_", "")) for k, v in small.items()}
+want = {"SIDE_MAX": w.SMALL_SIDE_MAX, "PAD_MAX": w.SMALL_PAD_MAX}
+if got != want:
+    sys.exit(f"small actor limits {got} differ from scripts/wave2d_cluster.py {want}")
+PYEOF
+  then
+    echo "wave2d-layout    FAIL (limits differ from the actor)"; lay_ok=0
+  fi
+  if [ "$lay_ok" = "1" ]; then
+    echo "wave2d-layout    PASS (2x2, 4x2, 4x4 fit; 1x1, 2x1, 3x1 refused; limits equal the small actor's)"
+  else
+    fail=1
+  fi
+else
+  echo "wave2d-layout    SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
