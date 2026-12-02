@@ -68,7 +68,8 @@ class Observer:
         self.cl = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"dyne-wave2d-{os.getpid()}")
         self.cl.on_message = self._on_msg
         self.cl.on_connect = lambda c, u, f, rc, p=None: c.subscribe(
-            [("dyne/node/+/status", 1), ("dyne/cfg/+/ack", 1), ("dyne/node/+/field2d", 0), ("dyne/node/+/rt", 0)])
+            [("dyne/node/+/status", 1), ("dyne/cfg/+/ack", 1), ("dyne/node/+/field2d", 0), ("dyne/node/+/rt", 0),
+             ("dyne/node/+/perf", 1)])
         self.cl.connect(broker, port, 60)
         self.cl.loop_start()
 
@@ -228,6 +229,18 @@ def cmd_run(args, mqtt):
         with open(os.path.join(run_dir, "events.jsonl"), "w", encoding="utf-8") as f:
             for t, topic, d in ev:
                 f.write(json.dumps({"t": round(t, 3), "topic": topic, "msg": d}) + "\n")
+        perf = [(t, topic, d) for t, topic, d in ev if topic.endswith("/perf")]
+        if perf:
+            # the same line format as scripts/hw_replay.py record, read by scripts/coop_perf.py --from-mqtt (issue #167)
+            path = os.path.join(run_dir, "perf_mqtt.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                for t, topic, d in perf:
+                    f.write(json.dumps({"t": round(t, 3), "topic": topic, "payload": d}) + "\n")
+            print(f"perf log: {len(perf)} batches -> {path}\n"
+                  f"  analyse: python scripts/coop_perf.py --from-mqtt {path}")
+        elif args.perf_cap > 0:
+            print("WARNING: --perf-cap was given but no dyne/node/<idx>/perf batch arrived (old firmware, or the run "
+                  "ended before the batches were sent)")
         obs.close()
 
 
@@ -291,6 +304,10 @@ def _run(args, obs, px, py, ids, exp, run_dir):
     mode = {"field_every": args.field_every, "rt_every": args.rt_every, "stall_ms": args.stall_ms}
     if args.test_drop > 0:
         mode["test_drop"] = args.test_drop
+    if args.perf_cap > 0:  # cooperative-run log kept on the devices, published after the run (issue #167)
+        mode["perf_cap"] = args.perf_cap
+        mode["perf_batch"] = args.perf_batch
+        mode["perf_pace_ms"] = args.perf_pace_ms
     payloads = {}
     for i, nid in enumerate(ids):
         b = wx.blocks(px, py)[i]
@@ -503,6 +520,11 @@ def main():
     p.add_argument("--nodes", required=True, help="node ids in block order (index = by*px + bx)")
     p.add_argument("--test-drop", type=float, default=0.0, help="mode.test_drop: drop this share of received datagrams")
     p.add_argument("--stall-ms", type=int, default=10000, help="mode.stall_ms: report a step that waits this long")
+    p.add_argument("--perf-cap", type=int, default=0,
+                   help="mode.perf_cap: keep up to this many cooperative-run records per device and publish them after "
+                        "the run (0 = off; issue #167). Saved as perf_mqtt.jsonl in the run's record directory")
+    p.add_argument("--perf-batch", type=int, default=20, help="mode.perf_batch: records per MQTT message")
+    p.add_argument("--perf-pace-ms", type=int, default=1000, help="mode.perf_pace_ms: interval between the messages")
     p.add_argument("--field-every", type=int, default=100)
     p.add_argument("--rt-every", type=int, default=100)
     p.add_argument("--actor-name", default="wave2d_actor_small", help="expected actor name ('' = do not check)")
