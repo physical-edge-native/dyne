@@ -237,23 +237,54 @@ static void bench_mlp(const char *model, const uint8_t *dynm, size_t dlen,
     int64_t t_batch = esp_timer_get_time() - t0;
     uint32_t crc2 = crc32_bytes(out, (size_t)8 * rows * n_out); /* 入力が同じなので crc と同じはず */
 
-    /* 速度 2: 1組ずつの呼び出し (ホストから毎回呼ぶ実運用に近い形) */
+    /* 速度 2: 1組ずつの呼び出し (ホストから毎回呼ぶ実運用に近い形)。2026-12-02 (issue #156): 1回ごとの時間も取り、
+     * 中央値・95% 点・最大を出す (各回の前後で時計を読む手間 (約 1 µs) が平均にも入る)。領域が取れなければ -1 */
     int calls = CONFIG_BENCH_MLP_SINGLE_CALLS;
+    int64_t *dts = malloc(sizeof(int64_t) * (size_t)calls);
     t0 = esp_timer_get_time();
-    for (int k = 0; k < calls; k++) call_i(&a, f_eval, 1, n_in);
+    for (int k = 0; k < calls; k++) {
+        int64_t c0 = esp_timer_get_time();
+        call_i(&a, f_eval, 1, n_in);
+        if (dts) dts[k] = esp_timer_get_time() - c0;
+    }
     int64_t t_single = esp_timer_get_time() - t0;
+    int64_t s_med = -1, s_p95 = -1, s_max = -1;
+    if (dts) {
+        qsort(dts, (size_t)calls, sizeof(int64_t), cmp_i64);
+        s_med = pct_us(dts, calls, 50);
+        s_p95 = pct_us(dts, calls, 95);
+        s_max = pct_us(dts, calls, 100);
+        free(dts);
+    }
 
     /* 積和の回数 (全結合層の 入力×出力 の和) = パラメータ数 − バイアス数 の目安として報告 */
     wasm_memory_inst_t mem = wasm_runtime_get_default_memory(a.inst);
     printf("#BENCH bench=mlp mode=%s model=%s n_in=%d n_out=%d params=%d rows=%d dynm_bytes=%u "
            "load_rc=%d model_load_us=%" PRId64 " us_per_inf_batch=%.3f us_per_inf_single=%.3f "
+           "single_med_us=%" PRId64 " single_p95_us=%" PRId64 " single_max_us=%" PRId64 " "
            "batch_reps=%d single_calls=%d pages=%u heap_used=%u crc=0x%08" PRIX32 " crc_repeat=0x%08" PRIX32
            " y0=%.17g\n",
            s_mode, model, n_in, n_out, np, rows, (unsigned)dlen, (int)rc, t_load,
-           (double)t_batch / ((double)reps * rows), (double)t_single / (double)calls, reps, calls,
+           (double)t_batch / ((double)reps * rows), (double)t_single / (double)calls, s_med, s_p95, s_max, reps, calls,
            mem ? (unsigned)wasm_memory_get_cur_page_count(mem) : 0u,
            (unsigned)(h_before - free_int()), crc, crc2, y0);
     actor_down(&a);
+}
+
+/* 2026-12-02 (issue #156): distribution of the single-call times. Sorts v in place; nearest-rank percentile p/100
+ * (p = 50 median, 95, 100 maximum). -1 when there are no values. */
+static int cmp_i64(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+static int64_t pct_us(int64_t *v, int n, int p)
+{
+    if (n <= 0) return -1;
+    int k = (n * p + 99) / 100; /* nearest rank: ceil(n·p/100), 1-based */
+    if (k < 1) k = 1;
+    if (k > n) k = n;
+    return v[k - 1];
 }
 
 /* ---- (b) heat1d small ---- */
