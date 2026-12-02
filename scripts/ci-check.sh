@@ -133,6 +133,10 @@
 #      aside). If the mujoco package is installed, scripts/mjcf_room_check.py loads both rooms (geom count, static boxes
 #      on the floor, spawn points outside every box, a dropped ball rests on the floor); skipped with a note when it is
 #      missing, required when REQUIRE_MUJOCO=1 (CI).
+#  27. IMU fusion run on the devices (scripts/imu_fusion_run.py selftest, issue #194): the 7-device chain's
+#      configurations on fixed values, and the documented hw_replay.py check command on a simulated record whose
+#      actor_setup has the firmware's form of those configurations (ALL PASS, no setup difference). Step 26 is in
+#      pull request #238.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -697,6 +701,17 @@ elif [ "$mj_ok" -eq 1 ] && [ "${REQUIRE_MUJOCO:-0}" = "1" ]; then
   echo "mjcf-mujoco      FAIL (the mujoco package is required here: pip install mujoco)"; fail=1
 elif [ "$mj_ok" -eq 1 ]; then
   echo "mjcf-mujoco      SKIP (the mujoco Python package is not installed; pip install mujoco to load the rooms in MuJoCo)"
+fi
+
+echo "== [27] IMU fusion run on the devices: configurations and the replay check command (issue #194) =="
+WI="crates/imu-fusion-actor/target/wasm32-unknown-unknown/release/imu_fusion_actor.wasm"
+if [ -n "$PY" ] && [ -f "$WI" ]; then
+  if ! "$PY" scripts/imu_fusion_run.py selftest --sim "target/release/dyne-sim2d${EXE}" --wasm "$WI" \
+       --work target/ci-imu-fusion-run; then
+    echo "imu-fusion-run   FAIL"; fail=1
+  fi
+else
+  echo "imu-fusion-run   SKIP (no Python, or the fusion solver was not built in step 7)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

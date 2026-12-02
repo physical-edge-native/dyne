@@ -108,6 +108,30 @@ class Observer:
 
 # ---------------------------------------------------------------- exchange wait (issue #42)
 
+def build_mode(args):
+    """The "mode" object of each node's configuration. mode.perf_cap (> 0) turns on the cooperative-run log of the
+    firmware (issue #167, docs/design/2026-11-26-coop-perf-log.md): each node keeps up to perf_cap records of sent
+    and received border messages and steps, and publishes them on dyne/node/<idx>/perf in batches of perf_batch every
+    perf_pace_ms. perf_batch and perf_pace_ms are sent only when given (the firmware's defaults are 20 and 1000)."""
+    mode = {"field_every": args.field_every, "rt_every": args.rt_every, "stall_ms": args.stall_ms}
+    if args.test_drop > 0:
+        mode["test_drop"] = args.test_drop
+    cap = getattr(args, "perf_cap", 0) or 0
+    if cap < 0:
+        raise SystemExit("--perf-cap must be >= 0")
+    if cap > 0:
+        mode["perf_cap"] = cap
+        if getattr(args, "perf_batch", None) is not None:
+            if args.perf_batch < 1:
+                raise SystemExit("--perf-batch must be >= 1")
+            mode["perf_batch"] = args.perf_batch
+        if getattr(args, "perf_pace_ms", None) is not None:
+            if args.perf_pace_ms < 0:
+                raise SystemExit("--perf-pace-ms must be >= 0")
+            mode["perf_pace_ms"] = args.perf_pace_ms
+    return mode
+
+
 def wait_summary(waits):
     """Per-step exchange wait of one node: step time minus compute time [ms], one value per rt report.
 
@@ -301,13 +325,7 @@ def _run(args, obs, px, py, ids, exp, run_dir):
     # ---- 3. inject
     gen = int(time.time())
     peers = {i: f"{cache[nid]['ip']}:{cache[nid]['port']}" for i, nid in enumerate(ids)}
-    mode = {"field_every": args.field_every, "rt_every": args.rt_every, "stall_ms": args.stall_ms}
-    if args.test_drop > 0:
-        mode["test_drop"] = args.test_drop
-    if args.perf_cap > 0:  # cooperative-run log kept on the devices, published after the run (issue #167)
-        mode["perf_cap"] = args.perf_cap
-        mode["perf_batch"] = args.perf_batch
-        mode["perf_pace_ms"] = args.perf_pace_ms
+    mode = build_mode(args)
     payloads = {}
     for i, nid in enumerate(ids):
         b = wx.blocks(px, py)[i]
@@ -521,10 +539,11 @@ def main():
     p.add_argument("--test-drop", type=float, default=0.0, help="mode.test_drop: drop this share of received datagrams")
     p.add_argument("--stall-ms", type=int, default=10000, help="mode.stall_ms: report a step that waits this long")
     p.add_argument("--perf-cap", type=int, default=0,
-                   help="mode.perf_cap: keep up to this many cooperative-run records per device and publish them after "
-                        "the run (0 = off; issue #167). Saved as perf_mqtt.jsonl in the run's record directory")
-    p.add_argument("--perf-batch", type=int, default=20, help="mode.perf_batch: records per MQTT message")
-    p.add_argument("--perf-pace-ms", type=int, default=1000, help="mode.perf_pace_ms: interval between the messages")
+                   help="mode.perf_cap: records of the cooperative-run log per node (0 = off; issue #167, needs the "
+                        "firmware of PR #169); the batches are saved as perf_mqtt.jsonl in the run's record "
+                        "directory, for scripts/coop_perf.py --from-mqtt")
+    p.add_argument("--perf-batch", type=int, default=None, help="mode.perf_batch: records per perf message (firmware default 20)")
+    p.add_argument("--perf-pace-ms", type=int, default=None, help="mode.perf_pace_ms: gap between perf messages (firmware default 1000)")
     p.add_argument("--field-every", type=int, default=100)
     p.add_argument("--rt-every", type=int, default=100)
     p.add_argument("--actor-name", default="wave2d_actor_small", help="expected actor name ('' = do not check)")
