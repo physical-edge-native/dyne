@@ -136,6 +136,8 @@
 #  27. IMU fusion run on the devices (scripts/imu_fusion_run.py selftest, issue #194): the 7-device chain's
 #      configurations on fixed values, and the documented hw_replay.py check command on a simulated record whose
 #      actor_setup has the firmware's form of those configurations (ALL PASS, no setup difference).
+#  28. noise of the fused angular rate against the number of devices (scripts/imu_noise_vs_devices.py, issue #240):
+#      from the 2026-11-21 record, the mean noise of all sets of 1-7 devices equals pinned values (needs numpy).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -707,6 +709,19 @@ if [ -n "$PY" ] && [ -f "$WI" ]; then
   fi
 else
   echo "imu-fusion-run   SKIP (no Python, or the fusion solver was not built in step 7)"
+fi
+
+echo "== [28] noise of the fused angular rate against the number of devices, 2026-11-21 record (issue #240) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if ! "$PY" scripts/imu_noise_vs_devices.py --check > target/ci-imu-noise.log 2>&1; then
+    cat target/ci-imu-noise.log; echo "imu-noise-vs-n   FAIL"; fail=1
+  else
+    echo "imu-noise-vs-n   PASS (127 sets of 1-7 devices, pinned means)"
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "imu-noise-vs-n   FAIL (needs: pip install numpy)"; fail=1
+else
+  echo "imu-noise-vs-n   SKIP (numpy not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
