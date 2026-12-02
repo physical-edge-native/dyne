@@ -181,6 +181,22 @@ static void *app_ptr(actor_t *a, uint32_t off, uint32_t size)
     return wasm_runtime_addr_app_to_native(a->inst, off);
 }
 
+/* 2026-12-02 (issue #156): distribution of the single-call times. Sorts v in place; nearest-rank percentile p/100
+ * (p = 50 median, 95, 100 maximum). -1 when there are no values. */
+static int cmp_i64(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+static int64_t pct_us(int64_t *v, int n, int p)
+{
+    if (n <= 0) return -1;
+    int k = (n * p + 99) / 100; /* nearest rank: ceil(n·p/100), 1-based */
+    if (k < 1) k = 1;
+    if (k > n) k = n;
+    return v[k - 1];
+}
+
 /* ---- (a) mlp-actor ---- */
 static void bench_mlp(const char *model, const uint8_t *dynm, size_t dlen,
                       const uint8_t *bin, size_t blen, const char *actor_name, int rows)
@@ -269,22 +285,6 @@ static void bench_mlp(const char *model, const uint8_t *dynm, size_t dlen,
            mem ? (unsigned)wasm_memory_get_cur_page_count(mem) : 0u,
            (unsigned)(h_before - free_int()), crc, crc2, y0);
     actor_down(&a);
-}
-
-/* 2026-12-02 (issue #156): distribution of the single-call times. Sorts v in place; nearest-rank percentile p/100
- * (p = 50 median, 95, 100 maximum). -1 when there are no values. */
-static int cmp_i64(const void *a, const void *b)
-{
-    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
-    return (x > y) - (x < y);
-}
-static int64_t pct_us(int64_t *v, int n, int p)
-{
-    if (n <= 0) return -1;
-    int k = (n * p + 99) / 100; /* nearest rank: ceil(n·p/100), 1-based */
-    if (k < 1) k = 1;
-    if (k > n) k = n;
-    return v[k - 1];
 }
 
 /* ---- (b) heat1d small ---- */
