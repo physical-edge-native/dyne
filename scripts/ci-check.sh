@@ -138,6 +138,9 @@
 #      actor_setup has the firmware's form of those configurations (ALL PASS, no setup difference).
 #  28. noise of the fused angular rate against the number of devices (scripts/imu_noise_vs_devices.py, issue #240):
 #      from the 2026-11-21 record, the mean noise of all sets of 1-7 devices equals pinned values (needs numpy).
+#  29. central load against the number of devices (scripts/central_load.py, issue #246): for N = 4 and 16 devices
+#      of the 2D heat solver in dyne-sim2d, the per-device neighbour traffic and the PC's monitoring traffic of PENA's
+#      form, and the PC's traffic of the central form, equal pinned values (wall times are not checked).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -722,6 +725,18 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "imu-noise-vs-n   FAIL (needs: pip install numpy)"; fail=1
 else
   echo "imu-noise-vs-n   SKIP (numpy not installed)"
+fi
+
+echo "== [29] central load against the number of devices: neighbour exchange vs one central computer (issue #246) =="
+HEAT2D="crates/heat2d-actor/target/wasm32-unknown-unknown/release/heat2d_actor.wasm"
+if [ -n "$PY" ] && [ -f "$HEAT2D" ]; then
+  if ! "$PY" scripts/central_load.py --check > target/ci-central-load.log 2>&1; then
+    cat target/ci-central-load.log; echo "central-load     FAIL"; fail=1
+  else
+    echo "central-load     PASS (N = 4, 16: per-device and central message and byte counts pinned)"
+  fi
+else
+  echo "central-load     SKIP (no Python, or the heat2d actor was not built)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
