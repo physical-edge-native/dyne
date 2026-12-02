@@ -12,7 +12,11 @@ Checks (each prints OK or FAIL):
   wait-summary    the exchange-wait statistics of wave2d_cluster.py on fixed values (issue #42)
   2x2-drop30      2x2 with mode.test_drop 0.3: every node's crc32 equals dyne-sim2d (bit-exact)
   wait-recorded   that run's result.json has the per-step exchange wait of every node (from the rt reports)
-  4x2             4x2 (needs the node ip cache: the retained statuses no longer carry the ip)
+  perf-mode       wave2d_cluster.build_mode puts mode.perf_cap (and perf_batch, perf_pace_ms when given) into the
+                  configuration only when --perf-cap > 0 (issue #167)
+  4x2             4x2 (needs the node ip cache: the retained statuses no longer carry the ip), run with
+                  --perf-cap 4000
+  perf-cfg        every configuration that 4x2 run injected has mode.perf_cap 4000 (issue #167)
   4x4             4x4, 16 nodes
   4x2-absorb      4x2 with absorbing outer faces
   stall           a node goes silent at step 20: its neighbours report the stall naming the missing
@@ -54,6 +58,35 @@ def check_wait_summary():
     want = ({"n": 4, "median": 2.0, "p95": 10.0, "max": 10.0}, {"n": 1, "median": 5.5, "p95": 5.5, "max": 5.5}, {})
     ok = got == want
     print(f"{'wait-summary':<16} {'OK' if ok else 'FAIL'}" + ("" if ok else f"  got {got}, want {want}"), flush=True)
+    return ok
+
+
+def check_perf_mode():
+    """wave2d_cluster.build_mode: mode.perf_cap only when --perf-cap > 0 (issue #167)."""
+    base = dict(field_every=100, rt_every=100, stall_ms=10000, test_drop=0.0)
+    off = wc.build_mode(argparse.Namespace(**base, perf_cap=0, perf_batch=None, perf_pace_ms=None))
+    on = wc.build_mode(argparse.Namespace(**base, perf_cap=4000, perf_batch=None, perf_pace_ms=None))
+    full = wc.build_mode(argparse.Namespace(**base, perf_cap=4000, perf_batch=10, perf_pace_ms=500))
+    ok = ("perf_cap" not in off and on.get("perf_cap") == 4000 and "perf_batch" not in on
+          and (full["perf_batch"], full["perf_pace_ms"]) == (10, 500))
+    print(f"{'perf-mode':<16} {'OK' if ok else 'FAIL'}" + ("" if ok else f"  got {off}, {on}, {full}"), flush=True)
+    return ok
+
+
+def perf_cfg(out, n_nodes, cap):
+    """Every configuration the run injected (cfg_node*.json in its record) has mode.perf_cap == cap."""
+    rec = [ln.split("record: ", 1)[1].strip() for ln in out.splitlines() if ln.startswith("record: ")]
+    try:
+        names = [n for n in os.listdir(rec[-1]) if n.startswith("cfg_node") and n.endswith(".json")]
+        caps = []
+        for n in names:
+            with open(os.path.join(rec[-1], n), encoding="utf-8") as f:
+                caps.append(json.load(f)["mode"].get("perf_cap"))
+        ok = len(caps) == n_nodes and all(c == cap for c in caps)
+    except (IndexError, OSError, ValueError, KeyError):
+        ok, caps = False, []
+    print(f"{'perf-cfg':<16} {'OK' if ok else 'FAIL'}" + ("" if ok else f"  perf_cap in the configurations: {caps}"),
+          flush=True)
     return ok
 
 
@@ -159,8 +192,13 @@ def main():
                     0, ["PASS (bit-exact): 4/4", "exchange wait per step"])
         if not wait_recorded(out, 4):
             fail = 1
-        check("4x2", cluster + ["run"] + common + cache + ["--layout", "4x2", "--nodes", nodes(8)],
-              0, ["PASS (bit-exact): 8/8"])
+        if not check_perf_mode():
+            fail = 1
+        out = check("4x2", cluster + ["run"] + common + cache + ["--layout", "4x2", "--nodes", nodes(8),
+                                                               "--perf-cap", "4000"],
+                    0, ["PASS (bit-exact): 8/8"])
+        if not perf_cfg(out, 8, 4000):
+            fail = 1
         if not a.quick:
             check("4x4", cluster + ["run"] + common + cache + ["--layout", "4x4", "--nodes", nodes(16)],
                   0, ["PASS (bit-exact): 16/16"])
