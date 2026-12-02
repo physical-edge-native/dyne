@@ -147,6 +147,9 @@
 #  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
 #      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
 #      and the final coverage equal pinned values (needs numpy).
+#  33. Windows console encoding of scripts/isaaclab_go2_room.py (issue #120): with PYTHONIOENCODING=cp932, main()
+#      with --check-only must print "m²" without a UnicodeEncodeError (the USD check itself is replaced by a stub,
+#      because CI has no pxr). Standard library only. Steps 31-32 are in pull requests #254 and #256.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -771,6 +774,24 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
 else
   echo "room-complete    SKIP (numpy not installed)"
+fi
+
+echo "== [33] scripts/isaaclab_go2_room.py prints on a cp932 console (issue #120) =="
+if [ -n "$PY" ]; then
+  if PYTHONIOENCODING=cp932 "$PY" - > target/ci-go2-console.log 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "scripts")
+import isaaclab_go2_room as m
+m.check = lambda args: print("[dyne] stub check: 1.00 m\u00b2, \u00b10.05 m") or True
+sys.exit(m.main(["--usd", "unused.usda", "--check-only"]))
+PYEOF
+  then
+    echo "go2-console      PASS (cp932 console, --check-only)"
+  else
+    cat target/ci-go2-console.log; echo "go2-console      FAIL"; fail=1
+  fi
+else
+  echo "go2-console      SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
