@@ -130,10 +130,17 @@
 #      aside). If the mujoco package is installed, scripts/mjcf_room_check.py loads both rooms (geom count, static boxes
 #      on the floor, spawn points outside every box, a dropped ball rests on the floor); skipped with a note when it is
 #      missing, required when REQUIRE_MUJOCO=1 (CI).
+#  26. the boundary figure (scripts/boundary_figure.py, issue #195): the geometry of the tutorial room's regions,
+#      interfaces and boundary (counts and the boundary's length, with and without four regions) equals fixed values;
+#      the picture itself is not compared (needs numpy).
 #  27. IMU fusion run on the devices (scripts/imu_fusion_run.py selftest, issue #194): the 7-device chain's
 #      configurations on fixed values, and the documented hw_replay.py check command on a simulated record whose
-#      actor_setup has the firmware's form of those configurations (ALL PASS, no setup difference). Step 26 is in
-#      pull request #238.
+#      actor_setup has the firmware's form of those configurations (ALL PASS, no setup difference).
+#  28. noise of the fused angular rate against the number of devices (scripts/imu_noise_vs_devices.py, issue #240):
+#      from the 2026-11-21 record, the mean noise of all sets of 1-7 devices equals pinned values (needs numpy).
+#  29. central load against the number of devices (scripts/central_load.py, issue #246): for N = 4 and 16 devices
+#      of the 2D heat solver in dyne-sim2d, the per-device neighbour traffic and the PC's monitoring traffic of PENA's
+#      form, and the PC's traffic of the central form, equal pinned values (wall times are not checked).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -685,6 +692,17 @@ elif [ "$mj_ok" -eq 1 ]; then
   echo "mjcf-mujoco      SKIP (the mujoco Python package is not installed; pip install mujoco to load the rooms in MuJoCo)"
 fi
 
+echo "== [26] the boundary figure: regions, interfaces and boundary of the tutorial room (issue #195) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if ! "$PY" scripts/boundary_figure.py --check; then
+    echo "boundary-figure  FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "boundary-figure  FAIL (needs: pip install numpy)"; fail=1
+else
+  echo "boundary-figure  SKIP (numpy not installed)"
+fi
+
 echo "== [27] IMU fusion run on the devices: configurations and the replay check command (issue #194) =="
 WI="crates/imu-fusion-actor/target/wasm32-unknown-unknown/release/imu_fusion_actor.wasm"
 if [ -n "$PY" ] && [ -f "$WI" ]; then
@@ -694,6 +712,31 @@ if [ -n "$PY" ] && [ -f "$WI" ]; then
   fi
 else
   echo "imu-fusion-run   SKIP (no Python, or the fusion solver was not built in step 7)"
+fi
+
+echo "== [28] noise of the fused angular rate against the number of devices, 2026-11-21 record (issue #240) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if ! "$PY" scripts/imu_noise_vs_devices.py --check > target/ci-imu-noise.log 2>&1; then
+    cat target/ci-imu-noise.log; echo "imu-noise-vs-n   FAIL"; fail=1
+  else
+    echo "imu-noise-vs-n   PASS (127 sets of 1-7 devices, pinned means)"
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "imu-noise-vs-n   FAIL (needs: pip install numpy)"; fail=1
+else
+  echo "imu-noise-vs-n   SKIP (numpy not installed)"
+fi
+
+echo "== [29] central load against the number of devices: neighbour exchange vs one central computer (issue #246) =="
+HEAT2D="crates/heat2d-actor/target/wasm32-unknown-unknown/release/heat2d_actor.wasm"
+if [ -n "$PY" ] && [ -f "$HEAT2D" ]; then
+  if ! "$PY" scripts/central_load.py --check > target/ci-central-load.log 2>&1; then
+    cat target/ci-central-load.log; echo "central-load     FAIL"; fail=1
+  else
+    echo "central-load     PASS (N = 4, 16: per-device and central message and byte counts pinned)"
+  fi
+else
+  echo "central-load     SKIP (no Python, or the heat2d actor was not built)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
