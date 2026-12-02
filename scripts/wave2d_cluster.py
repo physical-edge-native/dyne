@@ -68,7 +68,8 @@ class Observer:
         self.cl = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"dyne-wave2d-{os.getpid()}")
         self.cl.on_message = self._on_msg
         self.cl.on_connect = lambda c, u, f, rc, p=None: c.subscribe(
-            [("dyne/node/+/status", 1), ("dyne/cfg/+/ack", 1), ("dyne/node/+/field2d", 0), ("dyne/node/+/rt", 0)])
+            [("dyne/node/+/status", 1), ("dyne/cfg/+/ack", 1), ("dyne/node/+/field2d", 0), ("dyne/node/+/rt", 0),
+             ("dyne/node/+/perf", 1)])
         self.cl.connect(broker, port, 60)
         self.cl.loop_start()
 
@@ -252,6 +253,18 @@ def cmd_run(args, mqtt):
         with open(os.path.join(run_dir, "events.jsonl"), "w", encoding="utf-8") as f:
             for t, topic, d in ev:
                 f.write(json.dumps({"t": round(t, 3), "topic": topic, "msg": d}) + "\n")
+        perf = [(t, topic, d) for t, topic, d in ev if topic.endswith("/perf")]
+        if perf:
+            # the same line format as scripts/hw_replay.py record, read by scripts/coop_perf.py --from-mqtt (issue #167)
+            path = os.path.join(run_dir, "perf_mqtt.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                for t, topic, d in perf:
+                    f.write(json.dumps({"t": round(t, 3), "topic": topic, "payload": d}) + "\n")
+            print(f"perf log: {len(perf)} batches -> {path}\n"
+                  f"  analyse: python scripts/coop_perf.py --from-mqtt {path}")
+        elif args.perf_cap > 0:
+            print("WARNING: --perf-cap was given but no dyne/node/<idx>/perf batch arrived (old firmware, or the run "
+                  "ended before the batches were sent)")
         obs.close()
 
 
@@ -527,7 +540,8 @@ def main():
     p.add_argument("--stall-ms", type=int, default=10000, help="mode.stall_ms: report a step that waits this long")
     p.add_argument("--perf-cap", type=int, default=0,
                    help="mode.perf_cap: records of the cooperative-run log per node (0 = off; issue #167, needs the "
-                        "firmware of PR #169); record them with scripts/coop_perf.py --from-mqtt")
+                        "firmware of PR #169); the batches are saved as perf_mqtt.jsonl in the run's record "
+                        "directory, for scripts/coop_perf.py --from-mqtt")
     p.add_argument("--perf-batch", type=int, default=None, help="mode.perf_batch: records per perf message (firmware default 20)")
     p.add_argument("--perf-pace-ms", type=int, default=None, help="mode.perf_pace_ms: gap between perf messages (firmware default 1000)")
     p.add_argument("--field-every", type=int, default=100)

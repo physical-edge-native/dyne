@@ -118,6 +118,16 @@ border messages on purpose, to check recovery from loss; the result must still
 be bit-exact. The assignment of blocks to boards is written by hand on the
 command line.
 
+`--perf-cap 4000` makes every board keep up to 4000 records of the border
+messages it sent and received and of its steps, with synchronised timestamps,
+and publish them after the run, 20 records per MQTT message, one message per
+second (`--perf-batch`, `--perf-pace-ms`). The run waits for them. The batches
+are saved as `perf_mqtt.jsonl` in the run's record directory, and
+`scripts/coop_perf.py --from-mqtt <that file>` reports latency and jitter,
+throughput and steps per second. Keep the first runs short: a 2 × 2 board at
+about 7 steps per second writes about 35 records per second. This needs the
+firmware of 2026-12 or later.
+
 Rehearse the same commands without hardware, against simulated boards and a
 broker inside the PC (this is step 9 of the regression suite):
 
