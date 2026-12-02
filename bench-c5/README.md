@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File bench-c5\build.ps1 -Target esp32c5 -Mod
 | `bench=start` | ターゲット、CPU周波数、ESP-IDF と WAMR の版、PSRAM の総量 (0 なら PSRAM 未検出) |
 | `bench=heap` | 各時点の内部RAMの空き (`free_int`)、最大の連続空き (`largest_int`)、最小空き、PSRAM の空き |
 | `bench=actor` | アクターの読み込み: 大きさ、形式 (bytecode/aot)、読み込み・実体化の時間、それぞれのヒープ消費、線形メモリのページ数、線形メモリが PSRAM 上か (`linmem_psram`) |
-| `bench=mlp` | `us_per_inf_batch` (64組まとめて推論したときの1組あたりµs)、`us_per_inf_single` (1組ずつ呼んだときの1回あたりµs、呼び出しの手間を含む)、`heap_used` (アクター1つを動かす間に使ったヒープの合計)、`crc` |
+| `bench=mlp` | `us_per_inf_batch` (64組まとめて推論したときの1組あたりµs)、`us_per_inf_single` (1組ずつ呼んだときの1回あたりµs、呼び出しの手間を含む)、`single_med_us`・`single_p95_us`・`single_max_us` (同じ1組ずつの呼び出しの1回ごとの時間の中央値・95% 点・最大。整数 µs。2026-12-02 追加、issue #156。取れなければ -1)、`heap_used` (アクター1つを動かす間に使ったヒープの合計)、`crc` |
 | `bench=heat1d` | `steps_per_s`、`ns_per_point` (1格子点1ステップあたり)、`crc` |
 
 計測条件 (入力の作り方など) は tools\bench_ref.py の冒頭に書いてあり、
