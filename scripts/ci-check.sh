@@ -22,7 +22,8 @@
 #      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), and the
 #      cooperative-run log kept on the devices (records, JSON, batches; issue #167)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
-#      a one-bit change in an input is detected (needs Python 3.8+, standard library only)
+#      a one-bit change in an input is detected (needs Python 3.8+, standard library only); the PC side of a device
+#      leaving and rejoining (scripts/rejoin_announcer.py --self-test, issue #143)
 #   8. 1D baseline: all outputs of the 12 regression scenarios match the stored hashes of the
 #      reference build byte for byte (scripts/check-baseline12.sh, scripts/baseline12.sha256)
 #   9. wave2d on a cluster, rehearsed without hardware: the runbook's PC commands (OTA of the actor, 2D
@@ -147,10 +148,14 @@
 #  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
 #      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
 #      and the final coverage equal pinned values (needs numpy).
+#  31. host compile check of the bench firmware (bench-c5/main/bench.c, issue #156): the host C compiler with
+#      -fsyntax-only against the stub ESP-IDF and WAMR headers in scripts/fw-stubs/, with ESP-IDF's error flags
+#      (-Werror=all, unused code only warned), for the Kconfig defaults, AOT on, and the optional parts off. Catches
+#      errors such as a function used before it is defined; it does not replace idf.py build. Skipped when no C
+#      compiler is found (required on Linux in CI) and on Windows.
 #  32. layouts for the nodes' small wave2d actor (scripts/wave2d_cluster.py check-layout, issue #83): 2x2, 4x2 and 4x4
 #      fit; 1x1, 2x1 and 3x1 are refused with exit code 2 and a message naming the 48-point limit; the limits in the
 #      script equal SIDE_MAX and PAD_MAX of the small build in crates/wave2d-actor/src/lib.rs. Standard library only.
-#      Step 31 is in pull request #254.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -176,6 +181,8 @@ W1="crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm"
 W2="crates/heat2d-actor/target/wasm32-unknown-unknown/release/heat2d_actor.wasm"
 
 fail=0
+# wave2d-actor's own unit tests (not in the workspace): dyne_set_step keeps the start formula of the first step (issue #142)
+if ! (cd crates/wave2d-actor && cargo test --release --quiet > /dev/null 2>&1); then echo "wave2d-actor unit tests FAIL"; fail=1; fi
 expect_pass() { # name, command...
   local name="$1"; shift
   local line
@@ -201,6 +208,7 @@ expect_pass "pause_part" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 
 expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300
 expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
 expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+expect_pass "leave_wave_2x2" "$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 --steps 300 --leave 2@50 --rejoin 2@150 --loss 0.1 --lat-ms 3
 # Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
 # leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
 # lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
@@ -318,6 +326,8 @@ if [ -z "$PY" ]; then echo "no Python 3.8+ found (set PYTHON=...): FAIL"; fail=1
   expect_code "imu-replay" 0 "^ALL PASS" "$PY" scripts/hw_replay.py check "$RT/imu.jsonl" --wasm "$WI" --sim "$SIM2" --out "$RT/i1" -- "${IMU[@]}" --seed 7 --loss 0.2
   "$PY" scripts/hw_replay.py corrupt "$RT/imu.jsonl" "$RT/imu_bad.jsonl" --node 2 --kind imu --step 30 > /dev/null
   expect_code "imu-1bit" 1 "^FAIL[[:space:]]*$" "$PY" scripts/hw_replay.py check "$RT/imu_bad.jsonl" --wasm "$WI" --sim "$SIM2" --out "$RT/i2" -- "${IMU[@]}"
+  # issue #143: the PC side of a device leaving and rejoining (leave on the last will, join step), scripted 2x2 run
+  expect_code "rejoin-announce" 0 "^PASS$" "$PY" scripts/rejoin_announcer.py --self-test
 fi
 
 echo "== [8] 1D baseline: 12 scenarios vs stored hashes of the reference build (issue #25) =="
@@ -775,6 +785,28 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
 else
   echo "room-complete    SKIP (numpy not installed)"
+fi
+
+echo "== [31] host compile check of the bench firmware with stub headers (issue #156) =="
+HCC=""
+for c in cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then HCC="$c"; break; fi; done
+if [ -n "$EXE" ]; then
+  echo "fw-compile       SKIP (Windows: checked on Linux and macOS)"
+elif [ -n "$HCC" ]; then
+  FW_FLAGS="-std=gnu11 -fsyntax-only -Wall -Wextra -Werror=all -Wno-error=unused-function -Wno-error=unused-variable
+    -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -Wno-error=unused-const-variable -Wno-unused-parameter -Wno-sign-compare"
+  fw_ok=1
+  for v in "" "-DCONFIG_BENCH_USE_AOT=1" "-DCONFIG_BENCH_RUN_LEGACY=0 -DCONFIG_BENCH_RUN_ERG=0"; do
+    # shellcheck disable=SC2086
+    if ! "$HCC" $FW_FLAGS -Iscripts/fw-stubs $v bench-c5/main/bench.c > target/ci-fw-compile.log 2>&1; then
+      cat target/ci-fw-compile.log; echo "fw-compile       FAIL ($HCC, options: ${v:-defaults})"; fw_ok=0; fail=1
+    fi
+  done
+  [ "$fw_ok" = "1" ] && echo "fw-compile       PASS ($HCC; bench-c5 bench.c, 3 option sets)"
+elif [ "${CI:-}" = "true" ] && [ "$(uname -s)" = "Linux" ]; then
+  echo "fw-compile       FAIL (no C compiler)"; fail=1
+else
+  echo "fw-compile       SKIP (no C compiler)"
 fi
 
 echo "== [32] layouts for the nodes' small wave2d actor: blocks of at most 48 points per side (issue #83) =="
