@@ -156,6 +156,9 @@
 #  32. layouts for the nodes' small wave2d actor (scripts/wave2d_cluster.py check-layout, issue #83): 2x2, 4x2 and 4x4
 #      fit; 1x1, 2x1 and 3x1 are refused with exit code 2 and a message naming the 48-point limit; the limits in the
 #      script equal SIDE_MAX and PAD_MAX of the small build in crates/wave2d-actor/src/lib.rs. Standard library only.
+#  33. Windows console encoding of scripts/isaaclab_go2_room.py (issue #120): with PYTHONIOENCODING=cp932, main()
+#      with --check-only must print "m²" without a UnicodeEncodeError (the USD check itself is replaced by a stub,
+#      because CI has no pxr). Standard library only.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -847,6 +850,24 @@ PYEOF
   fi
 else
   echo "wave2d-layout    SKIP (no Python)"
+fi
+
+echo "== [33] scripts/isaaclab_go2_room.py prints on a cp932 console (issue #120) =="
+if [ -n "$PY" ]; then
+  if PYTHONIOENCODING=cp932 "$PY" - > target/ci-go2-console.log 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "scripts")
+import isaaclab_go2_room as m
+m.check = lambda args: print("[dyne] stub check: 1.00 m\u00b2, \u00b10.05 m") or True
+sys.exit(m.main(["--usd", "unused.usda", "--check-only"]))
+PYEOF
+  then
+    echo "go2-console      PASS (cp932 console, --check-only)"
+  else
+    cat target/ci-go2-console.log; echo "go2-console      FAIL"; fail=1
+  fi
+else
+  echo "go2-console      SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

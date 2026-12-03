@@ -374,6 +374,11 @@ def run_isaac(args, spawn, route, extent):
 
 
 def main(argv=None):
+    # Windows consoles with cp932 cannot encode some characters printed here (m², ±); print them as UTF-8, and
+    # replace what still cannot be written instead of stopping (issue #120)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = build_parser()
     pre, _ = ap.parse_known_args(argv)
     if pre.check_only:
