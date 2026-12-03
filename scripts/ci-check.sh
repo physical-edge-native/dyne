@@ -159,6 +159,9 @@
 #  33. Windows console encoding of scripts/isaaclab_go2_room.py (issue #120): with PYTHONIOENCODING=cp932, main()
 #      with --check-only must print "m²" without a UnicodeEncodeError (the USD check itself is replaced by a stub,
 #      because CI has no pxr). Standard library only.
+#  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
+#      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
+#      columns. Standard library only.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -868,6 +871,17 @@ PYEOF
   fi
 else
   echo "go2-console      SKIP (no Python)"
+fi
+
+echo "== [34] first-flashing tool: synthetic boot logs, internal RAM after the services start (issue #84) =="
+if [ -n "$PY" ]; then
+  if "$PY" -m unittest scripts/tests/test_first_flash.py > target/ci-first-flash.log 2>&1; then
+    echo "first-flash      PASS ($(grep -o 'Ran [0-9]* tests' target/ci-first-flash.log))"
+  else
+    cat target/ci-first-flash.log; echo "first-flash      FAIL"; fail=1
+  fi
+else
+  echo "first-flash      SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
