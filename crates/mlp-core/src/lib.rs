@@ -16,20 +16,30 @@
 //!   位置  大きさ  内容
 //!   0     4       識別子 b"DYNM"
 //!   4     2       版 (u16) = 1
-//!   6     2       フラグ (u16)。bit0 = 1 なら重み・バイアスは f32、0 なら f64
+//!   6     2       フラグ (u16)。bit0 = 1 なら重み・バイアスは f32、0 なら f64。
+//!                 bit1 = 1 なら出力の切り詰め (Clip) の記録がある (2026-12-01 追加、下記)
 //!   8     4       入力の次元 (u32)
 //!   12    4       層の数 L (u32)
 //!   16    4       パラメータの総数 (u32、全層の重み+バイアスの個数)
 //!   20    4       予約 (u32) = 0
 //!   24    16·L    層の記述: 層ごとに 演算 (u32、1=全結合)、入力次元 (u32)、
-//!                 出力次元 (u32)、活性化 (u32、0=なし 1=tanh 2=ReLU 3=シグモイド)
-//!   24+16L ...    層ごとに 重み W[出力][入力] (行優先) → バイアス b[出力]
+//!                 出力次元 (u32)、活性化 (u32、0=なし 1=tanh 2=ReLU 3=シグモイド
+//!                 4=ELU (α=1) 5=LeakyReLU (α=0.01))
+//!   24+16L 16     (bit1 のときだけ) 出力の切り詰めの下限 lo (f64)・上限 hi (f64)
+//!   ...           層ごとに 重み W[出力][入力] (行優先) → バイアス b[出力]
 //!   ファイルの長さは上の合計とちょうど一致しなければならない。
+//!
+//!   活性化 4・5 と bit1 は 2026-12-01 に追加した (pena-meta
+//!   decisions/2026-12-01-new-activations-in-dynm.md、dyne#201)。版は 1 のまま。
+//!   それより前の読み手は、未知の活性化を LOAD_BAD_OP、未知のフラグを LOAD_BAD_FLAGS
+//!   で拒む (誤って計算しない)。既存のファイルの中身は変わらない。
 //!
 //! ## 計算 (演算順を固定し、同一入力で全出力がビット一致する)
 //!   y_j = act( (Σ_{i=0..in-1, 昇順} W[j][i]·x_i) + b_j )
 //!   累積は f64。重みが f32 のときは f64 に広げてから掛ける。
-//!   tanh・exp は libm (純Rust) を使う。
+//!   tanh・exp・expm1 は libm (純Rust) を使う。
+//!   ELU(z) = z (z > 0)、expm1(z) (それ以外)。LeakyReLU(z) = z (z > 0)、0.01·z (それ以外)。
+//!   切り詰め: 最後の層の出力 y を、y < lo なら lo、y > hi なら hi に置き換える。
 //!
 //! ## 差込口 (crates/mlp-actor が出す)
 //!   dyne_load_buf() / dyne_load_cap() … .dynm を書き込む領域とその容量
@@ -69,17 +79,30 @@ pub const IO_CAP: usize = 256;
 pub const HEADER_LEN: usize = 24;
 pub const LAYER_DESC_LEN: usize = 16;
 /// 読み込み領域の容量: 最大の層数と、全パラメータを f64 で持つ場合が入る大きさ
-pub const LOAD_CAP: usize = HEADER_LEN + LAYER_DESC_LEN * LAYER_MAX + 8 * PARAM_MAX;
+pub const LOAD_CAP: usize = HEADER_LEN + LAYER_DESC_LEN * LAYER_MAX + CLIP_LEN + 8 * PARAM_MAX;
 
 pub const MAGIC: [u8; 4] = *b"DYNM";
 pub const VERSION: u16 = 1;
 pub const FLAG_F32: u16 = 1;
+/// Flag bit 1: a 16-byte record (lo: f64, hi: f64) after the layer descriptors clips the
+/// last layer's output to [lo, hi] (added 2026-12-01, dyne#201).
+pub const FLAG_CLIP: u16 = 2;
+/// Length of the clip record.
+pub const CLIP_LEN: usize = 16;
 
 pub const OP_DENSE: u32 = 1;
 pub const ACT_NONE: u32 = 0;
 pub const ACT_TANH: u32 = 1;
 pub const ACT_RELU: u32 = 2;
 pub const ACT_SIGMOID: u32 = 3;
+/// ELU with α = 1: z for z > 0, expm1(z) otherwise (added 2026-12-01, dyne#201).
+pub const ACT_ELU: u32 = 4;
+/// LeakyReLU with α = 0.01: z for z > 0, 0.01·z otherwise (added 2026-12-01, dyne#201).
+pub const ACT_LEAKY_RELU: u32 = 5;
+/// The largest activation code this reader knows.
+pub const ACT_MAX: u32 = ACT_LEAKY_RELU;
+/// The fixed slope of LeakyReLU for negative inputs.
+pub const LEAKY_RELU_ALPHA: f64 = 0.01;
 
 // dyne_model_load の戻り値
 pub const LOAD_OK: i32 = 0;
@@ -121,6 +144,8 @@ pub struct Mlp {
     n_params: usize,
     /// 重みの先頭のバイト位置 (load の中)
     data_off: usize,
+    /// 出力の切り詰め (lo, hi)。なければ None
+    clip: Option<(f64, f64)>,
     layers: [Layer; LAYER_MAX],
     input: [f64; IO_CAP],
     output: [f64; IO_CAP],
@@ -137,6 +162,7 @@ pub const fn new_mlp() -> Mlp {
         n_layers: 0,
         n_params: 0,
         data_off: 0,
+        clip: None,
         layers: [EMPTY_LAYER; LAYER_MAX],
         input: [0.0; IO_CAP],
         output: [0.0; IO_CAP],
@@ -156,6 +182,25 @@ fn rd_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
+#[inline]
+fn rd_f64(b: &[u8], o: usize) -> f64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[o..o + 8]);
+    f64::from_le_bytes(a)
+}
+
+/// The output clip: lo if y < lo, hi if y > hi, otherwise y (comparisons only, so bit-exact).
+#[inline]
+pub fn clip_value(y: f64, lo: f64, hi: f64) -> f64 {
+    if y < lo {
+        lo
+    } else if y > hi {
+        hi
+    } else {
+        y
+    }
+}
+
 /// 活性化関数 (学習用アクターも同じ実装を使い、推論結果をビット一致させる)
 #[inline]
 pub fn activate(act: u32, v: f64) -> f64 {
@@ -169,6 +214,20 @@ pub fn activate(act: u32, v: f64) -> f64 {
             }
         }
         ACT_SIGMOID => 1.0 / (1.0 + libm::exp(-v)),
+        ACT_ELU => {
+            if v > 0.0 {
+                v
+            } else {
+                libm::expm1(v)
+            }
+        }
+        ACT_LEAKY_RELU => {
+            if v > 0.0 {
+                v
+            } else {
+                LEAKY_RELU_ALPHA * v
+            }
+        }
         _ => v,
     }
 }
@@ -203,7 +262,7 @@ impl Mlp {
             return LOAD_BAD_VERSION;
         }
         let flags = rd_u16(b, 6);
-        if flags & !FLAG_F32 != 0 {
+        if flags & !(FLAG_F32 | FLAG_CLIP) != 0 {
             return LOAD_BAD_FLAGS;
         }
         let f32w = flags & FLAG_F32 != 0;
@@ -219,10 +278,23 @@ impl Mlp {
         if n_in == 0 || n_in > WIDTH_MAX {
             return LOAD_BAD_SHAPE;
         }
-        let data_off = HEADER_LEN + LAYER_DESC_LEN * n_layers;
+        let has_clip = flags & FLAG_CLIP != 0;
+        let clip_off = HEADER_LEN + LAYER_DESC_LEN * n_layers;
+        let data_off = clip_off + if has_clip { CLIP_LEN } else { 0 };
         if len < data_off {
             return LOAD_BAD_LEN;
         }
+        let clip = if has_clip {
+            let lo = rd_f64(b, clip_off);
+            let hi = rd_f64(b, clip_off + 8);
+            // ±∞ is allowed (a one-sided clip); NaN and lo > hi are not
+            if lo.is_nan() || hi.is_nan() || lo > hi {
+                return LOAD_BAD_PARAMS;
+            }
+            Some((lo, hi))
+        } else {
+            None
+        };
         let mut layers = [EMPTY_LAYER; LAYER_MAX];
         let mut prev = n_in;
         let mut off = 0usize;
@@ -232,7 +304,7 @@ impl Mlp {
             let li = rd_u32(b, o + 4) as usize;
             let lo = rd_u32(b, o + 8) as usize;
             let act = rd_u32(b, o + 12);
-            if op != OP_DENSE || act > ACT_SIGMOID {
+            if op != OP_DENSE || act > ACT_MAX {
                 return LOAD_BAD_OP;
             }
             if li != prev || lo == 0 || lo > WIDTH_MAX {
@@ -260,6 +332,7 @@ impl Mlp {
         self.n_layers = n_layers;
         self.n_params = n_params;
         self.data_off = data_off;
+        self.clip = clip;
         self.layers = layers;
         for k in 0..n_params {
             if !self.param(k).is_finite() {
@@ -301,6 +374,11 @@ impl Mlp {
         if self.ready { self.n_params } else { 0 }
     }
 
+    /// The output clip (lo, hi) of the loaded model, if it has one.
+    pub fn clip(&self) -> Option<(f64, f64)> {
+        if self.ready { self.clip } else { None }
+    }
+
     /// 層 l の記述
     pub fn layer(&self, l: usize) -> Layer {
         self.layers[l]
@@ -337,6 +415,12 @@ impl Mlp {
                 self.act_b[j] = activate(ly.act, acc);
             }
             core::mem::swap(&mut self.act_a, &mut self.act_b);
+        }
+        if let Some((lo, hi)) = self.clip {
+            let n_out = self.layers[self.n_layers - 1].n_out;
+            for y in self.act_a[..n_out].iter_mut() {
+                *y = clip_value(*y, lo, hi);
+            }
         }
     }
 
@@ -503,6 +587,97 @@ mod tests {
         let n = b.len().min(LOAD_CAP);
         m.load[..n].copy_from_slice(&b[..n]);
         assert!(m.model_load(b.len()) < 0);
+    }
+
+    /// Adds the clip record (flag bit 1) to a file made by `build`.
+    fn with_clip(mut v: Vec<u8>, n_layers: usize, lo: f64, hi: f64) -> Vec<u8> {
+        let flags = u16::from_le_bytes([v[6], v[7]]) | FLAG_CLIP;
+        v[6..8].copy_from_slice(&flags.to_le_bytes());
+        let at = HEADER_LEN + LAYER_DESC_LEN * n_layers;
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&lo.to_le_bytes());
+        rec.extend_from_slice(&hi.to_le_bytes());
+        v.splice(at..at, rec);
+        v
+    }
+
+    /// ELU and LeakyReLU (dyne#201): hand-computed with the documented formulas, on both
+    /// sides of 0, with f64 and f32 weights.
+    #[test]
+    fn elu_and_leaky_relu_hand_computed() {
+        let p = small_params();
+        for f32w in [false, true] {
+            let q: Vec<f64> = if f32w { p.iter().map(|&v| v as f32 as f64).collect() } else { p.clone() };
+            let bytes = build(2, &[(2, 2, ACT_ELU), (2, 1, ACT_LEAKY_RELU)], &p, f32w);
+            let (mut m, r) = fresh(&bytes);
+            assert_eq!(r, LOAD_OK);
+            for x in [[0.3, -0.7], [-2.0, 1.5], [0.0, 0.0], [1.0, 1.0]] {
+                let elu = |z: f64| if z > 0.0 { z } else { libm::expm1(z) };
+                let leaky = |z: f64| if z > 0.0 { z } else { 0.01 * z };
+                let h0 = elu((0.0 + q[0] * x[0] + q[1] * x[1]) + q[4]);
+                let h1 = elu((0.0 + q[2] * x[0] + q[3] * x[1]) + q[5]);
+                let y = leaky((0.0 + q[6] * h0 + q[7] * h1) + q[8]);
+                let mut out = [0.0];
+                assert_eq!(m.eval_point(&x, &mut out), 1);
+                assert_eq!(out[0].to_bits(), y.to_bits(), "x = {x:?}, f32 = {f32w}");
+            }
+        }
+        // negative side of each activation is really used
+        assert!(activate(ACT_ELU, -1.0) < 0.0 && activate(ACT_LEAKY_RELU, -1.0) == -0.01);
+    }
+
+    /// The output clip (dyne#201): applied after the last activation, in eval_point and
+    /// eval_batch; one-sided bounds with ±∞; bad records are refused.
+    #[test]
+    fn output_clip() {
+        let p = small_params();
+        let base = build(2, &[(2, 2, ACT_TANH), (2, 1, ACT_NONE)], &p, false);
+        let (mut plain, _) = fresh(&base);
+        let clipped = with_clip(base.clone(), 2, -0.5, 0.5);
+        assert_eq!(clipped.len(), base.len() + CLIP_LEN);
+        let (mut m, r) = fresh(&clipped);
+        assert_eq!(r, LOAD_OK);
+        assert_eq!(m.clip(), Some((-0.5, 0.5)));
+        let xs = [[0.3, -0.7], [3.0, -3.0], [-3.0, 3.0], [0.0, 0.1]];
+        for (k, x) in xs.iter().enumerate() {
+            let mut y0 = [0.0];
+            plain.eval_point(x, &mut y0);
+            let want = clip_value(y0[0], -0.5, 0.5);
+            let mut y = [0.0];
+            m.eval_point(x, &mut y);
+            assert_eq!(y[0].to_bits(), want.to_bits());
+            m.input[2 * k] = x[0];
+            m.input[2 * k + 1] = x[1];
+        }
+        assert_eq!(m.eval_batch(xs.len()), 1);
+        for (k, x) in xs.iter().enumerate() {
+            let mut y = [0.0];
+            m.eval_point(x, &mut y);
+            assert_eq!(m.output[k].to_bits(), y[0].to_bits());
+        }
+        // the clip really bites on these inputs
+        assert!(xs.iter().any(|x| { let mut y = [0.0]; plain.eval_point(x, &mut y); y[0].abs() > 0.5 }));
+        // one-sided
+        let (m, r) = fresh(&with_clip(base.clone(), 2, f64::NEG_INFINITY, 0.25));
+        assert_eq!((r, m.clip()), (LOAD_OK, Some((f64::NEG_INFINITY, 0.25))));
+        // refused: NaN, lo > hi, record cut short
+        assert_eq!(fresh(&with_clip(base.clone(), 2, f64::NAN, 1.0)).1, LOAD_BAD_PARAMS);
+        assert_eq!(fresh(&with_clip(base.clone(), 2, 1.0, -1.0)).1, LOAD_BAD_PARAMS);
+        let mut short = base.clone();
+        short[6] |= FLAG_CLIP as u8;
+        assert!(fresh(&short).1 < 0);
+    }
+
+    /// Codes and flags beyond the known ones are refused (dyne#201: old readers refuse the new
+    /// ones the same way).
+    #[test]
+    fn unknown_codes_and_flags_refused() {
+        let p = small_params();
+        let b = build(2, &[(2, 2, ACT_MAX + 1), (2, 1, ACT_NONE)], &p, false);
+        assert_eq!(fresh(&b).1, LOAD_BAD_OP);
+        let mut b = build(2, &[(2, 2, ACT_TANH), (2, 1, ACT_NONE)], &p, false);
+        b[6] |= 4;
+        assert_eq!(fresh(&b).1, LOAD_BAD_FLAGS);
     }
 
     #[test]
