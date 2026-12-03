@@ -202,15 +202,25 @@ fn get_f64(buf: &[u8], off: usize) -> f64 {
     f64::from_bits(get_u64(buf, off))
 }
 
+/// Bytes of a variable-length payload: an 8-byte count area plus `n` elements of `elem`
+/// bytes. `None` if the arithmetic overflows `usize` (such a payload cannot fit any buffer;
+/// on 32-bit targets such as wasm32 and the ESP32 this happens at a few hundred million
+/// elements).
+#[inline]
+fn var_len(elem: usize, n: usize) -> Option<usize> {
+    elem.checked_mul(n)?.checked_add(8)
+}
+
 /// Payload length in bytes. For variable-length kinds it depends on `n`: the total number
 /// of f64 (`count × per_point`) for `IFACE_BAND`, the number of zones for `RANGE_FRAME`,
-/// the number of rays for `RAYS`. `None` for an unknown kind.
+/// the number of rays for `RAYS`. `None` for an unknown kind, or if the length does not fit in
+/// `usize`.
 pub fn payload_len(kind: u8, n: u32) -> Option<usize> {
     match kind {
         KIND_IFACE_SCALAR => Some(16),
-        KIND_IFACE_BAND => Some(8 + 8 * n as usize),
-        KIND_RANGE_FRAME => Some(8 + ZONE_LEN * n as usize),
-        KIND_RAYS => Some(8 + RAY_LEN * n as usize),
+        KIND_IFACE_BAND => var_len(8, n as usize),
+        KIND_RANGE_FRAME => var_len(ZONE_LEN, n as usize),
+        KIND_RAYS => var_len(RAY_LEN, n as usize),
         KIND_POSITION => Some(40),
         KIND_HEARSAY => Some(32),
         _ => None,
@@ -226,7 +236,8 @@ pub fn encode(buf: &mut [u8], hdr: &Header, payload: &Payload) -> Result<usize, 
             if *per_point == 0 {
                 return Err(WireError::BadField);
             }
-            if data.len() != 8 * (*count as usize) * (*per_point as usize) {
+            let n = (*count as usize).checked_mul(*per_point as usize);
+            if n.and_then(|n| var_len(8, n)) != Some(8 + data.len()) {
                 return Err(WireError::Truncated);
             }
             (KIND_IFACE_BAND, 8 + data.len())
@@ -237,13 +248,13 @@ pub fn encode(buf: &mut [u8], hdr: &Header, payload: &Payload) -> Result<usize, 
             if *cols == 0 || *count % *cols != 0 {
                 return Err(WireError::BadField);
             }
-            if data.len() != ZONE_LEN * *count as usize {
+            if var_len(ZONE_LEN, *count as usize) != Some(8 + data.len()) {
                 return Err(WireError::Truncated);
             }
             (KIND_RANGE_FRAME, 8 + data.len())
         }
         Payload::Rays { data, count } => {
-            if data.len() != RAY_LEN * *count as usize {
+            if var_len(RAY_LEN, *count as usize) != Some(8 + data.len()) {
                 return Err(WireError::Truncated);
             }
             (KIND_RAYS, 8 + data.len())
@@ -337,8 +348,12 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Payload<'_>, usize), WireError> {
             if per_point == 0 {
                 return Err(WireError::BadField);
             }
-            let plen = 8 + 8 * (count as usize) * (per_point as usize);
-            if buf.len() < p + plen {
+            // Checked: `count` and `per_point` come from the network.
+            let plen = (count as usize)
+                .checked_mul(per_point as usize)
+                .and_then(|n| var_len(8, n))
+                .ok_or(WireError::Truncated)?;
+            if buf.len() - p < plen {
                 return Err(WireError::Truncated);
             }
             (
@@ -384,8 +399,8 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Payload<'_>, usize), WireError> {
             if cols == 0 || count % cols != 0 {
                 return Err(WireError::BadField);
             }
-            let plen = 8 + ZONE_LEN * count as usize;
-            if buf.len() < p + plen {
+            let plen = var_len(ZONE_LEN, count as usize).ok_or(WireError::Truncated)?;
+            if buf.len() - p < plen {
                 return Err(WireError::Truncated);
             }
             (Payload::RangeFrame { data: &buf[p + 8..p + plen], count, cols }, plen)
@@ -395,8 +410,8 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Payload<'_>, usize), WireError> {
                 return Err(WireError::Truncated);
             }
             let count = get_u32(buf, p);
-            let plen = 8 + RAY_LEN * count as usize;
-            if buf.len() < p + plen {
+            let plen = var_len(RAY_LEN, count as usize).ok_or(WireError::Truncated)?;
+            if buf.len() - p < plen {
                 return Err(WireError::Truncated);
             }
             (Payload::Rays { data: &buf[p + 8..p + plen], count }, plen)
@@ -520,7 +535,9 @@ impl<'a> Iterator for MailboxReader<'a> {
     type Item = Result<(Header, Payload<'a>, &'a [u8]), WireError>;
 
     /// The next message, or `None` at the end (`len = 0` or end of buffer). The third
-    /// element is the raw message bytes (for forwarding or keeping a copy).
+    /// element is the raw message bytes (for forwarding or keeping a copy). A message that
+    /// does not decode gives one `Err` and reading continues after it; a length prefix that
+    /// runs past the buffer gives one `Err` and ends the iteration.
     fn next(&mut self) -> Option<Self::Item> {
         if self.pos + 4 > self.buf.len() {
             return None;
@@ -530,7 +547,10 @@ impl<'a> Iterator for MailboxReader<'a> {
             return None;
         }
         let start = self.pos + 4;
-        if start + len > self.buf.len() {
+        if len > self.buf.len() - start {
+            // The framing is broken, so nothing after it can be found: report it once and stop
+            // (otherwise a caller that skips errors would see this error forever).
+            self.pos = self.buf.len();
             return Some(Err(WireError::Truncated));
         }
         let raw = &self.buf[start..start + len];
