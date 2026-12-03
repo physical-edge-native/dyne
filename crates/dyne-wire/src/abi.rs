@@ -23,7 +23,7 @@
 //! 3. `dyne_init2d(nx, ny, ix0, iy0, h, alpha, dt)`: the block of `nx × ny` points whose
 //!    first point has global indices `(ix0, iy0)`;
 //!    optionally, right after it, `dyne_set_step(step) -> i32` (added 2026-11-28, issue #142;
-//!    `heat2d-actor` so far): a device that rejoins a running computation as a new device starts
+//!    `heat2d-actor` and `wave2d-actor`): a device that rejoins a running computation as a new device starts
 //!    at its neighbours' step instead of step 0 (0 = done, −1 = not initialised or a step was
 //!    already computed). Faces may also be changed with `dyne_set_face` between steps, e.g. an
 //!    `interface` face closed as `zero_grad` while the neighbour is away; the solver uses a
