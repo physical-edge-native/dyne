@@ -18,6 +18,7 @@ wire-v2 path, node-esp32/main/node_v2.c). This tool does the whole 2D flow after
 Subcommands (repository root; Windows: .venv\\Scripts\\python.exe, elsewhere python3):
   status    list the nodes the broker knows (id, state, ip, actor)
   expected  write the expected values for a layout to JSON (no broker needed)
+  check-layout  check that a layout fits the small actor on the nodes (at most 48 points per block side; no broker)
   run       steps 1-6 above
   stop      send {"cmd":"stop"} to the given nodes
 
@@ -52,6 +53,47 @@ UDP_PORT = 7777  # CONFIG_DYNE_UDP_PORT of node-esp32
 def parse_layout(s):
     px, py = (int(v) for v in s.lower().split("x"))
     return px, py
+
+
+# The small wave2d actor that runs on the nodes (crates/wave2d-actor, feature "small") accepts blocks of
+# 3..SIDE_MAX points per side with (nx + 2)·(ny + 2) <= PAD_MAX; dyne_init2d returns -1 otherwise (issue #83).
+SMALL_SIDE_MIN = 3
+SMALL_SIDE_MAX = 48
+SMALL_PAD_MAX = 50 * 50
+
+
+def layout_problems(px, py, n=wx.N):
+    """Reasons why a PXxPY split of the n x n grid cannot run on the nodes' small actor ([] if it can)."""
+    if px < 1 or py < 1:
+        return [f"layout {px}x{py}: both parts must be at least 1"]
+    out = []
+    for b in wx.blocks(px, py, n):
+        nx, ny = b["nx"], b["ny"]
+        if nx < SMALL_SIDE_MIN or ny < SMALL_SIDE_MIN:
+            out.append(f"block {b['idx']} is {nx}x{ny} points: the small actor needs at least {SMALL_SIDE_MIN} "
+                       "points per side")
+        elif nx > SMALL_SIDE_MAX or ny > SMALL_SIDE_MAX:
+            out.append(f"block {b['idx']} is {nx}x{ny} points: the small actor on the nodes accepts at most "
+                       f"{SMALL_SIDE_MAX} points per side")
+        elif (nx + 2) * (ny + 2) > SMALL_PAD_MAX:
+            out.append(f"block {b['idx']} is {nx}x{ny} points: (nx + 2)·(ny + 2) = {(nx + 2) * (ny + 2)} is more "
+                       f"than the small actor's {SMALL_PAD_MAX}")
+    return out
+
+
+def cmd_check_layout(args):
+    px, py = parse_layout(args.layout)
+    bad = layout_problems(px, py)
+    if bad:
+        for msg in bad:
+            print(f"NOT STARTED: {msg}")
+        print(f"layout {px}x{py} of {wx.N}x{wx.N} points cannot run on the nodes: every block needs "
+              f"{SMALL_SIDE_MIN}..{SMALL_SIDE_MAX} points per side (the smallest layout that fits is 2x2, "
+              "blocks of 41x41 points)")
+        return 2
+    print(f"layout {px}x{py} OK for the small actor (largest block "
+          f"{max(b['nx'] for b in wx.blocks(px, py))}x{max(b['ny'] for b in wx.blocks(px, py))} points)")
+    return 0
 
 
 # ---------------------------------------------------------------- MQTT observer
@@ -233,6 +275,8 @@ def cmd_stop(args, mqtt):
 
 def cmd_run(args, mqtt):
     px, py = parse_layout(args.layout)
+    if cmd_check_layout(args) != 0:  # issue #83: before anything is published
+        return 2
     ids = [int(x) for x in args.nodes.split(",") if x.strip()]
     if len(ids) != px * py or len(set(ids)) != len(ids):
         raise SystemExit(f"--nodes must list {px * py} different node ids (block order), got {ids}")
@@ -517,7 +561,8 @@ def main():
         p.add_argument("--wait", type=float, default=1.5, help="seconds to collect retained statuses")
 
     def problem_opts(p):
-        p.add_argument("--layout", default="2x2", help="PXxPY: 2x2, 4x2, 4x4 (any split of 81 points works)")
+        p.add_argument("--layout", default="2x2", help="PXxPY: 2x2, 4x2, 4x4 (on the nodes every block must have at most 48 points per side, "
+                       "so 2x2 is the smallest layout; check with the check-layout subcommand)")
         p.add_argument("--scene", default="gauss_dirichlet", choices=sorted(wx.SCENES))
         p.add_argument("--steps", type=int, default=wx.STEPS)
         p.add_argument("--sim", help="dyne-sim2d executable (default target/release/dyne-sim2d)")
@@ -526,6 +571,8 @@ def main():
 
     p = sub.add_parser("status", help="list the nodes")
     mqtt_opts(p)
+    p = sub.add_parser("check-layout", help="check that a layout fits the nodes' small actor (no broker needed)")
+    p.add_argument("--layout", required=True, help="PXxPY")
     p = sub.add_parser("expected", help="write expected values to JSON")
     problem_opts(p)
     p.add_argument("--out", required=True)
@@ -558,6 +605,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == "expected":
         return cmd_expected(a)
+    if a.cmd == "check-layout":
+        return cmd_check_layout(a)
     mqtt = dyne_mqtt_lite.pick(a.mqtt)
     return {"status": cmd_status, "stop": cmd_stop, "run": cmd_run}[a.cmd](a, mqtt)
 
