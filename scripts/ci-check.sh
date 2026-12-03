@@ -22,7 +22,8 @@
 #      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), and the
 #      cooperative-run log kept on the devices (records, JSON, batches; issue #167)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
-#      a one-bit change in an input is detected (needs Python 3.8+, standard library only)
+#      a one-bit change in an input is detected (needs Python 3.8+, standard library only); the PC side of a device
+#      leaving and rejoining (scripts/rejoin_announcer.py --self-test, issue #143)
 #   8. 1D baseline: all outputs of the 12 regression scenarios match the stored hashes of the
 #      reference build byte for byte (scripts/check-baseline12.sh, scripts/baseline12.sha256)
 #   9. wave2d on a cluster, rehearsed without hardware: the runbook's PC commands (OTA of the actor, 2D
@@ -319,6 +320,8 @@ if [ -z "$PY" ]; then echo "no Python 3.8+ found (set PYTHON=...): FAIL"; fail=1
   expect_code "imu-replay" 0 "^ALL PASS" "$PY" scripts/hw_replay.py check "$RT/imu.jsonl" --wasm "$WI" --sim "$SIM2" --out "$RT/i1" -- "${IMU[@]}" --seed 7 --loss 0.2
   "$PY" scripts/hw_replay.py corrupt "$RT/imu.jsonl" "$RT/imu_bad.jsonl" --node 2 --kind imu --step 30 > /dev/null
   expect_code "imu-1bit" 1 "^FAIL[[:space:]]*$" "$PY" scripts/hw_replay.py check "$RT/imu_bad.jsonl" --wasm "$WI" --sim "$SIM2" --out "$RT/i2" -- "${IMU[@]}"
+  # issue #143: the PC side of a device leaving and rejoining (leave on the last will, join step), scripted 2x2 run
+  expect_code "rejoin-announce" 0 "^PASS$" "$PY" scripts/rejoin_announcer.py --self-test
 fi
 
 echo "== [8] 1D baseline: 12 scenarios vs stored hashes of the reference build (issue #25) =="
