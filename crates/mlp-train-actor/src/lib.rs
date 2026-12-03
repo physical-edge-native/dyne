@@ -38,7 +38,10 @@
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
-use mlp_core::{activate, new_mlp, Mlp, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LAYER_MAX, PARAM_MAX, WIDTH_MAX};
+use mlp_core::{
+    activate, new_mlp, Mlp, ACT_ELU, ACT_LEAKY_RELU, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LAYER_MAX,
+    LEAKY_RELU_ALPHA, PARAM_MAX, WIDTH_MAX,
+};
 
 // ---------- 容量 ----------
 
@@ -142,6 +145,22 @@ fn act_deriv(act: u32, a: f64) -> f64 {
             }
         }
         ACT_SIGMOID => a * (1.0 - a),
+        // ELU (α = 1): a = z for z > 0, a = expm1(z) otherwise, so d/dz = exp(z) = a + 1
+        ACT_ELU => {
+            if a > 0.0 {
+                1.0
+            } else {
+                a + 1.0
+            }
+        }
+        // LeakyReLU (α = 0.01): a > 0 exactly when z > 0
+        ACT_LEAKY_RELU => {
+            if a > 0.0 {
+                1.0
+            } else {
+                LEAKY_RELU_ALPHA
+            }
+        }
         _ => 1.0,
     }
 }
@@ -154,6 +173,11 @@ impl Trainer {
         let r = self.mlp.model_load(len);
         if r != mlp_core::LOAD_OK {
             return r;
+        }
+        // Training through an output clip is not supported: its gradient is 0 where it bites,
+        // and the forward pass here does not apply it. Refuse such files (dyne#201).
+        if self.mlp.clip().is_some() {
+            return mlp_core::LOAD_BAD_FLAGS;
         }
         self.n_params = self.mlp.n_params();
         self.reset_params();
@@ -683,6 +707,69 @@ mod tests {
             let fd = (yp - ym) / (2.0 * h);
             assert!((fd - g[k]).abs() < 1e-7, "k={k} 解析 {} 差分 {}", g[k], fd);
         }
+    }
+
+    /// ELU and LeakyReLU (dyne#201): the analytic gradient matches central differences, and
+    /// the forward pass is bit-exact with the inference library.
+    #[test]
+    fn elu_and_leaky_relu_gradient_and_forward() {
+        let layers = [(1, 4, ACT_ELU), (4, 3, ACT_LEAKY_RELU), (3, 2, ACT_NONE)];
+        let bytes = build(1, &layers, &net_params_n(31), false);
+        let mut t = fresh(&bytes);
+        let mut m = Box::new(new_mlp());
+        m.load_buf_mut()[..bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(m.model_load(bytes.len()), 0);
+        for x in [-1.3, -0.2, 0.37, 1.1] {
+            t.a[0][0] = x;
+            t.forward();
+            let mut y = [0.0; 2];
+            m.eval_point(&[x], &mut y);
+            assert_eq!(t.a[3][0].to_bits(), y[0].to_bits());
+            assert_eq!(t.a[3][1].to_bits(), y[1].to_bits());
+            t.backward(1);
+            let g: Vec<f64> = t.g[..t.n_params].to_vec();
+            for k in 0..t.n_params {
+                let h = 1e-6;
+                let p0 = t.p[k];
+                t.p[k] = p0 + h;
+                t.a[0][0] = x;
+                t.forward();
+                let yp = t.a[3][1];
+                t.p[k] = p0 - h;
+                t.forward();
+                let ym = t.a[3][1];
+                t.p[k] = p0;
+                let fd = (yp - ym) / (2.0 * h);
+                assert!((fd - g[k]).abs() < 1e-7, "x={x} k={k} analytic {} difference {}", g[k], fd);
+            }
+            t.a[0][0] = x;
+            t.forward();
+        }
+        // both sides of 0 were used in the hidden layers
+        let mut neg = 0;
+        for x in [-1.3, -0.2, 0.37, 1.1] {
+            t.a[0][0] = x;
+            t.forward();
+            neg += t.a[1][..4].iter().chain(t.a[2][..3].iter()).filter(|&&v| v < 0.0).count();
+        }
+        assert!(neg > 0);
+    }
+
+    /// A file with an output clip loads in the inference actor but is refused here (dyne#201).
+    #[test]
+    fn output_clip_refused() {
+        let mut b = build(1, &LAYERS, &net_params(), false);
+        let flags = u16::from_le_bytes([b[6], b[7]]) | mlp_core::FLAG_CLIP;
+        b[6..8].copy_from_slice(&flags.to_le_bytes());
+        let at = mlp_core::HEADER_LEN + mlp_core::LAYER_DESC_LEN * LAYERS.len();
+        let rec: Vec<u8> = [-1.0f64, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        b.splice(at..at, rec);
+        let mut t = boxed();
+        t.mlp.load_buf_mut()[..b.len()].copy_from_slice(&b);
+        assert_eq!(t.model_load(b.len()), mlp_core::LOAD_BAD_FLAGS);
+        let mut m = Box::new(new_mlp());
+        m.load_buf_mut()[..b.len()].copy_from_slice(&b);
+        assert_eq!(m.model_load(b.len()), 0);
     }
 
     #[test]
