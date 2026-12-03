@@ -147,6 +147,9 @@
 #  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
 #      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
 #      and the final coverage equal pinned values (needs numpy).
+#  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
+#      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
+#      columns. Standard library only. Steps 31-33 are in pull requests #254, #256 and #257.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -771,6 +774,17 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
 else
   echo "room-complete    SKIP (numpy not installed)"
+fi
+
+echo "== [34] first-flashing tool: synthetic boot logs, internal RAM after the services start (issue #84) =="
+if [ -n "$PY" ]; then
+  if "$PY" -m unittest scripts/tests/test_first_flash.py > target/ci-first-flash.log 2>&1; then
+    echo "first-flash      PASS ($(grep -o 'Ran [0-9]* tests' target/ci-first-flash.log))"
+  else
+    cat target/ci-first-flash.log; echo "first-flash      FAIL"; fail=1
+  fi
+else
+  echo "first-flash      SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

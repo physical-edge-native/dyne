@@ -27,7 +27,8 @@ MAC と同じ) の末尾1バイト (0〜255)。起動のログの行 "[dyne] nod
 
 出力 (既定は first_flash_out\\。git 管理外): first_flash.csv (1台1行) と logs\\<時刻>_<MAC>.log (esptool と起動のログ全文)。
 CSV の列: timestamp, port, usb_serial, mac, node_id, id_from_mac, chip, flash_detected, psram_mb, psram_memtest,
-  selftest, free_after_wasm, largest_after_wasm, fw_version, fw_elf_sha, result (PASS / FAIL), problems (不合格の理由の符号), log_file
+  selftest, free_after_wasm, largest_after_wasm, fw_version, fw_elf_sha, result (PASS / FAIL), problems (不合格の理由の符号), log_file,
+  free_after_services, largest_after_services (2026-12-02 追加、issue #84。古い CSV は追記のときに列を足して書き直す)
 
 必要なもの: pyserial (リポジトリの .venv にある)。esptool は ESP-IDF の Python 環境のもの
 (C:\\Espressif\\python_env\\idf*_env) を自動で探す。--esptool で明示もできる。ESP-IDF の初期化は要らない。
@@ -48,7 +49,13 @@ CSV の列: timestamp, port, usb_serial, mac, node_id, id_from_mac, chip, flash_
     --build-dir DIR     既定 node-esp32\\build-ota-devkitc-ve (4MB 版なら node-esp32\\build-ota-devkitc-ve-4mb)
     --psram-mb N        期待する PSRAM の大きさ (既定 8。PSRAM の無い基板は 0 = 確かめない)
     --min-largest B     after-wasm の largest がこれ未満なら不合格 (既定 0 = 記録だけ)
-    --boot-seconds S    起動のログを読む最長の秒数 (既定 15)
+    --min-largest-services B
+                        after-services (Wi-Fi・MQTT・センサの起動の後) の largest がこれ未満なら不合格
+                        (既定 16384。OTA の作業の 8KB のスタックが確実に取れるように。0 = 記録だけ。issue #84)
+    --services-seconds S
+                        計算部品の後の行がそろってから、after-services の行を待つ最長の秒数 (既定 10)。
+                        Wi-Fi につながらないと after-services は出ないので、その場合は注意だけ出して合否に使わない
+    --boot-seconds S    起動のログを読む最長の秒数 (既定 30)
     --any-port          USB シリアルの変換 IC を CP2102N (VID 10C4 / PID EA60) に限らない
     --include-present   起動時に既につながっているポートも対象にする
     --erase             書く前にフラッシュ全体を消す (使い回しの基板。NVS・計算部品のパーティションも消える)
@@ -76,7 +83,9 @@ CP2102N_VID_PID = (0x10C4, 0xEA60)
 
 CSV_FIELDS = ["timestamp", "port", "usb_serial", "mac", "node_id", "id_from_mac", "chip", "flash_detected",
               "psram_mb", "psram_memtest", "selftest", "free_after_wasm", "largest_after_wasm", "fw_version",
-              "fw_elf_sha", "result", "problems", "log_file"]
+              "fw_elf_sha", "result", "problems", "log_file",
+              # 2026-12-02 (issue #84): Wi-Fi・MQTT・センサを起動した後の内部 RAM。古い CSV との互換のため末尾に足す
+              "free_after_services", "largest_after_services"]
 
 # 不合格の理由の符号 → 説明 (CSV には符号だけを書く)
 PROBLEM_TEXT = {
@@ -93,6 +102,7 @@ PROBLEM_TEXT = {
     "wasm_fail": "計算部品を積めなかった (heap(wasm-fail))",
     "no_wasm_line": "heap(after-wasm) の行が無い (起動が途中で止まった?)",
     "largest_small": "after-wasm の largest が --min-largest より小さい",
+    "services_small": "after-services の largest が --min-largest-services より小さい (OTA の作業を作れないおそれ。issue #84)",
     "no_node_id": "起動の見出しにノード番号が無い",
     "id_mismatch": "起動のログのノード番号が、MAC から計算した番号 (または固定の番号) と違う",
     "wifi_mac_mismatch": "Wi-Fi の MAC が esptool の MAC と違う",
@@ -235,6 +245,11 @@ def boot_capture_done(text):
     return bool(re.search(r"\[dyne\] heap\((after-wasm|wasm-fail)\)", t)) and bool(re.search(r"wifi:mode\s*:\s*sta", t))
 
 
+def services_line_seen(text):
+    """起動のログに heap(after-services) の行があるか (Wi-Fi につながり、全部の作業を起動した後の行)"""
+    return bool(re.search(r"\[dyne\] heap\(after-services\)", ANSI_RE.sub("", text)))
+
+
 def evaluate(esp, boot, expect):
     """合否を決める。esp = parse_esptool の結果、boot = parse_boot_log の結果 (None = 読めなかった)。
     expect: flash_size ("8MB" など)、chip_prefix ("ESP32")、psram_mb (0 = 確かめない)、min_largest、
@@ -273,6 +288,14 @@ def evaluate(esp, boot, expect):
         probs.append("no_wasm_line")
     elif expect.get("min_largest", 0) > 0 and boot["heap"]["after-wasm"][1] < expect["min_largest"]:
         probs.append("largest_small")
+    if expect.get("min_largest_services", 0) > 0:
+        svc = boot["heap"].get("after-services")
+        if svc is None:
+            if boot["wasm"] is not None:
+                notes.append("heap(after-services) の行が無い (Wi-Fi につながらなかった?)。"
+                             "作業の起動の後の内部 RAM は確かめていない")
+        elif svc[1] < expect["min_largest_services"]:
+            probs.append("services_small")
     if boot["node_id"] is None:
         probs.append("no_node_id")
     elif boot.get("node_id_src") == "nvs":
@@ -447,8 +470,9 @@ def wait_port_gone(port):
         time.sleep(0.5)
 
 
-def capture_boot(port, seconds, baud=115200, echo=False):
-    """シリアルを開いて基板をリセットし (RTS = EN を下げる。DTR = IO0 は上げたまま)、起動のログを読む"""
+def capture_boot(port, seconds, baud=115200, echo=False, services_wait=0.0):
+    """シリアルを開いて基板をリセットし (RTS = EN を下げる。DTR = IO0 は上げたまま)、起動のログを読む。
+    services_wait > 0 なら、計算部品の後の行がそろってから、heap(after-services) の行を最長この秒数だけ待つ (issue #84)"""
     import serial
     ser = serial.Serial()
     ser.port, ser.baudrate, ser.timeout = port, baud, 0.1
@@ -473,7 +497,10 @@ def capture_boot(port, seconds, baud=115200, echo=False):
             if t_done is None and boot_capture_done(buf.decode("utf-8", errors="replace")):
                 t_done = time.time()
             if t_done is not None and time.time() - t_done > 1.0:  # 異常終了の後の情報も少し読む
-                break
+                text = buf.decode("utf-8", errors="replace")
+                if (services_wait <= 0 or PANIC_RE.search(ANSI_RE.sub("", text)) or services_line_seen(text)
+                        or time.time() - t_done > services_wait):
+                    break
     finally:
         ser.close()
     return buf.decode("utf-8", errors="replace")
@@ -490,6 +517,17 @@ def read_rows(csv_path):
 
 def append_row(csv_path, row):
     new = not os.path.exists(csv_path)
+    if not new:
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            header = next(csv.reader(f), [])
+        if header != CSV_FIELDS:
+            # 列が足りない古い CSV (issue #84 より前): 既存の行を新しい列で書き直す (足した列は空)
+            old = read_rows(csv_path)
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+                w.writeheader()
+                for o in old:
+                    w.writerow({k: o.get(k, "") for k in CSV_FIELDS})
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         if new:
@@ -500,6 +538,7 @@ def append_row(csv_path, row):
 def make_row(ts, port, usb_serial, esp, boot, result, probs, fw, log_file):
     b = boot or {}
     heap = b.get("heap", {}).get("after-wasm") or b.get("heap", {}).get("wasm-fail") or (None, None)
+    svc = b.get("heap", {}).get("after-services") or (None, None)
     mac = esp.get("mac") or b.get("wifi_mac")
     return {
         "timestamp": ts, "port": port or "", "usb_serial": usb_serial or "", "mac": mac or "",
@@ -513,6 +552,8 @@ def make_row(ts, port, usb_serial, esp, boot, result, probs, fw, log_file):
         "fw_version": b.get("app_version") or fw.get("version", ""),
         "fw_elf_sha": b.get("elf_sha") or (fw.get("elf_sha256") or "")[:8],
         "result": result, "problems": ";".join(probs), "log_file": log_file or "",
+        "free_after_services": "" if svc[0] is None else svc[0],
+        "largest_after_services": "" if svc[1] is None else svc[1],
     }
 
 
@@ -542,6 +583,9 @@ def report(result, probs, notes, boot, esp, dups):
     if boot and "after-wasm" in boot["heap"]:
         f, lg = boot["heap"]["after-wasm"]
         print(f"  計算部品を積んだ後の内部 RAM: 空き {f} B、連続の最大 {lg} B")
+    if boot and "after-services" in boot["heap"]:
+        f, lg = boot["heap"]["after-services"]
+        print(f"  作業を全部起動した後の内部 RAM: 空き {f} B、連続の最大 {lg} B")
     nid = boot.get("node_id") if boot else None
     print()
     print(f"==== {result}   MAC {esp.get('mac') or '?'}   ノード番号 {'?' if nid is None else nid} ====")
@@ -567,7 +611,8 @@ def process_board(args, plan, fw, esptool_cmd, port, usb_serial, csv_path, log_d
             time.sleep(2)
     esp = parse_esptool(esp_text)
     expect = {"flash_size": plan["flash_size"], "chip_prefix": plan["chip"].upper(), "psram_mb": args.psram_mb,
-              "min_largest": args.min_largest, "n_files": 0 if args.skip_flash else len(plan["files"]),
+              "min_largest": args.min_largest, "min_largest_services": args.min_largest_services,
+              "n_files": 0 if args.skip_flash else len(plan["files"]),
               "fixed_id": args.fixed_id, "elf_sha": fw.get("elf_sha256")}
     boot = None
     boot_text = ""
@@ -588,7 +633,8 @@ def process_board(args, plan, fw, esptool_cmd, port, usb_serial, csv_path, log_d
             print(f"  起動のログを読みます (最長 {args.boot_seconds} 秒)")
             time.sleep(0.5)
             try:
-                boot_text = capture_boot(port, args.boot_seconds, echo=args.echo)
+                boot_text = capture_boot(port, args.boot_seconds, echo=args.echo,
+                                         services_wait=args.services_seconds)
                 boot = parse_boot_log(boot_text) if boot_text.strip() else None
             except Exception as e:  # ポートが開けない等
                 print(f"  シリアルを開けなかった: {e}")
@@ -635,7 +681,11 @@ def main():
     ap.add_argument("--port", help="このポートの1台だけを扱って終わる")
     ap.add_argument("--psram-mb", type=int, default=8)
     ap.add_argument("--min-largest", type=int, default=0)
-    ap.add_argument("--boot-seconds", type=float, default=15)
+    ap.add_argument("--min-largest-services", type=int, default=16384,
+                    help="after-services の largest の下限 (既定 16384。0 = 記録だけ。issue #84)")
+    ap.add_argument("--services-seconds", type=float, default=10,
+                    help="after-services の行を待つ最長の秒数 (既定 10)")
+    ap.add_argument("--boot-seconds", type=float, default=30)
     ap.add_argument("--baud", type=int, default=460800, help="書き込みの速さ (既定 460800)")
     ap.add_argument("--retries", type=int, default=3, help="esptool がつながらないときのやり直しの回数")
     ap.add_argument("--any-port", action="store_true")
@@ -669,7 +719,8 @@ def main():
         boot = parse_boot_log(boot_text) if boot_text.strip() else None
         expect = {"flash_size": plan["flash_size"] if (plan and esp_text) else None, "chip_prefix": None,
                   "need_mac": bool(esp_text),
-                  "psram_mb": args.psram_mb, "min_largest": args.min_largest, "n_files": 0,
+                  "psram_mb": args.psram_mb, "min_largest": args.min_largest,
+                  "min_largest_services": args.min_largest_services, "n_files": 0,
                   "fixed_id": args.fixed_id, "elf_sha": None}
         result, probs, notes = evaluate(esp, boot, expect)
         report(result, probs, notes, boot, esp, [])
