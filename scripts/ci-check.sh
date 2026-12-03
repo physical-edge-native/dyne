@@ -153,9 +153,15 @@
 #      (-Werror=all, unused code only warned), for the Kconfig defaults, AOT on, and the optional parts off. Catches
 #      errors such as a function used before it is defined; it does not replace idf.py build. Skipped when no C
 #      compiler is found (required on Linux in CI) and on Windows.
+#  32. layouts for the nodes' small wave2d actor (scripts/wave2d_cluster.py check-layout, issue #83): 2x2, 4x2 and 4x4
+#      fit; 1x1, 2x1 and 3x1 are refused with exit code 2 and a message naming the 48-point limit; the limits in the
+#      script equal SIDE_MAX and PAD_MAX of the small build in crates/wave2d-actor/src/lib.rs. Standard library only.
+#  33. Windows console encoding of scripts/isaaclab_go2_room.py (issue #120): with PYTHONIOENCODING=cp932, main()
+#      with --check-only must print "m²" without a UnicodeEncodeError (the USD check itself is replaced by a stub,
+#      because CI has no pxr). Standard library only.
 #  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
 #      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
-#      columns. Standard library only. Steps 32-33 are in pull requests #256 and #257.
+#      columns. Standard library only.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -807,6 +813,64 @@ elif [ "${CI:-}" = "true" ] && [ "$(uname -s)" = "Linux" ]; then
   echo "fw-compile       FAIL (no C compiler)"; fail=1
 else
   echo "fw-compile       SKIP (no C compiler)"
+fi
+
+echo "== [32] layouts for the nodes' small wave2d actor: blocks of at most 48 points per side (issue #83) =="
+if [ -n "$PY" ]; then
+  lay_ok=1
+  for l in 2x2 4x2 4x4; do
+    if ! "$PY" scripts/wave2d_cluster.py check-layout --layout "$l" > target/ci-layout.log 2>&1; then
+      cat target/ci-layout.log; echo "wave2d-layout    FAIL ($l should fit)"; lay_ok=0
+    fi
+  done
+  for l in 1x1 2x1 3x1; do
+    set +e
+    "$PY" scripts/wave2d_cluster.py check-layout --layout "$l" > target/ci-layout.log 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 2 ] || ! grep -q "at most 48 points per side" target/ci-layout.log; then
+      cat target/ci-layout.log; echo "wave2d-layout    FAIL ($l should be refused with exit code 2, got $rc)"; lay_ok=0
+    fi
+  done
+  if ! "$PY" - <<'PYEOF'
+import re, sys
+sys.path.insert(0, "scripts")
+import wave2d_cluster as w
+src = open("crates/wave2d-actor/src/lib.rs", encoding="utf-8").read()
+small = dict(re.findall(r'#\[cfg\(feature = "small"\)\]\s*const (SIDE_MAX|PAD_MAX): usize = ([0-9 *_]+);', src))
+got = {k: eval(v.replace("_", "")) for k, v in small.items()}
+want = {"SIDE_MAX": w.SMALL_SIDE_MAX, "PAD_MAX": w.SMALL_PAD_MAX}
+if got != want:
+    sys.exit(f"small actor limits {got} differ from scripts/wave2d_cluster.py {want}")
+PYEOF
+  then
+    echo "wave2d-layout    FAIL (limits differ from the actor)"; lay_ok=0
+  fi
+  if [ "$lay_ok" = "1" ]; then
+    echo "wave2d-layout    PASS (2x2, 4x2, 4x4 fit; 1x1, 2x1, 3x1 refused; limits equal the small actor's)"
+  else
+    fail=1
+  fi
+else
+  echo "wave2d-layout    SKIP (no Python)"
+fi
+
+echo "== [33] scripts/isaaclab_go2_room.py prints on a cp932 console (issue #120) =="
+if [ -n "$PY" ]; then
+  if PYTHONIOENCODING=cp932 "$PY" - > target/ci-go2-console.log 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "scripts")
+import isaaclab_go2_room as m
+m.check = lambda args: print("[dyne] stub check: 1.00 m\u00b2, \u00b10.05 m") or True
+sys.exit(m.main(["--usd", "unused.usda", "--check-only"]))
+PYEOF
+  then
+    echo "go2-console      PASS (cp932 console, --check-only)"
+  else
+    cat target/ci-go2-console.log; echo "go2-console      FAIL"; fail=1
+  fi
+else
+  echo "go2-console      SKIP (no Python)"
 fi
 
 echo "== [34] first-flashing tool: synthetic boot logs, internal RAM after the services start (issue #84) =="
