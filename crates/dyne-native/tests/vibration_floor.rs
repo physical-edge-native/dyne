@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use dyne_native::decomp::{Block, Decomposition};
 use dyne_native::patch::{run_threaded, PatchError, PatchSolver};
 use dyne_native::wave2d::{Initial, Outer, Wave2dPatch, Wave2dProblem, MIN_POINTS};
-use vib_core::{locate, Bands, Decay, DEFAULT_BANDS_HZ, NBANDS};
+use vib_core::{locate, locate_coarse_fine, Bands, Decay, DEFAULT_BANDS_HZ, NBANDS};
 
 /// Grid: 201 × 201 points, 0.02 m apart (4 m × 4 m).
 const POINTS: usize = 201;
@@ -186,6 +186,44 @@ fn every_tap_is_located_within_tolerance() {
         let err = ((f.x - tap.0).powi(2) + (f.y - tap.1).powi(2)).sqrt();
         worst = worst.max(err);
         report += &format!("tap ({:.2}, {:.2}) -> ({:.2}, {:.2}), error {:.3} m\n", tap.0, tap.1, f.x, f.y, err);
+    }
+    println!("{report}worst error {worst:.3} m (tolerance {TOLERANCE} m)");
+    assert!(worst <= TOLERANCE, "{report}worst error {worst:.3} m exceeds {TOLERANCE} m");
+}
+
+/// The devices of the 3 × 3 layout within one grid step (including diagonals) of device `k`, itself
+/// included: what device `k` holds after one hop of relay (design record of the firmware, #263).
+fn neighbourhood(k: usize) -> Vec<usize> {
+    let (i, j) = ((k % 3) as i64, (k / 3) as i64);
+    (0..9).filter(|&m| ((m % 3) as i64 - i).abs() <= 1 && ((m / 3) as i64 - j).abs() <= 1).collect()
+}
+
+/// The fit as a device runs it: the loudest device fits its neighbourhood only, coarse to fine.
+#[test]
+fn every_tap_is_located_by_the_loudest_device_and_its_neighbourhood() {
+    let pos = device_positions();
+    let mut worst: f64 = 0.0;
+    let mut report = String::new();
+    for &tap in &TAPS {
+        let s = samples(tap, [3, 3]);
+        let e: Vec<f64> = s.iter().map(|u| band_energies(u).iter().sum()).collect();
+        // the loudest device (the first, if two are equal)
+        let mut loud = 0;
+        for k in 1..e.len() {
+            if e[k] > e[loud] {
+                loud = k;
+            }
+        }
+        let nb = neighbourhood(loud);
+        let (p, en): (Vec<(f64, f64)>, Vec<f64>) = nb.iter().map(|&k| (pos[k], e[k])).unzip();
+        let full = locate(&pos, &e, 0.05, 0.025, Decay::Fixed(1.0)).unwrap();
+        let f = locate_coarse_fine(&p, &en, 0.2, 0.05, 0.025, Decay::Fixed(1.0)).unwrap();
+        let err = ((f.x - tap.0).powi(2) + (f.y - tap.1).powi(2)).sqrt();
+        worst = worst.max(err);
+        report += &format!(
+            "tap ({:.2}, {:.2}): device {loud}, {} devices -> ({:.2}, {:.2}), error {:.3} m (all 9, full grid: ({:.2}, {:.2}))\n",
+            tap.0, tap.1, nb.len(), f.x, f.y, err, full.x, full.y
+        );
     }
     println!("{report}worst error {worst:.3} m (tolerance {TOLERANCE} m)");
     assert!(worst <= TOLERANCE, "{report}worst error {worst:.3} m exceeds {TOLERANCE} m");

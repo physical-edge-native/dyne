@@ -177,77 +177,134 @@ pub struct Fit {
     pub residual: f64,
 }
 
+/// Largest number of devices [`locate`] and [`locate_coarse_fine`] accept (a device and its neighbourhood).
+pub const MAX_DEVICES: usize = 32;
+
 /// Locates a source from devices at `pos[i]` with energies `energy[i]` (> 0), searching a square grid
 /// of spacing `step` over the bounding box of the devices (inclusive of both ends). Distances below
 /// `r_min` are raised to `r_min`, so a candidate on a device does not give `log 0`.
 ///
 /// The search goes row by row (y outer, x inner) and keeps the first candidate with the smallest
 /// residual, so the result is fully determined by the inputs.
-/// Returns `None` for fewer than 3 devices, a non-positive energy, or a non-positive `step`/`r_min`.
+/// Returns `None` for fewer than 3 or more than [`MAX_DEVICES`] devices, a non-positive energy, or a
+/// non-positive `step`/`r_min`.
 pub fn locate(pos: &[(f64, f64)], energy: &[f64], step: f64, r_min: f64, decay: Decay) -> Option<Fit> {
-    let n = pos.len();
-    if n < 3 || energy.len() != n || !(step > 0.0) || !(r_min > 0.0) {
+    let prep = Prepared::new(pos, energy, r_min)?;
+    if !(step > 0.0) {
         return None;
     }
-    if energy.iter().any(|&e| !(e > 0.0)) {
-        return None;
-    }
-    let (mut x0, mut x1, mut y0, mut y1) = (pos[0].0, pos[0].0, pos[0].1, pos[0].1);
-    for &(x, y) in pos {
-        x0 = x0.min(x);
-        x1 = x1.max(x);
-        y0 = y0.min(y);
-        y1 = y1.max(y);
-    }
-    let nx = libm::floor((x1 - x0) / step + 1e-9) as i64 + 1;
-    let ny = libm::floor((y1 - y0) / step + 1e-9) as i64 + 1;
-    let mut best: Option<Fit> = None;
-    for j in 0..ny {
-        let cy = y0 + j as f64 * step;
-        for i in 0..nx {
-            let cx = x0 + i as f64 * step;
-            let f = fit_at(pos, energy, cx, cy, r_min, decay);
-            if best.map_or(true, |b| f.residual < b.residual) {
-                best = Some(f);
-            }
-        }
-    }
-    best
+    let (x0, x1, y0, y1) = prep.bbox;
+    Some(prep.search(x0, x1, y0, y1, step, decay))
 }
 
-/// Least-squares fit of `log E_i = c − p · log r_i` at one candidate position.
-fn fit_at(pos: &[(f64, f64)], energy: &[f64], cx: f64, cy: f64, r_min: f64, decay: Decay) -> Fit {
-    let n = pos.len() as f64;
-    // u_i = log r_i, v_i = log E_i
-    let (mut su, mut sv, mut suu, mut suv) = (0.0, 0.0, 0.0, 0.0);
-    for (k, &(x, y)) in pos.iter().enumerate() {
-        let (dx, dy) = (x - cx, y - cy);
-        let r = libm::sqrt(dx * dx + dy * dy).max(r_min);
-        let u = libm::log(r);
-        let v = libm::log(energy[k]);
-        su += u;
-        sv += v;
-        suu += u * u;
-        suv += u * v;
+/// [`locate`] in two passes, for devices with little computing power: a grid of spacing `coarse` over
+/// the bounding box, then a grid of spacing `fine` over the square of half-width `coarse` around the
+/// best coarse candidate (clipped to the bounding box). Needs `0 < fine <= coarse`.
+///
+/// It evaluates far fewer candidates (for a 3 m square, 0.2 m then 0.05 m: 337 instead of 3,721), and can
+/// differ from [`locate`] when two separate minima are close in residual.
+pub fn locate_coarse_fine(
+    pos: &[(f64, f64)],
+    energy: &[f64],
+    coarse: f64,
+    fine: f64,
+    r_min: f64,
+    decay: Decay,
+) -> Option<Fit> {
+    let prep = Prepared::new(pos, energy, r_min)?;
+    if !(fine > 0.0 && coarse >= fine) {
+        return None;
     }
-    let p = match decay {
-        Decay::Fixed(p) => p,
-        Decay::Fitted => {
-            let den = n * suu - su * su;
-            if den > 0.0 {
-                -(n * suv - su * sv) / den
-            } else {
-                0.0
+    let (x0, x1, y0, y1) = prep.bbox;
+    let c = prep.search(x0, x1, y0, y1, coarse, decay);
+    let (fx0, fx1) = ((c.x - coarse).max(x0), (c.x + coarse).min(x1));
+    let (fy0, fy1) = ((c.y - coarse).max(y0), (c.y + coarse).min(y1));
+    Some(prep.search(fx0, fx1, fy0, fy1, fine, decay))
+}
+
+/// The inputs of a fit with `log E` taken once per device.
+struct Prepared<'a> {
+    pos: &'a [(f64, f64)],
+    log_e: [f64; MAX_DEVICES],
+    r_min_sq: f64,
+    bbox: (f64, f64, f64, f64),
+}
+
+impl<'a> Prepared<'a> {
+    fn new(pos: &'a [(f64, f64)], energy: &[f64], r_min: f64) -> Option<Self> {
+        let n = pos.len();
+        if !(3..=MAX_DEVICES).contains(&n) || energy.len() != n || !(r_min > 0.0) {
+            return None;
+        }
+        let mut log_e = [0.0; MAX_DEVICES];
+        for k in 0..n {
+            if !(energy[k] > 0.0) {
+                return None;
+            }
+            log_e[k] = libm::log(energy[k]);
+        }
+        let (mut x0, mut x1, mut y0, mut y1) = (pos[0].0, pos[0].0, pos[0].1, pos[0].1);
+        for &(x, y) in pos {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        Some(Prepared { pos, log_e, r_min_sq: r_min * r_min, bbox: (x0, x1, y0, y1) })
+    }
+
+    /// Grid search over [x0, x1] × [y0, y1] (both ends inclusive) with spacing `step`.
+    fn search(&self, x0: f64, x1: f64, y0: f64, y1: f64, step: f64, decay: Decay) -> Fit {
+        let nx = libm::floor((x1 - x0) / step + 1e-9) as i64 + 1;
+        let ny = libm::floor((y1 - y0) / step + 1e-9) as i64 + 1;
+        let mut best: Option<Fit> = None;
+        for j in 0..ny {
+            let cy = y0 + j as f64 * step;
+            for i in 0..nx {
+                let cx = x0 + i as f64 * step;
+                let f = self.fit_at(cx, cy, decay);
+                if best.map_or(true, |b| f.residual < b.residual) {
+                    best = Some(f);
+                }
             }
         }
-    };
-    let c = (sv + p * su) / n;
-    let mut res = 0.0;
-    for (k, &(x, y)) in pos.iter().enumerate() {
-        let (dx, dy) = (x - cx, y - cy);
-        let r = libm::sqrt(dx * dx + dy * dy).max(r_min);
-        let e = libm::log(energy[k]) - (c - p * libm::log(r));
-        res += e * e;
+        best.expect("a grid has at least one candidate")
     }
-    Fit { x: cx, y: cy, p, residual: res }
+
+    /// Least-squares fit of `log E_i = c − p · log r_i` at one candidate position, with
+    /// `log r = ½ · log r²` (no square root).
+    fn fit_at(&self, cx: f64, cy: f64, decay: Decay) -> Fit {
+        let n = self.pos.len();
+        let mut u = [0.0; MAX_DEVICES];
+        let (mut su, mut sv, mut suu, mut suv) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..n {
+            let (dx, dy) = (self.pos[k].0 - cx, self.pos[k].1 - cy);
+            let uk = 0.5 * libm::log((dx * dx + dy * dy).max(self.r_min_sq));
+            let v = self.log_e[k];
+            u[k] = uk;
+            su += uk;
+            sv += v;
+            suu += uk * uk;
+            suv += uk * v;
+        }
+        let nf = n as f64;
+        let p = match decay {
+            Decay::Fixed(p) => p,
+            Decay::Fitted => {
+                let den = nf * suu - su * su;
+                if den > 0.0 {
+                    -(nf * suv - su * sv) / den
+                } else {
+                    0.0
+                }
+            }
+        };
+        let c = (sv + p * su) / nf;
+        let mut res = 0.0;
+        for k in 0..n {
+            let e = self.log_e[k] - (c - p * u[k]);
+            res += e * e;
+        }
+        Fit { x: cx, y: cy, p, residual: res }
+    }
 }
