@@ -331,6 +331,40 @@ pub struct SensorModel {
     pub noise_m: f64,
     /// 0 = 斜めの距離、1 = 正面への垂直距離 (dyne_wire::abi::sdf2d::RANGE_DEF_*)
     pub range_def: u32,
+    /// Angle errors (issue #153): (sensor id, error in rad). The simulated rays point at `yaw + error`, while the
+    /// solver is still told `yaw`, as when a servo's angle is off. Empty = no error (the frames are unchanged).
+    pub yaw_err: Vec<(u32, f64)>,
+}
+
+impl SensorModel {
+    /// The angle error of a sensor id (None = no error).
+    pub fn yaw_error(&self, id: u32) -> Option<f64> {
+        self.yaw_err.iter().find(|(i, _)| *i == id).map(|&(_, e)| e)
+    }
+}
+
+/// Angle errors for `--yaw-error-sigma-deg` (issue #153): one error per device, where a device is a distinct sensor
+/// position (x, y), as the pan positions of one servo share its misalignment. Each error is drawn from N(0, sigma)
+/// with its own random stream derive_seed(seed, 5000 + index of the position in order of first appearance), so the
+/// errors do not depend on the network's or the noise's random numbers.
+pub fn yaw_errors_per_device(sc: &Scene, sigma_rad: f64, seed: u64) -> Vec<(u32, f64)> {
+    let mut positions: Vec<(f64, f64)> = Vec::new();
+    let mut out = Vec::new();
+    for s in &sc.sensors {
+        let k = match positions.iter().position(|&(x, y)| x == s.x && y == s.y) {
+            Some(k) => k,
+            None => {
+                positions.push((s.x, s.y));
+                positions.len() - 1
+            }
+        };
+        let mut r = Rng::new(derive_seed(seed, 5000 + k as u64));
+        let u1 = r.uniform().max(1e-300);
+        let u2 = r.uniform();
+        let n01 = libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(2.0 * std::f64::consts::PI * u2);
+        out.push((s.id, sigma_rad * n01));
+    }
+    out
 }
 
 /// 状態値: 有効 / 対象なし (VL53L5CX の値に合わせる)
@@ -354,7 +388,10 @@ pub fn make_frames(sc: &Scene, model: &SensorModel, steps: u64, seed: u64) -> Ve
             let mut zones = Vec::with_capacity(model.cols as usize);
             for c in 0..model.cols {
                 let off = dyne_wire::zone_angle_offset(c, model.cols, model.fov);
-                let th = s.yaw + off;
+                let th = match model.yaw_error(s.id) {
+                    Some(e) => s.yaw + e + off,
+                    None => s.yaw + off,
+                };
                 let (vx, vy) = (libm::cos(th), libm::sin(th));
                 // 雑音は区画ごとに必ず2本消費する (当たり外れで乱数の列がずれないように)
                 let u1 = rngs[si].uniform().max(1e-300);
@@ -378,6 +415,32 @@ pub fn make_frames(sc: &Scene, model: &SensorModel, steps: u64, seed: u64) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// Issue #153: an angle error turns the rays by exactly that error, only for the chosen sensor, and the errors
+    /// per device are shared by the pan positions of one device.
+    #[test]
+    fn yaw_error_turns_only_the_chosen_sensor() {
+        let sc = Scene::parse("room 0 0 4 3\nsensor 0 1 1 0\nsensor 1 1 1 90\nsensor 2 3 2 180\n");
+        let base = SensorModel { cols: 4, fov: 0.5, max_range: 10.0, noise_m: 0.0, range_def: 0, yaw_err: Vec::new() };
+        let mut turned = base.clone();
+        turned.yaw_err = vec![(1, 0.1)];
+        let a = make_frames(&sc, &base, 1, 7);
+        let b = make_frames(&sc, &turned, 1, 7);
+        assert_eq!(a[0][0], b[0][0]);
+        assert_eq!(a[0][2], b[0][2]);
+        assert_ne!(a[0][1], b[0][1]);
+        // the same frames as an unturned sensor whose scene yaw already includes the error
+        let sc2 = Scene::parse("room 0 0 4 3\nsensor 0 1 1 0\nsensor 1 1 1 95.72957795130823\nsensor 2 3 2 180\n");
+        let c = make_frames(&sc2, &base, 1, 7);
+        for (x, y) in b[0][1].iter().zip(&c[0][1]) {
+            assert!((x.0 - y.0).abs() < 1e-12, "{x:?} vs {y:?}");
+        }
+        let e = yaw_errors_per_device(&sc, 0.02, 42);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0].1.to_bits(), e[1].1.to_bits(), "sensors 0 and 1 share a position");
+        assert_ne!(e[0].1.to_bits(), e[2].1.to_bits());
+        assert_eq!(e, yaw_errors_per_device(&sc, 0.02, 42));
+    }
+
     use super::*;
 
     #[test]
