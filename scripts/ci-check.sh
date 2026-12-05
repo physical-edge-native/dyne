@@ -55,6 +55,9 @@
 #  15. tutorial solver (examples/decay1d-actor, docs/en/tutorial.md): built as written in the tutorial, it must
 #      give "RESULT: PASS (bit-exact)" split over 4 devices, and over 8 devices with 10% loss, delay and one
 #      device replaced while running (issue #7)
+#      Also (issue #269): the tutorial's step-5 variant with the left border's terms reordered must FAIL, and
+#      scripts/field1d_compare.py (the 1D device-vs-simulator comparison) must PASS on a record made from a 4-device
+#      simulator run and FAIL when one value of it is changed by one unit in the last place.
 #  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
 #  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
@@ -481,6 +484,39 @@ echo "== [15] tutorial solver: decay1d (docs/en/tutorial.md) =="
 WT="examples/decay1d-actor/target/wasm32-unknown-unknown/release/decay1d_actor.wasm"
 expect_pass "tutorial-4" "$SIM1" --wasm "$WT" --nodes 4 --points 65 --steps 2000
 expect_pass "tutorial-faults" "$SIM1" --wasm "$WT" --nodes 8 --points 65 --steps 2000 --loss 0.1 --lat-ms 5 --lat-jitter-ms 3 --handover 3@30000:60000
+# The tutorial's step 5 (issue #269): the same three border terms added in another order must FAIL the check.
+TB="target/ci-decay1d-broken"
+rm -rf "$TB"; mkdir -p "$TB"; cp -r examples/decay1d-actor/Cargo.toml examples/decay1d-actor/Cargo.lock examples/decay1d-actor/src \
+  examples/decay1d-actor/.cargo "$TB"/
+sed -i.bak 's/BC_INTERFACE => update(s.u\[0\], s.ghost\[0\], s.u\[1\], k, s.dt),/BC_INTERFACE => s.u[0] + k * (s.u[1] - 2.0 * s.u[0] + s.ghost[0]) - s.dt * K * s.u[0],/' "$TB/src/lib.rs"
+if grep -q 's.u\[1\] - 2.0 \* s.u\[0\] + s.ghost\[0\]' "$TB/src/lib.rs" \
+   && (cd "$TB" && cargo build --release --quiet --target wasm32-unknown-unknown) \
+   && line="$("$SIM1" --wasm "$TB/target/wasm32-unknown-unknown/release/decay1d_actor.wasm" --nodes 4 --points 65 --steps 2000 | grep -E "RESULT" | tail -n 1 || true)" \
+   && case "$line" in *"FAIL"*) true ;; *) false ;; esac; then
+  echo "tutorial-broken  FAIL as expected (reordered border terms are caught)"
+else
+  echo "tutorial-broken  FAIL: the reordered variant was not caught (or did not build)"; fail=1
+fi
+# The 1D hardware comparison (scripts/field1d_compare.py, issue #269) on a record made from a 4-device simulator run:
+# it must PASS as recorded and FAIL when one value is changed by one unit in the last place.
+if [ -n "$PY" ]; then
+  FD="target/ci-field1d"; rm -rf "$FD"; mkdir -p "$FD"
+  "$SIM1" --wasm "$WT" --nodes 4 --points 65 --steps 2000 --field-csv "$FD/sim4.csv" --field-every 1000 --quiet > /dev/null 2>&1 || true
+  f1_ok=1
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FD/sim4.csv" --out "$FD/rec.csv" > /dev/null || f1_ok=0
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FD/sim4.csv" --out "$FD/rec_flip.csv" --flip 2:1000:5 > /dev/null || f1_ok=0
+  "$PY" scripts/field1d_compare.py compare --record "$FD/rec.csv" --wasm "$WT" --points 65 --steps 2000 --sim "$SIM1" \
+    > "$FD/pass.log" 2>&1 || { cat "$FD/pass.log"; f1_ok=0; }
+  if "$PY" scripts/field1d_compare.py compare --record "$FD/rec_flip.csv" --wasm "$WT" --points 65 --steps 2000 --sim "$SIM1" \
+    > "$FD/flip.log" 2>&1; then cat "$FD/flip.log"; f1_ok=0; fi
+  if [ "$f1_ok" = "1" ]; then
+    echo "field1d-compare  PASS (simulated 4-device record bit-exact; one changed bit caught)"
+  else
+    echo "field1d-compare  FAIL"; fail=1
+  fi
+else
+  echo "field1d-compare  SKIP (no Python)"
+fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
 if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
