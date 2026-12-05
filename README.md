@@ -518,6 +518,10 @@ Much of the implementation is written with the help of AI coding assistants
 (Anthropic Claude); every change is reviewed and verified by the author against
 the bit-exact regression suite above.
 
+## Articles and talks
+
+- 2026-12-05, Japanese: [Using Dyne as a library (Japanese, Qiita)](https://qiita.com/gunjou-like/items/ae5adaf86567974e9847), by gunjou-like on Qiita
+
 ## Citing
 
 See [CITATION.cff](CITATION.cff).
