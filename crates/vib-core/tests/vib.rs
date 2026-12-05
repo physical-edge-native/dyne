@@ -163,3 +163,24 @@ fn same_inputs_same_bits() {
     assert_eq!(a.x.to_bits(), b.x.to_bits());
     assert_eq!(a.residual.to_bits(), b.residual.to_bits());
 }
+
+#[test]
+fn coarse_to_fine_locates_like_the_full_grid() {
+    for &t in &TAPS {
+        for decay in [Decay::Fixed(1.0), Decay::Fitted] {
+            let p = if decay == Decay::Fitted { 1.6 } else { 1.0 };
+            let f = locate_coarse_fine(&layout(), &energies(t, p), 0.2, 0.05, 0.025, decay).unwrap();
+            let err = libm::sqrt((f.x - t.0).powi(2) + (f.y - t.1).powi(2));
+            assert!(err <= 0.036, "tap {t:?} ({decay:?}) located at ({}, {}), error {err}", f.x, f.y);
+        }
+    }
+}
+
+#[test]
+fn too_many_devices_are_refused() {
+    let pos: Vec<(f64, f64)> = (0..MAX_DEVICES + 1).map(|k| (k as f64, (k % 3) as f64)).collect();
+    let e = vec![1.0; pos.len()];
+    assert!(locate(&pos, &e, 0.5, 0.025, Decay::Fixed(1.0)).is_none());
+    assert!(locate_coarse_fine(&pos, &e, 0.5, 0.25, 0.025, Decay::Fixed(1.0)).is_none());
+    assert!(locate_coarse_fine(&layout(), &energies((2.0, 2.0), 1.0), 0.05, 0.2, 0.025, Decay::Fixed(1.0)).is_none());
+}
