@@ -164,13 +164,15 @@ MTGで見せることを最優先とし、既存の残課題は「後で取り�
 手を付けずに残し、更新は新しい文書で行う(2026-11-08ユーザー指示)。以下の旧ロードマップv3への
 言及は履歴。
 
-### 並行(2026-11-18): Isaac Lab で部屋の USD に Go2 を歩かせる準備(Issue #93、GPU の計算機は未実行)
+### 並行(2026-11-18): Isaac Lab で部屋の USD に Go2 を歩かせる準備(Issue #93。2026-11-21 に場所A の部屋で実行、下の注)
 
 - 手順書: docs/2026-11-18-isaac-go2-procedure.md(GPU の計算機は Linux、Isaac Sim は導入済み・Isaac Lab は未確認。
   Isaac Sim の版の調べ方 → Isaac Lab の版の合わせ方 → Go2 の歩行の方策(配布の学習済み、無ければ学習)→ 部屋で実行)
 - 台本: scripts/isaaclab_go2_room.py(案 A = 学習した歩行の方策 + 目標へ向かう単純な規則。上の層も学習する案 B は未着手)。
   Isaac なしの確認 `--check-only` はこの PC で PASS(ダミーの部屋 room6: Go2 を置ける面積 約 2.2 m²、直線で行ける目標 3 点)。
-  Isaac の部分は未実行。Jetbot の台本(isaac_sim_room.py・isaaclab_room.py・isaaclab_nav_task.py)は残す
+  Isaac の部分は 2026-11-21 に場所A の部屋の USD(6台が計算)で実行した(Isaac Sim 5.1 と Isaac Lab の学習済みの歩行の方策、
+  推論のみ。目標 4 点のうち 1 点に到着し、その場で回れずに止まった。#119)。記録は非公開の dyne-private の
+  slides/captures/20261121_A_go2/。チュートリアルのダミーの部屋では Isaac で未実行(2026-12-05 追記、#267)。Jetbot の台本(isaac_sim_room.py・isaaclab_room.py・isaaclab_nav_task.py)は残す
   (isaaclab_room.py は取り込みの確認として手順で使う。isaaclab_nav_task.py は発表には使わない)
 - 調べた版(2026-11-18): Isaac Lab の最新は 3.0.0(Isaac Sim 6.2、Python 3.12、課題の名前・起動の方法が 2.x と違う)。
   台本は 2.3.2(Isaac Sim 5.1)前提。GPU の計算機の Isaac Sim の版で分かれる
@@ -270,7 +272,8 @@ MTGで見せることを最優先とし、既存の残課題は「後で取り�
   自分の区画の点だけを書き戻すようにして約 30 倍速く(全出力のバイト一致を 4 つの設定で確認)
 - OpenFOAM: dyne-foam case に Dyne の温度の .vti を渡す。#91 の --shape がある dyne-foam なら、形を温度の格子(10 cm)の点で取り出して
   壁を付ける(使えるかを自動で判定。#92 のブランチのビルドで確認: 679 セル、WSL の openfoam2606 で checkMesh OK・scalarTransportFoam 完走)。
-  Isaac Lab の Go2(PR #95)は手順を示すだけ(GPU なし)。チュートリアルの USD で isaaclab_go2_room.py --check-only は PASS
+  Isaac Lab の Go2(PR #95)はこの時点では手順を示すだけだった(GPU なし)。その後 2026-11-21 に場所A の部屋で実行(上の 2026-11-18 の節、#267)。
+  チュートリアルの USD で isaaclab_go2_room.py --check-only は PASS(Isaac では未実行)
 
 ### 前回の「今ここ」(2026-11-15): OSS公開の準備
 
