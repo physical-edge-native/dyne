@@ -518,6 +518,10 @@ Much of the implementation is written with the help of AI coding assistants
 (Anthropic Claude); every change is reviewed and verified by the author against
 the bit-exact regression suite above.
 
+## Articles and talks
+
+- 2026-12-05, Japanese: [分散・エッジ環境で物理モデルを並列実行するライブラリDyneの紹介](https://qiita.com/gunjou-like/items/ae5adaf86567974e9847) ("Introducing Dyne, a library for running physical models in parallel on distributed edge devices"), by gunjou-like on Qiita
+
 ## Citing
 
 See [CITATION.cff](CITATION.cff).
