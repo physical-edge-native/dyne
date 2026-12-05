@@ -166,6 +166,9 @@
 #  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
 #      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
 #      columns. Standard library only.
+#  35. vibration field, device-side parts (crates/vib-core, issue #202): unit tests of the band filters, window
+#      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
+#      the crate also builds for wasm32. The simulated floor that drives it comes in a later pull request.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -924,6 +927,14 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "first-flash      SKIP (no Python)"
+fi
+
+echo "== [35] vibration field: band energies and tap location on the devices (issue #202) =="
+if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-core.log 2>&1 \
+    && cargo build --release --quiet --target wasm32-unknown-unknown >> ../../target/ci-vib-core.log 2>&1); then
+  echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
+else
+  cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
