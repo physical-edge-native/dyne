@@ -162,6 +162,10 @@
 #  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
 #      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
 #      columns. Standard library only.
+#  37. device placement planner (dyne-place, issue #200, step 1): on the measured 2026-11-21 room and the tutorial
+#      room the planned coverage for 2, 4 and 6 devices equals pinned lines, and the shape computation on the planned
+#      4-device scene of the measured room covers the pinned share of the surfaces (the planner's ray model against
+#      the simulator's own score). Steps 35 and 36 are in pull requests #261 and #273.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -882,6 +886,32 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "first-flash      SKIP (no Python)"
+fi
+
+echo "== [37] device placement planner (issue #200) =="
+PLACE="target/release/dyne-place$EXE"
+PD="target/ci-place"; rm -rf "$PD"; mkdir -p "$PD"
+place_ok=1
+p1=$("$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') \
+  || place_ok=0
+p2=$("$PLACE" --scene crates/dyne-sim2d/scenes/room6.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') || place_ok=0
+want1='place: 2 devices, coverage 99.3% (135 / 136), seen twice 28.7%, reachable 100.0% (136 / 136)
+place: 4 devices, coverage 100.0% (136 / 136), seen twice 99.3%, reachable 100.0% (136 / 136)
+place: 6 devices, coverage 100.0% (136 / 136), seen twice 100.0%, reachable 100.0% (136 / 136)'
+want2='place: 2 devices, coverage 52.4% (129 / 246), seen twice 0.0%, reachable 58.5% (144 / 246)
+place: 4 devices, coverage 58.5% (144 / 246), seen twice 45.1%, reachable 58.5% (144 / 246)
+place: 6 devices, coverage 58.5% (144 / 246), seen twice 57.7%, reachable 58.5% (144 / 246)'
+[ "$p1" = "$want1" ] || { echo "$p1"; place_ok=0; }
+[ "$p2" = "$want2" ] || { echo "$p2"; place_ok=0; }
+# the shape run on the 4-device plan (--out-scene writes the plan of the largest N given)
+"$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 4 --out-scene "$PD/room1120_4.txt" > /dev/null || place_ok=0
+cov=$("$SIM2" --wasm "$WS" --scene "$PD/room1120_4.txt" --px 1 --py 1 --h 0.1 --steps 300 --seed 1 --quiet \
+      | grep -E '^shape: coverage') || place_ok=0
+[ "$cov" = "shape: coverage 98.5% (134 / 136 surface samples at h)" ] || { echo "$cov"; place_ok=0; }
+if [ "$place_ok" -eq 1 ]; then
+  echo "place            PASS (planned 2/4/6 devices on two rooms; 4-device plan covers 98.5% in the shape run)"
+else
+  echo "place            FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
