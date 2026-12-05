@@ -168,7 +168,8 @@
 #      columns. Standard library only.
 #  35. vibration field, device-side parts (crates/vib-core, issue #202): unit tests of the band filters, window
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
-#      the crate also builds for wasm32. The simulated floor that drives it comes in a later pull request.
+#      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
+#      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
