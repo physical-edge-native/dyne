@@ -318,6 +318,25 @@ pub mod vib {
     pub const CFG_THRESHOLD: u32 = 3;
     /// Configuration key: accelerometer axis used (`AXIS_*`, default `AXIS_AUTO`).
     pub const CFG_AXIS: u32 = 4;
+    /// Configuration key: the device's position x \[m\] (shared with the neighbours for the fit; default 0).
+    pub const CFG_POS_X: u32 = 5;
+    /// Configuration key: the device's position y \[m\] (default 0).
+    pub const CFG_POS_Y: u32 = 6;
+    /// Configuration key: coarse grid spacing of the fit \[m\] (default 0.2).
+    pub const CFG_FIT_COARSE: u32 = 7;
+    /// Configuration key: fine grid spacing of the fit \[m\] (default 0.05).
+    pub const CFG_FIT_FINE: u32 = 8;
+    /// Configuration key: smallest distance used in the fit \[m\] (default 0.025).
+    pub const CFG_FIT_R_MIN: u32 = 9;
+    /// Configuration key: decay exponent p of `E = A · r^(−p)` (default 1; a value ≤ 0 fits p too).
+    pub const CFG_FIT_DECAY: u32 = 10;
+
+    /// Values per record of the `IFACE_BAND` exchanged with the neighbours (`QTY_INERTIAL`): x, y,
+    /// window, the three band energies, and 1 if the window had an onset (else 0). A message holds the
+    /// sender's own last finished window first, then the records it last received directly from each of
+    /// its neighbours (one hop of relay), so after two steps a device holds every device within two grid
+    /// steps (its 3 × 3 neighbourhood and the devices two steps away in a straight line).
+    pub const PER_RECORD: u32 = 7;
 
     /// Axis x, y or z (0, 1, 2).
     pub const AXIS_X: u32 = 0;
@@ -354,6 +373,24 @@ pub mod vib {
     pub const G_AXIS: u32 = 8;
     /// `dyne_get` index: count of late samples.
     pub const G_LATE: u32 = 9;
+    /// `dyne_get` index: window of the last fit (−1 if none). A device fits a window two steps after it
+    /// ends, when its own window had an onset, its energy (sum of the bands) is the largest among the
+    /// records it holds for that window (ties go to the smaller y, then the smaller x), and it holds at
+    /// least 3 records. Two devices more than two grid steps apart do not see each other's records, so
+    /// both can fit the same window.
+    pub const G_FIT_WINDOW: u32 = 10;
+    /// `dyne_get` index: located x \[m\] of the last fit.
+    pub const G_FIT_X: u32 = 11;
+    /// `dyne_get` index: located y \[m\].
+    pub const G_FIT_Y: u32 = 12;
+    /// `dyne_get` index: decay exponent of the last fit.
+    pub const G_FIT_P: u32 = 13;
+    /// `dyne_get` index: sum of squared residuals of `log E` of the last fit.
+    pub const G_FIT_RESIDUAL: u32 = 14;
+    /// `dyne_get` index: number of devices in the last fit.
+    pub const G_FIT_DEVICES: u32 = 15;
+    /// `dyne_get` index: number of records held for the device's last finished window (itself included).
+    pub const G_HELD: u32 = 16;
     /// Number of `dyne_get` values.
-    pub const G_LEN: u32 = 10;
+    pub const G_LEN: u32 = 17;
 }
