@@ -19,8 +19,9 @@
 #   5. determinism: two runs with the same arguments produce identical output
 #   6. firmware host tests, built with the host C compiler: the node id selection of node-esp32, and the
 #      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29),
-#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), and the
-#      cooperative-run log kept on the devices (records, JSON, batches; issue #167)
+#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), the
+#      cooperative-run log kept on the devices (records, JSON, batches; issue #167), and the C decoder
+#      of wire format v2: golden bytes and malformed input (issue #230)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
 #      a one-bit change in an input is detected (needs Python 3.8+, standard library only); the PC side of a device
 #      leaving and rejoining (scripts/rejoin_announcer.py --self-test, issue #143)
@@ -55,6 +56,9 @@
 #  15. tutorial solver (examples/decay1d-actor, docs/en/tutorial.md): built as written in the tutorial, it must
 #      give "RESULT: PASS (bit-exact)" split over 4 devices, and over 8 devices with 10% loss, delay and one
 #      device replaced while running (issue #7)
+#      Also (issue #269): the tutorial's step-5 variant with the left border's terms reordered must FAIL, and
+#      scripts/field1d_compare.py (the 1D device-vs-simulator comparison) must PASS on a record made from a 4-device
+#      simulator run and FAIL when one value of it is changed by one unit in the last place.
 #  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
 #  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
@@ -162,10 +166,14 @@
 #  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
 #      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
 #      columns. Standard library only.
+#  35. vibration field, device-side parts (crates/vib-core, issue #202): unit tests of the band filters, window
+#      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
+#      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
+#      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
 #  37. device placement planner (dyne-place, issue #200, step 1): on the measured 2026-11-21 room and the tutorial
 #      room the planned coverage for 2, 4 and 6 devices equals pinned lines, and the shape computation on the planned
 #      4-device scene of the measured room covers the pinned share of the surfaces (the planner's ray model against
-#      the simulator's own score). Steps 35 and 36 are in pull requests #261 and #273.
+#      the simulator's own score). Step 36 is in pull request #273.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -288,6 +296,8 @@ if [ -z "$cc_bin" ]; then
   echo "sync             SKIP (no C compiler)"
   echo "member           SKIP (no C compiler)"
   echo "perf             SKIP (no C compiler)"
+  echo "wire2            SKIP (no C compiler)"
+  echo "wire2_malformed  SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -297,6 +307,9 @@ else
   host_test perf node-esp32/host_test/perf_test.c node-esp32/main/dyne_perf_core.c
   # the device log's batches, put back together on the PC side in step 24 (issue #167)
   "$tdir/perf_test${EXE}" --emit > target/ci-perf-mqtt.jsonl || fail=1
+  # issue #230: the firmware's C decoder of wire format v2 (golden bytes, and malformed input)
+  host_test wire2 node-esp32/host_test/wire2_selftest.c node-esp32/main/dyne_wire2.c
+  host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
   rm -rf "$tdir"
 fi
 
@@ -485,6 +498,39 @@ echo "== [15] tutorial solver: decay1d (docs/en/tutorial.md) =="
 WT="examples/decay1d-actor/target/wasm32-unknown-unknown/release/decay1d_actor.wasm"
 expect_pass "tutorial-4" "$SIM1" --wasm "$WT" --nodes 4 --points 65 --steps 2000
 expect_pass "tutorial-faults" "$SIM1" --wasm "$WT" --nodes 8 --points 65 --steps 2000 --loss 0.1 --lat-ms 5 --lat-jitter-ms 3 --handover 3@30000:60000
+# The tutorial's step 5 (issue #269): the same three border terms added in another order must FAIL the check.
+TB="target/ci-decay1d-broken"
+rm -rf "$TB"; mkdir -p "$TB"; cp -r examples/decay1d-actor/Cargo.toml examples/decay1d-actor/Cargo.lock examples/decay1d-actor/src \
+  examples/decay1d-actor/.cargo "$TB"/
+sed -i.bak 's/BC_INTERFACE => update(s.u\[0\], s.ghost\[0\], s.u\[1\], k, s.dt),/BC_INTERFACE => s.u[0] + k * (s.u[1] - 2.0 * s.u[0] + s.ghost[0]) - s.dt * K * s.u[0],/' "$TB/src/lib.rs"
+if grep -q 's.u\[1\] - 2.0 \* s.u\[0\] + s.ghost\[0\]' "$TB/src/lib.rs" \
+   && (cd "$TB" && cargo build --release --quiet --target wasm32-unknown-unknown) \
+   && line="$("$SIM1" --wasm "$TB/target/wasm32-unknown-unknown/release/decay1d_actor.wasm" --nodes 4 --points 65 --steps 2000 | grep -E "RESULT" | tail -n 1 || true)" \
+   && case "$line" in *"FAIL"*) true ;; *) false ;; esac; then
+  echo "tutorial-broken  FAIL as expected (reordered border terms are caught)"
+else
+  echo "tutorial-broken  FAIL: the reordered variant was not caught (or did not build)"; fail=1
+fi
+# The 1D hardware comparison (scripts/field1d_compare.py, issue #269) on a record made from a 4-device simulator run:
+# it must PASS as recorded and FAIL when one value is changed by one unit in the last place.
+if [ -n "$PY" ]; then
+  FD="target/ci-field1d"; rm -rf "$FD"; mkdir -p "$FD"
+  "$SIM1" --wasm "$WT" --nodes 4 --points 65 --steps 2000 --field-csv "$FD/sim4.csv" --field-every 1000 --quiet > /dev/null 2>&1 || true
+  f1_ok=1
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FD/sim4.csv" --out "$FD/rec.csv" > /dev/null || f1_ok=0
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FD/sim4.csv" --out "$FD/rec_flip.csv" --flip 2:1000:5 > /dev/null || f1_ok=0
+  "$PY" scripts/field1d_compare.py compare --record "$FD/rec.csv" --wasm "$WT" --points 65 --steps 2000 --sim "$SIM1" \
+    > "$FD/pass.log" 2>&1 || { cat "$FD/pass.log"; f1_ok=0; }
+  if "$PY" scripts/field1d_compare.py compare --record "$FD/rec_flip.csv" --wasm "$WT" --points 65 --steps 2000 --sim "$SIM1" \
+    > "$FD/flip.log" 2>&1; then cat "$FD/flip.log"; f1_ok=0; fi
+  if [ "$f1_ok" = "1" ]; then
+    echo "field1d-compare  PASS (simulated 4-device record bit-exact; one changed bit caught)"
+  else
+    echo "field1d-compare  FAIL"; fail=1
+  fi
+else
+  echo "field1d-compare  SKIP (no Python)"
+fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
 if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
@@ -886,6 +932,14 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "first-flash      SKIP (no Python)"
+fi
+
+echo "== [35] vibration field: band energies and tap location on the devices (issue #202) =="
+if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-core.log 2>&1 \
+    && cargo build --release --quiet --target wasm32-unknown-unknown >> ../../target/ci-vib-core.log 2>&1); then
+  echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
+else
+  cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
 fi
 
 echo "== [37] device placement planner (issue #200) =="
