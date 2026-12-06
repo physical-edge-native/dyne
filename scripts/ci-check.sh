@@ -170,6 +170,9 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
+#      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
+#      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -936,6 +939,22 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [39] slide-size figures from published records (issue #204) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
+  rm -rf target/ci-report
+  if "$PY" scripts/report_figures.py --out target/ci-report > target/ci-report.log 2>&1 \
+     && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
+     && [ -s target/ci-report/boundary.png ]; then
+    echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
+  else
+    cat target/ci-report.log; echo "report-figures   FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "report-figures   FAIL (numpy and matplotlib are required here: pip install numpy matplotlib)"; fail=1
+else
+  echo "report-figures   SKIP (numpy or matplotlib not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
