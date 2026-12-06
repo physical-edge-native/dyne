@@ -170,6 +170,9 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  38. the vibration solver (crates/vib-actor, issue #202): builds the WebAssembly file, then its tests compare every
+#      window's band energies, peak and onset with vib-core called directly, and the WebAssembly build with the
+#      native one, bit for bit (through wasmi). Steps 36 and 37 are in pull requests #273 and #275.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -936,6 +939,14 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [38] vibration solver, own windows (crates/vib-actor, issue #202) =="
+if (cd crates/vib-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-vib-actor.log 2>&1 \
+    && cargo test --release --quiet >> ../../target/ci-vib-actor.log 2>&1); then
+  echo "vib-actor        PASS ($(grep -o '[0-9]* passed' target/ci-vib-actor.log | awk '{s+=$1} END {print s}') tests; wasm equals native and vib-core)"
+else
+  cat target/ci-vib-actor.log; echo "vib-actor        FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

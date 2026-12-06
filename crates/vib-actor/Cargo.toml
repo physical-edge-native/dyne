@@ -1,0 +1,29 @@
+[package]
+name = "vib-actor"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "WebAssembly actor: band energies per window from accelerometer samples, for a vibration field (vib-core)"
+
+# Design record: docs/design/2026-12-04-vibration-firmware.md (issue #202).
+
+[lib]
+# cdylib = the WebAssembly solver / rlib = native unit tests
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vib-core = { path = "../vib-core" }
+# Wire format v2 and the solver interface constants (abi::vib)
+dyne-wire = { path = "../dyne-wire" }
+
+[dev-dependencies]
+# Runs the built .wasm in the tests, to compare it bit for bit with the native build and vib-core
+wasmi = "0.47"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]
