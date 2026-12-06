@@ -172,7 +172,9 @@
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
 #  36. angle errors of the simulated distance sensors (dyne-sim2d --yaw-error-sigma-deg, scripts/yaw_error_sweep.py --check,
 #      issue #153): on the measured 2026-11-21 room (seed 1, 300 steps) the error without angle errors equals pinned values,
-#      and a 3-degree sigma raises it. The option's unit test runs in step 1.
+#      and a 3-degree sigma raises it; with the angle calibration (--calibrate-yaw, step 2 of the issue) the 3-degree case
+#      comes back to pinned values within 0.2 mm of the baseline's mean, with a residual angle error below 0.05 deg.
+#      The unit tests run in step 1.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
