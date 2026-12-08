@@ -37,17 +37,33 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 /// 格子点数の上限 (差分法アクターは4096。学習用の作業領域があるため小さめ)
+#[cfg(not(feature = "small"))]
 pub const N_MAX: usize = 1024;
 /// 隠れ層の幅の上限・隠れ層数の上限 (静的確保)
+#[cfg(not(feature = "small"))]
 pub const W_MAX: usize = 32;
+#[cfg(not(feature = "small"))]
 pub const L_MAX: usize = 3;
+// Device build (issue #203): the limits are cut so the static state fits the devices. The default network (width 16,
+// one hidden layer: 49 parameters) still fits and is still trained by Levenberg–Marquardt, so for any configuration
+// within these limits the small build computes the same bits as the full one (checked in scripts/ci-check.sh).
+#[cfg(feature = "small")]
+pub const N_MAX: usize = 128;
+#[cfg(feature = "small")]
+pub const W_MAX: usize = 16;
+#[cfg(feature = "small")]
+pub const L_MAX: usize = 1;
 /// パラメータ総数 (上限構成で確保。実際に使うのは width/depth の範囲のみ)
 pub const P_MAX: usize = W_MAX + L_MAX * W_MAX + (L_MAX - 1) * W_MAX * W_MAX + W_MAX + 1;
 /// LM法 (レーベンバーグ・マルカート法) が扱える有効パラメータ数の上限。
 /// 正規方程式の行列 (P×P) を静的確保する。パラメータ数 P = W + D·W + (D−1)·W² + W + 1
 /// (W=幅, D=隠れ層数)。幅8×2層=97、幅12×2層=193、幅16×1層=49 は収まるが、
 /// 幅16×2層=321 は収まらない (その構成は Adam/SGD に落ちる)。
+#[cfg(not(feature = "small"))]
 pub const P_LM: usize = 256;
+/// Device build: exactly the parameters of the largest network it allows (width 16, one layer: 49).
+#[cfg(feature = "small")]
+pub const P_LM: usize = P_MAX;
 
 const FACE_LEFT: u32 = 0;
 const FACE_RIGHT: u32 = 1;

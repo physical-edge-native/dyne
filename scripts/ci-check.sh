@@ -170,6 +170,10 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  40. the learned solver's device build (heat1d-pinn-actor --features small, issue #203): its linear memory is one
+#      64 KB page, and on the mixed chain (classical, learned, learned, classical) and on four learned devices its fields
+#      equal the full build's bit for bit (dyne-sim --field-csv). Steps 36-39 are in pull requests #273, #275, #277 and
+#      #280.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -936,6 +940,33 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [40] learned solver, device build: one memory page, same bits as the full build (issue #203) =="
+(cd crates/heat1d-pinn-actor && cargo build --release --quiet --target wasm32-unknown-unknown \
+  && RUSTFLAGS="-C link-arg=-zstack-size=8192" cargo build --release --quiet --target wasm32-unknown-unknown \
+     --features small --target-dir target-small)
+WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+WPS="crates/heat1d-pinn-actor/target-small/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+PD="target/ci-pinn-small"; rm -rf "$PD"; mkdir -p "$PD"
+pinn_ok=1
+if [ -n "$PY" ]; then
+  pages=$("$PY" scripts/wasm_memory_pages.py "$WPS") || pinn_ok=0
+  [ "$pages" = "1" ] || { echo "device build needs $pages pages"; pinn_ok=0; }
+fi
+for v in full small; do
+  if [ "$v" = full ]; then WP="$WPF"; else WP="$WPS"; fi
+  "$SIM1" --wasm "$W1" --wasm-node "1=$WP" --wasm-node "2=$WP" --nodes 4 --points 65 --steps 40 --dt 1e-05 --alpha 1.0 \
+    --ram-cap-kb 100000 --quiet --field-csv "$PD/mixed_$v.csv" --field-every 1 > /dev/null || pinn_ok=0
+  "$SIM1" --wasm "$WP" --nodes 4 --points 65 --steps 40 --dt 1e-05 --alpha 1.0 \
+    --ram-cap-kb 100000 --quiet --field-csv "$PD/learned_$v.csv" --field-every 1 > /dev/null || pinn_ok=0
+done
+cmp -s "$PD/mixed_full.csv" "$PD/mixed_small.csv" || { echo "mixed chain: device build differs"; pinn_ok=0; }
+cmp -s "$PD/learned_full.csv" "$PD/learned_small.csv" || { echo "learned chain: device build differs"; pinn_ok=0; }
+if [ "$pinn_ok" -eq 1 ]; then
+  echo "pinn-small       PASS (1 page; mixed and learned chains bit-exact against the full build)"
+else
+  echo "pinn-small       FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
