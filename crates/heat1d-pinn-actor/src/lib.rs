@@ -227,14 +227,27 @@ pub struct Pinn {
     pub last_loss: f64,
 }
 
+/// Default training iterations per step and hidden-layer width. The device build (issue #203) defaults to the
+/// cheapest setting that still trains (1 iteration, width 8): the devices' 1D firmware path does not call dyne_cfg,
+/// and the full defaults would take about 8 s per step on an ESP32 (estimate in PR #288). Hosts that call dyne_cfg
+/// can set any value within the limits, so a full build run with these values gives the same bits.
+#[cfg(not(feature = "small"))]
+pub const DEFAULT_ITERS: u32 = 5;
+#[cfg(not(feature = "small"))]
+pub const DEFAULT_WIDTH: usize = 16;
+#[cfg(feature = "small")]
+pub const DEFAULT_ITERS: u32 = 1;
+#[cfg(feature = "small")]
+pub const DEFAULT_WIDTH: usize = 8;
+
 impl Pinn {
     pub const fn new() -> Self {
         Pinn {
-            iters: 5,
+            iters: DEFAULT_ITERS,
             lr: 1e-2,
             warm: 50,
             warm_resize: 50,
-            width: 16,
+            width: DEFAULT_WIDTH,
             depth: 1,
             lambda_b: 1.0,
             lambda_g: 0.0,
