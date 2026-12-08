@@ -6,6 +6,7 @@
 /target-exp1/
 # ワークスペース外で別ビルドするアクターは個別に指定
 /crates/heat1d-actor/target/
+/crates/heat1d-actor/target-small/
 /crates/heat1d-pinn-actor/target/
 /crates/swarm-agent-actor/target/
 /crates/heat2d-actor/target/
