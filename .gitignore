@@ -150,3 +150,9 @@ site/
 docs-site/guide/
 docs-site/demo/
 imu_fusion_out/
+# ESP-IDF (pps-recorder/ = PPS recorder firmware, issue #291)
+pps-recorder/build/
+pps-recorder/managed_components/
+pps-recorder/sdkconfig
+pps-recorder/sdkconfig.old
+pps-recorder/dependencies.lock
