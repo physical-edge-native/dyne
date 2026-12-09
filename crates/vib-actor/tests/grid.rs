@@ -31,9 +31,8 @@ fn faces(d: usize) -> [(u32, u32, u64); 4] {
     [(FACE_W, w.0, w.1), (FACE_E, e.0, e.1), (FACE_S, s.0, s.1), (FACE_N, n.0, n.1)]
 }
 
-/// Device d's sample i: gravity on z, small noise, and a 60 Hz burst from a tap at `src`, with amplitude
-/// ∝ r^(−1/2) (energy ∝ 1/r, the decay the fit assumes).
-fn sample(d: usize, i: u64, src: (f64, f64)) -> (i64, [f64; 3]) {
+/// Device d's sample i with nothing happening: gravity on z and small noise.
+fn quiet(d: usize, i: u64) -> (i64, [f64; 3]) {
     let t = i as f64 / FS;
     let t_us = (t * 1e6) as i64 + 1;
     let mut x = (i ^ ((d as u64) << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2545_F491_4F6C_DD1D;
@@ -41,14 +40,21 @@ fn sample(d: usize, i: u64, src: (f64, f64)) -> (i64, [f64; 3]) {
     x ^= x >> 7;
     x ^= x << 17;
     let noise = ((x >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.002;
+    (t_us, [noise, -noise, 9.81 + noise])
+}
+
+/// Device d's sample i: quiet, plus a 60 Hz burst from a tap at `src`, with amplitude ∝ r^(−1/2) (energy ∝ 1/r, the
+/// decay the fit assumes).
+fn sample(d: usize, i: u64, src: (f64, f64)) -> (i64, [f64; 3]) {
+    let (t_us, [ax, ay, mut az]) = quiet(d, i);
+    let t = i as f64 / FS;
     let (px, py) = dev_pos(d);
     let r = ((px - src.0).powi(2) + (py - src.1).powi(2)).sqrt().max(0.1);
-    let mut az = 9.81 + noise;
     if t >= TAP_T {
         let s = t - TAP_T;
         az += 3.0 / r.sqrt() * (-s * 30.0).exp() * (2.0 * std::f64::consts::PI * 60.0 * s).sin();
     }
-    (t_us, [noise, -noise, az])
+    (t_us, [ax, ay, az])
 }
 
 /// What a host needs from a device.
@@ -115,13 +121,18 @@ fn split(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
 
 /// Runs the grid; returns every device's outputs after every step.
 fn run(devs: &mut [Box<dyn Device>], src: (f64, f64)) -> Vec<Vec<Vec<f64>>> {
+    run_with(devs, &|d, i| sample(d, i, src))
+}
+
+/// Runs the grid on any samples (device, sample index) -> (time stamp in µs, acceleration).
+fn run_with(devs: &mut [Box<dyn Device>], sample: &dyn Fn(usize, u64) -> (i64, [f64; 3])) -> Vec<Vec<Vec<f64>>> {
     let mut next = vec![0u64; 9];
     let mut hist = Vec::new();
     for _ in 0..STEPS {
         for d in 0..9 {
             let until = devs[d].need();
             loop {
-                let (t, a) = sample(d, next[d], src);
+                let (t, a) = sample(d, next[d]);
                 if t > until {
                     break;
                 }
@@ -266,3 +277,186 @@ fn wasm_grid_equals_native_grid() {
     assert!(hn[16].iter().any(|o| o[G_FIT_WINDOW as usize] == 2.0));
 }
 
+
+// ==== The simulated floor through the devices (issue #202) ====
+//
+// The floor of crates/dyne-native/tests/vibration_floor.rs (the 2D wave equation on 4 m × 4 m, spacing 0.02 m, wave
+// speed 100 m/s, absorbing edges, a Gaussian tap) gives the vertical acceleration at the nine devices, which sit at
+// 0.5, 2.0 and 3.5 m on each axis: the same 3 × 3 grid as above, moved by (0.5, 0.5) m. The tap starts at the first
+// sample of window 2. The devices get two windows of the floor's response on top of `quiet`, and only `quiet` after
+// that (the absorbing edges have taken the wave out by then). Checks written before the first run: the loudest device
+// locates every one of the design record's 10 taps within 0.25 m (the design record's tolerance), its fit equals
+// vib-core's on the same records, and the WebAssembly devices give the same bits as the native ones on one tap.
+
+mod floor {
+    use std::sync::{Arc, Mutex};
+
+    use dyne_native::decomp::{Block, Decomposition};
+    use dyne_native::patch::{run_threaded, PatchError, PatchSolver};
+    use dyne_native::wave2d::{Initial, Outer, Wave2dPatch, Wave2dProblem, MIN_POINTS};
+
+    pub const POINTS: usize = 201;
+    pub const H: f64 = 0.02;
+    const C: f64 = 100.0;
+    const SUB: u64 = 10;
+    const SIGMA: f64 = 0.08;
+    const AMP: f64 = 1e-3;
+    /// The devices' offset on the floor: device d sits at dev_pos(d) + (OFFSET, OFFSET).
+    pub const OFFSET: f64 = 0.5;
+    /// Accelerations given to the devices: two windows of 208 samples.
+    pub const K: usize = 2 * 208;
+    /// The 10 fixed taps of the design record, in floor coordinates.
+    pub const TAPS: [(f64, f64); 10] = [
+        (1.00, 1.00), (2.10, 0.80), (3.20, 1.30), (0.90, 2.40), (2.00, 2.00),
+        (2.75, 2.65), (3.40, 3.10), (1.30, 3.30), (2.45, 3.45), (1.70, 1.55),
+    ];
+
+    fn grid_index(d: usize) -> [usize; 2] {
+        let idx = [25, 100, 175];
+        [idx[d % 3], idx[d / 3]]
+    }
+
+    struct Sampled {
+        inner: Wave2dPatch,
+        points: Vec<(usize, usize)>,
+        done: u64,
+        out: Arc<Mutex<Vec<Vec<f64>>>>,
+    }
+
+    impl Sampled {
+        fn new(p: &Wave2dProblem, b: &Block<2>, out: Arc<Mutex<Vec<Vec<f64>>>>) -> Result<Self, PatchError> {
+            let mut points = Vec::new();
+            for d in 0..9 {
+                let g = grid_index(d);
+                let (i, j) = (g[0] as isize - b.origin[0] as isize, g[1] as isize - b.origin[1] as isize);
+                if i >= 0 && j >= 0 && (i as usize) < b.size[0] && (j as usize) < b.size[1] {
+                    points.push((d, j as usize * b.size[0] + i as usize));
+                }
+            }
+            let mut s = Sampled { inner: Wave2dPatch::new(p, b)?, points, done: 0, out };
+            s.record()?;
+            Ok(s)
+        }
+        fn record(&mut self) -> Result<(), PatchError> {
+            if self.points.is_empty() {
+                return Ok(());
+            }
+            let f = self.inner.field()?;
+            let mut out = self.out.lock().unwrap();
+            for &(d, at) in &self.points {
+                out[d].push(f[at]);
+            }
+            Ok(())
+        }
+    }
+
+    impl PatchSolver for Sampled {
+        fn outbox(&mut self, out: &mut Vec<u8>) -> Result<(), PatchError> {
+            self.inner.outbox(out)
+        }
+        fn inbox(&mut self, framed: &[u8]) -> Result<(), PatchError> {
+            self.inner.inbox(framed)
+        }
+        fn step(&mut self) -> Result<(), PatchError> {
+            self.inner.step()?;
+            self.done += 1;
+            if self.done % SUB == 0 {
+                self.record()?;
+            }
+            Ok(())
+        }
+        fn field(&mut self) -> Result<Vec<f64>, PatchError> {
+            self.inner.field()
+        }
+    }
+
+    /// Vertical acceleration at every device: a[d][k] for k = 0..K, the second difference of the displacement around
+    /// sample k + 1 (sample 0 is the tap's initial displacement, as in vibration_floor.rs).
+    pub fn accelerations(tap: (f64, f64)) -> Vec<Vec<f64>> {
+        let p = Wave2dProblem {
+            points: [POINTS, POINTS],
+            h: H,
+            c: C,
+            dt: 1.0 / (super::FS * SUB as f64),
+            initial: Initial::Gauss { x0: tap.0, y0: tap.1, sigma: SIGMA, amp: AMP },
+            outer: [Outer::Absorbing; 4],
+        };
+        let out = Arc::new(Mutex::new(vec![Vec::new(); 9]));
+        let d = Decomposition::new(p.points, [3, 3], MIN_POINTS).unwrap();
+        run_threaded(&d, SUB * (K as u64 + 1), |b| Sampled::new(&p, b, out.clone())).unwrap();
+        let u = out.lock().unwrap().clone();
+        let ts = 1.0 / super::FS;
+        u.iter()
+            .map(|u| {
+                assert_eq!(u.len(), K + 2);
+                (1..=K).map(|k| (u[k + 1] - 2.0 * u[k] + u[k - 1]) / (ts * ts)).collect()
+            })
+            .collect()
+    }
+}
+
+/// The first sample of window 2 (time stamps (0.5, 0.75] s, see `quiet`).
+const FLOOR_I0: u64 = 417;
+
+fn floor_samples(acc: &[Vec<f64>]) -> impl Fn(usize, u64) -> (i64, [f64; 3]) + '_ {
+    move |d, i| {
+        let (t, mut a) = quiet(d, i);
+        if i >= FLOOR_I0 && ((i - FLOOR_I0) as usize) < floor::K {
+            a[2] += acc[d][(i - FLOOR_I0) as usize];
+        }
+        (t, a)
+    }
+}
+
+/// Every tap of the design record is located within 0.25 m by the loudest device, through the devices' own windows,
+/// the exchange and the fit; the fit equals vib-core's on the same records.
+#[test]
+fn floor_taps_are_located_by_the_devices() {
+    let mut worst: f64 = 0.0;
+    let mut report = String::new();
+    for tap in floor::TAPS {
+        let acc = floor::accelerations(tap);
+        let h = run_with(&mut natives(), &floor_samples(&acc));
+        let last = &h[16];
+        let fitted: Vec<usize> = (0..9).filter(|&d| last[d][G_FIT_WINDOW as usize] == 2.0).collect();
+        assert_eq!(fitted.len(), 1, "tap {tap:?}: exactly one device fits");
+        let d = fitted[0];
+        let o = &last[d];
+        let (x, y) = (o[G_FIT_X as usize] + floor::OFFSET, o[G_FIT_Y as usize] + floor::OFFSET);
+        let err = ((x - tap.0).powi(2) + (y - tap.1).powi(2)).sqrt();
+        worst = worst.max(err);
+        report += &format!("tap ({:.2}, {:.2}): device {d} -> ({x:.3}, {y:.3}), error {err:.3} m\n", tap.0, tap.1);
+        let (i, j) = ((d % 3) as i64, (d / 3) as i64);
+        let nb: Vec<usize> = (0..9).filter(|&m| ((m % 3) as i64 - i).abs() + ((m / 3) as i64 - j).abs() <= 2).collect();
+        let pos: Vec<(f64, f64)> = nb.iter().map(|&m| dev_pos(m)).collect();
+        let en: Vec<f64> = nb
+            .iter()
+            .map(|&m| h[14][m][G_ENERGY as usize] + h[14][m][G_ENERGY as usize + 1] + h[14][m][G_ENERGY as usize + 2])
+            .collect();
+        let f = locate_coarse_fine(&pos, &en, 0.2, 0.05, 0.025, Decay::Fixed(1.0)).unwrap();
+        assert_eq!((f.x, f.y), (o[G_FIT_X as usize], o[G_FIT_Y as usize]), "tap {tap:?}");
+    }
+    println!("{report}worst error {worst:.3} m (tolerance 0.25 m)");
+    assert!(worst <= 0.25, "{report}worst error {worst:.3} m exceeds 0.25 m");
+}
+
+/// On the simulated floor too, nine WebAssembly devices give the same bits as nine native ones.
+#[test]
+fn floor_wasm_grid_equals_native_grid() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/vib_actor.wasm");
+    let bytes = std::fs::read(path).expect("build the WebAssembly file first (cargo build --release --target wasm32-unknown-unknown)");
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, &bytes[..]).unwrap();
+    let acc = floor::accelerations(floor::TAPS[4]);
+    let mut wasm: Vec<Box<dyn Device>> = (0..9).map(|d| Box::new(Wasm::new(&engine, &module, d)) as Box<dyn Device>).collect();
+    let hw = run_with(&mut wasm, &floor_samples(&acc));
+    let hn = run_with(&mut natives(), &floor_samples(&acc));
+    for s in 0..STEPS {
+        for d in 0..9 {
+            for k in 0..G_LEN as usize {
+                assert_eq!(hw[s][d][k].to_bits(), hn[s][d][k].to_bits(), "step {s} device {d} index {k}");
+            }
+        }
+    }
+    assert!(hn[16].iter().any(|o| o[G_FIT_WINDOW as usize] == 2.0));
+}
