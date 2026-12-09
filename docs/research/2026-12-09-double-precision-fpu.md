@@ -37,23 +37,35 @@ Measured in this repository:
 - **The cost of an `f64` operation on the ESP32.** Each one is a software routine of "tens to over a hundred cycles".
   The classic interpreter adds about 10–30 cycles per instruction to fetch and dispatch it
   (docs/2026-11-11-esp32-interp-bench.md).
-- **The whole mix.** The wave2d small solver costs 0.74–0.79 µs per executed WebAssembly instruction on a 240 MHz
-  ESP32. That is about 180–190 cycles per instruction, averaged over all instructions, not only `f64` ones. The figure
-  divides the step time measured on hardware (107.7–113.7 ms for a 41 × 41 patch, docs/2026-11-17-wave2d-hw-day1.md)
-  by the number of executed instructions, 144,830 per step. That count comes from a wasmi run on the PC made by the
-  night run, which is not committed. The state was in external RAM (PSRAM) in that run, so memory access is part of
-  the cost. docs/research/2026-12-07-single-precision.md reached the same conclusion from operation counts:
-  arithmetic is probably not most of the step time.
+- **The whole mix** (measured with `recfuel --mix`, #295 / PR #296). The wave2d device build on a 41 × 41 patch
+  executes about 348,000 WebAssembly instructions per step. The step takes 107.7–113.7 ms on a 240 MHz ESP32, with
+  the state in external RAM (PSRAM) (docs/2026-11-17-wave2d-hw-day1.md). That is **about 74–79 cycles per
+  instruction**, averaged over all instructions.
 
-What a hardware unit could gain follows Amdahl's law. Only the `f64` share of the run shrinks to a few cycles per
-operation; the dispatch cost and the integer work (indexing, loads, stores) stay. Two consequences:
+  **Correction (2026-12-09):** the first version of these notes said 180–190 cycles per instruction. It divided by
+  wasmi's fuel (about 141,000 per step), which is not an instruction count.
 
-- **The ceiling is unknown.** The `f64` share of executed instructions has not been measured for any Dyne solver.
-  If it is a third, even a free FPU saves at most about two-thirds of the time. With a 480 MHz core instead of
-  240 MHz, about another factor of 2 comes on top.
-- **A cheap measurement comes first.** Count the executed instructions by kind (`f64` arithmetic, other arithmetic,
-  memory, control) with an instrumented wasmi run on the PC. This needs no hardware and would give the ceiling for
-  each solver before any board is chosen. It is a small level 0 task that could be opened under #72.
+**Shares of executed instructions** (CRCs match the recordings, so the counting did not change the computation):
+
+| solver (device build) | instructions per step | `f64` arithmetic | `f64` compare | locals/constants | integer | memory | control |
+|---|---|---|---|---|---|---|---|
+| wave2d, 41 × 41 | about 348,000 | 4.6 % | 0.0 % | 55.8 % | 17.7 % | 10.1 % | 11.8 % |
+| room shape (sdf2d), 36 × 27 | about 875,000 | 6.7 % | 2.5 % | 53.9 % | 12.2 % | 10.0 % | 14.0 % |
+
+What a hardware unit could gain follows Amdahl's law. Only the `f64` share shrinks to a few cycles per operation;
+the interpreter's dispatch and the integer, memory and local-variable work stay.
+
+- **Wave solver.** About 16,000 `f64` operations per step. At an assumed 100–200 cycles each in software (the range
+  above, including the interpreter's dispatch), that is about 6–12 % of the step's 26–27 million cycles. A free FPU
+  at the same clock would make the step only about **1.1× faster**.
+- **Room-shape solver.** Its `f64` share is larger (9 % with comparisons), so the ceiling is somewhat higher, but of
+  the same order.
+- **What would help more.** A 480 MHz core instead of 240 MHz gives about a factor of 2 on top, from the clock alone.
+  Most of the time goes to the interpreter itself (local variables and constants are over half of the
+  instructions). Ahead-of-time compilation (#73/#74) or WAMR's fast interpreter would help these solvers far more
+  than a double-precision FPU.
+- **Not measured:** `mlp-actor` (erg's policy). Its matrix products should have a much higher `f64` share, so a
+  double-precision FPU may matter more there. It uses another interface and has no recording yet.
 
 The same reasoning applies to the ESP32-S3: its single-precision FPU does nothing for `f64`. Espressif's own note
 says double operations on cores with only a single-precision FPU "must still be emulated in software"
@@ -76,9 +88,9 @@ says double operations on cores with only a single-precision FPU "must still be 
 
 ## 4. What this suggests (for the maintainer's decision; not a decision)
 
-- **Before any purchase**, measure the `f64` share of executed instructions on the PC (section 2). If it is small,
-  the interpreter, not the arithmetic, is the limit, and #73/#74 (ahead-of-time compilation) matter more than the
-  FPU.
+- **For the 2D solvers, the FPU is not the limit.** The `f64` share is 5–9 % of executed instructions (section 2),
+  so the interpreter is what limits them, and #73/#74 (ahead-of-time compilation) matter more than the FPU. Measure
+  `mlp-actor`'s share before deciding anything for erg's policies.
 - **If a board is tried later**, the Pico 2 W is the cheapest certified option with a radio. Its double-precision
   coprocessor is non-standard, though, so the bits and the speed both need a check on the board. A Cortex-M7 board
   with a radio is the standard-FPU option; its certification for Japan must be confirmed first.
