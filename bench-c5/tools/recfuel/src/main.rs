@@ -2,6 +2,11 @@
 //! (2026-11-11、docs/2026-11-11-shape-speedup.md)
 //!
 //! 使い方: recfuel [--mix] <actor.wasm> <record.rec> [<record.rec> ...]
+//!         recfuel [--mix] --mlp <mlp_actor.wasm> <model.dynm> <rows>
+//!
+//! --mlp (issue #295): loads a .dynm model into mlp-actor, evaluates `rows` inputs in one batch with the same inputs
+//! as bench-c5 (bench_ref.py bench_input), and prints the fuel, the output CRC (compare with bench-c5/expected.txt)
+//! and, with --mix, the shares of the evaluation alone.
 //!
 //! --mix (issue #295): the solver is rewritten (walrus) so that every executed WebAssembly instruction is counted
 //! by kind, and the shares are printed after each record (`recmix` line). The counting does not change what the
@@ -143,6 +148,61 @@ fn print_mix(store: &mut Store<()>, inst: &wasmi::Instance, name: &str) {
     println!();
 }
 
+fn mix_counts(store: &Store<()>, inst: &wasmi::Instance) -> Option<Vec<u64>> {
+    inst.get_global(store, "mix_0")?;
+    Some(
+        (0..MIX_NAMES.len())
+            .map(|k| match inst.get_global(store, &format!("mix_{k}")).unwrap().get(store) {
+                wasmi::Val::I64(x) => x as u64,
+                _ => 0,
+            })
+            .collect(),
+    )
+}
+
+/// mlp-actor: one batch of `rows` inputs, as bench-c5 runs it.
+fn run_mlp(engine: &Engine, module: &Module, dynm: &[u8], rows: u32, name: &str) {
+    let mut store = Store::new(engine, ());
+    store.set_fuel(FUEL0).unwrap();
+    let inst = Linker::<()>::new(engine).instantiate(&mut store, module).unwrap().start(&mut store).unwrap();
+    let mem = inst.get_memory(&store, "memory").unwrap();
+    let call0 = |store: &mut Store<()>, f: &str| -> u32 {
+        inst.get_typed_func::<(), u32>(&*store, f).unwrap().call(store, ()).unwrap()
+    };
+    let lb = call0(&mut store, "dyne_load_buf");
+    mem.write(&mut store, lb as usize, dynm).unwrap();
+    let rc = inst.get_typed_func::<u32, i32>(&store, "dyne_model_load").unwrap().call(&mut store, dynm.len() as u32).unwrap();
+    assert_eq!(rc, 0, "dyne_model_load");
+    let n_in = call0(&mut store, "dyne_model_n_in");
+    let n_out = call0(&mut store, "dyne_model_n_out");
+    let mut x = Vec::with_capacity((rows * n_in) as usize * 8);
+    for r in 0..rows as i64 {
+        for i in 0..n_in as i64 {
+            x.extend_from_slice(&((((37 * r + 11 * i) % 201) - 100) as f64 / 64.0).to_le_bytes());
+        }
+    }
+    let ib = call0(&mut store, "dyne_in_buf");
+    mem.write(&mut store, ib as usize, &x).unwrap();
+    let before = mix_counts(&store, &inst);
+    let f0 = FUEL0 - store.get_fuel().unwrap();
+    let r = inst.get_typed_func::<u32, i32>(&store, "dyne_model_eval_batch").unwrap().call(&mut store, rows).unwrap();
+    let fuel = FUEL0 - store.get_fuel().unwrap() - f0;
+    assert_eq!(r, n_out as i32, "dyne_model_eval_batch");
+    let ob = call0(&mut store, "dyne_out_buf");
+    let mut out = vec![0u8; (rows * n_out) as usize * 8];
+    mem.read(&store, ob as usize, &mut out).unwrap();
+    println!("recfuel item={name} rows={rows} n_in={n_in} n_out={n_out} fuel_per_row={:.0} crc=0x{:08X}", fuel as f64 / rows as f64, crc32(&out));
+    if let (Some(b), Some(a)) = (before, mix_counts(&store, &inst)) {
+        let v: Vec<u64> = a.iter().zip(&b).map(|(a, b)| a - b).collect();
+        let total: u64 = v.iter().sum();
+        print!("recmix item={name} per_row={:.0}", total as f64 / rows as f64);
+        for (k, n) in v.iter().enumerate() {
+            print!(" {}={:.1}%", MIX_NAMES[k], 100.0 * *n as f64 / total.max(1) as f64);
+        }
+        println!();
+    }
+}
+
 fn replay(engine: &Engine, module: &Module, rec: &[u8], name: &str) {
     let mut store = Store::new(engine, ());
     store.set_fuel(FUEL0).unwrap();
@@ -276,7 +336,8 @@ fn replay(engine: &Engine, module: &Module, rec: &[u8], name: &str) {
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     let mix = args.iter().any(|a| a == "--mix");
-    args.retain(|a| a != "--mix");
+    let mlp = args.iter().any(|a| a == "--mlp");
+    args.retain(|a| a != "--mix" && a != "--mlp");
     if args.len() < 3 {
         eprintln!("使い方: recfuel [--mix] <actor.wasm> <record.rec> ...");
         std::process::exit(2);
@@ -289,6 +350,13 @@ fn main() {
         bin = instrument(&bin);
     }
     let module = Module::new(&engine, &bin[..]).expect("wasm のコンパイル");
+    if mlp {
+        let dynm = std::fs::read(&args[2]).expect(".dynm の読み込み");
+        let rows: u32 = args.get(3).map(|r| r.parse().expect("rows")).unwrap_or(1);
+        let name = std::path::Path::new(&args[2]).file_stem().unwrap().to_string_lossy().to_string();
+        run_mlp(&engine, &module, &dynm, rows, &name);
+        return;
+    }
     for r in &args[2..] {
         let rec = std::fs::read(r).expect("記録の読み込み");
         let name = std::path::Path::new(r).file_stem().unwrap().to_string_lossy().to_string();
