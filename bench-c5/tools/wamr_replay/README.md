@@ -23,6 +23,27 @@ for m in classic fast; do
 done
 ```
 
+## Ahead-of-time (issue #301)
+
+`wamrc` builds against the distribution's LLVM: on Ubuntu, `apt-get install llvm-18-dev zlib1g-dev libzstd-dev`.
+
+```
+cmake -S wamr/wamr-compiler -B build-wamrc -DCMAKE_BUILD_TYPE=Release \
+  -DWAMR_BUILD_WITH_CUSTOM_LLVM=1 -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+make -C build-wamrc -j
+cmake -S wamr/product-mini/platforms/linux -B build-aot -DCMAKE_BUILD_TYPE=Release \
+  -DWAMR_BUILD_INTERP=0 -DWAMR_BUILD_AOT=1 -DWAMR_BUILD_JIT=0 -DWAMR_BUILD_LIBC_WASI=0 -DWAMR_BUILD_LIBC_BUILTIN=1
+make -C build-aot -j iwasm
+gcc -O2 -Iwamr/core/iwasm/include bench-c5/tools/wamr_replay/wamr_replay.c build-aot/libiwasm.a -lm -lpthread -ldl \
+  -o replay-aot
+build-wamrc/wamrc --opt-level=3 -o wave.aot <solver.wasm>      # then: replay-aot wave.aot <record.rec>
+```
+
+- **Version.** The `.aot` format depends on WAMR's version (format 4 in 2.4.0, 5 in 2.4.6). A device only loads
+  files made by the same version as its runtime.
+- **Xtensa.** With Ubuntu's LLVM 18, `wamrc --target=xtensa` crashes.
+- **RISC-V.** `--target=riscv32 --target-abi=ilp32 --cpu=generic-rv32 --cpu-features=+m,+a,+c` works.
+
 ## Run
 
 ```
