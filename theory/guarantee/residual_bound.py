@@ -196,11 +196,14 @@ def sim_blocks(nodes, points, learned=None):
             for i in range(nodes)]
 
 
-def simulator(sim, wasm, log, nodes=1, points=17, steps=40, dt=1e-4, alpha=1.0, fd_wasm=None, learned=None):
+def simulator(sim, wasm, log, nodes=1, points=17, steps=40, dt=1e-4, alpha=1.0, fd_wasm=None, learned=None,
+              series=None):
     """Run the learned solver on `nodes` devices in dyne-sim (fixed-value ends) and check, against the idealised map
     of the same split (checker.Model): the distance from the exact sequence stays under the sum of the one-step
     defects, and in every step and every region the defect is at most the largest deviation at the region's ends
-    (from the explicit border target, or from 0 at a fixed-value end) plus the backward-Euler residual inside."""
+    (from the explicit border target, or from 0 at a fixed-value end) plus the backward-Euler residual inside.
+    If `series` is a list, (step, distance from the exact sequence, sum of the defects) is appended for every step
+    (for the slide figure, scripts/report_figures.py, issue #204)."""
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, 'field.csv')
         if fd_wasm is None:
@@ -236,6 +239,8 @@ def simulator(sim, wasm, log, nodes=1, points=17, steps=40, dt=1e-4, alpha=1.0, 
         v = m.step(v)
         err = np.abs(u_next - v).max()
         ok &= err <= total + 1e-12
+        if series is not None:
+            series.append((k + 1, float(err), float(total)))
         worst = max(worst, err / total if total > 0 else 0.0)
         for kind, s0, e0 in m.blocks:
             if kind == 'fd':  # the classical solver computes the map itself: only rounding differences

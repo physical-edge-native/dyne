@@ -944,9 +944,13 @@ fi
 echo "== [39] slide-size figures from published records (issue #204) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
   rm -rf target/ci-report
-  if "$PY" scripts/report_figures.py --out target/ci-report > target/ci-report.log 2>&1 \
+  # the error-bound figure (#197) runs the learned solver in dyne-sim; its WebAssembly is built in step 23
+  WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  if "$PY" scripts/report_figures.py --out target/ci-report --sim "$SIM1" --wasm "$WPF" --fd-wasm "$W1" \
+       > target/ci-report.log 2>&1 \
      && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
-     && [ -s target/ci-report/boundary.png ]; then
+     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ]; then
     echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
   else
     cat target/ci-report.log; echo "report-figures   FAIL"; fail=1

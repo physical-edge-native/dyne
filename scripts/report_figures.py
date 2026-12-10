@@ -14,6 +14,9 @@ Figures:
                                   (measured/2026-11-21-siteA-imu/analysis/extra.json)
   boundary.png                    interfaces and boundary of the tutorial room, with and without four regions
                                   (scripts/boundary_figure.py)
+  error-bound-mixed-chain.png     learned and classical solvers in one 4-device chain: distance from the exact
+                                  sequence against the bound, every step (theory/guarantee/residual_bound.py, simulator;
+                                  only with --sim, --wasm and --fd-wasm, issue #197)
 
 Needs numpy and matplotlib. Written by an AI assistant (Claude Code).
 """
@@ -96,9 +99,41 @@ def boundary(out):
     B.draw(B.geometry(), out, font_scale=2.0, figsize=SIZE)
 
 
+def error_bound(plt, out, sim, wasm, fd_wasm):
+    """The mixed chain of the residual-bound check (#197): 4 devices, the learned solver on devices 1 and 3."""
+    sys.path.insert(0, os.path.join(ROOT, "theory", "guarantee"))
+    import residual_bound as RB
+    series = []
+    ok = RB.simulator(sim, wasm, lambda *_: None, nodes=4, points=65, steps=40, dt=1e-5, fd_wasm=fd_wasm,
+                      learned={1, 3}, series=series)
+    if not ok:
+        raise SystemExit("error-bound figure: the residual-bound check failed")
+    k = [s[0] for s in series]
+    err = [s[1] for s in series]
+    bound = [s[2] for s in series]
+    fig, ax = plt.subplots(figsize=SIZE)
+    ax.fill_between(k, err, bound, color=C2, alpha=0.10, lw=0)
+    ax.plot(k, bound, color=C2, lw=3, ls="--", label="bound: sum of the learned solver's one-step defects")
+    ax.plot(k, err, color=C1, lw=3, marker="o", ms=5, label="distance from the exact scheme (largest point)")
+    ax.set_yscale("log")
+    ax.set_xlabel("step")
+    ax.set_ylabel("error (temperature units)")
+    ax.set_xlim(0, max(k) + 1)
+    ax.set_title("Learned and classical solvers in one chain: the error stays under its bound (simulator)")
+    ax.text(0.99, 0.04, "4 devices; learned solver on devices 1 and 3, classical on 0 and 2; heat equation, 65 points",
+            transform=ax.transAxes, ha="right", va="bottom", color=MUTED, fontsize=15)
+    ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1.0, 0.1))
+    fig.tight_layout()
+    fig.savefig(out, dpi=DPI)
+    plt.close(fig)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", default=os.path.join(ROOT, "docs-site", "img", "report"))
+    ap.add_argument("--sim", help="dyne-sim binary, for the error-bound figure")
+    ap.add_argument("--wasm", help="heat1d_pinn_actor.wasm (learned solver), for the error-bound figure")
+    ap.add_argument("--fd-wasm", help="heat1d_actor.wasm (classical solver), for the error-bound figure")
     a = ap.parse_args(argv)
     import numpy as np
     import matplotlib
@@ -113,6 +148,9 @@ def main(argv=None):
         made.append(name)
     boundary(os.path.join(a.out, "boundary.png"))
     made.append("boundary.png")
+    if a.sim and a.wasm and a.fd_wasm:
+        error_bound(plt, os.path.join(a.out, "error-bound-mixed-chain.png"), a.sim, a.wasm, a.fd_wasm)
+        made.append("error-bound-mixed-chain.png")
     print("report figures: " + ", ".join(made))
     return 0
 
