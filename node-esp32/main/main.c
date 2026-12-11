@@ -45,6 +45,7 @@
 #include "node_v2.h"    /* 2026-11-08: メールボックス方式のアクター用の経路 */
 #include "dyne_ops.h"      /* 2026-11-11: OTA・計算部品のパーティション・自己確認・稼働時間の報告 */
 #include "dyne_timesync.h" /* 2026-11-11: 時刻同期 */
+#include "dyne_energy.h"
 #include "dyne_sense.h"    /* 2026-11-13: 測距・首振り・IMU */
 #include "dyne_node_id.h"  /* 2026-11-15: ノード番号を NVS に置く (issue #19) */
 
@@ -385,6 +386,8 @@ void dyne_on_ctl(const char *payload, int len)
             /* 2026-11-11: timesync / ota_fw / ota_actor / actor_rollback / health (dyne_ops.c) */
         } else if (dyne_range_on_ctl(s, root) || dyne_imu_on_ctl(s, root)) {
             /* 2026-11-13: range / pan (dyne_range.c)、imu (dyne_imu.c) */
+        } else if (dyne_energy_on_ctl(s, root)) {
+            /* 2026-12-11: energy_send / energy_stop (dyne_energy.c, issue #310) */
         } else if (dyne_node_id_on_ctl(s, root)) {
             /* 2026-11-15: node_id (dyne_node_id.c。NVS の番号の設定・消去・報告) */
         } else if (strcmp(s, "start") == 0) {
