@@ -294,6 +294,7 @@ if [ -z "$cc_bin" ]; then
   echo "perf             SKIP (no C compiler)"
   echo "wire2            SKIP (no C compiler)"
   echo "wire2_malformed  SKIP (no C compiler)"
+  echo "energy           SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -306,6 +307,8 @@ else
   # issue #230: the firmware's C decoder of wire format v2 (golden bytes, and malformed input)
   host_test wire2 node-esp32/host_test/wire2_selftest.c node-esp32/main/dyne_wire2.c
   host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
+  # issue #310: schedule of the energy measurement's sending state (rate exact over time, request limits)
+  host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
   rm -rf "$tdir"
 fi
 
