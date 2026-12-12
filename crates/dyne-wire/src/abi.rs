@@ -9,7 +9,7 @@
 //! - [`field2d`]: face numbers, face kinds and return codes shared by the 2D field solvers
 //!   (`heat2d-actor`, `wave2d-actor`, `sdf2d-grid-actor`, `imu-fusion-actor`) and their
 //!   hosts (`dyne-sim2d`, the firmware).
-//! - [`sdf2d`], [`wave2d`], [`imu`]: configuration keys of individual solvers.
+//! - [`sdf2d`], [`wave2d`], [`imu`], [`vib`]: configuration keys of individual solvers.
 //!
 //! The 1D solvers (`heat1d-actor`) use a smaller interface without mailboxes; it is
 //! described in `docs/en/tutorial.md` and loaded by `dyne_core::actor`.
@@ -299,4 +299,61 @@ pub mod imu {
     pub const G_FUSED_DEVICES: u32 = 22;
     /// Number of `dyne_get` values (22 before 2026-11-27; indices 0..21 are unchanged).
     pub const G_LEN: u32 = 23;
+}
+
+/// Constants of the vibration solver (`vib-actor`, issue #202; added 2026-12-05 as an addition to the
+/// solver interface under pena-meta `decisions/2026-11-28-appending-to-the-solver-interface.md`).
+/// Its interface is that of [`imu`]: [`field2d`] plus `dyne_imu_push` and `dyne_imu_need_until_us`.
+/// Of the `dyne_init2d` arguments only `dt` (step \[s\]) is used. Samples are assigned to windows by
+/// time stamp: window w is (t0 + w·W, t0 + (w+1)·W\], W = `CFG_WINDOW_STEPS`·dt. Design record:
+/// `docs/design/2026-12-04-vibration-firmware.md`.
+pub mod vib {
+    /// Configuration key: steps per window (default 5).
+    pub const CFG_WINDOW_STEPS: u32 = 0;
+    /// Configuration key: time t0 \[µs\] of step 0 (synchronised time; default 0).
+    pub const CFG_T0_US: u32 = 1;
+    /// Configuration key: sample rate \[Hz\] the band filters are designed for (default 833).
+    pub const CFG_FS_HZ: u32 = 2;
+    /// Configuration key: onset threshold on the band-passed acceleration \[m/s²\] (default 0.05).
+    pub const CFG_THRESHOLD: u32 = 3;
+    /// Configuration key: accelerometer axis used (`AXIS_*`, default `AXIS_AUTO`).
+    pub const CFG_AXIS: u32 = 4;
+
+    /// Axis x, y or z (0, 1, 2).
+    pub const AXIS_X: u32 = 0;
+    /// Axis y.
+    pub const AXIS_Y: u32 = 1;
+    /// Axis z.
+    pub const AXIS_Z: u32 = 2;
+    /// The axis with the largest absolute mean acceleration (the one closest to gravity) over window 0.
+    pub const AXIS_AUTO: u32 = 3;
+
+    /// `dyne_imu_push` result: accepted.
+    pub const PUSH_OK: i32 = 0;
+    /// `dyne_imu_push` result: the sample's window is already finished (late; dropped and counted).
+    pub const PUSH_LATE: i32 = 1;
+    /// `dyne_imu_push` result: called before `dyne_init2d`.
+    pub const PUSH_NOT_READY: i32 = -1;
+
+    /// `dyne_get` index: last finished window with output (−1 if none yet). Window 0 is a warm-up in every
+    /// mode and gives no output: the band filters settle after the step of gravity at the first sample, and
+    /// `AXIS_AUTO` chooses its axis there.
+    pub const G_WINDOW: u32 = 0;
+    /// `dyne_get` index: band energies (mean square of the band-passed signal, \[(m/s²)²\]) of that
+    /// window, three values from here (5–30, 30–100 and 100–350 Hz).
+    pub const G_ENERGY: u32 = 1;
+    /// `dyne_get` index: largest absolute band-passed sample of that window \[m/s²\].
+    pub const G_PEAK: u32 = 4;
+    /// `dyne_get` index: index in that window of the first sample over the threshold (−1 if none).
+    pub const G_ONSET: u32 = 5;
+    /// `dyne_get` index: time stamp \[µs\] of that sample (−1 if none).
+    pub const G_ONSET_US: u32 = 6;
+    /// `dyne_get` index: number of samples in that window.
+    pub const G_SAMPLES: u32 = 7;
+    /// `dyne_get` index: axis in use (0, 1, 2; −1 while `AXIS_AUTO` is still choosing).
+    pub const G_AXIS: u32 = 8;
+    /// `dyne_get` index: count of late samples.
+    pub const G_LATE: u32 = 9;
+    /// Number of `dyne_get` values.
+    pub const G_LEN: u32 = 10;
 }
