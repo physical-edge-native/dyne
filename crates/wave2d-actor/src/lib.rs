@@ -106,6 +106,8 @@ pub struct Field {
     started: bool,
     scratch: [u8; SCRATCH_CAP],
     edge: [u8; 8 * SIDE_MAX],
+    /// Source terms (issue #317); empty unless dyne_source_add was called
+    src: field_source::Sources,
     dropped: u64,
     rejected: u64,
     missing: u64,
@@ -133,6 +135,7 @@ static mut S: Field = Field {
     started: false,
     scratch: [0; SCRATCH_CAP],
     edge: [0; 8 * SIDE_MAX],
+    src: field_source::Sources::new(),
     dropped: 0,
     rejected: 0,
     missing: 0,
@@ -409,6 +412,13 @@ impl Field {
                 let u = self.u[c];
                 let lap = (self.u[c - 1] - 2.0 * u + self.u[c + 1]) + (self.u[c - w] - 2.0 * u + self.u[c + w]);
                 self.p[c] = if first { u + half_nu2 * lap } else { 2.0 * u - self.p[c] + nu2 * lap };
+                if !self.src.is_empty() {
+                    // issue #317: dt² · q (half of it on the start step, as for the Laplacian), from global indices
+                    // and the global step, the same bits on every split
+                    let q = self.src.value(self.ix0 as i64 + i as i64, self.iy0 as i64 + j as i64, self.h, self.dt, self.step);
+                    let w2 = self.dt * self.dt;
+                    self.p[c] += if first { 0.5 * w2 * q } else { w2 * q };
+                }
             }
         }
         // 吸収境界 (ムーアの方法): 新しい内側の値 p[内] と古い値 u[端]・u[内] から端の点を決める
@@ -618,4 +628,21 @@ mod tests {
         assert!(base.iter().any(|&b| f64::from_bits(b) != 0.0), "the field is not trivial");
         assert_eq!(dyne_steps_done(), 42);
     }
+}
+
+/// Adds a source term (issue #317; `field_source::Source`): position (x0, y0) moving at (vx, vy), strength `amp`,
+/// Gaussian width `sigma` (0 = one grid point), oscillation frequency `freq` (0 = constant), active for steps
+/// `on <= step < off`. Returns its index, or `field_source::ADD_FULL` / `ADD_INVALID`. Every device of a split run must
+/// be given the same sources in the same order; sources are kept across `dyne_init2d` and removed by
+/// `dyne_source_clear`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn dyne_source_add(x0: f64, y0: f64, vx: f64, vy: f64, amp: f64, sigma: f64, freq: f64, on: u64, off: u64) -> i32 {
+    state().src.add(field_source::Source { x0, y0, vx, vy, amp, sigma, freq, on, off })
+}
+
+/// Removes every source term (issue #317).
+#[no_mangle]
+pub extern "C" fn dyne_source_clear() {
+    state().src.clear();
 }

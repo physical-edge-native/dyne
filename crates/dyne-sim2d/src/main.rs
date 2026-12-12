@@ -65,6 +65,10 @@
 //!   --scene PATH --h H … with the heat solver: the grid covers the scene's bounding rectangle with spacing H
 //!     (only the extent is used; walls, furniture and distance sensors are ignored by the heat solver)
 //!   --init-value T0 … every grid point starts at T0 (written with dyne_set after dyne_init2d)
+//!   --source x0,y0,vx,vy,amp,sigma,freq,on,off … a source term (issue #317; heat2d-actor and wave2d-actor): position
+//!     (x0, y0) moving at (vx, vy), strength amp, Gaussian width sigma (0 = one grid point), frequency freq (0 =
+//!     constant), active for steps on <= step < off. Repeatable; every node and the single-node run get the same list
+//!     in the same order (dyne_source_add after dyne_init2d), so the split run stays bit-exact
 //!   --temp-sensors CSV … point readings (columns id, x, y, T). Each reading goes to the node owning its nearest
 //!     grid point; after every --obs-period K-th step (default 1) that node calls dyne_observe(k, T, gamma), i.e.
 //!     u_k ← u_k + gamma·(T − u_k) (nudging, gamma = --nudge-gamma, default 0.5, 0 < gamma ≤ 1). The single-node
@@ -240,6 +244,8 @@ struct Config {
     obs_period: u64,
     /// --init-value T0: uniform initial value written with dyne_set after dyne_init2d
     init_value: Option<f64>,
+    /// --source (issue #317): source terms given to every node and to the single-node run
+    sources: Vec<[f64; 9]>,
 }
 
 fn parse_ms(s: &str) -> u64 {
@@ -316,6 +322,7 @@ fn parse_args() -> Config {
         nudge_gamma: 0.5,
         obs_period: 1,
         init_value: None,
+        sources: Vec::new(),
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -443,6 +450,11 @@ fn parse_args() -> Config {
             "--nudge-gamma" => c.nudge_gamma = val.parse().expect("--nudge-gamma <gamma>"),
             "--obs-period" => c.obs_period = val.parse().expect("--obs-period <steps>"),
             "--init-value" => c.init_value = Some(val.parse().expect("--init-value <value>")),
+            "--source" => {
+                let v: Vec<f64> = val.split(',').map(|t| t.trim().parse().expect("--source x0,y0,vx,vy,amp,sigma,freq,on,off")).collect();
+                assert_eq!(v.len(), 9, "--source takes 9 values: x0,y0,vx,vy,amp,sigma,freq,on,off");
+                c.sources.push(v.try_into().unwrap());
+            }
             "--cfg" => {
                 let (k, v) = val.split_once('=').expect("--cfg キー=値");
                 c.extra_cfg.push((k.parse().unwrap(), v.parse().unwrap()));
@@ -495,6 +507,8 @@ struct Actor2d {
     observe: Option<wasmi::TypedFunc<(u32, f64, f64), f64>>,
     /// dyne_set_step(step) -> i32 (issue #142; a rejoining device starts at its neighbours' step)
     set_step: Option<wasmi::TypedFunc<u64, i32>>,
+    /// dyne_source_add(x0, y0, vx, vy, amp, sigma, freq, on, off) -> index (issue #317)
+    source_add: Option<wasmi::TypedFunc<(f64, f64, f64, f64, f64, f64, f64, u64, u64), i32>>,
     /// dyne_cfg の呼び出しの控え (--replay-record の actor_setup 用)
     cfg_trace: Vec<(u32, f64)>,
     buf: u32,
@@ -567,6 +581,7 @@ impl Actor2d {
             set: opt!("dyne_set", (u32, f64), ()),
             observe: opt!("dyne_observe", (u32, f64, f64), f64),
             set_step: opt!("dyne_set_step", u64, i32),
+            source_add: opt!("dyne_source_add", (f64, f64, f64, f64, f64, f64, f64, u64, u64), i32),
             cfg_trace: Vec::new(),
             memory,
             store,
@@ -934,6 +949,15 @@ fn setup_faces_init(a: &mut Actor2d, b: &Block, cfg: &Config, g: &GridGeom) {
         let f = a.set.expect("--init-value needs an actor with dyne_set (heat2d-actor)");
         for k in 0..(b.nx * b.ny) as u32 {
             f.call(&mut a.store, (k, v)).unwrap();
+        }
+    }
+    if !cfg.sources.is_empty() {
+        // Source terms (issue #317): the same list in the same order on every node and on the single-node run
+        assert!(a.log.is_none(), "--source is not recorded by --dump-node");
+        let f = a.source_add.expect("--source needs an actor with dyne_source_add (heat2d-actor, wave2d-actor)");
+        for v in &cfg.sources {
+            let rc = f.call(&mut a.store, (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] as u64, v[8] as u64)).unwrap();
+            assert!(rc >= 0, "dyne_source_add rejected {v:?} (rc={rc})");
         }
     }
 }

@@ -7,6 +7,13 @@ name = "dyne-wire"
 version = "0.2.0"
 
 [[package]]
+name = "field-source"
+version = "0.2.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17,5 +24,6 @@ name = "wave2d-actor"
 version = "0.2.0"
 dependencies = [
  "dyne-wire",
+ "field-source",
  "libm",
 ]

@@ -19,6 +19,8 @@ small = []
 libm = "0.2"
 # ワイヤ形式v2の単一定義 (受信箱・送信箱のメッセージはこの規約のみ)
 dyne-wire = { path = "../dyne-wire" }
+# Source terms evaluated from global grid indices, so that split runs stay bit-exact (issue #317)
+field-source = { path = "../field-source" }
 
 [profile.release]
 panic = "abort"
