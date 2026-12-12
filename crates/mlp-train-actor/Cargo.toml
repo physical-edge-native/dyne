@@ -22,7 +22,9 @@ small = ["mlp-core/small"]
 
 [profile.release]
 panic = "abort"
-opt-level = "z"
+# 3, not "z": mlp-core's weight-row loop runs about 2.9x fewer instructions per inference at 3 (issue #297,
+# measured with bench-c5/tools/recfuel --mlp --mix); the module stays about 11 KB. The results are the same bits.
+opt-level = 3
 lto = true
 
 [workspace]

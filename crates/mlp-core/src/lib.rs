@@ -408,8 +408,20 @@ impl Mlp {
             for j in 0..ly.n_out {
                 let mut acc = 0.0f64;
                 let w_row = ly.w_off + j * ly.n_in;
-                for i in 0..ly.n_in {
-                    acc += self.param(w_row + i) * self.act_a[i];
+                // One slice per weight row, so the bounds are checked once per row instead of once per weight
+                // (issue #297). The sum runs over i in the same order as param(w_row + i) * act_a[i], so the bits are
+                // unchanged.
+                let x = &self.act_a[..ly.n_in];
+                if self.f32w {
+                    let o = self.data_off + 4 * w_row;
+                    for (c, xi) in self.load[o..o + 4 * ly.n_in].chunks_exact(4).zip(x) {
+                        acc += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 * *xi;
+                    }
+                } else {
+                    let o = self.data_off + 8 * w_row;
+                    for (c, xi) in self.load[o..o + 8 * ly.n_in].chunks_exact(8).zip(x) {
+                        acc += f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * *xi;
+                    }
                 }
                 acc += self.param(b_off + j);
                 self.act_b[j] = activate(ly.act, acc);
