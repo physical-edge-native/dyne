@@ -1,0 +1,11 @@
+[package]
+name = "field-source"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "Time-dependent source terms for Dyne's 2D field solvers, evaluated from global grid indices so that split runs stay bit-exact"
+
+[dependencies]
+# Pure-Rust math (exp, sin, round) so that every platform computes the same bits
+libm = "0.2"
