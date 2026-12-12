@@ -74,6 +74,11 @@
 //!
 //! 形の変化への追従 (2026-11-11、docs/2026-11-11-dynamic-shape.md):
 //!   --decay λ --w-forget w --disagree τ --disagree-w w … 古い観測を忘れる仕組みの設定
+//!   --yaw-error ID:DEG,... … angle error of the simulated distance sensors (issue #153): the rays of those sensor ids
+//!     point DEG degrees off their scene yaw, while the shape solver is told the scene yaw (as with an uncalibrated servo)
+//!   --yaw-error-sigma-deg S … one angle error per device (a device = a distinct sensor position, whose pan positions
+//!     share it), drawn from N(0, S degrees) with --seed; ignored when --yaw-error is given. Without either option the
+//!     frames are unchanged
 //!   --sweep-every n … 形の格子型アクターの距離の反復を n ステップに1回にする (既定 毎ステップ)
 //!   --decay-in-view … 減衰・忘却を視野の中 (そのステップに統合する光線が通る格子点) だけに効かせる
 //!   --decay-out λ … --decay-in-view のとき、視野の外の格子点を毎ステップ λ で減衰させる (既定 保つ)
@@ -181,6 +186,10 @@ struct Config {
     /// 統合の遅れ L (None = px + py − 1)
     delay: Option<u64>,
     noise_m: f64,
+    /// --yaw-error ID:DEG,... (issue #153): angle error of given sensor ids (the solver is not told)
+    yaw_error: Vec<(u32, f64)>,
+    /// --yaw-error-sigma-deg S (issue #153): one random angle error per device, N(0, S), from --seed
+    yaw_error_sigma_deg: Option<f64>,
     range_def: u32,
     carve: bool,
     fov_deg: f64,
@@ -285,6 +294,8 @@ fn parse_args() -> Config {
         w_max: 50.0,
         delay: None,
         noise_m: 0.01,
+        yaw_error: Vec::new(),
+        yaw_error_sigma_deg: None,
         range_def: sdf2d::RANGE_DEF_RADIAL,
         carve: false,
         fov_deg: 45.0,
@@ -398,6 +409,16 @@ fn parse_args() -> Config {
             "--w-max" => c.w_max = val.parse().unwrap(),
             "--delay" => c.delay = Some(val.parse().unwrap()),
             "--noise-m" => c.noise_m = val.parse().unwrap(),
+            "--yaw-error" => {
+                c.yaw_error = val
+                    .split(',')
+                    .map(|t| {
+                        let (id, deg) = t.split_once(':').expect("--yaw-error ID:DEG,...");
+                        (id.trim().parse().expect("--yaw-error: sensor id"), deg.trim().parse::<f64>().expect("--yaw-error: degrees").to_radians())
+                    })
+                    .collect()
+            }
+            "--yaw-error-sigma-deg" => c.yaw_error_sigma_deg = Some(val.parse().expect("--yaw-error-sigma-deg <degrees>")),
             "--range-def" => {
                 c.range_def = match val.as_str() {
                     "radial" => sdf2d::RANGE_DEF_RADIAL,
@@ -2251,7 +2272,26 @@ fn main() {
             max_range: cfg.max_range,
             noise_m: cfg.noise_m,
             range_def: cfg.range_def,
+            yaw_err: if !cfg.yaw_error.is_empty() {
+                cfg.yaw_error.clone()
+            } else if let Some(sd) = cfg.yaw_error_sigma_deg {
+                scene::yaw_errors_per_device(sc, sd.to_radians(), cfg.seed)
+            } else {
+                Vec::new()
+            },
         };
+        if !model.yaw_err.is_empty() {
+            let mut errs: Vec<f64> = model.yaw_err.iter().map(|e| e.1.to_degrees()).collect();
+            errs.dedup();
+            let rms = (errs.iter().map(|e| e * e).sum::<f64>() / errs.len() as f64).sqrt();
+            println!(
+                "yaw error (issue #153): {} sensors, {} distinct errors, rms {:.3} deg, max |e| {:.3} deg",
+                model.yaw_err.len(),
+                errs.len(),
+                rms,
+                errs.iter().fold(0.0f64, |m, e| m.max(e.abs()))
+            );
+        }
         frames = scene::make_frames(sc, &model, cfg.steps, cfg.seed);
     }
 

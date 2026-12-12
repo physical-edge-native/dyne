@@ -170,6 +170,9 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  36. angle errors of the simulated distance sensors (dyne-sim2d --yaw-error-sigma-deg, scripts/yaw_error_sweep.py --check,
+#      issue #153): on the measured 2026-11-21 room (seed 1, 300 steps) the error without angle errors equals pinned values,
+#      and a 3-degree sigma raises it. The option's unit test runs in step 1.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -936,6 +939,17 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [36] room shape with angle errors of the distance sensors (issue #153) =="
+if [ -n "$PY" ]; then
+  if "$PY" scripts/yaw_error_sweep.py --check > target/ci-yaw-error.log 2>&1; then
+    echo "yaw-error        PASS ($(head -n 1 target/ci-yaw-error.log))"
+  else
+    cat target/ci-yaw-error.log; echo "yaw-error        FAIL"; fail=1
+  fi
+else
+  echo "yaw-error        SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
