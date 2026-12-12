@@ -527,6 +527,36 @@ if [ -n "$PY" ]; then
 else
   echo "field1d-compare  SKIP (no Python)"
 fi
+# A mixed chain (issue #203): classical devices with the learned solver on devices 1 and 2. It has no single-device
+# equivalent, so the comparison is against the split run of the same chain (--nodes, --wasm-node). It must PASS as
+# recorded, FAIL when one value is changed, and FAIL when the reference is given the wrong solvers (all classical).
+if [ -n "$PY" ]; then
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  WPC="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  FM="target/ci-field1d-mixed"; rm -rf "$FM"; mkdir -p "$FM"
+  MIX="--wasm-node 1=$WPC --wasm-node 2=$WPC --pinn iters=1,width=8"
+  # shellcheck disable=SC2086
+  "$SIM1" --wasm "$W1" $MIX --nodes 4 --points 65 --steps 40 --dt 1e-05 --field-csv "$FM/sim4.csv" --field-every 1 \
+    --quiet > /dev/null 2>&1 || true
+  fm_ok=1
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FM/sim4.csv" --out "$FM/rec.csv" > /dev/null || fm_ok=0
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FM/sim4.csv" --out "$FM/rec_flip.csv" --flip 1:39:3 \
+    > /dev/null || fm_ok=0
+  CMP="scripts/field1d_compare.py compare --wasm $W1 --points 65 --steps 40 --dt 1e-05 --sim $SIM1 --nodes 4"
+  # shellcheck disable=SC2086
+  "$PY" $CMP $MIX --record "$FM/rec.csv" > "$FM/pass.log" 2>&1 || { cat "$FM/pass.log"; fm_ok=0; }
+  # shellcheck disable=SC2086
+  if "$PY" $CMP $MIX --record "$FM/rec_flip.csv" > "$FM/flip.log" 2>&1; then cat "$FM/flip.log"; fm_ok=0; fi
+  # shellcheck disable=SC2086
+  if "$PY" $CMP --record "$FM/rec.csv" > "$FM/wrong.log" 2>&1; then cat "$FM/wrong.log"; fm_ok=0; fi
+  if [ "$fm_ok" = "1" ]; then
+    echo "field1d-mixed    PASS (mixed 4-device chain bit-exact with its split run; changed bit and wrong solvers caught)"
+  else
+    echo "field1d-mixed    FAIL"; fail=1
+  fi
+else
+  echo "field1d-mixed    SKIP (no Python)"
+fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
 if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
