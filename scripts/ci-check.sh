@@ -243,6 +243,24 @@ if [ "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300)" != "$(cr
 else
   echo "source_effect    FAIL (a source left the result unchanged)"; fail=1
 fi
+# Issue #318: --field-every writes the split and single-node fields as .npy every N steps; every split file must equal
+# its single-node file byte for byte (heat 3x2 with loss and delay, waves 2x2 with absorbing edges).
+FDIR=target/ci-field-every; rm -rf "$FDIR"
+"$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 300 --loss 0.15 --lat-ms 5 \
+  --field-every 50 --field-dir "$FDIR/heat" > /dev/null 2>&1 || true
+"$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 \
+  --steps 300 --cfg 7=15 --loss 0.1 --lat-ms 3 --field-every 100 --field-dir "$FDIR/wave" > /dev/null 2>&1 || true
+fe_n=0; fe_bad=0
+for f in "$FDIR"/heat/split_*.npy "$FDIR"/wave/split_*.npy; do
+  [ -f "$f" ] || continue
+  fe_n=$((fe_n + 1))
+  cmp -s "$f" "${f/split_/single_}" || fe_bad=$((fe_bad + 1))
+done
+if [ "$fe_n" = "9" ] && [ "$fe_bad" = "0" ]; then
+  echo "field_every      PASS (9 split .npy files equal their single-node files byte for byte)"
+else
+  echo "field_every      FAIL ($fe_n split files, $fe_bad differ; want 9 and 0)"; fail=1
+fi
 # Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
 # leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
 # lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
