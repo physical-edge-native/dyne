@@ -11,6 +11,7 @@ description = "Replays bench-c5 recordings in wasmi on a PC and counts per-step 
 # (f64 のソフトウェア演算の重さを数えない) が、実行する命令の数の比を手元で見るのに使う。
 
 [dependencies]
+walrus = "0.24"
 wasmi = "0.47"
 
 [workspace]
