@@ -1,0 +1,7 @@
+# PPS recorder (issue #291): ESP32-DevKitC-VE, Wi-Fi unused.
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+# Keep the capture interrupt handler in IRAM so flash operations do not delay it.
+CONFIG_MCPWM_ISR_IRAM_SAFE=y
+CONFIG_MCPWM_CTRL_FUNC_IN_IRAM=y

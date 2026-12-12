@@ -170,6 +170,10 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  41. PPS recorder (pps-recorder/, issue #291), the parts that need no hardware: the host test of its core (32 to
+#      64-bit unwrapping, the offset between the two capture timers, ticks to ns), a host syntax check of its
+#      firmware with stub headers, and scripts/pps_analyze.py --selftest (logic-analyzer VCD and CSV, one recorder,
+#      and three recorders merged on a shared reference device; issue #154).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -936,6 +940,39 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [41] PPS recorder: core host test, firmware syntax check, pps_analyze self-test (issues #154, #291) =="
+PCC=""
+for c in ${CC:-} cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then PCC="$c"; break; fi; done
+if [ -n "$PCC" ]; then
+  mkdir -p target/ci-pps
+  if "$PCC" -std=c11 -Wall -Wextra -O2 -Ipps-recorder/main pps-recorder/host_test/pps_core_test.c \
+      pps-recorder/main/pps_core.c -o "target/ci-pps/pps_core_test${EXE}" > target/ci-pps/build.log 2>&1 \
+      && [ "$("target/ci-pps/pps_core_test${EXE}" | tail -n 1)" = "PASS" ]; then
+    echo "pps-core         PASS"
+  else
+    cat target/ci-pps/build.log; "target/ci-pps/pps_core_test${EXE}" || true; echo "pps-core         FAIL"; fail=1
+  fi
+  if [ -n "$EXE" ]; then
+    echo "pps-fw-compile   SKIP (Windows: checked on Linux and macOS)"
+  elif "$PCC" -std=gnu11 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter -Iscripts/fw-stubs \
+      -Ipps-recorder/main pps-recorder/main/main.c > target/ci-pps/fw.log 2>&1; then
+    echo "pps-fw-compile   PASS ($PCC; pps-recorder main.c with stub headers)"
+  else
+    cat target/ci-pps/fw.log; echo "pps-fw-compile   FAIL"; fail=1
+  fi
+else
+  echo "pps-core         SKIP (no C compiler)"
+fi
+if [ -n "$PY" ]; then
+  if "$PY" scripts/pps_analyze.py --selftest > target/ci-pps-analyze.log 2>&1; then
+    echo "pps-analyze      PASS (VCD, CSV, one recorder, three recorders merged)"
+  else
+    cat target/ci-pps-analyze.log; echo "pps-analyze      FAIL"; fail=1
+  fi
+else
+  echo "pps-analyze      SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
