@@ -277,6 +277,36 @@ impl Scene {
         if free { d } else { -d }
     }
 
+    /// The same points as [`Scene::surface_samples`], in the same order, each with the unit normal pointing into the
+    /// free space of the room (issue #200: the placement planner needs the angle at which a sensor sees the surface).
+    /// Each normal points to the side with free space, checked per point with `signed_distance`.
+    #[allow(dead_code)] // used by the dyne-place binary
+    pub fn surface_samples_normals(&self, step: f64) -> Vec<((f64, f64), (f64, f64))> {
+        let mut out = Vec::new();
+        for ((ax, ay), (bx, by)) in self.edges() {
+            let len = libm::sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+            let n = (len / step).ceil().max(1.0) as usize;
+            let (nx, ny) = (-(by - ay) / len, (bx - ax) / len);
+            for k in 0..n {
+                let t = (k as f64 + 0.5) / n as f64;
+                let (x, y) = (ax + t * (bx - ax), ay + t * (by - ay));
+                // the side with free space (a surface with no free side, e.g. a box against a wall, keeps the first)
+                let flip = self.signed_distance(x + 1e-4 * nx, y + 1e-4 * ny) <= 0.0
+                    && self.signed_distance(x - 1e-4 * nx, y - 1e-4 * ny) > 0.0;
+                out.push(((x, y), if flip { (-nx, -ny) } else { (nx, ny) }));
+            }
+        }
+        for &(cx, cy, r) in &self.circles {
+            let n = ((2.0 * std::f64::consts::PI * r) / step).ceil().max(4.0) as usize;
+            for k in 0..n {
+                let th = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+                let (c, s) = (libm::cos(th), libm::sin(th));
+                out.push(((cx + r * c, cy + r * s), (c, s)));
+            }
+        }
+        out
+    }
+
     /// 表面上に間隔 step で点を取る (覆い率の採点用)
     pub fn surface_samples(&self, step: f64) -> Vec<(f64, f64)> {
         let mut out = Vec::new();
