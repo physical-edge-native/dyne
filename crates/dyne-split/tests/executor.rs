@@ -191,4 +191,25 @@ fn reading_a_value_that_is_not_an_input_is_an_error() {
     let p = problem();
     let r = run(&p, &rectangles([NX, NY], [2, 2]), &Wrong, 1);
     assert!(matches!(r, Err(ExecError::NotAnInput { .. })), "{r:?}");
+    // with threads the error is reported too, after every device finished its steps (none is left waiting)
+    let r = dyne_split::threads::run_threads(&p, &rectangles([NX, NY], [2, 2]), &Wrong, 5);
+    assert!(matches!(r, Err(ExecError::NotAnInput { .. })), "{r:?}");
+}
+
+/// The executor with real messages, one thread per device, gives the same bits as the simulated executor on every
+/// split, run after run (the threads' timing differs each time).
+#[test]
+fn threads_give_the_same_bits() {
+    use dyne_split::threads::run_threads;
+    let p = problem();
+    let wave = Wave::new(1.0 / 40.0, 1.0, 0.0125);
+    let heat = Heat { r: 0.2 };
+    for (name, s, _) in splits(&p) {
+        let w = run(&p, &s, &wave, 150).unwrap();
+        let h = run(&p, &s, &heat, 300).unwrap();
+        for _ in 0..3 {
+            assert_eq!(run_threads(&p, &s, &wave, 150).unwrap(), w, "wave, {name}");
+            assert_eq!(run_threads(&p, &s, &heat, 300).unwrap(), h, "heat, {name}");
+        }
+    }
 }

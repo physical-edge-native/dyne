@@ -6,6 +6,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/physical-edge-native/dyne"
 description = "Dyne's common form of splitting: a problem graph, the devices at hand, a split, its costs and its hard constraints"
 
+[features]
+# the executor with one thread per device (src/threads.rs); off for microcontrollers
+default = ["std"]
+std = []
+
 [dependencies]
 
 [dev-dependencies]
