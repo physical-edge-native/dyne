@@ -21,12 +21,15 @@
 //! block (condition B1 of that document).
 //!
 //! The cost model is deliberately simple and stated in [`evaluate`]; later steps of #332 can refine it.
-//! `no_std` with `alloc`, so a device can carry a plan too.
+//! `no_std` with `alloc`, so a device can carry a plan too. The `std` feature (on by default) adds [`threads`],
+//! the executor with one thread per device; build with `--no-default-features` for a microcontroller.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-13.
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -34,6 +37,8 @@ use alloc::vec::Vec;
 pub mod build;
 pub mod exec;
 pub mod partition;
+#[cfg(feature = "std")]
+pub mod threads;
 
 /// A unit of work and state.
 #[derive(Clone, Copy, Debug, PartialEq)]

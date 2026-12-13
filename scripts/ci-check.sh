@@ -638,7 +638,7 @@ else
   echo "cargo doc        FAIL (warnings in the API documentation)"; fail=1
 fi
 # Issue #332: the common form of splitting builds without the standard library, so a device can carry a plan
-if cargo build -q -p dyne-split --target wasm32-unknown-unknown; then
+if cargo build -q -p dyne-split --no-default-features --target wasm32-unknown-unknown; then
   echo "dyne-split       OK (no_std build for wasm32)"
 else
   echo "dyne-split       FAIL (no_std build for wasm32)"; fail=1

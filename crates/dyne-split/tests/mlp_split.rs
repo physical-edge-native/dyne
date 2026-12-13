@@ -174,3 +174,23 @@ fn traffic_of_row_splits() {
     let r = evaluate(&p, &devices(4), &mlp_rows(&WIDTHS, 4, 0));
     assert_eq!(r.bytes, 8 * (3 * 67 + 3 * 48 + 3 * 48));
 }
+
+#[test]
+fn threads_give_mlp_cores_bits_too() {
+    use dyne_split::threads::run_threads;
+    let m = load(&dynm(&[ACT_ELU, ACT_TANH, ACT_NONE], true, Some((-0.5, 0.5))));
+    let p = mlp(&WIDTHS);
+    let off = mlp_offsets(&WIDTHS);
+    let x = values(WIDTHS[0], 7, 2.0);
+    let mut want = vec![0.0; WIDTHS[3]];
+    let mut m2 = load(&dynm(&[ACT_ELU, ACT_TANH, ACT_NONE], true, Some((-0.5, 0.5))));
+    m2.eval_point(&x, &mut want);
+    let net = Net { m: &m, x, off: off.clone() };
+    for (name, s, _) in splits(&p) {
+        for _ in 0..3 {
+            let r = run_threads(&p, &s, &net, 3).unwrap();
+            let got: Vec<u64> = r.values[off[3]..off[4]].iter().map(|y| y.to_bits()).collect();
+            assert_eq!(got, want.iter().map(|y| y.to_bits()).collect::<Vec<_>>(), "{name}");
+        }
+    }
+}
