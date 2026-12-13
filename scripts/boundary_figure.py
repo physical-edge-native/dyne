@@ -161,7 +161,8 @@ def summary(g):
             "boundary_a_m": round(length(g["a"][1]), 3), "boundary_b_m": round(length(g["b"][1]), 3)}
 
 
-def draw(g, out):
+def draw(g, out, font_scale=1.0, figsize=(11.5, 4.6)):
+    """Draws the two panels into `out`. font_scale and figsize are for the slide-size version (issue #204)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -169,8 +170,9 @@ def draw(g, out):
     sc, b = g["scene"], g["bounds"]
     ink, muted = "#333333", "#888888"
     c_cone, c_dev, c_bound, c_inter, c_gone = "#4a7fd4", "#2e9e57", "#c0392b", "#9a9a9a", "#eeeeee"
-    plt.rcParams.update({"font.size": 9, "axes.titlesize": 10})
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.6))
+    fs = font_scale
+    plt.rcParams.update({"font.size": 9 * fs, "axes.titlesize": 10 * fs})
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
     for ax, key, title in ((axes[0], "a", "(a) Every region is computed"),
                            (axes[1], "b", "(b) The devices of four regions have left")):
         inter, bound, cns, devs = g[key]
@@ -183,7 +185,7 @@ def draw(g, out):
             y0 = min(g["regions"][k][1] for k in LEFT)
             y1 = max(g["regions"][k][3] for k in LEFT)
             ax.text((x0 + x1) / 2, (y0 + y1) / 2, "not computed\n(devices left)", ha="center", va="center",
-                    fontsize=8, color="#555555", zorder=6,
+                    fontsize=8 * fs, color="#555555", zorder=6,
                     bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
         for pts in cns:
             ax.fill([p[0] for p in pts], [p[1] for p in pts], color=c_cone, alpha=0.07, lw=0, zorder=1)
@@ -192,14 +194,14 @@ def draw(g, out):
             ax.fill([r[0] for r in q], [r[1] for r in q], color="#e8d9c4", ec="#8a6d45", lw=1, zorder=2)
             name = {"机": "desk", "ベッド": "bed", "本棚": "bookshelf"}.get(sc["names"][k] or "", "furniture")
             ax.text(sum(r[0] for r in p) / len(p), sum(r[1] for r in p) / len(p), name, ha="center",
-                    va="center", fontsize=7, color="#6b5332", zorder=3)
+                    va="center", fontsize=7 * fs, color="#6b5332", zorder=3)
         ring = sc["room"] + [sc["room"][0]]
         ax.plot([p[0] for p in ring], [p[1] for p in ring], color=ink, lw=1, zorder=3)
         for (p, q) in inter:
             ax.plot([p[0], q[0]], [p[1], q[1]], color=c_inter, lw=0.8, ls="--", zorder=4)
         for (p, q) in bound:
             ax.plot([p[0], q[0]], [p[1], q[1]], color=c_bound, lw=2.6, zorder=5, solid_capstyle="round")
-        ax.scatter([d[0] for d in devs], [d[1] for d in devs], s=28, color=c_dev, zorder=6)
+        ax.scatter([d[0] for d in devs], [d[1] for d in devs], s=28 * fs * fs, color=c_dev, zorder=6)
         ax.set_aspect("equal")
         ax.set_xlim(b[0] - 0.12, b[2] + 0.12)
         ax.set_ylim(b[1] - 0.12, b[3] + 0.12)
@@ -214,8 +216,8 @@ def draw(g, out):
         plt.Rectangle((0, 0), 1, 1, fc="#e8d9c4", ec="#8a6d45", label="furniture (inside the computed region)"),
         plt.Rectangle((0, 0), 1, 1, fc=c_gone, ec="#bbbbbb", hatch="///", label="regions not computed"),
     ]
-    fig.legend(handles=handles, loc="lower center", ncol=3, frameon=False, fontsize=8)
-    fig.tight_layout(rect=(0, 0.13, 1, 1))
+    fig.legend(handles=handles, loc="lower center", ncol=3 if fs == 1.0 else 2, frameon=False, fontsize=8 * fs)
+    fig.tight_layout(rect=(0, 0.13 if fs == 1.0 else 0.2, 1, 1))
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     fig.savefig(out, dpi=150, bbox_inches="tight")
     print(f"wrote {out}")
