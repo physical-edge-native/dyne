@@ -14,6 +14,11 @@ crate-type = ["cdylib", "rlib"]
 # 純Rustの数学関数 (tanh/sqrt/exp)。プラットフォーム非依存で決定論を保つ
 libm = "0.2"
 
+[features]
+# Device build (issue #203): grid up to 128 points, width up to 16, one hidden layer, so the static state fits the
+# devices. Build with --features small (and the 8 KB stack of .cargo/config, as for heat1d-actor's small build).
+small = []
+
 [profile.release]
 panic = "abort"
 opt-level = "z"
