@@ -223,6 +223,23 @@ expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 
 expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
 expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
 expect_pass "leave_wave_2x2" "$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 --steps 300 --leave 2@50 --rejoin 2@150 --loss 0.1 --lat-ms 3
+# Issue #317: source terms (moving and switching Gaussian, switching point source, oscillating point source) keep the
+# split run bit-exact with the single-node run, also with loss and delay, and they change the result.
+WWAV="crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm"
+SRC_HEAT="--source 0.3,0.3,0.002,0.001,50,0.05,0,20,250 --source 0.7,0.6,0,0,30,0,0,100,300"
+SRC_WAVE="--source 0.4,0.5,0,0,1,0,3,0,200 --source 0.6,0.3,0,0,0.5,0.04,5,50,300"
+# shellcheck disable=SC2086
+expect_pass "source_heat_3x2" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 300 $SRC_HEAT --loss 0.15 --lat-ms 5
+# shellcheck disable=SC2086
+expect_pass "source_wave_2x2" "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15 $SRC_WAVE --loss 0.1 --lat-ms 3
+crc_of() { "$@" | grep -o "single [0-9a-f]*" | tail -n 1; }
+# shellcheck disable=SC2086
+if [ "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300)" != "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300 $SRC_HEAT)" ] \
+   && [ "$(crc_of "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15)" != "$(crc_of "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15 $SRC_WAVE)" ]; then
+  echo "source_effect    PASS (the sources change the heat and wave results)"
+else
+  echo "source_effect    FAIL (a source left the result unchanged)"; fail=1
+fi
 # Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
 # leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
 # lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
