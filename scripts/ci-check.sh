@@ -59,7 +59,7 @@
 #      Also (issue #269): the tutorial's step-5 variant with the left border's terms reordered must FAIL, and
 #      scripts/field1d_compare.py (the 1D device-vs-simulator comparison) must PASS on a record made from a 4-device
 #      simulator run and FAIL when one value of it is changed by one unit in the last place.
-#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export): cargo doc with
+#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export, dyne-split): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
 #  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
 #      shape grid solver builds the furnished room of crates/dyne-sim2d/scenes/room6.txt from simulated
@@ -573,10 +573,16 @@ else
 fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
-if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
+if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export -p dyne-split; then
   echo "cargo doc        OK"
 else
   echo "cargo doc        FAIL (warnings in the API documentation)"; fail=1
+fi
+# Issue #332: the common form of splitting builds without the standard library, so a device can carry a plan
+if cargo build -q -p dyne-split --target wasm32-unknown-unknown; then
+  echo "dyne-split       OK (no_std build for wasm32)"
+else
+  echo "dyne-split       FAIL (no_std build for wasm32)"; fail=1
 fi
 
 echo "== [17] OpenFOAM case with the walls of a simulated room (OpenFOAM not run) (issue #91) =="
