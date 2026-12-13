@@ -203,6 +203,8 @@
 #      settings (--pinn iters=1,width=8), bit for bit, on the mixed chain (classical, learned, learned, classical) and on
 #      four learned devices (dyne-sim --field-csv). Steps 36-39 are in pull requests #273, #275, #277 and
 #      #280.
+#  42. instruction mix of a solver (bench-c5/tools/recfuel --mix, issue #295): unit tests that the walrus rewrite counts
+#      every executed instruction once, by kind, and leaves the result unchanged. Steps 36-41 are in pull requests.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1199,6 +1201,13 @@ if [ "$pinn_ok" -eq 1 ]; then
   echo "pinn-small       PASS (1 page; at iters=1, width=8 the mixed and learned chains equal the full build bit for bit)"
 else
   echo "pinn-small       FAIL"; fail=1
+fi
+
+echo "== [42] instruction mix of a solver: recfuel --mix unit tests (issue #295) =="
+if (cd bench-c5/tools/recfuel && cargo test --release --quiet > ../../../target/ci-recfuel.log 2>&1); then
+  echo "recfuel-mix      PASS ($(grep -o '[0-9]* passed' target/ci-recfuel.log | awk '{s+=$1} END {print s}') tests)"
+else
+  cat target/ci-recfuel.log; echo "recfuel-mix      FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
