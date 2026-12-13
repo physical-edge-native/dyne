@@ -47,6 +47,7 @@ nav:
       - Write your own solver: guide/tutorial.md
   - Hardware:
       - Overview: hardware.md
+      - "Figures and numbers, with their sources": results/index.md
       - Hardware guide: guide/hardware.md
       - "Result: IMU fusion (2026-11-21)": results/imu-2026-11-21.md
       - "Result: how the room twin grows (simulator)": results/twin-growth.md
