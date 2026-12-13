@@ -101,8 +101,13 @@ pub struct Field {
     ghost: [[f64; SIDE_MAX]; 4],
     got: [bool; 4],
     step: u64,
+    /// Whether a step has been computed since dyne_init2d (issue #142): the first step uses the start formula even when
+    /// dyne_set_step has moved the step number away from 0 (a device that rejoins as a new device)
+    started: bool,
     scratch: [u8; SCRATCH_CAP],
     edge: [u8; 8 * SIDE_MAX],
+    /// Source terms (issue #317); empty unless dyne_source_add was called
+    src: field_source::Sources,
     dropped: u64,
     rejected: u64,
     missing: u64,
@@ -127,8 +132,10 @@ static mut S: Field = Field {
     ghost: [[0.0; SIDE_MAX]; 4],
     got: [false; 4],
     step: 0,
+    started: false,
     scratch: [0; SCRATCH_CAP],
     edge: [0; 8 * SIDE_MAX],
+    src: field_source::Sources::new(),
     dropped: 0,
     rejected: 0,
     missing: 0,
@@ -247,6 +254,7 @@ impl Field {
         self.half_nu2 = 0.5 * self.nu2;
         self.kmur = (nu - 1.0) / (nu + 1.0);
         self.step = 0;
+        self.started = false;
         self.got = [false; 4];
         self.ghost = [[0.0; SIDE_MAX]; 4];
         self.dropped = 0;
@@ -395,7 +403,8 @@ impl Field {
         }
         self.fill_halo();
         let w = self.w();
-        let first = self.step == 0;
+        let first = !self.started; // the same as step == 0 unless dyne_set_step was called
+        self.started = true;
         let (nu2, half_nu2) = (self.nu2, self.half_nu2);
         for j in 0..self.ny {
             for i in 0..self.nx {
@@ -403,6 +412,13 @@ impl Field {
                 let u = self.u[c];
                 let lap = (self.u[c - 1] - 2.0 * u + self.u[c + 1]) + (self.u[c - w] - 2.0 * u + self.u[c + w]);
                 self.p[c] = if first { u + half_nu2 * lap } else { 2.0 * u - self.p[c] + nu2 * lap };
+                if !self.src.is_empty() {
+                    // issue #317: dt² · q (half of it on the start step, as for the Laplacian), from global indices
+                    // and the global step, the same bits on every split
+                    let q = self.src.value(self.ix0 as i64 + i as i64, self.iy0 as i64 + j as i64, self.h, self.dt, self.step);
+                    let w2 = self.dt * self.dt;
+                    self.p[c] += if first { 0.5 * w2 * q } else { w2 * q };
+                }
             }
         }
         // 吸収境界 (ムーアの方法): 新しい内側の値 p[内] と古い値 u[端]・u[内] から端の点を決める
@@ -474,6 +490,20 @@ pub extern "C" fn dyne_init2d(nx: u32, ny: u32, ix0: u32, iy0: u32, h: f64, alph
 }
 
 /// クーラン数 ν = c·dt/h (init の後)。無限領域の安定条件は ν ≤ 1/√2
+/// Sets the number of the next step (issue #142), as in heat2d-actor: a device that rejoins a running computation as
+/// a new device starts from its initial values at its neighbours' step. Call it after `dyne_init2d` and before the
+/// first `dyne_step`; that step still uses the start formula (u¹ = u⁰ + ν²/2·Δu⁰), as at step 0. Returns 0, or −1 if
+/// the solver is not initialised or has already computed a step.
+#[no_mangle]
+pub extern "C" fn dyne_set_step(step: u64) -> i32 {
+    let s = state();
+    if s.nx == 0 || s.started {
+        return -1;
+    }
+    s.step = step;
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn dyne_courant() -> f64 {
     let s = state();
@@ -562,4 +592,57 @@ pub extern "C" fn dyne_missing() -> u64 {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block with fixed-value faces, initialised and stepped `n` times; with `start` the step number is set first
+    /// (a device rejoining as a new device, issue #142). Returns the field.
+    fn run(n: usize, start: Option<u64>) -> std::vec::Vec<u64> {
+        for f in 0..4 {
+            dyne_set_face(f, BC_DIRICHLET, 0.0f64.to_bits());
+        }
+        assert_eq!(dyne_init2d(12, 10, 3, 4, 1.0 / 40.0, 1.0, 0.01), 0);
+        if let Some(s) = start {
+            assert_eq!(dyne_set_step(s), 0);
+            assert_eq!(dyne_set_step(s), 0, "allowed again before the first step");
+        }
+        for _ in 0..n {
+            assert_eq!(dyne_step(), STEP_OK);
+        }
+        if start.is_some() {
+            assert_eq!(dyne_set_step(0), -1, "refused after a step");
+        }
+        (0..dyne_len()).map(|k| dyne_get(k).to_bits()).collect()
+    }
+
+    /// Starting at step 37 gives exactly the same field as starting at step 0: the first step uses the start formula
+    /// whatever its number (one test only, because the solver's state is a single static)
+    #[test]
+    fn set_step_keeps_the_start_formula() {
+        let base = run(5, None);
+        let moved = run(5, Some(37));
+        assert_eq!(base, moved);
+        assert!(base.iter().any(|&b| f64::from_bits(b) != 0.0), "the field is not trivial");
+        assert_eq!(dyne_steps_done(), 42);
+    }
+}
+
+/// Adds a source term (issue #317; `field_source::Source`): position (x0, y0) moving at (vx, vy), strength `amp`,
+/// Gaussian width `sigma` (0 = one grid point), oscillation frequency `freq` (0 = constant), active for steps
+/// `on <= step < off`. Returns its index, or `field_source::ADD_FULL` / `ADD_INVALID`. Every device of a split run must
+/// be given the same sources in the same order; sources are kept across `dyne_init2d` and removed by
+/// `dyne_source_clear`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn dyne_source_add(x0: f64, y0: f64, vx: f64, vy: f64, amp: f64, sigma: f64, freq: f64, on: u64, off: u64) -> i32 {
+    state().src.add(field_source::Source { x0, y0, vx, vy, amp, sigma, freq, on, off })
+}
+
+/// Removes every source term (issue #317).
+#[no_mangle]
+pub extern "C" fn dyne_source_clear() {
+    state().src.clear();
 }

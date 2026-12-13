@@ -1,0 +1,4 @@
+# The state is small: one build for both the devices and the simulator.
+# Stack 8 KB (the default 1 MB does not fit the ESP32's one 64 KB page of linear memory)
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8192"]

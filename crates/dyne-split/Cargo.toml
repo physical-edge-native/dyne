@@ -1,0 +1,27 @@
+[package]
+name = "dyne-split"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "Dyne's common form of splitting: a problem graph, the devices at hand, a split, its costs and its hard constraints"
+
+[features]
+# the executor with one thread per device (src/threads.rs); off for microcontrollers
+default = ["std"]
+std = ["dep:mlp-core"]
+
+[dependencies]
+# the configuration keys of split-actor (abi::split), for the boards' configurations (src/board.rs)
+dyne-wire = { path = "../dyne-wire" }
+# mlp-core's network, for the boards' network configurations and their expected values (src/board.rs; std only)
+mlp-core = { path = "../mlp-core", optional = true }
+
+[dev-dependencies]
+dyne-native = { path = "../dyne-native" }
+libm = "0.2"
+mlp-core = { path = "../mlp-core" }
+
+[[bin]]
+name = "dyne-split-plan"
+required-features = ["std"]

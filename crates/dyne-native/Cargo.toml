@@ -16,3 +16,7 @@ dyne-export = { path = "../dyne-export" }
 libm = "0.2"
 # Runs Dyne's WebAssembly patch solvers next to the native ones.
 wasmi = "0.47"
+
+[dev-dependencies]
+# Device-side parts of the vibration field (issue #202), driven by the simulated floor in tests/vibration_floor.rs
+vib-core = { path = "../vib-core" }

@@ -8,7 +8,10 @@ ONNX (NNの計算グラフと重みの共通交換形式) は PyTorch 等から�
 多層パーセプトロン (MLP)。
   - 全結合層: Gemm (transA=0。transB は 0/1 どちらも可、alpha/beta は重みに畳み込む)、
     または MatMul (+ 直後の Add でバイアス)
-  - 活性化: Tanh / Relu / Sigmoid (全結合層の直後に1つまで)
+  - 活性化: Tanh / Relu / Sigmoid / Elu (alpha=1 だけ) / LeakyRelu (alpha=0.01 だけ) (全結合層の直後に1つまで)。
+    Elu と LeakyRelu の alpha が違うモデルは拒否する (pena-meta decisions/2026-12-01-new-activations-in-dynm.md)
+  - 出力の切り詰め: 網の出力にだけ Clip を1つ (min・max は定数。片方がなければ ±∞)。.dynm のフラグ bit1 と
+    16 バイトの記録になる。網の途中の Clip は拒否する
   - Identity は素通しとして扱う。Constant は重みの供給元として扱う
   - 入力の正規化 (issue #201): 最初の全結合層より前で、入力に定数を Sub / Add / Mul / Div する演算
     (例: PyTorch の (x - mean) / std) は、何個・どの順でも、最初の全結合層の重みとバイアスに畳み込む。
@@ -23,9 +26,10 @@ Sub / Add は「その時点の重み × 定数」をバイアスから引く (�
 畳み込んだ網の出力は元の網の出力とビット一致しない (照合の許容誤差は scripts/onnx_check.py に書く)。
 
 .dynm 形式 第1版 (リトルエンディアン) の定義は crates/mlp-core/src/lib.rs の冒頭と同じ:
-  識別子 b"DYNM" / 版 u16=1 / フラグ u16 (bit0=重みがf32) / 入力次元 u32 /
+  識別子 b"DYNM" / 版 u16=1 / フラグ u16 (bit0=重みがf32、bit1=出力の切り詰めあり) / 入力次元 u32 /
   層数 u32 / パラメータ総数 u32 / 予約 u32=0 /
   層ごとに (演算 u32=1, 入力次元 u32, 出力次元 u32, 活性化 u32) /
+  (bit1 のとき) 切り詰めの下限 f64・上限 f64 /
   層ごとに 重み W[出力][入力] (行優先) → バイアス b[出力]
 
 使い方:
@@ -33,6 +37,7 @@ Sub / Add は「その時点の重み × 定数」をバイアスから引く (�
 """
 
 import argparse
+import math
 import struct
 import sys
 from collections import Counter
@@ -42,11 +47,17 @@ import numpy as np
 MAGIC = b"DYNM"
 VERSION = 1
 FLAG_F32 = 1
+FLAG_CLIP = 2
 OP_DENSE = 1
-ACT_CODES = {"none": 0, "Tanh": 1, "Relu": 2, "Sigmoid": 3}
+ACT_CODES = {"none": 0, "Tanh": 1, "Relu": 2, "Sigmoid": 3, "Elu": 4, "LeakyRelu": 5}
+# 固定の係数 (pena-meta decisions/2026-12-01-new-activations-in-dynm.md)。ONNX の属性は float32 なので、
+# float32 に丸めて同じかで比べる (PyTorch の既定の 0.01 は float32 の 0.01 として書き出される)
+ELU_ALPHA = 1.0
+LEAKY_RELU_ALPHA = 0.01
+ACTIVATIONS = ("Tanh", "Relu", "Sigmoid", "Elu", "LeakyRelu")
 ACT_NAMES = {v: k for k, v in ACT_CODES.items()}
-SUPPORTED_OPS = {"Gemm", "MatMul", "Add", "Tanh", "Relu", "Sigmoid", "Identity", "Constant",
-                 "Sub", "Mul", "Div", "Flatten", "Reshape"}
+SUPPORTED_OPS = {"Gemm", "MatMul", "Add", "Tanh", "Relu", "Sigmoid", "Elu", "LeakyRelu", "Clip",
+                 "Identity", "Constant", "Sub", "Mul", "Div", "Flatten", "Reshape"}
 # 最初の全結合層より前でだけ受け付ける、入力の正規化の演算 (定数との要素ごとの演算)
 NORM_OPS = ("Sub", "Add", "Mul", "Div")
 # mlp-actor の上限 (フル版)。縮小版は PARAM_MAX=2048
@@ -65,6 +76,7 @@ class Layer:
         self.w = np.asarray(w, dtype=np.float64)  # [出力][入力]
         self.b = np.asarray(b, dtype=np.float64).reshape(-1)  # [出力]
         self.act = "none"
+        self.clip = None  # 出力の切り詰め (下限, 上限)。最後の層だけ
         self.folded = []  # 畳み込んだ入力の正規化の演算名 (最初の層だけ。表示用)
 
     @property
@@ -134,6 +146,7 @@ def parse_onnx(model):
     shape_checks = []  # Reshape の目標の最後の次元: (その時点の層数, 次元, ノード名)
     used = 0
     n_nodes = sum(1 for n in g.node if n.op_type != "Constant")
+    clip = None  # 出力の Clip (下限, 上限, ノード名)。これより後には形を変えない演算しか来てはならない
     while cur != out_name:
         cs = consumers.get(cur, [])
         if len(cs) != 1:
@@ -143,6 +156,10 @@ def parse_onnx(model):
         n = cs[0]
         used += 1
         op = n.op_type
+        if clip is not None and op not in ("Identity", "Flatten", "Reshape"):
+            raise ImportError_(
+                f"Clip ({clip[2] or '名前なし'}) の後に {op} があります。Clip は網の出力にだけ受け付けます"
+            )
         if op == "Gemm":
             if attr(n, "transA", 0) != 0:
                 raise ImportError_("Gemm の transA=1 は未対応です")
@@ -218,7 +235,34 @@ def parse_onnx(model):
             if shp[-1] != -1:
                 shape_checks.append((len(layers), shp[-1], n.name))
             cur = n.output[0]
-        elif op in ("Tanh", "Relu", "Sigmoid"):
+        elif op == "Clip":
+            if not layers:
+                raise ImportError_("最初の全結合層より前の Clip は未対応です")
+            lo, hi = float(attr(n, "min", -math.inf)), float(attr(n, "max", math.inf))
+            for idx, which in ((1, "min"), (2, "max")):
+                if len(n.input) > idx and n.input[idx]:
+                    if n.input[idx] not in inits:
+                        raise ImportError_(f"Clip ({n.name or '名前なし'}) の {which} が定数ではありません")
+                    v = inits[n.input[idx]].reshape(-1)
+                    if v.size != 1:
+                        raise ImportError_(f"Clip ({n.name or '名前なし'}) の {which} はスカラーに限ります")
+                    if which == "min":
+                        lo = float(v[0])
+                    else:
+                        hi = float(v[0])
+            if math.isnan(lo) or math.isnan(hi) or lo > hi:
+                raise ImportError_(f"Clip ({n.name or '名前なし'}) の範囲 [{lo}, {hi}] が正しくありません")
+            clip = (lo, hi, n.name)
+            cur = n.output[0]
+        elif op in ACTIVATIONS:
+            if op == "Elu" and np.float32(attr(n, "alpha", 1.0)) != np.float32(ELU_ALPHA):
+                raise ImportError_(
+                    f"Elu ({n.name or '名前なし'}) の alpha={attr(n, 'alpha', 1.0)} は未対応です (alpha=1 だけ)"
+                )
+            if op == "LeakyRelu" and np.float32(attr(n, "alpha", 0.01)) != np.float32(LEAKY_RELU_ALPHA):
+                raise ImportError_(
+                    f"LeakyRelu ({n.name or '名前なし'}) の alpha={attr(n, 'alpha', 0.01)} は未対応です (alpha=0.01 だけ)"
+                )
             if not layers:
                 raise ImportError_(f"最初の全結合層より前の活性化 ({op}) は未対応です")
             if layers[-1].act != "none":
@@ -244,6 +288,8 @@ def parse_onnx(model):
             raise ImportError_(f"Reshape ({name}) の目標の最後の次元 {d} がその位置の幅 {width} と合いません")
     if pre:
         fold_input_affine(layers[0], pre)
+    if clip is not None:
+        layers[-1].clip = (clip[0], clip[1])
     # 入力の形 (最後の次元が決まっていれば照合する)
     dims = inputs[0].type.tensor_type.shape.dim
     if dims and dims[-1].HasField("dim_value") and dims[-1].dim_value != n_in:
@@ -289,11 +335,15 @@ def fold_input_affine(layer, pre):
 def encode(n_in, layers, f32w):
     """層の列を .dynm のバイト列にする"""
     n_params = sum(l.w.size + l.b.size for l in layers)
+    clip = layers[-1].clip
+    flags = (FLAG_F32 if f32w else 0) | (FLAG_CLIP if clip is not None else 0)
     out = bytearray()
     out += MAGIC
-    out += struct.pack("<HHIIII", VERSION, FLAG_F32 if f32w else 0, n_in, len(layers), n_params, 0)
+    out += struct.pack("<HHIIII", VERSION, flags, n_in, len(layers), n_params, 0)
     for l in layers:
         out += struct.pack("<IIII", OP_DENSE, l.n_in, l.n_out, ACT_CODES[l.act])
+    if clip is not None:
+        out += struct.pack("<dd", clip[0], clip[1])
     dt = "<f4" if f32w else "<f8"
     for l in layers:
         out += np.ascontiguousarray(l.w, dtype=dt).tobytes()
@@ -334,6 +384,8 @@ def summary(n_in, layers, n_params, f32w, nbytes):
     lines = [f"入力次元 {n_in}、層数 {len(layers)}"]
     for k, l in enumerate(layers):
         lines.append(f"  層{k}: 全結合 {l.n_in}→{l.n_out}、活性化 {l.act}、パラメータ {l.w.size + l.b.size}")
+        if l.clip is not None:
+            lines.append(f"    (出力を [{l.clip[0]}, {l.clip[1]}] に切り詰めます)")
         if l.folded:
             lines.append(f"    (入力の正規化 {' → '.join(l.folded)} をこの層の重みとバイアスに畳み込みました)")
     lines.append(f"パラメータ総数 {n_params}、重みの型 {'f32' if f32w else 'f64'}、ファイル {nbytes} バイト")

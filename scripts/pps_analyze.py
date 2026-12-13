@@ -7,6 +7,8 @@
 説明: docs/2026-11-11-timesync-ota.md
 
 入力: PulseView の書き出し
+  - PPS recorder (issue #291): pps-recorder/ のファームの出力 ("E,<入力>,<レベル>,<時刻 ns>" の行)。
+    scripts/pps_record.py で PC の時刻をつけて記録する。複数の recorder の記録は --recorder で並べて渡す
   - VCD (推奨。変化した時刻だけが入るので長い記録でも小さい): ファイル → Export → Value Change Dump
   - CSV (sigrok の CSV 形式。';' で始まる行は注記。見出しに Time 列があればそれを使い、
     無ければ --samplerate で行番号から時刻を作る)
@@ -16,6 +18,8 @@
   python scripts\\pps_analyze.py rec.vcd --names D0=1,D1=2,D2=3 --out skew.csv
   python scripts\\pps_analyze.py rec.csv --samplerate 1e6
   python scripts\\pps_analyze.py --selftest          合成した記録で解析の正しさを確かめる
+  python scripts\\pps_analyze.py --recorder rec1.txt                       PPS recorder (pps-recorder/) の記録
+  python scripts\\pps_analyze.py --recorder rec1.txt rec2.txt rec3.txt     3台の recorder を基準の入力 0 でつなぐ
 
 出力:
   - 1秒ごと (切り替わりのまとまりごと) の、各チャンネルの「全チャンネル平均との差」と最大差 (広がり)
@@ -129,6 +133,75 @@ def read_csv(path, samplerate=None):
                 if n in last and last[n] != v:
                     edges[n].append((t, v))
                 last[n] = v
+    return edges
+
+
+# ==== PPS recorder (issue #291) ====
+
+REF_LABEL_LAG = 0.3  # a line reaches the PC 0-0.7 s after its whole second; round(pc - lag) labels the second
+
+
+def parse_recorder(path):
+    """Edge lines of one recorder log: [(input, level, t_s, pc_s or None)]. Other lines are ignored.
+    A line is "E,<input>,<level>,<t_ns>", optionally preceded by the PC's time in seconds (scripts/pps_record.py)."""
+    out = []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.strip().split(None, 1)
+            if not parts:
+                continue
+            pc = None
+            if len(parts) == 2 and not parts[0].startswith(("E,", "#")):
+                try:
+                    pc = float(parts[0])
+                except ValueError:
+                    continue
+                body = parts[1]
+            else:
+                body = line.strip()
+            f4 = body.split(",")
+            if len(f4) != 4 or f4[0] != "E":
+                continue
+            try:
+                out.append((int(f4[1]), int(f4[2]), int(f4[3]) * 1e-9, pc))
+            except ValueError:
+                continue
+    return out
+
+
+def read_recorders(paths, ref=0):
+    """Edges from one or more recorder logs, as {channel: [(t_s, level)]}.
+
+    One log: channels R0..R5 on the recorder's own clock.
+    Several logs: every recorder has the same reference device on input `ref`. Each edge is placed at
+    label + (t - t_ref of the same second in the same recorder), so the recorders' own clocks (and their crystal
+    errors) cancel. The second's label comes from the PC time on each line. Channels are REF and F<k>R<i>
+    (log k, input i)."""
+    if len(paths) == 1:
+        edges = {}
+        for (i, v, t, _) in parse_recorder(paths[0]):
+            edges.setdefault(f"R{i}", []).append((t, v))
+        return edges
+    edges = {"REF": []}
+    for k, path in enumerate(paths):
+        rec = parse_recorder(path)
+        if any(pc is None for (_, _, _, pc) in rec):
+            raise SystemExit(f"{path}: merging recorders needs the PC time on every line (scripts/pps_record.py)")
+        tref = {}
+        for (i, v, t, pc) in rec:
+            if i == ref:
+                tref[round(pc - REF_LABEL_LAG)] = t
+        if not tref:
+            raise SystemExit(f"{path}: no edges on the reference input {ref}")
+        for (i, v, t, pc) in rec:
+            lab = round(pc - REF_LABEL_LAG)
+            if lab not in tref:
+                continue
+            if i == ref:
+                if k == 0:
+                    edges["REF"].append((float(lab), v))
+                continue
+            edges.setdefault(f"F{k}R{i}", []).append((lab + (t - tref[lab]), v))
     return edges
 
 
@@ -319,8 +392,71 @@ def selftest(tmpdir):
     good = abs(d - 120e-6) < 1e-6 and len(g2) == 10
     ok &= good
     print(f"  CSV D1-D0: {d * 1e6:.1f} us (真 120.0)  {'ok' if good else 'NG'}")
+    ok &= selftest_recorder(tmpdir)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
+
+
+def selftest_recorder(tmpdir):
+    """Synthetic recorder logs (issue #291): 16 devices on 3 recorders that share device 0 on input 0.
+    Each recorder has its own time origin and a crystal error of tens of ppm; the PC time lags by 5-150 ms."""
+    import os
+    random.seed(2)
+    true_off = {d: (0.0 if d == 0 else random.uniform(-400e-6, 400e-6)) for d in range(16)}
+    jit = 20e-6
+    recs = [(0.0, 7.3, 30e-6), (1.0, 120.25, -20e-6), (0.0, 3.5, 5e-6)]  # (pc start delay, origin s, ppm error)
+    groups = [[0, 1, 2, 3, 4, 5], [0, 6, 7, 8, 9, 10], [0, 11, 12, 13, 14, 15]]
+    paths = []
+    seconds = range(1000, 1121)  # two minutes of whole synced seconds
+    toggles = {(d, s): s + true_off[d] + random.uniform(-jit, jit) for d in range(16) for s in seconds}
+    for k, ((delay, origin, ppm), devs) in enumerate(zip(recs, groups)):
+        lines = ["#PPSREC,1,res_hz=80000000,gpio=4:16:17:18:19:21", "#CAL,off_ticks=-123,catch_ticks=9,edges=0,dropped=0"]
+        for s in seconds:
+            if s < seconds[0] + delay:
+                continue
+            for i, d in enumerate(devs):
+                if k == 2 and d == 13 and s == 1050:
+                    continue  # one edge lost
+                t_true = toggles[(d, s)]
+                t_rec = origin + (t_true - seconds[0]) * (1 + ppm)
+                t_ns = int(t_rec * 1e9 // 12.5 * 12.5)
+                pc = t_true + random.uniform(0.005, 0.150)
+                lines.append(f"{pc:.6f} E,{i},{1 if s % 2 == 0 else 0},{t_ns}")
+        path = os.path.join(tmpdir, f"pps_selftest_rec{k}.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\nnoise line\n")
+        paths.append(path)
+    ok = True
+    # One recorder alone: 6 channels, its own clock (crystal error cancels in the differences).
+    e1 = read_recorders(paths[:1])
+    g1 = [g for g in cluster(e1) if len(g) == 6]
+    for i, d in enumerate(groups[0][1:], start=1):
+        est = statistics.mean(dict((c, t) for (t, c, _) in g)[f"R{i}"] - dict((c, t) for (t, c, _) in g)["R0"] for g in g1)
+        ok &= abs(est - true_off[d]) < 10e-6
+    good1 = ok and len(g1) == len(seconds)
+    print(f"  recorder x1: {len(g1)} seconds, offsets against R0 {'ok' if good1 else 'NG'}")
+    # Three recorders merged on the shared reference: every device's offset against device 0.
+    e3 = read_recorders(paths)
+    want = {"REF": 0}
+    for k, devs in enumerate(groups):
+        for i, d in enumerate(devs[1:], start=1):
+            want[f"F{k}R{i}"] = d
+    ok3 = set(e3) == set(want)
+    worst = 0.0
+    for c, d in want.items():
+        if c == "REF":
+            continue
+        ref_t = {round(t): t for (t, _) in e3["REF"]}
+        ds = [t - ref_t[round(t)] for (t, _) in e3[c] if round(t) in ref_t]
+        worst = max(worst, abs(statistics.mean(ds) - true_off[d]))
+    ok3 &= worst < 10e-6
+    g3 = cluster(e3)
+    full = sum(1 for g in g3 if len(g) == 16)
+    # recorder 1 starts 1 s late and one edge is lost: 2 of the seconds lack a device
+    ok3 &= len(g3) == len(seconds) and full == len(seconds) - 2
+    print(f"  recorder x3: {len(e3)} channels, {len(g3)} seconds ({full} complete), "
+          f"worst offset error {worst * 1e6:.2f} us {'ok' if ok3 else 'NG'}")
+    return good1 and ok3
 
 
 def main():
@@ -338,13 +474,19 @@ def main():
     ap.add_argument("--ref", help="phase の基準チャンネル (既定: 最初)")
     ap.add_argument("--out", help="1秒ごとの結果の CSV")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--recorder", nargs="+", metavar="LOG",
+                    help="PPS recorder の記録 (pps-recorder/、issue #291)。複数なら入力 --ref-input の基準でつなぐ")
+    ap.add_argument("--ref-input", type=int, default=0, help="複数の recorder で共通の基準の入力 (既定 0)")
     args = ap.parse_args()
     if args.selftest:
         import tempfile
         return selftest(tempfile.gettempdir())
-    if not args.path:
+    if args.recorder:
+        edges = read_recorders(args.recorder, args.ref_input)
+    elif not args.path:
         ap.error("記録のファイルを指定する")
-    edges = read_vcd(args.path) if args.path.lower().endswith(".vcd") else read_csv(args.path, args.samplerate)
+    else:
+        edges = read_vcd(args.path) if args.path.lower().endswith(".vcd") else read_csv(args.path, args.samplerate)
     if args.channels:
         keep = set(args.channels.split(","))
         edges = {c: e for c, e in edges.items() if c in keep}

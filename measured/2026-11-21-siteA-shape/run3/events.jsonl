@@ -1,0 +1,528 @@
+{"t": 1795193090.096, "topic": "dyne/node/232/status", "msg": {"state": "configured", "idx": 0, "up_s": 4973, "note": "stopped"}}
+{"t": 1795193090.096, "topic": "dyne/node/192/status", "msg": {"state": "configured", "idx": 3, "up_s": 1, "gen": 1795192024}}
+{"t": 1795193090.096, "topic": "dyne/node/140/status", "msg": {"state": "configured", "idx": 2, "up_s": 5038, "note": "stopped"}}
+{"t": 1795193090.097, "topic": "dyne/node/40/status", "msg": {"state": "configured", "idx": 1, "up_s": 5038, "note": "stopped"}}
+{"t": 1795193090.097, "topic": "dyne/node/200/status", "msg": {"state": "configured", "idx": 4, "up_s": 5038, "note": "stopped"}}
+{"t": 1795193090.097, "topic": "dyne/node/236/status", "msg": {"state": "configured", "idx": 5, "up_s": 5038, "note": "stopped"}}
+{"t": 1795193092.714, "topic": "dyne/cfg/40/ack", "msg": {"ok": true, "idx": 1, "gen": 1795193091, "crc32": "0x12C6C60E", "wire": 2}}
+{"t": 1795193092.715, "topic": "dyne/cfg/192/ack", "msg": {"ok": true, "idx": 3, "gen": 1795193091, "crc32": "0xB0BFD5DC", "wire": 2}}
+{"t": 1795193092.715, "topic": "dyne/cfg/232/ack", "msg": {"ok": true, "idx": 0, "gen": 1795193091, "crc32": "0x0501E517", "wire": 2}}
+{"t": 1795193092.716, "topic": "dyne/cfg/236/ack", "msg": {"ok": true, "idx": 5, "gen": 1795193091, "crc32": "0x44725E2D", "wire": 2}}
+{"t": 1795193092.717, "topic": "dyne/cfg/140/ack", "msg": {"ok": true, "idx": 2, "gen": 1795193091, "crc32": "0x2685FF15", "wire": 2}}
+{"t": 1795193092.718, "topic": "dyne/cfg/200/ack", "msg": {"ok": true, "idx": 4, "gen": 1795193091, "crc32": "0xCCDB09B7", "wire": 2}}
+{"t": 1795193092.719, "topic": "dyne/node/40/status", "msg": {"state": "configured", "idx": 1, "up_s": 5663, "gen": 1795193091}}
+{"t": 1795193092.721, "topic": "dyne/node/192/status", "msg": {"state": "configured", "idx": 3, "up_s": 89, "gen": 1795193091}}
+{"t": 1795193092.722, "topic": "dyne/node/236/status", "msg": {"state": "configured", "idx": 5, "up_s": 5663, "gen": 1795193091}}
+{"t": 1795193092.722, "topic": "dyne/node/140/status", "msg": {"state": "configured", "idx": 2, "up_s": 5663, "gen": 1795193091}}
+{"t": 1795193092.722, "topic": "dyne/node/232/status", "msg": {"state": "configured", "idx": 0, "up_s": 5598, "gen": 1795193091}}
+{"t": 1795193092.727, "topic": "dyne/node/200/status", "msg": {"state": "configured", "idx": 4, "up_s": 5663, "gen": 1795193091}}
+{"t": 1795193092.953, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5663, "step": 0}}
+{"t": 1795193092.972, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5663, "step": 0}}
+{"t": 1795193092.982, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5598, "step": 0}}
+{"t": 1795193092.997, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 89, "step": 0}}
+{"t": 1795193093.014, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5663, "step": 0}}
+{"t": 1795193093.014, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5663, "step": 0}}
+{"t": 1795193103.018, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5673, "step": 100}}
+{"t": 1795193103.026, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5673, "step": 100}}
+{"t": 1795193103.029, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 99, "step": 100}}
+{"t": 1795193103.033, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5608, "step": 100}}
+{"t": 1795193103.038, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5673, "step": 100}}
+{"t": 1795193103.09, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5673, "step": 100}}
+{"t": 1795193104.044, "topic": "dyne/node/3/field2d", "msg": {"step": 99, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x93A023ED", "min": -0.1705784021137724, "max": 0.5088085408259889}}
+{"t": 1795193105.05, "topic": "dyne/node/3/rt", "msg": {"step": 99, "window": 100, "step_ms": {"mean": 60.052}, "compute_ms": {"mean": 42.342}, "wire": 2}}
+{"t": 1795193105.062, "topic": "dyne/node/0/field2d", "msg": {"step": 99, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x5179C438", "min": -0.17292146627161756, "max": 0.5648172732151049}}
+{"t": 1795193105.067, "topic": "dyne/node/4/field2d", "msg": {"step": 99, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x030C158A", "min": -0.10975981042684271, "max": 0.3965925826289068}}
+{"t": 1795193105.118, "topic": "dyne/node/1/field2d", "msg": {"step": 99, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x887DD37D", "min": -0.2711622348077377, "max": 0.5156031427949932}}
+{"t": 1795193106.046, "topic": "dyne/node/5/field2d", "msg": {"step": 99, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xED78AB39", "min": -0.29849629611223866, "max": 0.3655038053188944}}
+{"t": 1795193106.053, "topic": "dyne/node/2/field2d", "msg": {"step": 99, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x33AF3579", "min": -0.2929875290158412, "max": 0.5501150164135123}}
+{"t": 1795193106.069, "topic": "dyne/node/0/rt", "msg": {"step": 99, "window": 100, "step_ms": {"mean": 86.898}, "compute_ms": {"mean": 54.679}, "wire": 2}}
+{"t": 1795193106.075, "topic": "dyne/node/4/rt", "msg": {"step": 99, "window": 100, "step_ms": {"mean": 90.039}, "compute_ms": {"mean": 47.493}, "wire": 2}}
+{"t": 1795193106.119, "topic": "dyne/node/1/rt", "msg": {"step": 99, "window": 100, "step_ms": {"mean": 98.426}, "compute_ms": {"mean": 51.67}, "wire": 2}}
+{"t": 1795193107.05, "topic": "dyne/node/5/rt", "msg": {"step": 99, "window": 100, "step_ms": {"mean": 54.972}, "compute_ms": {"mean": 38.359}, "wire": 2}}
+{"t": 1795193107.058, "topic": "dyne/node/2/rt", "msg": {"step": 99, "window": 100, "step_ms": {"mean": 98.522}, "compute_ms": {"mean": 52.304}, "wire": 2}}
+{"t": 1795193113.007, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 109, "step": 200}}
+{"t": 1795193113.016, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5683, "step": 200}}
+{"t": 1795193113.025, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5683, "step": 200}}
+{"t": 1795193113.032, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5683, "step": 200}}
+{"t": 1795193113.041, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5618, "step": 200}}
+{"t": 1795193113.069, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5683, "step": 200}}
+{"t": 1795193116.037, "topic": "dyne/node/3/field2d", "msg": {"step": 199, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xEEBF9D8F", "min": -0.1751500846187947, "max": 0.6692851785670875}}
+{"t": 1795193116.074, "topic": "dyne/node/0/field2d", "msg": {"step": 199, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x0A435631", "min": -0.14571124229943286, "max": 0.7309186391956655}}
+{"t": 1795193117.041, "topic": "dyne/node/3/rt", "msg": {"step": 199, "window": 100, "step_ms": {"mean": 58.994}, "compute_ms": {"mean": 43.926}, "wire": 2}}
+{"t": 1795193117.078, "topic": "dyne/node/0/rt", "msg": {"step": 199, "window": 100, "step_ms": {"mean": 87.875}, "compute_ms": {"mean": 55.826}, "wire": 2}}
+{"t": 1795193118.065, "topic": "dyne/node/4/field2d", "msg": {"step": 199, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xC0D3366F", "min": -0.14542640891842473, "max": 0.6299141940596682}}
+{"t": 1795193118.083, "topic": "dyne/node/1/field2d", "msg": {"step": 199, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x0F859EA6", "min": -0.27805957569237977, "max": 0.6082510448638192}}
+{"t": 1795193118.116, "topic": "dyne/node/2/field2d", "msg": {"step": 199, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x203A88AE", "min": -0.2925775522285141, "max": 0.5459123984464924}}
+{"t": 1795193119.066, "topic": "dyne/node/5/field2d", "msg": {"step": 199, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x1A1B27DD", "min": -0.29899670765532327, "max": 0.3379448023767755}}
+{"t": 1795193119.074, "topic": "dyne/node/4/rt", "msg": {"step": 199, "window": 100, "step_ms": {"mean": 88.586}, "compute_ms": {"mean": 46.587}, "wire": 2}}
+{"t": 1795193119.09, "topic": "dyne/node/1/rt", "msg": {"step": 199, "window": 100, "step_ms": {"mean": 97.592}, "compute_ms": {"mean": 58.452}, "wire": 2}}
+{"t": 1795193119.122, "topic": "dyne/node/2/rt", "msg": {"step": 199, "window": 100, "step_ms": {"mean": 98.153}, "compute_ms": {"mean": 55.549}, "wire": 2}}
+{"t": 1795193120.071, "topic": "dyne/node/5/rt", "msg": {"step": 199, "window": 100, "step_ms": {"mean": 50.447}, "compute_ms": {"mean": 34.705}, "wire": 2}}
+{"t": 1795193123.046, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 119, "step": 300}}
+{"t": 1795193123.054, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5693, "step": 300}}
+{"t": 1795193123.056, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5628, "step": 300}}
+{"t": 1795193123.065, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5693, "step": 300}}
+{"t": 1795193123.078, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5693, "step": 300}}
+{"t": 1795193123.101, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5693, "step": 300}}
+{"t": 1795193127.083, "topic": "dyne/node/3/field2d", "msg": {"step": 299, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x328983D5", "min": -0.17688753136061885, "max": 0.670247562765173}}
+{"t": 1795193127.097, "topic": "dyne/node/0/field2d", "msg": {"step": 299, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x4A80F8C1", "min": -0.2764515961100087, "max": 0.7311286303663939}}
+{"t": 1795193128.169, "topic": "dyne/node/3/rt", "msg": {"step": 299, "window": 100, "step_ms": {"mean": 58.997}, "compute_ms": {"mean": 43.069}, "wire": 2}}
+{"t": 1795193129.111, "topic": "dyne/node/0/rt", "msg": {"step": 299, "window": 100, "step_ms": {"mean": 87.815}, "compute_ms": {"mean": 55.689}, "wire": 2}}
+{"t": 1795193130.117, "topic": "dyne/node/1/field2d", "msg": {"step": 299, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x2D451CFF", "min": -0.2726037246795622, "max": 0.6217425319311367}}
+{"t": 1795193130.135, "topic": "dyne/node/4/field2d", "msg": {"step": 299, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xB14BADF9", "min": -0.14769065713797278, "max": 0.6816671379512429}}
+{"t": 1795193130.158, "topic": "dyne/node/2/field2d", "msg": {"step": 299, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x316785C5", "min": -0.2714018478910883, "max": 0.5470940952310515}}
+{"t": 1795193131.13, "topic": "dyne/node/5/field2d", "msg": {"step": 299, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xAB39BDE7", "min": -0.29943715969022194, "max": 0.3402478864938552}}
+{"t": 1795193132.128, "topic": "dyne/node/1/rt", "msg": {"step": 299, "window": 100, "step_ms": {"mean": 97.802}, "compute_ms": {"mean": 57.643}, "wire": 2}}
+{"t": 1795193132.145, "topic": "dyne/node/4/rt", "msg": {"step": 299, "window": 100, "step_ms": {"mean": 91.63}, "compute_ms": {"mean": 49.165}, "wire": 2}}
+{"t": 1795193132.173, "topic": "dyne/node/2/rt", "msg": {"step": 299, "window": 100, "step_ms": {"mean": 97.946}, "compute_ms": {"mean": 56.876}, "wire": 2}}
+{"t": 1795193133.005, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 129, "step": 400}}
+{"t": 1795193133.022, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5703, "step": 400}}
+{"t": 1795193133.03, "topic": "dyne/node/5/rt", "msg": {"step": 299, "window": 100, "step_ms": {"mean": 52.804}, "compute_ms": {"mean": 37.143}, "wire": 2}}
+{"t": 1795193133.039, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5638, "step": 400}}
+{"t": 1795193133.043, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5703, "step": 400}}
+{"t": 1795193133.053, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5703, "step": 400}}
+{"t": 1795193133.053, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5703, "step": 400}}
+{"t": 1795193138.047, "topic": "dyne/node/3/field2d", "msg": {"step": 399, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x706C0520", "min": -0.17979165608338463, "max": 0.669920065631953}}
+{"t": 1795193139.054, "topic": "dyne/node/3/rt", "msg": {"step": 399, "window": 100, "step_ms": {"mean": 60.2}, "compute_ms": {"mean": 44.581}, "wire": 2}}
+{"t": 1795193139.091, "topic": "dyne/node/0/field2d", "msg": {"step": 399, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x1F3F4627", "min": -0.2764515961100087, "max": 0.7297505514917515}}
+{"t": 1795193140.096, "topic": "dyne/node/0/rt", "msg": {"step": 399, "window": 100, "step_ms": {"mean": 87.915}, "compute_ms": {"mean": 55.735}, "wire": 2}}
+{"t": 1795193142.182, "topic": "dyne/node/4/field2d", "msg": {"step": 399, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x4FF79D13", "min": -0.152262997289371, "max": 0.6822598705822154}}
+{"t": 1795193143.021, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5713, "step": 500}}
+{"t": 1795193143.035, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5713, "step": 500}}
+{"t": 1795193143.037, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5713, "step": 500}}
+{"t": 1795193143.037, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5713, "step": 500}}
+{"t": 1795193143.041, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 139, "step": 500}}
+{"t": 1795193143.046, "topic": "dyne/node/4/rt", "msg": {"step": 399, "window": 100, "step_ms": {"mean": 90.968}, "compute_ms": {"mean": 49.358}, "wire": 2}}
+{"t": 1795193143.048, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5648, "step": 500}}
+{"t": 1795193143.053, "topic": "dyne/node/1/field2d", "msg": {"step": 399, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xB5A7223E", "min": -0.2695339109135402, "max": 0.6265065255909261}}
+{"t": 1795193143.057, "topic": "dyne/node/2/field2d", "msg": {"step": 399, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xBB7C9425", "min": -0.27011699356582586, "max": 0.546785881664296}}
+{"t": 1795193144.038, "topic": "dyne/node/5/field2d", "msg": {"step": 399, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x3F268859", "min": -0.29882004339975393, "max": 0.3397883089569553}}
+{"t": 1795193144.058, "topic": "dyne/node/2/rt", "msg": {"step": 399, "window": 100, "step_ms": {"mean": 97.417}, "compute_ms": {"mean": 55.754}, "wire": 2}}
+{"t": 1795193144.065, "topic": "dyne/node/1/rt", "msg": {"step": 399, "window": 100, "step_ms": {"mean": 97.793}, "compute_ms": {"mean": 57.587}, "wire": 2}}
+{"t": 1795193145.042, "topic": "dyne/node/5/rt", "msg": {"step": 399, "window": 100, "step_ms": {"mean": 50.839}, "compute_ms": {"mean": 35.202}, "wire": 2}}
+{"t": 1795193150.097, "topic": "dyne/node/3/field2d", "msg": {"step": 499, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x1EACFA22", "min": -0.1800799536883082, "max": 0.6691652794067551}}
+{"t": 1795193150.112, "topic": "dyne/node/0/field2d", "msg": {"step": 499, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xEE64F6C0", "min": -0.2764515961100087, "max": 0.7299755923058646}}
+{"t": 1795193151.107, "topic": "dyne/node/3/rt", "msg": {"step": 499, "window": 100, "step_ms": {"mean": 60.662}, "compute_ms": {"mean": 44.741}, "wire": 2}}
+{"t": 1795193151.121, "topic": "dyne/node/0/rt", "msg": {"step": 499, "window": 100, "step_ms": {"mean": 86.545}, "compute_ms": {"mean": 55.607}, "wire": 2}}
+{"t": 1795193153.042, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5723, "step": 600}}
+{"t": 1795193153.05, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5723, "step": 600}}
+{"t": 1795193153.058, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 149, "step": 600}}
+{"t": 1795193153.071, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5658, "step": 600}}
+{"t": 1795193153.094, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5723, "step": 600}}
+{"t": 1795193153.095, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5723, "step": 600}}
+{"t": 1795193155.073, "topic": "dyne/node/4/field2d", "msg": {"step": 499, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xC6E5AA39", "min": -0.14600494395436772, "max": 0.6734561899529473}}
+{"t": 1795193155.119, "topic": "dyne/node/1/field2d", "msg": {"step": 499, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x23712D98", "min": -0.26299202265392707, "max": 0.6300860381865239}}
+{"t": 1795193155.13, "topic": "dyne/node/2/field2d", "msg": {"step": 499, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xCA9EF8E6", "min": -0.2707536460407345, "max": 0.5462908130283043}}
+{"t": 1795193156.075, "topic": "dyne/node/5/field2d", "msg": {"step": 499, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x0DA43E5F", "min": -0.2987052467601987, "max": 0.3397274410010115}}
+{"t": 1795193156.079, "topic": "dyne/node/4/rt", "msg": {"step": 499, "window": 100, "step_ms": {"mean": 92.031}, "compute_ms": {"mean": 51.695}, "wire": 2}}
+{"t": 1795193156.126, "topic": "dyne/node/1/rt", "msg": {"step": 499, "window": 100, "step_ms": {"mean": 97.544}, "compute_ms": {"mean": 58.061}, "wire": 2}}
+{"t": 1795193156.134, "topic": "dyne/node/2/rt", "msg": {"step": 499, "window": 100, "step_ms": {"mean": 97.559}, "compute_ms": {"mean": 53.335}, "wire": 2}}
+{"t": 1795193157.077, "topic": "dyne/node/5/rt", "msg": {"step": 499, "window": 100, "step_ms": {"mean": 51.834}, "compute_ms": {"mean": 36.57}, "wire": 2}}
+{"t": 1795193161.129, "topic": "dyne/node/3/field2d", "msg": {"step": 599, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xC4088F13", "min": -0.17448039453007302, "max": 0.6692926716226228}}
+{"t": 1795193161.141, "topic": "dyne/node/0/field2d", "msg": {"step": 599, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x438B9029", "min": -0.28822579805500437, "max": 0.7300947687248895}}
+{"t": 1795193163.011, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5733, "step": 700}}
+{"t": 1795193163.022, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 159, "step": 700}}
+{"t": 1795193163.03, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5733, "step": 700}}
+{"t": 1795193163.03, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5668, "step": 700}}
+{"t": 1795193163.033, "topic": "dyne/node/3/rt", "msg": {"step": 599, "window": 100, "step_ms": {"mean": 60.523}, "compute_ms": {"mean": 44.457}, "wire": 2}}
+{"t": 1795193163.038, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5733, "step": 700}}
+{"t": 1795193163.043, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5733, "step": 700}}
+{"t": 1795193163.046, "topic": "dyne/node/0/rt", "msg": {"step": 599, "window": 100, "step_ms": {"mean": 85.92}, "compute_ms": {"mean": 55.97}, "wire": 2}}
+{"t": 1795193167.055, "topic": "dyne/node/1/field2d", "msg": {"step": 599, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xDA7DAA8A", "min": -0.2638404269231586, "max": 0.628358947150305}}
+{"t": 1795193167.071, "topic": "dyne/node/4/field2d", "msg": {"step": 599, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x98F2F9D6", "min": -0.1387300829549294, "max": 0.6724638321823805}}
+{"t": 1795193167.086, "topic": "dyne/node/2/field2d", "msg": {"step": 599, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x93ECCCD2", "min": -0.27236757544118706, "max": 0.5485047851329309}}
+{"t": 1795193168.072, "topic": "dyne/node/5/field2d", "msg": {"step": 599, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x5DCA652C", "min": -0.2988902115087418, "max": 0.3407837989410052}}
+{"t": 1795193169.065, "topic": "dyne/node/1/rt", "msg": {"step": 599, "window": 100, "step_ms": {"mean": 98.107}, "compute_ms": {"mean": 56.772}, "wire": 2}}
+{"t": 1795193169.088, "topic": "dyne/node/4/rt", "msg": {"step": 599, "window": 100, "step_ms": {"mean": 89.289}, "compute_ms": {"mean": 47.23}, "wire": 2}}
+{"t": 1795193169.096, "topic": "dyne/node/2/rt", "msg": {"step": 599, "window": 100, "step_ms": {"mean": 98.274}, "compute_ms": {"mean": 54.29}, "wire": 2}}
+{"t": 1795193170.083, "topic": "dyne/node/5/rt", "msg": {"step": 599, "window": 100, "step_ms": {"mean": 50.2}, "compute_ms": {"mean": 35.412}, "wire": 2}}
+{"t": 1795193173.015, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5743, "step": 800}}
+{"t": 1795193173.02, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5743, "step": 800}}
+{"t": 1795193173.021, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5743, "step": 800}}
+{"t": 1795193173.031, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5743, "step": 800}}
+{"t": 1795193173.037, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 169, "step": 800}}
+{"t": 1795193173.045, "topic": "dyne/node/3/field2d", "msg": {"step": 699, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x0D25312F", "min": -0.17669882468105047, "max": 0.6691462006947191}}
+{"t": 1795193173.052, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5678, "step": 800}}
+{"t": 1795193173.07, "topic": "dyne/node/0/field2d", "msg": {"step": 699, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xA9839BFC", "min": -0.2809677307400058, "max": 0.7298416399109271}}
+{"t": 1795193174.051, "topic": "dyne/node/3/rt", "msg": {"step": 699, "window": 100, "step_ms": {"mean": 58.838}, "compute_ms": {"mean": 42.238}, "wire": 2}}
+{"t": 1795193174.073, "topic": "dyne/node/0/rt", "msg": {"step": 699, "window": 100, "step_ms": {"mean": 86.544}, "compute_ms": {"mean": 54.583}, "wire": 2}}
+{"t": 1795193180.077, "topic": "dyne/node/4/field2d", "msg": {"step": 699, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x3425FC1E", "min": -0.14222046475620062, "max": 0.6729856480131051}}
+{"t": 1795193180.082, "topic": "dyne/node/1/field2d", "msg": {"step": 699, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xCB57B790", "min": -0.2693727217857977, "max": 0.6320539223100933}}
+{"t": 1795193180.101, "topic": "dyne/node/2/field2d", "msg": {"step": 699, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x0A024223", "min": -0.29818205950455656, "max": 0.5509280245224188}}
+{"t": 1795193181.078, "topic": "dyne/node/5/field2d", "msg": {"step": 699, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xBE8C9B09", "min": -0.298320043399754, "max": 0.338452935187887}}
+{"t": 1795193181.082, "topic": "dyne/node/4/rt", "msg": {"step": 699, "window": 100, "step_ms": {"mean": 91.401}, "compute_ms": {"mean": 48.57}, "wire": 2}}
+{"t": 1795193181.087, "topic": "dyne/node/1/rt", "msg": {"step": 699, "window": 100, "step_ms": {"mean": 96.986}, "compute_ms": {"mean": 57.376}, "wire": 2}}
+{"t": 1795193181.103, "topic": "dyne/node/2/rt", "msg": {"step": 699, "window": 100, "step_ms": {"mean": 97.475}, "compute_ms": {"mean": 53.966}, "wire": 2}}
+{"t": 1795193182.083, "topic": "dyne/node/5/rt", "msg": {"step": 699, "window": 100, "step_ms": {"mean": 53.597}, "compute_ms": {"mean": 36.981}, "wire": 2}}
+{"t": 1795193183.053, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 179, "step": 900}}
+{"t": 1795193183.066, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5753, "step": 900}}
+{"t": 1795193183.067, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5753, "step": 900}}
+{"t": 1795193183.075, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5753, "step": 900}}
+{"t": 1795193183.075, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5688, "step": 900}}
+{"t": 1795193183.085, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5753, "step": 900}}
+{"t": 1795193185.082, "topic": "dyne/node/3/field2d", "msg": {"step": 799, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xD2502CA4", "min": -0.17447355140875564, "max": 0.6695735017720839}}
+{"t": 1795193185.104, "topic": "dyne/node/0/field2d", "msg": {"step": 799, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x0AED538B", "min": -0.2809677307400058, "max": 0.7301798909625293}}
+{"t": 1795193186.089, "topic": "dyne/node/3/rt", "msg": {"step": 799, "window": 100, "step_ms": {"mean": 64.656}, "compute_ms": {"mean": 44.323}, "wire": 2}}
+{"t": 1795193186.112, "topic": "dyne/node/0/rt", "msg": {"step": 799, "window": 100, "step_ms": {"mean": 89.657}, "compute_ms": {"mean": 55.77}, "wire": 2}}
+{"t": 1795193193.005, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5763, "step": 1000}}
+{"t": 1795193193.018, "topic": "dyne/node/5/field2d", "msg": {"step": 799, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x93E5D33F", "min": -0.2982962961122386, "max": 0.33610371561860203}}
+{"t": 1795193193.025, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5763, "step": 1000}}
+{"t": 1795193193.026, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5763, "step": 1000}}
+{"t": 1795193193.031, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5763, "step": 1000}}
+{"t": 1795193193.038, "topic": "dyne/node/1/field2d", "msg": {"step": 799, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x541B4761", "min": -0.27141454033341117, "max": 0.6280197650526812}}
+{"t": 1795193193.043, "topic": "dyne/node/4/field2d", "msg": {"step": 799, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x95477294", "min": -0.14179406107783665, "max": 0.6729643978230114}}
+{"t": 1795193193.044, "topic": "dyne/node/2/field2d", "msg": {"step": 799, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x5B22012D", "min": -0.29840930206648697, "max": 0.5349335062778249}}
+{"t": 1795193193.05, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 189, "step": 1000}}
+{"t": 1795193193.054, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5698, "step": 1000}}
+{"t": 1795193194.023, "topic": "dyne/node/5/rt", "msg": {"step": 799, "window": 100, "step_ms": {"mean": 54.181}, "compute_ms": {"mean": 34.792}, "wire": 2}}
+{"t": 1795193194.043, "topic": "dyne/node/1/rt", "msg": {"step": 799, "window": 100, "step_ms": {"mean": 97.631}, "compute_ms": {"mean": 58.311}, "wire": 2}}
+{"t": 1795193194.048, "topic": "dyne/node/4/rt", "msg": {"step": 799, "window": 100, "step_ms": {"mean": 90.842}, "compute_ms": {"mean": 50.701}, "wire": 2}}
+{"t": 1795193194.054, "topic": "dyne/node/2/rt", "msg": {"step": 799, "window": 100, "step_ms": {"mean": 97.65}, "compute_ms": {"mean": 52.146}, "wire": 2}}
+{"t": 1795193195.078, "topic": "dyne/node/3/field2d", "msg": {"step": 899, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x817E3AD9", "min": -0.17633474840141522, "max": 0.6697126722537466}}
+{"t": 1795193196.089, "topic": "dyne/node/0/field2d", "msg": {"step": 899, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xC7F2F655", "min": -0.28572579805500437, "max": 0.7303425138003284}}
+{"t": 1795193197.101, "topic": "dyne/node/3/rt", "msg": {"step": 899, "window": 100, "step_ms": {"mean": 61.861}, "compute_ms": {"mean": 43.359}, "wire": 2}}
+{"t": 1795193198.103, "topic": "dyne/node/0/rt", "msg": {"step": 899, "window": 100, "step_ms": {"mean": 87.861}, "compute_ms": {"mean": 54.998}, "wire": 2}}
+{"t": 1795193203.014, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 199, "step": 1100}}
+{"t": 1795193203.018, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5773, "step": 1100}}
+{"t": 1795193203.023, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5773, "step": 1100}}
+{"t": 1795193203.026, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5773, "step": 1100}}
+{"t": 1795193203.044, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5708, "step": 1100}}
+{"t": 1795193203.047, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5773, "step": 1100}}
+{"t": 1795193204.135, "topic": "dyne/node/4/field2d", "msg": {"step": 899, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x53552BDE", "min": -0.15027463165297095, "max": 0.6735308010509051}}
+{"t": 1795193205.039, "topic": "dyne/node/5/field2d", "msg": {"step": 899, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xD51AFD22", "min": -0.2978874394214664, "max": 0.34042171791260367}}
+{"t": 1795193205.048, "topic": "dyne/node/2/field2d", "msg": {"step": 899, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x60EDB290", "min": -0.29840930206648697, "max": 0.5286725778718188}}
+{"t": 1795193205.053, "topic": "dyne/node/1/field2d", "msg": {"step": 899, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x8E830512", "min": -0.26946276730777163, "max": 0.6314503166118488}}
+{"t": 1795193206.116, "topic": "dyne/node/2/rt", "msg": {"step": 899, "window": 100, "step_ms": {"mean": 98.141}, "compute_ms": {"mean": 54.522}, "wire": 2}}
+{"t": 1795193206.12, "topic": "dyne/node/1/rt", "msg": {"step": 899, "window": 100, "step_ms": {"mean": 97.94}, "compute_ms": {"mean": 55.591}, "wire": 2}}
+{"t": 1795193206.144, "topic": "dyne/node/4/rt", "msg": {"step": 899, "window": 100, "step_ms": {"mean": 91.426}, "compute_ms": {"mean": 48.845}, "wire": 2}}
+{"t": 1795193207.05, "topic": "dyne/node/5/rt", "msg": {"step": 899, "window": 100, "step_ms": {"mean": 57.718}, "compute_ms": {"mean": 37.283}, "wire": 2}}
+{"t": 1795193207.052, "topic": "dyne/node/3/field2d", "msg": {"step": 999, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x9F190886", "min": -0.1762045952722218, "max": 0.6693603973383327}}
+{"t": 1795193207.145, "topic": "dyne/node/0/field2d", "msg": {"step": 999, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xDD7568F6", "min": -0.2768709576660052, "max": 0.729948097520934}}
+{"t": 1795193208.064, "topic": "dyne/node/3/rt", "msg": {"step": 999, "window": 100, "step_ms": {"mean": 61.489}, "compute_ms": {"mean": 46.049}, "wire": 2}}
+{"t": 1795193208.155, "topic": "dyne/node/0/rt", "msg": {"step": 999, "window": 100, "step_ms": {"mean": 87.653}, "compute_ms": {"mean": 56.272}, "wire": 2}}
+{"t": 1795193213.051, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5783, "step": 1200}}
+{"t": 1795193213.054, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5783, "step": 1200}}
+{"t": 1795193213.055, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 209, "step": 1200}}
+{"t": 1795193213.058, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5718, "step": 1200}}
+{"t": 1795193213.076, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5783, "step": 1200}}
+{"t": 1795193213.081, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5783, "step": 1200}}
+{"t": 1795193216.095, "topic": "dyne/node/1/field2d", "msg": {"step": 999, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xAB4B3140", "min": -0.2700661952137551, "max": 0.6338470915091116}}
+{"t": 1795193217.085, "topic": "dyne/node/5/field2d", "msg": {"step": 999, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xF71D8111", "min": -0.2980365011692622, "max": 0.331710752628862}}
+{"t": 1795193217.096, "topic": "dyne/node/1/rt", "msg": {"step": 999, "window": 100, "step_ms": {"mean": 97.494}, "compute_ms": {"mean": 59.738}, "wire": 2}}
+{"t": 1795193217.117, "topic": "dyne/node/2/field2d", "msg": {"step": 999, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x2CAD4B88", "min": -0.29840930206648697, "max": 0.5364231847287574}}
+{"t": 1795193217.123, "topic": "dyne/node/4/field2d", "msg": {"step": 999, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xCD4B5A1A", "min": -0.13626966501939985, "max": 0.6741812116557874}}
+{"t": 1795193218.088, "topic": "dyne/node/5/rt", "msg": {"step": 999, "window": 100, "step_ms": {"mean": 51.098}, "compute_ms": {"mean": 35.755}, "wire": 2}}
+{"t": 1795193218.127, "topic": "dyne/node/2/rt", "msg": {"step": 999, "window": 100, "step_ms": {"mean": 97.57}, "compute_ms": {"mean": 51.054}, "wire": 2}}
+{"t": 1795193218.13, "topic": "dyne/node/4/rt", "msg": {"step": 999, "window": 100, "step_ms": {"mean": 92.215}, "compute_ms": {"mean": 49.932}, "wire": 2}}
+{"t": 1795193219.111, "topic": "dyne/node/3/field2d", "msg": {"step": 1099, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xFA265C0A", "min": -0.17376484834423828, "max": 0.6681507236985191}}
+{"t": 1795193219.114, "topic": "dyne/node/0/field2d", "msg": {"step": 1099, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x2E6666EE", "min": -0.2769677307400059, "max": 0.7283691272757346}}
+{"t": 1795193220.116, "topic": "dyne/node/3/rt", "msg": {"step": 1099, "window": 100, "step_ms": {"mean": 61.994}, "compute_ms": {"mean": 45.19}, "wire": 2}}
+{"t": 1795193220.124, "topic": "dyne/node/0/rt", "msg": {"step": 1099, "window": 100, "step_ms": {"mean": 87.574}, "compute_ms": {"mean": 57.216}, "wire": 2}}
+{"t": 1795193223.01, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5793, "step": 1300}}
+{"t": 1795193223.02, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5793, "step": 1300}}
+{"t": 1795193223.026, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5793, "step": 1300}}
+{"t": 1795193223.039, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 219, "step": 1300}}
+{"t": 1795193223.04, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5793, "step": 1300}}
+{"t": 1795193223.06, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5728, "step": 1300}}
+{"t": 1795193228.062, "topic": "dyne/node/1/field2d", "msg": {"step": 1099, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xC4A3319F", "min": -0.27180192633707334, "max": 0.6326012285620801}}
+{"t": 1795193229.065, "topic": "dyne/node/1/rt", "msg": {"step": 1099, "window": 100, "step_ms": {"mean": 97.553}, "compute_ms": {"mean": 54.063}, "wire": 2}}
+{"t": 1795193229.076, "topic": "dyne/node/4/field2d", "msg": {"step": 1099, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x2E23A13A", "min": -0.13107891792236206, "max": 0.6742485005467632}}
+{"t": 1795193229.096, "topic": "dyne/node/2/field2d", "msg": {"step": 1099, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xEB2B6BB2", "min": -0.2943943147848657, "max": 0.5274708616469879}}
+{"t": 1795193230.075, "topic": "dyne/node/5/field2d", "msg": {"step": 1099, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xAD1EE025", "min": -0.29808405321097414, "max": 0.3374382748994848}}
+{"t": 1795193230.078, "topic": "dyne/node/4/rt", "msg": {"step": 1099, "window": 100, "step_ms": {"mean": 91.52}, "compute_ms": {"mean": 48.056}, "wire": 2}}
+{"t": 1795193230.101, "topic": "dyne/node/3/field2d", "msg": {"step": 1199, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x1D3BC7CD", "min": -0.1753108126851903, "max": 0.668270886200859}}
+{"t": 1795193230.101, "topic": "dyne/node/2/rt", "msg": {"step": 1099, "window": 100, "step_ms": {"mean": 97.656}, "compute_ms": {"mean": 51.535}, "wire": 2}}
+{"t": 1795193230.123, "topic": "dyne/node/0/field2d", "msg": {"step": 1199, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x653461DF", "min": -0.2773225686500063, "max": 0.7291005335669206}}
+{"t": 1795193231.084, "topic": "dyne/node/5/rt", "msg": {"step": 1099, "window": 100, "step_ms": {"mean": 49.773}, "compute_ms": {"mean": 35.579}, "wire": 2}}
+{"t": 1795193232.109, "topic": "dyne/node/3/rt", "msg": {"step": 1199, "window": 100, "step_ms": {"mean": 60.039}, "compute_ms": {"mean": 43.218}, "wire": 2}}
+{"t": 1795193232.132, "topic": "dyne/node/0/rt", "msg": {"step": 1199, "window": 100, "step_ms": {"mean": 85.581}, "compute_ms": {"mean": 54.032}, "wire": 2}}
+{"t": 1795193233.008, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5803, "step": 1400}}
+{"t": 1795193233.011, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 229, "step": 1400}}
+{"t": 1795193233.017, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5738, "step": 1400}}
+{"t": 1795193233.017, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5803, "step": 1400}}
+{"t": 1795193233.021, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5803, "step": 1400}}
+{"t": 1795193233.049, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5803, "step": 1400}}
+{"t": 1795193238.056, "topic": "dyne/node/1/field2d", "msg": {"step": 1199, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xAAA39A4E", "min": -0.27259840557700066, "max": 0.6224764100920241}}
+{"t": 1795193240.072, "topic": "dyne/node/1/rt", "msg": {"step": 1199, "window": 100, "step_ms": {"mean": 97.899}, "compute_ms": {"mean": 54.556}, "wire": 2}}
+{"t": 1795193240.073, "topic": "dyne/node/5/field2d", "msg": {"step": 1199, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xF3410258", "min": -0.29743726930369635, "max": 0.3382779472713849}}
+{"t": 1795193240.075, "topic": "dyne/node/4/field2d", "msg": {"step": 1199, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x9C4A7A1E", "min": -0.1349844222470219, "max": 0.6730552746594631}}
+{"t": 1795193240.111, "topic": "dyne/node/2/field2d", "msg": {"step": 1199, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x6A16C07F", "min": -0.29495488330637915, "max": 0.5352360268664217}}
+{"t": 1795193241.115, "topic": "dyne/node/2/rt", "msg": {"step": 1199, "window": 100, "step_ms": {"mean": 98.199}, "compute_ms": {"mean": 51.359}, "wire": 2}}
+{"t": 1795193242.076, "topic": "dyne/node/3/field2d", "msg": {"step": 1299, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x1BC43925", "min": -0.17970966596111243, "max": 0.6687322895271234}}
+{"t": 1795193242.084, "topic": "dyne/node/5/rt", "msg": {"step": 1199, "window": 100, "step_ms": {"mean": 49.492}, "compute_ms": {"mean": 34.981}, "wire": 2}}
+{"t": 1795193242.09, "topic": "dyne/node/0/field2d", "msg": {"step": 1299, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x1B5E9E72", "min": -0.27653012415033196, "max": 0.7291673419104783}}
+{"t": 1795193242.091, "topic": "dyne/node/4/rt", "msg": {"step": 1199, "window": 100, "step_ms": {"mean": 90.879}, "compute_ms": {"mean": 48.752}, "wire": 2}}
+{"t": 1795193243.05, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5813, "step": 1500}}
+{"t": 1795193243.054, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5813, "step": 1500}}
+{"t": 1795193243.058, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5813, "step": 1500}}
+{"t": 1795193243.061, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5748, "step": 1500}}
+{"t": 1795193243.062, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 239, "step": 1500}}
+{"t": 1795193243.072, "topic": "dyne/node/3/rt", "msg": {"step": 1299, "window": 100, "step_ms": {"mean": 62.883}, "compute_ms": {"mean": 45.501}, "wire": 2}}
+{"t": 1795193243.083, "topic": "dyne/node/0/rt", "msg": {"step": 1299, "window": 100, "step_ms": {"mean": 85.326}, "compute_ms": {"mean": 55.148}, "wire": 2}}
+{"t": 1795193243.085, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5813, "step": 1500}}
+{"t": 1795193249.103, "topic": "dyne/node/1/field2d", "msg": {"step": 1299, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0xDB6A51A5", "min": -0.27314539134622867, "max": 0.6255213155966329}}
+{"t": 1795193250.106, "topic": "dyne/node/1/rt", "msg": {"step": 1299, "window": 100, "step_ms": {"mean": 97.507}, "compute_ms": {"mean": 55.376}, "wire": 2}}
+{"t": 1795193251.112, "topic": "dyne/node/5/field2d", "msg": {"step": 1299, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xC1A09037", "min": -0.29766464501300605, "max": 0.3375848461857902}}
+{"t": 1795193251.12, "topic": "dyne/node/4/field2d", "msg": {"step": 1299, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x293858AC", "min": -0.12789336471597407, "max": 0.6732445228626572}}
+{"t": 1795193251.149, "topic": "dyne/node/2/field2d", "msg": {"step": 1299, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xD3C7D3DE", "min": -0.29541353027852646, "max": 0.5344728461914281}}
+{"t": 1795193252.119, "topic": "dyne/node/5/rt", "msg": {"step": 1299, "window": 100, "step_ms": {"mean": 50.661}, "compute_ms": {"mean": 35.808}, "wire": 2}}
+{"t": 1795193252.128, "topic": "dyne/node/4/rt", "msg": {"step": 1299, "window": 100, "step_ms": {"mean": 92.509}, "compute_ms": {"mean": 50.305}, "wire": 2}}
+{"t": 1795193252.154, "topic": "dyne/node/2/rt", "msg": {"step": 1299, "window": 100, "step_ms": {"mean": 97.616}, "compute_ms": {"mean": 50.399}, "wire": 2}}
+{"t": 1795193252.191, "topic": "dyne/node/3/field2d", "msg": {"step": 1399, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x5D361363", "min": -0.17193868284360306, "max": 0.6689135024200077}}
+{"t": 1795193253.025, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5823, "step": 1600}}
+{"t": 1795193253.028, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 249, "step": 1600}}
+{"t": 1795193253.038, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5823, "step": 1600}}
+{"t": 1795193253.038, "topic": "dyne/node/3/rt", "msg": {"step": 1399, "window": 100, "step_ms": {"mean": 58.837}, "compute_ms": {"mean": 43.286}, "wire": 2}}
+{"t": 1795193253.043, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5823, "step": 1600}}
+{"t": 1795193253.047, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5823, "step": 1600}}
+{"t": 1795193253.056, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5758, "step": 1600}}
+{"t": 1795193254.081, "topic": "dyne/node/0/field2d", "msg": {"step": 1399, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xED2730CE", "min": -0.27653012415033196, "max": 0.7235940135684485}}
+{"t": 1795193255.085, "topic": "dyne/node/0/rt", "msg": {"step": 1399, "window": 100, "step_ms": {"mean": 87.351}, "compute_ms": {"mean": 55.997}, "wire": 2}}
+{"t": 1795193260.108, "topic": "dyne/node/1/field2d", "msg": {"step": 1399, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x7DC54FBE", "min": -0.27314539134622867, "max": 0.5363800796625536}}
+{"t": 1795193261.116, "topic": "dyne/node/4/field2d", "msg": {"step": 1399, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xB406B988", "min": -0.1269882391149687, "max": 0.5815988690098315}}
+{"t": 1795193261.119, "topic": "dyne/node/1/rt", "msg": {"step": 1399, "window": 100, "step_ms": {"mean": 97.558}, "compute_ms": {"mean": 53.952}, "wire": 2}}
+{"t": 1795193262.092, "topic": "dyne/node/5/field2d", "msg": {"step": 1399, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x86C91C7D", "min": -0.2978660463822878, "max": 0.33554900337589566}}
+{"t": 1795193262.113, "topic": "dyne/node/2/field2d", "msg": {"step": 1399, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xA737FB53", "min": -0.29541353027852646, "max": 0.5174538534716495}}
+{"t": 1795193262.123, "topic": "dyne/node/4/rt", "msg": {"step": 1399, "window": 100, "step_ms": {"mean": 88.772}, "compute_ms": {"mean": 45.977}, "wire": 2}}
+{"t": 1795193263.003, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 259, "step": 1700}}
+{"t": 1795193263.014, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5833, "step": 1700}}
+{"t": 1795193263.015, "topic": "dyne/node/3/field2d", "msg": {"step": 1499, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x3A0065DC", "min": -0.17118653673768375, "max": 0.668805404224}}
+{"t": 1795193263.028, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5833, "step": 1700}}
+{"t": 1795193263.03, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5768, "step": 1700}}
+{"t": 1795193263.037, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5833, "step": 1700}}
+{"t": 1795193263.06, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5833, "step": 1700}}
+{"t": 1795193264.112, "topic": "dyne/node/0/field2d", "msg": {"step": 1499, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xC15298A8", "min": -0.27653012415033196, "max": 0.7228812050437514}}
+{"t": 1795193265.027, "topic": "dyne/node/3/rt", "msg": {"step": 1499, "window": 100, "step_ms": {"mean": 59.792}, "compute_ms": {"mean": 43.03}, "wire": 2}}
+{"t": 1795193265.121, "topic": "dyne/node/0/rt", "msg": {"step": 1499, "window": 100, "step_ms": {"mean": 87.985}, "compute_ms": {"mean": 55.344}, "wire": 2}}
+{"t": 1795193269.167, "topic": "dyne/node/1/field2d", "msg": {"step": 1499, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x0C906AF3", "min": -0.2732360896746322, "max": 0.5371482256352719}}
+{"t": 1795193270.154, "topic": "dyne/node/4/field2d", "msg": {"step": 1499, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xAA484675", "min": -0.1276486928222615, "max": 0.5814341430668765}}
+{"t": 1795193270.172, "topic": "dyne/node/1/rt", "msg": {"step": 1499, "window": 100, "step_ms": {"mean": 97.922}, "compute_ms": {"mean": 53.382}, "wire": 2}}
+{"t": 1795193270.19, "topic": "dyne/node/2/field2d", "msg": {"step": 1499, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x966FF35E", "min": -0.29541353027852646, "max": 0.5181379899332366}}
+{"t": 1795193271.132, "topic": "dyne/node/5/field2d", "msg": {"step": 1499, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x32EB0281", "min": -0.297659825722249, "max": 0.3371698700728543}}
+{"t": 1795193271.152, "topic": "dyne/node/4/rt", "msg": {"step": 1499, "window": 100, "step_ms": {"mean": 89.732}, "compute_ms": {"mean": 47.708}, "wire": 2}}
+{"t": 1795193271.194, "topic": "dyne/node/2/rt", "msg": {"step": 1499, "window": 100, "step_ms": {"mean": 98.059}, "compute_ms": {"mean": 50.025}, "wire": 2}}
+{"t": 1795193272.14, "topic": "dyne/node/5/rt", "msg": {"step": 1499, "window": 100, "step_ms": {"mean": 51.299}, "compute_ms": {"mean": 36.369}, "wire": 2}}
+{"t": 1795193273.036, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5843, "step": 1800}}
+{"t": 1795193273.05, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5778, "step": 1800}}
+{"t": 1795193273.053, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5843, "step": 1800}}
+{"t": 1795193273.06, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 269, "step": 1800}}
+{"t": 1795193273.061, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5843, "step": 1800}}
+{"t": 1795193273.076, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5843, "step": 1800}}
+{"t": 1795193275.077, "topic": "dyne/node/0/field2d", "msg": {"step": 1599, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x3912465A", "min": -0.27653012415033196, "max": 0.724226880680663}}
+{"t": 1795193275.092, "topic": "dyne/node/3/field2d", "msg": {"step": 1599, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x0F2ECFB6", "min": -0.17712849428338703, "max": 0.6695758158081233}}
+{"t": 1795193276.089, "topic": "dyne/node/0/rt", "msg": {"step": 1599, "window": 100, "step_ms": {"mean": 89.332}, "compute_ms": {"mean": 57.06}, "wire": 2}}
+{"t": 1795193276.098, "topic": "dyne/node/3/rt", "msg": {"step": 1599, "window": 100, "step_ms": {"mean": 62.528}, "compute_ms": {"mean": 46.198}, "wire": 2}}
+{"t": 1795193279.118, "topic": "dyne/node/1/field2d", "msg": {"step": 1599, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x64E183FE", "min": -0.2763370580128953, "max": 0.5361131329474679}}
+{"t": 1795193280.129, "topic": "dyne/node/1/rt", "msg": {"step": 1599, "window": 100, "step_ms": {"mean": 97.83}, "compute_ms": {"mean": 55.814}, "wire": 2}}
+{"t": 1795193280.147, "topic": "dyne/node/4/field2d", "msg": {"step": 1599, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xDC0A52CA", "min": -0.13230576392716945, "max": 0.5814109926229621}}
+{"t": 1795193281.102, "topic": "dyne/node/5/field2d", "msg": {"step": 1599, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x205AD733", "min": -0.29775336136487246, "max": 0.3361581189515992}}
+{"t": 1795193281.12, "topic": "dyne/node/2/field2d", "msg": {"step": 1599, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x7C1256BE", "min": -0.2949019374663073, "max": 0.5182809134543055}}
+{"t": 1795193281.147, "topic": "dyne/node/4/rt", "msg": {"step": 1599, "window": 100, "step_ms": {"mean": 91.288}, "compute_ms": {"mean": 49.704}, "wire": 2}}
+{"t": 1795193282.109, "topic": "dyne/node/5/rt", "msg": {"step": 1599, "window": 100, "step_ms": {"mean": 50.28}, "compute_ms": {"mean": 35.011}, "wire": 2}}
+{"t": 1795193282.127, "topic": "dyne/node/2/rt", "msg": {"step": 1599, "window": 100, "step_ms": {"mean": 97.536}, "compute_ms": {"mean": 48.699}, "wire": 2}}
+{"t": 1795193283.013, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 279, "step": 1900}}
+{"t": 1795193283.017, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5788, "step": 1900}}
+{"t": 1795193283.017, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5853, "step": 1900}}
+{"t": 1795193283.034, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5853, "step": 1900}}
+{"t": 1795193283.051, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5853, "step": 1900}}
+{"t": 1795193283.051, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5853, "step": 1900}}
+{"t": 1795193286.04, "topic": "dyne/node/3/field2d", "msg": {"step": 1699, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xD46898FB", "min": -0.17518204137214136, "max": 0.669249432151752}}
+{"t": 1795193286.049, "topic": "dyne/node/0/field2d", "msg": {"step": 1699, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xAA2DCB7B", "min": -0.27653012415033196, "max": 0.7243654024594044}}
+{"t": 1795193287.044, "topic": "dyne/node/3/rt", "msg": {"step": 1699, "window": 100, "step_ms": {"mean": 57.341}, "compute_ms": {"mean": 42.169}, "wire": 2}}
+{"t": 1795193287.052, "topic": "dyne/node/0/rt", "msg": {"step": 1699, "window": 100, "step_ms": {"mean": 87.107}, "compute_ms": {"mean": 54.805}, "wire": 2}}
+{"t": 1795193290.108, "topic": "dyne/node/1/field2d", "msg": {"step": 1699, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x1C4E1D0B", "min": -0.2763370580128953, "max": 0.53554620891188}}
+{"t": 1795193291.096, "topic": "dyne/node/4/field2d", "msg": {"step": 1699, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x1BD62B11", "min": -0.13749411922895313, "max": 0.5814669723243293}}
+{"t": 1795193291.116, "topic": "dyne/node/1/rt", "msg": {"step": 1699, "window": 100, "step_ms": {"mean": 97.427}, "compute_ms": {"mean": 53.392}, "wire": 2}}
+{"t": 1795193291.117, "topic": "dyne/node/2/field2d", "msg": {"step": 1699, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x6449E3E7", "min": -0.29529409612274515, "max": 0.5173588209702857}}
+{"t": 1795193292.09, "topic": "dyne/node/5/field2d", "msg": {"step": 1699, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x2160A0AE", "min": -0.2972710894306938, "max": 0.3366544582867278}}
+{"t": 1795193292.103, "topic": "dyne/node/4/rt", "msg": {"step": 1699, "window": 100, "step_ms": {"mean": 90.303}, "compute_ms": {"mean": 47.072}, "wire": 2}}
+{"t": 1795193292.124, "topic": "dyne/node/2/rt", "msg": {"step": 1699, "window": 100, "step_ms": {"mean": 97.947}, "compute_ms": {"mean": 52.529}, "wire": 2}}
+{"t": 1795193293.003, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5863, "step": 2000}}
+{"t": 1795193293.011, "topic": "dyne/node/5/rt", "msg": {"step": 1699, "window": 100, "step_ms": {"mean": 51.435}, "compute_ms": {"mean": 36.045}, "wire": 2}}
+{"t": 1795193293.048, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 289, "step": 2000}}
+{"t": 1795193293.052, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5863, "step": 2000}}
+{"t": 1795193293.053, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5863, "step": 2000}}
+{"t": 1795193293.062, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5863, "step": 2000}}
+{"t": 1795193293.069, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5798, "step": 2000}}
+{"t": 1795193296.08, "topic": "dyne/node/3/field2d", "msg": {"step": 1799, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x89A694F2", "min": -0.17657849544990828, "max": 0.6701424327693353}}
+{"t": 1795193296.104, "topic": "dyne/node/0/field2d", "msg": {"step": 1799, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x3101B683", "min": -0.277907517925338, "max": 0.7251536247691512}}
+{"t": 1795193298.1, "topic": "dyne/node/3/rt", "msg": {"step": 1799, "window": 100, "step_ms": {"mean": 62.114}, "compute_ms": {"mean": 45.523}, "wire": 2}}
+{"t": 1795193298.122, "topic": "dyne/node/0/rt", "msg": {"step": 1799, "window": 100, "step_ms": {"mean": 87.133}, "compute_ms": {"mean": 55.472}, "wire": 2}}
+{"t": 1795193300.115, "topic": "dyne/node/1/field2d", "msg": {"step": 1799, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x63F401E6", "min": -0.2763370580128953, "max": 0.5367631080441629}}
+{"t": 1795193301.129, "topic": "dyne/node/4/field2d", "msg": {"step": 1799, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xCEB62C68", "min": -0.13593982536110935, "max": 0.581587321309657}}
+{"t": 1795193302.073, "topic": "dyne/node/5/field2d", "msg": {"step": 1799, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xBDC9B358", "min": -0.29697799887178317, "max": 0.3415848726764849}}
+{"t": 1795193302.127, "topic": "dyne/node/1/rt", "msg": {"step": 1799, "window": 100, "step_ms": {"mean": 97.842}, "compute_ms": {"mean": 55.306}, "wire": 2}}
+{"t": 1795193302.129, "topic": "dyne/node/2/field2d", "msg": {"step": 1799, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x89BCCDA5", "min": -0.29550697615197014, "max": 0.5189720900731736}}
+{"t": 1795193302.141, "topic": "dyne/node/4/rt", "msg": {"step": 1799, "window": 100, "step_ms": {"mean": 92.991}, "compute_ms": {"mean": 49.879}, "wire": 2}}
+{"t": 1795193303.041, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5873, "step": 2100}}
+{"t": 1795193303.041, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5873, "step": 2100}}
+{"t": 1795193303.046, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5873, "step": 2100}}
+{"t": 1795193303.054, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 299, "step": 2100}}
+{"t": 1795193303.065, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5873, "step": 2100}}
+{"t": 1795193303.071, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5808, "step": 2100}}
+{"t": 1795193307.097, "topic": "dyne/node/3/field2d", "msg": {"step": 1899, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x7E3F75E1", "min": -0.17242045677361792, "max": 0.6689841663739662}}
+{"t": 1795193307.116, "topic": "dyne/node/0/field2d", "msg": {"step": 1899, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x0C9E768E", "min": -0.2791915228118799, "max": 0.7246042873221642}}
+{"t": 1795193308.107, "topic": "dyne/node/3/rt", "msg": {"step": 1899, "window": 100, "step_ms": {"mean": 59.668}, "compute_ms": {"mean": 43.541}, "wire": 2}}
+{"t": 1795193308.13, "topic": "dyne/node/0/rt", "msg": {"step": 1899, "window": 100, "step_ms": {"mean": 86.955}, "compute_ms": {"mean": 56.695}, "wire": 2}}
+{"t": 1795193310.105, "topic": "dyne/node/1/field2d", "msg": {"step": 1899, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x36FF4A79", "min": -0.2769172970968495, "max": 0.5353660450797046}}
+{"t": 1795193311.108, "topic": "dyne/node/4/field2d", "msg": {"step": 1899, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x7CAFC58C", "min": -0.12969811559049782, "max": 0.5815316315050575}}
+{"t": 1795193311.108, "topic": "dyne/node/5/field2d", "msg": {"step": 1899, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x6FC1ECC8", "min": -0.29698059030724994, "max": 0.34425154325307117}}
+{"t": 1795193311.111, "topic": "dyne/node/1/rt", "msg": {"step": 1899, "window": 100, "step_ms": {"mean": 97.825}, "compute_ms": {"mean": 52.578}, "wire": 2}}
+{"t": 1795193312.11, "topic": "dyne/node/5/rt", "msg": {"step": 1899, "window": 100, "step_ms": {"mean": 49.353}, "compute_ms": {"mean": 34.519}, "wire": 2}}
+{"t": 1795193312.113, "topic": "dyne/node/4/rt", "msg": {"step": 1899, "window": 100, "step_ms": {"mean": 89.239}, "compute_ms": {"mean": 45.582}, "wire": 2}}
+{"t": 1795193312.147, "topic": "dyne/node/2/field2d", "msg": {"step": 1899, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xEB8240F5", "min": -0.29550697615197014, "max": 0.5169958518991605}}
+{"t": 1795193313.027, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5883, "step": 2200}}
+{"t": 1795193313.04, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5883, "step": 2200}}
+{"t": 1795193313.052, "topic": "dyne/node/2/rt", "msg": {"step": 1899, "window": 100, "step_ms": {"mean": 98.001}, "compute_ms": {"mean": 48.174}, "wire": 2}}
+{"t": 1795193313.052, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5883, "step": 2200}}
+{"t": 1795193313.063, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5883, "step": 2200}}
+{"t": 1795193313.063, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 309, "step": 2200}}
+{"t": 1795193313.067, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5818, "step": 2200}}
+{"t": 1795193316.098, "topic": "dyne/node/3/field2d", "msg": {"step": 1999, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x737B4698", "min": -0.17120846785561783, "max": 0.6691660039839534}}
+{"t": 1795193316.101, "topic": "dyne/node/0/field2d", "msg": {"step": 1999, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xFED11D24", "min": -0.29857517068633205, "max": 0.7248137842285622}}
+{"t": 1795193317.105, "topic": "dyne/node/3/rt", "msg": {"step": 1999, "window": 100, "step_ms": {"mean": 60.01}, "compute_ms": {"mean": 43.182}, "wire": 2}}
+{"t": 1795193317.109, "topic": "dyne/node/0/rt", "msg": {"step": 1999, "window": 100, "step_ms": {"mean": 87.216}, "compute_ms": {"mean": 54.456}, "wire": 2}}
+{"t": 1795193320.1, "topic": "dyne/node/2/field2d", "msg": {"step": 1999, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x2FD2B40F", "min": -0.29550697615197014, "max": 0.5190553807733295}}
+{"t": 1795193321.107, "topic": "dyne/node/2/rt", "msg": {"step": 1999, "window": 100, "step_ms": {"mean": 97.665}, "compute_ms": {"mean": 48.009}, "wire": 2}}
+{"t": 1795193321.122, "topic": "dyne/node/1/field2d", "msg": {"step": 1999, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x69FAA3A2", "min": -0.2769172970968495, "max": 0.53437851722207}}
+{"t": 1795193321.131, "topic": "dyne/node/4/field2d", "msg": {"step": 1999, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x3B6B1DFA", "min": -0.1240521913947585, "max": 0.5816128593763689}}
+{"t": 1795193322.092, "topic": "dyne/node/5/field2d", "msg": {"step": 1999, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xE0EB9453", "min": -0.2969482230899234, "max": 0.34062652606638805}}
+{"t": 1795193322.126, "topic": "dyne/node/1/rt", "msg": {"step": 1999, "window": 100, "step_ms": {"mean": 97.562}, "compute_ms": {"mean": 53.581}, "wire": 2}}
+{"t": 1795193322.137, "topic": "dyne/node/4/rt", "msg": {"step": 1999, "window": 100, "step_ms": {"mean": 90.877}, "compute_ms": {"mean": 49.177}, "wire": 2}}
+{"t": 1795193323.008, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5893, "step": 2300}}
+{"t": 1795193323.013, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 319, "step": 2300}}
+{"t": 1795193323.029, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5828, "step": 2300}}
+{"t": 1795193323.029, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5893, "step": 2300}}
+{"t": 1795193323.03, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5893, "step": 2300}}
+{"t": 1795193323.033, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5893, "step": 2300}}
+{"t": 1795193325.119, "topic": "dyne/node/0/field2d", "msg": {"step": 2099, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x95CEB56A", "min": -0.29827172117656936, "max": 0.7244592525581753}}
+{"t": 1795193326.054, "topic": "dyne/node/3/field2d", "msg": {"step": 2099, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x6676F71A", "min": -0.1759974049958418, "max": 0.6685517837610251}}
+{"t": 1795193327.131, "topic": "dyne/node/0/rt", "msg": {"step": 2099, "window": 100, "step_ms": {"mean": 88.712}, "compute_ms": {"mean": 56.084}, "wire": 2}}
+{"t": 1795193328.058, "topic": "dyne/node/3/rt", "msg": {"step": 2099, "window": 100, "step_ms": {"mean": 61.271}, "compute_ms": {"mean": 44.21}, "wire": 2}}
+{"t": 1795193329.122, "topic": "dyne/node/1/field2d", "msg": {"step": 2099, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x8D1DBACD", "min": -0.2758050212380565, "max": 0.5361963405710135}}
+{"t": 1795193329.152, "topic": "dyne/node/4/field2d", "msg": {"step": 2099, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xCEDD86CE", "min": -0.13028918303020556, "max": 0.580824551208271}}
+{"t": 1795193330.159, "topic": "dyne/node/2/field2d", "msg": {"step": 2099, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xA5E6529A", "min": -0.29529147217729856, "max": 0.517631315902812}}
+{"t": 1795193331.139, "topic": "dyne/node/1/rt", "msg": {"step": 2099, "window": 100, "step_ms": {"mean": 97.476}, "compute_ms": {"mean": 53.599}, "wire": 2}}
+{"t": 1795193331.147, "topic": "dyne/node/5/field2d", "msg": {"step": 2099, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x8A8CC60C", "min": -0.2971806298603725, "max": 0.3387674551297807}}
+{"t": 1795193331.158, "topic": "dyne/node/4/rt", "msg": {"step": 2099, "window": 100, "step_ms": {"mean": 89.764}, "compute_ms": {"mean": 46.905}, "wire": 2}}
+{"t": 1795193331.163, "topic": "dyne/node/2/rt", "msg": {"step": 2099, "window": 100, "step_ms": {"mean": 97.876}, "compute_ms": {"mean": 50.514}, "wire": 2}}
+{"t": 1795193332.157, "topic": "dyne/node/5/rt", "msg": {"step": 2099, "window": 100, "step_ms": {"mean": 50.984}, "compute_ms": {"mean": 35.331}, "wire": 2}}
+{"t": 1795193333.047, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5903, "step": 2400}}
+{"t": 1795193333.051, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5903, "step": 2400}}
+{"t": 1795193333.052, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 329, "step": 2400}}
+{"t": 1795193333.065, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5838, "step": 2400}}
+{"t": 1795193333.084, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5903, "step": 2400}}
+{"t": 1795193333.085, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5903, "step": 2400}}
+{"t": 1795193335.095, "topic": "dyne/node/0/field2d", "msg": {"step": 2199, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x0FFE46DA", "min": -0.29827172117656936, "max": 0.725206017883316}}
+{"t": 1795193336.1, "topic": "dyne/node/0/rt", "msg": {"step": 2199, "window": 100, "step_ms": {"mean": 87.419}, "compute_ms": {"mean": 55.07}, "wire": 2}}
+{"t": 1795193337.091, "topic": "dyne/node/3/field2d", "msg": {"step": 2199, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x495FEF56", "min": -0.17726002219383355, "max": 0.6696887260452735}}
+{"t": 1795193338.101, "topic": "dyne/node/3/rt", "msg": {"step": 2199, "window": 100, "step_ms": {"mean": 63.133}, "compute_ms": {"mean": 44.765}, "wire": 2}}
+{"t": 1795193340.106, "topic": "dyne/node/4/field2d", "msg": {"step": 2199, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xDCFFA425", "min": -0.13477222827299562, "max": 0.5809945155591959}}
+{"t": 1795193340.149, "topic": "dyne/node/1/field2d", "msg": {"step": 2199, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x01C645D7", "min": -0.2767066882418352, "max": 0.5350613874732318}}
+{"t": 1795193341.11, "topic": "dyne/node/4/rt", "msg": {"step": 2199, "window": 100, "step_ms": {"mean": 91.077}, "compute_ms": {"mean": 48.931}, "wire": 2}}
+{"t": 1795193341.113, "topic": "dyne/node/5/field2d", "msg": {"step": 2199, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x4C32D6D7", "min": -0.2969437883259469, "max": 0.33734930947341496}}
+{"t": 1795193341.159, "topic": "dyne/node/2/field2d", "msg": {"step": 2199, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x1D7397EA", "min": -0.29529147217729856, "max": 0.519228892777609}}
+{"t": 1795193341.159, "topic": "dyne/node/1/rt", "msg": {"step": 2199, "window": 100, "step_ms": {"mean": 97.99}, "compute_ms": {"mean": 56.099}, "wire": 2}}
+{"t": 1795193342.118, "topic": "dyne/node/5/rt", "msg": {"step": 2199, "window": 100, "step_ms": {"mean": 53.979}, "compute_ms": {"mean": 35.776}, "wire": 2}}
+{"t": 1795193342.162, "topic": "dyne/node/2/rt", "msg": {"step": 2199, "window": 100, "step_ms": {"mean": 97.605}, "compute_ms": {"mean": 51.105}, "wire": 2}}
+{"t": 1795193343.006, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5913, "step": 2500}}
+{"t": 1795193343.015, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5913, "step": 2500}}
+{"t": 1795193343.025, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5913, "step": 2500}}
+{"t": 1795193343.04, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 339, "step": 2500}}
+{"t": 1795193343.041, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5913, "step": 2500}}
+{"t": 1795193343.059, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5848, "step": 2500}}
+{"t": 1795193346.095, "topic": "dyne/node/0/field2d", "msg": {"step": 2299, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xBFB53215", "min": -0.29827172117656936, "max": 0.7244885638779606}}
+{"t": 1795193347.101, "topic": "dyne/node/0/rt", "msg": {"step": 2299, "window": 100, "step_ms": {"mean": 86.978}, "compute_ms": {"mean": 55.807}, "wire": 2}}
+{"t": 1795193348.09, "topic": "dyne/node/3/field2d", "msg": {"step": 2299, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x113D54A2", "min": -0.17170303458465186, "max": 0.6693139328916268}}
+{"t": 1795193349.092, "topic": "dyne/node/3/rt", "msg": {"step": 2299, "window": 100, "step_ms": {"mean": 58.273}, "compute_ms": {"mean": 43.331}, "wire": 2}}
+{"t": 1795193350.082, "topic": "dyne/node/2/field2d", "msg": {"step": 2299, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xF754E9D1", "min": -0.29529147217729856, "max": 0.5171963174837659}}
+{"t": 1795193350.082, "topic": "dyne/node/1/field2d", "msg": {"step": 2299, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x53FC1E9C", "min": -0.2749495376134905, "max": 0.5364115426862788}}
+{"t": 1795193350.099, "topic": "dyne/node/4/field2d", "msg": {"step": 2299, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x6DD3CDBD", "min": -0.1415718394428862, "max": 0.5805411152965859}}
+{"t": 1795193351.088, "topic": "dyne/node/2/rt", "msg": {"step": 2299, "window": 100, "step_ms": {"mean": 97.69}, "compute_ms": {"mean": 50.572}, "wire": 2}}
+{"t": 1795193351.088, "topic": "dyne/node/1/rt", "msg": {"step": 2299, "window": 100, "step_ms": {"mean": 97.137}, "compute_ms": {"mean": 54.161}, "wire": 2}}
+{"t": 1795193351.106, "topic": "dyne/node/4/rt", "msg": {"step": 2299, "window": 100, "step_ms": {"mean": 91.031}, "compute_ms": {"mean": 48.85}, "wire": 2}}
+{"t": 1795193352.076, "topic": "dyne/node/5/field2d", "msg": {"step": 2299, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x69F50F84", "min": -0.2972670458283537, "max": 0.33675168746358924}}
+{"t": 1795193353.01, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5923, "step": 2600}}
+{"t": 1795193353.017, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 349, "step": 2600}}
+{"t": 1795193353.018, "topic": "dyne/node/5/rt", "msg": {"step": 2299, "window": 100, "step_ms": {"mean": 49.919}, "compute_ms": {"mean": 35.432}, "wire": 2}}
+{"t": 1795193353.046, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5858, "step": 2600}}
+{"t": 1795193353.064, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5923, "step": 2600}}
+{"t": 1795193353.07, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5923, "step": 2600}}
+{"t": 1795193353.074, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5923, "step": 2600}}
+{"t": 1795193356.084, "topic": "dyne/node/0/field2d", "msg": {"step": 2399, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x23944900", "min": -0.2984877560294982, "max": 0.7246275445652701}}
+{"t": 1795193358.058, "topic": "dyne/node/3/field2d", "msg": {"step": 2399, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xD825750B", "min": -0.16887690657494522, "max": 0.6693016330440241}}
+{"t": 1795193358.094, "topic": "dyne/node/0/rt", "msg": {"step": 2399, "window": 100, "step_ms": {"mean": 85.432}, "compute_ms": {"mean": 54.94}, "wire": 2}}
+{"t": 1795193359.067, "topic": "dyne/node/3/rt", "msg": {"step": 2399, "window": 100, "step_ms": {"mean": 58.467}, "compute_ms": {"mean": 42.261}, "wire": 2}}
+{"t": 1795193360.138, "topic": "dyne/node/4/field2d", "msg": {"step": 2399, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x309A498E", "min": -0.14735117628850003, "max": 0.5807355191660478}}
+{"t": 1795193360.143, "topic": "dyne/node/1/field2d", "msg": {"step": 2399, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x60B65CCB", "min": -0.2739922172233434, "max": 0.5321029585531163}}
+{"t": 1795193361.128, "topic": "dyne/node/2/field2d", "msg": {"step": 2399, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xB7DC94A1", "min": -0.29529147217729856, "max": 0.5282268440645465}}
+{"t": 1795193362.136, "topic": "dyne/node/2/rt", "msg": {"step": 2399, "window": 100, "step_ms": {"mean": 98.198}, "compute_ms": {"mean": 50.076}, "wire": 2}}
+{"t": 1795193362.153, "topic": "dyne/node/4/rt", "msg": {"step": 2399, "window": 100, "step_ms": {"mean": 91.499}, "compute_ms": {"mean": 47.237}, "wire": 2}}
+{"t": 1795193362.153, "topic": "dyne/node/1/rt", "msg": {"step": 2399, "window": 100, "step_ms": {"mean": 98.193}, "compute_ms": {"mean": 53.566}, "wire": 2}}
+{"t": 1795193363.032, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5933, "step": 2700}}
+{"t": 1795193363.06, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5933, "step": 2700}}
+{"t": 1795193363.068, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5933, "step": 2700}}
+{"t": 1795193363.072, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 359, "step": 2700}}
+{"t": 1795193363.09, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5933, "step": 2700}}
+{"t": 1795193363.1, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5868, "step": 2700}}
+{"t": 1795193366.133, "topic": "dyne/node/0/field2d", "msg": {"step": 2499, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x3416CA0A", "min": -0.2984877560294982, "max": 0.7231277842442816}}
+{"t": 1795193367.14, "topic": "dyne/node/0/rt", "msg": {"step": 2499, "window": 100, "step_ms": {"mean": 86.131}, "compute_ms": {"mean": 55.718}, "wire": 2}}
+{"t": 1795193368.121, "topic": "dyne/node/3/field2d", "msg": {"step": 2499, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0xAE49F114", "min": -0.17037495954470372, "max": 0.6685763166058619}}
+{"t": 1795193369.114, "topic": "dyne/node/4/field2d", "msg": {"step": 2499, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xFE113527", "min": -0.13710359806417013, "max": 0.5811688777619309}}
+{"t": 1795193369.123, "topic": "dyne/node/3/rt", "msg": {"step": 2499, "window": 100, "step_ms": {"mean": 61.931}, "compute_ms": {"mean": 46.217}, "wire": 2}}
+{"t": 1795193370.094, "topic": "dyne/node/1/field2d", "msg": {"step": 2499, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x4E2F71AA", "min": -0.2739922172233434, "max": 0.5346806726574593}}
+{"t": 1795193370.122, "topic": "dyne/node/4/rt", "msg": {"step": 2499, "window": 100, "step_ms": {"mean": 92.499}, "compute_ms": {"mean": 48.668}, "wire": 2}}
+{"t": 1795193371.1, "topic": "dyne/node/1/rt", "msg": {"step": 2499, "window": 100, "step_ms": {"mean": 97.229}, "compute_ms": {"mean": 53.023}, "wire": 2}}
+{"t": 1795193371.131, "topic": "dyne/node/5/field2d", "msg": {"step": 2499, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0xC2C10CAE", "min": -0.29780198597220925, "max": 0.3290381119576429}}
+{"t": 1795193372.135, "topic": "dyne/node/5/rt", "msg": {"step": 2499, "window": 100, "step_ms": {"mean": 48.906}, "compute_ms": {"mean": 34.718}, "wire": 2}}
+{"t": 1795193372.162, "topic": "dyne/node/2/field2d", "msg": {"step": 2499, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x1E26F8D3", "min": -0.2955857551662174, "max": 0.5273387673227198}}
+{"t": 1795193373.024, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 369, "step": 2800}}
+{"t": 1795193373.026, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5943, "step": 2800}}
+{"t": 1795193373.026, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5943, "step": 2800}}
+{"t": 1795193373.032, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5943, "step": 2800}}
+{"t": 1795193373.033, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5878, "step": 2800}}
+{"t": 1795193373.04, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5943, "step": 2800}}
+{"t": 1795193377.073, "topic": "dyne/node/0/field2d", "msg": {"step": 2599, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x964B7833", "min": -0.2986557831373317, "max": 0.7224477329243479}}
+{"t": 1795193378.068, "topic": "dyne/node/3/field2d", "msg": {"step": 2599, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x0BB52F52", "min": -0.17319952102134376, "max": 0.6672683709382403}}
+{"t": 1795193378.079, "topic": "dyne/node/0/rt", "msg": {"step": 2599, "window": 100, "step_ms": {"mean": 89.006}, "compute_ms": {"mean": 56.46}, "wire": 2}}
+{"t": 1795193379.075, "topic": "dyne/node/3/rt", "msg": {"step": 2599, "window": 100, "step_ms": {"mean": 58.658}, "compute_ms": {"mean": 43.709}, "wire": 2}}
+{"t": 1795193380.087, "topic": "dyne/node/4/field2d", "msg": {"step": 2599, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0x0CAB324B", "min": -0.1328889072318716, "max": 0.5813259911021674}}
+{"t": 1795193381.087, "topic": "dyne/node/5/field2d", "msg": {"step": 2599, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x3DE3016A", "min": -0.2978071594946489, "max": 0.33527290856258707}}
+{"t": 1795193381.092, "topic": "dyne/node/4/rt", "msg": {"step": 2599, "window": 100, "step_ms": {"mean": 91.8}, "compute_ms": {"mean": 47.803}, "wire": 2}}
+{"t": 1795193381.099, "topic": "dyne/node/2/field2d", "msg": {"step": 2599, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0xA4284367", "min": -0.2955857551662174, "max": 0.5270466233165781}}
+{"t": 1795193381.111, "topic": "dyne/node/1/field2d", "msg": {"step": 2599, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x7F74C519", "min": -0.27310577988644325, "max": 0.5357366456195334}}
+{"t": 1795193382.094, "topic": "dyne/node/5/rt", "msg": {"step": 2599, "window": 100, "step_ms": {"mean": 49.072}, "compute_ms": {"mean": 34.631}, "wire": 2}}
+{"t": 1795193382.106, "topic": "dyne/node/2/rt", "msg": {"step": 2599, "window": 100, "step_ms": {"mean": 98.103}, "compute_ms": {"mean": 48.452}, "wire": 2}}
+{"t": 1795193382.116, "topic": "dyne/node/1/rt", "msg": {"step": 2599, "window": 100, "step_ms": {"mean": 98.112}, "compute_ms": {"mean": 54.705}, "wire": 2}}
+{"t": 1795193383.013, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5953, "step": 2900}}
+{"t": 1795193383.021, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 379, "step": 2900}}
+{"t": 1795193383.021, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5953, "step": 2900}}
+{"t": 1795193383.038, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5888, "step": 2900}}
+{"t": 1795193383.049, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5953, "step": 2900}}
+{"t": 1795193383.055, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5953, "step": 2900}}
+{"t": 1795193386.139, "topic": "dyne/node/0/field2d", "msg": {"step": 2699, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0x1FF3E667", "min": -0.2987902048235985, "max": 0.7232339972649466}}
+{"t": 1795193387.053, "topic": "dyne/node/3/field2d", "msg": {"step": 2699, "nx": 14, "ny": 13, "ix0": 0, "iy0": 14, "crc32": "0x3874106B", "min": -0.17271169395503017, "max": 0.6684711030047598}}
+{"t": 1795193387.147, "topic": "dyne/node/0/rt", "msg": {"step": 2699, "window": 100, "step_ms": {"mean": 88.403}, "compute_ms": {"mean": 55.699}, "wire": 2}}
+{"t": 1795193389.072, "topic": "dyne/node/3/rt", "msg": {"step": 2699, "window": 100, "step_ms": {"mean": 59.284}, "compute_ms": {"mean": 44.053}, "wire": 2}}
+{"t": 1795193390.143, "topic": "dyne/node/1/field2d", "msg": {"step": 2699, "nx": 14, "ny": 14, "ix0": 14, "iy0": 0, "crc32": "0x89BC7C2C", "min": -0.27310577988644325, "max": 0.5359227716781529}}
+{"t": 1795193390.173, "topic": "dyne/node/2/field2d", "msg": {"step": 2699, "nx": 13, "ny": 14, "ix0": 28, "iy0": 0, "crc32": "0x0897CA3B", "min": -0.29359147217729853, "max": 0.5278106959414871}}
+{"t": 1795193390.206, "topic": "dyne/node/4/field2d", "msg": {"step": 2699, "nx": 14, "ny": 13, "ix0": 14, "iy0": 14, "crc32": "0xEE0AAD61", "min": -0.12858454434219677, "max": 0.5813712771165555}}
+{"t": 1795193391.137, "topic": "dyne/node/5/field2d", "msg": {"step": 2699, "nx": 13, "ny": 13, "ix0": 28, "iy0": 14, "crc32": "0x0D719AFE", "min": -0.29726931003442514, "max": 0.3336188204056468}}
+{"t": 1795193391.149, "topic": "dyne/node/1/rt", "msg": {"step": 2699, "window": 100, "step_ms": {"mean": 97.175}, "compute_ms": {"mean": 53.458}, "wire": 2}}
+{"t": 1795193391.181, "topic": "dyne/node/2/rt", "msg": {"step": 2699, "window": 100, "step_ms": {"mean": 97.907}, "compute_ms": {"mean": 50.015}, "wire": 2}}
+{"t": 1795193391.212, "topic": "dyne/node/4/rt", "msg": {"step": 2699, "window": 100, "step_ms": {"mean": 91.634}, "compute_ms": {"mean": 48.737}, "wire": 2}}
+{"t": 1795193392.144, "topic": "dyne/node/5/rt", "msg": {"step": 2699, "window": 100, "step_ms": {"mean": 49.708}, "compute_ms": {"mean": 35.382}, "wire": 2}}
+{"t": 1795193393.047, "topic": "dyne/node/236/status", "msg": {"state": "running", "idx": 5, "up_s": 5963, "step": 3000}}
+{"t": 1795193393.066, "topic": "dyne/node/200/status", "msg": {"state": "running", "idx": 4, "up_s": 5963, "step": 3000}}
+{"t": 1795193393.068, "topic": "dyne/node/232/status", "msg": {"state": "running", "idx": 0, "up_s": 5898, "step": 3000}}
+{"t": 1795193393.072, "topic": "dyne/node/140/status", "msg": {"state": "running", "idx": 2, "up_s": 5963, "step": 3000}}
+{"t": 1795193393.076, "topic": "dyne/node/40/status", "msg": {"state": "running", "idx": 1, "up_s": 5963, "step": 3000}}
+{"t": 1795193393.078, "topic": "dyne/node/192/status", "msg": {"state": "running", "idx": 3, "up_s": 389, "step": 3000}}
+{"t": 1795193396.095, "topic": "dyne/node/0/field2d", "msg": {"step": 2799, "nx": 14, "ny": 14, "ix0": 0, "iy0": 0, "crc32": "0xD43D93FB", "min": -0.2987902048235985, "max": 0.7229863381895603}}
+{"t": 1795193396.119, "topic": "dyne/node/236/status", "msg": {"state": "done", "idx": 5, "up_s": 5966, "wire": 2, "crc32": "0xD1D9BAEE", "sent": 6000, "resend": 3, "replay": 2, "echo": 0, "stall_reports": 0, "bad_env": 0, "rejected": 0, "missing": 0, "dropped": 0, "shape_sent": 163, "shape_skip": 38, "range_fed": 1502, "range_skip": 135, "range_rej": 0}}
+{"t": 1795193396.15, "topic": "dyne/node/232/status", "msg": {"state": "done", "idx": 0, "up_s": 5901, "wire": 2, "crc32": "0x925FB13A", "sent": 6000, "resend": 1, "replay": 3, "echo": 0, "stall_reports": 0, "bad_env": 0, "rejected": 0, "missing": 0, "dropped": 0, "shape_sent": 181, "shape_skip": 20, "range_fed": 1401, "range_skip": 344, "range_rej": 0}}
+{"t": 1795193396.152, "topic": "dyne/node/200/status", "msg": {"state": "done", "idx": 4, "up_s": 5966, "wire": 2, "crc32": "0x8AD517FB", "sent": 9000, "resend": 1, "replay": 7, "echo": 1, "stall_reports": 0, "bad_env": 0, "rejected": 0, "missing": 0, "dropped": 0, "shape_sent": 158, "shape_skip": 43, "range_fed": 1440, "range_skip": 201, "range_rej": 0}}
+{"t": 1795193396.152, "topic": "dyne/node/192/status", "msg": {"state": "done", "idx": 3, "up_s": 392, "wire": 2, "crc32": "0x90967D7E", "sent": 6000, "resend": 5, "replay": 1, "echo": 1, "stall_reports": 0, "bad_env": 0, "rejected": 0, "missing": 0, "dropped": 0, "shape_sent": 183, "shape_skip": 18, "range_fed": 1446, "range_skip": 160, "range_rej": 0}}
+{"t": 1795193396.153, "topic": "dyne/node/140/status", "msg": {"state": "done", "idx": 2, "up_s": 5966, "wire": 2, "crc32": "0xEC4EB799", "sent": 6000, "resend": 2, "replay": 1, "echo": 0, "stall_reports": 0, "bad_env": 0, "rejected": 0, "missing": 0, "dropped": 0, "shape_sent": 159, "shape_skip": 42, "range_fed": 1408, "range_skip": 383, "range_rej": 0}}
+{"t": 1795193396.158, "topic": "dyne/node/0/rt", "msg": {"step": 2799, "window": 100, "step_ms": {"mean": 87.042}, "compute_ms": {"mean": 55.424}, "wire": 2}}
+{"t": 1795193396.198, "topic": "dyne/node/40/status", "msg": {"state": "done", "idx": 1, "up_s": 5966, "wire": 2, "crc32": "0x4647C4A5", "sent": 9000, "resend": 1, "replay": 3, "echo": 0, "stall_reports": 0, "bad_env": 0, "rejected": 0, "missing": 0, "dropped": 0, "shape_sent": 156, "shape_skip": 45, "range_fed": 1387, "range_skip": 336, "range_rej": 0}}

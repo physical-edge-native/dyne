@@ -132,6 +132,28 @@ class BootLog(unittest.TestCase):
         self.assertEqual(ff.evaluate(e, b, dict(EXPECT, min_largest=98304))[0], "PASS")
         self.assertEqual(ff.evaluate(e, b, dict(EXPECT, min_largest=98305))[1], ["largest_small"])
 
+    def test_after_services(self):
+        # issue #84: Wi-Fi・MQTT・センサの起動の後の内部 RAM (2026-11-17 は 3.9 KB しか残らず OTA ができなかった)
+        e = ff.parse_esptool(fx("esptool_write_ok.txt"))
+        ok = ff.parse_boot_log(fx("boot_services_ok.log"))
+        low = ff.parse_boot_log(fx("boot_services_low.log"))
+        self.assertEqual(ok["heap"]["after-services"], (52224, 31744))
+        self.assertEqual(low["heap"]["after-services"], (3968, 3968))
+        want = dict(EXPECT, min_largest_services=16384)
+        self.assertEqual(ff.evaluate(e, ok, want), ("PASS", [], []))
+        self.assertEqual(ff.evaluate(e, low, want), ("FAIL", ["services_small"], []))
+        # 0 = 記録だけ
+        self.assertEqual(ff.evaluate(e, low, dict(EXPECT, min_largest_services=0))[0], "PASS")
+        # 行が無い (Wi-Fi につながらなかった): 不合格にせず、注意を出す
+        res, probs, notes = ff.evaluate(e, ff.parse_boot_log(fx("boot_ok.log")), want)
+        self.assertEqual((res, probs), ("PASS", []))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("after-services", notes[0])
+
+    def test_services_line_seen(self):
+        self.assertTrue(ff.services_line_seen(fx("boot_services_ok.log")))
+        self.assertFalse(ff.services_line_seen(fx("boot_ok.log")))
+
     def test_download_mode(self):
         b = ff.parse_boot_log(fx("boot_download_mode.log"))
         self.assertTrue(b["download_mode"])
@@ -289,6 +311,31 @@ class Helpers(unittest.TestCase):
         self.assertEqual(rows[0]["psram_mb"], "8")
         self.assertEqual(rows[0]["largest_after_wasm"], "98304")
         self.assertEqual(rows[0]["flash_detected"], "8MB")
+        self.assertEqual(rows[0]["largest_after_services"], "")
+
+    def test_csv_after_services_and_old_header(self):
+        e = ff.parse_esptool(fx("esptool_write_ok.txt"))
+        b = ff.parse_boot_log(fx("boot_services_low.log"))
+        row = ff.make_row("2026-12-02T10:00:00", "COM7", "0001", e, b, "FAIL", ["services_small"], {}, "logs/y.log")
+        self.assertEqual(row["free_after_services"], 3968)
+        self.assertEqual(row["largest_after_services"], 3968)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "first_flash.csv")
+            # issue #84 より前の CSV (列が2つ少ない): 追記のときに列を足して書き直す
+            old_fields = ff.CSV_FIELDS[:-2]
+            with open(p, "w", newline="", encoding="utf-8") as f:
+                import csv
+                w = csv.DictWriter(f, fieldnames=old_fields)
+                w.writeheader()
+                w.writerow({k: row[k] for k in old_fields})
+            ff.append_row(p, row)
+            rows = ff.read_rows(p)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(list(rows[0].keys()), ff.CSV_FIELDS)
+        self.assertEqual(rows[0]["largest_after_services"], "")
+        self.assertEqual(rows[0]["mac"], "02:00:00:00:00:2a")
+        self.assertEqual(rows[1]["largest_after_services"], "3968")
+        self.assertEqual(rows[1]["problems"], "services_small")
 
 
 class Cli(unittest.TestCase):
@@ -301,6 +348,13 @@ class Cli(unittest.TestCase):
         r = self.run_cli("--parse-log", os.path.join(FIX, "saved_ok.log"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("PASS", r.stdout)
+
+    def test_parse_log_services_low(self):
+        r = self.run_cli("--parse-log", os.path.join(FIX, "boot_services_low.log"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("[services_small]", r.stdout)
+        r = self.run_cli("--parse-log", os.path.join(FIX, "boot_services_low.log"), "--min-largest-services", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_parse_log_boot_only_fail(self):
         r = self.run_cli("--parse-log", os.path.join(FIX, "boot_selftest_fail.log"))

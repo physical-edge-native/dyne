@@ -491,10 +491,11 @@ is in [docs/design/2026-11-17-state-of-the-field.md](docs/design/2026-11-17-stat
 
 ## Roadmap
 
-Used in the hardware run of 2026-11-21 (up to 16 devices): time synchronisation over
-Wi-Fi, over-the-air deployment of WebAssembly modules to all devices, the 2D wave
-equation on a device cluster, room-shape reconstruction from range sensors with
-USD and OpenFOAM export, and recording of inertial sensors (IMU) for fusion.
+Used in the hardware runs of 2026-11-21: time synchronisation over Wi-Fi and
+over-the-air deployment of WebAssembly modules to all devices; the 2D wave equation
+on 4, 8 and 16 devices; room-shape reconstruction from range sensors on six devices,
+with USD and OpenFOAM export; and recording of inertial sensors (IMU) on seven devices
+for fusion.
 Implemented and still to be run on hardware: replay of recorded device input
 against the simulator, and small networks trained in PyTorch imported via ONNX.
 
@@ -517,6 +518,10 @@ Design decisions, experiments and evaluation are made by the author.
 Much of the implementation is written with the help of AI coding assistants
 (Anthropic Claude); every change is reviewed and verified by the author against
 the bit-exact regression suite above.
+
+## Articles and talks
+
+- 2026-12-05, Japanese: [分散・エッジ環境で物理モデルを並列実行するライブラリDyneの紹介](https://qiita.com/gunjou-like/items/ae5adaf86567974e9847) ("Introducing Dyne, a library for running physical models in parallel on distributed edge devices"), by gunjou-like on Qiita
 
 ## Citing
 

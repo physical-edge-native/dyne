@@ -19,10 +19,12 @@
 #   5. determinism: two runs with the same arguments produce identical output
 #   6. firmware host tests, built with the host C compiler: the node id selection of node-esp32, and the
 #      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29),
-#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), and the
-#      cooperative-run log kept on the devices (records, JSON, batches; issue #167)
+#      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), the
+#      cooperative-run log kept on the devices (records, JSON, batches; issue #167), and the C decoder
+#      of wire format v2: golden bytes and malformed input (issue #230)
 #   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
-#      a one-bit change in an input is detected (needs Python 3.8+, standard library only)
+#      a one-bit change in an input is detected (needs Python 3.8+, standard library only); the PC side of a device
+#      leaving and rejoining (scripts/rejoin_announcer.py --self-test, issue #143)
 #   8. 1D baseline: all outputs of the 12 regression scenarios match the stored hashes of the
 #      reference build byte for byte (scripts/check-baseline12.sh, scripts/baseline12.sha256)
 #   9. wave2d on a cluster, rehearsed without hardware: the runbook's PC commands (OTA of the actor, 2D
@@ -54,7 +56,10 @@
 #  15. tutorial solver (examples/decay1d-actor, docs/en/tutorial.md): built as written in the tutorial, it must
 #      give "RESULT: PASS (bit-exact)" split over 4 devices, and over 8 devices with 10% loss, delay and one
 #      device replaced while running (issue #7)
-#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export): cargo doc with
+#      Also (issue #269): the tutorial's step-5 variant with the left border's terms reordered must FAIL, and
+#      scripts/field1d_compare.py (the 1D device-vs-simulator comparison) must PASS on a record made from a 4-device
+#      simulator run and FAIL when one value of it is changed by one unit in the last place.
+#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export, dyne-split): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
 #  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
 #      shape grid solver builds the furnished room of crates/dyne-sim2d/scenes/room6.txt from simulated
@@ -120,6 +125,9 @@
 #      at most the end deviation plus the grid residual (per device). The same synthetic check in 2D and 3D (theory/guarantee/heat_nd.py,
 #      issue #197; r up to 1/4 and 1/6), and a classical grid just above that limit must have ||Phi||_inf > 1.
 #      Needs numpy (required when REQUIRE_NUMPY=1, CI).
+#  23b. the same kind of bound for the wave equation, in its discrete energy (theory/guarantee/wave_residual_bound.py,
+#      issue #329): defects on a block of a 40x40 grid stay under the energy bound for three Courant numbers and both
+#      fixed-value and zero-gradient edges; the worst case and the limit are sharp. numpy only.
 #  24. cooperative-run log (issue #167): dyne-sim2d --perf-log on a 2x2 heat run with 5 ms latency, 10 ms jitter and
 #      10 % loss (300 steps, seed 42); the split result must stay bit-exact, scripts/coop_perf.py --check-sim must find
 #      the latency inside the configured range with the expected median, and the counts of messages sent and received
@@ -144,6 +152,69 @@
 #  29. central load against the number of devices (scripts/central_load.py, issue #246): for N = 4 and 16 devices
 #      of the 2D heat solver in dyne-sim2d, the per-device neighbour traffic and the PC's monitoring traffic of PENA's
 #      form, and the PC's traffic of the central form, equal pinned values (wall times are not checked).
+#  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
+#      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
+#      and the final coverage equal pinned values (needs numpy).
+#  31. host compile check of the bench firmware (bench-c5/main/bench.c, issue #156): the host C compiler with
+#      -fsyntax-only against the stub ESP-IDF and WAMR headers in scripts/fw-stubs/, with ESP-IDF's error flags
+#      (-Werror=all, unused code only warned), for the Kconfig defaults, AOT on, and the optional parts off. Catches
+#      errors such as a function used before it is defined; it does not replace idf.py build. Skipped when no C
+#      compiler is found (required on Linux in CI) and on Windows.
+#  32. layouts for the nodes' small wave2d actor (scripts/wave2d_cluster.py check-layout, issue #83): 2x2, 4x2 and 4x4
+#      fit; 1x1, 2x1 and 3x1 are refused with exit code 2 and a message naming the 48-point limit; the limits in the
+#      script equal SIDE_MAX and PAD_MAX of the small build in crates/wave2d-actor/src/lib.rs. Standard library only.
+#  33. Windows console encoding of scripts/isaaclab_go2_room.py (issue #120): with PYTHONIOENCODING=cp932, main()
+#      with --check-only must print "m²" without a UnicodeEncodeError (the USD check itself is replaced by a stub,
+#      because CI has no pxr). Standard library only.
+#  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
+#      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
+#      columns. Standard library only.
+#  35. vibration field, device-side parts (crates/vib-core, issue #202): unit tests of the band filters, window
+#      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
+#      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
+#      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  36. angle errors of the simulated distance sensors (dyne-sim2d --yaw-error-sigma-deg, scripts/yaw_error_sweep.py --check,
+#      issue #153): on the measured 2026-11-21 room (seed 1, 300 steps) the error without angle errors equals pinned values,
+#      and a 3-degree sigma raises it; with the angle calibration (--calibrate-yaw, step 2 of the issue) the 3-degree case
+#      comes back to pinned values within 0.2 mm of the baseline's mean, with a residual angle error below 0.05 deg.
+#      The unit tests run in step 1.
+#  37. device placement planner (dyne-place, issue #200, step 1): on the measured 2026-11-21 room and the tutorial
+#      room the planned coverage for 2, 4 and 6 devices equals pinned lines, and the shape computation on the planned
+#      4-device scene of the measured room covers the pinned share of the surfaces (the planner's ray model against
+#      the simulator's own score). Step 36 is in pull request #273.
+#  38. the vibration solver (crates/vib-actor, issue #202): builds the WebAssembly file, then its tests compare every
+#      window's band energies, peak and onset with vib-core called directly, and the WebAssembly build with the
+#      native one, bit for bit (through wasmi). Nine devices on a 3 x 3 grid exchange through their mailboxes: three taps
+#      are each located by exactly one device within 0.25 m, equal to vib-core's fit, and nine WebAssembly devices
+#      give the same bits as nine native ones. The simulated floor of step 35 also drives the nine devices: its 10
+#      taps are each located within 0.25 m, and WebAssembly equals native. Steps 36 and 37 are in pull requests #273 and #275.
+#  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
+#      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
+#      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
+#  44. one device's share of a split plan on the devices' solver interface (crates/split-actor, issue #340): the
+#      .wasm builds; on several simulated devices configured from dyne-split plans (rectangles, greedy regions, at
+#      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
+#      field equals dyne_split::exec::run bit for bit; a malformed plan is refused. The boards' configurations
+#      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives, and
+#      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
+#      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
+#      devices gives mlp-core's output bits on row and greedy splits of the network.
+#  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
+#      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
+#      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
+#      taken from this checkout instead of the git pin). Needs the full history
+#      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
+#  41. PPS recorder (pps-recorder/, issue #291), the parts that need no hardware: the host test of its core (32 to
+#      64-bit unwrapping, the offset between the two capture timers, ticks to ns), a host syntax check of its
+#      firmware with stub headers, and scripts/pps_analyze.py --selftest (logic-analyzer VCD and CSV, one recorder,
+#      and three recorders merged on a shared reference device; issue #154).
+#  43. the learned solver's device build (heat1d-pinn-actor --features small, issue #203): its linear memory is one
+#      64 KB page, and at its defaults (1 training iteration, width 8) its fields equal the full build's told the same
+#      settings (--pinn iters=1,width=8), bit for bit, on the mixed chain (classical, learned, learned, classical) and on
+#      four learned devices (dyne-sim --field-csv). Steps 36-39 are in pull requests #273, #275, #277 and
+#      #280.
+#  42. instruction mix of a solver (bench-c5/tools/recfuel --mix, issue #295): unit tests that the walrus rewrite counts
+#      every executed instruction once, by kind, and leaves the result unchanged. Steps 36-41 are in pull requests.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -169,6 +240,8 @@ W1="crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm"
 W2="crates/heat2d-actor/target/wasm32-unknown-unknown/release/heat2d_actor.wasm"
 
 fail=0
+# wave2d-actor's own unit tests (not in the workspace): dyne_set_step keeps the start formula of the first step (issue #142)
+if ! (cd crates/wave2d-actor && cargo test --release --quiet > /dev/null 2>&1); then echo "wave2d-actor unit tests FAIL"; fail=1; fi
 expect_pass() { # name, command...
   local name="$1"; shift
   local line
@@ -194,6 +267,42 @@ expect_pass "pause_part" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 
 expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300
 expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
 expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
+expect_pass "leave_wave_2x2" "$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 --steps 300 --leave 2@50 --rejoin 2@150 --loss 0.1 --lat-ms 3
+# Issue #317: source terms (moving and switching Gaussian, switching point source, oscillating point source) keep the
+# split run bit-exact with the single-node run, also with loss and delay, and they change the result.
+WWAV="crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm"
+SRC_HEAT="--source 0.3,0.3,0.002,0.001,50,0.05,0,20,250 --source 0.7,0.6,0,0,30,0,0,100,300"
+SRC_WAVE="--source 0.4,0.5,0,0,1,0,3,0,200 --source 0.6,0.3,0,0,0.5,0.04,5,50,300"
+# shellcheck disable=SC2086
+expect_pass "source_heat_3x2" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 300 $SRC_HEAT --loss 0.15 --lat-ms 5
+# shellcheck disable=SC2086
+expect_pass "source_wave_2x2" "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15 $SRC_WAVE --loss 0.1 --lat-ms 3
+crc_of() { "$@" | grep -o "single [0-9a-f]*" | tail -n 1; }
+# shellcheck disable=SC2086
+if [ "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300)" != "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300 $SRC_HEAT)" ] \
+   && [ "$(crc_of "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15)" != "$(crc_of "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15 $SRC_WAVE)" ]; then
+  echo "source_effect    PASS (the sources change the heat and wave results)"
+else
+  echo "source_effect    FAIL (a source left the result unchanged)"; fail=1
+fi
+# Issue #318: --field-every writes the split and single-node fields as .npy every N steps; every split file must equal
+# its single-node file byte for byte (heat 3x2 with loss and delay, waves 2x2 with absorbing edges).
+FDIR=target/ci-field-every; rm -rf "$FDIR"
+"$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 300 --loss 0.15 --lat-ms 5 \
+  --field-every 50 --field-dir "$FDIR/heat" > /dev/null 2>&1 || true
+"$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 \
+  --steps 300 --cfg 7=15 --loss 0.1 --lat-ms 3 --field-every 100 --field-dir "$FDIR/wave" > /dev/null 2>&1 || true
+fe_n=0; fe_bad=0
+for f in "$FDIR"/heat/split_*.npy "$FDIR"/wave/split_*.npy; do
+  [ -f "$f" ] || continue
+  fe_n=$((fe_n + 1))
+  cmp -s "$f" "${f/split_/single_}" || fe_bad=$((fe_bad + 1))
+done
+if [ "$fe_n" = "9" ] && [ "$fe_bad" = "0" ]; then
+  echo "field_every      PASS (9 split .npy files equal their single-node files byte for byte)"
+else
+  echo "field_every      FAIL ($fe_n split files, $fe_bad differ; want 9 and 0)"; fail=1
+fi
 # Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
 # leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
 # lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
@@ -263,6 +372,9 @@ if [ -z "$cc_bin" ]; then
   echo "sync             SKIP (no C compiler)"
   echo "member           SKIP (no C compiler)"
   echo "perf             SKIP (no C compiler)"
+  echo "wire2            SKIP (no C compiler)"
+  echo "wire2_malformed  SKIP (no C compiler)"
+  echo "energy           SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -272,6 +384,11 @@ else
   host_test perf node-esp32/host_test/perf_test.c node-esp32/main/dyne_perf_core.c
   # the device log's batches, put back together on the PC side in step 24 (issue #167)
   "$tdir/perf_test${EXE}" --emit > target/ci-perf-mqtt.jsonl || fail=1
+  # issue #230: the firmware's C decoder of wire format v2 (golden bytes, and malformed input)
+  host_test wire2 node-esp32/host_test/wire2_selftest.c node-esp32/main/dyne_wire2.c
+  host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
+  # issue #310: schedule of the energy measurement's sending state (rate exact over time, request limits)
+  host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
   rm -rf "$tdir"
 fi
 
@@ -311,6 +428,8 @@ if [ -z "$PY" ]; then echo "no Python 3.8+ found (set PYTHON=...): FAIL"; fail=1
   expect_code "imu-replay" 0 "^ALL PASS" "$PY" scripts/hw_replay.py check "$RT/imu.jsonl" --wasm "$WI" --sim "$SIM2" --out "$RT/i1" -- "${IMU[@]}" --seed 7 --loss 0.2
   "$PY" scripts/hw_replay.py corrupt "$RT/imu.jsonl" "$RT/imu_bad.jsonl" --node 2 --kind imu --step 30 > /dev/null
   expect_code "imu-1bit" 1 "^FAIL[[:space:]]*$" "$PY" scripts/hw_replay.py check "$RT/imu_bad.jsonl" --wasm "$WI" --sim "$SIM2" --out "$RT/i2" -- "${IMU[@]}"
+  # issue #143: the PC side of a device leaving and rejoining (leave on the last will, join step), scripted 2x2 run
+  expect_code "rejoin-announce" 0 "^PASS$" "$PY" scripts/rejoin_announcer.py --self-test
 fi
 
 echo "== [8] 1D baseline: 12 scenarios vs stored hashes of the reference build (issue #25) =="
@@ -458,12 +577,81 @@ echo "== [15] tutorial solver: decay1d (docs/en/tutorial.md) =="
 WT="examples/decay1d-actor/target/wasm32-unknown-unknown/release/decay1d_actor.wasm"
 expect_pass "tutorial-4" "$SIM1" --wasm "$WT" --nodes 4 --points 65 --steps 2000
 expect_pass "tutorial-faults" "$SIM1" --wasm "$WT" --nodes 8 --points 65 --steps 2000 --loss 0.1 --lat-ms 5 --lat-jitter-ms 3 --handover 3@30000:60000
+# The tutorial's step 5 (issue #269): the same three border terms added in another order must FAIL the check.
+TB="target/ci-decay1d-broken"
+rm -rf "$TB"; mkdir -p "$TB"; cp -r examples/decay1d-actor/Cargo.toml examples/decay1d-actor/Cargo.lock examples/decay1d-actor/src \
+  examples/decay1d-actor/.cargo "$TB"/
+sed -i.bak 's/BC_INTERFACE => update(s.u\[0\], s.ghost\[0\], s.u\[1\], k, s.dt),/BC_INTERFACE => s.u[0] + k * (s.u[1] - 2.0 * s.u[0] + s.ghost[0]) - s.dt * K * s.u[0],/' "$TB/src/lib.rs"
+if grep -q 's.u\[1\] - 2.0 \* s.u\[0\] + s.ghost\[0\]' "$TB/src/lib.rs" \
+   && (cd "$TB" && cargo build --release --quiet --target wasm32-unknown-unknown) \
+   && line="$("$SIM1" --wasm "$TB/target/wasm32-unknown-unknown/release/decay1d_actor.wasm" --nodes 4 --points 65 --steps 2000 | grep -E "RESULT" | tail -n 1 || true)" \
+   && case "$line" in *"FAIL"*) true ;; *) false ;; esac; then
+  echo "tutorial-broken  FAIL as expected (reordered border terms are caught)"
+else
+  echo "tutorial-broken  FAIL: the reordered variant was not caught (or did not build)"; fail=1
+fi
+# The 1D hardware comparison (scripts/field1d_compare.py, issue #269) on a record made from a 4-device simulator run:
+# it must PASS as recorded and FAIL when one value is changed by one unit in the last place.
+if [ -n "$PY" ]; then
+  FD="target/ci-field1d"; rm -rf "$FD"; mkdir -p "$FD"
+  "$SIM1" --wasm "$WT" --nodes 4 --points 65 --steps 2000 --field-csv "$FD/sim4.csv" --field-every 1000 --quiet > /dev/null 2>&1 || true
+  f1_ok=1
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FD/sim4.csv" --out "$FD/rec.csv" > /dev/null || f1_ok=0
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FD/sim4.csv" --out "$FD/rec_flip.csv" --flip 2:1000:5 > /dev/null || f1_ok=0
+  "$PY" scripts/field1d_compare.py compare --record "$FD/rec.csv" --wasm "$WT" --points 65 --steps 2000 --sim "$SIM1" \
+    > "$FD/pass.log" 2>&1 || { cat "$FD/pass.log"; f1_ok=0; }
+  if "$PY" scripts/field1d_compare.py compare --record "$FD/rec_flip.csv" --wasm "$WT" --points 65 --steps 2000 --sim "$SIM1" \
+    > "$FD/flip.log" 2>&1; then cat "$FD/flip.log"; f1_ok=0; fi
+  if [ "$f1_ok" = "1" ]; then
+    echo "field1d-compare  PASS (simulated 4-device record bit-exact; one changed bit caught)"
+  else
+    echo "field1d-compare  FAIL"; fail=1
+  fi
+else
+  echo "field1d-compare  SKIP (no Python)"
+fi
+# A mixed chain (issue #203): classical devices with the learned solver on devices 1 and 2. It has no single-device
+# equivalent, so the comparison is against the split run of the same chain (--nodes, --wasm-node). It must PASS as
+# recorded, FAIL when one value is changed, and FAIL when the reference is given the wrong solvers (all classical).
+if [ -n "$PY" ]; then
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  WPC="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  FM="target/ci-field1d-mixed"; rm -rf "$FM"; mkdir -p "$FM"
+  MIX="--wasm-node 1=$WPC --wasm-node 2=$WPC --pinn iters=1,width=8"
+  # shellcheck disable=SC2086
+  "$SIM1" --wasm "$W1" $MIX --nodes 4 --points 65 --steps 40 --dt 1e-05 --field-csv "$FM/sim4.csv" --field-every 1 \
+    --quiet > /dev/null 2>&1 || true
+  fm_ok=1
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FM/sim4.csv" --out "$FM/rec.csv" > /dev/null || fm_ok=0
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FM/sim4.csv" --out "$FM/rec_flip.csv" --flip 1:39:3 \
+    > /dev/null || fm_ok=0
+  CMP="scripts/field1d_compare.py compare --wasm $W1 --points 65 --steps 40 --dt 1e-05 --sim $SIM1 --nodes 4"
+  # shellcheck disable=SC2086
+  "$PY" $CMP $MIX --record "$FM/rec.csv" > "$FM/pass.log" 2>&1 || { cat "$FM/pass.log"; fm_ok=0; }
+  # shellcheck disable=SC2086
+  if "$PY" $CMP $MIX --record "$FM/rec_flip.csv" > "$FM/flip.log" 2>&1; then cat "$FM/flip.log"; fm_ok=0; fi
+  # shellcheck disable=SC2086
+  if "$PY" $CMP --record "$FM/rec.csv" > "$FM/wrong.log" 2>&1; then cat "$FM/wrong.log"; fm_ok=0; fi
+  if [ "$fm_ok" = "1" ]; then
+    echo "field1d-mixed    PASS (mixed 4-device chain bit-exact with its split run; changed bit and wrong solvers caught)"
+  else
+    echo "field1d-mixed    FAIL"; fail=1
+  fi
+else
+  echo "field1d-mixed    SKIP (no Python)"
+fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
-if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
+if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export -p dyne-split; then
   echo "cargo doc        OK"
 else
   echo "cargo doc        FAIL (warnings in the API documentation)"; fail=1
+fi
+# Issue #332: the common form of splitting builds without the standard library, so a device can carry a plan
+if cargo build -q -p dyne-split --no-default-features --target wasm32-unknown-unknown; then
+  echo "dyne-split       OK (no_std build for wasm32)"
+else
+  echo "dyne-split       FAIL (no_std build for wasm32)"; fail=1
 fi
 
 echo "== [17] OpenFOAM case with the walls of a simulated room (OpenFOAM not run) (issue #91) =="
@@ -647,6 +835,19 @@ else
   echo "residual-bound   SKIP (numpy not installed)"
 fi
 
+echo "== [23b] error bound for the wave equation, energy norm (issue #329) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if "$PY" theory/guarantee/wave_residual_bound.py > target/ci-wave-bound.log 2>&1; then
+    grep -E "worst case|just above the limit|PASS" target/ci-wave-bound.log
+  else
+    cat target/ci-wave-bound.log; echo "wave-bound       FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "wave-bound       FAIL (numpy is required here)"; fail=1
+else
+  echo "wave-bound       SKIP (numpy not installed)"
+fi
+
 echo "== [24] cooperative-run log: latency, jitter, throughput (issue #167) =="
 PL=target/ci-perf.jsonl
 out=$("$SIM2" --wasm "$W2" --px 2 --py 2 --steps 300 --quiet --lat-ms 5 --lat-jitter-ms 10 --loss 0.1 --seed 42 \
@@ -755,6 +956,318 @@ if [ -n "$PY" ] && [ -f "$HEAT2D" ]; then
   fi
 else
   echo "central-load     SKIP (no Python, or the heat2d actor was not built)"
+fi
+
+echo "== [30] time until the hardware room shape is complete, 2026-11-21 shape exports (issue #161) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if ! "$PY" scripts/room_shape_completion.py --check --quiet > target/ci-room-complete.log 2>&1; then
+    cat target/ci-room-complete.log; echo "room-complete    FAIL"; fail=1
+  else
+    echo "room-complete    PASS (67 exports, complete export and time pinned)"
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
+else
+  echo "room-complete    SKIP (numpy not installed)"
+fi
+
+echo "== [31] host compile check of the bench firmware with stub headers (issue #156) =="
+HCC=""
+for c in cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then HCC="$c"; break; fi; done
+if [ -n "$EXE" ]; then
+  echo "fw-compile       SKIP (Windows: checked on Linux and macOS)"
+elif [ -n "$HCC" ]; then
+  FW_FLAGS="-std=gnu11 -fsyntax-only -Wall -Wextra -Werror=all -Wno-error=unused-function -Wno-error=unused-variable
+    -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -Wno-error=unused-const-variable -Wno-unused-parameter -Wno-sign-compare"
+  fw_ok=1
+  for v in "" "-DCONFIG_BENCH_USE_AOT=1" "-DCONFIG_BENCH_RUN_LEGACY=0 -DCONFIG_BENCH_RUN_ERG=0"; do
+    # shellcheck disable=SC2086
+    if ! "$HCC" $FW_FLAGS -Iscripts/fw-stubs $v bench-c5/main/bench.c > target/ci-fw-compile.log 2>&1; then
+      cat target/ci-fw-compile.log; echo "fw-compile       FAIL ($HCC, options: ${v:-defaults})"; fw_ok=0; fail=1
+    fi
+  done
+  [ "$fw_ok" = "1" ] && echo "fw-compile       PASS ($HCC; bench-c5 bench.c, 3 option sets)"
+elif [ "${CI:-}" = "true" ] && [ "$(uname -s)" = "Linux" ]; then
+  echo "fw-compile       FAIL (no C compiler)"; fail=1
+else
+  echo "fw-compile       SKIP (no C compiler)"
+fi
+
+echo "== [32] layouts for the nodes' small wave2d actor: blocks of at most 48 points per side (issue #83) =="
+if [ -n "$PY" ]; then
+  lay_ok=1
+  for l in 2x2 4x2 4x4; do
+    if ! "$PY" scripts/wave2d_cluster.py check-layout --layout "$l" > target/ci-layout.log 2>&1; then
+      cat target/ci-layout.log; echo "wave2d-layout    FAIL ($l should fit)"; lay_ok=0
+    fi
+  done
+  for l in 1x1 2x1 3x1; do
+    set +e
+    "$PY" scripts/wave2d_cluster.py check-layout --layout "$l" > target/ci-layout.log 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 2 ] || ! grep -q "at most 48 points per side" target/ci-layout.log; then
+      cat target/ci-layout.log; echo "wave2d-layout    FAIL ($l should be refused with exit code 2, got $rc)"; lay_ok=0
+    fi
+  done
+  if ! "$PY" - <<'PYEOF'
+import re, sys
+sys.path.insert(0, "scripts")
+import wave2d_cluster as w
+src = open("crates/wave2d-actor/src/lib.rs", encoding="utf-8").read()
+small = dict(re.findall(r'#\[cfg\(feature = "small"\)\]\s*const (SIDE_MAX|PAD_MAX): usize = ([0-9 *_]+);', src))
+got = {k: eval(v.replace("_", "")) for k, v in small.items()}
+want = {"SIDE_MAX": w.SMALL_SIDE_MAX, "PAD_MAX": w.SMALL_PAD_MAX}
+if got != want:
+    sys.exit(f"small actor limits {got} differ from scripts/wave2d_cluster.py {want}")
+PYEOF
+  then
+    echo "wave2d-layout    FAIL (limits differ from the actor)"; lay_ok=0
+  fi
+  if [ "$lay_ok" = "1" ]; then
+    echo "wave2d-layout    PASS (2x2, 4x2, 4x4 fit; 1x1, 2x1, 3x1 refused; limits equal the small actor's)"
+  else
+    fail=1
+  fi
+else
+  echo "wave2d-layout    SKIP (no Python)"
+fi
+
+echo "== [33] scripts/isaaclab_go2_room.py prints on a cp932 console (issue #120) =="
+if [ -n "$PY" ]; then
+  if PYTHONIOENCODING=cp932 "$PY" - > target/ci-go2-console.log 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "scripts")
+import isaaclab_go2_room as m
+m.check = lambda args: print("[dyne] stub check: 1.00 m\u00b2, \u00b10.05 m") or True
+sys.exit(m.main(["--usd", "unused.usda", "--check-only"]))
+PYEOF
+  then
+    echo "go2-console      PASS (cp932 console, --check-only)"
+  else
+    cat target/ci-go2-console.log; echo "go2-console      FAIL"; fail=1
+  fi
+else
+  echo "go2-console      SKIP (no Python)"
+fi
+
+echo "== [34] first-flashing tool: synthetic boot logs, internal RAM after the services start (issue #84) =="
+if [ -n "$PY" ]; then
+  if "$PY" -m unittest scripts/tests/test_first_flash.py > target/ci-first-flash.log 2>&1; then
+    echo "first-flash      PASS ($(grep -o 'Ran [0-9]* tests' target/ci-first-flash.log))"
+  else
+    cat target/ci-first-flash.log; echo "first-flash      FAIL"; fail=1
+  fi
+else
+  echo "first-flash      SKIP (no Python)"
+fi
+
+echo "== [35] vibration field: band energies and tap location on the devices (issue #202) =="
+if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-core.log 2>&1 \
+    && cargo build --release --quiet --target wasm32-unknown-unknown >> ../../target/ci-vib-core.log 2>&1); then
+  echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
+else
+  cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [36] room shape with angle errors of the distance sensors (issue #153) =="
+if [ -n "$PY" ]; then
+  if "$PY" scripts/yaw_error_sweep.py --check > target/ci-yaw-error.log 2>&1; then
+    echo "yaw-error        PASS ($(head -n 1 target/ci-yaw-error.log))"
+  else
+    cat target/ci-yaw-error.log; echo "yaw-error        FAIL"; fail=1
+  fi
+else
+  echo "yaw-error        SKIP (no Python)"
+fi
+
+echo "== [37] device placement planner (issue #200) =="
+PLACE="target/release/dyne-place$EXE"
+PD="target/ci-place"; rm -rf "$PD"; mkdir -p "$PD"
+place_ok=1
+p1=$("$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') \
+  || place_ok=0
+p2=$("$PLACE" --scene crates/dyne-sim2d/scenes/room6.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') || place_ok=0
+want1='place: 2 devices, coverage 99.3% (135 / 136), seen twice 28.7%, reachable 100.0% (136 / 136)
+place: 4 devices, coverage 100.0% (136 / 136), seen twice 99.3%, reachable 100.0% (136 / 136)
+place: 6 devices, coverage 100.0% (136 / 136), seen twice 100.0%, reachable 100.0% (136 / 136)'
+want2='place: 2 devices, coverage 52.4% (129 / 246), seen twice 0.0%, reachable 58.5% (144 / 246)
+place: 4 devices, coverage 58.5% (144 / 246), seen twice 45.1%, reachable 58.5% (144 / 246)
+place: 6 devices, coverage 58.5% (144 / 246), seen twice 57.7%, reachable 58.5% (144 / 246)'
+[ "$p1" = "$want1" ] || { echo "$p1"; place_ok=0; }
+[ "$p2" = "$want2" ] || { echo "$p2"; place_ok=0; }
+# the shape run on the 4-device plan (--out-scene writes the plan of the largest N given)
+"$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 4 --out-scene "$PD/room1120_4.txt" > /dev/null || place_ok=0
+cov=$("$SIM2" --wasm "$WS" --scene "$PD/room1120_4.txt" --px 1 --py 1 --h 0.1 --steps 300 --seed 1 --quiet \
+      | grep -E '^shape: coverage') || place_ok=0
+[ "$cov" = "shape: coverage 98.5% (134 / 136 surface samples at h)" ] || { echo "$cov"; place_ok=0; }
+if [ "$place_ok" -eq 1 ]; then
+  echo "place            PASS (planned 2/4/6 devices on two rooms; 4-device plan covers 98.5% in the shape run)"
+else
+  echo "place            FAIL"; fail=1
+fi
+
+echo "== [38] vibration solver: own windows, exchange and fit (crates/vib-actor, issue #202) =="
+if (cd crates/vib-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-vib-actor.log 2>&1 \
+    && cargo test --release --quiet >> ../../target/ci-vib-actor.log 2>&1); then
+  echo "vib-actor        PASS ($(grep -o '[0-9]* passed' target/ci-vib-actor.log | awk '{s+=$1} END {print s}') tests; wasm equals native and vib-core; 3 x 3 grid locates taps, also the 10 taps of the simulated floor)"
+else
+  cat target/ci-vib-actor.log; echo "vib-actor        FAIL"; fail=1
+fi
+
+echo "== [39] slide-size figures from published records (issue #204) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
+  rm -rf target/ci-report
+  # the error-bound figure (#197) runs the learned solver in dyne-sim; its WebAssembly is built in step 23
+  WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  if "$PY" scripts/report_figures.py --out target/ci-report --sim "$SIM1" --wasm "$WPF" --fd-wasm "$W1" \
+       > target/ci-report.log 2>&1 \
+     && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
+     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ] \
+     && [ -s target/ci-report/twin-growth-2026-11-21.png ]; then
+    echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
+  else
+    cat target/ci-report.log; echo "report-figures   FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "report-figures   FAIL (numpy and matplotlib are required here: pip install numpy matplotlib)"; fail=1
+else
+  echo "report-figures   SKIP (numpy or matplotlib not installed)"
+fi
+
+echo "== [40] export of the digital twin for biot, with history (scripts/biot-export.sh, issue #331) =="
+# (git subtree is a script in git's exec path; `git subtree --help` fails where no man page is installed, e.g. macOS)
+if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e "$(git --exec-path)/git-subtree" ]; then
+  rm -rf target/ci-biot-export
+  if bash scripts/biot-export.sh target/ci-biot-export HEAD > target/ci-biot-export.log 2>&1; then
+    echo "biot-export      PASS ($(tail -1 target/ci-biot-export.log | grep -o '[0-9]* commits'); moved paths equal dyne's)"
+    # biot builds and passes its own check (scripts/ci-check.sh in the export), with Dyne's crates taken from this
+    # checkout instead of the git pin (the pinned commit of a pull request is not fetchable)
+    B=target/ci-biot-export; DR=$(pwd -W 2>/dev/null || pwd)
+    for dep in dyne-core dyne-wire; do
+      for f in "$B/Cargo.toml" "$B/crates/sdf2d-grid-actor/Cargo.toml"; do
+        sed -i.bak -E "s#^$dep = \{ git = \"https://github.com/physical-edge-native/dyne\", rev = \"[0-9a-f]+\" \}#$dep = { path = \"$DR/crates/$dep\" }#" "$f"
+        rm -f "$f.bak"
+      done
+    done
+    if (cd "$B" && DYNE_SRC="$DR" bash scripts/ci-check.sh) > target/ci-biot-check.log 2>&1; then
+      echo "biot-check       PASS ($(grep -E '^foam room walls' target/ci-biot-check.log | cut -c18-))"
+    else
+      tail -40 target/ci-biot-check.log; echo "biot-check       FAIL (biot's own check on the export)"; fail=1
+    fi
+  else
+    cat target/ci-biot-export.log; echo "biot-export      FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_HISTORY:-0}" = "1" ]; then
+  echo "biot-export      FAIL (needs the full history and git subtree)"; fail=1
+else
+  echo "biot-export      SKIP (shallow clone or no git subtree)"
+fi
+
+echo "== [41] PPS recorder: core host test, firmware syntax check, pps_analyze self-test (issues #154, #291) =="
+PCC=""
+for c in ${CC:-} cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then PCC="$c"; break; fi; done
+if [ -n "$PCC" ]; then
+  mkdir -p target/ci-pps
+  if "$PCC" -std=c11 -Wall -Wextra -O2 -Ipps-recorder/main pps-recorder/host_test/pps_core_test.c \
+      pps-recorder/main/pps_core.c -o "target/ci-pps/pps_core_test${EXE}" > target/ci-pps/build.log 2>&1 \
+      && [ "$("target/ci-pps/pps_core_test${EXE}" | tail -n 1)" = "PASS" ]; then
+    echo "pps-core         PASS"
+  else
+    cat target/ci-pps/build.log; "target/ci-pps/pps_core_test${EXE}" || true; echo "pps-core         FAIL"; fail=1
+  fi
+  if [ -n "$EXE" ]; then
+    echo "pps-fw-compile   SKIP (Windows: checked on Linux and macOS)"
+  elif "$PCC" -std=gnu11 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter -Iscripts/fw-stubs \
+      -Ipps-recorder/main pps-recorder/main/main.c > target/ci-pps/fw.log 2>&1; then
+    echo "pps-fw-compile   PASS ($PCC; pps-recorder main.c with stub headers)"
+  else
+    cat target/ci-pps/fw.log; echo "pps-fw-compile   FAIL"; fail=1
+  fi
+else
+  echo "pps-core         SKIP (no C compiler)"
+fi
+if [ -n "$PY" ]; then
+  if "$PY" scripts/pps_analyze.py --selftest > target/ci-pps-analyze.log 2>&1; then
+    echo "pps-analyze      PASS (VCD, CSV, one recorder, three recorders merged)"
+  else
+    cat target/ci-pps-analyze.log; echo "pps-analyze      FAIL"; fail=1
+  fi
+else
+  echo "pps-analyze      SKIP (no Python)"
+fi
+
+echo "== [43] learned solver, device build: one memory page, same bits as the full build (issue #203) =="
+(cd crates/heat1d-pinn-actor && cargo build --release --quiet --target wasm32-unknown-unknown \
+  && RUSTFLAGS="-C link-arg=-zstack-size=8192" cargo build --release --quiet --target wasm32-unknown-unknown \
+     --features small --target-dir target-small)
+WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+WPS="crates/heat1d-pinn-actor/target-small/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+PD="target/ci-pinn-small"; rm -rf "$PD"; mkdir -p "$PD"
+pinn_ok=1
+if [ -n "$PY" ]; then
+  pages=$("$PY" scripts/wasm_memory_pages.py "$WPS") || pinn_ok=0
+  [ "$pages" = "1" ] || { echo "device build needs $pages pages"; pinn_ok=0; }
+fi
+# the device build defaults to 1 training iteration and width 8; the full build is told the same with --pinn,
+# the device build runs at its defaults (as on the devices, whose 1D path does not call dyne_cfg)
+for v in full small; do
+  if [ "$v" = full ]; then WP="$WPF"; PC="--pinn iters=1,width=8"; else WP="$WPS"; PC=""; fi
+  "$SIM1" --wasm "$W1" --wasm-node "1=$WP" --wasm-node "2=$WP" $PC --nodes 4 --points 65 --steps 40 --dt 1e-05 \
+    --alpha 1.0 --ram-cap-kb 100000 --quiet --field-csv "$PD/mixed_$v.csv" --field-every 1 > /dev/null || pinn_ok=0
+  "$SIM1" --wasm "$WP" $PC --nodes 4 --points 65 --steps 40 --dt 1e-05 --alpha 1.0 \
+    --ram-cap-kb 100000 --quiet --field-csv "$PD/learned_$v.csv" --field-every 1 > /dev/null || pinn_ok=0
+done
+cmp -s "$PD/mixed_full.csv" "$PD/mixed_small.csv" || { echo "mixed chain: device build differs"; pinn_ok=0; }
+cmp -s "$PD/learned_full.csv" "$PD/learned_small.csv" || { echo "learned chain: device build differs"; pinn_ok=0; }
+if [ "$pinn_ok" -eq 1 ]; then
+  echo "pinn-small       PASS (1 page; at iters=1, width=8 the mixed and learned chains equal the full build bit for bit)"
+else
+  echo "pinn-small       FAIL"; fail=1
+fi
+
+echo "== [42] instruction mix of a solver: recfuel --mix unit tests (issue #295) =="
+if (cd bench-c5/tools/recfuel && cargo test --release --quiet > ../../../target/ci-recfuel.log 2>&1); then
+  echo "recfuel-mix      PASS ($(grep -o '[0-9]* passed' target/ci-recfuel.log | awk '{s+=$1} END {print s}') tests)"
+else
+  cat target/ci-recfuel.log; echo "recfuel-mix      FAIL"; fail=1
+fi
+
+echo "== [44] split plans on the devices' solver interface: split-actor.wasm vs exec::run (issue #340) =="
+if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-split-actor.log 2>&1 \
+    && cargo build --release --quiet --target wasm32-unknown-unknown --features mlp --target-dir target-mlp \
+       >> ../../target/ci-split-actor.log 2>&1 \
+    && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
+  echo "split-actor      PASS (heat: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits)"
+else
+  cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
+fi
+# the network built into split-actor's mlp build is the one the script writes (the same bytes)
+if [ -n "$PY" ]; then
+  if "$PY" scripts/make_split_test_model.py target/ci-split-model.dynm > /dev/null \
+     && cmp -s target/ci-split-model.dynm crates/split-actor/models/test-67-48-48-8.dynm; then
+    echo "split-model      PASS (models/test-67-48-48-8.dynm = scripts/make_split_test_model.py)"
+  else
+    echo "split-model      FAIL (the committed model differs from the script's output)"; fail=1
+  fi
+fi
+# the boards' configurations for the hardware day (dyne-split-plan): four devices, one file each and the checksums
+PL=target/ci-split-plan; rm -rf "$PL"
+if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --split greedy:3,1,1,2 > "$PL.log" 2>&1 \
+   && [ "$(ls "$PL"/cfg_idx*.json | wc -l)" -eq 4 ] && [ "$(grep -c '^idx .* crc32 0x' "$PL/expected.txt")" -eq 4 ]; then
+  echo "split-plan       PASS (4 board configurations and their expected checksums)"
+  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlp" --split rows:4 > "$PL-mlp.log" 2>&1 \
+     && [ "$(grep -c '^idx .* crc32 0x' "$PL-mlp/expected.txt")" -eq 4 ]; then
+    echo "split-plan-mlp   PASS (the network over 4 boards: configurations and expected checksums)"
+  else
+    cat "$PL-mlp.log"; echo "split-plan-mlp   FAIL"; fail=1
+  fi
+  if [ -n "$PY" ]; then
+    "$PY" scripts/tests/check_cluster_configs.py "$PL" || { echo "cluster-configs  FAIL"; fail=1; }
+  fi
+else
+  cat "$PL.log"; echo "split-plan       FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

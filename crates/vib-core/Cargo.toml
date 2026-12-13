@@ -1,0 +1,24 @@
+[package]
+name = "vib-core"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "Small no_std parts for a vibration field: band energies per window and tap location from neighbours' energies"
+
+# A parts crate (rlib only): no entry points, no panic handler.
+# Design record: docs/design/2026-12-03-vibration-field.md (issue #202).
+
+[dependencies]
+# Pure-Rust maths (sin, cos, log, sqrt), so results are identical bit for bit on every platform
+libm = "0.2"
+
+[dev-dependencies]
+libm = "0.2"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]

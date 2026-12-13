@@ -1,0 +1,534 @@
+//! split-actor: one device's share of a split plan (`dyne-split`), as a WebAssembly solver that speaks Dyne's 2D
+//! solver interface (`dyne_wire::abi::field2d`), so `node-esp32` and `dyne-sim2d`-style hosts run it unchanged
+//! (issue #340).
+//!
+//! # The plan, as configuration pairs (`dyne_cfg(key, value)`, before `dyne_init2d`)
+//!
+//! - [`CFG_MODEL`]: the solver of every vertex: [`MODEL_HEAT_GRID`] (explicit heat equation on a global
+//!   `nx × ny` grid, five-point stencil, fixed values on the grid's outer edge).
+//! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
+//! - [`CFG_R`]: `r = α·dt/h²` of the heat update `u' = u + r·((u_W − 2u + u_E) + (u_S − 2u + u_N))`.
+//! - [`CFG_HOT_I0`] … [`CFG_T_COLD`]: the initial field: `t_hot` inside the box `i0 ≤ i < i1`, `j0 ≤ j < j1`,
+//!   `t_cold` elsewhere (from global indices, so every split starts from the same bits).
+//! - [`CFG_OWN`]: appends one vertex this device runs (values are vertex numbers, increasing).
+//! - [`CFG_SEND`] `+ face`: appends one vertex whose value this device sends over the link on `face` (increasing).
+//! - [`CFG_RECV`] `+ face`: appends one vertex whose value arrives over the link on `face` (increasing).
+//! - [`CFG_OWN_RUN`], [`CFG_SEND_RUN`] `+ face`, [`CFG_RECV_RUN`] `+ face`: the same, appending a run of
+//!   consecutive vertices at once; the value is `length · 2^24 + first` (exact in an `f64`). A plan of
+//!   row segments then fits the firmware's 4 KB configuration message.
+//! - [`CFG_CLEAR`]: empties the lists.
+//! - [`CFG_BITS_HI`] then [`CFG_EXACT`] `+ key`: any of the values above given exactly as the two 32-bit halves of
+//!   its `f64` bits (integers, so no decimal parsing is involved; the default of `dyne-split-plan`).
+//!
+//! Each neighbouring device is one link, set with `dyne_set_face(face, BC_INTERFACE, link id)`; a device has at
+//! most four. Each step the outbox holds one `KIND_IFACE_BAND` message per link with the values of its send list,
+//! in that order; the receiver knows the same order from its receive list, so no vertex numbers travel.
+//!
+//! # Bit-exactness
+//!
+//! Every vertex is updated with the same operations in the same order as `dyne_split::exec::run` with the same
+//! model, from the values of its four neighbours at the start of the step, whichever device holds it. The tests run
+//! the built `.wasm` on several devices, route the messages by link id with loss and delay, and compare with
+//! `exec::run` bit for bit.
+//!
+//! `no_std`, static memory, no other dependency than `dyne-wire`. Written by an AI assistant (Claude Code),
+//! 2026-12-13.
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
+use dyne_wire as wire;
+use dyne_wire::abi::field2d::*;
+
+pub use dyne_wire::abi::split::*;
+
+/// Most vertices one device runs.
+pub const OWN_MAX: usize = 2048;
+/// Most vertices sent or received over one link.
+pub const LINK_MAX: usize = 512;
+/// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value).
+const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
+
+pub struct State {
+    model: u32,
+    nx: usize,
+    ny: usize,
+    r: f64,
+    hot: [usize; 4],
+    bits_hi: u64,
+    t_hot: f64,
+    t_cold: f64,
+    inputs: [f64; INPUT_MAX],
+    own: [u32; OWN_MAX],
+    n_own: usize,
+    send: [[u32; LINK_MAX]; 4],
+    n_send: [usize; 4],
+    recv: [[u32; LINK_MAX]; 4],
+    n_recv: [usize; 4],
+    kind: [u32; 4],
+    param: [u64; 4],
+    u: [f64; OWN_MAX],
+    next: [f64; OWN_MAX],
+    ghost: [[f64; LINK_MAX]; 4],
+    got: [bool; 4],
+    ready: bool,
+    step: u64,
+    rejected: u64,
+    scratch: [u8; SCRATCH_CAP],
+}
+
+static mut S: State = State {
+    model: 0,
+    nx: 0,
+    ny: 0,
+    r: 0.0,
+    hot: [0; 4],
+    bits_hi: 0,
+    t_hot: 0.0,
+    t_cold: 0.0,
+    inputs: [0.0; INPUT_MAX],
+    own: [0; OWN_MAX],
+    n_own: 0,
+    send: [[0; LINK_MAX]; 4],
+    n_send: [0; 4],
+    recv: [[0; LINK_MAX]; 4],
+    n_recv: [0; 4],
+    kind: [BC_DIRICHLET; 4], // any kind but BC_INTERFACE: no link (0, so the state starts as zeros)
+    param: [0; 4],
+    u: [0.0; OWN_MAX],
+    next: [0.0; OWN_MAX],
+    ghost: [[0.0; LINK_MAX]; 4],
+    got: [false; 4],
+    ready: false,
+    step: 0,
+    rejected: 0,
+    scratch: [0; SCRATCH_CAP],
+};
+
+fn state() -> &'static mut State {
+    unsafe { &mut *core::ptr::addr_of_mut!(S) }
+}
+
+fn increasing(xs: &[u32]) -> bool {
+    xs.windows(2).all(|w| w[0] < w[1])
+}
+
+impl State {
+    fn cfg(&mut self, key: u32, value: f64) {
+        // exact values: [CFG_BITS_HI, hi] then [CFG_EXACT + k, lo] set key k to f64::from_bits(hi << 32 | lo)
+        if key == CFG_BITS_HI {
+            self.bits_hi = value as u64 & 0xFFFF_FFFF;
+            return;
+        }
+        if (CFG_EXACT..CFG_EXACT + 4096).contains(&key) {
+            let bits = (self.bits_hi << 32) | (value as u64 & 0xFFFF_FFFF);
+            return self.cfg(key - CFG_EXACT, f64::from_bits(bits));
+        }
+        let v = value as u32;
+        match key {
+            CFG_MODEL => self.model = v,
+            CFG_NX => self.nx = v as usize,
+            CFG_NY => self.ny = v as usize,
+            CFG_R => self.r = value,
+            CFG_HOT_I0..=CFG_HOT_J1 => self.hot[(key - CFG_HOT_I0) as usize] = v as usize,
+            CFG_T_HOT => self.t_hot = value,
+            CFG_T_COLD => self.t_cold = value,
+            CFG_OWN => {
+                if self.n_own < OWN_MAX {
+                    self.own[self.n_own] = v;
+                }
+                self.n_own += 1;
+            }
+            k if (CFG_SEND..CFG_SEND + 4).contains(&k) => {
+                let f = (k - CFG_SEND) as usize;
+                if self.n_send[f] < LINK_MAX {
+                    self.send[f][self.n_send[f]] = v;
+                }
+                self.n_send[f] += 1;
+            }
+            k if (CFG_RECV..CFG_RECV + 4).contains(&k) => {
+                let f = (k - CFG_RECV) as usize;
+                if self.n_recv[f] < LINK_MAX {
+                    self.recv[f][self.n_recv[f]] = v;
+                }
+                self.n_recv[f] += 1;
+            }
+            CFG_OWN_RUN => {
+                let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
+                for k in 0..len {
+                    self.cfg(CFG_OWN, (first + k) as f64);
+                }
+            }
+            k if (CFG_SEND_RUN..CFG_SEND_RUN + 4).contains(&k) => {
+                let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
+                for i in 0..len {
+                    self.cfg(CFG_SEND + (k - CFG_SEND_RUN), (first + i) as f64);
+                }
+            }
+            k if (CFG_RECV_RUN..CFG_RECV_RUN + 4).contains(&k) => {
+                let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
+                for i in 0..len {
+                    self.cfg(CFG_RECV + (k - CFG_RECV_RUN), (first + i) as f64);
+                }
+            }
+            k if (CFG_INPUT..CFG_INPUT + INPUT_MAX as u32).contains(&k) => self.inputs[(k - CFG_INPUT) as usize] = value,
+            CFG_CLEAR => {
+                self.n_own = 0;
+                self.n_send = [0; 4];
+                self.n_recv = [0; 4];
+            }
+            _ => {}
+        }
+        self.ready = false;
+    }
+
+    fn init(&mut self) -> i32 {
+        self.ready = false;
+        self.step = 0;
+        self.got = [false; 4];
+        let n = match self.model {
+            MODEL_HEAT_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
+            #[cfg(feature = "mlp")]
+            MODEL_MLP => match mlp::init() {
+                Some(total) => total,
+                None => return -2,
+            },
+            _ => return -2,
+        };
+        if self.n_own > OWN_MAX || self.n_send.iter().chain(&self.n_recv).any(|&c| c > LINK_MAX) {
+            return -1;
+        }
+        let own = &self.own[..self.n_own];
+        if !increasing(own) || own.iter().any(|&v| v as usize >= n) {
+            return INIT_BAD_PLAN;
+        }
+        for f in 0..4 {
+            let (s, r) = (&self.send[f][..self.n_send[f]], &self.recv[f][..self.n_recv[f]]);
+            let link = self.kind[f] == BC_INTERFACE;
+            if (!link && (!s.is_empty() || !r.is_empty())) || !increasing(s) || !increasing(r) {
+                return INIT_BAD_PLAN;
+            }
+            if s.iter().any(|v| own.binary_search(v).is_err()) || r.iter().any(|v| own.binary_search(v).is_ok()) {
+                return INIT_BAD_PLAN;
+            }
+            if r.iter().any(|&v| v as usize >= n) {
+                return INIT_BAD_PLAN;
+            }
+        }
+        for k in 0..self.n_own {
+            let v = self.own[k] as usize;
+            self.u[k] = if self.model == MODEL_HEAT_GRID {
+                let (i, j) = (v % self.nx, v / self.nx);
+                let [i0, i1, j0, j1] = self.hot;
+                if i >= i0 && i < i1 && j >= j0 && j < j1 {
+                    self.t_hot
+                } else {
+                    self.t_cold
+                }
+            } else if v < INPUT_MAX && mlp_is_input(v) {
+                self.inputs[v]
+            } else {
+                0.0
+            };
+        }
+        self.ready = true;
+        0
+    }
+
+    fn outbox_read(&mut self, cap: usize) -> usize {
+        let cap = cap.min(SCRATCH_CAP);
+        let mut used = 0usize;
+        let mut band = [0u8; 8 * LINK_MAX];
+        for f in 0..4 {
+            if self.kind[f] != BC_INTERFACE {
+                continue;
+            }
+            let n = self.n_send[f];
+            for k in 0..n {
+                let idx = self.own[..self.n_own].binary_search(&self.send[f][k]).unwrap_or(0);
+                band[8 * k..8 * k + 8].copy_from_slice(&self.u[idx].to_bits().to_le_bytes());
+            }
+            let hdr = wire::Header {
+                kind: wire::KIND_IFACE_BAND,
+                quantity: wire::QTY_TEMPERATURE,
+                src: self.param[f] as u32,
+                step: self.step,
+                t_us: 0,
+            };
+            let payload = wire::Payload::IfaceBand { data: &band[..8 * n], count: n as u32, per_point: 1 };
+            let mut w = wire::MailboxWriter::new(&mut self.scratch[used..cap]);
+            let _ = w.push(&hdr, &payload);
+            used += w.used();
+        }
+        if used + 4 <= cap {
+            self.scratch[used..used + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        used
+    }
+
+    fn inbox_write(&mut self, len: usize) -> i32 {
+        let len = len.min(SCRATCH_CAP);
+        let mut result = INBOX_OK;
+        let mut pos = 0usize;
+        while pos + 4 <= len {
+            let mlen = u32::from_le_bytes(self.scratch[pos..pos + 4].try_into().unwrap()) as usize;
+            if mlen == 0 {
+                break;
+            }
+            if pos + 4 + mlen > len {
+                return INBOX_MALFORMED;
+            }
+            let raw = pos + 4..pos + 4 + mlen;
+            pos += 4 + mlen;
+            let (hdr, payload) = match wire::decode(&self.scratch[raw]) {
+                Ok((h, p, used)) if used == mlen => (h, p),
+                _ => return INBOX_MALFORMED,
+            };
+            let wire::Payload::IfaceBand { data, count, per_point } = payload else {
+                self.rejected += 1;
+                result = INBOX_REJECTED;
+                continue;
+            };
+            let face = (0..4).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
+            let ok = match face {
+                Some(f) => hdr.step == self.step && count as usize == self.n_recv[f],
+                None => false,
+            };
+            if !ok {
+                self.rejected += 1;
+                result = INBOX_REJECTED;
+                continue;
+            }
+            let f = face.unwrap();
+            for k in 0..count as usize {
+                self.ghost[f][k] = wire::band_get(data, k * per_point as usize);
+            }
+            self.got[f] = true;
+        }
+        result
+    }
+
+    /// The value of vertex `v` at the start of the step: own, or received over a link.
+    fn value(&self, v: usize) -> f64 {
+        if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {
+            return self.u[k];
+        }
+        for f in 0..4 {
+            if let Ok(k) = self.recv[f][..self.n_recv[f]].binary_search(&(v as u32)) {
+                return self.ghost[f][k];
+            }
+        }
+        f64::NAN
+    }
+
+    fn step(&mut self) -> i32 {
+        if !self.ready {
+            return STEP_MISSING_GHOST;
+        }
+        let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+        let (nx, ny, r) = (self.nx, self.ny, self.r);
+        for k in 0..self.n_own {
+            let v = self.own[k] as usize;
+            let u = self.u[k];
+            self.next[k] = match self.model {
+                #[cfg(feature = "mlp")]
+                MODEL_MLP => mlp::update(v, u, &|w| self.value(w)),
+                _ => {
+                    let (i, j) = (v % nx, v / nx);
+                    if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
+                        u
+                    } else {
+                        u + r * ((self.value(v - 1) - 2.0 * u + self.value(v + 1))
+                            + (self.value(v - nx) - 2.0 * u + self.value(v + nx)))
+                    }
+                }
+            };
+        }
+        self.u[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
+        self.got = [false; 4];
+        self.step += 1;
+        if missing {
+            STEP_MISSING_GHOST
+        } else {
+            STEP_OK
+        }
+    }
+}
+
+/// Whether vertex `v` is a network input (always false without the `mlp` feature).
+fn mlp_is_input(v: usize) -> bool {
+    #[cfg(feature = "mlp")]
+    {
+        mlp::is_input(v)
+    }
+    #[cfg(not(feature = "mlp"))]
+    {
+        let _ = v;
+        false
+    }
+}
+
+/// The network model (feature `mlp`): `mlp-core`'s `.dynm` file built into the solver
+/// (`models/test-67-48-48-8.dynm`, written by `scripts/make_split_test_model.py`; replace the file to run another
+/// model). Each row computes `act((Σ_{i ascending} W[j][i]·x_i) + b_j)` from the previous layer's values, the
+/// same operations in the same order as `mlp_core::Mlp::eval_point`, then the output clip on the last layer.
+#[cfg(feature = "mlp")]
+mod mlp {
+    use mlp_core::{activate, clip_value, new_mlp, Mlp, LAYER_MAX, LOAD_OK};
+
+    /// The model built into this solver.
+    pub static MODEL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/models/test-67-48-48-8.dynm"));
+
+    static mut NET: Mlp = new_mlp();
+    /// First vertex of each layer (layer 0 = the inputs) and the number of vertices.
+    static mut OFF: [usize; LAYER_MAX + 2] = [0; LAYER_MAX + 2];
+    static mut LAYERS: usize = 0;
+
+    fn net() -> &'static mut Mlp {
+        unsafe { &mut *core::ptr::addr_of_mut!(NET) }
+    }
+    fn off() -> &'static mut [usize; LAYER_MAX + 2] {
+        unsafe { &mut *core::ptr::addr_of_mut!(OFF) }
+    }
+
+    /// Loads the model; returns the number of vertices (inputs and all rows), or None.
+    pub fn init() -> Option<usize> {
+        let m = net();
+        if MODEL.len() > m.load_buf_mut().len() {
+            return None;
+        }
+        m.load_buf_mut()[..MODEL.len()].copy_from_slice(MODEL);
+        if m.model_load(MODEL.len()) != LOAD_OK {
+            return None;
+        }
+        let o = off();
+        o[0] = 0;
+        o[1] = m.n_in();
+        for l in 0..m.n_layers() {
+            o[l + 2] = o[l + 1] + m.layer(l).n_out;
+        }
+        unsafe { LAYERS = m.n_layers() };
+        Some(o[m.n_layers() + 1])
+    }
+
+    pub fn is_input(v: usize) -> bool {
+        v < off()[1]
+    }
+
+    /// The new value of vertex `v` (an input keeps its value).
+    pub fn update(v: usize, u: f64, value: &dyn Fn(usize) -> f64) -> f64 {
+        let (m, o, layers) = (net(), off(), unsafe { LAYERS });
+        if v < o[1] {
+            return u;
+        }
+        let l = (1..=layers).rev().find(|&l| v >= o[l]).unwrap_or(1); // v is a row of layer l (1-based)
+        let ly = m.layer(l - 1);
+        let j = v - o[l];
+        let w_row = ly.w_off + j * ly.n_in;
+        let mut acc = 0.0f64;
+        for i in 0..ly.n_in {
+            acc += m.param(w_row + i) * value(o[l - 1] + i);
+        }
+        acc += m.param(ly.w_off + ly.n_in * ly.n_out + j);
+        let y = activate(ly.act, acc);
+        match m.clip() {
+            Some((lo, hi)) if l == layers => clip_value(y, lo, hi),
+            _ => y,
+        }
+    }
+}
+
+// ---------- WebAssembly exports (the 2D solver interface) ----------
+
+/// Configuration pair (see the module documentation).
+#[no_mangle]
+pub extern "C" fn dyne_cfg(key: u32, value: f64) {
+    state().cfg(key, value)
+}
+
+/// One face: `BC_INTERFACE` with the link id for each neighbouring device; other faces are unused.
+#[no_mangle]
+pub extern "C" fn dyne_set_face(face: u32, kind: u32, param: u64) {
+    let s = state();
+    if face < 4 {
+        s.kind[face as usize] = kind;
+        s.param[face as usize] = param;
+        s.ready = false;
+    }
+}
+
+/// Checks the plan and sets the initial field. The block arguments of the 2D interface are not used: the plan
+/// came through `dyne_cfg`. 0 = ready, −1 = a list is too long, −2 = bad model or grid, [`INIT_BAD_PLAN`].
+#[no_mangle]
+pub extern "C" fn dyne_init2d(_nx: u32, _ny: u32, _ix0: u32, _iy0: u32, _h: f64, _alpha: f64, _dt: f64) -> i32 {
+    state().init()
+}
+
+#[no_mangle]
+pub extern "C" fn dyne_msg_buf() -> u32 {
+    core::ptr::addr_of!(state().scratch) as usize as u32
+}
+
+#[no_mangle]
+pub extern "C" fn dyne_msg_cap() -> u32 {
+    SCRATCH_CAP as u32
+}
+
+/// One `KIND_IFACE_BAND` message per link, with the values of its send list.
+#[no_mangle]
+pub extern "C" fn dyne_outbox_read(ptr: u32, cap: u32) -> u32 {
+    let s = state();
+    if ptr != core::ptr::addr_of!(s.scratch) as usize as u32 {
+        return 0;
+    }
+    s.outbox_read(cap as usize) as u32
+}
+
+/// Messages from the neighbours; returns `INBOX_*`.
+#[no_mangle]
+pub extern "C" fn dyne_inbox_write(ptr: u32, len: u32) -> i32 {
+    let s = state();
+    if ptr != core::ptr::addr_of!(s.scratch) as usize as u32 || len as usize > SCRATCH_CAP {
+        return INBOX_MALFORMED;
+    }
+    s.inbox_write(len as usize)
+}
+
+/// One step; `STEP_MISSING_GHOST` if a link's values had not arrived (their previous values were used).
+#[no_mangle]
+pub extern "C" fn dyne_step() -> i32 {
+    state().step()
+}
+
+/// Number of vertices this device runs.
+#[no_mangle]
+pub extern "C" fn dyne_len() -> u32 {
+    state().n_own as u32
+}
+
+/// The value of the `k`-th own vertex (in increasing vertex order).
+#[no_mangle]
+pub extern "C" fn dyne_get(k: u32) -> f64 {
+    let s = state();
+    if (k as usize) < s.n_own {
+        s.u[k as usize]
+    } else {
+        f64::NAN
+    }
+}
+
+/// Steps done.
+#[no_mangle]
+pub extern "C" fn dyne_steps_done() -> u64 {
+    state().step
+}
+
+/// Messages rejected (wrong link, step or count).
+#[no_mangle]
+pub extern "C" fn dyne_rejected() -> u64 {
+    state().rejected
+}
+
+#[cfg(target_arch = "wasm32")]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}

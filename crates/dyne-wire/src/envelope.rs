@@ -107,7 +107,7 @@ pub fn check_unit(payload: &[u8], iface: u32, step: u64) -> Result<usize, EnvErr
         }
         let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
         let start = pos + 4;
-        if len == 0 || start + len > payload.len() {
+        if len == 0 || len > payload.len() - start {
             return Err(EnvError::BadUnit(Some(WireError::Truncated)));
         }
         let (hdr, _, used) = decode(&payload[start..start + len]).map_err(|e| EnvError::BadUnit(Some(e)))?;

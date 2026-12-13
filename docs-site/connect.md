@@ -151,6 +151,8 @@ activation. What can be imported:
 | `Gemm` (`transA=0`; `transB` 0 or 1; `alpha`, `beta` folded into the weights) — what `nn.Linear` exports to | fully connected layer |
 | `MatMul` with a constant weight, optionally followed by `Add` of a constant bias | fully connected layer |
 | `Relu`, `Tanh`, `Sigmoid` directly after a fully connected layer | activation of that layer |
+| `Elu` with `alpha` 1 and `LeakyRelu` with `alpha` 0.01 (the PyTorch defaults) directly after a fully connected layer | activation of that layer |
+| `Clip` on the network's output, with constant `min` and `max` (either may be left out) | clip of the output, stored in the `.dynm` file |
 | `Sub`, `Add`, `Mul`, `Div` by constants on the input, before the first layer, in any number and order (for example `(x - mean) / std`) | folded into the first layer's weights and bias |
 | `Flatten` (`axis` 0, 1 or -1) and `Reshape` to a single row (`[n]`, `[1, n]`, `[1, -1]`, `[-1, n]`) | dropped (no effect on one row) |
 | `Identity`, `Constant` | pass-through, constant weights |
@@ -158,8 +160,8 @@ activation. What can be imported:
 
 What cannot be imported (the script names the operations and stops):
 
-- other activations: ELU, LeakyReLU, Softplus, GELU and others; `Clip` on the output
-  (adding ELU, LeakyReLU and `Clip` changes the `.dynm` format and is being proposed, issue #201);
+- other activations: Softplus, GELU and others; `Elu` or `LeakyRelu` with any other `alpha`; `Clip` anywhere but
+  on the output;
 - `Sub`, `Add`, `Mul`, `Div` anywhere after the first layer (residual connections), a constant divided by the input,
   or two activations in a row;
 - branches and joins, more than one input or output, a reshape to more than one row, convolution, recurrent layers,
@@ -173,3 +175,10 @@ original network within a relative error of `1e-12` (float64) or `1e-5` (float32
 tolerances are in `scripts/onnx_check.py`. CI checks this on Linux, macOS and Windows with a network laid out the
 way `torch.onnx.export` writes `nn.Sequential(Linear, ReLU, Linear, ReLU, Linear)`, size 67-48-48-8, in float64 and
 float32.
+
+ELU uses `expm1` from the solver's own math library, so its results are identical on every device and operating
+system (CI pins them on all three) but can differ in the last bit from PyTorch or onnxruntime. LeakyReLU uses the
+slope 0.01 as a 64-bit number, while ONNX stores it as a 32-bit number, so results on negative inputs differ from
+onnxruntime by about one part in 10<sup>8</sup>. The tolerances for both are in `scripts/onnx_check.py` (case H).
+Files with ELU, LeakyReLU or a clip need a solver built from this version or later; older solvers refuse them
+instead of computing something else.

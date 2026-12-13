@@ -18,6 +18,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history for the biot export check (scripts/biot-export.sh, issue #331)
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -29,6 +31,7 @@ jobs:
             crates/heat1d-pinn-actor
             crates/heat2d-actor
             crates/sdf2d-grid-actor
+            crates/split-actor
             crates/imu-fusion-actor
             crates/wave2d-actor
             crates/mlp-core
@@ -43,5 +46,6 @@ jobs:
       - run: bash scripts/ci-check.sh
         env:
           REQUIRE_NUMPY: "1"
+          REQUIRE_HISTORY: "1"
           REQUIRE_ONNX: "1"
           REQUIRE_MUJOCO: "1"

@@ -65,6 +65,14 @@
 //!   --scene PATH --h H … with the heat solver: the grid covers the scene's bounding rectangle with spacing H
 //!     (only the extent is used; walls, furniture and distance sensors are ignored by the heat solver)
 //!   --init-value T0 … every grid point starts at T0 (written with dyne_set after dyne_init2d)
+//!   --source x0,y0,vx,vy,amp,sigma,freq,on,off … a source term (issue #317; heat2d-actor and wave2d-actor): position
+//!     (x0, y0) moving at (vx, vy), strength amp, Gaussian width sigma (0 = one grid point), frequency freq (0 =
+//!     constant), active for steps on <= step < off. Repeatable; every node and the single-node run get the same list
+//!     in the same order (dyne_source_add after dyne_init2d), so the split run stays bit-exact
+//!   --field-every N --field-dir DIR … (issue #318; heat, waves and other single-field solvers) writes the split field
+//!     and the single-node field after every N-th step as DIR/split_stepNNNNN.npy and DIR/single_stepNNNNN.npy
+//!     (NumPy .npy, little-endian f64, shape (ny, nx), row j = grid row j). Each device's block is copied when that
+//!     device finishes the step, so the split file is the same step everywhere; points of a device that is away are NaN
 //!   --temp-sensors CSV … point readings (columns id, x, y, T). Each reading goes to the node owning its nearest
 //!     grid point; after every --obs-period K-th step (default 1) that node calls dyne_observe(k, T, gamma), i.e.
 //!     u_k ← u_k + gamma·(T − u_k) (nudging, gamma = --nudge-gamma, default 0.5, 0 < gamma ≤ 1). The single-node
@@ -74,6 +82,18 @@
 //!
 //! 形の変化への追従 (2026-11-11、docs/2026-11-11-dynamic-shape.md):
 //!   --decay λ --w-forget w --disagree τ --disagree-w w … 古い観測を忘れる仕組みの設定
+//!   --yaw-error ID:DEG,... … angle error of the simulated distance sensors (issue #153): the rays of those sensor ids
+//!     point DEG degrees off their scene yaw, while the shape solver is told the scene yaw (as with an uncalibrated servo)
+//!   --yaw-error-sigma-deg S … one angle error per device (a device = a distinct sensor position, whose pan positions
+//!     share it), drawn from N(0, S degrees) with --seed; ignored when --yaw-error is given. Without either option the
+//!     frames are unchanged
+//!   --calibrate-yaw FILE … angle calibration (issue #153, step 2): before the run, the devices look at the known target
+//!     FILE (a scene file whose room/box/poly/circle lines are the target; its sensor lines are ignored and the
+//!     --scene's sensors are used), with the same angle errors and noise; each device's offset is estimated from those
+//!     frames (scene::calibrate_yaw) and the shape solver is told yaw + estimate. Search +-10 deg
+//!   --calibrate-frames N … frames of the target for the calibration (default 20)
+//!   --calibrate-target-err-mm S … the target as measured by hand: every vertex of it is off by N(0, S mm) on each
+//!     axis (from --seed) in what the calibration is given, while the devices see the true target (issue #153)
 //!   --sweep-every n … 形の格子型アクターの距離の反復を n ステップに1回にする (既定 毎ステップ)
 //!   --decay-in-view … 減衰・忘却を視野の中 (そのステップに統合する光線が通る格子点) だけに効かせる
 //!   --decay-out λ … --decay-in-view のとき、視野の外の格子点を毎ステップ λ で減衰させる (既定 保つ)
@@ -181,6 +201,16 @@ struct Config {
     /// 統合の遅れ L (None = px + py − 1)
     delay: Option<u64>,
     noise_m: f64,
+    /// --yaw-error ID:DEG,... (issue #153): angle error of given sensor ids (the solver is not told)
+    yaw_error: Vec<(u32, f64)>,
+    /// --yaw-error-sigma-deg S (issue #153): one random angle error per device, N(0, S), from --seed
+    yaw_error_sigma_deg: Option<f64>,
+    /// --calibrate-yaw FILE (issue #153, step 2): known target for the angle calibration
+    calibrate_yaw: Option<String>,
+    /// --calibrate-frames N: frames of the target for the calibration
+    calibrate_frames: u64,
+    /// --calibrate-target-err-mm S (issue #153): tape-measure error of the calibration target
+    calibrate_target_err_mm: f64,
     range_def: u32,
     carve: bool,
     fov_deg: f64,
@@ -210,6 +240,9 @@ struct Config {
     perf_log: Option<String>,
     /// --snapshot-every N --snapshot-dir DIR: N ステップごとに単一ノード解の形の場 (phi, d, w, truth) を書く (#157)
     snapshot_every: u64,
+    /// --field-every N --field-dir DIR (issue #318): split and single-node fields every N steps, as .npy
+    field_every: u64,
+    field_dir: Option<String>,
     snapshot_dir: Option<String>,
     /// --cfg キー=値 (繰り返し可): 格子型以外のアクターへ dyne_init2d の前に dyne_cfg で渡す
     /// (波動方程式のアクターの初期条件・吸収境界など。2026-11-11、docs/2026-11-11-wave2d.md)
@@ -240,6 +273,8 @@ struct Config {
     obs_period: u64,
     /// --init-value T0: uniform initial value written with dyne_set after dyne_init2d
     init_value: Option<f64>,
+    /// --source (issue #317): source terms given to every node and to the single-node run
+    sources: Vec<[f64; 9]>,
 }
 
 fn parse_ms(s: &str) -> u64 {
@@ -285,6 +320,11 @@ fn parse_args() -> Config {
         w_max: 50.0,
         delay: None,
         noise_m: 0.01,
+        yaw_error: Vec::new(),
+        yaw_error_sigma_deg: None,
+        calibrate_yaw: None,
+        calibrate_frames: 20,
+        calibrate_target_err_mm: 0.0,
         range_def: sdf2d::RANGE_DEF_RADIAL,
         carve: false,
         fov_deg: 45.0,
@@ -303,6 +343,8 @@ fn parse_args() -> Config {
         growth_csv: None,
         perf_log: None,
         snapshot_every: 0,
+        field_every: 0,
+        field_dir: None,
         snapshot_dir: None,
         extra_cfg: Vec::new(),
         dump_node: None,
@@ -316,6 +358,7 @@ fn parse_args() -> Config {
         nudge_gamma: 0.5,
         obs_period: 1,
         init_value: None,
+        sources: Vec::new(),
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -398,6 +441,21 @@ fn parse_args() -> Config {
             "--w-max" => c.w_max = val.parse().unwrap(),
             "--delay" => c.delay = Some(val.parse().unwrap()),
             "--noise-m" => c.noise_m = val.parse().unwrap(),
+            "--yaw-error" => {
+                c.yaw_error = val
+                    .split(',')
+                    .map(|t| {
+                        let (id, deg) = t.split_once(':').expect("--yaw-error ID:DEG,...");
+                        (id.trim().parse().expect("--yaw-error: sensor id"), deg.trim().parse::<f64>().expect("--yaw-error: degrees").to_radians())
+                    })
+                    .collect()
+            }
+            "--yaw-error-sigma-deg" => c.yaw_error_sigma_deg = Some(val.parse().expect("--yaw-error-sigma-deg <degrees>")),
+            "--calibrate-yaw" => c.calibrate_yaw = Some(val),
+            "--calibrate-frames" => c.calibrate_frames = val.parse().expect("--calibrate-frames <count>"),
+            "--calibrate-target-err-mm" => {
+                c.calibrate_target_err_mm = val.parse().expect("--calibrate-target-err-mm <millimetres>")
+            }
             "--range-def" => {
                 c.range_def = match val.as_str() {
                     "radial" => sdf2d::RANGE_DEF_RADIAL,
@@ -427,6 +485,8 @@ fn parse_args() -> Config {
             "--growth-csv" => c.growth_csv = Some(val),
             "--perf-log" => c.perf_log = Some(val),
             "--snapshot-every" => c.snapshot_every = val.parse().unwrap(),
+            "--field-every" => c.field_every = val.parse().expect("--field-every <steps>"),
+            "--field-dir" => c.field_dir = Some(val),
             "--snapshot-dir" => c.snapshot_dir = Some(val),
             "--track-scale-m" => c.track_scale = Some(val.parse().unwrap()),
             "--dump-node" => c.dump_node = Some(val.parse().unwrap()),
@@ -443,6 +503,11 @@ fn parse_args() -> Config {
             "--nudge-gamma" => c.nudge_gamma = val.parse().expect("--nudge-gamma <gamma>"),
             "--obs-period" => c.obs_period = val.parse().expect("--obs-period <steps>"),
             "--init-value" => c.init_value = Some(val.parse().expect("--init-value <value>")),
+            "--source" => {
+                let v: Vec<f64> = val.split(',').map(|t| t.trim().parse().expect("--source x0,y0,vx,vy,amp,sigma,freq,on,off")).collect();
+                assert_eq!(v.len(), 9, "--source takes 9 values: x0,y0,vx,vy,amp,sigma,freq,on,off");
+                c.sources.push(v.try_into().unwrap());
+            }
             "--cfg" => {
                 let (k, v) = val.split_once('=').expect("--cfg キー=値");
                 c.extra_cfg.push((k.parse().unwrap(), v.parse().unwrap()));
@@ -495,6 +560,8 @@ struct Actor2d {
     observe: Option<wasmi::TypedFunc<(u32, f64, f64), f64>>,
     /// dyne_set_step(step) -> i32 (issue #142; a rejoining device starts at its neighbours' step)
     set_step: Option<wasmi::TypedFunc<u64, i32>>,
+    /// dyne_source_add(x0, y0, vx, vy, amp, sigma, freq, on, off) -> index (issue #317)
+    source_add: Option<wasmi::TypedFunc<(f64, f64, f64, f64, f64, f64, f64, u64, u64), i32>>,
     /// dyne_cfg の呼び出しの控え (--replay-record の actor_setup 用)
     cfg_trace: Vec<(u32, f64)>,
     buf: u32,
@@ -567,6 +634,7 @@ impl Actor2d {
             set: opt!("dyne_set", (u32, f64), ()),
             observe: opt!("dyne_observe", (u32, f64, f64), f64),
             set_step: opt!("dyne_set_step", u64, i32),
+            source_add: opt!("dyne_source_add", (f64, f64, f64, f64, f64, f64, f64, u64, u64), i32),
             cfg_trace: Vec::new(),
             memory,
             store,
@@ -936,6 +1004,15 @@ fn setup_faces_init(a: &mut Actor2d, b: &Block, cfg: &Config, g: &GridGeom) {
             f.call(&mut a.store, (k, v)).unwrap();
         }
     }
+    if !cfg.sources.is_empty() {
+        // Source terms (issue #317): the same list in the same order on every node and on the single-node run
+        assert!(a.log.is_none(), "--source is not recorded by --dump-node");
+        let f = a.source_add.expect("--source needs an actor with dyne_source_add (heat2d-actor, wave2d-actor)");
+        for v in &cfg.sources {
+            let rc = f.call(&mut a.store, (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] as u64, v[8] as u64)).unwrap();
+            assert!(rc >= 0, "dyne_source_add rejected {v:?} (rc={rc})");
+        }
+    }
 }
 
 /// A temperature reading at a point (issue #96): one row of --temp-sensors
@@ -1111,6 +1188,8 @@ struct Sim {
     perf: Option<String>,
     /// Last innovation y - u (before nudging) of each reading
     innov: Vec<f64>,
+    /// --field-every (issue #318): the split field at each written step, assembled as the devices finish that step
+    field_split: std::collections::BTreeMap<u64, Vec<f64>>,
     /// For --rejoin (issue #142): what a new device is built from
     rejoin_ctx: Option<(wasmi::Engine, wasmi::Module, GridGeom)>,
     /// Leave/rejoin schedule (issue #142) and whether it is used
@@ -1346,6 +1425,17 @@ impl Sim {
                 let d = f.call(&mut n.actor.store, (k, self.temp[si].value, self.cfg.nudge_gamma)).unwrap();
                 self.innov[si] = d;
             }
+        }
+        // Split field every N steps (issue #318): this device's block, after its step and its nudging
+        if self.cfg.field_every > 0 && (n.cur_step + 1) % self.cfg.field_every == 0 {
+            let (nx, ny) = (self.cfg.nx, self.cfg.ny);
+            let b = n.block.clone();
+            let mut f = Fields { phi: Vec::new(), d: Vec::new(), w: Vec::new() };
+            f.phi = std::mem::take(self.field_split.entry(n.cur_step + 1).or_insert_with(|| vec![f64::NAN; nx * ny]));
+            f.d = vec![0.0; nx * ny];
+            f.w = vec![0.0; nx * ny];
+            read_block(&mut n.actor, &b, nx, &mut f);
+            self.field_split.insert(n.cur_step + 1, f.phi);
         }
         n.phase = Phase::Computing;
         if self.replay.is_some() || self.rec.is_some() {
@@ -1727,6 +1817,30 @@ struct Fields {
     phi: Vec<f64>,
     d: Vec<f64>,
     w: Vec<f64>,
+}
+
+/// DIR/<kind>_stepNNNNN.npy for --field-every (issue #318)
+fn field_path(cfg: &Config, kind: &str, step: u64) -> std::path::PathBuf {
+    std::path::Path::new(cfg.field_dir.as_ref().expect("--field-dir")).join(format!("{kind}_step{step:05}.npy"))
+}
+
+/// Writes a NumPy .npy file (format 1.0): little-endian f64, C order, shape (rows, cols) (issue #318)
+fn write_npy(path: &std::path::Path, data: &[f64], rows: usize, cols: usize) {
+    assert_eq!(data.len(), rows * cols);
+    let mut header = format!("{{'descr': '<f8', 'fortran_order': False, 'shape': ({rows}, {cols}), }}");
+    // magic (6) + version (2) + header length (2) + header, padded with spaces and ended by \n to a multiple of 64
+    let unpadded = 10 + header.len() + 1;
+    header.push_str(&" ".repeat((64 - unpadded % 64) % 64));
+    header.push('\n');
+    let mut out = Vec::with_capacity(10 + header.len() + 8 * data.len());
+    out.extend_from_slice(b"\x93NUMPY");
+    out.extend_from_slice(&[1, 0]);
+    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    for v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, out).expect("--field-dir: write");
 }
 
 fn read_block(a: &mut Actor2d, b: &Block, nx: usize, f: &mut Fields) {
@@ -2169,7 +2283,7 @@ fn main() {
     drop(probe);
 
     // 格子の幾何と、格子型アクターなら場面・測距フレーム
-    let (geom, scene, shape_cfg) = if is_shape {
+    let (geom, mut scene, shape_cfg) = if is_shape {
         let path = cfg.scene.clone().expect("格子型アクターには --scene が必要");
         let sc = Scene::parse(&std::fs::read_to_string(&path).expect("場面ファイルの読み込み"));
         let (x0, y0, x1, y1) = sc.bounds();
@@ -2237,6 +2351,7 @@ fn main() {
     let mut node_sensors: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     let mut frames = Vec::new();
     let mut sensor_ids = Vec::new();
+    let mut calibration: Vec<(u32, f64)> = Vec::new();
     if let Some(sc) = &scene {
         for (si, s) in sc.sensors.iter().enumerate() {
             let gi = ((s.x - geom.x0) / geom.h + 0.5).floor() as i64;
@@ -2251,8 +2366,63 @@ fn main() {
             max_range: cfg.max_range,
             noise_m: cfg.noise_m,
             range_def: cfg.range_def,
+            yaw_err: if !cfg.yaw_error.is_empty() {
+                cfg.yaw_error.clone()
+            } else if let Some(sd) = cfg.yaw_error_sigma_deg {
+                scene::yaw_errors_per_device(sc, sd.to_radians(), cfg.seed)
+            } else {
+                Vec::new()
+            },
         };
+        if !model.yaw_err.is_empty() {
+            let mut errs: Vec<f64> = model.yaw_err.iter().map(|e| e.1.to_degrees()).collect();
+            errs.dedup();
+            let rms = (errs.iter().map(|e| e * e).sum::<f64>() / errs.len() as f64).sqrt();
+            println!(
+                "yaw error (issue #153): {} sensors, {} distinct errors, rms {:.3} deg, max |e| {:.3} deg",
+                model.yaw_err.len(),
+                errs.len(),
+                rms,
+                errs.iter().fold(0.0f64, |m, e| m.max(e.abs()))
+            );
+        }
         frames = scene::make_frames(sc, &model, cfg.steps, cfg.seed);
+        if let Some(path) = &cfg.calibrate_yaw {
+            // The known target, seen from the scene's devices with the same angle errors; its own random streams
+            let mut target = Scene::parse(&std::fs::read_to_string(path).expect("--calibrate-yaw: target file"));
+            target.sensors = sc.sensors.clone();
+            assert!(cfg.calibrate_frames >= 1, "--calibrate-frames must be at least 1");
+            let cal_frames = scene::make_frames(&target, &model, cfg.calibrate_frames, derive_seed(cfg.seed, 0xCA11B));
+            let told = SensorModel { yaw_err: Vec::new(), ..model.clone() };
+            // What the calibration is told about the target: exact, or as measured by hand (the frames saw the true one)
+            let believed = if cfg.calibrate_target_err_mm > 0.0 {
+                let b = scene::believed_target(&target, cfg.calibrate_target_err_mm / 1000.0, cfg.seed);
+                println!("calibration target (issue #153): vertices off by N(0, {} mm) on each axis", cfg.calibrate_target_err_mm);
+                b
+            } else {
+                target.clone()
+            };
+            calibration = scene::calibrate_yaw(&believed, &told, &cal_frames, 10f64.to_radians(), 0.1f64.to_radians());
+            let resid: Vec<f64> = calibration
+                .iter()
+                .map(|&(id, est)| (model.yaw_error(id).unwrap_or(0.0) - est).to_degrees())
+                .collect();
+            let rms = (resid.iter().map(|e| e * e).sum::<f64>() / resid.len() as f64).sqrt();
+            println!(
+                "yaw calibration (issue #153): {} sensors from {} frames of the target, residual error rms {:.3} deg, max |e| {:.3} deg",
+                calibration.len(),
+                cfg.calibrate_frames,
+                rms,
+                resid.iter().fold(0.0f64, |m, e| m.max(e.abs()))
+            );
+        }
+    }
+    // The solver is told the calibrated angles (the frames above keep the true, uncorrected rays)
+    if let Some(sc) = scene.as_mut() {
+        for (s, &(id, est)) in sc.sensors.iter_mut().zip(&calibration) {
+            debug_assert_eq!(s.id, id);
+            s.yaw += est;
+        }
     }
 
     // 実機の入力の再生 (--replay) と記録 (--replay-record)
@@ -2336,6 +2506,7 @@ fn main() {
         rcheck_bad: 0,
         last_progress_us: 0,
         innov: vec![f64::NAN; temp.len()],
+        field_split: std::collections::BTreeMap::new(),
         temp: temp.clone(),
         perf: cfg.perf_log.as_ref().map(|_| String::new()),
         rejoin_ctx: if cfg.rejoins.is_empty() && cfg.returns.is_empty() { None } else { Some((engine.clone(), module.clone(), geom)) },
@@ -2377,6 +2548,14 @@ fn main() {
         }
         let b = n.block.clone();
         read_block(&mut n.actor, &b, cfg.nx, &mut split_f);
+    }
+    if cfg.field_every > 0 || cfg.field_dir.is_some() {
+        assert!(cfg.field_every >= 1 && cfg.field_dir.is_some(), "--field-every N and --field-dir DIR go together");
+        assert!(!is_shape, "--field-every is for single-field solvers (heat, waves); the shape solver has --snapshot-every");
+        std::fs::create_dir_all(cfg.field_dir.as_ref().unwrap()).expect("--field-dir: create");
+        for (step, phi) in &sim.field_split {
+            write_npy(&field_path(&cfg, "split", *step), phi, cfg.ny, cfg.nx);
+        }
     }
     if let Some(dn) = cfg.dump_node {
         let path = cfg.dump_file.clone().expect("--dump-node には --dump-file が必要");
@@ -2463,6 +2642,11 @@ fn main() {
                 for t in &temp {
                     f.call(&mut single.store, ((t.gj * cfg.nx + t.gi) as u32, t.value, cfg.nudge_gamma)).unwrap();
                 }
+            }
+            if cfg.field_every > 0 && (s + 1) % cfg.field_every == 0 {
+                let mut ff = blank();
+                read_block(&mut single, &whole, cfg.nx, &mut ff);
+                write_npy(&field_path(&cfg, "single", s + 1), &ff.phi, cfg.ny, cfg.nx);
             }
             if cfg.track_csv.is_some() && (s + 1) % cfg.track_every == 0 {
                 let mut tf = blank();

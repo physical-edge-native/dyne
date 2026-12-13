@@ -60,7 +60,10 @@ int dyne_v2_peek(const uint8_t *raw, size_t len, uint8_t *kind, uint32_t *src, u
         if (rest < 8) return DYNE_ENV_E_UNIT;
         uint32_t count = get32(p), per_point = get32(p + 4);
         if (per_point == 0) return DYNE_ENV_E_UNIT;
-        plen = 8 + 8ull * count * per_point;
+        /* count * per_point fits in 64 bits, but 8 times it may not: compare before scaling */
+        uint64_t n = (uint64_t)count * per_point;
+        if (n > (rest - 8) / 8) return DYNE_ENV_E_UNIT;
+        plen = 8 + 8 * n;
         break;
     }
     case DYNE_V2_KIND_RANGE_FRAME: {

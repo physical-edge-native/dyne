@@ -31,7 +31,7 @@ The outputs go to `demo_out/tutorial/`.
 | 1 | A dummy room, devices, sensors and dummy readings | nothing (files in the repository) |
 | 2 | Dyne computes the shape and the temperature on 32 simulated devices | Rust |
 | 3 | Export: USD with colliders, a 3D dashboard, an OpenFOAM case, a MuJoCo model | Rust; Python for USD and the dashboard |
-| 4 (optional) | Run the case with OpenFOAM; drive a Go2 robot in the room in Isaac Lab | OpenFOAM; an NVIDIA GPU and Isaac Lab |
+| 4 (optional) | Run the case with OpenFOAM; walk a Go2 robot in the room in Isaac Sim, with Isaac Lab's pretrained policy | OpenFOAM; an NVIDIA GPU, Isaac Sim and Isaac Lab |
 
 ## What is real and what is dummy
 
@@ -251,13 +251,25 @@ room's state up to date on the devices, and a detailed tool continues from
 that state. One hour of diffusion in still air is not a forecast of the real
 room; there is no heater, window or air flow in this case.
 
-### Isaac Lab with a Go2 robot
+### Isaac Sim with a Go2 robot
 
-The USD of step 3 can be loaded into Isaac Lab as a static room. The script
+The USD of step 3 can be loaded into Isaac Sim as a static room. The script
 `scripts/isaaclab_go2_room.py` (GitHub pull request #95) places a Unitree Go2
-in the room and walks it between points. It needs an NVIDIA GPU and Isaac Lab;
-it has not been run on such a machine yet. Its check without Isaac works on
-any PC:
+in the room and walks it between points, in Isaac Sim, with Isaac Lab's
+pretrained locomotion policy (inference only). It needs an NVIDIA GPU, Isaac
+Sim and Isaac Lab.
+
+What has been run: on 2026-11-21 the script walked a Go2 in the USD of a real
+room computed by six ESP32 devices, in Isaac Sim 5.1 with Isaac Lab's
+pretrained policy (see [Status and limits](../../docs-site/status.md)). The
+robot reached the first of four goals and then stopped, because the
+pretrained policy cannot turn in place.
+
+What has not been run: the script with Isaac on this tutorial's dummy room,
+and any training of a policy inside the room
+([#119](https://github.com/physical-edge-native/dyne/issues/119)).
+
+The script's check without Isaac works on any PC:
 
 ```
 python scripts/isaaclab_go2_room.py --usd demo_out/tutorial/room.usda --check-only
