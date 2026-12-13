@@ -346,3 +346,80 @@ fn plans_fit_the_firmwares_limits() {
         }
     }
 }
+
+/// The boards' configurations from `dyne_split::board` (what `dyne-split-plan` writes), read field by field as
+/// node-esp32 reads them (field2d.cfg, field2d.faces, ifaces), drive the .wasm devices; every device ends with the
+/// CRC-32 the tool says the board must report.
+#[test]
+fn board_configurations_give_the_expected_checksums() {
+    use dyne_split::board::{board_configs, crc32, HeatGrid};
+    let heat = HeatGrid { nx: NX, ny: NY, r: R, hot: HOT, t_hot: T_HOT, t_cold: T_COLD };
+    let p = heat.problem();
+    let steps = 200;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/split_actor.wasm");
+    let bytes = std::fs::read(path).expect("build split-actor for wasm32 first");
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, &bytes[..]).unwrap();
+    let cases: Vec<(&str, Split)> = vec![
+        ("rectangles 3x3", rectangles([NX, NY], [3, 3])),
+        ("greedy, speeds 3:1:1:2", greedy(&p, &devices(&[3.0, 1.0, 1.0, 2.0]), GreedyOptions::default())),
+    ];
+    for (name, s) in cases {
+        let nd = s.device.iter().max().unwrap() + 1;
+        let peers: Vec<String> = (0..nd).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let boards = board_configs(&heat, &s, steps, &peers, 7).unwrap();
+        let mut devs = Vec::new();
+        let mut ends: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for b in &boards {
+            let j: serde_json::Value = serde_json::from_str(&b.json).unwrap();
+            assert_eq!(j["node"]["idx"], b.idx);
+            let mut store = wasmi::Store::new(&engine, ());
+            let linker: wasmi::Linker<()> = wasmi::Linker::new(&engine);
+            let f = linker.instantiate(&mut store, &module).unwrap().start(&mut store).unwrap();
+            let mem = f.get_memory(&store, "memory").unwrap();
+            let mut w = Wasm { store, mem, buf: 0, f };
+            for kv in j["field2d"]["cfg"].as_array().unwrap() {
+                let (k, v) = (kv[0].as_u64().unwrap() as u32, kv[1].as_f64().unwrap());
+                w.call::<(u32, f64), ()>("dyne_cfg", (k, v));
+            }
+            let faces = j["field2d"]["faces"].as_array().unwrap();
+            for (face, fc) in faces.iter().enumerate() {
+                if fc["key"] == "interface" {
+                    let id = fc["iface"].as_u64().unwrap();
+                    w.call::<(u32, u32, u64), ()>("dyne_set_face", (face as u32, BC_INTERFACE, id));
+                    ends.entry(id as u32).or_default().push(b.idx);
+                }
+            }
+            // every interface face has an ifaces entry with the neighbour's address, as the firmware checks
+            let ifaces = j["ifaces"].as_array().unwrap();
+            assert_eq!(ifaces.len(), faces.iter().filter(|f| f["key"] == "interface").count());
+            for (e, (id, nb)) in ifaces.iter().zip(&b.links) {
+                assert_eq!(e["id"].as_u64().unwrap() as u32, *id);
+                assert_eq!(e["peer"].as_str().unwrap(), peers[*nb]);
+            }
+            assert_eq!(w.call::<(u32, u32, u32, u32, f64, f64, f64), i32>("dyne_init2d", (1, 1, 0, 0, 1.0, 1.0, 1.0)), 0);
+            w.buf = w.call::<(), u32>("dyne_msg_buf", ());
+            devs.push(w);
+        }
+        for _ in 0..steps {
+            let mut mail: Vec<Vec<Vec<u8>>> = vec![Vec::new(); nd];
+            for d in 0..nd {
+                for (id, msg) in devs[d].outbox() {
+                    let to = *ends[&id].iter().find(|&&e| e != d).unwrap();
+                    mail[to].push(msg);
+                }
+            }
+            for to in 0..nd {
+                for m in &mail[to] {
+                    assert_eq!(devs[to].inbox(m), INBOX_OK);
+                }
+                assert_eq!(devs[to].call::<(), i32>("dyne_step", ()), STEP_OK);
+            }
+        }
+        for (d, b) in boards.iter().enumerate() {
+            let n = devs[d].call::<(), u32>("dyne_len", ());
+            let vals: Vec<f64> = (0..n).map(|k| devs[d].call::<u32, f64>("dyne_get", k)).collect();
+            assert_eq!(crc32(&vals), b.expected_crc32, "{name}, device {d}");
+        }
+    }
+}

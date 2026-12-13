@@ -22,6 +22,8 @@ dyne-wire = { path = "../dyne-wire" }
 wasmi = "0.47"
 # The common form of splitting: plans, partitioners and the reference executor (exec::run)
 dyne-split = { path = "../dyne-split" }
+# Reads the boards' JSON configurations (dyne_split::board) the way node-esp32 does
+serde_json = "1"
 
 [profile.release]
 panic = "abort"

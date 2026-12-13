@@ -34,6 +34,8 @@ extern crate std;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(feature = "std")]
+pub mod board;
 pub mod build;
 pub mod exec;
 pub mod partition;

@@ -36,50 +36,7 @@
 use dyne_wire as wire;
 use dyne_wire::abi::field2d::*;
 
-/// Configuration key: the model ([`MODEL_HEAT_GRID`]).
-pub const CFG_MODEL: u32 = 0;
-/// Configuration key: global grid width.
-pub const CFG_NX: u32 = 1;
-/// Configuration key: global grid height.
-pub const CFG_NY: u32 = 2;
-/// Configuration key: `r = α·dt/h²` of the heat update.
-pub const CFG_R: u32 = 3;
-/// Configuration key: first column of the hot box.
-pub const CFG_HOT_I0: u32 = 4;
-/// Configuration key: end column (exclusive) of the hot box.
-pub const CFG_HOT_I1: u32 = 5;
-/// Configuration key: first row of the hot box.
-pub const CFG_HOT_J0: u32 = 6;
-/// Configuration key: end row (exclusive) of the hot box.
-pub const CFG_HOT_J1: u32 = 7;
-/// Configuration key: initial value inside the hot box.
-pub const CFG_T_HOT: u32 = 8;
-/// Configuration key: initial value elsewhere.
-pub const CFG_T_COLD: u32 = 9;
-/// Configuration key: append a vertex this device runs.
-pub const CFG_OWN: u32 = 100;
-/// Configuration key base: `CFG_SEND + face` appends a vertex sent over that face's link.
-pub const CFG_SEND: u32 = 110;
-/// Configuration key base: `CFG_RECV + face` appends a vertex received over that face's link.
-pub const CFG_RECV: u32 = 120;
-/// Configuration key: append a run of own vertices; value `length · 2^24 + first`.
-pub const CFG_OWN_RUN: u32 = 101;
-/// Configuration key base: `CFG_SEND_RUN + face` appends a run of sent vertices (`length · 2^24 + first`).
-pub const CFG_SEND_RUN: u32 = 130;
-/// Configuration key base: `CFG_RECV_RUN + face` appends a run of received vertices (`length · 2^24 + first`).
-pub const CFG_RECV_RUN: u32 = 140;
-/// Run encoding: `value = length · RUN_SCALE + first`.
-pub const RUN_SCALE: u32 = 1 << 24;
-
-/// Configuration key: empty the vertex lists.
-pub const CFG_CLEAR: u32 = 199;
-
-/// The explicit heat equation on a grid (the only model so far).
-pub const MODEL_HEAT_GRID: u32 = 1;
-
-/// `dyne_init2d` result: the plan is malformed (lists not increasing, too long, a vertex outside the grid, a
-/// received vertex that is also owned, or a link list on a face that is not an interface).
-pub const INIT_BAD_PLAN: i32 = -3;
+pub use dyne_wire::abi::split::*;
 
 /// Most vertices one device runs.
 pub const OWN_MAX: usize = 2048;
