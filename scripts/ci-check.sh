@@ -173,12 +173,36 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  36. angle errors of the simulated distance sensors (dyne-sim2d --yaw-error-sigma-deg, scripts/yaw_error_sweep.py --check,
+#      issue #153): on the measured 2026-11-21 room (seed 1, 300 steps) the error without angle errors equals pinned values,
+#      and a 3-degree sigma raises it; with the angle calibration (--calibrate-yaw, step 2 of the issue) the 3-degree case
+#      comes back to pinned values within 0.2 mm of the baseline's mean, with a residual angle error below 0.05 deg.
+#      The unit tests run in step 1.
+#  37. device placement planner (dyne-place, issue #200, step 1): on the measured 2026-11-21 room and the tutorial
+#      room the planned coverage for 2, 4 and 6 devices equals pinned lines, and the shape computation on the planned
+#      4-device scene of the measured room covers the pinned share of the surfaces (the planner's ray model against
+#      the simulator's own score). Step 36 is in pull request #273.
+#  38. the vibration solver (crates/vib-actor, issue #202): builds the WebAssembly file, then its tests compare every
+#      window's band energies, peak and onset with vib-core called directly, and the WebAssembly build with the
+#      native one, bit for bit (through wasmi). Nine devices on a 3 x 3 grid exchange through their mailboxes: three taps
+#      are each located by exactly one device within 0.25 m, equal to vib-core's fit, and nine WebAssembly devices
+#      give the same bits as nine native ones. The simulated floor of step 35 also drives the nine devices: its 10
+#      taps are each located within 0.25 m, and WebAssembly equals native. Steps 36 and 37 are in pull requests #273 and #275.
 #  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
 #      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
 #      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD. Needs the full history
 #      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
+#  41. PPS recorder (pps-recorder/, issue #291), the parts that need no hardware: the host test of its core (32 to
+#      64-bit unwrapping, the offset between the two capture timers, ticks to ns), a host syntax check of its
+#      firmware with stub headers, and scripts/pps_analyze.py --selftest (logic-analyzer VCD and CSV, one recorder,
+#      and three recorders merged on a shared reference device; issue #154).
+#  43. the learned solver's device build (heat1d-pinn-actor --features small, issue #203): its linear memory is one
+#      64 KB page, and at its defaults (1 training iteration, width 8) its fields equal the full build's told the same
+#      settings (--pinn iters=1,width=8), bit for bit, on the mixed chain (classical, learned, learned, classical) and on
+#      four learned devices (dyne-sim --field-csv). Steps 36-39 are in pull requests #273, #275, #277 and
+#      #280.
 #  42. instruction mix of a solver (bench-c5/tools/recfuel --mix, issue #295): unit tests that the walrus rewrite counts
 #      every executed instruction once, by kind, and leaves the result unchanged. Steps 36-41 are in pull requests.
 #
@@ -1036,6 +1060,51 @@ else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
 fi
 
+echo "== [36] room shape with angle errors of the distance sensors (issue #153) =="
+if [ -n "$PY" ]; then
+  if "$PY" scripts/yaw_error_sweep.py --check > target/ci-yaw-error.log 2>&1; then
+    echo "yaw-error        PASS ($(head -n 1 target/ci-yaw-error.log))"
+  else
+    cat target/ci-yaw-error.log; echo "yaw-error        FAIL"; fail=1
+  fi
+else
+  echo "yaw-error        SKIP (no Python)"
+fi
+
+echo "== [37] device placement planner (issue #200) =="
+PLACE="target/release/dyne-place$EXE"
+PD="target/ci-place"; rm -rf "$PD"; mkdir -p "$PD"
+place_ok=1
+p1=$("$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') \
+  || place_ok=0
+p2=$("$PLACE" --scene crates/dyne-sim2d/scenes/room6.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') || place_ok=0
+want1='place: 2 devices, coverage 99.3% (135 / 136), seen twice 28.7%, reachable 100.0% (136 / 136)
+place: 4 devices, coverage 100.0% (136 / 136), seen twice 99.3%, reachable 100.0% (136 / 136)
+place: 6 devices, coverage 100.0% (136 / 136), seen twice 100.0%, reachable 100.0% (136 / 136)'
+want2='place: 2 devices, coverage 52.4% (129 / 246), seen twice 0.0%, reachable 58.5% (144 / 246)
+place: 4 devices, coverage 58.5% (144 / 246), seen twice 45.1%, reachable 58.5% (144 / 246)
+place: 6 devices, coverage 58.5% (144 / 246), seen twice 57.7%, reachable 58.5% (144 / 246)'
+[ "$p1" = "$want1" ] || { echo "$p1"; place_ok=0; }
+[ "$p2" = "$want2" ] || { echo "$p2"; place_ok=0; }
+# the shape run on the 4-device plan (--out-scene writes the plan of the largest N given)
+"$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 4 --out-scene "$PD/room1120_4.txt" > /dev/null || place_ok=0
+cov=$("$SIM2" --wasm "$WS" --scene "$PD/room1120_4.txt" --px 1 --py 1 --h 0.1 --steps 300 --seed 1 --quiet \
+      | grep -E '^shape: coverage') || place_ok=0
+[ "$cov" = "shape: coverage 98.5% (134 / 136 surface samples at h)" ] || { echo "$cov"; place_ok=0; }
+if [ "$place_ok" -eq 1 ]; then
+  echo "place            PASS (planned 2/4/6 devices on two rooms; 4-device plan covers 98.5% in the shape run)"
+else
+  echo "place            FAIL"; fail=1
+fi
+
+echo "== [38] vibration solver: own windows, exchange and fit (crates/vib-actor, issue #202) =="
+if (cd crates/vib-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-vib-actor.log 2>&1 \
+    && cargo test --release --quiet >> ../../target/ci-vib-actor.log 2>&1); then
+  echo "vib-actor        PASS ($(grep -o '[0-9]* passed' target/ci-vib-actor.log | awk '{s+=$1} END {print s}') tests; wasm equals native and vib-core; 3 x 3 grid locates taps, also the 10 taps of the simulated floor)"
+else
+  cat target/ci-vib-actor.log; echo "vib-actor        FAIL"; fail=1
+fi
+
 echo "== [39] slide-size figures from published records (issue #204) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
   rm -rf target/ci-report
@@ -1070,6 +1139,68 @@ elif [ "${REQUIRE_HISTORY:-0}" = "1" ]; then
   echo "biot-export      FAIL (needs the full history and git subtree)"; fail=1
 else
   echo "biot-export      SKIP (shallow clone or no git subtree)"
+fi
+
+echo "== [41] PPS recorder: core host test, firmware syntax check, pps_analyze self-test (issues #154, #291) =="
+PCC=""
+for c in ${CC:-} cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then PCC="$c"; break; fi; done
+if [ -n "$PCC" ]; then
+  mkdir -p target/ci-pps
+  if "$PCC" -std=c11 -Wall -Wextra -O2 -Ipps-recorder/main pps-recorder/host_test/pps_core_test.c \
+      pps-recorder/main/pps_core.c -o "target/ci-pps/pps_core_test${EXE}" > target/ci-pps/build.log 2>&1 \
+      && [ "$("target/ci-pps/pps_core_test${EXE}" | tail -n 1)" = "PASS" ]; then
+    echo "pps-core         PASS"
+  else
+    cat target/ci-pps/build.log; "target/ci-pps/pps_core_test${EXE}" || true; echo "pps-core         FAIL"; fail=1
+  fi
+  if [ -n "$EXE" ]; then
+    echo "pps-fw-compile   SKIP (Windows: checked on Linux and macOS)"
+  elif "$PCC" -std=gnu11 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter -Iscripts/fw-stubs \
+      -Ipps-recorder/main pps-recorder/main/main.c > target/ci-pps/fw.log 2>&1; then
+    echo "pps-fw-compile   PASS ($PCC; pps-recorder main.c with stub headers)"
+  else
+    cat target/ci-pps/fw.log; echo "pps-fw-compile   FAIL"; fail=1
+  fi
+else
+  echo "pps-core         SKIP (no C compiler)"
+fi
+if [ -n "$PY" ]; then
+  if "$PY" scripts/pps_analyze.py --selftest > target/ci-pps-analyze.log 2>&1; then
+    echo "pps-analyze      PASS (VCD, CSV, one recorder, three recorders merged)"
+  else
+    cat target/ci-pps-analyze.log; echo "pps-analyze      FAIL"; fail=1
+  fi
+else
+  echo "pps-analyze      SKIP (no Python)"
+fi
+
+echo "== [43] learned solver, device build: one memory page, same bits as the full build (issue #203) =="
+(cd crates/heat1d-pinn-actor && cargo build --release --quiet --target wasm32-unknown-unknown \
+  && RUSTFLAGS="-C link-arg=-zstack-size=8192" cargo build --release --quiet --target wasm32-unknown-unknown \
+     --features small --target-dir target-small)
+WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+WPS="crates/heat1d-pinn-actor/target-small/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+PD="target/ci-pinn-small"; rm -rf "$PD"; mkdir -p "$PD"
+pinn_ok=1
+if [ -n "$PY" ]; then
+  pages=$("$PY" scripts/wasm_memory_pages.py "$WPS") || pinn_ok=0
+  [ "$pages" = "1" ] || { echo "device build needs $pages pages"; pinn_ok=0; }
+fi
+# the device build defaults to 1 training iteration and width 8; the full build is told the same with --pinn,
+# the device build runs at its defaults (as on the devices, whose 1D path does not call dyne_cfg)
+for v in full small; do
+  if [ "$v" = full ]; then WP="$WPF"; PC="--pinn iters=1,width=8"; else WP="$WPS"; PC=""; fi
+  "$SIM1" --wasm "$W1" --wasm-node "1=$WP" --wasm-node "2=$WP" $PC --nodes 4 --points 65 --steps 40 --dt 1e-05 \
+    --alpha 1.0 --ram-cap-kb 100000 --quiet --field-csv "$PD/mixed_$v.csv" --field-every 1 > /dev/null || pinn_ok=0
+  "$SIM1" --wasm "$WP" $PC --nodes 4 --points 65 --steps 40 --dt 1e-05 --alpha 1.0 \
+    --ram-cap-kb 100000 --quiet --field-csv "$PD/learned_$v.csv" --field-every 1 > /dev/null || pinn_ok=0
+done
+cmp -s "$PD/mixed_full.csv" "$PD/mixed_small.csv" || { echo "mixed chain: device build differs"; pinn_ok=0; }
+cmp -s "$PD/learned_full.csv" "$PD/learned_small.csv" || { echo "learned chain: device build differs"; pinn_ok=0; }
+if [ "$pinn_ok" -eq 1 ]; then
+  echo "pinn-small       PASS (1 page; at iters=1, width=8 the mixed and learned chains equal the full build bit for bit)"
+else
+  echo "pinn-small       FAIL"; fail=1
 fi
 
 echo "== [42] instruction mix of a solver: recfuel --mix unit tests (issue #295) =="
