@@ -367,6 +367,28 @@ pub fn yaw_errors_per_device(sc: &Scene, sigma_rad: f64, seed: u64) -> Vec<(u32,
     out
 }
 
+/// The target as measured by hand (issue #153): every vertex of the room and the boxes, and every circle's centre,
+/// moved by an independent N(0, sigma_m) error on each axis, from `seed`. The devices see the true target; the
+/// calibration is given this one, so a tape-measure error biases the estimated offsets.
+pub fn believed_target(target: &Scene, sigma_m: f64, seed: u64) -> Scene {
+    let mut r = Rng::new(derive_seed(seed, 0xCA11C));
+    let mut n01 = move || {
+        let u1 = r.uniform().max(1e-300);
+        let u2 = r.uniform();
+        libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(2.0 * std::f64::consts::PI * u2)
+    };
+    let mut b = target.clone();
+    for v in b.room.iter_mut().chain(b.polys.iter_mut().flatten()) {
+        v.0 += sigma_m * n01();
+        v.1 += sigma_m * n01();
+    }
+    for c in b.circles.iter_mut() {
+        c.0 += sigma_m * n01();
+        c.1 += sigma_m * n01();
+    }
+    b
+}
+
 /// Angle calibration (issue #153, step 2): estimate each device's angle offset from frames of a known target.
 ///
 /// `target` is the known geometry (walls and boxes measured by hand); its sensors are the devices' nominal poses.
@@ -565,6 +587,30 @@ mod tests {
         }
         // the two pan positions of one device share one estimate
         assert_eq!(est[0].1, est[1].1);
+    }
+
+    /// Issue #153: a target measured by hand. Zero error gives the target itself, the error is deterministic, and a
+    /// 10 mm error leaves the estimated offsets within 0.3 degrees on this small room (a bias, not a failure).
+    #[test]
+    fn believed_target_is_deterministic_and_bounded() {
+        use super::*;
+        let sc = Scene::parse(
+            "room 0 0 4 2.6\nbox 1.5 1.0 2.0 1.4\ncircle 3.2 0.6 0.1\nsensor 0 0.7 0.35 22.5\nsensor 2 2.0 0.35 112.5\nsensor 3 3.0 2.2 -60\n",
+        );
+        let same = believed_target(&sc, 0.0, 3);
+        assert_eq!((same.room.clone(), same.polys.clone(), same.circles.clone()), (sc.room.clone(), sc.polys.clone(), sc.circles.clone()));
+        let (a, b) = (believed_target(&sc, 0.01, 3), believed_target(&sc, 0.01, 3));
+        assert_eq!(a.room, b.room);
+        assert_ne!(a.room, sc.room);
+        assert!(a.room.iter().zip(&sc.room).all(|(p, q)| (p.0 - q.0).abs() < 0.06 && (p.1 - q.1).abs() < 0.06));
+        let mut model = SensorModel { cols: 4, fov: 0.5, max_range: 4.0, noise_m: 0.005, range_def: 0, yaw_err: Vec::new() };
+        model.yaw_err = yaw_errors_per_device(&sc, 3f64.to_radians(), 7);
+        let frames = make_frames(&sc, &model, 20, 7);
+        let clean = SensorModel { yaw_err: Vec::new(), ..model.clone() };
+        let est = calibrate_yaw(&a, &clean, &frames, 10f64.to_radians(), 0.1f64.to_radians());
+        for ((id, e), (_, truth)) in est.iter().zip(&model.yaw_err) {
+            assert!((e - truth).abs() < 0.3f64.to_radians(), "sensor {id}: estimated {e}, injected {truth}");
+        }
     }
 
     #[test]

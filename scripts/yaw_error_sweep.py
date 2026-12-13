@@ -11,10 +11,13 @@ the measured walls by another path); compare sigmas with each other, not with th
 
 With --calibrate TARGET (step 2), each run first estimates every device's angle offset from 20 frames of the known
 target TARGET (a scene file; default: the scene itself, i.e. its walls measured by hand) and tells the solver the
-calibrated angles (dyne-sim2d --calibrate-yaw). The target is assumed to be known exactly.
+calibrated angles (dyne-sim2d --calibrate-yaw). The target is assumed to be known exactly, unless
+--target-err-mm gives tape-measure errors to sweep (every vertex of the target off by N(0, S mm) in what the
+calibration is told; dyne-sim2d --calibrate-target-err-mm).
 
   python scripts/yaw_error_sweep.py [--sigmas 0,0.5,1,2,3,5] [--seeds 1,2,3,4,5] [--steps 300] [--csv out.csv]
   python scripts/yaw_error_sweep.py --calibrate scene   # the same sweep with the calibration (step 2)
+  python scripts/yaw_error_sweep.py --calibrate scene --sigmas 3 --seeds 1,2,3 --target-err-mm 0,5,10,20,50,100,200
   python scripts/yaw_error_sweep.py --check      # the small pinned case used by scripts/ci-check.sh
 
 Standard library only. Written by an AI assistant (Claude Code).
@@ -42,13 +45,15 @@ CAL = re.compile(r"yaw calibration \(issue #153\): .* residual error rms ([0-9.]
 CHECK = {0.0: ("0.0234", "0.0605"), 3.0: None, "calibrated 3.0": ("0.0235", "0.0598")}
 
 
-def run(sim, wasm, scene, sigma, seed, steps, h, target=None):
+def run(sim, wasm, scene, sigma, seed, steps, h, target=None, target_err_mm=0.0):
     cmd = [sim, "--wasm", wasm, "--scene", scene, "--px", "1", "--py", "1", "--h", str(h), "--steps", str(steps),
            "--seed", str(seed), "--quiet"]
     if sigma > 0:
         cmd += ["--yaw-error-sigma-deg", repr(sigma)]
     if target:
         cmd += ["--calibrate-yaw", target]
+        if target_err_mm > 0:
+            cmd += ["--calibrate-target-err-mm", repr(target_err_mm)]
     p = subprocess.run(cmd, capture_output=True, text=True)
     out = p.stdout + p.stderr
     m = SURF.search(out)
@@ -79,6 +84,8 @@ def main(argv=None):
     ap.add_argument("--wasm", default=WASM)
     ap.add_argument("--csv", help="write every run as CSV")
     ap.add_argument("--calibrate", metavar="TARGET", help="calibrate against TARGET first ('scene' = the scene itself)")
+    ap.add_argument("--target-err-mm", default="0",
+                    help="with --calibrate: tape-measure errors of the target to sweep, mm (e.g. 0,5,10,20,50; issue #153)")
     ap.add_argument("--check", action="store_true", help="the pinned case for scripts/ci-check.sh")
     a = ap.parse_args(argv)
 
@@ -98,7 +105,14 @@ def main(argv=None):
     sigmas = [float(s) for s in a.sigmas.split(",")]
     seeds = [int(s) for s in a.seeds.split(",")]
     target = None if not a.calibrate else (a.scene if a.calibrate == "scene" else a.calibrate)
-    rows = [run(a.sim, a.wasm, a.scene, s, seed, a.steps, a.h, target) for s in sigmas for seed in seeds]
+    terrs = [float(t) for t in a.target_err_mm.split(",")] if target else [0.0]
+    rows = []
+    for te in terrs:
+        for s in sigmas:
+            for seed in seeds:
+                r = run(a.sim, a.wasm, a.scene, s, seed, a.steps, a.h, target, te)
+                r["target_err_mm"] = te
+                rows.append(r)
     if a.csv:
         with open(a.csv, "w", encoding="utf-8") as f:
             keys = list(rows[0])
@@ -107,16 +121,18 @@ def main(argv=None):
                 f.write(",".join(str(r[k]) for k in keys) + "\n")
     print(f"scene {os.path.relpath(a.scene, ROOT)}, {a.steps} steps, h = {a.h} m, seeds {a.seeds}"
           + (f", calibrated against {os.path.relpath(target, ROOT)}" if target else ""))
-    print("| sigma (deg) | mean |phi-truth| (mm) | p95 (mm) | coverage (%) |")
-    print("|---|---|---|---|")
-    for s in sigmas:
-        rs = [r for r in rows if r["sigma_deg"] == s]
+    print("| target error (mm) | sigma (deg) | residual angle rms (deg) | mean |phi-truth| (mm) | p95 (mm) | coverage (%) |")
+    print("|---|---|---|---|---|---|")
+    for te, s in [(te, s) for te in terrs for s in sigmas]:
+        rs = [r for r in rows if r["sigma_deg"] == s and r["target_err_mm"] == te]
+        res = [r["residual_rms_deg"] for r in rs if r["residual_rms_deg"] is not None]
+        res_s = f"{sum(res) / len(res):.3f}" if res else "-"
         mean = sum(float(r["err_mean_m"]) for r in rs) / len(rs) * 1000
         p95 = sum(float(r["err_p95_m"]) for r in rs) / len(rs) * 1000
         cov = sum(float(r["coverage_pct"]) for r in rs) / len(rs)
         lo = min(float(r["err_mean_m"]) for r in rs) * 1000
         hi = max(float(r["err_mean_m"]) for r in rs) * 1000
-        print(f"| {s:g} | {mean:.1f} ({lo:.1f}–{hi:.1f}) | {p95:.1f} | {cov:.1f} |")
+        print(f"| {te:g} | {s:g} | {res_s} | {mean:.1f} ({lo:.1f}–{hi:.1f}) | {p95:.1f} | {cov:.1f} |")
     return 0
 
 

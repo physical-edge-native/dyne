@@ -84,6 +84,8 @@
 //!     --scene's sensors are used), with the same angle errors and noise; each device's offset is estimated from those
 //!     frames (scene::calibrate_yaw) and the shape solver is told yaw + estimate. Search +-10 deg
 //!   --calibrate-frames N … frames of the target for the calibration (default 20)
+//!   --calibrate-target-err-mm S … the target as measured by hand: every vertex of it is off by N(0, S mm) on each
+//!     axis (from --seed) in what the calibration is given, while the devices see the true target (issue #153)
 //!   --sweep-every n … 形の格子型アクターの距離の反復を n ステップに1回にする (既定 毎ステップ)
 //!   --decay-in-view … 減衰・忘却を視野の中 (そのステップに統合する光線が通る格子点) だけに効かせる
 //!   --decay-out λ … --decay-in-view のとき、視野の外の格子点を毎ステップ λ で減衰させる (既定 保つ)
@@ -199,6 +201,8 @@ struct Config {
     calibrate_yaw: Option<String>,
     /// --calibrate-frames N: frames of the target for the calibration
     calibrate_frames: u64,
+    /// --calibrate-target-err-mm S (issue #153): tape-measure error of the calibration target
+    calibrate_target_err_mm: f64,
     range_def: u32,
     carve: bool,
     fov_deg: f64,
@@ -307,6 +311,7 @@ fn parse_args() -> Config {
         yaw_error_sigma_deg: None,
         calibrate_yaw: None,
         calibrate_frames: 20,
+        calibrate_target_err_mm: 0.0,
         range_def: sdf2d::RANGE_DEF_RADIAL,
         carve: false,
         fov_deg: 45.0,
@@ -432,6 +437,9 @@ fn parse_args() -> Config {
             "--yaw-error-sigma-deg" => c.yaw_error_sigma_deg = Some(val.parse().expect("--yaw-error-sigma-deg <degrees>")),
             "--calibrate-yaw" => c.calibrate_yaw = Some(val),
             "--calibrate-frames" => c.calibrate_frames = val.parse().expect("--calibrate-frames <count>"),
+            "--calibrate-target-err-mm" => {
+                c.calibrate_target_err_mm = val.parse().expect("--calibrate-target-err-mm <millimetres>")
+            }
             "--range-def" => {
                 c.range_def = match val.as_str() {
                     "radial" => sdf2d::RANGE_DEF_RADIAL,
@@ -2314,7 +2322,15 @@ fn main() {
             assert!(cfg.calibrate_frames >= 1, "--calibrate-frames must be at least 1");
             let cal_frames = scene::make_frames(&target, &model, cfg.calibrate_frames, derive_seed(cfg.seed, 0xCA11B));
             let told = SensorModel { yaw_err: Vec::new(), ..model.clone() };
-            calibration = scene::calibrate_yaw(&target, &told, &cal_frames, 10f64.to_radians(), 0.1f64.to_radians());
+            // What the calibration is told about the target: exact, or as measured by hand (the frames saw the true one)
+            let believed = if cfg.calibrate_target_err_mm > 0.0 {
+                let b = scene::believed_target(&target, cfg.calibrate_target_err_mm / 1000.0, cfg.seed);
+                println!("calibration target (issue #153): vertices off by N(0, {} mm) on each axis", cfg.calibrate_target_err_mm);
+                b
+            } else {
+                target.clone()
+            };
+            calibration = scene::calibrate_yaw(&believed, &told, &cal_frames, 10f64.to_radians(), 0.1f64.to_radians());
             let resid: Vec<f64> = calibration
                 .iter()
                 .map(|&(id, est)| (model.yaw_error(id).unwrap_or(0.0) - est).to_degrees())
