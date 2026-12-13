@@ -176,6 +176,9 @@
 #  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
 #      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
 #      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
+#  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
+#      history (git subtree split) and every moved directory and file equals dyne's at HEAD. Needs the full history
+#      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1020,6 +1023,21 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "report-figures   FAIL (numpy and matplotlib are required here: pip install numpy matplotlib)"; fail=1
 else
   echo "report-figures   SKIP (numpy or matplotlib not installed)"
+fi
+
+echo "== [40] export of the digital twin for biot, with history (scripts/biot-export.sh, issue #331) =="
+# (git subtree is a script in git's exec path; `git subtree --help` fails where no man page is installed, e.g. macOS)
+if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e "$(git --exec-path)/git-subtree" ]; then
+  rm -rf target/ci-biot-export
+  if bash scripts/biot-export.sh target/ci-biot-export HEAD > target/ci-biot-export.log 2>&1; then
+    echo "biot-export      PASS ($(tail -1 target/ci-biot-export.log | grep -o '[0-9]* commits'); moved paths equal dyne's)"
+  else
+    cat target/ci-biot-export.log; echo "biot-export      FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_HISTORY:-0}" = "1" ]; then
+  echo "biot-export      FAIL (needs the full history and git subtree)"; fail=1
+else
+  echo "biot-export      SKIP (shallow clone or no git subtree)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
