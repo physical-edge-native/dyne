@@ -195,7 +195,8 @@
 #      .wasm builds; on several simulated devices configured from dyne-split plans (rectangles, greedy regions, at
 #      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
 #      field equals dyne_split::exec::run bit for bit; a malformed plan is refused. The boards' configurations
-#      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives.
+#      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives, and
+#      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
 #      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
@@ -1243,6 +1244,9 @@ PL=target/ci-split-plan; rm -rf "$PL"
 if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --split greedy:3,1,1,2 > "$PL.log" 2>&1 \
    && [ "$(ls "$PL"/cfg_idx*.json | wc -l)" -eq 4 ] && [ "$(grep -c '^idx .* crc32 0x' "$PL/expected.txt")" -eq 4 ]; then
   echo "split-plan       PASS (4 board configurations and their expected checksums)"
+  if [ -n "$PY" ]; then
+    "$PY" scripts/tests/check_cluster_configs.py "$PL" || { echo "cluster-configs  FAIL"; fail=1; }
+  fi
 else
   cat "$PL.log"; echo "split-plan       FAIL"; fail=1
 fi

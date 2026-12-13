@@ -273,14 +273,63 @@ def cmd_stop(args, mqtt):
 
 # ---------------------------------------------------------------- run
 
+def read_plan(cdir):
+    """The output of dyne-split-plan (issue #340): expected.txt (per device: crc32, vertex count, links) and
+    cfg_idx<i>.json. Returns (expected dict in the layout of expected_for, {(idx, iface id): neighbour idx})."""
+    nodes, iface_src, steps = [], {}, None
+    with open(os.path.join(cdir, "expected.txt"), encoding="utf-8") as f:
+        for line in f:
+            w = line.split()
+            if len(w) < 8 or w[0] != "idx" or w[2] != "crc32":
+                continue
+            i = int(w[1])
+            nodes.append({"idx": i, "crc32": w[3], "min": None, "max": None, "ix0": 0, "iy0": 0,
+                          "nx": int(w[5]), "ny": 1})
+            if w[7] != "-":
+                for link in w[7].split(","):
+                    lid, other = link.split("->idx")
+                    iface_src[(i, int(lid))] = int(other)
+    nodes.sort(key=lambda n: n["idx"])
+    if [n["idx"] for n in nodes] != list(range(len(nodes))) or not nodes:
+        raise SystemExit(f"{cdir}/expected.txt: devices are not 0..n-1")
+    with open(os.path.join(cdir, "cfg_idx0.json"), encoding="utf-8") as f:
+        steps = json.load(f)["cluster"]["steps"]
+    exp = {"px": len(nodes), "py": 1, "scene": "split-plan", "steps": steps,
+           "sim": f"dyne-split-plan {cdir}", "nodes": nodes}
+    return exp, iface_src
+
+
+def plan_payload(cdir, i, peers, mode, gen):
+    """Device i's configuration from dyne-split-plan, with the peers' addresses (the placeholders "<idx N>" or the
+    addresses given to dyne-split-plan are replaced by peers[N]), the run's mode and generation."""
+    with open(os.path.join(cdir, f"cfg_idx{i}.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    if cfg["node"]["idx"] != i:
+        raise SystemExit(f"{cdir}/cfg_idx{i}.json: node.idx is {cfg['node']['idx']}")
+    _, iface_src = read_plan(cdir)
+    for e in cfg["ifaces"]:
+        e["peer"] = peers[iface_src[(i, e["id"])]]
+    cfg["gen"] = gen
+    cfg["mode"] = dict(cfg.get("mode", {}), **mode)
+    return cfg
+
+
 def cmd_run(args, mqtt):
-    px, py = parse_layout(args.layout)
-    if cmd_check_layout(args) != 0:  # issue #83: before anything is published
-        return 2
+    if args.configs:  # a split plan from dyne-split-plan (issue #340): its configurations and checksums
+        exp, _ = read_plan(args.configs)
+        px, py = exp["px"], 1
+        args.scene, args.steps = exp["scene"], exp["steps"]
+        if args.actor_name == "wave2d_actor_small":
+            args.actor_name = ""  # the split solver reports its own name; the acks are the real check
+    else:
+        px, py = parse_layout(args.layout)
+        if cmd_check_layout(args) != 0:  # issue #83: before anything is published
+            return 2
     ids = [int(x) for x in args.nodes.split(",") if x.strip()]
     if len(ids) != px * py or len(set(ids)) != len(ids):
         raise SystemExit(f"--nodes must list {px * py} different node ids (block order), got {ids}")
-    exp = expected_for(args, px, py)
+    if not args.configs:
+        exp = expected_for(args, px, py)
     print(f"== {args.scene} {px}x{py} ({px * py} nodes), {args.steps} steps; dyne-sim2d whole field {exp['sim']}")
     run_dir = os.path.join(args.out, time.strftime("%Y%m%d-%H%M%S") + f"_{px}x{py}_{args.scene}"
                            + (f"_drop{args.test_drop:g}" if args.test_drop > 0 else ""))
@@ -372,8 +421,11 @@ def _run(args, obs, px, py, ids, exp, run_dir):
     mode = build_mode(args)
     payloads = {}
     for i, nid in enumerate(ids):
-        b = wx.blocks(px, py)[i]
-        cfg = wx.node_cfg(args.scene, b, args.steps, peers, mode, gen)
+        if args.configs:
+            cfg = plan_payload(args.configs, i, peers, mode, gen)
+        else:
+            b = wx.blocks(px, py)[i]
+            cfg = wx.node_cfg(args.scene, b, args.steps, peers, mode, gen)
         payloads[nid] = json.dumps(cfg).encode("utf-8")
         with open(os.path.join(run_dir, f"cfg_node{nid}.json"), "wb") as f:
             f.write(payloads[nid])
@@ -420,10 +472,13 @@ def _run(args, obs, px, py, ids, exp, run_dir):
     # ---- 5. collect
     idx_of = {nid: i for i, nid in enumerate(ids)}
     iface_src = {}  # (receiving idx, iface id) -> sending idx
-    for b in wx.blocks(px, py):
-        for f in b["faces"]:
-            if f is not None:
-                iface_src[(b["idx"], f[0])] = f[1]
+    if args.configs:
+        _, iface_src = read_plan(args.configs)
+    else:
+        for b in wx.blocks(px, py):
+            for f in b["faces"]:
+                if f is not None:
+                    iface_src[(b["idx"], f[0])] = f[1]
     done, err, last_step, stalls, final_sum = {}, {}, {}, [], {}
     waits = {}  # idx -> [step_ms - compute_ms of each rt report]
     pos, t_print = 0, time.time()
@@ -483,7 +538,7 @@ def _run(args, obs, px, py, ids, exp, run_dir):
         got = d.get("crc32", "")
         s = final_sum.get(i, {})
         mm = ""
-        if s:
+        if s and e.get("min") is not None:
             mm = "yes" if (s.get("min") == e["min"] and s.get("max") == e["max"]) else "NO"
         rows.append({"idx": i, "node": nid, "ip_port": peers[i], "expected": e["crc32"], "got": got,
                      "match": "yes" if got == e["crc32"] else "NO", "minmax_match": mm,
@@ -523,7 +578,7 @@ def _run(args, obs, px, py, ids, exp, run_dir):
                    "seconds": round(time.time() - t_start, 1), "rows": rows, "done": done, "err": err}, f, indent=1)
     print(f"record: {run_dir}")
     if verdict:
-        print(f"PASS (bit-exact): {n_ok}/{len(ids)} nodes match dyne-sim2d "
+        print(f"PASS (bit-exact): {n_ok}/{len(ids)} nodes match {'dyne-split-plan' if args.configs else 'dyne-sim2d'} "
               f"({args.scene} {px}x{py}, {args.steps} steps, {time.time() - t_start:.1f} s)")
         return 0
     why = []
@@ -533,7 +588,7 @@ def _run(args, obs, px, py, ids, exp, run_dir):
         why.append(f"{len(err)} nodes reported an error or were stopped")
     if done and n_ok < len(done):
         why.append(f"{len(done) - n_ok} finished nodes have a different crc32")
-    print(f"FAIL: {n_ok}/{len(ids)} nodes match dyne-sim2d; " + "; ".join(why))
+    print(f"FAIL: {n_ok}/{len(ids)} nodes match {'dyne-split-plan' if args.configs else 'dyne-sim2d'}; " + "; ".join(why))
     if timed_out and args.stop_on_fail:
         for nid in ids:
             if nid not in done:
@@ -582,7 +637,11 @@ def main():
     p = sub.add_parser("run", help="inject, start, collect, compare")
     mqtt_opts(p)
     problem_opts(p)
-    p.add_argument("--nodes", required=True, help="node ids in block order (index = by*px + bx)")
+    p.add_argument("--nodes", required=True, help="node ids in block order (index = by*px + bx), or in device "
+                   "order of --configs")
+    p.add_argument("--configs", help="run a split plan instead of a wave layout: the directory written by "
+                   "dyne-split-plan (cfg_idx<i>.json, expected.txt; issue #340); --layout, --scene and --steps "
+                   "are then taken from it")
     p.add_argument("--test-drop", type=float, default=0.0, help="mode.test_drop: drop this share of received datagrams")
     p.add_argument("--stall-ms", type=int, default=10000, help="mode.stall_ms: report a step that waits this long")
     p.add_argument("--perf-cap", type=int, default=0,
