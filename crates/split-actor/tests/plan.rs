@@ -119,7 +119,7 @@ struct Wasm {
 }
 
 impl Wasm {
-    fn new(engine: &wasmi::Engine, module: &wasmi::Module, plan: &DevicePlan) -> Self {
+    fn new(engine: &wasmi::Engine, module: &wasmi::Module, plan: &DevicePlan, runs_cfg: bool) -> Self {
         let mut store = wasmi::Store::new(engine, ());
         let linker: wasmi::Linker<()> = wasmi::Linker::new(engine);
         let f = linker.instantiate(&mut store, module).unwrap().start(&mut store).unwrap();
@@ -137,10 +137,18 @@ impl Wasm {
             (CFG_T_HOT, T_HOT),
             (CFG_T_COLD, T_COLD),
         ];
-        cfg.extend(plan.own.iter().map(|&v| (CFG_OWN, v as f64)));
-        for (face, (_, _, send, recv)) in plan.links.iter().enumerate() {
-            cfg.extend(send.iter().map(|&v| (CFG_SEND + face as u32, v as f64)));
-            cfg.extend(recv.iter().map(|&v| (CFG_RECV + face as u32, v as f64)));
+        if runs_cfg {
+            cfg.extend(runs(&plan.own).into_iter().map(|r| (CFG_OWN_RUN, r)));
+            for (face, (_, _, send, recv)) in plan.links.iter().enumerate() {
+                cfg.extend(runs(send).into_iter().map(|r| (CFG_SEND_RUN + face as u32, r)));
+                cfg.extend(runs(recv).into_iter().map(|r| (CFG_RECV_RUN + face as u32, r)));
+            }
+        } else {
+            cfg.extend(plan.own.iter().map(|&v| (CFG_OWN, v as f64)));
+            for (face, (_, _, send, recv)) in plan.links.iter().enumerate() {
+                cfg.extend(send.iter().map(|&v| (CFG_SEND + face as u32, v as f64)));
+                cfg.extend(recv.iter().map(|&v| (CFG_RECV + face as u32, v as f64)));
+            }
         }
         for (k, v) in cfg {
             w.call::<(u32, f64), ()>("dyne_cfg", (k, v));
@@ -181,6 +189,21 @@ impl Wasm {
     }
 }
 
+/// Consecutive runs of an increasing list, each encoded as `length · 2^24 + first`.
+fn runs(xs: &[usize]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < xs.len() {
+        let mut j = i + 1;
+        while j < xs.len() && xs[j] == xs[j - 1] + 1 {
+            j += 1;
+        }
+        out.push(((j - i) as u64 * RUN_SCALE as u64 + xs[i] as u64) as f64);
+        i = j;
+    }
+    out
+}
+
 /// A small deterministic generator for the shuffles.
 struct Lcg(u64);
 impl Lcg {
@@ -203,7 +226,8 @@ fn run_wasm(p: &Problem, s: &Split, steps: u64, faults: bool) -> Vec<f64> {
     for (d, pl) in plans.iter().enumerate() {
         assert!(pl.links.len() <= 4, "device {d} has {} neighbouring devices (at most 4)", pl.links.len());
     }
-    let mut devs: Vec<Wasm> = plans.iter().map(|pl| Wasm::new(&engine, &module, pl)).collect();
+    // the plan by single vertices without faults, by runs with faults: both encodings are exercised
+    let mut devs: Vec<Wasm> = plans.iter().map(|pl| Wasm::new(&engine, &module, pl, faults)).collect();
     // link id -> the two devices
     let mut ends: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
     for (d, pl) in plans.iter().enumerate() {
@@ -295,4 +319,30 @@ fn a_malformed_plan_is_refused() {
     }
     // a send list on a face that is not a link
     assert_eq!(init.call(&mut store, (0, 0, 0, 0, 0.0, 0.0, 0.0)).unwrap(), INIT_BAD_PLAN);
+}
+
+/// What the firmware can carry: the run-encoded plan fits the 4096-byte configuration message (leaving room for
+/// the rest of the configuration), and every link's values fit one datagram (at most 1436 bytes: about 170 values).
+#[test]
+fn plans_fit_the_firmwares_limits() {
+    let p = problem();
+    let cases: Vec<(&str, Split)> = vec![
+        ("rectangles 2x2", rectangles([NX, NY], [2, 2])),
+        ("rectangles 3x3", rectangles([NX, NY], [3, 3])),
+        ("greedy, 4 equal devices", greedy(&p, &devices(&[1.0; 4]), GreedyOptions::default())),
+        ("greedy, speeds 3:1:1:2", greedy(&p, &devices(&[3.0, 1.0, 1.0, 2.0]), GreedyOptions::default())),
+    ];
+    for (name, s) in cases {
+        for (d, pl) in plans(&p, &s).iter().enumerate() {
+            let mut pairs: Vec<(u32, f64)> = runs(&pl.own).into_iter().map(|r| (CFG_OWN_RUN, r)).collect();
+            for (face, (_, _, send, recv)) in pl.links.iter().enumerate() {
+                assert!(send.len() <= 170 && recv.len() <= 170, "{name}, device {d}: a link carries more than 170 values");
+                pairs.extend(runs(send).into_iter().map(|r| (CFG_SEND_RUN + face as u32, r)));
+                pairs.extend(runs(recv).into_iter().map(|r| (CFG_RECV_RUN + face as u32, r)));
+            }
+            let json: usize = pairs.iter().map(|(k, v)| format!("[{k},{v}],").len()).sum();
+            println!("{name}, device {d}: {} pairs, {json} bytes of cfg", pairs.len());
+            assert!(json <= 3000, "{name}, device {d}: {json} bytes of plan (limit 3000 of the 4096-byte message)");
+        }
+    }
 }

@@ -13,6 +13,9 @@
 //! - [`CFG_OWN`]: appends one vertex this device runs (values are vertex numbers, increasing).
 //! - [`CFG_SEND`] `+ face`: appends one vertex whose value this device sends over the link on `face` (increasing).
 //! - [`CFG_RECV`] `+ face`: appends one vertex whose value arrives over the link on `face` (increasing).
+//! - [`CFG_OWN_RUN`], [`CFG_SEND_RUN`] `+ face`, [`CFG_RECV_RUN`] `+ face`: the same, appending a run of
+//!   consecutive vertices at once; the value is `length · 2^24 + first` (exact in an `f64`). A plan of
+//!   row segments then fits the firmware's 4 KB configuration message.
 //! - [`CFG_CLEAR`]: empties the lists.
 //!
 //! Each neighbouring device is one link, set with `dyne_set_face(face, BC_INTERFACE, link id)`; a device has at
@@ -59,6 +62,15 @@ pub const CFG_OWN: u32 = 100;
 pub const CFG_SEND: u32 = 110;
 /// Configuration key base: `CFG_RECV + face` appends a vertex received over that face's link.
 pub const CFG_RECV: u32 = 120;
+/// Configuration key: append a run of own vertices; value `length · 2^24 + first`.
+pub const CFG_OWN_RUN: u32 = 101;
+/// Configuration key base: `CFG_SEND_RUN + face` appends a run of sent vertices (`length · 2^24 + first`).
+pub const CFG_SEND_RUN: u32 = 130;
+/// Configuration key base: `CFG_RECV_RUN + face` appends a run of received vertices (`length · 2^24 + first`).
+pub const CFG_RECV_RUN: u32 = 140;
+/// Run encoding: `value = length · RUN_SCALE + first`.
+pub const RUN_SCALE: u32 = 1 << 24;
+
 /// Configuration key: empty the vertex lists.
 pub const CFG_CLEAR: u32 = 199;
 
@@ -166,6 +178,24 @@ impl State {
                     self.recv[f][self.n_recv[f]] = v;
                 }
                 self.n_recv[f] += 1;
+            }
+            CFG_OWN_RUN => {
+                let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
+                for k in 0..len {
+                    self.cfg(CFG_OWN, (first + k) as f64);
+                }
+            }
+            k if (CFG_SEND_RUN..CFG_SEND_RUN + 4).contains(&k) => {
+                let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
+                for i in 0..len {
+                    self.cfg(CFG_SEND + (k - CFG_SEND_RUN), (first + i) as f64);
+                }
+            }
+            k if (CFG_RECV_RUN..CFG_RECV_RUN + 4).contains(&k) => {
+                let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
+                for i in 0..len {
+                    self.cfg(CFG_RECV + (k - CFG_RECV_RUN), (first + i) as f64);
+                }
             }
             CFG_CLEAR => {
                 self.n_own = 0;
