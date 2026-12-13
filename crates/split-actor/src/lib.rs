@@ -53,6 +53,7 @@ pub struct State {
     hot: [usize; 4],
     t_hot: f64,
     t_cold: f64,
+    inputs: [f64; INPUT_MAX],
     own: [u32; OWN_MAX],
     n_own: usize,
     send: [[u32; LINK_MAX]; 4],
@@ -79,6 +80,7 @@ static mut S: State = State {
     hot: [0; 4],
     t_hot: 0.0,
     t_cold: 0.0,
+    inputs: [0.0; INPUT_MAX],
     own: [0; OWN_MAX],
     n_own: 0,
     send: [[0; LINK_MAX]; 4],
@@ -154,6 +156,7 @@ impl State {
                     self.cfg(CFG_RECV + (k - CFG_RECV_RUN), (first + i) as f64);
                 }
             }
+            k if (CFG_INPUT..CFG_INPUT + INPUT_MAX as u32).contains(&k) => self.inputs[(k - CFG_INPUT) as usize] = value,
             CFG_CLEAR => {
                 self.n_own = 0;
                 self.n_send = [0; 4];
@@ -168,10 +171,15 @@ impl State {
         self.ready = false;
         self.step = 0;
         self.got = [false; 4];
-        let n = self.nx * self.ny;
-        if self.model != MODEL_HEAT_GRID || self.nx < 3 || self.ny < 3 {
-            return -2;
-        }
+        let n = match self.model {
+            MODEL_HEAT_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
+            #[cfg(feature = "mlp")]
+            MODEL_MLP => match mlp::init() {
+                Some(total) => total,
+                None => return -2,
+            },
+            _ => return -2,
+        };
         if self.n_own > OWN_MAX || self.n_send.iter().chain(&self.n_recv).any(|&c| c > LINK_MAX) {
             return -1;
         }
@@ -194,9 +202,19 @@ impl State {
         }
         for k in 0..self.n_own {
             let v = self.own[k] as usize;
-            let (i, j) = (v % self.nx, v / self.nx);
-            let [i0, i1, j0, j1] = self.hot;
-            self.u[k] = if i >= i0 && i < i1 && j >= j0 && j < j1 { self.t_hot } else { self.t_cold };
+            self.u[k] = if self.model == MODEL_HEAT_GRID {
+                let (i, j) = (v % self.nx, v / self.nx);
+                let [i0, i1, j0, j1] = self.hot;
+                if i >= i0 && i < i1 && j >= j0 && j < j1 {
+                    self.t_hot
+                } else {
+                    self.t_cold
+                }
+            } else if v < INPUT_MAX && mlp_is_input(v) {
+                self.inputs[v]
+            } else {
+                0.0
+            };
         }
         self.ready = true;
         0
@@ -296,13 +314,19 @@ impl State {
         let (nx, ny, r) = (self.nx, self.ny, self.r);
         for k in 0..self.n_own {
             let v = self.own[k] as usize;
-            let (i, j) = (v % nx, v / nx);
             let u = self.u[k];
-            self.next[k] = if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
-                u
-            } else {
-                u + r * ((self.value(v - 1) - 2.0 * u + self.value(v + 1))
-                    + (self.value(v - nx) - 2.0 * u + self.value(v + nx)))
+            self.next[k] = match self.model {
+                #[cfg(feature = "mlp")]
+                MODEL_MLP => mlp::update(v, u, &|w| self.value(w)),
+                _ => {
+                    let (i, j) = (v % nx, v / nx);
+                    if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
+                        u
+                    } else {
+                        u + r * ((self.value(v - 1) - 2.0 * u + self.value(v + 1))
+                            + (self.value(v - nx) - 2.0 * u + self.value(v + nx)))
+                    }
+                }
             };
         }
         self.u[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
@@ -312,6 +336,89 @@ impl State {
             STEP_MISSING_GHOST
         } else {
             STEP_OK
+        }
+    }
+}
+
+/// Whether vertex `v` is a network input (always false without the `mlp` feature).
+fn mlp_is_input(v: usize) -> bool {
+    #[cfg(feature = "mlp")]
+    {
+        mlp::is_input(v)
+    }
+    #[cfg(not(feature = "mlp"))]
+    {
+        let _ = v;
+        false
+    }
+}
+
+/// The network model (feature `mlp`): `mlp-core`'s `.dynm` file built into the solver
+/// (`models/test-67-48-48-8.dynm`, written by `scripts/make_split_test_model.py`; replace the file to run another
+/// model). Each row computes `act((Σ_{i ascending} W[j][i]·x_i) + b_j)` from the previous layer's values, the
+/// same operations in the same order as `mlp_core::Mlp::eval_point`, then the output clip on the last layer.
+#[cfg(feature = "mlp")]
+mod mlp {
+    use mlp_core::{activate, clip_value, new_mlp, Mlp, LAYER_MAX, LOAD_OK};
+
+    /// The model built into this solver.
+    pub static MODEL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/models/test-67-48-48-8.dynm"));
+
+    static mut NET: Mlp = new_mlp();
+    /// First vertex of each layer (layer 0 = the inputs) and the number of vertices.
+    static mut OFF: [usize; LAYER_MAX + 2] = [0; LAYER_MAX + 2];
+    static mut LAYERS: usize = 0;
+
+    fn net() -> &'static mut Mlp {
+        unsafe { &mut *core::ptr::addr_of_mut!(NET) }
+    }
+    fn off() -> &'static mut [usize; LAYER_MAX + 2] {
+        unsafe { &mut *core::ptr::addr_of_mut!(OFF) }
+    }
+
+    /// Loads the model; returns the number of vertices (inputs and all rows), or None.
+    pub fn init() -> Option<usize> {
+        let m = net();
+        if MODEL.len() > m.load_buf_mut().len() {
+            return None;
+        }
+        m.load_buf_mut()[..MODEL.len()].copy_from_slice(MODEL);
+        if m.model_load(MODEL.len()) != LOAD_OK {
+            return None;
+        }
+        let o = off();
+        o[0] = 0;
+        o[1] = m.n_in();
+        for l in 0..m.n_layers() {
+            o[l + 2] = o[l + 1] + m.layer(l).n_out;
+        }
+        unsafe { LAYERS = m.n_layers() };
+        Some(o[m.n_layers() + 1])
+    }
+
+    pub fn is_input(v: usize) -> bool {
+        v < off()[1]
+    }
+
+    /// The new value of vertex `v` (an input keeps its value).
+    pub fn update(v: usize, u: f64, value: &dyn Fn(usize) -> f64) -> f64 {
+        let (m, o, layers) = (net(), off(), unsafe { LAYERS });
+        if v < o[1] {
+            return u;
+        }
+        let l = (1..=layers).rev().find(|&l| v >= o[l]).unwrap_or(1); // v is a row of layer l (1-based)
+        let ly = m.layer(l - 1);
+        let j = v - o[l];
+        let w_row = ly.w_off + j * ly.n_in;
+        let mut acc = 0.0f64;
+        for i in 0..ly.n_in {
+            acc += m.param(w_row + i) * value(o[l - 1] + i);
+        }
+        acc += m.param(ly.w_off + ly.n_in * ly.n_out + j);
+        let y = activate(ly.act, acc);
+        match m.clip() {
+            Some((lo, hi)) if l == layers => clip_value(y, lo, hi),
+            _ => y,
         }
     }
 }

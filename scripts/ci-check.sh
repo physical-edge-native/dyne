@@ -197,6 +197,8 @@
 #      field equals dyne_split::exec::run bit for bit; a malformed plan is refused. The boards' configurations
 #      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives, and
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
+#      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
+#      devices gives mlp-core's output bits on row and greedy splits of the network.
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
 #      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
@@ -1234,10 +1236,21 @@ fi
 
 echo "== [44] split plans on the devices' solver interface: split-actor.wasm vs exec::run (issue #340) =="
 if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-split-actor.log 2>&1 \
+    && cargo build --release --quiet --target wasm32-unknown-unknown --features mlp --target-dir target-mlp \
+       >> ../../target/ci-split-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
-  echo "split-actor      PASS (rectangles 2x2 and 3x3, greedy regions; shuffled, stale and duplicated messages; bit-exact against exec::run; plans fit the firmware limits)"
+  echo "split-actor      PASS (heat: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits)"
 else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
+fi
+# the network built into split-actor's mlp build is the one the script writes (the same bytes)
+if [ -n "$PY" ]; then
+  if "$PY" scripts/make_split_test_model.py target/ci-split-model.dynm > /dev/null \
+     && cmp -s target/ci-split-model.dynm crates/split-actor/models/test-67-48-48-8.dynm; then
+    echo "split-model      PASS (models/test-67-48-48-8.dynm = scripts/make_split_test_model.py)"
+  else
+    echo "split-model      FAIL (the committed model differs from the script's output)"; fail=1
+  fi
 fi
 # the boards' configurations for the hardware day (dyne-split-plan): four devices, one file each and the checksums
 PL=target/ci-split-plan; rm -rf "$PL"

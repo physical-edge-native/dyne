@@ -439,6 +439,14 @@ pub mod split {
 
     /// The explicit heat equation on a grid (the only model so far).
     pub const MODEL_HEAT_GRID: u32 = 1;
+    /// A multilayer perceptron (`mlp-core`'s `.dynm` model built into the solver, feature `mlp` of
+    /// `split-actor`): vertices are the inputs, then each layer's rows (as `dyne_split::build::mlp`); an
+    /// `L`-layer network's outputs are final after `L` steps.
+    pub const MODEL_MLP: u32 = 2;
+    /// Configuration key base: `CFG_INPUT + i` sets input `i` of the network (on the device that holds it).
+    pub const CFG_INPUT: u32 = 1000;
+    /// Most network inputs.
+    pub const INPUT_MAX: usize = 256;
 
     /// `dyne_init2d` result: the plan is malformed (lists not increasing, too long, a vertex outside the grid, a
     /// received vertex that is also owned, or a link list on a face that is not an interface).
