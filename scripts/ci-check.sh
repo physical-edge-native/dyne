@@ -191,6 +191,10 @@
 #  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
 #      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
 #      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
+#  44. one device's share of a split plan on the devices' solver interface (crates/split-actor, issue #340): the
+#      .wasm builds; on several simulated devices configured from dyne-split plans (rectangles, greedy regions, at
+#      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
+#      field equals dyne_split::exec::run bit for bit; a malformed plan is refused.
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
 #      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
@@ -1224,6 +1228,14 @@ if (cd bench-c5/tools/recfuel && cargo test --release --quiet > ../../../target/
   echo "recfuel-mix      PASS ($(grep -o '[0-9]* passed' target/ci-recfuel.log | awk '{s+=$1} END {print s}') tests)"
 else
   cat target/ci-recfuel.log; echo "recfuel-mix      FAIL"; fail=1
+fi
+
+echo "== [44] split plans on the devices' solver interface: split-actor.wasm vs exec::run (issue #340) =="
+if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-split-actor.log 2>&1 \
+    && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
+  echo "split-actor      PASS (rectangles 2x2 and 3x3, greedy regions; shuffled, stale and duplicated messages; bit-exact against exec::run; plans fit the firmware limits)"
+else
+  cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

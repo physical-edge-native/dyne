@@ -1,0 +1,31 @@
+[package]
+name = "split-actor"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "WebAssembly actor: one device's share of a dyne-split plan, speaking Dyne's 2D solver interface so node-esp32 runs it unchanged"
+
+# Design: issue #340 (comment of 2026-12-13): the plan arrives as dyne_cfg pairs, each neighbouring device is one
+# border link (at most 4, the firmware's limit), and each link's message carries the values that neighbour needs.
+
+[lib]
+# cdylib = the WebAssembly solver / rlib = native unit tests
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Wire format v2 and the 2D solver interface constants (abi::field2d)
+dyne-wire = { path = "../dyne-wire" }
+
+[dev-dependencies]
+# Runs the built .wasm in the tests and routes its messages by link id
+wasmi = "0.47"
+# The common form of splitting: plans, partitioners and the reference executor (exec::run)
+dyne-split = { path = "../dyne-split" }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]
