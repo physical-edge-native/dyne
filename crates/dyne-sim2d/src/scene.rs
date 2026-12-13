@@ -277,6 +277,36 @@ impl Scene {
         if free { d } else { -d }
     }
 
+    /// The same points as [`Scene::surface_samples`], in the same order, each with the unit normal pointing into the
+    /// free space of the room (issue #200: the placement planner needs the angle at which a sensor sees the surface).
+    /// Each normal points to the side with free space, checked per point with `signed_distance`.
+    #[allow(dead_code)] // used by the dyne-place binary
+    pub fn surface_samples_normals(&self, step: f64) -> Vec<((f64, f64), (f64, f64))> {
+        let mut out = Vec::new();
+        for ((ax, ay), (bx, by)) in self.edges() {
+            let len = libm::sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+            let n = (len / step).ceil().max(1.0) as usize;
+            let (nx, ny) = (-(by - ay) / len, (bx - ax) / len);
+            for k in 0..n {
+                let t = (k as f64 + 0.5) / n as f64;
+                let (x, y) = (ax + t * (bx - ax), ay + t * (by - ay));
+                // the side with free space (a surface with no free side, e.g. a box against a wall, keeps the first)
+                let flip = self.signed_distance(x + 1e-4 * nx, y + 1e-4 * ny) <= 0.0
+                    && self.signed_distance(x - 1e-4 * nx, y - 1e-4 * ny) > 0.0;
+                out.push(((x, y), if flip { (-nx, -ny) } else { (nx, ny) }));
+            }
+        }
+        for &(cx, cy, r) in &self.circles {
+            let n = ((2.0 * std::f64::consts::PI * r) / step).ceil().max(4.0) as usize;
+            for k in 0..n {
+                let th = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+                let (c, s) = (libm::cos(th), libm::sin(th));
+                out.push(((cx + r * c, cy + r * s), (c, s)));
+            }
+        }
+        out
+    }
+
     /// 表面上に間隔 step で点を取る (覆い率の採点用)
     pub fn surface_samples(&self, step: f64) -> Vec<(f64, f64)> {
         let mut out = Vec::new();
@@ -331,6 +361,166 @@ pub struct SensorModel {
     pub noise_m: f64,
     /// 0 = 斜めの距離、1 = 正面への垂直距離 (dyne_wire::abi::sdf2d::RANGE_DEF_*)
     pub range_def: u32,
+    /// Angle errors (issue #153): (sensor id, error in rad). The simulated rays point at `yaw + error`, while the
+    /// solver is still told `yaw`, as when a servo's angle is off. Empty = no error (the frames are unchanged).
+    pub yaw_err: Vec<(u32, f64)>,
+}
+
+impl SensorModel {
+    /// The angle error of a sensor id (None = no error).
+    pub fn yaw_error(&self, id: u32) -> Option<f64> {
+        self.yaw_err.iter().find(|(i, _)| *i == id).map(|&(_, e)| e)
+    }
+}
+
+/// Angle errors for `--yaw-error-sigma-deg` (issue #153): one error per device, where a device is a distinct sensor
+/// position (x, y), as the pan positions of one servo share its misalignment. Each error is drawn from N(0, sigma)
+/// with its own random stream derive_seed(seed, 5000 + index of the position in order of first appearance), so the
+/// errors do not depend on the network's or the noise's random numbers.
+pub fn yaw_errors_per_device(sc: &Scene, sigma_rad: f64, seed: u64) -> Vec<(u32, f64)> {
+    let mut positions: Vec<(f64, f64)> = Vec::new();
+    let mut out = Vec::new();
+    for s in &sc.sensors {
+        let k = match positions.iter().position(|&(x, y)| x == s.x && y == s.y) {
+            Some(k) => k,
+            None => {
+                positions.push((s.x, s.y));
+                positions.len() - 1
+            }
+        };
+        let mut r = Rng::new(derive_seed(seed, 5000 + k as u64));
+        let u1 = r.uniform().max(1e-300);
+        let u2 = r.uniform();
+        let n01 = libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(2.0 * std::f64::consts::PI * u2);
+        out.push((s.id, sigma_rad * n01));
+    }
+    out
+}
+
+/// The target as measured by hand (issue #153): every vertex of the room and the boxes, and every circle's centre,
+/// moved by an independent N(0, sigma_m) error on each axis, from `seed`. The devices see the true target; the
+/// calibration is given this one, so a tape-measure error biases the estimated offsets.
+pub fn believed_target(target: &Scene, sigma_m: f64, seed: u64) -> Scene {
+    let mut r = Rng::new(derive_seed(seed, 0xCA11C));
+    let mut n01 = move || {
+        let u1 = r.uniform().max(1e-300);
+        let u2 = r.uniform();
+        libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(2.0 * std::f64::consts::PI * u2)
+    };
+    let mut b = target.clone();
+    for v in b.room.iter_mut().chain(b.polys.iter_mut().flatten()) {
+        v.0 += sigma_m * n01();
+        v.1 += sigma_m * n01();
+    }
+    for c in b.circles.iter_mut() {
+        c.0 += sigma_m * n01();
+        c.1 += sigma_m * n01();
+    }
+    b
+}
+
+/// Angle calibration (issue #153, step 2): estimate each device's angle offset from frames of a known target.
+///
+/// `target` is the known geometry (walls and boxes measured by hand); its sensors are the devices' nominal poses.
+/// `frames` are distance frames taken while the devices look at that target (as from [`make_frames`]). For each
+/// device (a distinct sensor position, whose pan positions share one offset), the offset `e` minimises
+/// sum (mean measured distance - distance predicted at yaw + e)^2 over the zones that measured a valid distance in
+/// every frame; a zone predicted to miss the target counts as a residual of `max_range` minus the measured distance.
+/// The search is a grid over +-`range_rad` in steps of `grid_rad`, then a golden-section refinement of the best cell.
+/// Returns (sensor id, estimated offset in rad) in the order of `target.sensors`. Deterministic.
+pub fn calibrate_yaw(
+    target: &Scene,
+    model: &SensorModel,
+    frames: &[Vec<Vec<(f64, u32)>>],
+    range_rad: f64,
+    grid_rad: f64,
+) -> Vec<(u32, f64)> {
+    // mean distance of each (sensor, zone) that was valid in every frame
+    let ns = target.sensors.len();
+    let mut mean: Vec<Vec<Option<f64>>> = vec![vec![Some(0.0); model.cols as usize]; ns];
+    for f in frames {
+        for si in 0..ns {
+            for (c, &(d, st)) in f[si].iter().enumerate() {
+                mean[si][c] = match (mean[si][c], st == STATUS_VALID) {
+                    (Some(a), true) => Some(a + d),
+                    _ => None,
+                };
+            }
+        }
+    }
+    let nf = frames.len().max(1) as f64;
+    // group the sensors by device position
+    let mut devices: Vec<((f64, f64), Vec<usize>)> = Vec::new();
+    for (si, s) in target.sensors.iter().enumerate() {
+        match devices.iter_mut().find(|(p, _)| *p == (s.x, s.y)) {
+            Some((_, v)) => v.push(si),
+            None => devices.push(((s.x, s.y), vec![si])),
+        }
+    }
+    let cost = |members: &[usize], e: f64| -> f64 {
+        let mut sum = 0.0;
+        for &si in members {
+            let s = &target.sensors[si];
+            for c in 0..model.cols {
+                let Some(m) = mean[si][c as usize] else { continue };
+                let m = m / nf;
+                let off = dyne_wire::zone_angle_offset(c, model.cols, model.fov);
+                let th = s.yaw + e + off;
+                let pred = match target.raycast(s.x, s.y, libm::cos(th), libm::sin(th)) {
+                    Some(t) if t <= model.max_range => {
+                        if model.range_def == 1 {
+                            t * libm::cos(off)
+                        } else {
+                            t
+                        }
+                    }
+                    _ => model.max_range,
+                };
+                sum += (m - pred) * (m - pred);
+            }
+        }
+        sum
+    };
+    let mut est = vec![0.0; ns];
+    for (_, members) in &devices {
+        let n = libm::round(range_rad / grid_rad) as i64;
+        let (mut best, mut best_c) = (0.0, f64::INFINITY);
+        for k in -n..=n {
+            let e = k as f64 * grid_rad;
+            let c = cost(members, e);
+            if c < best_c {
+                best = e;
+                best_c = c;
+            }
+        }
+        // golden-section search in [best - grid, best + grid]
+        let g = 0.5 * (libm::sqrt(5.0) - 1.0);
+        let (mut a, mut b) = (best - grid_rad, best + grid_rad);
+        let mut x1 = b - g * (b - a);
+        let mut x2 = a + g * (b - a);
+        let (mut f1, mut f2) = (cost(members, x1), cost(members, x2));
+        for _ in 0..40 {
+            if f1 <= f2 {
+                b = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = b - g * (b - a);
+                f1 = cost(members, x1);
+            } else {
+                a = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = a + g * (b - a);
+                f2 = cost(members, x2);
+            }
+        }
+        let fine = 0.5 * (a + b);
+        let e = if cost(members, fine) <= best_c { fine } else { best };
+        for &si in members {
+            est[si] = e;
+        }
+    }
+    target.sensors.iter().zip(est).map(|(s, e)| (s.id, e)).collect()
 }
 
 /// 状態値: 有効 / 対象なし (VL53L5CX の値に合わせる)
@@ -354,7 +544,10 @@ pub fn make_frames(sc: &Scene, model: &SensorModel, steps: u64, seed: u64) -> Ve
             let mut zones = Vec::with_capacity(model.cols as usize);
             for c in 0..model.cols {
                 let off = dyne_wire::zone_angle_offset(c, model.cols, model.fov);
-                let th = s.yaw + off;
+                let th = match model.yaw_error(s.id) {
+                    Some(e) => s.yaw + e + off,
+                    None => s.yaw + off,
+                };
                 let (vx, vy) = (libm::cos(th), libm::sin(th));
                 // 雑音は区画ごとに必ず2本消費する (当たり外れで乱数の列がずれないように)
                 let u1 = rngs[si].uniform().max(1e-300);
@@ -378,7 +571,77 @@ pub fn make_frames(sc: &Scene, model: &SensorModel, steps: u64, seed: u64) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// Issue #153: an angle error turns the rays by exactly that error, only for the chosen sensor, and the errors
+    /// per device are shared by the pan positions of one device.
+    #[test]
+    fn yaw_error_turns_only_the_chosen_sensor() {
+        let sc = Scene::parse("room 0 0 4 3\nsensor 0 1 1 0\nsensor 1 1 1 90\nsensor 2 3 2 180\n");
+        let base = SensorModel { cols: 4, fov: 0.5, max_range: 10.0, noise_m: 0.0, range_def: 0, yaw_err: Vec::new() };
+        let mut turned = base.clone();
+        turned.yaw_err = vec![(1, 0.1)];
+        let a = make_frames(&sc, &base, 1, 7);
+        let b = make_frames(&sc, &turned, 1, 7);
+        assert_eq!(a[0][0], b[0][0]);
+        assert_eq!(a[0][2], b[0][2]);
+        assert_ne!(a[0][1], b[0][1]);
+        // the same frames as an unturned sensor whose scene yaw already includes the error
+        let sc2 = Scene::parse("room 0 0 4 3\nsensor 0 1 1 0\nsensor 1 1 1 95.72957795130823\nsensor 2 3 2 180\n");
+        let c = make_frames(&sc2, &base, 1, 7);
+        for (x, y) in b[0][1].iter().zip(&c[0][1]) {
+            assert!((x.0 - y.0).abs() < 1e-12, "{x:?} vs {y:?}");
+        }
+        let e = yaw_errors_per_device(&sc, 0.02, 42);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0].1.to_bits(), e[1].1.to_bits(), "sensors 0 and 1 share a position");
+        assert_ne!(e[0].1.to_bits(), e[2].1.to_bits());
+        assert_eq!(e, yaw_errors_per_device(&sc, 0.02, 42));
+    }
+
     use super::*;
+
+    /// Issue #153, step 2: the calibration recovers injected per-device offsets from frames of a known room.
+    #[test]
+    fn calibration_recovers_injected_offsets() {
+        use super::*;
+        let sc = Scene::parse(
+            "room 0 0 4 2.6\nsensor 0 0.7 0.35 22.5\nsensor 1 0.7 0.35 67.5\nsensor 2 2.0 0.35 112.5\nsensor 3 3.0 2.2 -60\n",
+        );
+        let mut model = SensorModel { cols: 4, fov: 0.5, max_range: 4.0, noise_m: 0.005, range_def: 0, yaw_err: Vec::new() };
+        model.yaw_err = yaw_errors_per_device(&sc, 3f64.to_radians(), 7);
+        let frames = make_frames(&sc, &model, 20, 7);
+        let clean = SensorModel { yaw_err: Vec::new(), ..model.clone() };
+        let est = calibrate_yaw(&sc, &clean, &frames, 10f64.to_radians(), 0.1f64.to_radians());
+        for ((id, e), (id2, truth)) in est.iter().zip(&model.yaw_err) {
+            assert_eq!(id, id2);
+            assert!((e - truth).abs() < 0.2f64.to_radians(), "sensor {id}: estimated {e}, injected {truth}");
+        }
+        // the two pan positions of one device share one estimate
+        assert_eq!(est[0].1, est[1].1);
+    }
+
+    /// Issue #153: a target measured by hand. Zero error gives the target itself, the error is deterministic, and a
+    /// 10 mm error leaves the estimated offsets within 0.3 degrees on this small room (a bias, not a failure).
+    #[test]
+    fn believed_target_is_deterministic_and_bounded() {
+        use super::*;
+        let sc = Scene::parse(
+            "room 0 0 4 2.6\nbox 1.5 1.0 2.0 1.4\ncircle 3.2 0.6 0.1\nsensor 0 0.7 0.35 22.5\nsensor 2 2.0 0.35 112.5\nsensor 3 3.0 2.2 -60\n",
+        );
+        let same = believed_target(&sc, 0.0, 3);
+        assert_eq!((same.room.clone(), same.polys.clone(), same.circles.clone()), (sc.room.clone(), sc.polys.clone(), sc.circles.clone()));
+        let (a, b) = (believed_target(&sc, 0.01, 3), believed_target(&sc, 0.01, 3));
+        assert_eq!(a.room, b.room);
+        assert_ne!(a.room, sc.room);
+        assert!(a.room.iter().zip(&sc.room).all(|(p, q)| (p.0 - q.0).abs() < 0.06 && (p.1 - q.1).abs() < 0.06));
+        let mut model = SensorModel { cols: 4, fov: 0.5, max_range: 4.0, noise_m: 0.005, range_def: 0, yaw_err: Vec::new() };
+        model.yaw_err = yaw_errors_per_device(&sc, 3f64.to_radians(), 7);
+        let frames = make_frames(&sc, &model, 20, 7);
+        let clean = SensorModel { yaw_err: Vec::new(), ..model.clone() };
+        let est = calibrate_yaw(&a, &clean, &frames, 10f64.to_radians(), 0.1f64.to_radians());
+        for ((id, e), (_, truth)) in est.iter().zip(&model.yaw_err) {
+            assert!((e - truth).abs() < 0.3f64.to_radians(), "sensor {id}: estimated {e}, injected {truth}");
+        }
+    }
 
     #[test]
     fn room_box_circle() {

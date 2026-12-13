@@ -19,6 +19,7 @@
 /crates/sdf2d-grid-actor/target-small/
 /crates/sdf2d-grid-actor/target-small-std/
 /crates/sdf2d-grid-actor/target-small-f32std/
+/crates/heat1d-pinn-actor/target-small/
 /crates/sdf2d-grid-actor/target-f32/
 /bench-c5/tools/recfuel/target/
 # 上に挙げていないクレートの個別ビルド出力も含め、target/ という名前のフォルダはすべて無視する (2026-11-15)

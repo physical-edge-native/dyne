@@ -32,6 +32,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub mod build;
+pub mod partition;
 
 /// A unit of work and state.
 #[derive(Clone, Copy, Debug, PartialEq)]
