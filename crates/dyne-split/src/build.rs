@@ -154,3 +154,57 @@ pub fn rows(inputs: usize, outputs: usize, parts: usize, input_device: usize) ->
     }
     Split { device }
 }
+
+/// A multilayer perceptron with layer widths `widths` (`widths[0]` inputs, then the output width of every dense
+/// layer), as one problem graph. Vertices are numbered layer by layer: the inputs first, then the rows of layer 1,
+/// and so on ([`mlp_offsets`] gives where each layer starts). Every row of layer `l` needs every vertex of layer
+/// `l − 1`, does `2 × widths[l − 1]` operations and keeps its weights and bias. [`dense`] is the one-layer case.
+///
+/// Run by [`crate::exec`] with every vertex updating every step, the values of layer `l` are final after `l`
+/// steps: an `L`-layer network gives its output after `L` steps, as a pipeline would.
+pub fn mlp(widths: &[usize]) -> Problem {
+    assert!(widths.len() >= 2, "an input width and at least one layer");
+    let mut p = Problem::default();
+    let input = Vertex { ops: 0.0, memory: 8, out_bytes: 8, raw_owner: None };
+    let off = mlp_offsets(widths);
+    for _ in 0..widths[0] {
+        p.add(input);
+    }
+    for l in 1..widths.len() {
+        let n_in = widths[l - 1];
+        let row = Vertex { ops: 2.0 * n_in as f64, memory: 8 * (n_in as u64 + 1), out_bytes: 8, raw_owner: None };
+        for _ in 0..widths[l] {
+            let r = p.add(row);
+            for i in 0..n_in {
+                p.need(r, off[l - 1] + i);
+            }
+        }
+    }
+    p
+}
+
+/// Where each layer of [`mlp`] starts: `offsets[l]` is the first vertex of layer `l` (layer 0 = the inputs), and
+/// the last entry is the number of vertices.
+pub fn mlp_offsets(widths: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(widths.len() + 1);
+    let mut start = 0;
+    for &w in widths {
+        out.push(start);
+        start += w;
+    }
+    out.push(start);
+    out
+}
+
+/// A split of [`mlp`]: the inputs on `input_device`, and the rows of every layer in `parts` consecutive blocks on
+/// devices `0..parts` (the first `width % parts` blocks one row more).
+pub fn mlp_rows(widths: &[usize], parts: usize, input_device: usize) -> Split {
+    let mut device = Vec::new();
+    device.extend(core::iter::repeat_n(input_device, widths[0]));
+    for &w in &widths[1..] {
+        for (b, &(_, count)) in runs(w, parts).iter().enumerate() {
+            device.extend(core::iter::repeat_n(b, count));
+        }
+    }
+    Split { device }
+}
