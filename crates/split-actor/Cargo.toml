@@ -17,6 +17,14 @@ crate-type = ["cdylib", "rlib"]
 # Wire format v2 and the 2D solver interface constants (abi::field2d)
 dyne-wire = { path = "../dyne-wire" }
 
+# The network model (feature mlp): mlp-core's .dynm reader and arithmetic
+mlp-core = { path = "../mlp-core", optional = true }
+
+[features]
+# A multilayer perceptron built into the solver (models/test-67-48-48-8.dynm); off by default to keep the heat
+# build small
+mlp = ["dep:mlp-core"]
+
 [dev-dependencies]
 # Runs the built .wasm in the tests and routes its messages by link id
 wasmi = "0.47"
@@ -24,6 +32,8 @@ wasmi = "0.47"
 dyne-split = { path = "../dyne-split" }
 # Reads the boards' JSON configurations (dyne_split::board) the way node-esp32 does
 serde_json = "1"
+# The reference inference of the network tests (tests/mlp.rs)
+mlp-core = { path = "../mlp-core" }
 
 [profile.release]
 panic = "abort"
