@@ -14,6 +14,11 @@ Figures:
                                   (measured/2026-11-21-siteA-imu/analysis/extra.json)
   boundary.png                    interfaces and boundary of the tutorial room, with and without four regions
                                   (scripts/boundary_figure.py)
+  twin-growth-2026-11-21.png      the room twin at four moments (5, 40, 160, 320 s) of the hardware run of 2026-11-21: estimated surfaces
+                                  against the measured room (measured/2026-11-21-siteA-shape, 5 s exports; issue #161)
+  error-bound-mixed-chain.png     learned and classical solvers in one 4-device chain: distance from the exact
+                                  sequence against the bound, every step (theory/guarantee/residual_bound.py, simulator;
+                                  only with --sim, --wasm and --fd-wasm, issue #197)
 
 Needs numpy and matplotlib. Written by an AI assistant (Claude Code).
 """
@@ -96,9 +101,75 @@ def boundary(out):
     B.draw(B.geometry(), out, font_scale=2.0, figsize=SIZE)
 
 
+def twin_growth(plt, np, out, times=(5, 40, 160, 320)):
+    """The hardware room twin at a few moments: the 5 s exports nearest to `times` (seconds from the start)."""
+    import room_shape_completion as RC
+    from twin_demo import marching_squares, read_shape, truth_samples
+    run = os.path.join(ROOT, "measured", "2026-11-21-siteA-shape")
+    rows, k, _ = RC.analyse(run)
+    sc = RC.parse_scene(os.path.join(run, "scene", "room1120_meas.txt"))
+    fig, axes = plt.subplots(2, 2, figsize=SIZE)
+    for ax, want in zip(axes.flat, times):
+        r = min(rows, key=lambda r: abs(r["t_s"] - want))
+        g = read_shape(os.path.join(run, "frames", r["export"], "shape.csv"))
+        tsegs, _, _ = truth_samples(sc, g["h"])
+        for (a, b) in tsegs:
+            ax.plot([a[0], b[0]], [a[1], b[1]], color="#b9b8b3", lw=5, solid_capstyle="round", zorder=1)
+        for (p, q, _, _) in marching_squares(g, 3 * g["h"]):
+            ax.plot([p[0], q[0]], [p[1], q[1]], color=C1, lw=3, solid_capstyle="round", zorder=2)
+        sx = [s["x"] for s in sc["sensors"]]
+        sy = [s["y"] for s in sc["sensors"]]
+        ax.scatter(sx, sy, s=60, color=C2, zorder=3)
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+        ax.set_title(f"{r['t_s']:.0f} s after the start: {r['coverage_pct']:.0f} % covered", loc="center", fontsize=20, pad=8)
+    fig.suptitle("The room twin from six devices over the run (hardware, 2026-11-21)", x=0.02, ha="left", fontsize=24)
+    fig.text(0.02, 0.04, "grey: measured room   blue: surfaces the devices estimated   orange: devices   "
+             "%: visible surfaces covered", color=MUTED, fontsize=16)
+    fig.tight_layout(rect=(0, 0.08, 1, 0.92))
+    fig.savefig(out, dpi=DPI)
+    plt.close(fig)
+
+
+def error_bound(plt, out, sim, wasm, fd_wasm):
+    """The mixed chain of the residual-bound check (#197): 4 devices, the learned solver on devices 1 and 3."""
+    sys.path.insert(0, os.path.join(ROOT, "theory", "guarantee"))
+    import residual_bound as RB
+    series = []
+    ok = RB.simulator(sim, wasm, lambda *_: None, nodes=4, points=65, steps=40, dt=1e-5, fd_wasm=fd_wasm,
+                      learned={1, 3}, series=series)
+    if not ok:
+        raise SystemExit("error-bound figure: the residual-bound check failed")
+    k = [s[0] for s in series]
+    err = [s[1] for s in series]
+    bound = [s[2] for s in series]
+    fig, ax = plt.subplots(figsize=SIZE)
+    ax.fill_between(k, err, bound, color=C2, alpha=0.10, lw=0)
+    ax.plot(k, bound, color=C2, lw=3, ls="--", label="bound: sum of the learned solver's one-step defects")
+    ax.plot(k, err, color=C1, lw=3, marker="o", ms=5, label="distance from the exact scheme (largest point)")
+    ax.set_yscale("log")
+    ax.set_xlabel("step")
+    ax.set_ylabel("error (temperature units)")
+    ax.set_xlim(0, max(k) + 1)
+    ax.set_title("Learned and classical solvers in one chain: the error stays under its bound (simulator)")
+    ax.text(0.99, 0.04, "4 devices; learned solver on devices 1 and 3, classical on 0 and 2; heat equation, 65 points",
+            transform=ax.transAxes, ha="right", va="bottom", color=MUTED, fontsize=15)
+    ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1.0, 0.1))
+    fig.tight_layout()
+    fig.savefig(out, dpi=DPI)
+    plt.close(fig)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", default=os.path.join(ROOT, "docs-site", "img", "report"))
+    ap.add_argument("--sim", help="dyne-sim binary, for the error-bound figure")
+    ap.add_argument("--wasm", help="heat1d_pinn_actor.wasm (learned solver), for the error-bound figure")
+    ap.add_argument("--fd-wasm", help="heat1d_actor.wasm (classical solver), for the error-bound figure")
     a = ap.parse_args(argv)
     import numpy as np
     import matplotlib
@@ -108,11 +179,15 @@ def main(argv=None):
     style(plt)
     made = []
     for name, fn in [("room-completion-2026-11-21.png", lambda p: completion(plt, p)),
-                     ("imu-noise-2026-11-21.png", lambda p: imu_noise(plt, np, p))]:
+                     ("imu-noise-2026-11-21.png", lambda p: imu_noise(plt, np, p)),
+                     ("twin-growth-2026-11-21.png", lambda p: twin_growth(plt, np, p))]:
         fn(os.path.join(a.out, name))
         made.append(name)
     boundary(os.path.join(a.out, "boundary.png"))
     made.append("boundary.png")
+    if a.sim and a.wasm and a.fd_wasm:
+        error_bound(plt, os.path.join(a.out, "error-bound-mixed-chain.png"), a.sim, a.wasm, a.fd_wasm)
+        made.append("error-bound-mixed-chain.png")
     print("report figures: " + ", ".join(made))
     return 0
 
