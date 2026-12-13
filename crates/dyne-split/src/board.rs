@@ -1,0 +1,245 @@
+//! Each board's configuration for `node-esp32` from a split plan, and the checksum each board should report
+//! (issue #340, the hardware day).
+//!
+//! The boards run `split-actor` (its keys are `dyne_wire::abi::split`). For each device of a [`Split`],
+//! [`board_configs`] writes the JSON configuration that `node-esp32`'s wire-v2 path reads from `dyne/cfg/<id>`
+//! (the same layout as `scripts/wave2d_expected.py`'s `node_cfg`): the plan as run-encoded `dyne_cfg` pairs, one
+//! interface face and one `ifaces` entry per neighbouring device, and the peers' addresses. It also runs the plan
+//! with [`crate::exec::run`] and gives the CRC-32 each board must report when the run is done (the firmware's
+//! `state_crc`: CRC-32 of the little-endian bytes of `dyne_get(0..len)`, the device's own vertices in increasing
+//! order).
+//!
+//! The firmware's limits are checked: at most 4 neighbouring devices, at most 170 values per link (one 1436-byte
+//! datagram), and a configuration of at most 4096 bytes (one MQTT message).
+
+use std::collections::BTreeMap;
+use std::format;
+use std::string::String;
+use std::vec::Vec;
+
+use dyne_wire::abi::split::*;
+
+use crate::build::{grid, Stencil};
+use crate::exec::{run, VertexModel};
+use crate::{Problem, Split, Vertex};
+
+/// The heat model of `split-actor` ([`MODEL_HEAT_GRID`]), also as a [`VertexModel`] for the expected result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeatGrid {
+    pub nx: usize,
+    pub ny: usize,
+    /// `r = α·dt/h²`
+    pub r: f64,
+    /// The hot box `[i0, i1, j0, j1]` (ends exclusive).
+    pub hot: [usize; 4],
+    pub t_hot: f64,
+    pub t_cold: f64,
+}
+
+impl HeatGrid {
+    /// The problem graph: the grid with the five-point stencil.
+    pub fn problem(&self) -> Problem {
+        grid([self.nx, self.ny], Stencil::Axis, Vertex { ops: 10.0, memory: 16, out_bytes: 8, raw_owner: None })
+    }
+}
+
+impl VertexModel for HeatGrid {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        let (i, j) = (v % self.nx, v / self.nx);
+        let [i0, i1, j0, j1] = self.hot;
+        if i >= i0 && i < i1 && j >= j0 && j < j1 {
+            self.t_hot
+        } else {
+            self.t_cold
+        }
+    }
+    fn value(&self, _v: usize, s: &f64) -> f64 {
+        *s
+    }
+    fn update(&self, v: usize, _step: u64, u: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+        let (nx, ny) = (self.nx, self.ny);
+        let (i, j) = (v % nx, v / nx);
+        if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
+            return *u;
+        }
+        let u = *u;
+        u + self.r * ((input(v - 1) - 2.0 * u + input(v + 1)) + (input(v - nx) - 2.0 * u + input(v + nx)))
+    }
+}
+
+/// One board's configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardConfig {
+    /// The device's index in the plan (`node.idx` in the configuration).
+    pub idx: usize,
+    /// The JSON configuration for `dyne/cfg/<id>`.
+    pub json: String,
+    /// The CRC-32 the board must report when the run is done.
+    pub expected_crc32: u32,
+    /// The device's vertices, increasing.
+    pub own: Vec<usize>,
+    /// Its neighbouring devices, in face order: (link id, neighbour's index).
+    pub links: Vec<(u32, usize)>,
+}
+
+/// A plan the firmware cannot carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardError {
+    /// Device `device` has `neighbours` neighbouring devices (at most 4).
+    TooManyNeighbours { device: usize, neighbours: usize },
+    /// A link of device `device` carries `values` values (at most 170).
+    LinkTooLong { device: usize, values: usize },
+    /// The configuration of device `device` is `bytes` bytes (at most 4096).
+    ConfigTooLarge { device: usize, bytes: usize },
+    /// `peers` does not give one address per device.
+    Peers,
+}
+
+/// Most neighbouring devices of a board (`V2_MAX_IFACES` in `node-esp32`).
+pub const MAX_LINKS: usize = 4;
+/// Most values per link: one datagram of at most 1436 bytes.
+pub const MAX_LINK_VALUES: usize = 170;
+/// Most bytes of a configuration: one MQTT message of `node-esp32`.
+pub const MAX_CONFIG_BYTES: usize = 4096;
+
+/// Consecutive runs of an increasing list, each as `length · 2^24 + first`.
+fn runs(xs: &[usize]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < xs.len() {
+        let mut j = i + 1;
+        while j < xs.len() && xs[j] == xs[j - 1] + 1 {
+            j += 1;
+        }
+        out.push((j - i) as u64 * RUN_SCALE as u64 + xs[i] as u64);
+        i = j;
+    }
+    out
+}
+
+/// CRC-32 (IEEE 802.3) of the little-endian bytes of `values`, as the firmware reports it.
+pub fn crc32(values: &[f64]) -> u32 {
+    let mut c: u32 = 0xFFFF_FFFF;
+    for v in values {
+        for b in v.to_bits().to_le_bytes() {
+            c ^= b as u32;
+            for _ in 0..8 {
+                let m = (c & 1).wrapping_neg();
+                c = (c >> 1) ^ (0xEDB8_8320 & m);
+            }
+        }
+    }
+    !c
+}
+
+/// Each board's configuration for running `heat` split by `split` for `steps` steps. `peers[d]` is device `d`'s
+/// `ip:port`; `gen` is the configuration generation the boards echo in their acknowledgement.
+pub fn board_configs(
+    heat: &HeatGrid,
+    split: &Split,
+    steps: u64,
+    peers: &[String],
+    gen: u64,
+) -> Result<Vec<BoardConfig>, BoardError> {
+    let p = heat.problem();
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    if peers.len() != nd {
+        return Err(BoardError::Peers);
+    }
+    // needs[(from, to)]: vertices of device `from` that device `to` needs, increasing
+    let mut needs: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (to, ins) in p.inputs.iter().enumerate() {
+        for &from in ins {
+            let (df, dt) = (split.device[from], split.device[to]);
+            if df != dt {
+                needs.entry((df, dt)).or_default().push(from);
+            }
+        }
+    }
+    for vs in needs.values_mut() {
+        vs.sort_unstable();
+        vs.dedup();
+    }
+    // one link id per unordered pair of neighbouring devices, numbered in pair order
+    let mut link_id: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for &(a, b) in needs.keys() {
+        let n = link_id.len() as u32;
+        link_id.entry((a.min(b), a.max(b))).or_insert(n);
+    }
+    let values = run(&p, split, heat, steps).expect("the plan runs").values;
+
+    let mut out = Vec::with_capacity(nd);
+    for d in 0..nd {
+        let own: Vec<usize> = (0..p.len()).filter(|&v| split.device[v] == d).collect();
+        let links: Vec<(u32, usize, Vec<usize>, Vec<usize>)> = link_id
+            .iter()
+            .filter(|((a, b), _)| *a == d || *b == d)
+            .map(|(&(a, b), &id)| {
+                let e = if a == d { b } else { a };
+                let send = needs.get(&(d, e)).cloned().unwrap_or_default();
+                let recv = needs.get(&(e, d)).cloned().unwrap_or_default();
+                (id, e, send, recv)
+            })
+            .collect();
+        if links.len() > MAX_LINKS {
+            return Err(BoardError::TooManyNeighbours { device: d, neighbours: links.len() });
+        }
+        if let Some(n) = links.iter().map(|l| l.2.len().max(l.3.len())).find(|&n| n > MAX_LINK_VALUES) {
+            return Err(BoardError::LinkTooLong { device: d, values: n });
+        }
+        let mut cfg: Vec<(u32, String)> = vec_cfg(heat);
+        cfg.extend(runs(&own).into_iter().map(|r| (CFG_OWN_RUN, format!("{r}"))));
+        for (face, (_, _, send, recv)) in links.iter().enumerate() {
+            cfg.extend(runs(send).into_iter().map(|r| (CFG_SEND_RUN + face as u32, format!("{r}"))));
+            cfg.extend(runs(recv).into_iter().map(|r| (CFG_RECV_RUN + face as u32, format!("{r}"))));
+        }
+        let names = ["w", "e", "s", "n"];
+        let faces: Vec<String> = (0..4)
+            .map(|f| match links.get(f) {
+                Some((id, ..)) => format!("{{\"face\":\"{}\",\"key\":\"interface\",\"iface\":{id}}}", names[f]),
+                None => format!("{{\"face\":\"{}\",\"key\":\"zero_grad\"}}", names[f]),
+            })
+            .collect();
+        let cfg_json: Vec<String> = cfg.iter().map(|(k, v)| format!("[{k},{v}]")).collect();
+        let ifaces: Vec<String> =
+            links.iter().map(|(id, e, ..)| format!("{{\"id\":{id},\"peer\":\"{}\"}}", peers[*e])).collect();
+        let json = format!(
+            "{{\"gen\":{gen},\"cluster\":{{\"steps\":{steps},\"alpha\":1.0,\"dt\":1.0,\"step_period_ms\":0}},\
+             \"node\":{{\"idx\":{d}}},\
+             \"field2d\":{{\"nx\":1,\"ny\":1,\"ix0\":0,\"iy0\":0,\"h\":1.0,\"faces\":[{}],\"cfg\":[{}]}},\
+             \"ifaces\":[{}],\"mode\":{{\"field_every\":100,\"rt_every\":100}}}}",
+            faces.join(","),
+            cfg_json.join(","),
+            ifaces.join(",")
+        );
+        if json.len() > MAX_CONFIG_BYTES {
+            return Err(BoardError::ConfigTooLarge { device: d, bytes: json.len() });
+        }
+        let mine: Vec<f64> = own.iter().map(|&v| values[v]).collect();
+        out.push(BoardConfig {
+            idx: d,
+            json,
+            expected_crc32: crc32(&mine),
+            own,
+            links: links.iter().map(|(id, e, ..)| (*id, *e)).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// The model's configuration pairs (values printed exactly: Rust prints the shortest form that reads back).
+fn vec_cfg(heat: &HeatGrid) -> Vec<(u32, String)> {
+    Vec::from([
+        (CFG_MODEL, format!("{MODEL_HEAT_GRID}")),
+        (CFG_NX, format!("{}", heat.nx)),
+        (CFG_NY, format!("{}", heat.ny)),
+        (CFG_R, format!("{:?}", heat.r)),
+        (CFG_HOT_I0, format!("{}", heat.hot[0])),
+        (CFG_HOT_I1, format!("{}", heat.hot[1])),
+        (CFG_HOT_J0, format!("{}", heat.hot[2])),
+        (CFG_HOT_J1, format!("{}", heat.hot[3])),
+        (CFG_T_HOT, format!("{:?}", heat.t_hot)),
+        (CFG_T_COLD, format!("{:?}", heat.t_cold)),
+    ])
+}

@@ -12,8 +12,14 @@ default = ["std"]
 std = []
 
 [dependencies]
+# the configuration keys of split-actor (abi::split), for the boards' configurations (src/board.rs)
+dyne-wire = { path = "../dyne-wire" }
 
 [dev-dependencies]
 dyne-native = { path = "../dyne-native" }
 libm = "0.2"
 mlp-core = { path = "../mlp-core" }
+
+[[bin]]
+name = "dyne-split-plan"
+required-features = ["std"]
