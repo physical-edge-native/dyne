@@ -1,0 +1,12 @@
+[package]
+name = "dyne-split"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "Dyne's common form of splitting: a problem graph, the devices at hand, a split, its costs and its hard constraints"
+
+[dependencies]
+
+[dev-dependencies]
+dyne-native = { path = "../dyne-native" }

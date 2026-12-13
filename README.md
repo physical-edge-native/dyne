@@ -491,10 +491,11 @@ is in [docs/design/2026-11-17-state-of-the-field.md](docs/design/2026-11-17-stat
 
 ## Roadmap
 
-Used in the hardware run of 2026-11-21 (up to 16 devices): time synchronisation over
-Wi-Fi, over-the-air deployment of WebAssembly modules to all devices, the 2D wave
-equation on a device cluster, room-shape reconstruction from range sensors with
-USD and OpenFOAM export, and recording of inertial sensors (IMU) for fusion.
+Used in the hardware runs of 2026-11-21: time synchronisation over Wi-Fi and
+over-the-air deployment of WebAssembly modules to all devices; the 2D wave equation
+on 4, 8 and 16 devices; room-shape reconstruction from range sensors on six devices,
+with USD and OpenFOAM export; and recording of inertial sensors (IMU) on seven devices
+for fusion.
 Implemented and still to be run on hardware: replay of recorded device input
 against the simulator, and small networks trained in PyTorch imported via ONNX.
 
