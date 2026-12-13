@@ -1257,6 +1257,12 @@ PL=target/ci-split-plan; rm -rf "$PL"
 if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --split greedy:3,1,1,2 > "$PL.log" 2>&1 \
    && [ "$(ls "$PL"/cfg_idx*.json | wc -l)" -eq 4 ] && [ "$(grep -c '^idx .* crc32 0x' "$PL/expected.txt")" -eq 4 ]; then
   echo "split-plan       PASS (4 board configurations and their expected checksums)"
+  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlp" --split rows:4 > "$PL-mlp.log" 2>&1 \
+     && [ "$(grep -c '^idx .* crc32 0x' "$PL-mlp/expected.txt")" -eq 4 ]; then
+    echo "split-plan-mlp   PASS (the network over 4 boards: configurations and expected checksums)"
+  else
+    cat "$PL-mlp.log"; echo "split-plan-mlp   FAIL"; fail=1
+  fi
   if [ -n "$PY" ]; then
     "$PY" scripts/tests/check_cluster_configs.py "$PL" || { echo "cluster-configs  FAIL"; fail=1; }
   fi

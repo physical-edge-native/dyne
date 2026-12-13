@@ -201,3 +201,102 @@ fn the_built_in_model_is_the_generated_one() {
     assert_eq!(&b[..4], b"DYNM");
     assert_eq!(b.len(), 24 + 16 * 3 + 8 * (67 * 48 + 48 + 48 * 48 + 48 + 48 * 8 + 8));
 }
+
+/// The boards' network configurations from `dyne_split::board::mlp_board_configs` (what `dyne-split-plan --model
+/// mlp` writes), read field by field as node-esp32 reads them, drive the mlp .wasm devices to the CRC-32 the tool
+/// gives, and the output rows equal mlp-core's own inference.
+///
+/// The inputs travel as decimal numbers in the shortest form that reads back exactly; the reader must round
+/// correctly (serde_json with `float_roundtrip` here, cJSON's `strtod` on the boards). Without correct rounding the
+/// inputs differ in the last bit and the checksums do not match.
+#[test]
+fn board_configurations_of_the_network_give_the_expected_checksums() {
+    use dyne_split::board::{crc32, mlp_board_configs, MlpNet};
+    let bytes = std::fs::read(MODEL).unwrap();
+    let x = inputs(101);
+    let net = MlpNet::new(&bytes, x.clone()).unwrap();
+    let p = net.problem();
+    let off = mlp_offsets(&WIDTHS);
+    let wasm = std::fs::read(WASM).expect("build split-actor with --features mlp --target-dir target-mlp first");
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, &wasm[..]).unwrap();
+    let mut m = Box::new(new_mlp());
+    m.load_buf_mut()[..bytes.len()].copy_from_slice(&bytes);
+    assert_eq!(m.model_load(bytes.len()), LOAD_OK);
+    let mut want = vec![0.0; WIDTHS[3]];
+    m.eval_point(&x, &mut want);
+    for (name, s) in [("rows in 4 blocks", mlp_rows(&WIDTHS, 4, 0)), ("greedy over 3", greedy(&p, &devices(3), GreedyOptions::default()))] {
+        let nd = s.device.iter().max().unwrap() + 1;
+        let peers: Vec<String> = (0..nd).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let boards = mlp_board_configs(&net, &s, &peers, 3).unwrap();
+        let mut devs = Vec::new();
+        let mut ends: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for b in &boards {
+            let j: serde_json::Value = serde_json::from_str(&b.json).unwrap();
+            let mut store = wasmi::Store::new(&engine, ());
+            let linker: wasmi::Linker<()> = wasmi::Linker::new(&engine);
+            let f = linker.instantiate(&mut store, &module).unwrap().start(&mut store).unwrap();
+            let mem = f.get_memory(&store, "memory").unwrap();
+            let mut w = Wasm { store, mem, buf: 0, f };
+            for kv in j["field2d"]["cfg"].as_array().unwrap() {
+                w.call::<(u32, f64), ()>("dyne_cfg", (kv[0].as_u64().unwrap() as u32, kv[1].as_f64().unwrap()));
+            }
+            for (face, fc) in j["field2d"]["faces"].as_array().unwrap().iter().enumerate() {
+                if fc["key"] == "interface" {
+                    let id = fc["iface"].as_u64().unwrap();
+                    w.call::<(u32, u32, u64), ()>("dyne_set_face", (face as u32, BC_INTERFACE, id));
+                    ends.entry(id as u32).or_default().push(b.idx);
+                }
+            }
+            assert_eq!(w.call::<(u32, u32, u32, u32, f64, f64, f64), i32>("dyne_init2d", (1, 1, 0, 0, 1.0, 1.0, 1.0)), 0);
+            w.buf = w.call::<(), u32>("dyne_msg_buf", ());
+            devs.push(w);
+        }
+        let steps = j_steps(&boards[0].json);
+        assert_eq!(steps, WIDTHS.len() as u64 - 1);
+        for _ in 0..steps {
+            let mut mail: Vec<Vec<u8>> = vec![Vec::new(); nd];
+            for d in 0..nd {
+                let dev = &mut devs[d];
+                let (buf, cap): (u32, u32) = (dev.buf, dev.call("dyne_msg_cap", ()));
+                let n: u32 = dev.call("dyne_outbox_read", (buf, cap));
+                let mut v = vec![0u8; n as usize];
+                dev.mem.read(&dev.store, buf as usize, &mut v).unwrap();
+                let mut pos = 0;
+                while pos + 4 <= v.len() {
+                    let len = u32::from_le_bytes(v[pos..pos + 4].try_into().unwrap()) as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let (h, _, _) = dyne_wire::decode(&v[pos + 4..pos + 4 + len]).unwrap();
+                    let to = *ends[&h.src].iter().find(|&&e| e != d).unwrap();
+                    mail[to].extend_from_slice(&v[pos..pos + 4 + len]);
+                    pos += 4 + len;
+                }
+            }
+            for to in 0..nd {
+                let dev = &mut devs[to];
+                let buf = dev.buf;
+                dev.mem.write(&mut dev.store, buf as usize, &mail[to]).unwrap();
+                assert_eq!(dev.call::<(u32, u32), i32>("dyne_inbox_write", (buf, mail[to].len() as u32)), INBOX_OK);
+                assert_eq!(dev.call::<(), i32>("dyne_step", ()), STEP_OK);
+            }
+        }
+        let mut out = vec![f64::NAN; p.len()];
+        for (d, b) in boards.iter().enumerate() {
+            let n = devs[d].call::<(), u32>("dyne_len", ());
+            let vals: Vec<f64> = (0..n).map(|k| devs[d].call::<u32, f64>("dyne_get", k)).collect();
+            assert_eq!(crc32(&vals), b.expected_crc32, "{name}, device {d}");
+            for (k, &v) in b.own.iter().enumerate() {
+                out[v] = vals[k];
+            }
+        }
+        let got: Vec<u64> = out[off[3]..off[4]].iter().map(|y| y.to_bits()).collect();
+        assert_eq!(got, want.iter().map(|y| y.to_bits()).collect::<Vec<_>>(), "{name}: mlp-core's outputs");
+    }
+}
+
+fn j_steps(json: &str) -> u64 {
+    let j: serde_json::Value = serde_json::from_str(json).unwrap();
+    j["cluster"]["steps"].as_u64().unwrap()
+}
