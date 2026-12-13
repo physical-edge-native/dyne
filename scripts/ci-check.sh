@@ -1233,7 +1233,7 @@ fi
 echo "== [44] split plans on the devices' solver interface: split-actor.wasm vs exec::run (issue #340) =="
 if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-split-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
-  echo "split-actor      PASS (rectangles 2x2 and 3x3, greedy regions; shuffled, stale and duplicated messages; bit-exact against exec::run)"
+  echo "split-actor      PASS (rectangles 2x2 and 3x3, greedy regions; shuffled, stale and duplicated messages; bit-exact against exec::run; plans fit the firmware limits)"
 else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
