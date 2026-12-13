@@ -31,7 +31,7 @@ wasmi = "0.47"
 # The common form of splitting: plans, partitioners and the reference executor (exec::run)
 dyne-split = { path = "../dyne-split" }
 # Reads the boards' JSON configurations (dyne_split::board) the way node-esp32 does
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The reference inference of the network tests (tests/mlp.rs)
 mlp-core = { path = "../mlp-core" }
 

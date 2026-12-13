@@ -143,6 +143,22 @@ pub fn board_configs(
     gen: u64,
 ) -> Result<Vec<BoardConfig>, BoardError> {
     let p = heat.problem();
+    let values = run(&p, split, heat, steps).expect("the plan runs").values;
+    configs(&p, split, steps, &values, &|_, _| vec_cfg(heat), peers, gen)
+}
+
+/// The shared part: links, plan lists, faces, the JSON and the firmware's limits, for any model. `model_cfg(d, own)`
+/// gives device `d`'s model pairs (before the plan lists); `values` are every vertex's values after `steps` steps.
+#[allow(clippy::too_many_arguments)]
+fn configs(
+    p: &Problem,
+    split: &Split,
+    steps: u64,
+    values: &[f64],
+    model_cfg: &dyn Fn(usize, &[usize]) -> Vec<(u32, String)>,
+    peers: &[String],
+    gen: u64,
+) -> Result<Vec<BoardConfig>, BoardError> {
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     if peers.len() != nd {
         return Err(BoardError::Peers);
@@ -167,8 +183,6 @@ pub fn board_configs(
         let n = link_id.len() as u32;
         link_id.entry((a.min(b), a.max(b))).or_insert(n);
     }
-    let values = run(&p, split, heat, steps).expect("the plan runs").values;
-
     let mut out = Vec::with_capacity(nd);
     for d in 0..nd {
         let own: Vec<usize> = (0..p.len()).filter(|&v| split.device[v] == d).collect();
@@ -188,7 +202,7 @@ pub fn board_configs(
         if let Some(n) = links.iter().map(|l| l.2.len().max(l.3.len())).find(|&n| n > MAX_LINK_VALUES) {
             return Err(BoardError::LinkTooLong { device: d, values: n });
         }
-        let mut cfg: Vec<(u32, String)> = vec_cfg(heat);
+        let mut cfg: Vec<(u32, String)> = model_cfg(d, &own);
         cfg.extend(runs(&own).into_iter().map(|r| (CFG_OWN_RUN, format!("{r}"))));
         for (face, (_, _, send, recv)) in links.iter().enumerate() {
             cfg.extend(runs(send).into_iter().map(|r| (CFG_SEND_RUN + face as u32, format!("{r}"))));
@@ -242,4 +256,91 @@ fn vec_cfg(heat: &HeatGrid) -> Vec<(u32, String)> {
         (CFG_T_HOT, format!("{:?}", heat.t_hot)),
         (CFG_T_COLD, format!("{:?}", heat.t_cold)),
     ])
+}
+
+/// A network for the boards: `mlp-core`'s `.dynm` model (the one built into `split-actor`'s `mlp` build) and the
+/// inputs.
+pub struct MlpNet {
+    net: std::boxed::Box<mlp_core::Mlp>,
+    /// Layer widths: the inputs, then each layer's outputs.
+    pub widths: Vec<usize>,
+    /// First vertex of each layer and the number of vertices (as `crate::build::mlp_offsets`).
+    off: Vec<usize>,
+    pub inputs: Vec<f64>,
+}
+
+impl MlpNet {
+    /// Reads a `.dynm` model; `inputs` must have the model's input width.
+    pub fn new(dynm: &[u8], inputs: Vec<f64>) -> Option<MlpNet> {
+        let mut net = std::boxed::Box::new(mlp_core::new_mlp());
+        if dynm.len() > net.load_buf_mut().len() {
+            return None;
+        }
+        net.load_buf_mut()[..dynm.len()].copy_from_slice(dynm);
+        if net.model_load(dynm.len()) != mlp_core::LOAD_OK || inputs.len() != net.n_in() {
+            return None;
+        }
+        let mut widths = Vec::from([net.n_in()]);
+        widths.extend((0..net.n_layers()).map(|l| net.layer(l).n_out));
+        let off = crate::build::mlp_offsets(&widths);
+        Some(MlpNet { net, widths, off, inputs })
+    }
+
+    /// The problem graph of the network (`crate::build::mlp`).
+    pub fn problem(&self) -> Problem {
+        crate::build::mlp(&self.widths)
+    }
+}
+
+impl VertexModel for MlpNet {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        if v < self.widths[0] {
+            self.inputs[v]
+        } else {
+            0.0
+        }
+    }
+    fn value(&self, _v: usize, s: &f64) -> f64 {
+        *s
+    }
+    /// The same operations, in the same order, as `split-actor`'s `mlp` model and `mlp_core::Mlp::eval_point`.
+    fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+        let o = &self.off;
+        if v < o[1] {
+            return *own;
+        }
+        let layers = self.widths.len() - 1;
+        let l = (1..=layers).rev().find(|&l| v >= o[l]).unwrap_or(1);
+        let m = &self.net;
+        let ly = m.layer(l - 1);
+        let j = v - o[l];
+        let w_row = ly.w_off + j * ly.n_in;
+        let mut acc = 0.0f64;
+        for i in 0..ly.n_in {
+            acc += m.param(w_row + i) * input(o[l - 1] + i);
+        }
+        acc += m.param(ly.w_off + ly.n_in * ly.n_out + j);
+        let y = mlp_core::activate(ly.act, acc);
+        match m.clip() {
+            Some((lo, hi)) if l == layers => mlp_core::clip_value(y, lo, hi),
+            _ => y,
+        }
+    }
+}
+
+/// Each board's configuration for running `net` split by `split` on `split-actor`'s `mlp` build (which must be
+/// built with the same model), and the CRC-32 each board must report. The run takes as many steps as the network
+/// has layers; each device that holds inputs receives their values.
+pub fn mlp_board_configs(net: &MlpNet, split: &Split, peers: &[String], gen: u64) -> Result<Vec<BoardConfig>, BoardError> {
+    let p = net.problem();
+    let steps = (net.widths.len() - 1) as u64;
+    let values = run(&p, split, net, steps).expect("the plan runs").values;
+    let n_in = net.widths[0];
+    let model_cfg = |_d: usize, own: &[usize]| -> Vec<(u32, String)> {
+        let mut c = Vec::from([(CFG_MODEL, format!("{MODEL_MLP}"))]);
+        c.extend(own.iter().filter(|&&v| v < n_in).map(|&v| (CFG_INPUT + v as u32, format!("{:?}", net.inputs[v]))));
+        c
+    };
+    configs(&p, split, steps, &values, &model_cfg, peers, gen)
 }
