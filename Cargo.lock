@@ -78,6 +78,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyne-split"
+version = "0.2.0"
+dependencies = [
+ "dyne-native",
+]
+
+[[package]]
 name = "dyne-swarm"
 version = "0.2.0"
 

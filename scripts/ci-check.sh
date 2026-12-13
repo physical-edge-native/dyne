@@ -59,7 +59,7 @@
 #      Also (issue #269): the tutorial's step-5 variant with the left border's terms reordered must FAIL, and
 #      scripts/field1d_compare.py (the 1D device-vs-simulator comparison) must PASS on a record made from a 4-device
 #      simulator run and FAIL when one value of it is changed by one unit in the last place.
-#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export): cargo doc with
+#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export, dyne-split): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
 #  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
 #      shape grid solver builds the furnished room of crates/dyne-sim2d/scenes/room6.txt from simulated
@@ -173,7 +173,10 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
-#  36. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
+#  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
+#      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
+#      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
+#  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD. Needs the full history
 #      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
 #
@@ -573,10 +576,16 @@ else
 fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
-if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
+if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export -p dyne-split; then
   echo "cargo doc        OK"
 else
   echo "cargo doc        FAIL (warnings in the API documentation)"; fail=1
+fi
+# Issue #332: the common form of splitting builds without the standard library, so a device can carry a plan
+if cargo build -q -p dyne-split --target wasm32-unknown-unknown; then
+  echo "dyne-split       OK (no_std build for wasm32)"
+else
+  echo "dyne-split       FAIL (no_std build for wasm32)"; fail=1
 fi
 
 echo "== [17] OpenFOAM case with the walls of a simulated room (OpenFOAM not run) (issue #91) =="
@@ -995,8 +1004,30 @@ else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
 fi
 
-echo "== [36] export of the digital twin for biot, with history (scripts/biot-export.sh, issue #331) =="
-if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && git subtree --help > /dev/null 2>&1; then
+echo "== [39] slide-size figures from published records (issue #204) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
+  rm -rf target/ci-report
+  # the error-bound figure (#197) runs the learned solver in dyne-sim; its WebAssembly is built in step 23
+  WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  if "$PY" scripts/report_figures.py --out target/ci-report --sim "$SIM1" --wasm "$WPF" --fd-wasm "$W1" \
+       > target/ci-report.log 2>&1 \
+     && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
+     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ] \
+     && [ -s target/ci-report/twin-growth-2026-11-21.png ]; then
+    echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
+  else
+    cat target/ci-report.log; echo "report-figures   FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "report-figures   FAIL (numpy and matplotlib are required here: pip install numpy matplotlib)"; fail=1
+else
+  echo "report-figures   SKIP (numpy or matplotlib not installed)"
+fi
+
+echo "== [40] export of the digital twin for biot, with history (scripts/biot-export.sh, issue #331) =="
+# (git subtree is a script in git's exec path; `git subtree --help` fails where no man page is installed, e.g. macOS)
+if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e "$(git --exec-path)/git-subtree" ]; then
   rm -rf target/ci-biot-export
   if bash scripts/biot-export.sh target/ci-biot-export HEAD > target/ci-biot-export.log 2>&1; then
     echo "biot-export      PASS ($(tail -1 target/ci-biot-export.log | grep -o '[0-9]* commits'); moved paths equal dyne's)"
