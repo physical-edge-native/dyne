@@ -65,6 +65,14 @@
 //!   --scene PATH --h H … with the heat solver: the grid covers the scene's bounding rectangle with spacing H
 //!     (only the extent is used; walls, furniture and distance sensors are ignored by the heat solver)
 //!   --init-value T0 … every grid point starts at T0 (written with dyne_set after dyne_init2d)
+//!   --source x0,y0,vx,vy,amp,sigma,freq,on,off … a source term (issue #317; heat2d-actor and wave2d-actor): position
+//!     (x0, y0) moving at (vx, vy), strength amp, Gaussian width sigma (0 = one grid point), frequency freq (0 =
+//!     constant), active for steps on <= step < off. Repeatable; every node and the single-node run get the same list
+//!     in the same order (dyne_source_add after dyne_init2d), so the split run stays bit-exact
+//!   --field-every N --field-dir DIR … (issue #318; heat, waves and other single-field solvers) writes the split field
+//!     and the single-node field after every N-th step as DIR/split_stepNNNNN.npy and DIR/single_stepNNNNN.npy
+//!     (NumPy .npy, little-endian f64, shape (ny, nx), row j = grid row j). Each device's block is copied when that
+//!     device finishes the step, so the split file is the same step everywhere; points of a device that is away are NaN
 //!   --temp-sensors CSV … point readings (columns id, x, y, T). Each reading goes to the node owning its nearest
 //!     grid point; after every --obs-period K-th step (default 1) that node calls dyne_observe(k, T, gamma), i.e.
 //!     u_k ← u_k + gamma·(T − u_k) (nudging, gamma = --nudge-gamma, default 0.5, 0 < gamma ≤ 1). The single-node
@@ -232,6 +240,9 @@ struct Config {
     perf_log: Option<String>,
     /// --snapshot-every N --snapshot-dir DIR: N ステップごとに単一ノード解の形の場 (phi, d, w, truth) を書く (#157)
     snapshot_every: u64,
+    /// --field-every N --field-dir DIR (issue #318): split and single-node fields every N steps, as .npy
+    field_every: u64,
+    field_dir: Option<String>,
     snapshot_dir: Option<String>,
     /// --cfg キー=値 (繰り返し可): 格子型以外のアクターへ dyne_init2d の前に dyne_cfg で渡す
     /// (波動方程式のアクターの初期条件・吸収境界など。2026-11-11、docs/2026-11-11-wave2d.md)
@@ -262,6 +273,8 @@ struct Config {
     obs_period: u64,
     /// --init-value T0: uniform initial value written with dyne_set after dyne_init2d
     init_value: Option<f64>,
+    /// --source (issue #317): source terms given to every node and to the single-node run
+    sources: Vec<[f64; 9]>,
 }
 
 fn parse_ms(s: &str) -> u64 {
@@ -330,6 +343,8 @@ fn parse_args() -> Config {
         growth_csv: None,
         perf_log: None,
         snapshot_every: 0,
+        field_every: 0,
+        field_dir: None,
         snapshot_dir: None,
         extra_cfg: Vec::new(),
         dump_node: None,
@@ -343,6 +358,7 @@ fn parse_args() -> Config {
         nudge_gamma: 0.5,
         obs_period: 1,
         init_value: None,
+        sources: Vec::new(),
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -469,6 +485,8 @@ fn parse_args() -> Config {
             "--growth-csv" => c.growth_csv = Some(val),
             "--perf-log" => c.perf_log = Some(val),
             "--snapshot-every" => c.snapshot_every = val.parse().unwrap(),
+            "--field-every" => c.field_every = val.parse().expect("--field-every <steps>"),
+            "--field-dir" => c.field_dir = Some(val),
             "--snapshot-dir" => c.snapshot_dir = Some(val),
             "--track-scale-m" => c.track_scale = Some(val.parse().unwrap()),
             "--dump-node" => c.dump_node = Some(val.parse().unwrap()),
@@ -485,6 +503,11 @@ fn parse_args() -> Config {
             "--nudge-gamma" => c.nudge_gamma = val.parse().expect("--nudge-gamma <gamma>"),
             "--obs-period" => c.obs_period = val.parse().expect("--obs-period <steps>"),
             "--init-value" => c.init_value = Some(val.parse().expect("--init-value <value>")),
+            "--source" => {
+                let v: Vec<f64> = val.split(',').map(|t| t.trim().parse().expect("--source x0,y0,vx,vy,amp,sigma,freq,on,off")).collect();
+                assert_eq!(v.len(), 9, "--source takes 9 values: x0,y0,vx,vy,amp,sigma,freq,on,off");
+                c.sources.push(v.try_into().unwrap());
+            }
             "--cfg" => {
                 let (k, v) = val.split_once('=').expect("--cfg キー=値");
                 c.extra_cfg.push((k.parse().unwrap(), v.parse().unwrap()));
@@ -537,6 +560,8 @@ struct Actor2d {
     observe: Option<wasmi::TypedFunc<(u32, f64, f64), f64>>,
     /// dyne_set_step(step) -> i32 (issue #142; a rejoining device starts at its neighbours' step)
     set_step: Option<wasmi::TypedFunc<u64, i32>>,
+    /// dyne_source_add(x0, y0, vx, vy, amp, sigma, freq, on, off) -> index (issue #317)
+    source_add: Option<wasmi::TypedFunc<(f64, f64, f64, f64, f64, f64, f64, u64, u64), i32>>,
     /// dyne_cfg の呼び出しの控え (--replay-record の actor_setup 用)
     cfg_trace: Vec<(u32, f64)>,
     buf: u32,
@@ -609,6 +634,7 @@ impl Actor2d {
             set: opt!("dyne_set", (u32, f64), ()),
             observe: opt!("dyne_observe", (u32, f64, f64), f64),
             set_step: opt!("dyne_set_step", u64, i32),
+            source_add: opt!("dyne_source_add", (f64, f64, f64, f64, f64, f64, f64, u64, u64), i32),
             cfg_trace: Vec::new(),
             memory,
             store,
@@ -978,6 +1004,15 @@ fn setup_faces_init(a: &mut Actor2d, b: &Block, cfg: &Config, g: &GridGeom) {
             f.call(&mut a.store, (k, v)).unwrap();
         }
     }
+    if !cfg.sources.is_empty() {
+        // Source terms (issue #317): the same list in the same order on every node and on the single-node run
+        assert!(a.log.is_none(), "--source is not recorded by --dump-node");
+        let f = a.source_add.expect("--source needs an actor with dyne_source_add (heat2d-actor, wave2d-actor)");
+        for v in &cfg.sources {
+            let rc = f.call(&mut a.store, (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] as u64, v[8] as u64)).unwrap();
+            assert!(rc >= 0, "dyne_source_add rejected {v:?} (rc={rc})");
+        }
+    }
 }
 
 /// A temperature reading at a point (issue #96): one row of --temp-sensors
@@ -1153,6 +1188,8 @@ struct Sim {
     perf: Option<String>,
     /// Last innovation y - u (before nudging) of each reading
     innov: Vec<f64>,
+    /// --field-every (issue #318): the split field at each written step, assembled as the devices finish that step
+    field_split: std::collections::BTreeMap<u64, Vec<f64>>,
     /// For --rejoin (issue #142): what a new device is built from
     rejoin_ctx: Option<(wasmi::Engine, wasmi::Module, GridGeom)>,
     /// Leave/rejoin schedule (issue #142) and whether it is used
@@ -1388,6 +1425,17 @@ impl Sim {
                 let d = f.call(&mut n.actor.store, (k, self.temp[si].value, self.cfg.nudge_gamma)).unwrap();
                 self.innov[si] = d;
             }
+        }
+        // Split field every N steps (issue #318): this device's block, after its step and its nudging
+        if self.cfg.field_every > 0 && (n.cur_step + 1) % self.cfg.field_every == 0 {
+            let (nx, ny) = (self.cfg.nx, self.cfg.ny);
+            let b = n.block.clone();
+            let mut f = Fields { phi: Vec::new(), d: Vec::new(), w: Vec::new() };
+            f.phi = std::mem::take(self.field_split.entry(n.cur_step + 1).or_insert_with(|| vec![f64::NAN; nx * ny]));
+            f.d = vec![0.0; nx * ny];
+            f.w = vec![0.0; nx * ny];
+            read_block(&mut n.actor, &b, nx, &mut f);
+            self.field_split.insert(n.cur_step + 1, f.phi);
         }
         n.phase = Phase::Computing;
         if self.replay.is_some() || self.rec.is_some() {
@@ -1769,6 +1817,30 @@ struct Fields {
     phi: Vec<f64>,
     d: Vec<f64>,
     w: Vec<f64>,
+}
+
+/// DIR/<kind>_stepNNNNN.npy for --field-every (issue #318)
+fn field_path(cfg: &Config, kind: &str, step: u64) -> std::path::PathBuf {
+    std::path::Path::new(cfg.field_dir.as_ref().expect("--field-dir")).join(format!("{kind}_step{step:05}.npy"))
+}
+
+/// Writes a NumPy .npy file (format 1.0): little-endian f64, C order, shape (rows, cols) (issue #318)
+fn write_npy(path: &std::path::Path, data: &[f64], rows: usize, cols: usize) {
+    assert_eq!(data.len(), rows * cols);
+    let mut header = format!("{{'descr': '<f8', 'fortran_order': False, 'shape': ({rows}, {cols}), }}");
+    // magic (6) + version (2) + header length (2) + header, padded with spaces and ended by \n to a multiple of 64
+    let unpadded = 10 + header.len() + 1;
+    header.push_str(&" ".repeat((64 - unpadded % 64) % 64));
+    header.push('\n');
+    let mut out = Vec::with_capacity(10 + header.len() + 8 * data.len());
+    out.extend_from_slice(b"\x93NUMPY");
+    out.extend_from_slice(&[1, 0]);
+    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    for v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, out).expect("--field-dir: write");
 }
 
 fn read_block(a: &mut Actor2d, b: &Block, nx: usize, f: &mut Fields) {
@@ -2434,6 +2506,7 @@ fn main() {
         rcheck_bad: 0,
         last_progress_us: 0,
         innov: vec![f64::NAN; temp.len()],
+        field_split: std::collections::BTreeMap::new(),
         temp: temp.clone(),
         perf: cfg.perf_log.as_ref().map(|_| String::new()),
         rejoin_ctx: if cfg.rejoins.is_empty() && cfg.returns.is_empty() { None } else { Some((engine.clone(), module.clone(), geom)) },
@@ -2475,6 +2548,14 @@ fn main() {
         }
         let b = n.block.clone();
         read_block(&mut n.actor, &b, cfg.nx, &mut split_f);
+    }
+    if cfg.field_every > 0 || cfg.field_dir.is_some() {
+        assert!(cfg.field_every >= 1 && cfg.field_dir.is_some(), "--field-every N and --field-dir DIR go together");
+        assert!(!is_shape, "--field-every is for single-field solvers (heat, waves); the shape solver has --snapshot-every");
+        std::fs::create_dir_all(cfg.field_dir.as_ref().unwrap()).expect("--field-dir: create");
+        for (step, phi) in &sim.field_split {
+            write_npy(&field_path(&cfg, "split", *step), phi, cfg.ny, cfg.nx);
+        }
     }
     if let Some(dn) = cfg.dump_node {
         let path = cfg.dump_file.clone().expect("--dump-node には --dump-file が必要");
@@ -2561,6 +2642,11 @@ fn main() {
                 for t in &temp {
                     f.call(&mut single.store, ((t.gj * cfg.nx + t.gi) as u32, t.value, cfg.nudge_gamma)).unwrap();
                 }
+            }
+            if cfg.field_every > 0 && (s + 1) % cfg.field_every == 0 {
+                let mut ff = blank();
+                read_block(&mut single, &whole, cfg.nx, &mut ff);
+                write_npy(&field_path(&cfg, "single", s + 1), &ff.phi, cfg.ny, cfg.nx);
             }
             if cfg.track_csv.is_some() && (s + 1) % cfg.track_every == 0 {
                 let mut tf = blank();

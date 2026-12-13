@@ -59,7 +59,7 @@
 #      Also (issue #269): the tutorial's step-5 variant with the left border's terms reordered must FAIL, and
 #      scripts/field1d_compare.py (the 1D device-vs-simulator comparison) must PASS on a record made from a 4-device
 #      simulator run and FAIL when one value of it is changed by one unit in the last place.
-#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export): cargo doc with
+#  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export, dyne-split): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
 #  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
 #      shape grid solver builds the furnished room of crates/dyne-sim2d/scenes/room6.txt from simulated
@@ -125,6 +125,9 @@
 #      at most the end deviation plus the grid residual (per device). The same synthetic check in 2D and 3D (theory/guarantee/heat_nd.py,
 #      issue #197; r up to 1/4 and 1/6), and a classical grid just above that limit must have ||Phi||_inf > 1.
 #      Needs numpy (required when REQUIRE_NUMPY=1, CI).
+#  23b. the same kind of bound for the wave equation, in its discrete energy (theory/guarantee/wave_residual_bound.py,
+#      issue #329): defects on a block of a 40x40 grid stay under the energy bound for three Courant numbers and both
+#      fixed-value and zero-gradient edges; the worst case and the limit are sharp. numpy only.
 #  24. cooperative-run log (issue #167): dyne-sim2d --perf-log on a 2x2 heat run with 5 ms latency, 10 ms jitter and
 #      10 % loss (300 steps, seed 42); the split result must stay bit-exact, scripts/coop_perf.py --check-sim must find
 #      the latency inside the configured range with the expected median, and the counts of messages sent and received
@@ -175,6 +178,9 @@
 #      and a 3-degree sigma raises it; with the angle calibration (--calibrate-yaw, step 2 of the issue) the 3-degree case
 #      comes back to pinned values within 0.2 mm of the baseline's mean, with a residual angle error below 0.05 deg.
 #      The unit tests run in step 1.
+#  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
+#      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
+#      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -228,6 +234,41 @@ expect_pass "leave_2x2"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 
 expect_pass "leave_2x2_loss" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --leave 1@100 --rejoin 1@300 --loss 0.2 --lat-ms 5 --lat-jitter-ms 3 --seed 7
 expect_pass "leave_3x2_loss" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --leave 4@120 --rejoin 4@260 --leave 2@200 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
 expect_pass "leave_wave_2x2" "$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 --steps 300 --leave 2@50 --rejoin 2@150 --loss 0.1 --lat-ms 3
+# Issue #317: source terms (moving and switching Gaussian, switching point source, oscillating point source) keep the
+# split run bit-exact with the single-node run, also with loss and delay, and they change the result.
+WWAV="crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm"
+SRC_HEAT="--source 0.3,0.3,0.002,0.001,50,0.05,0,20,250 --source 0.7,0.6,0,0,30,0,0,100,300"
+SRC_WAVE="--source 0.4,0.5,0,0,1,0,3,0,200 --source 0.6,0.3,0,0,0.5,0.04,5,50,300"
+# shellcheck disable=SC2086
+expect_pass "source_heat_3x2" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 300 $SRC_HEAT --loss 0.15 --lat-ms 5
+# shellcheck disable=SC2086
+expect_pass "source_wave_2x2" "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15 $SRC_WAVE --loss 0.1 --lat-ms 3
+crc_of() { "$@" | grep -o "single [0-9a-f]*" | tail -n 1; }
+# shellcheck disable=SC2086
+if [ "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300)" != "$(crc_of "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 300 $SRC_HEAT)" ] \
+   && [ "$(crc_of "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15)" != "$(crc_of "$SIM2" --wasm "$WWAV" --quiet --px 2 --py 2 --steps 300 --cfg 7=15 $SRC_WAVE)" ]; then
+  echo "source_effect    PASS (the sources change the heat and wave results)"
+else
+  echo "source_effect    FAIL (a source left the result unchanged)"; fail=1
+fi
+# Issue #318: --field-every writes the split and single-node fields as .npy every N steps; every split file must equal
+# its single-node file byte for byte (heat 3x2 with loss and delay, waves 2x2 with absorbing edges).
+FDIR=target/ci-field-every; rm -rf "$FDIR"
+"$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 300 --loss 0.15 --lat-ms 5 \
+  --field-every 50 --field-dir "$FDIR/heat" > /dev/null 2>&1 || true
+"$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --px 2 --py 2 \
+  --steps 300 --cfg 7=15 --loss 0.1 --lat-ms 3 --field-every 100 --field-dir "$FDIR/wave" > /dev/null 2>&1 || true
+fe_n=0; fe_bad=0
+for f in "$FDIR"/heat/split_*.npy "$FDIR"/wave/split_*.npy; do
+  [ -f "$f" ] || continue
+  fe_n=$((fe_n + 1))
+  cmp -s "$f" "${f/split_/single_}" || fe_bad=$((fe_bad + 1))
+done
+if [ "$fe_n" = "9" ] && [ "$fe_bad" = "0" ]; then
+  echo "field_every      PASS (9 split .npy files equal their single-node files byte for byte)"
+else
+  echo "field_every      FAIL ($fe_n split files, $fe_bad differ; want 9 and 0)"; fail=1
+fi
 # Detection mode (issue #142): a device fails and the PC, missing its heartbeat for --detect-ms, announces the
 # leave to its neighbours; the device returns and joins at the neighbours' latest step + 10. The run must match the
 # lockstep run of the schedule it produced, and that schedule (closed faces, device/face:from-to) is pinned, so the
@@ -299,6 +340,7 @@ if [ -z "$cc_bin" ]; then
   echo "perf             SKIP (no C compiler)"
   echo "wire2            SKIP (no C compiler)"
   echo "wire2_malformed  SKIP (no C compiler)"
+  echo "energy           SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -311,6 +353,8 @@ else
   # issue #230: the firmware's C decoder of wire format v2 (golden bytes, and malformed input)
   host_test wire2 node-esp32/host_test/wire2_selftest.c node-esp32/main/dyne_wire2.c
   host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
+  # issue #310: schedule of the energy measurement's sending state (rate exact over time, request limits)
+  host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
   rm -rf "$tdir"
 fi
 
@@ -534,10 +578,16 @@ else
 fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
-if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export; then
+if RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dyne-wire -p dyne-core -p dyne-native -p dyne-export -p dyne-split; then
   echo "cargo doc        OK"
 else
   echo "cargo doc        FAIL (warnings in the API documentation)"; fail=1
+fi
+# Issue #332: the common form of splitting builds without the standard library, so a device can carry a plan
+if cargo build -q -p dyne-split --target wasm32-unknown-unknown; then
+  echo "dyne-split       OK (no_std build for wasm32)"
+else
+  echo "dyne-split       FAIL (no_std build for wasm32)"; fail=1
 fi
 
 echo "== [17] OpenFOAM case with the walls of a simulated room (OpenFOAM not run) (issue #91) =="
@@ -719,6 +769,19 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "residual-bound   FAIL (numpy is required here)"; fail=1
 else
   echo "residual-bound   SKIP (numpy not installed)"
+fi
+
+echo "== [23b] error bound for the wave equation, energy norm (issue #329) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if "$PY" theory/guarantee/wave_residual_bound.py > target/ci-wave-bound.log 2>&1; then
+    grep -E "worst case|just above the limit|PASS" target/ci-wave-bound.log
+  else
+    cat target/ci-wave-bound.log; echo "wave-bound       FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "wave-bound       FAIL (numpy is required here)"; fail=1
+else
+  echo "wave-bound       SKIP (numpy not installed)"
 fi
 
 echo "== [24] cooperative-run log: latency, jitter, throughput (issue #167) =="
@@ -952,6 +1015,27 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "yaw-error        SKIP (no Python)"
+fi
+
+echo "== [39] slide-size figures from published records (issue #204) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
+  rm -rf target/ci-report
+  # the error-bound figure (#197) runs the learned solver in dyne-sim; its WebAssembly is built in step 23
+  WPF="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  if "$PY" scripts/report_figures.py --out target/ci-report --sim "$SIM1" --wasm "$WPF" --fd-wasm "$W1" \
+       > target/ci-report.log 2>&1 \
+     && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
+     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ] \
+     && [ -s target/ci-report/twin-growth-2026-11-21.png ]; then
+    echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
+  else
+    cat target/ci-report.log; echo "report-figures   FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "report-figures   FAIL (numpy and matplotlib are required here: pip install numpy matplotlib)"; fail=1
+else
+  echo "report-figures   SKIP (numpy or matplotlib not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
