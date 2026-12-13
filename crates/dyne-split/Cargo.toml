@@ -11,3 +11,4 @@ description = "Dyne's common form of splitting: a problem graph, the devices at 
 [dev-dependencies]
 dyne-native = { path = "../dyne-native" }
 libm = "0.2"
+mlp-core = { path = "../mlp-core" }
