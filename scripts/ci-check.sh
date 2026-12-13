@@ -173,6 +173,9 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  36. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
+#      history (git subtree split) and every moved directory and file equals dyne's at HEAD. Needs the full history
+#      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -990,6 +993,20 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [36] export of the digital twin for biot, with history (scripts/biot-export.sh, issue #331) =="
+if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && git subtree --help > /dev/null 2>&1; then
+  rm -rf target/ci-biot-export
+  if bash scripts/biot-export.sh target/ci-biot-export HEAD > target/ci-biot-export.log 2>&1; then
+    echo "biot-export      PASS ($(tail -1 target/ci-biot-export.log | grep -o '[0-9]* commits'); moved paths equal dyne's)"
+  else
+    cat target/ci-biot-export.log; echo "biot-export      FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_HISTORY:-0}" = "1" ]; then
+  echo "biot-export      FAIL (needs the full history and git subtree)"; fail=1
+else
+  echo "biot-export      SKIP (shallow clone or no git subtree)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
