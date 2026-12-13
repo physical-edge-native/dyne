@@ -1,24 +1,34 @@
-//! vib-actor: the vibration field's solver for the devices (issue #202), first part.
+//! vib-actor: the vibration field's solver for the devices (issue #202).
 //!
 //! Design record: `docs/design/2026-12-04-vibration-firmware.md`. The interface is that of the IMU fusion solver
 //! (`dyne_wire::abi::imu`): the 2D field entry points plus `dyne_imu_push` and `dyne_imu_need_until_us`, so the
 //! firmware's `feed.imu` path runs it unchanged. Constants: `dyne_wire::abi::vib`.
 //!
-//! This first part computes the device's own windows with `vib_core::Bands`: band energies, peak and onset of one
-//! accelerometer axis per window, with samples assigned to windows by time stamp. Window 0 is a warm-up without output
-//! (the filters settle after the step of gravity at the first sample; `AXIS_AUTO` picks the axis closest to gravity). It sends no neighbour messages
-//! yet (the outbox is empty and inbox messages are accepted and ignored); the one-hop exchange and the fit
-//! (`vib_core::locate_coarse_fine`) are the next part.
+//! 1. Own windows (`vib_core::Bands`): band energies, peak and onset of one accelerometer axis per window, with samples
+//!    assigned to windows by time stamp. Window 0 is a warm-up without output (the filters settle after the step of
+//!    gravity at the first sample; `AXIS_AUTO` picks the axis closest to gravity).
+//! 2. Exchange: every step, each face neighbour gets one `IFACE_BAND` message (`QTY_INERTIAL`) with the device's own
+//!    last finished window and the records it last received directly from its neighbours (one hop of relay), so two
+//!    steps after a window ends a device holds every device within two grid steps: its 3 × 3 neighbourhood and the
+//!    devices two steps away in a straight line (13 inside a large grid, 6 at a corner of a 3 × 3 grid).
+//! 3. Fit: two steps after a window ends, the loudest device with an onset locates the source from the records it
+//!    holds for that window, with `vib_core::locate_coarse_fine` (design record, Decisions 3 and 4).
 //!
 //! Written by an AI assistant (Claude Code).
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
-use dyne_wire::abi::field2d::{INBOX_OK, STEP_OK};
+use dyne_wire as wire;
+use dyne_wire::abi::field2d::{BC_INTERFACE, INBOX_MALFORMED, INBOX_OK, INBOX_REJECTED, STEP_OK};
 use dyne_wire::abi::vib::*;
-use vib_core::{Bands, Window, DEFAULT_BANDS_HZ};
+use vib_core::{locate_coarse_fine, Bands, Decay, Window, DEFAULT_BANDS_HZ, MAX_DEVICES};
 
-const SCRATCH_CAP: usize = 512;
+/// Values of one record (x, y, window, three energies, onset flag).
+const PR: usize = PER_RECORD as usize;
+/// Records a device keeps from its neighbourhood (12 others per window inside a large grid; the oldest window goes first).
+const HELD_CAP: usize = 32;
+
+const SCRATCH_CAP: usize = 1536;
 
 /// The solver's state (one per WebAssembly instance; a fresh value per native test).
 pub struct Vib {
@@ -46,6 +56,29 @@ pub struct Vib {
     out_onset_us: i64,
     late: u64,
     rejected: u64,
+    dropped: u64,
+    /// step in which `out_win` finished
+    fin_step: u64,
+    // neighbours and fit settings
+    kind: [u32; 4],
+    iface: [u32; 4],
+    pos: (f64, f64),
+    fit_coarse: f64,
+    fit_fine: f64,
+    fit_r_min: f64,
+    fit_decay: f64,
+    /// the own record of each face neighbour, as last received (relayed to the other neighbours)
+    direct: [[f64; PR]; 4],
+    has_direct: [bool; 4],
+    /// records received for recent windows (own record not included)
+    held: [[f64; PR]; HELD_CAP],
+    n_held: usize,
+    /// the last window for which the fit was considered, and the last fit
+    fit_checked: i64,
+    fit_win: i64,
+    fit: [f64; 4],
+    fit_n: u32,
+    band: [u8; 8 * PR * 5],
     scratch: [u8; SCRATCH_CAP],
 }
 
@@ -70,6 +103,24 @@ pub const fn new_state() -> Vib {
         out_onset_us: -1,
         late: 0,
         rejected: 0,
+        dropped: 0,
+        fin_step: 0,
+        kind: [u32::MAX; 4],
+        iface: [0; 4],
+        pos: (0.0, 0.0),
+        fit_coarse: 0.2,
+        fit_fine: 0.05,
+        fit_r_min: 0.025,
+        fit_decay: 1.0,
+        direct: [[0.0; PR]; 4],
+        has_direct: [false; 4],
+        held: [[0.0; PR]; HELD_CAP],
+        n_held: 0,
+        fit_checked: -1,
+        fit_win: -1,
+        fit: [0.0; 4],
+        fit_n: 0,
+        band: [0; 8 * PR * 5],
         scratch: [0; SCRATCH_CAP],
     }
 }
@@ -82,6 +133,12 @@ impl Vib {
             CFG_FS_HZ => self.fs_hz = val,
             CFG_THRESHOLD => self.threshold = val,
             CFG_AXIS => self.axis_cfg = val as u32,
+            CFG_POS_X => self.pos.0 = val,
+            CFG_POS_Y => self.pos.1 = val,
+            CFG_FIT_COARSE => self.fit_coarse = val,
+            CFG_FIT_FINE => self.fit_fine = val,
+            CFG_FIT_R_MIN => self.fit_r_min = val,
+            CFG_FIT_DECAY => self.fit_decay = val,
             _ => {}
         }
     }
@@ -102,8 +159,194 @@ impl Vib {
         self.out_win = -1;
         self.out_onset_us = -1;
         self.late = 0;
+        self.has_direct = [false; 4];
+        self.n_held = 0;
+        self.fit_checked = -1;
+        self.fit_win = -1;
+        self.fit_n = 0;
         self.ready = true;
         0
+    }
+
+    /// The work area through which messages are copied (for native hosts and tests).
+    pub fn scratch_mut(&mut self) -> &mut [u8] {
+        &mut self.scratch
+    }
+
+    pub fn set_face(&mut self, face: u32, kind: u32, param: u64) {
+        if face < 4 {
+            self.kind[face as usize] = kind;
+            self.iface[face as usize] = param as u32;
+        }
+    }
+
+    /// The device's own record of its last finished window (None before window 1 ends).
+    fn own_record(&self) -> Option<[f64; PR]> {
+        if self.out_win < 1 {
+            return None;
+        }
+        let e = self.out.energy;
+        let onset = if self.out.onset.is_some() { 1.0 } else { 0.0 };
+        Some([self.pos.0, self.pos.1, self.out_win as f64, e[0], e[1], e[2], onset])
+    }
+
+    fn keep(&mut self, r: [f64; PR]) {
+        if (r[0], r[1]) == self.pos {
+            return;
+        }
+        if self.held[..self.n_held].iter().any(|h| h[0] == r[0] && h[1] == r[1] && h[2] == r[2]) {
+            return;
+        }
+        if self.n_held < HELD_CAP {
+            self.held[self.n_held] = r;
+            self.n_held += 1;
+        } else {
+            // full: replace the first record of the oldest window
+            let mut k = 0;
+            for i in 1..HELD_CAP {
+                if self.held[i][2] < self.held[k][2] {
+                    k = i;
+                }
+            }
+            self.held[k] = r;
+        }
+    }
+
+    /// Writes one message per face neighbour into the work area; returns the bytes used.
+    pub fn outbox_read(&mut self, cap: usize) -> usize {
+        let cap = cap.min(SCRATCH_CAP);
+        let mut n = 0usize;
+        if let Some(r) = self.own_record() {
+            self.put_band(n, &r);
+            n += 1;
+        }
+        for f in 0..4 {
+            if self.kind[f] == BC_INTERFACE && self.has_direct[f] {
+                let r = self.direct[f];
+                self.put_band(n, &r);
+                n += 1;
+            }
+        }
+        let mut used = 0usize;
+        for face in 0..4 {
+            if self.kind[face] != BC_INTERFACE {
+                continue;
+            }
+            let hdr = wire::Header {
+                kind: wire::KIND_IFACE_BAND,
+                quantity: wire::QTY_INERTIAL,
+                src: self.iface[face],
+                step: self.step,
+                t_us: 0,
+            };
+            let payload = wire::Payload::IfaceBand { data: &self.band[..8 * PR * n], count: n as u32, per_point: PER_RECORD };
+            let mut w = wire::MailboxWriter::new(&mut self.scratch[used..cap]);
+            let _ = w.push(&hdr, &payload);
+            used += w.used();
+            self.dropped += w.dropped;
+        }
+        if used + 4 <= cap {
+            self.scratch[used..used + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        used
+    }
+
+    fn put_band(&mut self, i: usize, r: &[f64; PR]) {
+        for (k, v) in r.iter().enumerate() {
+            let o = 8 * (i * PR + k);
+            self.band[o..o + 8].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+    }
+
+    /// Reads the neighbours' messages from the work area (`len` bytes).
+    pub fn inbox_write(&mut self, len: usize) -> i32 {
+        let len = len.min(SCRATCH_CAP);
+        let mut result = INBOX_OK;
+        let mut pos = 0usize;
+        while pos + 4 <= len {
+            let mlen = u32::from_le_bytes(self.scratch[pos..pos + 4].try_into().unwrap()) as usize;
+            if mlen == 0 {
+                break;
+            }
+            if pos + 4 + mlen > len {
+                return INBOX_MALFORMED;
+            }
+            let raw = pos + 4..pos + 4 + mlen;
+            pos += 4 + mlen;
+            let (hdr, data, count) = match wire::decode(&self.scratch[raw.clone()]) {
+                Ok((h, wire::Payload::IfaceBand { data, count, per_point }, used)) if used == mlen && per_point == PER_RECORD => {
+                    (h, data.as_ptr() as usize - self.scratch.as_ptr() as usize, count as usize)
+                }
+                Ok(_) => {
+                    self.rejected += 1;
+                    result = INBOX_REJECTED;
+                    continue;
+                }
+                Err(_) => return INBOX_MALFORMED,
+            };
+            let face = (0..4).find(|&f| self.kind[f] == BC_INTERFACE && self.iface[f] == hdr.src);
+            if face.is_none() || hdr.step != self.step || count > 5 {
+                self.rejected += 1;
+                result = INBOX_REJECTED;
+                continue;
+            }
+            for i in 0..count {
+                let mut r = [0.0; PR];
+                for k in 0..PR {
+                    r[k] = wire::band_get(&self.scratch[data..data + 8 * PR * count], i * PR + k);
+                }
+                if i == 0 {
+                    let f = face.unwrap();
+                    self.direct[f] = r;
+                    self.has_direct[f] = true;
+                }
+                self.keep(r);
+            }
+        }
+        result
+    }
+
+    /// Two steps after a window ends: the fit, if this device is the loudest with an onset.
+    fn maybe_fit(&mut self) {
+        let Some(own) = self.own_record() else { return };
+        if self.fit_checked == self.out_win || self.step < self.fin_step + 2 {
+            return;
+        }
+        self.fit_checked = self.out_win;
+        if own[6] == 0.0 {
+            return;
+        }
+        let mut pos = [(0.0, 0.0); MAX_DEVICES];
+        let mut en = [0.0; MAX_DEVICES];
+        pos[0] = (own[0], own[1]);
+        en[0] = own[3] + own[4] + own[5];
+        let mut n = 1usize;
+        for h in &self.held[..self.n_held] {
+            if h[2] != own[2] || n == MAX_DEVICES {
+                continue;
+            }
+            let e = h[3] + h[4] + h[5];
+            // a louder record (ties: smaller y, then smaller x) means another device fits
+            if e > en[0] || (e == en[0] && (h[1] < own[1] || (h[1] == own[1] && h[0] < own[0]))) {
+                return;
+            }
+            pos[n] = (h[0], h[1]);
+            en[n] = e;
+            n += 1;
+        }
+        let decay = if self.fit_decay > 0.0 { Decay::Fixed(self.fit_decay) } else { Decay::Fitted };
+        if let Some(f) = locate_coarse_fine(&pos[..n], &en[..n], self.fit_coarse, self.fit_fine, self.fit_r_min, decay) {
+            self.fit_win = self.out_win;
+            self.fit = [f.x, f.y, f.p, f.residual];
+            self.fit_n = n as u32;
+        }
+    }
+
+    fn held_for_last(&self) -> u32 {
+        if self.out_win < 1 {
+            return 0;
+        }
+        1 + self.held[..self.n_held].iter().filter(|h| h[2] == self.out_win as f64).count() as u32
     }
 
     fn win_end_us(&self, w: i64) -> i64 {
@@ -136,6 +379,7 @@ impl Vib {
                 self.out = w;
                 self.out_win = self.win;
                 self.out_onset_us = self.cur_onset_us;
+                self.fin_step = self.step;
             }
             self.cur_onset_us = -1;
             self.win += 1;
@@ -182,6 +426,7 @@ impl Vib {
         }
         let end = self.need_until();
         self.advance(end, true);
+        self.maybe_fit();
         self.step += 1;
         STEP_OK
     }
@@ -196,6 +441,10 @@ impl Vib {
             G_SAMPLES => self.out.samples as f64,
             G_AXIS => self.axis as f64,
             G_LATE => self.late as f64,
+            G_FIT_WINDOW => self.fit_win as f64,
+            k if (G_FIT_X..G_FIT_X + 4).contains(&k) => self.fit[(k - G_FIT_X) as usize],
+            G_FIT_DEVICES => self.fit_n as f64,
+            G_HELD => self.held_for_last() as f64,
             _ => 0.0,
         }
     }
@@ -220,9 +469,11 @@ pub extern "C" fn dyne_cfg(key: u32, val: f64) {
     state().cfg(key, val);
 }
 
-/// Neighbours are not used yet (next part); faces are accepted and ignored.
+/// A face of kind `BC_INTERFACE` is a neighbour; the low 32 bits of `param` are the border id.
 #[no_mangle]
-pub extern "C" fn dyne_set_face(_face: u32, _kind: u32, _param: u64) {}
+pub extern "C" fn dyne_set_face(face: u32, kind: u32, param: u64) {
+    state().set_face(face, kind, param);
+}
 
 /// Same form as the 2D field solvers; only `dt` (the step, s) is used. 0 = done, −1 = invalid configuration.
 #[no_mangle]
@@ -251,17 +502,22 @@ pub extern "C" fn dyne_msg_cap() -> u32 {
     SCRATCH_CAP as u32
 }
 
-/// Nothing to send in this part.
 #[no_mangle]
-pub extern "C" fn dyne_outbox_read(_ptr: u32, _cap: u32) -> u32 {
-    0
+pub extern "C" fn dyne_outbox_read(ptr: u32, cap: u32) -> u32 {
+    let s = state();
+    if ptr != core::ptr::addr_of!(s.scratch) as usize as u32 {
+        return 0;
+    }
+    s.outbox_read(cap as usize) as u32
 }
 
-/// Accepted and ignored in this part (counted in `dyne_rejected` so a host can see it).
 #[no_mangle]
-pub extern "C" fn dyne_inbox_write(_ptr: u32, _len: u32) -> i32 {
-    state().rejected += 1;
-    INBOX_OK
+pub extern "C" fn dyne_inbox_write(ptr: u32, len: u32) -> i32 {
+    let s = state();
+    if ptr != core::ptr::addr_of!(s.scratch) as usize as u32 || len as usize > SCRATCH_CAP {
+        return INBOX_MALFORMED;
+    }
+    s.inbox_write(len as usize)
 }
 
 #[no_mangle]
@@ -286,7 +542,7 @@ pub extern "C" fn dyne_steps_done() -> u64 {
 
 #[no_mangle]
 pub extern "C" fn dyne_dropped() -> u64 {
-    state().late
+    state().dropped
 }
 
 #[no_mangle]

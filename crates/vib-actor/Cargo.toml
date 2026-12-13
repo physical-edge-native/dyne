@@ -20,6 +20,8 @@ dyne-wire = { path = "../dyne-wire" }
 [dev-dependencies]
 # Runs the built .wasm in the tests, to compare it bit for bit with the native build and vib-core
 wasmi = "0.47"
+# The simulated floor of crates/dyne-native/tests/vibration_floor.rs, driven through the devices (tests/grid.rs)
+dyne-native = { path = "../dyne-native" }
 
 [profile.release]
 panic = "abort"

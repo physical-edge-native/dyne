@@ -21,6 +21,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "dyne-core"
+version = "0.2.0"
+dependencies = [
+ "dyne-wire",
+ "libm",
+ "wasmi",
+]
+
+[[package]]
+name = "dyne-export"
+version = "0.2.0"
+
+[[package]]
+name = "dyne-native"
+version = "0.2.0"
+dependencies = [
+ "dyne-core",
+ "dyne-export",
+ "dyne-wire",
+ "libm",
+ "wasmi",
+]
+
+[[package]]
 name = "dyne-wire"
 version = "0.2.0"
 
@@ -181,6 +205,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 name = "vib-actor"
 version = "0.2.0"
 dependencies = [
+ "dyne-native",
  "dyne-wire",
  "vib-core",
  "wasmi",
