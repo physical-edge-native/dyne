@@ -194,6 +194,10 @@
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD. Needs the full history
 #      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
+#  41. PPS recorder (pps-recorder/, issue #291), the parts that need no hardware: the host test of its core (32 to
+#      64-bit unwrapping, the offset between the two capture timers, ticks to ns), a host syntax check of its
+#      firmware with stub headers, and scripts/pps_analyze.py --selftest (logic-analyzer VCD and CSV, one recorder,
+#      and three recorders merged on a shared reference device; issue #154).
 #  43. the learned solver's device build (heat1d-pinn-actor --features small, issue #203): its linear memory is one
 #      64 KB page, and at its defaults (1 training iteration, width 8) its fields equal the full build's told the same
 #      settings (--pinn iters=1,width=8), bit for bit, on the mixed chain (classical, learned, learned, classical) and on
@@ -1133,6 +1137,39 @@ elif [ "${REQUIRE_HISTORY:-0}" = "1" ]; then
   echo "biot-export      FAIL (needs the full history and git subtree)"; fail=1
 else
   echo "biot-export      SKIP (shallow clone or no git subtree)"
+fi
+
+echo "== [41] PPS recorder: core host test, firmware syntax check, pps_analyze self-test (issues #154, #291) =="
+PCC=""
+for c in ${CC:-} cc gcc clang; do if command -v "$c" > /dev/null 2>&1; then PCC="$c"; break; fi; done
+if [ -n "$PCC" ]; then
+  mkdir -p target/ci-pps
+  if "$PCC" -std=c11 -Wall -Wextra -O2 -Ipps-recorder/main pps-recorder/host_test/pps_core_test.c \
+      pps-recorder/main/pps_core.c -o "target/ci-pps/pps_core_test${EXE}" > target/ci-pps/build.log 2>&1 \
+      && [ "$("target/ci-pps/pps_core_test${EXE}" | tail -n 1)" = "PASS" ]; then
+    echo "pps-core         PASS"
+  else
+    cat target/ci-pps/build.log; "target/ci-pps/pps_core_test${EXE}" || true; echo "pps-core         FAIL"; fail=1
+  fi
+  if [ -n "$EXE" ]; then
+    echo "pps-fw-compile   SKIP (Windows: checked on Linux and macOS)"
+  elif "$PCC" -std=gnu11 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter -Iscripts/fw-stubs \
+      -Ipps-recorder/main pps-recorder/main/main.c > target/ci-pps/fw.log 2>&1; then
+    echo "pps-fw-compile   PASS ($PCC; pps-recorder main.c with stub headers)"
+  else
+    cat target/ci-pps/fw.log; echo "pps-fw-compile   FAIL"; fail=1
+  fi
+else
+  echo "pps-core         SKIP (no C compiler)"
+fi
+if [ -n "$PY" ]; then
+  if "$PY" scripts/pps_analyze.py --selftest > target/ci-pps-analyze.log 2>&1; then
+    echo "pps-analyze      PASS (VCD, CSV, one recorder, three recorders merged)"
+  else
+    cat target/ci-pps-analyze.log; echo "pps-analyze      FAIL"; fail=1
+  fi
+else
+  echo "pps-analyze      SKIP (no Python)"
 fi
 
 echo "== [43] learned solver, device build: one memory page, same bits as the full build (issue #203) =="
