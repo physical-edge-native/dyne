@@ -16,6 +16,10 @@ on:
       - ".github/workflows/firmware.yml"
   workflow_dispatch:
 
+# a build only reads the code
+permissions:
+  contents: read
+
 jobs:
   node-esp32:
     name: node-esp32 (${{ matrix.board }})
