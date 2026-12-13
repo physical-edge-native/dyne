@@ -95,14 +95,59 @@ Moved from physical-edge-native/dyne at $SHA; history is in dyne. Files:
 $(printf '%s\n' "${FILES[@]}")
 EOF
 echo "copied without history: ${#FILES[@]} files"
+COPIED=$(git -C "$OUT" rev-parse HEAD)
 
-# The exported tree must equal dyne's at SHA: every moved directory and file, bit for bit
+# Make biot build on its own (one commit): the workspace, CI and README from scripts/biot-skeleton/ (with REV),
+# the licences, package names biot-* (binary and library names unchanged, so the moved scripts and checks run as
+# before), Dyne's crates by git pinned to REV, and the moved scripts' and documents' paths. Crate sources and test
+# fixtures are not edited: the headers they write ("crates/dyne-export") are compared byte for byte.
+SK="$SRC/scripts/biot-skeleton"
+(cd "$SK" && find . -type f) | while read -r f; do
+  dest="$OUT/${f#./}"; [ "$(basename "$f")" = gitignore ] && dest="$OUT/.gitignore"
+  mkdir -p "$(dirname "$dest")"
+  sed "s/@DYNE_REV@/$SHA/g" "$SK/$f" > "$dest"
+  if [ -x "$SK/$f" ]; then chmod +x "$dest"; fi
+done
+for f in LICENSE-MIT LICENSE-APACHE; do git cat-file blob "$SHA:$f" > "$OUT/$f"; done
+DYNE_GIT='{ git = "https://github.com/physical-edge-native/dyne", rev = "'"$SHA"'" }'
+REPO='repository = "https://github.com/physical-edge-native/biot"'
+edit() { # file, sed expressions...
+  local f="$OUT/$1"; shift
+  sed -i.bak "$@" "$f" && rm -f "$f.bak"
+}
+edit crates/biot-sim2d/Cargo.toml -e 's/^name = "dyne-sim2d"/name = "biot-sim2d"/' -e "s|^repository = .*|$REPO|" \
+  -e 's|^dyne-core = { path = "../dyne-core" }|dyne-core = { workspace = true }|' \
+  -e 's|^dyne-wire = { path = "../dyne-wire" }|dyne-wire = { workspace = true }|' \
+  -e 's|^dyne-export = { path = "../dyne-export" }|biot-export = { path = "../biot-export" }|'
+printf '\n# the binary keeps its name, so the moved scripts and checks run as before\n[[bin]]\nname = "dyne-sim2d"\npath = "src/main.rs"\n' \
+  >> "$OUT/crates/biot-sim2d/Cargo.toml"
+edit crates/biot-export/Cargo.toml -e 's/^name = "dyne-export"/name = "biot-export"/' -e "s|^repository = .*|$REPO|"
+printf '\n# the library keeps its name (the binaries and biot-sim2d use dyne_export::)\n[lib]\nname = "dyne_export"\npath = "src/lib.rs"\n' \
+  >> "$OUT/crates/biot-export/Cargo.toml"
+edit crates/sdf2d-grid-actor/Cargo.toml -e "s|^repository = .*|$REPO|" \
+  -e "s|^dyne-wire = { path = \"../dyne-wire\" }|dyne-wire = $DYNE_GIT|"
+for f in "${FILES[@]}"; do
+  case "$f" in *.png|*.gif) continue ;; esac
+  edit "$f" -e 's|crates/dyne-sim2d|crates/biot-sim2d|g' -e 's|crates/dyne-export|crates/biot-export|g' \
+    -e 's|-p dyne-sim2d|-p biot-sim2d|g' -e 's|-p dyne-export|-p biot-export|g' \
+    -e 's|"crates", "dyne-sim2d"|"crates", "biot-sim2d"|g' -e 's|"crates", "dyne-export"|"crates", "biot-export"|g' \
+    -e 's|\\dyne-sim2d\\|\\biot-sim2d\\|g' -e 's|\\dyne-export\\|\\biot-export\\|g'
+done
+# the room tutorial's temperature uses Dyne's 2D heat solver, built from a Dyne checkout (DYNE_SRC)
+edit scripts/tutorial_room.sh \
+  -e 's|^WH="crates/heat2d-actor/|WH="${DYNE_SRC:?set DYNE_SRC to a Dyne checkout}/crates/heat2d-actor/|' \
+  -e 's|^(cd crates/heat2d-actor \&\& |(cd "$DYNE_SRC/crates/heat2d-actor" \&\& |'
+git -C "$OUT" add -A
+git -C "$OUT" commit -q -m "Make biot build on its own: workspace, CI, README, licences; Dyne's crates pinned to $SHA (dyne#331)"
+echo "skeleton: workspace, CI, README, licences; Dyne pinned to $SHA"
+
+# The exported tree (before the skeleton commit) must equal dyne's at SHA: every moved directory and file, bit for bit
 for pair in "${DIRS[@]}"; do
-  [ "$(git -C "$OUT" rev-parse "HEAD:${pair##*:}")" = "$(git rev-parse "$SHA:${pair%%:*}")" ] \
+  [ "$(git -C "$OUT" rev-parse "$COPIED:${pair##*:}")" = "$(git rev-parse "$SHA:${pair%%:*}")" ] \
     || { echo "tree differs: ${pair%%:*}" >&2; exit 1; }
 done
 for f in "${FILES[@]}"; do
-  [ "$(git -C "$OUT" rev-parse "HEAD:$f")" = "$(git rev-parse "$SHA:$f")" ] || { echo "file differs: $f" >&2; exit 1; }
+  [ "$(git -C "$OUT" rev-parse "$COPIED:$f")" = "$(git rev-parse "$SHA:$f")" ] || { echo "file differs: $f" >&2; exit 1; }
 done
 echo "checked: every moved directory and file equals dyne's at $SHA"
 echo "exported dyne $SHA to $OUT: $(git -C "$OUT" rev-list --count HEAD) commits, head $(git -C "$OUT" rev-parse HEAD)"

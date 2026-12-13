@@ -192,7 +192,9 @@
 #      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
 #      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
-#      history (git subtree split) and every moved directory and file equals dyne's at HEAD. Needs the full history
+#      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
+#      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
+#      taken from this checkout instead of the git pin). Needs the full history
 #      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
 #  41. PPS recorder (pps-recorder/, issue #291), the parts that need no hardware: the host test of its core (32 to
 #      64-bit unwrapping, the offset between the two capture timers, ticks to ns), a host syntax check of its
@@ -1132,6 +1134,20 @@ if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e 
   rm -rf target/ci-biot-export
   if bash scripts/biot-export.sh target/ci-biot-export HEAD > target/ci-biot-export.log 2>&1; then
     echo "biot-export      PASS ($(tail -1 target/ci-biot-export.log | grep -o '[0-9]* commits'); moved paths equal dyne's)"
+    # biot builds and passes its own check (scripts/ci-check.sh in the export), with Dyne's crates taken from this
+    # checkout instead of the git pin (the pinned commit of a pull request is not fetchable)
+    B=target/ci-biot-export; DR=$(pwd -W 2>/dev/null || pwd)
+    for dep in dyne-core dyne-wire; do
+      for f in "$B/Cargo.toml" "$B/crates/sdf2d-grid-actor/Cargo.toml"; do
+        sed -i.bak -E "s#^$dep = \{ git = \"https://github.com/physical-edge-native/dyne\", rev = \"[0-9a-f]+\" \}#$dep = { path = \"$DR/crates/$dep\" }#" "$f"
+        rm -f "$f.bak"
+      done
+    done
+    if (cd "$B" && DYNE_SRC="$DR" bash scripts/ci-check.sh) > target/ci-biot-check.log 2>&1; then
+      echo "biot-check       PASS ($(grep -E '^foam room walls' target/ci-biot-check.log | cut -c18-))"
+    else
+      tail -40 target/ci-biot-check.log; echo "biot-check       FAIL (biot's own check on the export)"; fail=1
+    fi
   else
     cat target/ci-biot-export.log; echo "biot-export      FAIL"; fail=1
   fi
