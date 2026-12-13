@@ -83,6 +83,8 @@ pub struct Field {
     /// 界面サンプル列の組み立て用
     edge: [u8; 8 * SIDE_MAX],
     /// 送信メールボックスのあふれで破棄したメッセージ数
+    /// Source terms (issue #317); empty unless dyne_source_add was called
+    src: field_source::Sources,
     dropped: u64,
     /// 受理しなかったメッセージ数 (界面ID・ステップ・点の数の不一致)
     rejected: u64,
@@ -107,6 +109,7 @@ static mut S: Field = Field {
     step: 0,
     scratch: [0; SCRATCH_CAP],
     edge: [0; 8 * SIDE_MAX],
+    src: field_source::Sources::new(),
     dropped: 0,
     rejected: 0,
     missing: 0,
@@ -361,6 +364,11 @@ impl Field {
                 let lap = (self.u[c - 1] - 2.0 * u + self.u[c + 1])
                     + (self.u[c - w] - 2.0 * u + self.u[c + w]);
                 self.u_next[c] = u + r * lap;
+                if !self.src.is_empty() {
+                    // issue #317: dt · q from global indices and the global step, the same bits on every split
+                    let q = self.src.value(self.ix0 as i64 + i as i64, self.iy0 as i64 + j as i64, self.h, self.dt, self.step);
+                    self.u_next[c] += self.dt * q;
+                }
             }
         }
         // Copy only the block's own points back (issue #96). Swapping the two whole arrays moved
@@ -572,4 +580,21 @@ pub extern "C" fn dyne_missing() -> u64 {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
+}
+
+/// Adds a source term (issue #317; `field_source::Source`): position (x0, y0) moving at (vx, vy), strength `amp`,
+/// Gaussian width `sigma` (0 = one grid point), oscillation frequency `freq` (0 = constant), active for steps
+/// `on <= step < off`. Returns its index, or `field_source::ADD_FULL` / `ADD_INVALID`. Every device of a split run must
+/// be given the same sources in the same order; sources are kept across `dyne_init2d` and removed by
+/// `dyne_source_clear`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn dyne_source_add(x0: f64, y0: f64, vx: f64, vy: f64, amp: f64, sigma: f64, freq: f64, on: u64, off: u64) -> i32 {
+    state().src.add(field_source::Source { x0, y0, vx, vy, amp, sigma, freq, on, off })
+}
+
+/// Removes every source term (issue #317).
+#[no_mangle]
+pub extern "C" fn dyne_source_clear() {
+    state().src.clear();
 }

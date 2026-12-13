@@ -7,10 +7,18 @@ name = "dyne-wire"
 version = "0.2.0"
 
 [[package]]
+name = "field-source"
+version = "0.2.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "heat2d-actor"
 version = "0.2.0"
 dependencies = [
  "dyne-wire",
+ "field-source",
  "libm",
 ]
 
