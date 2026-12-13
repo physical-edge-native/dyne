@@ -206,12 +206,12 @@ fn the_built_in_model_is_the_generated_one() {
 /// mlp` writes), read field by field as node-esp32 reads them, drive the mlp .wasm devices to the CRC-32 the tool
 /// gives, and the output rows equal mlp-core's own inference.
 ///
-/// The inputs travel as decimal numbers in the shortest form that reads back exactly; the reader must round
-/// correctly (serde_json with `float_roundtrip` here, cJSON's `strtod` on the boards). Without correct rounding the
-/// inputs differ in the last bit and the checksums do not match.
+/// The inputs travel as the two 32-bit halves of their bits (`Floats::Exact`, the default): the JSON is read here
+/// with serde_json's default number parser, which does not round decimals correctly, and the checksums still
+/// match, so the board's reader (cJSON's `strtod`) is no longer a variable.
 #[test]
 fn board_configurations_of_the_network_give_the_expected_checksums() {
-    use dyne_split::board::{crc32, mlp_board_configs, MlpNet};
+    use dyne_split::board::{crc32, mlp_board_configs, Floats, MlpNet};
     let bytes = std::fs::read(MODEL).unwrap();
     let x = inputs(101);
     let net = MlpNet::new(&bytes, x.clone()).unwrap();
@@ -228,7 +228,7 @@ fn board_configurations_of_the_network_give_the_expected_checksums() {
     for (name, s) in [("rows in 4 blocks", mlp_rows(&WIDTHS, 4, 0)), ("greedy over 3", greedy(&p, &devices(3), GreedyOptions::default()))] {
         let nd = s.device.iter().max().unwrap() + 1;
         let peers: Vec<String> = (0..nd).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
-        let boards = mlp_board_configs(&net, &s, &peers, 3).unwrap();
+        let boards = mlp_board_configs(&net, &s, &peers, 3, Floats::Exact).unwrap();
         let mut devs = Vec::new();
         let mut ends: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for b in &boards {

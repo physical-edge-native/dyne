@@ -17,6 +17,8 @@
 //!   consecutive vertices at once; the value is `length · 2^24 + first` (exact in an `f64`). A plan of
 //!   row segments then fits the firmware's 4 KB configuration message.
 //! - [`CFG_CLEAR`]: empties the lists.
+//! - [`CFG_BITS_HI`] then [`CFG_EXACT`] `+ key`: any of the values above given exactly as the two 32-bit halves of
+//!   its `f64` bits (integers, so no decimal parsing is involved; the default of `dyne-split-plan`).
 //!
 //! Each neighbouring device is one link, set with `dyne_set_face(face, BC_INTERFACE, link id)`; a device has at
 //! most four. Each step the outbox holds one `KIND_IFACE_BAND` message per link with the values of its send list,
@@ -51,6 +53,7 @@ pub struct State {
     ny: usize,
     r: f64,
     hot: [usize; 4],
+    bits_hi: u64,
     t_hot: f64,
     t_cold: f64,
     inputs: [f64; INPUT_MAX],
@@ -78,6 +81,7 @@ static mut S: State = State {
     ny: 0,
     r: 0.0,
     hot: [0; 4],
+    bits_hi: 0,
     t_hot: 0.0,
     t_cold: 0.0,
     inputs: [0.0; INPUT_MAX],
@@ -109,6 +113,15 @@ fn increasing(xs: &[u32]) -> bool {
 
 impl State {
     fn cfg(&mut self, key: u32, value: f64) {
+        // exact values: [CFG_BITS_HI, hi] then [CFG_EXACT + k, lo] set key k to f64::from_bits(hi << 32 | lo)
+        if key == CFG_BITS_HI {
+            self.bits_hi = value as u64 & 0xFFFF_FFFF;
+            return;
+        }
+        if (CFG_EXACT..CFG_EXACT + 4096).contains(&key) {
+            let bits = (self.bits_hi << 32) | (value as u64 & 0xFFFF_FFFF);
+            return self.cfg(key - CFG_EXACT, f64::from_bits(bits));
+        }
         let v = value as u32;
         match key {
             CFG_MODEL => self.model = v,
