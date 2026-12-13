@@ -173,6 +173,11 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
+#  36. angle errors of the simulated distance sensors (dyne-sim2d --yaw-error-sigma-deg, scripts/yaw_error_sweep.py --check,
+#      issue #153): on the measured 2026-11-21 room (seed 1, 300 steps) the error without angle errors equals pinned values,
+#      and a 3-degree sigma raises it; with the angle calibration (--calibrate-yaw, step 2 of the issue) the 3-degree case
+#      comes back to pinned values within 0.2 mm of the baseline's mean, with a residual angle error below 0.05 deg.
+#      The unit tests run in step 1.
 #  38. the vibration solver (crates/vib-actor, issue #202): builds the WebAssembly file, then its tests compare every
 #      window's band energies, peak and onset with vib-core called directly, and the WebAssembly build with the
 #      native one, bit for bit (through wasmi). Nine devices on a 3 x 3 grid exchange through their mailboxes: three taps
@@ -579,6 +584,36 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "field1d-compare  SKIP (no Python)"
+fi
+# A mixed chain (issue #203): classical devices with the learned solver on devices 1 and 2. It has no single-device
+# equivalent, so the comparison is against the split run of the same chain (--nodes, --wasm-node). It must PASS as
+# recorded, FAIL when one value is changed, and FAIL when the reference is given the wrong solvers (all classical).
+if [ -n "$PY" ]; then
+  (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
+  WPC="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  FM="target/ci-field1d-mixed"; rm -rf "$FM"; mkdir -p "$FM"
+  MIX="--wasm-node 1=$WPC --wasm-node 2=$WPC --pinn iters=1,width=8"
+  # shellcheck disable=SC2086
+  "$SIM1" --wasm "$W1" $MIX --nodes 4 --points 65 --steps 40 --dt 1e-05 --field-csv "$FM/sim4.csv" --field-every 1 \
+    --quiet > /dev/null 2>&1 || true
+  fm_ok=1
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FM/sim4.csv" --out "$FM/rec.csv" > /dev/null || fm_ok=0
+  "$PY" scripts/field1d_compare.py record-from-sim --field-csv "$FM/sim4.csv" --out "$FM/rec_flip.csv" --flip 1:39:3 \
+    > /dev/null || fm_ok=0
+  CMP="scripts/field1d_compare.py compare --wasm $W1 --points 65 --steps 40 --dt 1e-05 --sim $SIM1 --nodes 4"
+  # shellcheck disable=SC2086
+  "$PY" $CMP $MIX --record "$FM/rec.csv" > "$FM/pass.log" 2>&1 || { cat "$FM/pass.log"; fm_ok=0; }
+  # shellcheck disable=SC2086
+  if "$PY" $CMP $MIX --record "$FM/rec_flip.csv" > "$FM/flip.log" 2>&1; then cat "$FM/flip.log"; fm_ok=0; fi
+  # shellcheck disable=SC2086
+  if "$PY" $CMP --record "$FM/rec.csv" > "$FM/wrong.log" 2>&1; then cat "$FM/wrong.log"; fm_ok=0; fi
+  if [ "$fm_ok" = "1" ]; then
+    echo "field1d-mixed    PASS (mixed 4-device chain bit-exact with its split run; changed bit and wrong solvers caught)"
+  else
+    echo "field1d-mixed    FAIL"; fail=1
+  fi
+else
+  echo "field1d-mixed    SKIP (no Python)"
 fi
 
 echo "== [16] API documentation of the core crates (no warnings) =="
@@ -1008,6 +1043,17 @@ if (cd crates/vib-core && cargo test --release --quiet > ../../target/ci-vib-cor
   echo "vib-core         PASS ($(grep -o '[0-9]* passed' target/ci-vib-core.log | awk '{s+=$1} END {print s}') tests; wasm32 build)"
 else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
+fi
+
+echo "== [36] room shape with angle errors of the distance sensors (issue #153) =="
+if [ -n "$PY" ]; then
+  if "$PY" scripts/yaw_error_sweep.py --check > target/ci-yaw-error.log 2>&1; then
+    echo "yaw-error        PASS ($(head -n 1 target/ci-yaw-error.log))"
+  else
+    cat target/ci-yaw-error.log; echo "yaw-error        FAIL"; fail=1
+  fi
+else
+  echo "yaw-error        SKIP (no Python)"
 fi
 
 echo "== [38] vibration solver: own windows, exchange and fit (crates/vib-actor, issue #202) =="
