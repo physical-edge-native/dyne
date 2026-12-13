@@ -950,7 +950,8 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
   if "$PY" scripts/report_figures.py --out target/ci-report --sim "$SIM1" --wasm "$WPF" --fd-wasm "$W1" \
        > target/ci-report.log 2>&1 \
      && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
-     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ]; then
+     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ] \
+     && [ -s target/ci-report/twin-growth-2026-11-21.png ]; then
     echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
   else
     cat target/ci-report.log; echo "report-figures   FAIL"; fail=1
