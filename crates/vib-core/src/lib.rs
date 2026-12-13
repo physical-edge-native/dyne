@@ -138,6 +138,12 @@ impl Bands {
         self.n += 1;
     }
 
+    /// Index of the first sample over the threshold in the current window so far (`None` if none yet), so a caller
+    /// can note that sample's time stamp when it arrives (added for `vib-actor`).
+    pub fn onset(&self) -> Option<u32> {
+        self.onset
+    }
+
     /// Ends the current window and starts the next one. The filters keep their memory across windows,
     /// so a signal split into windows is filtered exactly as one long signal.
     pub fn finish(&mut self) -> Window {
