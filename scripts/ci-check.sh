@@ -174,7 +174,8 @@
 #      window's band energies, peak and onset with vib-core called directly, and the WebAssembly build with the
 #      native one, bit for bit (through wasmi). Nine devices on a 3 x 3 grid exchange through their mailboxes: three taps
 #      are each located by exactly one device within 0.25 m, equal to vib-core's fit, and nine WebAssembly devices
-#      give the same bits as nine native ones. Steps 36 and 37 are in pull requests #273 and #275.
+#      give the same bits as nine native ones. The simulated floor of step 35 also drives the nine devices: its 10
+#      taps are each located within 0.25 m, and WebAssembly equals native. Steps 36 and 37 are in pull requests #273 and #275.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -946,7 +947,7 @@ fi
 echo "== [38] vibration solver: own windows, exchange and fit (crates/vib-actor, issue #202) =="
 if (cd crates/vib-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-vib-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-vib-actor.log 2>&1); then
-  echo "vib-actor        PASS ($(grep -o '[0-9]* passed' target/ci-vib-actor.log | awk '{s+=$1} END {print s}') tests; wasm equals native and vib-core; 3 x 3 grid locates taps)"
+  echo "vib-actor        PASS ($(grep -o '[0-9]* passed' target/ci-vib-actor.log | awk '{s+=$1} END {print s}') tests; wasm equals native and vib-core; 3 x 3 grid locates taps, also the 10 taps of the simulated floor)"
 else
   cat target/ci-vib-actor.log; echo "vib-actor        FAIL"; fail=1
 fi
