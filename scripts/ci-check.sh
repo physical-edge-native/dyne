@@ -1143,7 +1143,7 @@ if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e 
         rm -f "$f.bak"
       done
     done
-    if (cd "$B" && bash scripts/ci-check.sh) > target/ci-biot-check.log 2>&1; then
+    if (cd "$B" && DYNE_SRC="$DR" bash scripts/ci-check.sh) > target/ci-biot-check.log 2>&1; then
       echo "biot-check       PASS ($(grep -E '^foam room walls' target/ci-biot-check.log | cut -c18-))"
     else
       tail -40 target/ci-biot-check.log; echo "biot-check       FAIL (biot's own check on the export)"; fail=1

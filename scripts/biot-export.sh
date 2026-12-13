@@ -128,8 +128,15 @@ edit crates/sdf2d-grid-actor/Cargo.toml -e "s|^repository = .*|$REPO|" \
   -e "s|^dyne-wire = { path = \"../dyne-wire\" }|dyne-wire = $DYNE_GIT|"
 for f in "${FILES[@]}"; do
   case "$f" in *.png|*.gif) continue ;; esac
-  edit "$f" -e 's|crates/dyne-sim2d|crates/biot-sim2d|g' -e 's|crates/dyne-export|crates/biot-export|g'
+  edit "$f" -e 's|crates/dyne-sim2d|crates/biot-sim2d|g' -e 's|crates/dyne-export|crates/biot-export|g' \
+    -e 's|-p dyne-sim2d|-p biot-sim2d|g' -e 's|-p dyne-export|-p biot-export|g' \
+    -e 's|"crates", "dyne-sim2d"|"crates", "biot-sim2d"|g' -e 's|"crates", "dyne-export"|"crates", "biot-export"|g' \
+    -e 's|\\dyne-sim2d\\|\\biot-sim2d\\|g' -e 's|\\dyne-export\\|\\biot-export\\|g'
 done
+# the room tutorial's temperature uses Dyne's 2D heat solver, built from a Dyne checkout (DYNE_SRC)
+edit scripts/tutorial_room.sh \
+  -e 's|^WH="crates/heat2d-actor/|WH="${DYNE_SRC:?set DYNE_SRC to a Dyne checkout}/crates/heat2d-actor/|' \
+  -e 's|^(cd crates/heat2d-actor \&\& |(cd "$DYNE_SRC/crates/heat2d-actor" \&\& |'
 git -C "$OUT" add -A
 git -C "$OUT" commit -q -m "Make biot build on its own: workspace, CI, README, licences; Dyne's crates pinned to $SHA (dyne#331)"
 echo "skeleton: workspace, CI, README, licences; Dyne pinned to $SHA"

@@ -26,4 +26,11 @@ jobs:
           workspaces: |
             .
             crates/sdf2d-grid-actor
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet numpy matplotlib mujoco
       - run: bash scripts/ci-check.sh
+        env:
+          REQUIRE_NUMPY: "1"
+          REQUIRE_MUJOCO: "1"
