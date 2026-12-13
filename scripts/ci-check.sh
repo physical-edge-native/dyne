@@ -125,6 +125,9 @@
 #      at most the end deviation plus the grid residual (per device). The same synthetic check in 2D and 3D (theory/guarantee/heat_nd.py,
 #      issue #197; r up to 1/4 and 1/6), and a classical grid just above that limit must have ||Phi||_inf > 1.
 #      Needs numpy (required when REQUIRE_NUMPY=1, CI).
+#  23b. the same kind of bound for the wave equation, in its discrete energy (theory/guarantee/wave_residual_bound.py,
+#      issue #329): defects on a block of a 40x40 grid stay under the energy bound for three Courant numbers and both
+#      fixed-value and zero-gradient edges; the worst case and the limit are sharp. numpy only.
 #  24. cooperative-run log (issue #167): dyne-sim2d --perf-log on a 2x2 heat run with 5 ms latency, 10 ms jitter and
 #      10 % loss (300 steps, seed 42); the split result must stay bit-exact, scripts/coop_perf.py --check-sim must find
 #      the latency inside the configured range with the expected median, and the counts of messages sent and received
@@ -714,6 +717,19 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "residual-bound   FAIL (numpy is required here)"; fail=1
 else
   echo "residual-bound   SKIP (numpy not installed)"
+fi
+
+echo "== [23b] error bound for the wave equation, energy norm (issue #329) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if "$PY" theory/guarantee/wave_residual_bound.py > target/ci-wave-bound.log 2>&1; then
+    grep -E "worst case|just above the limit|PASS" target/ci-wave-bound.log
+  else
+    cat target/ci-wave-bound.log; echo "wave-bound       FAIL"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "wave-bound       FAIL (numpy is required here)"; fail=1
+else
+  echo "wave-bound       SKIP (numpy not installed)"
 fi
 
 echo "== [24] cooperative-run log: latency, jitter, throughput (issue #167) =="
