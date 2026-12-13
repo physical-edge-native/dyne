@@ -68,6 +68,46 @@ impl VertexModel for HeatGrid {
     }
 }
 
+/// How floating-point values travel in a configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Floats {
+    /// As the two 32-bit halves of their bits (`CFG_BITS_HI`, `CFG_EXACT + key`): integers only, read exactly by
+    /// any JSON reader (the default; decided 2026-12-13, #340).
+    #[default]
+    Exact,
+    /// As decimal numbers in the shortest form that reads back exactly: readable, but the board's reader must round
+    /// correctly.
+    Decimal,
+}
+
+/// A model value: an integer (exact as a decimal) or a float.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Val {
+    Int(u64),
+    Float(f64),
+}
+
+/// The JSON pairs of `vals` in the chosen form.
+fn pairs(vals: &[(u32, Val)], floats: Floats) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let mut hi: Option<u64> = None;
+    for &(k, v) in vals {
+        match (v, floats) {
+            (Val::Int(i), _) => out.push((k, format!("{i}"))),
+            (Val::Float(x), Floats::Decimal) => out.push((k, format!("{x:?}"))),
+            (Val::Float(x), Floats::Exact) => {
+                let (h, l) = (x.to_bits() >> 32, x.to_bits() & 0xFFFF_FFFF);
+                if hi != Some(h) {
+                    out.push((CFG_BITS_HI, format!("{h}")));
+                    hi = Some(h);
+                }
+                out.push((CFG_EXACT + k, format!("{l}")));
+            }
+        }
+    }
+    out
+}
+
 /// One board's configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardConfig {
@@ -134,17 +174,19 @@ pub fn crc32(values: &[f64]) -> u32 {
 }
 
 /// Each board's configuration for running `heat` split by `split` for `steps` steps. `peers[d]` is device `d`'s
-/// `ip:port`; `gen` is the configuration generation the boards echo in their acknowledgement.
+/// `ip:port`; `gen` is the configuration generation the boards echo in their acknowledgement; `floats` how the
+/// model's floating-point values travel ([`Floats::Exact`] unless the configuration is to be read by people).
 pub fn board_configs(
     heat: &HeatGrid,
     split: &Split,
     steps: u64,
     peers: &[String],
     gen: u64,
+    floats: Floats,
 ) -> Result<Vec<BoardConfig>, BoardError> {
     let p = heat.problem();
     let values = run(&p, split, heat, steps).expect("the plan runs").values;
-    configs(&p, split, steps, &values, &|_, _| vec_cfg(heat), peers, gen)
+    configs(&p, split, steps, &values, &|_, _| pairs(&vec_cfg(heat), floats), peers, gen)
 }
 
 /// The shared part: links, plan lists, faces, the JSON and the firmware's limits, for any model. `model_cfg(d, own)`
@@ -242,19 +284,19 @@ fn configs(
     Ok(out)
 }
 
-/// The model's configuration pairs (values printed exactly: Rust prints the shortest form that reads back).
-fn vec_cfg(heat: &HeatGrid) -> Vec<(u32, String)> {
+/// The model's configuration values.
+fn vec_cfg(heat: &HeatGrid) -> Vec<(u32, Val)> {
     Vec::from([
-        (CFG_MODEL, format!("{MODEL_HEAT_GRID}")),
-        (CFG_NX, format!("{}", heat.nx)),
-        (CFG_NY, format!("{}", heat.ny)),
-        (CFG_R, format!("{:?}", heat.r)),
-        (CFG_HOT_I0, format!("{}", heat.hot[0])),
-        (CFG_HOT_I1, format!("{}", heat.hot[1])),
-        (CFG_HOT_J0, format!("{}", heat.hot[2])),
-        (CFG_HOT_J1, format!("{}", heat.hot[3])),
-        (CFG_T_HOT, format!("{:?}", heat.t_hot)),
-        (CFG_T_COLD, format!("{:?}", heat.t_cold)),
+        (CFG_MODEL, Val::Int(MODEL_HEAT_GRID as u64)),
+        (CFG_NX, Val::Int(heat.nx as u64)),
+        (CFG_NY, Val::Int(heat.ny as u64)),
+        (CFG_R, Val::Float(heat.r)),
+        (CFG_HOT_I0, Val::Int(heat.hot[0] as u64)),
+        (CFG_HOT_I1, Val::Int(heat.hot[1] as u64)),
+        (CFG_HOT_J0, Val::Int(heat.hot[2] as u64)),
+        (CFG_HOT_J1, Val::Int(heat.hot[3] as u64)),
+        (CFG_T_HOT, Val::Float(heat.t_hot)),
+        (CFG_T_COLD, Val::Float(heat.t_cold)),
     ])
 }
 
@@ -332,15 +374,21 @@ impl VertexModel for MlpNet {
 /// Each board's configuration for running `net` split by `split` on `split-actor`'s `mlp` build (which must be
 /// built with the same model), and the CRC-32 each board must report. The run takes as many steps as the network
 /// has layers; each device that holds inputs receives their values.
-pub fn mlp_board_configs(net: &MlpNet, split: &Split, peers: &[String], gen: u64) -> Result<Vec<BoardConfig>, BoardError> {
+pub fn mlp_board_configs(
+    net: &MlpNet,
+    split: &Split,
+    peers: &[String],
+    gen: u64,
+    floats: Floats,
+) -> Result<Vec<BoardConfig>, BoardError> {
     let p = net.problem();
     let steps = (net.widths.len() - 1) as u64;
     let values = run(&p, split, net, steps).expect("the plan runs").values;
     let n_in = net.widths[0];
     let model_cfg = |_d: usize, own: &[usize]| -> Vec<(u32, String)> {
-        let mut c = Vec::from([(CFG_MODEL, format!("{MODEL_MLP}"))]);
-        c.extend(own.iter().filter(|&&v| v < n_in).map(|&v| (CFG_INPUT + v as u32, format!("{:?}", net.inputs[v]))));
-        c
+        let mut c = Vec::from([(CFG_MODEL, Val::Int(MODEL_MLP as u64))]);
+        c.extend(own.iter().filter(|&&v| v < n_in).map(|&v| (CFG_INPUT + v as u32, Val::Float(net.inputs[v]))));
+        pairs(&c, floats)
     };
     configs(&p, split, steps, &values, &model_cfg, peers, gen)
 }

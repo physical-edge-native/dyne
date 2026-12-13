@@ -352,7 +352,7 @@ fn plans_fit_the_firmwares_limits() {
 /// CRC-32 the tool says the board must report.
 #[test]
 fn board_configurations_give_the_expected_checksums() {
-    use dyne_split::board::{board_configs, crc32, HeatGrid};
+    use dyne_split::board::{board_configs, crc32, Floats, HeatGrid};
     let heat = HeatGrid { nx: NX, ny: NY, r: R, hot: HOT, t_hot: T_HOT, t_cold: T_COLD };
     let p = heat.problem();
     let steps = 200;
@@ -367,7 +367,7 @@ fn board_configurations_give_the_expected_checksums() {
     for (name, s) in cases {
         let nd = s.device.iter().max().unwrap() + 1;
         let peers: Vec<String> = (0..nd).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
-        let boards = board_configs(&heat, &s, steps, &peers, 7).unwrap();
+        let boards = board_configs(&heat, &s, steps, &peers, 7, Floats::Exact).unwrap();
         let mut devs = Vec::new();
         let mut ends: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for b in &boards {

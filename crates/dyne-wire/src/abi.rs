@@ -447,6 +447,13 @@ pub mod split {
     pub const CFG_INPUT: u32 = 1000;
     /// Most network inputs.
     pub const INPUT_MAX: usize = 256;
+    /// Configuration key: the high 32 bits of the next exact value (see [`CFG_EXACT`]).
+    pub const CFG_BITS_HI: u32 = 1999;
+    /// Configuration key base for exact values: `[CFG_BITS_HI, hi]` then `[CFG_EXACT + k, lo]` sets key `k` to the
+    /// `f64` whose bits are `hi · 2^32 + lo`. Both halves are integers below 2^32, which every JSON reader reads
+    /// exactly, so no decimal parsing (`strtod`) is involved (keys `k` below 4096). The default of
+    /// `dyne-split-plan`; decimal values stay possible for configurations written by hand.
+    pub const CFG_EXACT: u32 = 4096;
 
     /// `dyne_init2d` result: the plan is malformed (lists not increasing, too long, a vertex outside the grid, a
     /// received vertex that is also owned, or a link list on a face that is not an interface).

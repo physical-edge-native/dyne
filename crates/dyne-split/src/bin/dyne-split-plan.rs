@@ -12,6 +12,10 @@
 //! (the generator of `crates/split-actor/tests/mlp.rs`), the run takes as many steps as the network has layers, and
 //! `rows:N` splits every layer's rows into N blocks with the inputs on device 0.
 //!
+//! `--floats exact` (the default) writes floating-point values as the two 32-bit halves of their bits, integers that
+//! every JSON reader reads exactly; `--floats decimal` writes readable decimals, which need a correctly rounding
+//! reader on the board.
+//!
 //! Writes `DIR/cfg_idx<i>.json` (publish to `dyne/cfg/<node id>` of the board that runs device `i`) and
 //! `DIR/expected.txt` (one line per device: `idx <i> crc32 0x........ vertices <n> links <ids>`). Without `--peers`
 //! the addresses are placeholders `<idx i>` to be replaced. Exits 2 if the firmware cannot carry the plan
@@ -19,7 +23,7 @@
 
 use std::process::exit;
 
-use dyne_split::board::{board_configs, mlp_board_configs, HeatGrid, MlpNet};
+use dyne_split::board::{board_configs, mlp_board_configs, Floats, HeatGrid, MlpNet};
 use dyne_split::build::{mlp_rows, rectangles};
 use dyne_split::partition::{greedy, GreedyOptions};
 use dyne_split::{Device, Devices, Link};
@@ -39,6 +43,7 @@ fn main() {
     let (mut hot, mut temps, mut peers, mut gen) = ("15,26,12,20".to_string(), "100,20".to_string(), None, 1u64);
     let (mut model, mut dynm, mut seed) =
         ("heat".to_string(), "crates/split-actor/models/test-67-48-48-8.dynm".to_string(), 1u64);
+    let mut floats = Floats::Exact;
     while let Some(k) = a.next() {
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
         match k.as_str() {
@@ -54,6 +59,13 @@ fn main() {
             "--model" => model = v,
             "--dynm" => dynm = v,
             "--input-seed" => seed = v.parse().unwrap_or_else(|_| die("bad --input-seed")),
+            "--floats" => {
+                floats = match v.as_str() {
+                    "exact" => Floats::Exact,
+                    "decimal" => Floats::Decimal,
+                    _ => die("--floats exact or decimal"),
+                }
+            }
             _ => die(&format!("unknown option {k}")),
         }
     }
@@ -119,8 +131,8 @@ fn main() {
         None => (0..nd).map(|i| format!("<idx {i}>")).collect(),
     };
     let made = match &net {
-        Some(n) => mlp_board_configs(n, &s, &peers, gen),
-        None => board_configs(&heat, &s, steps, &peers, gen),
+        Some(n) => mlp_board_configs(n, &s, &peers, gen, floats),
+        None => board_configs(&heat, &s, steps, &peers, gen, floats),
     };
     let boards = match made {
         Ok(b) => b,
