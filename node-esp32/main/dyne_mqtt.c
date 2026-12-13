@@ -153,6 +153,10 @@ void dyne_mqtt_start(void)
     snprintf(s_lwt_topic, sizeof(s_lwt_topic), "dyne/node/%d/status", dyne_node_id());
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = CONFIG_DYNE_BROKER_URI,
+        /* 2026-11-29 (issue #143): the broker publishes the last will after about 1.5 x keepalive without a packet.
+         * The PC takes the last will as the sign that a device is gone (scripts/rejoin_announcer.py); the default
+         * keepalive of the ESP-IDF client (120 s) would delay that by about 3 minutes */
+        .session.keepalive = 5,
         .session.last_will = {
             /* 不意の離脱の通知 (規約 §2.4)。retained で最後の状態が残る */
             .topic = s_lwt_topic,

@@ -390,6 +390,8 @@ void dyne_on_ctl(const char *payload, int len)
             /* 2026-12-11: energy_send / energy_stop (dyne_energy.c, issue #310) */
         } else if (dyne_node_id_on_ctl(s, root)) {
             /* 2026-11-15: node_id (dyne_node_id.c。NVS の番号の設定・消去・報告) */
+        } else if (dyne_v2_active() && dyne_v2_on_ctl(s, root)) {
+            /* 2026-11-29: leave / join of a device leaving and rejoining a run (node_v2.c, issue #143) */
         } else if (strcmp(s, "start") == 0) {
             if (!s_actor_ok) {
                 dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"no actor loaded\"");
