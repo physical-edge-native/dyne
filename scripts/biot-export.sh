@@ -45,7 +45,7 @@ FILES=(
   scripts/coverage_study.py scripts/dynamic_shape_sweep.py scripts/shape_speedup_sweep.py scripts/dyne_shape_msg.py
   scripts/boundary_figure.py scripts/usd_check.py scripts/mjcf_check.py scripts/mjcf_room_check.py
   scripts/isaac_sim_room.py scripts/isaaclab_room.py scripts/isaaclab_go2_room.py scripts/isaaclab_nav_task.py
-  scripts/rl_room_env.py scripts/rl_train_ppo.py scripts/vl53_log.py
+  scripts/rl_room_env.py scripts/rl_train_ppo.py scripts/vl53_log.py scripts/yaw_error_sweep.py
   docs/en/tutorial-room.md docs-site/tutorials/real-room.md
   docs-site/results/twin-growth.md docs-site/results/room-twin-cost.md
   docs-site/img/twin-growth-curve.png docs-site/img/twin-growth-snapshots.png docs-site/img/twin-growth.gif
