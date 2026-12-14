@@ -10,7 +10,8 @@
 #   2. build the WebAssembly actors (heat1d, heat1d-pinn, heat2d)
 #   3. 1D: a 16-node split solution must match the single-node solution bit for bit; with --steps 0 neither
 #      side computes a step, so both keep the initial field (issue #138); the per-device solver option --wasm-node,
-#      given the same solver, must stay bit-exact too (issue #197)
+#      given the same solver, must stay bit-exact too (issue #197); runs of uneven size from dyne-split's weighted
+#      runs (--weights, issue #350) match bit for bit, also with message loss
 #   4. 2D: several partitions with packet loss / latency / pauses must match bit for bit; a device leaving and
 #      rejoining (--leave/--rejoin, issue #142) must match the same blocks run in lockstep with the same steps; in the
 #      detection mode (--fail/--return) the schedule a run produces is pinned as well;
@@ -260,6 +261,8 @@ expect_pass "1d-16nodes" "$SIM1" --wasm "$W1" --nodes 16 --points 65 --steps 200
 expect_pass "1d-steps0"  "$SIM1" --wasm "$W1" --nodes 16 --points 65 --steps 0
 # --wasm-node (issue #197): the per-device solver path, here with the same solver, must stay bit-exact
 expect_pass "1d-wasm-node" "$SIM1" --wasm "$W1" --wasm-node 3="$W1" --wasm-node 9="$W1" --nodes 16 --points 65 --steps 2000
+# runs of uneven size (dyne_split::partition::weighted_runs, issue #350): 65 points as 9 + 28 + 9 + 19
+expect_pass "1d-uneven"    "$SIM1" --wasm "$W1" --weights 1,3,1,2 --points 65 --steps 2000 --loss 0.2
 
 echo "== [4] 2D partitions under loss/latency/pause (bit-exact) =="
 expect_pass "basic2x2"   "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500
