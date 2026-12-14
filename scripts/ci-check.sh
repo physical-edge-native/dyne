@@ -222,6 +222,10 @@
 #      test only), dyne-sim (1D heat, 4 devices) and dyne-sim2d (2D heat, 2 x 2) print "DIVERGED" and exit with 2,
 #      not "FAIL" (a NaN only appears in a run that has already diverged), and no value differs where neither run
 #      has a NaN; a few unstable steps before the overflow still give "PASS (bit-exact)".
+#  46. structure-aware and general partitioners compared on Dyne's cases (dyne-split-compare, issue #355): the tool's
+#      table (bytes, step time, load, energy and neighbours per partitioner, from dyne_split::evaluate with placeholder
+#      device figures) equals crates/dyne-split/tests/compare.md, and the research note
+#      docs/research/2026-12-14-partitioner-comparison.md carries the same table.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1294,6 +1298,18 @@ expect_diverged() { # name, command... (exit code 2, a DIVERGED line, no value d
 expect_diverged "1d-diverged" "$SIM1" --wasm "$W1" --nodes 4 --points 33 --steps 400 --dt 0.01 --allow-unstable --quiet
 expect_diverged "2d-diverged" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 600 --dt 0.01 --allow-unstable
 expect_pass "2d-unstable-20" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 20 --dt 0.01 --allow-unstable
+
+echo "== [46] partitioners compared on Dyne's cases (dyne-split-compare, issue #355) =="
+if cargo run -q --release -p dyne-split --bin dyne-split-compare > target/ci-split-compare.md 2> target/ci-split-compare.log \
+   && diff -u crates/dyne-split/tests/compare.md target/ci-split-compare.md > target/ci-split-compare.diff; then
+  if grep '^|' docs/research/2026-12-14-partitioner-comparison.md | diff -q - crates/dyne-split/tests/compare.md > /dev/null; then
+    echo "split-compare    PASS ($(grep -c '^| [gn]' target/ci-split-compare.md) rows equal the pinned table and the research note)"
+  else
+    echo "split-compare    FAIL (the research note's table differs from crates/dyne-split/tests/compare.md)"; fail=1
+  fi
+else
+  cat target/ci-split-compare.log target/ci-split-compare.diff; echo "split-compare    FAIL (the table changed)"; fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
