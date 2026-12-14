@@ -5,7 +5,10 @@
 //! # The plan, as configuration pairs (`dyne_cfg(key, value)`, before `dyne_init2d`)
 //!
 //! - [`CFG_MODEL`]: the solver of every vertex: [`MODEL_HEAT_GRID`] (explicit heat equation on a global
-//!   `nx × ny` grid, five-point stencil, fixed values on the grid's outer edge).
+//!   `nx × ny` grid, five-point stencil, fixed values on the grid's outer edge), [`MODEL_WAVE_GRID`] (the 2D wave
+//!   equation on the same grid, edges fixed at 0; issue #350) or [`MODEL_MLP`] (feature `mlp`).
+//! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
+//!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
 //! - [`CFG_R`]: `r = α·dt/h²` of the heat update `u' = u + r·((u_W − 2u + u_E) + (u_S − 2u + u_N))`.
 //! - [`CFG_HOT_I0`] … [`CFG_T_COLD`]: the initial field: `t_hot` inside the box `i0 ≤ i < i1`, `j0 ≤ j < j1`,
@@ -31,7 +34,7 @@
 //! the built `.wasm` on several devices, route the messages by link id with loss and delay, and compare with
 //! `exec::run` bit for bit.
 //!
-//! `no_std`, static memory, no other dependency than `dyne-wire`. Written by an AI assistant (Claude Code),
+//! `no_std`, static memory; depends on `dyne-wire`, and on `libm` for the wave's initial bump. Written by an AI assistant (Claude Code),
 //! 2026-12-13.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -56,6 +59,9 @@ pub struct State {
     bits_hi: u64,
     t_hot: f64,
     t_cold: f64,
+    nu2: f64,
+    h: f64,
+    gauss: [f64; 4],
     inputs: [f64; INPUT_MAX],
     own: [u32; OWN_MAX],
     n_own: usize,
@@ -67,6 +73,8 @@ pub struct State {
     param: [u64; 4],
     u: [f64; OWN_MAX],
     next: [f64; OWN_MAX],
+    /// The previous level `u^{n-1}` (waves only)
+    prev: [f64; OWN_MAX],
     ghost: [[f64; LINK_MAX]; 4],
     got: [bool; 4],
     ready: bool,
@@ -84,6 +92,9 @@ static mut S: State = State {
     bits_hi: 0,
     t_hot: 0.0,
     t_cold: 0.0,
+    nu2: 0.0,
+    h: 0.0,
+    gauss: [0.0; 4],
     inputs: [0.0; INPUT_MAX],
     own: [0; OWN_MAX],
     n_own: 0,
@@ -95,6 +106,7 @@ static mut S: State = State {
     param: [0; 4],
     u: [0.0; OWN_MAX],
     next: [0.0; OWN_MAX],
+    prev: [0.0; OWN_MAX],
     ghost: [[0.0; LINK_MAX]; 4],
     got: [false; 4],
     ready: false,
@@ -131,6 +143,9 @@ impl State {
             CFG_HOT_I0..=CFG_HOT_J1 => self.hot[(key - CFG_HOT_I0) as usize] = v as usize,
             CFG_T_HOT => self.t_hot = value,
             CFG_T_COLD => self.t_cold = value,
+            CFG_NU2 => self.nu2 = value,
+            CFG_H => self.h = value,
+            CFG_GAUSS_X0..=CFG_GAUSS_AMP => self.gauss[(key - CFG_GAUSS_X0) as usize] = value,
             CFG_OWN => {
                 if self.n_own < OWN_MAX {
                     self.own[self.n_own] = v;
@@ -185,7 +200,7 @@ impl State {
         self.step = 0;
         self.got = [false; 4];
         let n = match self.model {
-            MODEL_HEAT_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
+            MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
                 Some(total) => total,
@@ -215,7 +230,20 @@ impl State {
         }
         for k in 0..self.n_own {
             let v = self.own[k] as usize;
-            self.u[k] = if self.model == MODEL_HEAT_GRID {
+            self.prev[k] = 0.0;
+            self.u[k] = if self.model == MODEL_WAVE_GRID {
+                let (i, j) = (v % self.nx, v / self.nx);
+                if i == 0 || j == 0 || i == self.nx - 1 || j == self.ny - 1 {
+                    0.0
+                } else {
+                    // the same expression, in the same order, as dyne-native's Wave2dPatch
+                    let x = (i as f64) * self.h;
+                    let y = (j as f64) * self.h;
+                    let [x0, y0, sigma, amp] = self.gauss;
+                    let (dx, dy) = (x - x0, y - y0);
+                    amp * libm::exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma))
+                }
+            } else if self.model == MODEL_HEAT_GRID {
                 let (i, j) = (v % self.nx, v / self.nx);
                 let [i0, i1, j0, j1] = self.hot;
                 if i >= i0 && i < i1 && j >= j0 && j < j1 {
@@ -325,12 +353,27 @@ impl State {
         }
         let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
         let (nx, ny, r) = (self.nx, self.ny, self.r);
+        let (nu2, half_nu2, first) = (self.nu2, 0.5 * self.nu2, self.step == 0);
         for k in 0..self.n_own {
             let v = self.own[k] as usize;
             let u = self.u[k];
             self.next[k] = match self.model {
                 #[cfg(feature = "mlp")]
                 MODEL_MLP => mlp::update(v, u, &|w| self.value(w)),
+                MODEL_WAVE_GRID => {
+                    let (i, j) = (v % nx, v / nx);
+                    if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
+                        0.0
+                    } else {
+                        let lap = (self.value(v - 1) - 2.0 * u + self.value(v + 1))
+                            + (self.value(v - nx) - 2.0 * u + self.value(v + nx));
+                        if first {
+                            u + half_nu2 * lap
+                        } else {
+                            2.0 * u - self.prev[k] + nu2 * lap
+                        }
+                    }
+                }
                 _ => {
                     let (i, j) = (v % nx, v / nx);
                     if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
@@ -341,6 +384,9 @@ impl State {
                     }
                 }
             };
+        }
+        if self.model == MODEL_WAVE_GRID {
+            self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
         }
         self.u[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
         self.got = [false; 4];

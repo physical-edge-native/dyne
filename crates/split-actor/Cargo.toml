@@ -16,6 +16,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # Wire format v2 and the 2D solver interface constants (abi::field2d)
 dyne-wire = { path = "../dyne-wire" }
+# exp of the wave's initial bump, in pure Rust so every target computes the same bits (as dyne-native and wave2d-actor)
+libm = "0.2"
 
 # The network model (feature mlp): mlp-core's .dynm reader and arithmetic
 mlp-core = { path = "../mlp-core", optional = true }
@@ -34,6 +36,8 @@ dyne-split = { path = "../dyne-split" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The reference inference of the network tests (tests/mlp.rs)
 mlp-core = { path = "../mlp-core" }
+# The wave tests' reference: dyne-native's own wave solver, and libm for the reference model's initial bump
+dyne-native = { path = "../dyne-native" }
 
 [profile.release]
 panic = "abort"

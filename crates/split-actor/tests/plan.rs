@@ -45,6 +45,81 @@ impl VertexModel for Heat {
     }
 }
 
+/// The heat model's configuration (the values of [`Heat`]).
+fn heat_cfg() -> Vec<(u32, f64)> {
+    vec![
+        (CFG_MODEL, MODEL_HEAT_GRID as f64),
+        (CFG_NX, NX as f64),
+        (CFG_NY, NY as f64),
+        (CFG_R, R),
+        (CFG_HOT_I0, HOT[0] as f64),
+        (CFG_HOT_I1, HOT[1] as f64),
+        (CFG_HOT_J0, HOT[2] as f64),
+        (CFG_HOT_J1, HOT[3] as f64),
+        (CFG_T_HOT, T_HOT),
+        (CFG_T_COLD, T_COLD),
+    ]
+}
+
+/// The wave: grid spacing 1/40, speed 1, dt 0.0125 (Courant number 0.5), a Gaussian bump at (0.3, 0.6).
+const H: f64 = 1.0 / 40.0;
+const C: f64 = 1.0;
+const DT: f64 = 0.0125;
+const GAUSS: [f64; 4] = [0.3, 0.6, 0.08, 1.0];
+
+fn nu2() -> f64 {
+    let nu = C * DT / H;
+    nu * nu
+}
+
+/// The same wave model as the actor (and as dyne-native's `Wave2dPatch`), vertex by vertex: the state is
+/// (u^n, u^{n-1}).
+struct Wave {
+    nu2: f64,
+    half_nu2: f64,
+}
+impl VertexModel for Wave {
+    type State = (f64, f64);
+    fn init(&self, v: usize) -> (f64, f64) {
+        let (i, j) = (v % NX, v / NX);
+        if i == 0 || j == 0 || i == NX - 1 || j == NY - 1 {
+            return (0.0, 0.0);
+        }
+        let (x, y) = ((i as f64) * H, (j as f64) * H);
+        let [x0, y0, sigma, amp] = GAUSS;
+        let (dx, dy) = (x - x0, y - y0);
+        (amp * libm::exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma)), 0.0)
+    }
+    fn value(&self, _v: usize, s: &(f64, f64)) -> f64 {
+        s.0
+    }
+    fn update(&self, v: usize, step: u64, own: &(f64, f64), input: &dyn Fn(usize) -> f64) -> (f64, f64) {
+        let (i, j) = (v % NX, v / NX);
+        if i == 0 || j == 0 || i == NX - 1 || j == NY - 1 {
+            return (0.0, own.0);
+        }
+        let u = own.0;
+        let lap = (input(v - 1) - 2.0 * u + input(v + 1)) + (input(v - NX) - 2.0 * u + input(v + NX));
+        let new = if step == 0 { u + self.half_nu2 * lap } else { 2.0 * u - own.1 + self.nu2 * lap };
+        (new, u)
+    }
+}
+
+/// The wave model's configuration (the values of [`Wave`]).
+fn wave_cfg() -> Vec<(u32, f64)> {
+    vec![
+        (CFG_MODEL, MODEL_WAVE_GRID as f64),
+        (CFG_NX, NX as f64),
+        (CFG_NY, NY as f64),
+        (CFG_NU2, nu2()),
+        (CFG_H, H),
+        (CFG_GAUSS_X0, GAUSS[0]),
+        (CFG_GAUSS_Y0, GAUSS[1]),
+        (CFG_GAUSS_SIGMA, GAUSS[2]),
+        (CFG_GAUSS_AMP, GAUSS[3]),
+    ]
+}
+
 fn problem() -> Problem {
     grid([NX, NY], Stencil::Axis, Vertex { ops: 10.0, memory: 16, out_bytes: 8, raw_owner: None })
 }
@@ -119,24 +194,13 @@ struct Wasm {
 }
 
 impl Wasm {
-    fn new(engine: &wasmi::Engine, module: &wasmi::Module, plan: &DevicePlan, runs_cfg: bool) -> Self {
+    fn new(engine: &wasmi::Engine, module: &wasmi::Module, plan: &DevicePlan, runs_cfg: bool, model: &[(u32, f64)]) -> Self {
         let mut store = wasmi::Store::new(engine, ());
         let linker: wasmi::Linker<()> = wasmi::Linker::new(engine);
         let f = linker.instantiate(&mut store, module).unwrap().start(&mut store).unwrap();
         let mem = f.get_memory(&store, "memory").unwrap();
         let mut w = Wasm { store, mem, buf: 0, f };
-        let mut cfg = vec![
-            (CFG_MODEL, MODEL_HEAT_GRID as f64),
-            (CFG_NX, NX as f64),
-            (CFG_NY, NY as f64),
-            (CFG_R, R),
-            (CFG_HOT_I0, HOT[0] as f64),
-            (CFG_HOT_I1, HOT[1] as f64),
-            (CFG_HOT_J0, HOT[2] as f64),
-            (CFG_HOT_J1, HOT[3] as f64),
-            (CFG_T_HOT, T_HOT),
-            (CFG_T_COLD, T_COLD),
-        ];
+        let mut cfg = model.to_vec();
         if runs_cfg {
             cfg.extend(runs(&plan.own).into_iter().map(|r| (CFG_OWN_RUN, r)));
             for (face, (_, _, send, recv)) in plan.links.iter().enumerate() {
@@ -217,7 +281,7 @@ impl Lcg {
 /// a shuffled order; with `faults`, stale copies of the previous step's messages and duplicates are delivered too
 /// (the actor must reject the stale ones by step number and take a duplicate without harm). Returns every vertex's
 /// final value.
-fn run_wasm(p: &Problem, s: &Split, steps: u64, faults: bool) -> Vec<f64> {
+fn run_wasm(p: &Problem, s: &Split, steps: u64, faults: bool, model: &[(u32, f64)]) -> Vec<f64> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/split_actor.wasm");
     let bytes = std::fs::read(path).expect("build split-actor for wasm32 first");
     let engine = wasmi::Engine::default();
@@ -227,7 +291,7 @@ fn run_wasm(p: &Problem, s: &Split, steps: u64, faults: bool) -> Vec<f64> {
         assert!(pl.links.len() <= 4, "device {d} has {} neighbouring devices (at most 4)", pl.links.len());
     }
     // the plan by single vertices without faults, by runs with faults: both encodings are exercised
-    let mut devs: Vec<Wasm> = plans.iter().map(|pl| Wasm::new(&engine, &module, pl, faults)).collect();
+    let mut devs: Vec<Wasm> = plans.iter().map(|pl| Wasm::new(&engine, &module, pl, faults, model)).collect();
     // link id -> the two devices
     let mut ends: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
     for (d, pl) in plans.iter().enumerate() {
@@ -292,8 +356,44 @@ fn wasm_devices_equal_exec_run_on_splits_with_up_to_four_neighbours() {
     ];
     for (name, s) in cases {
         let want = run(&p, &s, &Heat, steps).unwrap().values;
-        assert_eq!(bits(&run_wasm(&p, &s, steps, false)), bits(&want), "{name}");
-        assert_eq!(bits(&run_wasm(&p, &s, steps, true)), bits(&want), "{name}, stale and duplicated messages");
+        assert_eq!(bits(&run_wasm(&p, &s, steps, false, &heat_cfg())), bits(&want), "{name}");
+        assert_eq!(bits(&run_wasm(&p, &s, steps, true, &heat_cfg())), bits(&want), "{name}, stale and duplicated messages");
+    }
+}
+
+/// Waves on the devices (issue #350, step 4): the same splits give the bits of `exec::run` with the same model,
+/// which equal dyne-native's own wave solver on one patch (the reference of the existing wave checks).
+#[test]
+fn wave_on_the_devices_equals_exec_run_and_dyne_natives_solver() {
+    use dyne_native::decomp::Decomposition;
+    use dyne_native::wave2d::{Initial, Outer, Wave2dPatch, Wave2dProblem};
+    let p = problem();
+    let steps = 150;
+    let model = Wave { nu2: nu2(), half_nu2: 0.5 * nu2() };
+    let single = dyne_split::exec::run_single(&p, &model, steps).unwrap().values;
+    let wp = Wave2dProblem {
+        points: [NX, NY],
+        h: H,
+        c: C,
+        dt: DT,
+        initial: Initial::Gauss { x0: GAUSS[0], y0: GAUSS[1], sigma: GAUSS[2], amp: GAUSS[3] },
+        outer: [Outer::Fixed(0.0); 4],
+    };
+    let dec = Decomposition::new([NX, NY], [1, 1], 3).unwrap();
+    let mut patch = Wave2dPatch::new(&wp, &dec.blocks[0]).unwrap();
+    let native = dyne_native::patch::run_single(&mut patch, steps).unwrap();
+    assert_eq!(bits(&single), bits(&native), "exec::run on one device = dyne-native's solver");
+    assert!(single.iter().any(|&x| x.abs() > 0.05), "the wave has moved, not vanished");
+    let cases: Vec<(&str, Split)> = vec![
+        ("rectangles 2x2", rectangles([NX, NY], [2, 2])),
+        ("rectangles 3x3", rectangles([NX, NY], [3, 3])),
+        ("greedy, speeds 3:1:1:2", greedy(&p, &devices(&[3.0, 1.0, 1.0, 2.0]), GreedyOptions::default())),
+    ];
+    for (name, s) in cases {
+        let want = run(&p, &s, &model, steps).unwrap().values;
+        assert_eq!(bits(&want), bits(&single), "{name}: exec::run");
+        assert_eq!(bits(&run_wasm(&p, &s, steps, false, &wave_cfg())), bits(&want), "{name}");
+        assert_eq!(bits(&run_wasm(&p, &s, steps, true, &wave_cfg())), bits(&want), "{name}, stale and duplicated messages");
     }
 }
 
