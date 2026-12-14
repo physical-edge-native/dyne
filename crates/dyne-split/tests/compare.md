@@ -1,0 +1,49 @@
+| case | devices | partitioner | bytes/step | step (ms) | max load / ideal | J/step | max neighbours |
+|---|---|---|---:|---:|---:|---:|---:|
+| grid 41x41 | 2 equal | rectangles 1x2 | 656 | 2.189 | 1.024 | 5.416e-4 | 1 |
+| grid 41x41 | 2 equal | strips (weighted runs) | 656 | 2.189 | 1.024 | 5.416e-4 | 1 |
+| grid 41x41 | 2 equal | greedy | 656 | 2.169 | 1.001 | 5.416e-4 | 1 |
+| grid 41x41 | 2 equal | scattered | 13448 | 8.568 | 1.001 | 1.078e-2 | 1 |
+| grid 41x41 | 4 equal | rectangles 2x2 | 1312 | 2.777 | 1.049 | 1.066e-3 | 2 |
+| grid 41x41 | 4 equal | strips (weighted runs) | 1968 | 3.066 | 1.073 | 1.591e-3 | 2 |
+| grid 41x41 | 4 equal | greedy | 1968 | 3.077 | 1.002 | 1.591e-3 | 2 |
+| grid 41x41 | 4 equal | scattered | 26880 | 9.141 | 1.002 | 2.152e-2 | 2 |
+| grid 41x41 | 6 equal | rectangles 2x3 | 1968 | 3.742 | 1.049 | 1.591e-3 | 3 |
+| grid 41x41 | 6 equal | strips (weighted runs) | 3280 | 2.943 | 1.024 | 2.641e-3 | 2 |
+| grid 41x41 | 6 equal | greedy | 3280 | 2.937 | 1.003 | 2.641e-3 | 2 |
+| grid 41x41 | 6 equal | scattered | 26880 | 6.761 | 1.003 | 2.152e-2 | 2 |
+| grid 41x41 | 9 equal | rectangles 3x3 | 2624 | 4.644 | 1.049 | 2.116e-3 | 4 |
+| grid 41x41 | 9 equal | strips (weighted runs) | 5248 | 2.861 | 1.098 | 4.215e-3 | 2 |
+| grid 41x41 | 9 equal | greedy | 5248 | 2.843 | 1.001 | 4.215e-3 | 2 |
+| grid 41x41 | 9 equal | scattered | 52480 | 10.027 | 1.001 | 4.200e-2 | 4 |
+| grid 41x41 | 3:1:1:2 | strips (weighted runs) | 1968 | 2.902 | 1.024 | 1.591e-3 | 2 |
+| grid 41x41 | 3:1:1:2 | greedy | 1968 | 2.897 | 1.004 | 1.591e-3 | 2 |
+| grid 41x41 | 3:1:1:2 | scattered | 26880 | 9.140 | 1.749 | 2.152e-2 | 2 |
+| grid 161x161 | 2 equal | rectangles 1x2 | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 |
+| grid 161x161 | 2 equal | strips (weighted runs) | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 |
+| grid 161x161 | 2 equal | greedy | 2576 | 15.249 | 1.000 | 2.320e-3 | 1 |
+| grid 161x161 | 2 equal | scattered | 207368 | 117.648 | 1.000 | 1.662e-1 | 1 |
+| grid 161x161 | 4 equal | rectangles 2x2 | 5152 | 9.857 | 1.012 | 4.381e-3 | 2 |
+| grid 161x161 | 4 equal | strips (weighted runs) | 7728 | 11.016 | 1.019 | 6.442e-3 | 2 |
+| grid 161x161 | 4 equal | greedy | 7728 | 11.057 | 1.000 | 6.442e-3 | 2 |
+| grid 161x161 | 4 equal | scattered | 414720 | 112.161 | 1.000 | 3.320e-1 | 2 |
+| grid 161x161 | 6 equal | rectangles 2x3 | 7728 | 9.102 | 1.012 | 6.442e-3 | 3 |
+| grid 161x161 | 6 equal | strips (weighted runs) | 12880 | 8.923 | 1.006 | 1.056e-2 | 2 |
+| grid 161x161 | 6 equal | greedy | 12880 | 8.897 | 1.000 | 1.056e-2 | 2 |
+| grid 161x161 | 6 equal | scattered | 414720 | 75.441 | 1.000 | 3.320e-1 | 2 |
+| grid 161x161 | 9 equal | rectangles 3x3 | 10304 | 8.644 | 1.012 | 8.502e-3 | 4 |
+| grid 161x161 | 9 equal | strips (weighted runs) | 20608 | 7.474 | 1.006 | 1.675e-2 | 2 |
+| grid 161x161 | 9 equal | greedy | 20608 | 7.457 | 1.000 | 1.675e-2 | 2 |
+| grid 161x161 | 9 equal | scattered | 414720 | 50.961 | 1.000 | 3.320e-1 | 2 |
+| grid 161x161 | 3:1:1:2 | strips (weighted runs) | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 |
+| grid 161x161 | 3:1:1:2 | greedy | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 |
+| grid 161x161 | 3:1:1:2 | scattered | 414720 | 112.160 | 1.750 | 3.320e-1 | 2 |
+| network 67-48-48-8 | 2 equal | rows (mlp_rows) | 1304 | 2.510 | 1.000 | 1.055e-3 | 1 |
+| network 67-48-48-8 | 2 equal | greedy | 904 | 2.468 | 1.044 | 7.350e-4 | 1 |
+| network 67-48-48-8 | 2 equal | scattered | 1304 | 2.246 | 1.000 | 1.055e-3 | 1 |
+| network 67-48-48-8 | 3 equal | rows (mlp_rows) | 2608 | 3.445 | 1.008 | 2.098e-3 | 2 |
+| network 67-48-48-8 | 3 equal | greedy | 2008 | 3.451 | 1.046 | 1.618e-3 | 2 |
+| network 67-48-48-8 | 3 equal | scattered | 2608 | 3.269 | 1.008 | 2.098e-3 | 2 |
+| network 67-48-48-8 | 4 equal | rows (mlp_rows) | 3912 | 4.407 | 1.000 | 3.141e-3 | 3 |
+| network 67-48-48-8 | 4 equal | greedy | 2784 | 4.429 | 1.047 | 2.239e-3 | 3 |
+| network 67-48-48-8 | 4 equal | scattered | 3912 | 4.279 | 1.000 | 3.141e-3 | 3 |

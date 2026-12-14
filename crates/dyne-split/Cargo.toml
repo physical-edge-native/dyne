@@ -25,3 +25,7 @@ mlp-core = { path = "../mlp-core" }
 [[bin]]
 name = "dyne-split-plan"
 required-features = ["std"]
+
+[[bin]]
+name = "dyne-split-compare"
+required-features = ["std"]
