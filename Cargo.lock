@@ -63,6 +63,7 @@ name = "dyne-sim"
 version = "0.2.0"
 dependencies = [
  "dyne-core",
+ "dyne-split",
  "libm",
  "wasmi",
 ]

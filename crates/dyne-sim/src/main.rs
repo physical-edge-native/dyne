@@ -116,6 +116,9 @@ struct Config {
     quiet: bool,
     /// Test only: run past the stability limit, so that a run that diverges can be checked (issue #76)
     allow_unstable: bool,
+    /// --weights w1,w2,...: runs of uneven size, proportional to the weights (dyne_split::partition::weighted_runs,
+    /// issue #350); the number of weights is the number of nodes
+    weights: Option<Vec<f64>>,
     /// F1 (発注3、2026-09-14): 未観測領域との境界の扱い (設定情報。コードに焼き込まない)。
     /// 適用されるのは「不在の隣接ノードに接する面」のみ。全域の外縁 (x=0, x=1) は
     /// 問題設定そのものの境界であり、常に u=0 の Dirichlet (F1 の対象外)。
@@ -299,6 +302,7 @@ fn parse_args() -> Config {
         field_every: 10,
         quiet: false,
         allow_unstable: false,
+        weights: None,
         unobserved_bc: UBc::ZeroGrad, // 既定 (2026-09-14 ユーザー決定。理論ノートT9)
         absent: Vec::new(),
         join_warm: false, // 既定は白紙 (dirichlet(0)指定だけで既存回帰とビット一致を保つ)
@@ -327,6 +331,11 @@ fn parse_args() -> Config {
                 c.wasm_node.push((n.parse().expect("--wasm-node node=path"), p.to_string()));
             }
             "--nodes" => c.nodes = val().parse().unwrap(),
+            "--weights" => {
+                let w: Vec<f64> = val().split(',').map(|x| x.parse().expect("--weights w1,w2,... (positive numbers)")).collect();
+                assert!(!w.is_empty() && w.iter().all(|&x| x > 0.0 && x.is_finite()), "--weights: the weights must be positive");
+                c.weights = Some(w);
+            }
             "--points" => c.points = val().parse().unwrap(),
             "--steps" => c.steps = val().parse().unwrap(),
             "--alpha" => c.alpha = val().parse().unwrap(),
@@ -444,6 +453,9 @@ fn parse_args() -> Config {
             _ => panic!("unknown arg: {key}"),
         }
         i += 2;
+    }
+    if let Some(w) = &c.weights {
+        c.nodes = w.len(); // the number of weights is the number of nodes
     }
     assert!(!c.wasm.is_empty(), "--wasm is required");
     assert!(c.nodes >= 1);
@@ -1600,15 +1612,13 @@ fn main() {
     // 学習型アクターの安定領域は別物 (理論ノートN7) なので、学習型では警告に
     // 落として掃引を許す (発注5、2026-09-20。判定は後段の Linf/非有限検出)
     let r = cfg.alpha * cfg.dt / (h * h);
-    let base = n_pts / n_nodes;
-    let extra = n_pts % n_nodes;
-    let mut starts = Vec::new();
-    let mut idx = 0usize;
-    for i in 0..n_nodes {
-        let cnt = base + if i < extra { 1 } else { 0 };
-        starts.push((idx, cnt));
-        idx += cnt;
-    }
+    // The runs of points (issue #350): by Dyne's rule (the first points % nodes runs get one point more;
+    // dyne_split::build::runs), or proportional to --weights (dyne_split::partition::weighted_runs)
+    let starts: Vec<(usize, usize)> = match &cfg.weights {
+        Some(w) => dyne_split::partition::weighted_runs(n_pts, w),
+        None => dyne_split::build::runs(n_pts, n_nodes),
+    };
+    assert!(starts.iter().all(|&(_, c)| c >= 3), "every node needs at least 3 points: {starts:?}");
 
     // RAM上限チェック(実機校正: 線形メモリ+ランタイム概算がノード上限を超えないか)
     let probe = Actor::load_with(&engine, &module, &cfg.pinn_cfg);
