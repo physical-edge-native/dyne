@@ -118,6 +118,7 @@ edit() { # file, sed expressions...
 edit crates/biot-sim2d/Cargo.toml -e 's/^name = "dyne-sim2d"/name = "biot-sim2d"/' -e "s|^repository = .*|$REPO|" \
   -e 's|^dyne-core = { path = "../dyne-core" }|dyne-core = { workspace = true }|' \
   -e 's|^dyne-wire = { path = "../dyne-wire" }|dyne-wire = { workspace = true }|' \
+  -e 's|^dyne-split = { path = "../dyne-split", default-features = false }|dyne-split = { workspace = true }|' \
   -e 's|^dyne-export = { path = "../dyne-export" }|biot-export = { path = "../biot-export" }|'
 printf '\n# the binary keeps its name, so the moved scripts and checks run as before\n[[bin]]\nname = "dyne-sim2d"\npath = "src/main.rs"\n' \
   >> "$OUT/crates/biot-sim2d/Cargo.toml"

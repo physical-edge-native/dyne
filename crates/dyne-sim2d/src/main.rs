@@ -147,6 +147,10 @@ struct Config {
     wasm: String,
     px: usize,
     py: usize,
+    /// --weights-x / --weights-y: blocks of uneven size along an axis, proportional to the weights
+    /// (dyne_split::partition::weighted_runs, issue #350); the number of weights is the number of blocks
+    weights_x: Option<Vec<f64>>,
+    weights_y: Option<Vec<f64>>,
     nx: usize,
     ny: usize,
     steps: u64,
@@ -288,6 +292,8 @@ fn parse_args() -> Config {
         wasm: String::new(),
         px: 2,
         py: 2,
+        weights_x: None,
+        weights_y: None,
         nx: 41,
         ny: 41,
         steps: 500,
@@ -373,6 +379,11 @@ fn parse_args() -> Config {
             "--wasm" => c.wasm = val,
             "--px" => c.px = val.parse().unwrap(),
             "--py" => c.py = val.parse().unwrap(),
+            "--weights-x" | "--weights-y" => {
+                let w: Vec<f64> = val.split(',').map(|x| x.parse().expect("--weights-x w1,w2,... (positive numbers)")).collect();
+                assert!(!w.is_empty() && w.iter().all(|&x| x > 0.0 && x.is_finite()), "{key}: the weights must be positive");
+                if key == "--weights-x" { c.weights_x = Some(w) } else { c.weights_y = Some(w) }
+            }
             "--nx" => c.nx = val.parse().unwrap(),
             "--ny" => c.ny = val.parse().unwrap(),
             "--steps" => c.steps = val.parse().unwrap(),
@@ -528,6 +539,13 @@ fn parse_args() -> Config {
         i += if used { 2 } else { 1 };
     }
     assert!(!c.wasm.is_empty(), "--wasm が必要");
+    // the number of weights is the number of blocks along that axis
+    if let Some(w) = &c.weights_x {
+        c.px = w.len();
+    }
+    if let Some(w) = &c.weights_y {
+        c.py = w.len();
+    }
     c
 }
 
@@ -731,18 +749,16 @@ impl Actor2d {
 
 // ---------- 分割 ----------
 
-/// n 点を p 個に分ける (先頭のブロックから1点ずつ余りを配る。dyne-sim と同じ規則)
-fn split(n: usize, p: usize) -> Vec<(usize, usize)> {
-    let base = n / p;
-    let extra = n % p;
-    let mut v = Vec::new();
-    let mut idx = 0;
-    for i in 0..p {
-        let cnt = base + if i < extra { 1 } else { 0 };
-        v.push((idx, cnt));
-        idx += cnt;
-    }
-    v
+/// The runs of `n` points along one axis (issue #350): `p` runs by Dyne's rule (the first `n % p` runs get one point
+/// more; `dyne_split::build::runs`), or runs proportional to `weights` (`dyne_split::partition::weighted_runs`).
+/// Every run must have at least one point.
+fn axis_runs(n: usize, p: usize, weights: Option<&[f64]>, axis: &str) -> Vec<(usize, usize)> {
+    let r = match weights {
+        Some(w) => dyne_split::partition::weighted_runs(n, w),
+        None => dyne_split::build::runs(n, p),
+    };
+    assert!(r.iter().all(|&(_, c)| c >= 1), "{axis}: {n} points leave a block without points ({r:?})");
+    r
 }
 
 /// 1ノードの区画と面の設定
@@ -767,8 +783,8 @@ impl Block {
 
 fn build_blocks(cfg: &Config) -> Vec<Block> {
     let (px, py) = (cfg.px, cfg.py);
-    let xs = split(cfg.nx, px);
-    let ys = split(cfg.ny, py);
+    let xs = axis_runs(cfg.nx, px, cfg.weights_x.as_deref(), "x");
+    let ys = axis_runs(cfg.ny, py, cfg.weights_y.as_deref(), "y");
     let v_count = (px - 1) * py;
     let id_v = |bx: usize, by: usize| by * (px - 1) + bx;
     let id_h = |bx: usize, by: usize| v_count + by * px + bx;

@@ -10,3 +10,5 @@ exclude = ["crates/sdf2d-grid-actor"]
 [workspace.dependencies]
 dyne-core = { git = "https://github.com/physical-edge-native/dyne", rev = "@DYNE_REV@" }
 dyne-wire = { git = "https://github.com/physical-edge-native/dyne", rev = "@DYNE_REV@" }
+# the splitting rule (dyne-split without threads or mlp-core)
+dyne-split = { git = "https://github.com/physical-edge-native/dyne", rev = "@DYNE_REV@", default-features = false }
