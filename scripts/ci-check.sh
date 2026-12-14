@@ -1301,8 +1301,9 @@ expect_pass "2d-unstable-20" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 
 
 echo "== [46] partitioners compared on Dyne's cases (dyne-split-compare, issue #355) =="
 if cargo run -q --release -p dyne-split --bin dyne-split-compare > target/ci-split-compare.md 2> target/ci-split-compare.log \
-   && diff -u crates/dyne-split/tests/compare.md target/ci-split-compare.md > target/ci-split-compare.diff; then
-  if grep '^|' docs/research/2026-12-14-partitioner-comparison.md | diff -q - crates/dyne-split/tests/compare.md > /dev/null; then
+   && diff -u <(tr -d '\r' < crates/dyne-split/tests/compare.md) <(tr -d '\r' < target/ci-split-compare.md) > target/ci-split-compare.diff; then
+  # (a Windows checkout may give the pinned files CRLF line ends)
+  if diff -q <(grep '^|' docs/research/2026-12-14-partitioner-comparison.md | tr -d '\r') <(tr -d '\r' < crates/dyne-split/tests/compare.md) > /dev/null; then
     echo "split-compare    PASS ($(grep -c '^| [gn]' target/ci-split-compare.md) rows equal the pinned table and the research note)"
   else
     echo "split-compare    FAIL (the research note's table differs from crates/dyne-split/tests/compare.md)"; fail=1
