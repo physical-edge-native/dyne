@@ -16,7 +16,8 @@
 #      rejoining (--leave/--rejoin, issue #142) must match the same blocks run in lockstep with the same steps; in the
 #      detection mode (--fail/--return) the schedule a run produces is pinned as well;
 #      a ring of waiting nodes (2x2, heavy loss) finishes within a time limit (issue #26); --steps 0
-#      computes no step on either side (issue #138)
+#      computes no step on either side (issue #138); blocks of uneven size from dyne-split's weighted runs
+#      (--weights-x/--weights-y, issue #350) match bit for bit too, for heat and waves
 #   5. determinism: two runs with the same arguments produce identical output
 #   6. firmware host tests, built with the host C compiler: the node id selection of node-esp32, and the
 #      step sync replies (a same-step duplicate is answered, so a ring of nodes cannot deadlock; issue #29),
@@ -266,6 +267,9 @@ expect_pass "1d-uneven"    "$SIM1" --wasm "$W1" --weights 1,3,1,2 --points 65 --
 
 echo "== [4] 2D partitions under loss/latency/pause (bit-exact) =="
 expect_pass "basic2x2"   "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500
+# blocks of uneven size (dyne_split::partition::weighted_runs, issue #350): 41 points as 31 + 10 and 10 + 21 + 10
+expect_pass "uneven-heat"  "$SIM2" --wasm "$W2" --quiet --weights-x 3,1 --weights-y 1,2,1 --steps 500 --loss 0.2 --seed 3
+expect_pass "uneven-wave"  "$SIM2" --wasm "crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm" --quiet --weights-x 2,1,1 --weights-y 1,3 --steps 300
 expect_pass "2d-steps0"  "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 0
 expect_pass "loss10_lat" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 500 --loss 0.1 --lat-ms 5 --lat-jitter-ms 3
 expect_pass "3x2_uneven" "$SIM2" --wasm "$W2" --quiet --px 3 --py 2 --nx 40 --ny 33 --steps 400 --loss 0.15 --lat-ms 5 --lat-jitter-ms 10
@@ -1153,9 +1157,9 @@ if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e 
     # biot builds and passes its own check (scripts/ci-check.sh in the export), with Dyne's crates taken from this
     # checkout instead of the git pin (the pinned commit of a pull request is not fetchable)
     B=target/ci-biot-export; DR=$(pwd -W 2>/dev/null || pwd)
-    for dep in dyne-core dyne-wire; do
+    for dep in dyne-core dyne-wire dyne-split; do
       for f in "$B/Cargo.toml" "$B/crates/sdf2d-grid-actor/Cargo.toml"; do
-        sed -i.bak -E "s#^$dep = \{ git = \"https://github.com/physical-edge-native/dyne\", rev = \"[0-9a-f]+\" \}#$dep = { path = \"$DR/crates/$dep\" }#" "$f"
+        sed -i.bak -E "s#^$dep = \{ git = \"https://github.com/physical-edge-native/dyne\", rev = \"[0-9a-f]+\"#$dep = { path = \"$DR/crates/$dep\"#" "$f"
         rm -f "$f.bak"
       done
     done
