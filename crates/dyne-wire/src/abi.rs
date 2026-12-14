@@ -419,6 +419,18 @@ pub mod split {
     pub const CFG_T_HOT: u32 = 8;
     /// Configuration key: initial value elsewhere.
     pub const CFG_T_COLD: u32 = 9;
+    /// Configuration key: `ν² = (c·dt/h)²` of the wave update ([`MODEL_WAVE_GRID`]).
+    pub const CFG_NU2: u32 = 10;
+    /// Configuration key: the grid spacing `h` (point `(i, j)` is at `(i·h, j·h)`), for the wave's initial bump.
+    pub const CFG_H: u32 = 11;
+    /// Configuration key: `x0` of the wave's initial Gaussian bump.
+    pub const CFG_GAUSS_X0: u32 = 12;
+    /// Configuration key: `y0` of the wave's initial Gaussian bump.
+    pub const CFG_GAUSS_Y0: u32 = 13;
+    /// Configuration key: `σ` of the wave's initial Gaussian bump.
+    pub const CFG_GAUSS_SIGMA: u32 = 14;
+    /// Configuration key: the amplitude of the wave's initial Gaussian bump.
+    pub const CFG_GAUSS_AMP: u32 = 15;
     /// Configuration key: append a vertex this device runs.
     pub const CFG_OWN: u32 = 100;
     /// Configuration key base: `CFG_SEND + face` appends a vertex sent over that face's link.
@@ -437,12 +449,16 @@ pub mod split {
     /// Configuration key: empty the vertex lists.
     pub const CFG_CLEAR: u32 = 199;
 
-    /// The explicit heat equation on a grid (the only model so far).
+    /// The explicit heat equation on a grid.
     pub const MODEL_HEAT_GRID: u32 = 1;
     /// A multilayer perceptron (`mlp-core`'s `.dynm` model built into the solver, feature `mlp` of
     /// `split-actor`): vertices are the inputs, then each layer's rows (as `dyne_split::build::mlp`); an
     /// `L`-layer network's outputs are final after `L` steps.
     pub const MODEL_MLP: u32 = 2;
+    /// The 2D wave equation on a grid with fixed edges (value 0), the operations of `dyne-native`'s `Wave2dPatch`
+    /// and `wave2d-actor`: `lap = (W − 2u + E) + (S − 2u + N)`; the first step `u + (ν²/2)·lap`, then
+    /// `2u − u_prev + ν²·lap`; the initial field `amp · exp(−((x−x0)² + (y−y0)²) / (2σ²))`, at rest.
+    pub const MODEL_WAVE_GRID: u32 = 3;
     /// Configuration key base: `CFG_INPUT + i` sets input `i` of the network (on the device that holds it).
     pub const CFG_INPUT: u32 = 1000;
     /// Most network inputs.

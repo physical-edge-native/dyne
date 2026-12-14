@@ -21,6 +21,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "dyne-core"
+version = "0.2.0"
+dependencies = [
+ "dyne-wire",
+ "libm",
+ "wasmi",
+]
+
+[[package]]
+name = "dyne-export"
+version = "0.2.0"
+
+[[package]]
+name = "dyne-native"
+version = "0.2.0"
+dependencies = [
+ "dyne-core",
+ "dyne-export",
+ "dyne-split",
+ "dyne-wire",
+ "libm",
+ "wasmi",
+]
+
+[[package]]
 name = "dyne-split"
 version = "0.2.0"
 dependencies = [
@@ -182,8 +207,10 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 name = "split-actor"
 version = "0.2.0"
 dependencies = [
+ "dyne-native",
  "dyne-split",
  "dyne-wire",
+ "libm",
  "mlp-core",
  "serde_json",
  "wasmi",

@@ -195,7 +195,8 @@
 #  44. one device's share of a split plan on the devices' solver interface (crates/split-actor, issue #340): the
 #      .wasm builds; on several simulated devices configured from dyne-split plans (rectangles, greedy regions, at
 #      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
-#      field equals dyne_split::exec::run bit for bit; a malformed plan is refused. The boards' configurations
+#      field equals dyne_split::exec::run bit for bit, for heat and for waves (issue #350; the wave also equals
+#      dyne-native's own solver); a malformed plan is refused. The boards' configurations
 #      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives, and
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
@@ -1246,7 +1247,7 @@ if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unkno
     && cargo build --release --quiet --target wasm32-unknown-unknown --features mlp --target-dir target-mlp \
        >> ../../target/ci-split-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
-  echo "split-actor      PASS (heat: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits)"
+  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits)"
 else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
