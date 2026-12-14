@@ -1,7 +1,7 @@
 //! Partitioners on Dyne's cases (issue #332, step 2): structure-aware against general.
 
 use dyne_split::build::{chain, dense, grid, rectangles, rows, runs, Stencil};
-use dyne_split::partition::{best_rectangles, greedy, weighted_runs, GreedyOptions};
+use dyne_split::partition::{best_grid_split, best_rectangles, greedy, weighted_runs, GreedyOptions, GridShape};
 use dyne_split::{check, evaluate, Device, Devices, Link, Problem, Split, Vertex};
 
 /// The devices here run at a few operations per second (only the ratios matter), so the deadline is generous.
@@ -144,4 +144,44 @@ fn dense_layer_rows_against_greedy() {
     assert!(check(&p, &d, &g, DEADLINE).is_empty());
     // every device needs every input once in either case, so neither can do better than 3 copies of the inputs
     assert!(structured >= 3 * 67 * 8 && general >= 3 * 67 * 8);
+}
+
+/// The cost model chooses the grid split (issue #357): the shortest step among the structured shapes, the same
+/// choice every time, and the choices the comparison table shows (docs/research/2026-12-14-partitioner-comparison.md,
+/// with its device figures: 10^7 operations per second, links of 10^6 bytes per second and 1 ms latency).
+#[test]
+fn the_cost_model_chooses_the_grid_split() {
+    let speeds = |s: &[f64]| s.iter().map(|x| x * 1e7).collect::<Vec<_>>();
+    // 41 x 41 on 9 equal devices: strips (fewer neighbours) beat rectangles 3x3 (fewer bytes)
+    let p = grid([41, 41], Stencil::Axis, POINT);
+    let d = group(&speeds(&[1.0; 9]), 1 << 30);
+    let (s, shape) = best_grid_split(&p, [41, 41], &d, 3).unwrap();
+    // with equal devices strips are also rectangles with one block along an axis; [1, 9] (rows) comes first
+    assert_eq!(shape, GridShape::Rectangles([1, 9]));
+    let rect = evaluate(&p, &d, &rectangles([41, 41], [3, 3]));
+    let chosen = evaluate(&p, &d, &s);
+    assert!(chosen.step_s < rect.step_s && chosen.bytes > rect.bytes, "the latency of more neighbours outweighs the bytes");
+    // the choice is the fastest of every candidate, and the same on a second call
+    for parts in [[1, 9], [9, 1], [3, 3]] {
+        assert!(chosen.step_s <= evaluate(&p, &d, &rectangles([41, 41], parts)).step_s, "{parts:?}");
+    }
+    assert_eq!(best_grid_split(&p, [41, 41], &d, 3).unwrap(), (s, shape));
+
+    // 161 x 161 on 4 equal devices: larger messages, so rectangles 2x2 win
+    let p = grid([161, 161], Stencil::Axis, POINT);
+    let d = group(&speeds(&[1.0; 4]), 1 << 30);
+    let (s, shape) = best_grid_split(&p, [161, 161], &d, 3).unwrap();
+    assert_eq!(shape, GridShape::Rectangles([2, 2]));
+    assert_eq!(s, rectangles([161, 161], [2, 2]));
+
+    // unequal devices: only strips sized to the speeds are candidates, and they follow the speeds
+    let d = group(&speeds(&[3.0, 1.0, 1.0, 2.0]), 1 << 30);
+    let (s, shape) = best_grid_split(&p, [161, 161], &d, 3).unwrap();
+    assert!(matches!(shape, GridShape::Strips(_)));
+    let l = loads(&p, &s, 4);
+    assert!(l[0] > l[3] && l[3] > l[1], "the fastest device runs the most: {l:?}");
+
+    // nothing fits: 9 devices on a 5 x 5 grid with at least 3 points per block
+    let p = grid([5, 5], Stencil::Axis, POINT);
+    assert!(best_grid_split(&p, [5, 5], &group(&speeds(&[1.0; 9]), 1 << 30), 3).is_none());
 }

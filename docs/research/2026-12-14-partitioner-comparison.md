@@ -1,6 +1,7 @@
 # Structure-aware and general partitioners on Dyne's cases (issue #355)
 
-*Research notes, 2026-12-14. Written by an AI assistant (Claude Code, dyne's session). The table is the output of
+*Research notes, 2026-12-14 (the cost model's choice added the same day, issue #357). Written by an AI assistant
+(Claude Code, dyne's session). The table is the output of
 `cargo run --release -p dyne-split --bin dyne-split-compare`; CI step 46 checks that the tool still prints exactly
 this table.*
 
@@ -13,6 +14,9 @@ this table.*
   - `mlp_rows`, which splits every layer's rows of a network into consecutive blocks.
 - **General:** `greedy`, which grows one region per device from a seed and then moves border vertices while that
   lowers the cut, without exceeding a 5% imbalance.
+- **Chosen by the cost model** (added in issue #357): `best_grid_split` evaluates the structured grid shapes and
+  keeps the one with the shortest step. Those shapes are every factorisation into equal blocks when the devices are
+  equal, and strips sized to the speeds across each axis.
 - **Worst case:** a scattered split (vertex `v` on device `(7919·v) mod n`), as a reference point.
 
 Every split is scored with `dyne_split::evaluate`, the cost model of the library:
@@ -39,40 +43,50 @@ graph, the 5-point stencil, and differ only in operations per point.
 | grid 41x41 | 2 equal | rectangles 1x2 | 656 | 2.189 | 1.024 | 5.416e-4 | 1 |
 | grid 41x41 | 2 equal | strips (weighted runs) | 656 | 2.189 | 1.024 | 5.416e-4 | 1 |
 | grid 41x41 | 2 equal | greedy | 656 | 2.169 | 1.001 | 5.416e-4 | 1 |
+| grid 41x41 | 2 equal | best by cost model: strips (rectangles 1x2) | 656 | 2.189 | 1.024 | 5.416e-4 | 1 |
 | grid 41x41 | 2 equal | scattered | 13448 | 8.568 | 1.001 | 1.078e-2 | 1 |
 | grid 41x41 | 4 equal | rectangles 2x2 | 1312 | 2.777 | 1.049 | 1.066e-3 | 2 |
 | grid 41x41 | 4 equal | strips (weighted runs) | 1968 | 3.066 | 1.073 | 1.591e-3 | 2 |
 | grid 41x41 | 4 equal | greedy | 1968 | 3.077 | 1.002 | 1.591e-3 | 2 |
+| grid 41x41 | 4 equal | best by cost model: rectangles 2x2 | 1312 | 2.777 | 1.049 | 1.066e-3 | 2 |
 | grid 41x41 | 4 equal | scattered | 26880 | 9.141 | 1.002 | 2.152e-2 | 2 |
 | grid 41x41 | 6 equal | rectangles 2x3 | 1968 | 3.742 | 1.049 | 1.591e-3 | 3 |
 | grid 41x41 | 6 equal | strips (weighted runs) | 3280 | 2.943 | 1.024 | 2.641e-3 | 2 |
 | grid 41x41 | 6 equal | greedy | 3280 | 2.937 | 1.003 | 2.641e-3 | 2 |
+| grid 41x41 | 6 equal | best by cost model: strips (rectangles 1x6) | 3280 | 2.943 | 1.024 | 2.641e-3 | 2 |
 | grid 41x41 | 6 equal | scattered | 26880 | 6.761 | 1.003 | 2.152e-2 | 2 |
 | grid 41x41 | 9 equal | rectangles 3x3 | 2624 | 4.644 | 1.049 | 2.116e-3 | 4 |
 | grid 41x41 | 9 equal | strips (weighted runs) | 5248 | 2.861 | 1.098 | 4.215e-3 | 2 |
 | grid 41x41 | 9 equal | greedy | 5248 | 2.843 | 1.001 | 4.215e-3 | 2 |
+| grid 41x41 | 9 equal | best by cost model: strips (rectangles 1x9) | 5248 | 2.861 | 1.098 | 4.215e-3 | 2 |
 | grid 41x41 | 9 equal | scattered | 52480 | 10.027 | 1.001 | 4.200e-2 | 4 |
 | grid 41x41 | 3:1:1:2 | strips (weighted runs) | 1968 | 2.902 | 1.024 | 1.591e-3 | 2 |
 | grid 41x41 | 3:1:1:2 | greedy | 1968 | 2.897 | 1.004 | 1.591e-3 | 2 |
+| grid 41x41 | 3:1:1:2 | best by cost model: strips by speed, across axis 0 | 1968 | 2.902 | 1.024 | 1.591e-3 | 2 |
 | grid 41x41 | 3:1:1:2 | scattered | 26880 | 9.140 | 1.749 | 2.152e-2 | 2 |
 | grid 161x161 | 2 equal | rectangles 1x2 | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 |
 | grid 161x161 | 2 equal | strips (weighted runs) | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 |
 | grid 161x161 | 2 equal | greedy | 2576 | 15.249 | 1.000 | 2.320e-3 | 1 |
+| grid 161x161 | 2 equal | best by cost model: strips (rectangles 1x2) | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 |
 | grid 161x161 | 2 equal | scattered | 207368 | 117.648 | 1.000 | 1.662e-1 | 1 |
 | grid 161x161 | 4 equal | rectangles 2x2 | 5152 | 9.857 | 1.012 | 4.381e-3 | 2 |
 | grid 161x161 | 4 equal | strips (weighted runs) | 7728 | 11.016 | 1.019 | 6.442e-3 | 2 |
 | grid 161x161 | 4 equal | greedy | 7728 | 11.057 | 1.000 | 6.442e-3 | 2 |
+| grid 161x161 | 4 equal | best by cost model: rectangles 2x2 | 5152 | 9.857 | 1.012 | 4.381e-3 | 2 |
 | grid 161x161 | 4 equal | scattered | 414720 | 112.161 | 1.000 | 3.320e-1 | 2 |
 | grid 161x161 | 6 equal | rectangles 2x3 | 7728 | 9.102 | 1.012 | 6.442e-3 | 3 |
 | grid 161x161 | 6 equal | strips (weighted runs) | 12880 | 8.923 | 1.006 | 1.056e-2 | 2 |
 | grid 161x161 | 6 equal | greedy | 12880 | 8.897 | 1.000 | 1.056e-2 | 2 |
+| grid 161x161 | 6 equal | best by cost model: strips (rectangles 1x6) | 12880 | 8.923 | 1.006 | 1.056e-2 | 2 |
 | grid 161x161 | 6 equal | scattered | 414720 | 75.441 | 1.000 | 3.320e-1 | 2 |
 | grid 161x161 | 9 equal | rectangles 3x3 | 10304 | 8.644 | 1.012 | 8.502e-3 | 4 |
 | grid 161x161 | 9 equal | strips (weighted runs) | 20608 | 7.474 | 1.006 | 1.675e-2 | 2 |
 | grid 161x161 | 9 equal | greedy | 20608 | 7.457 | 1.000 | 1.675e-2 | 2 |
+| grid 161x161 | 9 equal | best by cost model: strips (rectangles 1x9) | 20608 | 7.474 | 1.006 | 1.675e-2 | 2 |
 | grid 161x161 | 9 equal | scattered | 414720 | 50.961 | 1.000 | 3.320e-1 | 2 |
 | grid 161x161 | 3:1:1:2 | strips (weighted runs) | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 |
 | grid 161x161 | 3:1:1:2 | greedy | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 |
+| grid 161x161 | 3:1:1:2 | best by cost model: strips by speed, across axis 0 | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 |
 | grid 161x161 | 3:1:1:2 | scattered | 414720 | 112.160 | 1.750 | 3.320e-1 | 2 |
 | network 67-48-48-8 | 2 equal | rows (mlp_rows) | 1304 | 2.510 | 1.000 | 1.055e-3 | 1 |
 | network 67-48-48-8 | 2 equal | greedy | 904 | 2.468 | 1.044 | 7.350e-4 | 1 |
@@ -116,6 +130,14 @@ graph, the 5-point stencil, and differ only in operations per point.
      division of a layer's rows makes the whole previous layer travel to every device.
 5. **Every split here keeps bit-exact results.** A partitioner only chooses where a vertex runs, not how it is
    computed (docs/2026-12-12-bit-exact-conditions.md). The choice is therefore free to optimise the costs above.
+
+6. **Letting the cost model choose (issue #357) removes the guess between rectangles and strips.**
+   - `best_grid_split` picks rectangles 2×2 at 4 devices and strips at 6 and 9 devices, on both grid sizes. With
+     unequal devices it picks strips sized to the speeds.
+   - Its step is never longer than either structured shape's.
+   - Where strips are chosen, `greedy` is still up to 0.7% faster with the same bytes, because it balances single
+     points.
+     A last refinement step on the chosen shape could close that gap, at the price of irregular block borders.
 
 ## Limits
 
