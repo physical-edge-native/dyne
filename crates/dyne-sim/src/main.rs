@@ -114,6 +114,8 @@ struct Config {
     /// 温度場スナップショットの間隔 (ステップ)
     field_every: u64,
     quiet: bool,
+    /// Test only: run past the stability limit, so that a run that diverges can be checked (issue #76)
+    allow_unstable: bool,
     /// F1 (発注3、2026-09-14): 未観測領域との境界の扱い (設定情報。コードに焼き込まない)。
     /// 適用されるのは「不在の隣接ノードに接する面」のみ。全域の外縁 (x=0, x=1) は
     /// 問題設定そのものの境界であり、常に u=0 の Dirichlet (F1 の対象外)。
@@ -296,6 +298,7 @@ fn parse_args() -> Config {
         field_csv: None,
         field_every: 10,
         quiet: false,
+        allow_unstable: false,
         unobserved_bc: UBc::ZeroGrad, // 既定 (2026-09-14 ユーザー決定。理論ノートT9)
         absent: Vec::new(),
         join_warm: false, // 既定は白紙 (dirichlet(0)指定だけで既存回帰とビット一致を保つ)
@@ -432,6 +435,10 @@ fn parse_args() -> Config {
             }
             "--quiet" => {
                 c.quiet = true;
+                i -= 1;
+            }
+            "--allow-unstable" => {
+                c.allow_unstable = true;
                 i -= 1;
             }
             _ => panic!("unknown arg: {key}"),
@@ -1613,6 +1620,8 @@ fn main() {
                 "[sim] r = alpha*dt/h^2 = {r:.3} > 0.5: 差分法の安定条件外だが学習型のため続行 \
                  (N7掃引。判定は Linf と非有限検出で行う)"
             );
+        } else if cfg.allow_unstable {
+            eprintln!("[sim] r = alpha*dt/h^2 = {r:.3} > 0.5: past the stability limit (--allow-unstable, to check a diverged run)");
         } else {
             panic!("stability violated: alpha*dt/h^2 = {r:.3} > 0.5 (dtを下げるかpointsを減らすこと)");
         }
@@ -1911,6 +1920,10 @@ fn main() {
     // NaN は f64::max に無視されるため明示的に検出する (発注8で顕在化したバグの修正:
     // 発散した場が「Linf=0」と報告され安定と誤判定されていた)
     let mut nonfinite = false;
+    // A diverged run (issue #76): the values that are not finite, in the split run and in the reference, and the
+    // values that differ where neither is a NaN. NaN bit patterns are not compared: the rule is the same bits for
+    // every result that is not a NaN.
+    let (mut nf_split, mut nf_ref, mut differ_not_nan) = (0usize, 0usize, 0usize);
     let t_final = cfg.dt * (cfg.steps as f64);
     let decay = (-cfg.alpha * std::f64::consts::PI.powi(2) * t_final).exp();
     let mut node_linf_ref = vec![0.0f64; n_nodes];
@@ -1928,6 +1941,13 @@ fn main() {
             let d = (u - us).abs();
             if !u.is_finite() {
                 nonfinite = true;
+                nf_split += 1;
+            }
+            if !us.is_finite() {
+                nf_ref += 1;
+            }
+            if !u.is_nan() && !us.is_nan() && u != us {
+                differ_not_nan += 1;
             }
             if u == us {
                 exact += 1;
@@ -2362,6 +2382,13 @@ fn main() {
                 "FAIL (NaN/inf with nudging)".to_string()
             }
         );
+    } else if nf_split > 0 || nf_ref > 0 {
+        // Its own outcome, not a mismatch: a NaN only appears in a run that has already diverged (issue #76)
+        println!(
+            "RESULT: DIVERGED ({nf_split} of {obs_pts} split values and {nf_ref} reference values are NaN or infinite; \
+             {differ_not_nan} values differ where neither is a NaN)"
+        );
+        std::process::exit(2);
     } else {
         println!("RESULT: {}", if pass { "PASS (bit-exact)" } else { "FAIL" });
     }

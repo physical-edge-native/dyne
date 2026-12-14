@@ -215,6 +215,10 @@
 #      #280.
 #  42. instruction mix of a solver (bench-c5/tools/recfuel --mix, issue #295): unit tests that the walrus rewrite counts
 #      every executed instruction once, by kind, and leaves the result unchanged. Steps 36-41 are in pull requests.
+#  45. a diverged run is its own outcome (issue #76): with the time step past the stability limit (--allow-unstable,
+#      test only), dyne-sim (1D heat, 4 devices) and dyne-sim2d (2D heat, 2 x 2) print "DIVERGED" and exit with 2,
+#      not "FAIL" (a NaN only appears in a run that has already diverged), and no value differs where neither run
+#      has a NaN; a few unstable steps before the overflow still give "PASS (bit-exact)".
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1269,6 +1273,19 @@ if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --s
 else
   cat "$PL.log"; echo "split-plan       FAIL"; fail=1
 fi
+
+echo "== [45] a diverged run is its own outcome (issue #76) =="
+expect_diverged() { # name, command... (exit code 2, a DIVERGED line, no value differing where neither is a NaN)
+  local name="$1"; shift
+  local out code=0
+  out="$("$@" 2>/dev/null)" || code=$?
+  local line; line="$(printf '%s\n' "$out" | grep -E "DIVERGED" | tail -n 1 || true)"
+  printf '%-16s exit %s, %s\n' "$name" "$code" "$line"
+  case "$code:$line" in 2:*"; 0 values differ where neither is a NaN"*) ;; *) fail=1 ;; esac
+}
+expect_diverged "1d-diverged" "$SIM1" --wasm "$W1" --nodes 4 --points 33 --steps 400 --dt 0.01 --allow-unstable --quiet
+expect_diverged "2d-diverged" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 600 --dt 0.01 --allow-unstable
+expect_pass "2d-unstable-20" "$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 20 --dt 0.01 --allow-unstable
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

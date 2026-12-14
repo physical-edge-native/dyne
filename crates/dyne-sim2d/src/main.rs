@@ -188,6 +188,8 @@ struct Config {
     /// --vti PATH: the final split field as VTK ImageData (issue #57)
     vti: Option<String>,
     quiet: bool,
+    /// Test only: run the heat solver past its stability limit, so that a run that diverges can be checked (issue #76)
+    allow_unstable: bool,
     /// 初期場のモデル (.dynm) の経路と中身 (heat2d-mlp-actor 用。None なら使わない)
     model: Option<String>,
     model_bytes: Option<Vec<u8>>,
@@ -312,6 +314,7 @@ fn parse_args() -> Config {
         field_csv: None,
         vti: None,
         quiet: false,
+        allow_unstable: false,
         model: None,
         model_bytes: None,
         scene: None,
@@ -514,6 +517,10 @@ fn parse_args() -> Config {
             }
             "--quiet" => {
                 c.quiet = true;
+                used = false;
+            }
+            "--allow-unstable" => {
+                c.allow_unstable = true;
                 used = false;
             }
             _ => panic!("未知の引数: {}", key),
@@ -1858,6 +1865,18 @@ fn read_block(a: &mut Actor2d, b: &Block, nx: usize, f: &mut Fields) {
     }
 }
 
+/// The values of a diverged run (issue #76): how many are not finite in `a` and in `b`, and how many differ where
+/// neither is a NaN (NaN bit patterns are not compared: the rule is the same bits for every result that is not a NaN).
+fn count_nonfinite(a: &[f64], b: &[f64]) -> (usize, usize, usize) {
+    let (mut na, mut nb, mut d) = (0usize, 0usize, 0usize);
+    for k in 0..a.len() {
+        na += !a[k].is_finite() as usize;
+        nb += !b[k].is_finite() as usize;
+        d += (!a[k].is_nan() && !b[k].is_nan() && a[k].to_bits() != b[k].to_bits()) as usize;
+    }
+    (na, nb, d)
+}
+
 fn count_mismatch(a: &[f64], b: &[f64]) -> (usize, f64) {
     let mut n = 0usize;
     let mut m = 0.0f64;
@@ -2305,12 +2324,12 @@ fn main() {
         cfg.nx = ((x1 - x0) / cfg.h).round() as usize + 1;
         cfg.ny = ((y1 - y0) / cfg.h).round() as usize + 1;
         let r = cfg.alpha * cfg.dt / (cfg.h * cfg.h);
-        assert!(r <= 0.25, "陽解法の安定条件 r = α·dt/h² ≤ 1/4 を満たさない (r = {r})");
+        assert!(cfg.allow_unstable || r <= 0.25, "陽解法の安定条件 r = α·dt/h² ≤ 1/4 を満たさない (r = {r})");
         (GridGeom { x0, y0, h: cfg.h }, None, None)
     } else {
         let h = 1.0 / ((cfg.nx - 1) as f64);
         let r = cfg.alpha * cfg.dt / (h * h);
-        assert!(is_wave || is_imu || r <= 0.25, "陽解法の安定条件 r = α·dt/h² ≤ 1/4 を満たさない (r = {r})");
+        assert!(is_wave || is_imu || cfg.allow_unstable || r <= 0.25, "陽解法の安定条件 r = α·dt/h² ≤ 1/4 を満たさない (r = {r})");
         (GridGeom { x0: 0.0, y0: 0.0, h }, None, None)
     };
     if cfg.temp_sensors.is_some() {
@@ -2690,11 +2709,14 @@ fn main() {
     }
 
     let (mut mismatch, mut max_diff) = count_mismatch(&split_f.phi, &single_f.phi);
+    let mut diverged = count_nonfinite(&split_f.phi, &single_f.phi);
     if is_shape {
         for (a, b) in [(&split_f.d, &single_f.d), (&split_f.w, &single_f.w)] {
             let (n, m) = count_mismatch(a, b);
             mismatch += n;
             max_diff = max_diff.max(m);
+            let (na, nb, d) = count_nonfinite(a, b);
+            diverged = (diverged.0 + na, diverged.1 + nb, diverged.2 + d);
         }
     }
 
@@ -3021,6 +3043,14 @@ fn main() {
         }
     } else if !do_single {
         pass = true; // 単一ノード解との比較をしていない (判定は上の REPLAY の行)
+    } else if diverged.0 > 0 || diverged.1 > 0 {
+        // Its own outcome, not a mismatch: a NaN only appears in a run that has already diverged (issue #76)
+        writeln!(
+            out,
+            "DIVERGED: {} of {} split values and {} single-node values are NaN or infinite; {} values differ where neither is a NaN",
+            diverged.0, total, diverged.1, diverged.2
+        )
+        .unwrap();
     } else if mismatch == 0 && pass {
         writeln!(out, "PASS (bit-exact): {} points", total).unwrap();
     } else if mismatch == 0 {
@@ -3086,5 +3116,6 @@ fn main() {
         }
     }
 
-    std::process::exit(if mismatch == 0 && pass { 0 } else { 1 });
+    let diverged_run = do_single && !leave_mode && (diverged.0 > 0 || diverged.1 > 0);
+    std::process::exit(if diverged_run { 2 } else if mismatch == 0 && pass { 0 } else { 1 });
 }
