@@ -110,16 +110,10 @@ pub struct Decomposition<const D: usize> {
 
 /// Splits `n` points into `p` consecutive runs: `(first index, count)` for each run.
 /// The first `n % p` runs get one point more than the others.
+///
+/// This is [`dyne_split::build::runs`], the one definition of the rule (issue #350).
 pub fn split(n: usize, p: usize) -> Vec<(usize, usize)> {
-    let (base, extra) = (n / p, n % p);
-    let mut out = Vec::with_capacity(p);
-    let mut start = 0;
-    for i in 0..p {
-        let count = base + usize::from(i < extra);
-        out.push((start, count));
-        start += count;
-    }
-    out
+    dyne_split::build::runs(n, p)
 }
 
 /// Row-major linear index of `coords` in a box of `dims` (axis 0 fastest).
@@ -252,6 +246,43 @@ impl<const D: usize> Decomposition<D> {
         Ok(Decomposition { points, parts, blocks })
     }
 
+    /// The blocks of a split described with `dyne-split`: `split.device[k]` is the block of point `k` (row-major,
+    /// axis 0 fastest). Only splits into rectangular blocks by Dyne's rule are accepted, that is, those equal to
+    /// [`dyne_split::build::rectangles`] for some number of blocks along each axis; the blocks are then those of
+    /// [`Self::new`] with the same numbers.
+    pub fn from_split(points: [usize; D], split: &dyne_split::Split, min_points: usize) -> Result<Self, DecompError> {
+        let n: usize = points.iter().product();
+        if split.device.len() != n {
+            return Err(DecompError(format!("the split has {} points, the grid {n}", split.device.len())));
+        }
+        if n == 0 {
+            return Err(DecompError("the grid has no points".into()));
+        }
+        // Blocks along each axis: how often the device changes along the axis through the first point.
+        let mut parts = [1usize; D];
+        let mut stride = 1usize;
+        for a in 0..D {
+            for i in 1..points[a] {
+                if split.device[i * stride] != split.device[(i - 1) * stride] {
+                    parts[a] += 1;
+                }
+            }
+            stride *= points[a];
+        }
+        let rect = dyne_split::build::rectangles(points, parts);
+        if rect != *split {
+            return Err(DecompError(format!(
+                "the split is not Dyne's rectangular blocks ({parts:?} blocks along the axes would give a different split)"
+            )));
+        }
+        Self::new(points, parts, min_points)
+    }
+
+    /// This decomposition as a `dyne-split` split: the block of every point (row-major, axis 0 fastest).
+    pub fn to_split(&self) -> dyne_split::Split {
+        dyne_split::build::rectangles(self.points, self.parts)
+    }
+
     /// The whole grid as one block (the single-patch reference).
     pub fn whole(points: [usize; D], min_points: usize) -> Result<Self, DecompError> {
         Self::new(points, [1; D], min_points)
@@ -295,6 +326,33 @@ impl<const D: usize> Decomposition<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every decomposition the solvers and tests use comes back unchanged through a `dyne-split` split, and only
+    /// Dyne's rectangular blocks are accepted (issue #350).
+    #[test]
+    fn decomposition_round_trips_through_a_dyne_split_split() {
+        for (points, parts) in [([41, 41], [2, 2]), ([65, 33], [4, 1]), ([10, 9], [3, 3]), ([7, 5], [1, 1])] {
+            let d = Decomposition::<2>::new(points, parts, 1).unwrap();
+            let back = Decomposition::<2>::from_split(points, &d.to_split(), 1).unwrap();
+            assert_eq!((back.parts, &back.blocks), (d.parts, &d.blocks), "{points:?} in {parts:?}");
+        }
+        let d3 = Decomposition::<3>::new([9, 8, 7], [2, 3, 2], 1).unwrap();
+        let back3 = Decomposition::<3>::from_split([9, 8, 7], &d3.to_split(), 1).unwrap();
+        assert_eq!((back3.parts, &back3.blocks), (d3.parts, &d3.blocks));
+
+        // not rectangles: one point moved to another block
+        let mut s = Decomposition::<2>::new([10, 10], [2, 2], 1).unwrap().to_split();
+        s.device[55] = 0;
+        assert!(Decomposition::<2>::from_split([10, 10], &s, 1).is_err());
+        // rectangles, but not by Dyne's rule (the larger run last)
+        let mut s = dyne_split::Split { device: vec![0; 10] };
+        for k in 3..10 {
+            s.device[k] = 1;
+        }
+        assert!(Decomposition::<1>::from_split([10], &s, 1).is_err());
+        // the wrong number of points
+        assert!(Decomposition::<2>::from_split([10, 9], &dyne_split::build::rectangles([10, 10], [2, 2]), 1).is_err());
+    }
 
     #[test]
     fn split_gives_extra_points_to_the_first_runs() {

@@ -39,9 +39,17 @@ version = "0.2.0"
 dependencies = [
  "dyne-core",
  "dyne-export",
+ "dyne-split",
  "dyne-wire",
  "libm",
  "wasmi",
+]
+
+[[package]]
+name = "dyne-split"
+version = "0.2.0"
+dependencies = [
+ "dyne-wire",
 ]
 
 [[package]]
