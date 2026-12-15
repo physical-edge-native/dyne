@@ -229,6 +229,9 @@
 #      --predict (issue #363) with the boards' figures of docs/research/2026-12-15-grid-split-on-the-boards.md (41x41 on
 #      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model and rect:2x2 in the
 #      overlapped one, as the note and the hardware-day plan (#340) state.
+#  47. the bit-exact conditions document (docs/2026-12-12-bit-exact-conditions.md, issue #365): every row of its
+#      tables names what backs it, and every CI step a row cites exists in this script
+#      (scripts/tests/check_bit_exact_doc.py).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1319,6 +1322,17 @@ if printf '%s\n' "$PRED" | grep -q '^fastest, sequential: rect:1x4 ' && printf '
   echo "split-predict    PASS (boards' figures: sequential puts rect:1x4 first, overlapped rect:2x2)"
 else
   printf '%s\n' "$PRED"; echo "split-predict    FAIL (the order of the shapes changed)"; fail=1
+fi
+
+echo "== [47] the bit-exact conditions document cites existing checks (issue #365) =="
+if [ -n "$PY" ]; then
+  if OUT=$("$PY" scripts/tests/check_bit_exact_doc.py 2>&1); then
+    echo "bit-exact-doc    PASS ($OUT)"
+  else
+    printf '%s\n' "$OUT"; echo "bit-exact-doc    FAIL"; fail=1
+  fi
+else
+  echo "bit-exact-doc    SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
