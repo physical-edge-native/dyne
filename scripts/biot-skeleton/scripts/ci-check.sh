@@ -4,7 +4,7 @@
 #   2. the room-shape solver (crates/sdf2d-grid-actor) builds for wasm32; its own unit tests pass
 #   3. a split room-shape run on the simulated room equals the single-device run bit for bit (2x2 devices, loss);
 #      also with distance sensors that move per step across the devices' borders (movesensor, dyne#369; 2x2, and 3x2
-#      with loss)
+#      with loss); and a device leaving or failing, with static and moving sensors, against the lockstep run (dyne#373)
 #   4. (dyne's step 17) OpenFOAM case with the walls of the room: the shape run's field written as .vti and as CSV,
 #      then as an OpenFOAM case; cell and wall-face counts and the CRC-32 of T are pinned (OpenFOAM is not run)
 #   then dyne's steps that use the room tools, moved here with their pinned values (headers "[dyne N]"):
@@ -54,6 +54,15 @@ for args in "--px 2 --py 2" "--px 3 --py 2 --loss 0.15 --lat-ms 5 --seed 4"; do
   line=$("$SIM2" --wasm "$WS" --scene crates/biot-sim2d/scenes/room6_movesensor.txt $args --steps 120 --quiet \
          | grep -E "PASS|FAIL" | tail -n 1 || true)
   printf '%-16s %s\n' "shape-movesensor" "$line"
+  case "$line" in *"PASS (bit-exact)"*) ;; *) fail=1 ;; esac
+done
+# dyne#373: a device leaving or failing with the shape solver equals the same blocks run in lockstep
+for args in "--scene crates/biot-sim2d/scenes/room6.txt --px 3 --py 2 --leave 4@40 --loss 0.1 --lat-ms 3 --seed 2" \
+            "--scene crates/biot-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --leave 1@50" \
+            "--scene crates/biot-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --fail 3@60"; do
+  # shellcheck disable=SC2086
+  line=$("$SIM2" --wasm "$WS" $args --steps 120 --quiet | grep -E "PASS|FAIL" | tail -n 1 || true)
+  printf '%-16s %s\n' "shape-leave" "$line"
   case "$line" in *"PASS (bit-exact)"*) ;; *) fail=1 ;; esac
 done
 # dyne#370: free cells left by a moving sensor are not counted as surface; the score is like the static scene's
