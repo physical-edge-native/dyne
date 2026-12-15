@@ -232,6 +232,9 @@
 #  47. the bit-exact conditions document (docs/2026-12-12-bit-exact-conditions.md, issue #365): every row of its
 #      tables names what backs it, and every CI step a row cites exists in this script
 #      (scripts/tests/check_bit_exact_doc.py).
+#  48. distance sensors that move per step (movesensor in a scene, issue #369, for phot): the shape solver fed by sensors
+#      carried across the devices' borders (crates/dyne-sim2d/scenes/room6_movesensor.txt) equals the single-device run
+#      bit for bit, on 2x2 and on 3x2 with loss and latency. Part of the twin, so biot's own check runs it too.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1334,6 +1337,11 @@ if [ -n "$PY" ]; then
 else
   echo "bit-exact-doc    SKIP (no Python)"
 fi
+
+echo "== [48] distance sensors that move per step, split = single (issue #369) =="
+WS="crates/sdf2d-grid-actor/target/wasm32-unknown-unknown/release/sdf2d_grid_actor.wasm"
+expect_pass "movesensor-2x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet
+expect_pass "movesensor-3x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 3 --py 2 --steps 120 --loss 0.15 --lat-ms 5 --seed 4 --quiet
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

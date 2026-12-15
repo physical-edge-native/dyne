@@ -1191,6 +1191,10 @@ struct Sim {
     /// 測距フレーム [ステップ][センサ添字] (格子型アクターのみ)
     frames: Vec<Vec<Vec<(f64, u32)>>>,
     sensor_ids: Vec<u32>,
+    /// Moving sensors (issue #369): per sensor, (from step, owning node), starting with (0, the node at the start)
+    sensor_track: Vec<Vec<(u64, usize)>>,
+    /// Moving sensors: at each step where some sensor moves, (sensor index, x, y, yaw) in scene order
+    sensor_moves_at: std::collections::BTreeMap<u64, Vec<(usize, f64, f64, f64)>>,
     /// サーボの首振りの模擬 (場面ファイルの pan N D。無ければ全センサが毎ステップ測る)
     pan: Option<(u32, u64)>,
     // ---- 実機の入力の再生 (2026-11-15。--replay / --replay-record を指定したときだけ使う) ----
@@ -1232,6 +1236,17 @@ struct Sim {
 const STALL_LIMIT_US: u64 = 3_600_000_000;
 
 impl Sim {
+    /// The node that feeds sensor `si` at `step` (issue #369): the node owning its position at that step
+    fn owner_at(&self, si: usize, step: u64) -> usize {
+        let mut owner = self.sensor_track[si][0].1;
+        for &(s, o) in &self.sensor_track[si] {
+            if s <= step {
+                owner = o;
+            }
+        }
+        owner
+    }
+
     /// センサ (場面のセンサ一覧の添字 si) がステップ step で測るか (pan N D の首振りの模擬)
     fn sensor_active(&self, si: usize, step: u64) -> bool {
         match self.pan {
@@ -1357,7 +1372,19 @@ impl Sim {
                 }
             }
         } else if !self.frames.is_empty() {
-            let sensors = self.nodes[node].sensors.clone();
+            let sensors: Vec<usize> = (0..self.sensor_ids.len()).filter(|&si| self.owner_at(si, step) == node).collect();
+            // moving sensors (issue #369): the new pose, before this step's frames, on the node that now owns it
+            if let Some(moves) = self.sensor_moves_at.get(&step).cloned() {
+                for (si, x, y, yaw) in moves {
+                    if self.owner_at(si, step) == node {
+                        let a = &mut self.nodes[node].actor;
+                        a.cfg_set(sdf2d::CFG_SENSOR_SEL, self.sensor_ids[si] as f64);
+                        a.cfg_set(sdf2d::CFG_SENSOR_X, x);
+                        a.cfg_set(sdf2d::CFG_SENSOR_Y, y);
+                        a.cfg_set(sdf2d::CFG_SENSOR_YAW, yaw);
+                    }
+                }
+            }
             for si in sensors {
                 if !self.sensor_active(si, step) {
                     continue;
@@ -2116,7 +2143,7 @@ fn track_row(full: &Scene, step: u64, f: &Fields, nx: usize, ny: usize, g: &Grid
     };
     let mut mov_samples = Vec::new();
     for p in &cur {
-        let tmp = Scene { room: (*p).clone(), polys: Vec::new(), circles: Vec::new(), sensors: Vec::new(), movers: Vec::new(), pan: None };
+        let tmp = Scene { room: (*p).clone(), polys: Vec::new(), circles: Vec::new(), sensors: Vec::new(), movers: Vec::new(), pan: None, sensor_moves: Vec::new() };
         mov_samples.extend(tmp.surface_samples(sc));
     }
     // 静止した表面 = 動く箱を除いた場面の表面
@@ -2127,6 +2154,7 @@ fn track_row(full: &Scene, step: u64, f: &Fields, nx: usize, ny: usize, g: &Grid
         sensors: Vec::new(),
         movers: Vec::new(),
         pan: None,
+        sensor_moves: Vec::new(),
     };
     let stat_samples = stat_scene.surface_samples(sc);
     let (mc, mn) = covered(&mov_samples);
@@ -2386,6 +2414,8 @@ fn main() {
     let mut node_sensors: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     let mut frames = Vec::new();
     let mut sensor_ids = Vec::new();
+    let mut sensor_track: Vec<Vec<(u64, usize)>> = Vec::new();
+    let mut sensor_moves_at: std::collections::BTreeMap<u64, Vec<(usize, f64, f64, f64)>> = std::collections::BTreeMap::new();
     let mut calibration: Vec<(u32, f64)> = Vec::new();
     if let Some(sc) = &scene {
         for (si, s) in sc.sensors.iter().enumerate() {
@@ -2394,6 +2424,27 @@ fn main() {
             let owner = blocks.iter().position(|b| b.owns(gi, gj)).expect("センサが格子の外");
             node_sensors[owner].push(si);
             sensor_ids.push(s.id);
+        }
+        // moving sensors (issue #369): the owner after each move, and the poses to send at each move step
+        assert!(sc.sensor_moves.is_empty() || (cfg.leaves.is_empty() && cfg.fails.is_empty()),
+            "movesensor is not supported with --leave/--rejoin/--fail (a rejoining device is set up with the start poses)");
+        for (si, s) in sc.sensors.iter().enumerate() {
+            let start = node_sensors.iter().position(|v| v.contains(&si)).unwrap();
+            let mut track = vec![(0u64, start)];
+            for &(id, step, x, y, yaw) in &sc.sensor_moves {
+                if id != s.id {
+                    continue;
+                }
+                let gi = ((x - geom.x0) / geom.h + 0.5).floor() as i64;
+                let gj = ((y - geom.y0) / geom.h + 0.5).floor() as i64;
+                let owner = blocks.iter().position(|b| b.owns(gi, gj)).expect("movesensor: the sensor leaves the grid");
+                track.push((step, owner));
+                sensor_moves_at.entry(step).or_insert_with(Vec::new).push((si, x, y, yaw));
+            }
+            sensor_track.push(track);
+        }
+        for v in sensor_moves_at.values_mut() {
+            v.sort_by_key(|m| m.0);
         }
         let model = SensorModel {
             cols: cfg.zones,
@@ -2533,6 +2584,8 @@ fn main() {
         now_us: 0,
         frames,
         sensor_ids,
+        sensor_track,
+        sensor_moves_at,
         pan: scene.as_ref().and_then(|s| s.pan),
         replay: replay_in,
         rec: recorder,
@@ -2661,6 +2714,15 @@ fn main() {
                     }
                 }
             } else {
+                // moving sensors (issue #369): the same poses at the same steps as the split run
+                if let Some(moves) = sim.sensor_moves_at.get(&s) {
+                    for &(si, x, y, yaw) in moves {
+                        single.cfg_set(sdf2d::CFG_SENSOR_SEL, sim.sensor_ids[si] as f64);
+                        single.cfg_set(sdf2d::CFG_SENSOR_X, x);
+                        single.cfg_set(sdf2d::CFG_SENSOR_Y, y);
+                        single.cfg_set(sdf2d::CFG_SENSOR_YAW, yaw);
+                    }
+                }
                 for si in 0..sim.sensor_ids.len() {
                     if !sim.sensor_active(si, s) {
                         continue;

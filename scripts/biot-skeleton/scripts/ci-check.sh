@@ -2,7 +2,9 @@
 # biot's check without hardware (moved from dyne's scripts/ci-check.sh, dyne#331).
 #   1. unit tests of the workspace (biot-export, biot-sim2d)
 #   2. the room-shape solver (crates/sdf2d-grid-actor) builds for wasm32; its own unit tests pass
-#   3. a split room-shape run on the simulated room equals the single-device run bit for bit (2x2 devices, loss)
+#   3. a split room-shape run on the simulated room equals the single-device run bit for bit (2x2 devices, loss);
+#      also with distance sensors that move per step across the devices' borders (movesensor, dyne#369; 2x2, and 3x2
+#      with loss)
 #   4. (dyne's step 17) OpenFOAM case with the walls of the room: the shape run's field written as .vti and as CSV,
 #      then as an OpenFOAM case; cell and wall-face counts and the CRC-32 of T are pinned (OpenFOAM is not run)
 #   then dyne's steps that use the room tools, moved here with their pinned values (headers "[dyne N]"):
@@ -47,6 +49,13 @@ line=$("$SIM2" --wasm "$WS" --scene crates/biot-sim2d/scenes/room6.txt --px 2 --
        | grep -E "PASS|FAIL" | tail -n 1 || true)
 printf '%-16s %s\n' "shape-2x2-loss" "$line"
 case "$line" in *"PASS (bit-exact)"*) ;; *) fail=1 ;; esac
+for args in "--px 2 --py 2" "--px 3 --py 2 --loss 0.15 --lat-ms 5 --seed 4"; do
+  # shellcheck disable=SC2086
+  line=$("$SIM2" --wasm "$WS" --scene crates/biot-sim2d/scenes/room6_movesensor.txt $args --steps 120 --quiet \
+         | grep -E "PASS|FAIL" | tail -n 1 || true)
+  printf '%-16s %s\n' "shape-movesensor" "$line"
+  case "$line" in *"PASS (bit-exact)"*) ;; *) fail=1 ;; esac
+done
 
 echo "== [4] OpenFOAM case with the walls of the room (OpenFOAM not run) =="
 RD="target/ci-foam-room"

@@ -18,6 +18,12 @@
 //!   pan N D   サーボの首振りの模擬: センサ id は (id mod N) == (ステップ / D) mod N のステップだけ測る
 //!             (2026-11-13、docs/2026-11-11-shape-speedup.md。無い場面ファイルの動作・出力は従来と同じ)
 //!   ステップは測距フレームの番号 (= シミュレータのステップ)。正解の形状 (採点) も同じ時刻で切り替わる。
+//!
+//! Moving sensors (issue #369, for phot: sensors carried by a robot):
+//!   movesensor id step x y yaw_deg   from that step on, sensor `id` (defined by a `sensor` line) has this pose.
+//!   Steps increase per sensor. The frames of that step come from the new pose, and the shape solver's node that
+//!   owns the new position receives it before that step's frames (see dyne-sim2d's main). A scene without
+//!   `movesensor` behaves and prints as before.
 //!   動く箱の無い場面ファイルの動作・出力は従来と同じ。
 
 use dyne_core::rng::{derive_seed, Rng};
@@ -45,6 +51,9 @@ pub struct Scene {
     /// サーボの首振りの模擬 (pan N D): センサ id は (id mod N) == (ステップ / D) mod N のステップだけ
     /// 測る (同じ位置の向き違いを別のセンサ id で書き、N 方向を D ステップずつ順に向く)。無ければ全センサが毎ステップ測る
     pub pan: Option<(u32, u64)>,
+    /// Moving sensors (`movesensor`, issue #369): (sensor id, step, x, y, yaw in rad), in file order; each sensor's
+    /// steps increase
+    pub sensor_moves: Vec<(u32, u64, f64, f64, f64)>,
 }
 
 /// 動く箱: 名前と、(切り替えのステップ, 位置 (None = 測距の面に無い)) の列 (ステップの昇順)
@@ -92,6 +101,7 @@ impl Scene {
             sensors: Vec::new(),
             movers: Vec::new(),
             pan: None,
+            sensor_moves: Vec::new(),
         };
         for (ln, raw) in text.lines().enumerate() {
             let line = ln + 1;
@@ -125,6 +135,17 @@ impl Scene {
                     .unwrap_or_else(|| panic!("場面ファイル {line}行目: 動く箱 '{}' が movebox で定義されていない", toks[1]));
                 assert!(step > m.poses.last().unwrap().0, "場面ファイル {line}行目: move のステップは箱ごとに増加順");
                 m.poses.push((step, pose));
+                continue;
+            }
+            if toks[0] == "movesensor" {
+                assert_eq!(toks.len(), 6, "scene line {line}: movesensor id step x y yaw_deg");
+                let id: u32 = toks[1].parse().unwrap_or_else(|_| panic!("scene line {line}: the sensor id is not an integer"));
+                let step: u64 = toks[2].parse().unwrap_or_else(|_| panic!("scene line {line}: the step is not an integer"));
+                assert!(step >= 1, "scene line {line}: movesensor steps start at 1 (step 0 is the sensor line)");
+                let v = nums(&toks[3..], line);
+                let last = sc.sensor_moves.iter().filter(|m| m.0 == id).map(|m| m.1).max();
+                assert!(last.is_none_or(|l| step > l), "scene line {line}: movesensor steps increase per sensor");
+                sc.sensor_moves.push((id, step, v[0], v[1], v[2].to_radians()));
                 continue;
             }
             let v = nums(&toks[1..], line);
@@ -161,6 +182,9 @@ impl Scene {
             }
         }
         assert!(!sc.room.is_empty(), "場面ファイルに room / roompoly が無い");
+        for m in &sc.sensor_moves {
+            assert!(sc.sensors.iter().any(|s| s.id == m.0), "movesensor: sensor {} has no sensor line", m.0);
+        }
         for &step in &sc.change_steps() {
             let now = sc.at_step(step);
             for s in &sc.sensors {
@@ -177,6 +201,7 @@ impl Scene {
         for m in &self.movers {
             v.extend(m.poses.iter().map(|p| p.0));
         }
+        v.extend(self.sensor_moves.iter().map(|m| m.1));
         v.sort_unstable();
         v.dedup();
         v
@@ -192,7 +217,16 @@ impl Scene {
             sensors: self.sensors.clone(),
             movers: Vec::new(),
             pan: self.pan,
+            sensor_moves: Vec::new(),
         };
+        // moving sensors: the last pose at or before this step
+        for &(id, s, x, y, yaw) in &self.sensor_moves {
+            if s <= step {
+                if let Some(t) = sc.sensors.iter_mut().find(|t| t.id == id) {
+                    (t.x, t.y, t.yaw) = (x, y, yaw);
+                }
+            }
+        }
         for m in &self.movers {
             if let Some(p) = m.pose_at(step) {
                 sc.polys.push(p.clone());
@@ -676,5 +710,35 @@ sensor 0 0.5 1.5 0
         assert!((sc.at_step(15).raycast(0.5, 1.5, 1.0, 0.0).unwrap() - 2.0).abs() < 1e-12);
         assert!(sc.at_step(20).signed_distance(1.5, 1.5) > 0.0);
         assert!(sc.at_step(0).signed_distance(1.5, 1.5) < 0.0);
+    }
+}
+
+#[cfg(test)]
+mod movesensor_tests {
+    use super::*;
+
+    /// After a `movesensor` (issue #369), the frames of that sensor are those of a fixed sensor at the new pose, from
+    /// the move step on, bit for bit; before it, those of the old pose. The other sensors are unchanged.
+    #[test]
+    fn frames_after_a_move_come_from_the_new_pose() {
+        let base = "room 0 0 3.6 2.7\nbox 0.0 0.0 1.1 0.55\nbox 2.6 0.0 3.6 1.95\nsensor 0 0.6 1.0 0\nsensor 3 3.5 2.6 205\n";
+        let moved = Scene::parse(&format!("{base}movesensor 0 30 0.6 1.0 5\n"));
+        let fixed_old = Scene::parse(base);
+        let fixed_new = Scene::parse(&base.replace("sensor 0 0.6 1.0 0", "sensor 0 0.6 1.0 5"));
+        let m = SensorModel { cols: 8, fov: 45f64.to_radians(), max_range: 4.0, noise_m: 0.01, range_def: 0, yaw_err: vec![] };
+        let (a, old, new) = (make_frames(&moved, &m, 40, 1), make_frames(&fixed_old, &m, 40, 1), make_frames(&fixed_new, &m, 40, 1));
+        let bits = |v: &Vec<(f64, u32)>| v.iter().map(|z| (z.0.to_bits(), z.1)).collect::<Vec<_>>();
+        for s in 0..40 {
+            let want = if s < 30 { &old[s][0] } else { &new[s][0] };
+            assert_eq!(bits(&a[s][0]), bits(want), "step {s}");
+            assert_eq!(bits(&a[s][1]), bits(&old[s][1]), "step {s}: sensor 3 does not move");
+        }
+        assert_eq!(moved.change_steps(), vec![0, 30]);
+    }
+
+    #[test]
+    #[should_panic(expected = "has no sensor line")]
+    fn a_move_of_an_unknown_sensor_is_refused() {
+        Scene::parse("room 0 0 3 3\nsensor 0 1 1 0\nmovesensor 5 10 1 2 0\n");
     }
 }
