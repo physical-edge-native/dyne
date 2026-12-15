@@ -95,10 +95,14 @@ On 4 boards, about 15 minutes on top of #340's run:
 1. Write the 41×41 heat plan twice with `dyne-split-plan`: `--split rect:2x2` and `--split rect:1x4`.
 2. Run each for 200 steps with the perf log (#169) on, recording per board and per step the compute time and the wait
    for the neighbours' values.
-3. Compare each board's measured compute plus wait with `evaluate` given the measured compute per point and the measured
-   round trip. If the measured difference between 2×2 and 1×4 is smaller than the model's (32.4 against 33.7 ms at 2 ms
-   per message), the messages of different neighbours overlap. The receive cost in `evaluate` should then become the
-   largest neighbour's latency plus the summed airtime, rather than the sum of the latencies.
+3. Compare each board's measured compute plus wait with both receive models of `dyne_split::evaluate_with` (issue
+   #361), given the measured compute per point and the measured round trip.
+   - `ReceiveModel::Sequential` (the default, `evaluate`) sums the neighbours' latencies. At 2 ms per message it
+     predicts 1×4 faster: 32.4 ms against 33.7 ms.
+   - `ReceiveModel::Overlapped` takes the largest latency plus the summed radio time. It predicts 2×2 faster:
+     31.7 ms against 32.4 ms.
+   - The models disagree on this case (`crates/dyne-split/tests/receive.rs`), so the measured order of 2×2 and 1×4
+     tells which one the boards follow.
 
 Bit-exactness is not at stake: both splits give the same bits (docs/2026-12-12-bit-exact-conditions.md). Only the time
 differs.
