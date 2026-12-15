@@ -56,6 +56,14 @@ for args in "--px 2 --py 2" "--px 3 --py 2 --loss 0.15 --lat-ms 5 --seed 4"; do
   printf '%-16s %s\n' "shape-movesensor" "$line"
   case "$line" in *"PASS (bit-exact)"*) ;; *) fail=1 ;; esac
 done
+# dyne#370: free cells left by a moving sensor are not counted as surface; the score is like the static scene's
+MEAN=$("$SIM2" --wasm "$WS" --scene crates/biot-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet \
+       | sed -n 's/^shape: surface points [0-9]* | |phi-truth| mean \([0-9.]*\) m.*/\1/p')
+if [ -n "$MEAN" ] && awk -v m="$MEAN" 'BEGIN { exit !(m < 0.02) }'; then
+  echo "movesensor-score PASS (mean |phi-truth| $MEAN m < 0.02 m)"
+else
+  echo "movesensor-score FAIL (mean |phi-truth| '$MEAN' m, want < 0.02 m; dyne#370)"; fail=1
+fi
 
 echo "== [4] OpenFOAM case with the walls of the room (OpenFOAM not run) =="
 RD="target/ci-foam-room"
@@ -120,7 +128,7 @@ TL="target/ci-tutorial-room"
 rm -rf "$TL"; mkdir -p "$TL"
 if bash scripts/tutorial_room.sh --sim-only --out "$TL/out" > "$TL/run.log" 2>&1; then
   tut_ok=1
-  for pat in "^crc32: split phi 9a16e389 d ba49ba95 w fc4d6fa3 \| single phi 9a16e389 d ba49ba95 w fc4d6fa3$" \
+  for pat in "^crc32: split phi fb9361d4 d ba49ba95 w fc4d6fa3 \| single phi fb9361d4 d ba49ba95 w fc4d6fa3$" \
              "^crc32: split b9bf5cb8 single b9bf5cb8$" \
              "^PASS \(bit-exact\): 15805 points$" \
              "^PASS \(bit-exact\): 1036 points$" \
@@ -128,7 +136,7 @@ if bash scripts/tutorial_room.sh --sim-only --out "$TL/out" > "$TL/run.log" 2>&1
     grep -qE "$pat" "$TL/run.log" || { echo "tutorial-room    missing /$pat/"; tut_ok=0; }
   done
   if [ "$tut_ok" -eq 1 ]; then
-    echo "tutorial-room    OK (shape phi 9a16e389, temperature b9bf5cb8, OpenFOAM case T b9bf5cb8)"
+    echo "tutorial-room    OK (shape phi fb9361d4, temperature b9bf5cb8, OpenFOAM case T b9bf5cb8)"
   else
     echo "tutorial-room    FAIL (see $TL/run.log)"; fail=1
   fi
@@ -143,7 +151,7 @@ out=$("$SIM2" --wasm "$WS" --scene crates/biot-sim2d/scenes/room6_move_pan4h.txt
       --growth-csv "$GD/growth.csv" --snapshot-every 8 --snapshot-dir "$GD/snaps") || true
 # columns: steps_done, coverage_pct, covered, ..., no_distance_yet (10th)
 got=$(awk -F, '$1==20||$1==40||$1==64 {printf "%s:%s/%s ", $1, $3, $10}' "$GD/growth.csv" 2>/dev/null || true)
-want="20:195/507 40:262/0 64:299/0 "
+want="20:195/515 40:262/0 64:299/0 "
 last=$(tail -n 1 "$GD/growth.csv" 2>/dev/null | awk -F, '{printf "coverage %.1f%% (%s / %s", $2, $3, $4}')
 nsnap=$(ls "$GD/snaps"/shape_step*.csv 2>/dev/null | wc -l | tr -d ' ')
 if ! printf '%s\n' "$out" | grep -q "PASS (bit-exact)"; then

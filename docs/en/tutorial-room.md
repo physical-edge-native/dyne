@@ -166,7 +166,7 @@ Both runs also solve the whole room on a single simulated device and compare
 every value of every grid point:
 
 ```
-crc32: split phi 9a16e389 d ba49ba95 w fc4d6fa3 | single phi 9a16e389 d ba49ba95 w fc4d6fa3
+crc32: split phi fb9361d4 d ba49ba95 w fc4d6fa3 | single phi fb9361d4 d ba49ba95 w fc4d6fa3
 PASS (bit-exact): 15805 points
 crc32: split b9bf5cb8 single b9bf5cb8
 PASS (bit-exact): 1036 points

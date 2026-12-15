@@ -79,7 +79,7 @@
 #  19. room tutorial, simulator part (scripts/tutorial_room.sh --sim-only, docs/en/tutorial-room.md): the shape of
 #      the dummy room on 32 simulated devices and the 2D heat model nudged to the 12 dummy thermometer readings
 #      (crates/dyne-sim2d/scenes/room6_temp.csv) must both print "PASS (bit-exact)" with the pinned CRC-32
-#      (shape phi 9a16e389 d ba49ba95 w fc4d6fa3, temperature b9bf5cb8), and the OpenFOAM case written from the
+#      (shape phi fb9361d4 d ba49ba95 w fc4d6fa3, temperature b9bf5cb8), and the OpenFOAM case written from the
 #      temperature must carry the same CRC-32; OpenFOAM and Isaac Lab are not run (issue #96).
 #  20. IMU analysis on a low-rate record (scripts/imu_analyze_check.py): a deterministic synthetic record at
 #      12.5 Hz with per-device zero offsets, mounting yaw up to 10 degrees, dropped samples and an empty
@@ -234,7 +234,9 @@
 #      (scripts/tests/check_bit_exact_doc.py).
 #  48. distance sensors that move per step (movesensor in a scene, issue #369, for phot): the shape solver fed by sensors
 #      carried across the devices' borders (crates/dyne-sim2d/scenes/room6_movesensor.txt) equals the single-device run
-#      bit for bit, on 2x2 and on 3x2 with loss and latency. Part of the twin, so biot's own check runs it too.
+#      bit for bit, on 2x2 and on 3x2 with loss and latency, and its shape score is like a static scene's (mean error
+#      below 0.02 m: free cells left by a moving sensor are not surfaces, issue #370). Part of the twin, so biot's own
+#      check runs it too.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -724,7 +726,7 @@ TL="target/ci-tutorial-room"
 rm -rf "$TL"; mkdir -p "$TL"
 if bash scripts/tutorial_room.sh --sim-only --out "$TL/out" > "$TL/run.log" 2>&1; then
   tut_ok=1
-  for pat in "^crc32: split phi 9a16e389 d ba49ba95 w fc4d6fa3 \| single phi 9a16e389 d ba49ba95 w fc4d6fa3$" \
+  for pat in "^crc32: split phi fb9361d4 d ba49ba95 w fc4d6fa3 \| single phi fb9361d4 d ba49ba95 w fc4d6fa3$" \
              "^crc32: split b9bf5cb8 single b9bf5cb8$" \
              "^PASS \(bit-exact\): 15805 points$" \
              "^PASS \(bit-exact\): 1036 points$" \
@@ -732,7 +734,7 @@ if bash scripts/tutorial_room.sh --sim-only --out "$TL/out" > "$TL/run.log" 2>&1
     grep -qE "$pat" "$TL/run.log" || { echo "tutorial-room    missing /$pat/"; tut_ok=0; }
   done
   if [ "$tut_ok" -eq 1 ]; then
-    echo "tutorial-room    OK (shape phi 9a16e389, temperature b9bf5cb8, OpenFOAM case T b9bf5cb8)"
+    echo "tutorial-room    OK (shape phi fb9361d4, temperature b9bf5cb8, OpenFOAM case T b9bf5cb8)"
   else
     echo "tutorial-room    FAIL (see $TL/run.log)"; fail=1
   fi
@@ -818,7 +820,7 @@ out=$("$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_move_pan4h.txt
       --growth-csv "$GD/growth.csv" --snapshot-every 8 --snapshot-dir "$GD/snaps") || true
 # columns: steps_done, coverage_pct, covered, ..., no_distance_yet (10th)
 got=$(awk -F, '$1==20||$1==40||$1==64 {printf "%s:%s/%s ", $1, $3, $10}' "$GD/growth.csv" 2>/dev/null || true)
-want="20:195/507 40:262/0 64:299/0 "
+want="20:195/515 40:262/0 64:299/0 "
 last=$(tail -n 1 "$GD/growth.csv" 2>/dev/null | awk -F, '{printf "coverage %.1f%% (%s / %s", $2, $3, $4}')
 nsnap=$(ls "$GD/snaps"/shape_step*.csv 2>/dev/null | wc -l | tr -d ' ')
 if ! printf '%s\n' "$out" | grep -q "PASS (bit-exact)"; then
@@ -1342,6 +1344,14 @@ echo "== [48] distance sensors that move per step, split = single (issue #369) =
 WS="crates/sdf2d-grid-actor/target/wasm32-unknown-unknown/release/sdf2d_grid_actor.wasm"
 expect_pass "movesensor-2x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet
 expect_pass "movesensor-3x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 3 --py 2 --steps 120 --loss 0.15 --lat-ms 5 --seed 4 --quiet
+# issue #370: free cells left by a moving sensor are not counted as surface; the score is like the static scene's
+MEAN=$("$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet \
+       | sed -n 's/^shape: surface points [0-9]* | |phi-truth| mean \([0-9.]*\) m.*/\1/p')
+if [ -n "$MEAN" ] && awk -v m="$MEAN" 'BEGIN { exit !(m < 0.02) }'; then
+  echo "movesensor-score PASS (mean |phi-truth| $MEAN m < 0.02 m)"
+else
+  echo "movesensor-score FAIL (mean |phi-truth| '$MEAN' m, want < 0.02 m; issue #370)"; fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
