@@ -226,6 +226,9 @@
 #      table (bytes, step time, load, energy and neighbours per partitioner, from dyne_split::evaluate with placeholder
 #      device figures) equals crates/dyne-split/tests/compare.md, and the research note
 #      docs/research/2026-12-14-partitioner-comparison.md carries the same table.
+#      --predict (issue #363) with the boards' figures of docs/research/2026-12-15-grid-split-on-the-boards.md (41x41 on
+#      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model and rect:2x2 in the
+#      overlapped one, as the note and the hardware-day plan (#340) state.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1310,6 +1313,12 @@ if cargo run -q --release -p dyne-split --bin dyne-split-compare > target/ci-spl
   fi
 else
   cat target/ci-split-compare.log target/ci-split-compare.diff; echo "split-compare    FAIL (the table changed)"; fail=1
+fi
+PRED=$(cargo run -q --release -p dyne-split --bin dyne-split-compare -- --predict --grid 41 --devices 4 --us-per-point 67 --rtt-ms 4 2>&1 || true)
+if printf '%s\n' "$PRED" | grep -q '^fastest, sequential: rect:1x4 ' && printf '%s\n' "$PRED" | grep -q '^fastest, overlapped: rect:2x2 '; then
+  echo "split-predict    PASS (boards' figures: sequential puts rect:1x4 first, overlapped rect:2x2)"
+else
+  printf '%s\n' "$PRED"; echo "split-predict    FAIL (the order of the shapes changed)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
