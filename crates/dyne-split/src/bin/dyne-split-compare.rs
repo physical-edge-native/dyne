@@ -2,7 +2,15 @@
 //!
 //! ```text
 //! dyne-split-compare            # prints the table (Markdown) to standard output
+//! dyne-split-compare --predict --grid 41 --devices 4 --us-per-point 67 --rtt-ms 4 [--bytes-per-s 1e6]
 //! ```
+//!
+//! `--predict` (issue #363) is for the boards' measured figures: for a `grid × grid` heat field on `devices` equal
+//! boards it prints every shape of equal rectangles (strips included) with its predicted step time under both receive
+//! models of `dyne_split::evaluate_with` (#361), and the shape each model puts first. A grid point costs
+//! `us-per-point` microseconds of compute (10 operations, as below), a message waits half of `rtt-ms`, and the link
+//! carries `bytes-per-s`. On the hardware day (#340) the measured order of the shapes tells which model the boards
+//! follow.
 //!
 //! For every case it splits the problem with each partitioner that applies and evaluates the split with
 //! `dyne_split::evaluate`:
@@ -27,7 +35,7 @@
 
 use dyne_split::build::{grid, mlp, mlp_rows, rectangles, Stencil};
 use dyne_split::partition::{best_grid_split, best_rectangles, greedy, weighted_runs, GreedyOptions, GridShape};
-use dyne_split::{evaluate, Device, Devices, Link, Problem, Split, Vertex};
+use dyne_split::{evaluate, evaluate_with, Device, Devices, Link, Problem, ReceiveModel, Split, Vertex};
 
 /// Devices of the given relative speeds (1.0 = 10^7 operations per second), every pair linked.
 fn devices(speeds: &[f64]) -> Devices {
@@ -87,7 +95,69 @@ fn speeds_label(s: &[f64]) -> String {
     }
 }
 
+/// `--predict`: both receive models for every shape of equal rectangles, from the boards' figures.
+fn predict(args: &[String]) {
+    let get = |name: &str, default: Option<f64>| -> f64 {
+        match args.iter().position(|a| a == name) {
+            Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                eprintln!("dyne-split-compare: {name} needs a number");
+                std::process::exit(1)
+            }),
+            None => default.unwrap_or_else(|| {
+                eprintln!("dyne-split-compare --predict: {name} is required");
+                std::process::exit(1)
+            }),
+        }
+    };
+    let n = get("--grid", None) as usize;
+    let nd = get("--devices", None) as usize;
+    let us = get("--us-per-point", None);
+    let rtt_ms = get("--rtt-ms", None);
+    let bps = get("--bytes-per-s", Some(1e6));
+    let point = Vertex { ops: 10.0, memory: 16, out_bytes: 8, raw_owner: None };
+    let p = grid([n, n], Stencil::Axis, point);
+    let mut d = Devices::default();
+    for _ in 0..nd {
+        d.devices.push(Device { ops_per_s: 10.0 / (us * 1e-6), memory: 1 << 30, joules_per_op: 1e-9, power_w: None, domain: 0, central: false });
+    }
+    for a in 0..nd {
+        for b in a + 1..nd {
+            d.links.push(Link { a, b, bytes_per_s: bps, latency_s: rtt_ms * 1e-3 / 2.0, loss: 0.0, joules_per_bit: 1e-7 });
+        }
+    }
+    println!("{n}x{n} heat on {nd} equal boards, {us} us per point, {rtt_ms} ms round trip, {bps} bytes/s");
+    println!("| shape | bytes/step | step, sequential (ms) | step, overlapped (ms) |");
+    println!("|---|---:|---:|---:|");
+    let mut best: [Option<(String, f64)>; 2] = [None, None];
+    for px in 1..=nd {
+        if nd % px != 0 || n / px < 3 || n / (nd / px) < 3 {
+            continue;
+        }
+        let parts = [px, nd / px];
+        let s = rectangles([n, n], parts);
+        let name = format!("rect:{}x{}", parts[0], parts[1]);
+        let seq = evaluate_with(&p, &d, &s, ReceiveModel::Sequential);
+        let ovl = evaluate_with(&p, &d, &s, ReceiveModel::Overlapped);
+        println!("| {name} | {} | {:.2} | {:.2} |", seq.bytes, seq.step_s * 1e3, ovl.step_s * 1e3);
+        for (slot, t) in best.iter_mut().zip([seq.step_s, ovl.step_s]) {
+            if slot.as_ref().is_none_or(|(_, b)| t < *b) {
+                *slot = Some((name.clone(), t));
+            }
+        }
+    }
+    for (label, b) in ["sequential", "overlapped"].iter().zip(&best) {
+        match b {
+            Some((name, t)) => println!("fastest, {label}: {name} ({:.2} ms)", t * 1e3),
+            None => println!("fastest, {label}: no shape fits (at least 3 points per block and axis)"),
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--predict") {
+        return predict(&args);
+    }
     println!("| case | devices | partitioner | bytes/step | step (ms) | max load / ideal | J/step | max neighbours |");
     println!("|---|---|---|---:|---:|---:|---:|---:|");
     // heat and waves share this graph (the 5-point stencil); only the operations per point differ
