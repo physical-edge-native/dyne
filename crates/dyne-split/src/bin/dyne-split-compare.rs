@@ -11,6 +11,7 @@
 //!   sized by `weighted_runs` to each device's speed, and for the network `mlp_rows` (every layer's rows in
 //!   consecutive blocks, the inputs on device 0);
 //! - **general**: `greedy` with its default options;
+//! - **chosen by the cost model**: `best_grid_split` (issue #357), the structured grid shape with the shortest step;
 //! - **worst case**: a scattered split (vertex `v` on device `(7919·v) mod n`), which no partitioner would choose.
 //!
 //! The columns are bytes sent between devices per step, the step time of the cost model (the slowest device's
@@ -25,7 +26,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-14.
 
 use dyne_split::build::{grid, mlp, mlp_rows, rectangles, Stencil};
-use dyne_split::partition::{best_rectangles, greedy, weighted_runs, GreedyOptions};
+use dyne_split::partition::{best_grid_split, best_rectangles, greedy, weighted_runs, GreedyOptions, GridShape};
 use dyne_split::{evaluate, Device, Devices, Link, Problem, Split, Vertex};
 
 /// Devices of the given relative speeds (1.0 = 10^7 operations per second), every pair linked.
@@ -108,6 +109,16 @@ fn main() {
             println!("{}", row(&case, &label, "strips (weighted runs)", &p, &d, &strips(n, n, speeds)));
             let g = greedy(&p, &d, GreedyOptions::default());
             println!("{}", row(&case, &label, "greedy", &p, &d, &g));
+            if let Some((s, shape)) = best_grid_split(&p, [n, n], &d, 3) {
+                let name = match shape {
+                    GridShape::Rectangles(q) if q[0] == 1 || q[1] == 1 => {
+                        format!("best by cost model: strips (rectangles {}x{})", q[0], q[1])
+                    }
+                    GridShape::Rectangles(q) => format!("best by cost model: rectangles {}x{}", q[0], q[1]),
+                    GridShape::Strips(a) => format!("best by cost model: strips by speed, across axis {a}"),
+                };
+                println!("{}", row(&case, &label, &name, &p, &d, &s));
+            }
             println!("{}", row(&case, &label, "scattered", &p, &d, &scattered(p.len(), speeds.len())));
         }
     }

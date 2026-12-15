@@ -90,6 +90,77 @@ fn factorisations<const D: usize>(n: usize, axis: usize, parts: &mut [usize; D],
     }
 }
 
+/// The shape of a grid split chosen by [`best_grid_split`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridShape<const D: usize> {
+    /// `rectangles(points, parts)`: equal blocks, `parts[a]` along axis `a`, block `b` on device `b`.
+    Rectangles([usize; D]),
+    /// Strips across axis `axis`, one per device in order, sized to the devices' speeds by [`weighted_runs`].
+    Strips(usize),
+}
+
+/// Strips across `axis` of a grid of `points`, sized to `speeds`; `None` if a strip gets fewer than `min_points`
+/// points along `axis`.
+fn grid_strips<const D: usize>(points: [usize; D], axis: usize, speeds: &[f64], min_points: usize) -> Option<Split> {
+    let runs = weighted_runs(points[axis], speeds);
+    if runs.iter().any(|&(_, c)| c < min_points.max(1)) {
+        return None;
+    }
+    let mut which = Vec::with_capacity(points[axis]);
+    for (d, &(_, c)) in runs.iter().enumerate() {
+        which.extend(core::iter::repeat_n(d, c));
+    }
+    let n: usize = points.iter().product();
+    let stride: usize = points[..axis].iter().product();
+    let device = (0..n).map(|k| which[(k / stride) % points[axis]]).collect();
+    Some(Split { device })
+}
+
+/// The grid split with the shortest step in the cost model ([`crate::evaluate`]) among Dyne's structured shapes
+/// (issue #357): every factorisation of the devices into equal blocks per axis (`rectangles`, only when all devices
+/// have the same speed), and strips across each axis sized to the devices' speeds. Every block keeps at least
+/// `min_points` points per axis. Ties go to fewer bytes, then to the first candidate (rectangles by factorisation
+/// order, then strips by axis). `None` if no candidate fits.
+///
+/// `problem` is the grid's problem graph (for example [`crate::build::grid`] of `points`). The choice optimises the
+/// model with the given link figures: more neighbours cost one link latency each, fewer bytes cost less time on the
+/// link, so the answer moves with them (docs/research/2026-12-14-partitioner-comparison.md).
+pub fn best_grid_split<const D: usize>(
+    problem: &Problem,
+    points: [usize; D],
+    devices: &Devices,
+    min_points: usize,
+) -> Option<(Split, GridShape<D>)> {
+    let nd = devices.devices.len();
+    let speeds: Vec<f64> = devices.devices.iter().map(|d| d.ops_per_s).collect();
+    let mut cands: Vec<(Split, GridShape<D>)> = Vec::new();
+    if nd >= 1 && speeds.iter().all(|&s| s == speeds[0]) {
+        let mut parts = [1usize; D];
+        factorisations(nd, 0, &mut parts, &mut |p| {
+            if (0..D).all(|a| points[a] / p[a] >= min_points.max(1)) {
+                cands.push((crate::build::rectangles(points, *p), GridShape::Rectangles(*p)));
+            }
+        });
+    }
+    for axis in 0..D {
+        if let Some(s) = grid_strips(points, axis, &speeds, min_points) {
+            cands.push((s, GridShape::Strips(axis)));
+        }
+    }
+    let mut best: Option<(usize, f64, u64)> = None;
+    for (i, (s, _)) in cands.iter().enumerate() {
+        let r = crate::evaluate(problem, devices, s);
+        let better = match best {
+            None => true,
+            Some((_, t, b)) => r.step_s < t || (r.step_s == t && r.bytes < b),
+        };
+        if better {
+            best = Some((i, r.step_s, r.bytes));
+        }
+    }
+    best.map(|(i, _, _)| cands.swap_remove(i))
+}
+
 /// Undirected neighbours of every vertex (inputs and the vertices it is an input of), sorted, without repeats.
 fn neighbours(problem: &Problem) -> Vec<Vec<usize>> {
     let mut nb: Vec<Vec<usize>> = vec![Vec::new(); problem.len()];
