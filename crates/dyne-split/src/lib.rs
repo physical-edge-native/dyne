@@ -229,6 +229,26 @@ fn well_formed(problem: &Problem, devices: &Devices, split: &Split) -> bool {
 ///
 /// Panics if the split is malformed (use [`check`] first when the split comes from outside).
 pub fn evaluate(problem: &Problem, devices: &Devices, split: &Split) -> Report {
+    evaluate_with(problem, devices, split, ReceiveModel::Sequential)
+}
+
+/// How a device's receive time adds up over its incoming links (issue #361).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReceiveModel {
+    /// The messages arrive strictly one after another: the receive time is the sum, over the incoming links, of
+    /// `(latency + bytes / bytes_per_s) × resend`. The model of [`evaluate`].
+    #[default]
+    Sequential,
+    /// The waits overlap and only the time on the shared radio adds up: the receive time is the largest
+    /// `latency × resend` among the incoming links plus the sum of `bytes / bytes_per_s × resend`. A lower bound
+    /// for one radio; which of the two models the boards follow is measured on the hardware day (issue #340,
+    /// docs/research/2026-12-15-grid-split-on-the-boards.md).
+    Overlapped,
+}
+
+/// [`evaluate`] with a chosen [`ReceiveModel`]. Everything but the receive time (and so the step time) is the same
+/// in both models.
+pub fn evaluate_with(problem: &Problem, devices: &Devices, split: &Split, receive: ReceiveModel) -> Report {
     assert!(well_formed(problem, devices, split), "malformed split");
     let nd = devices.devices.len();
     let mut cost = vec![DeviceCost::default(); nd];
@@ -244,6 +264,8 @@ pub fn evaluate(problem: &Problem, devices: &Devices, split: &Split) -> Report {
     }
     let mut traffic = Vec::new();
     let mut bytes = 0;
+    // Overlapped: per receiving device, the summed time on the radio and the longest wait
+    let (mut airtime, mut wait) = (vec![0.0f64; nd], vec![0.0f64; nd]);
     for from in 0..nd {
         for to in 0..nd {
             let b = pair[from * nd + to];
@@ -257,9 +279,20 @@ pub fn evaluate(problem: &Problem, devices: &Devices, split: &Split) -> Report {
             if let Some(li) = devices.link(from, to) {
                 let l = &devices.links[li];
                 let resend = 1.0 / (1.0 - l.loss);
-                cost[to].receive_s += (l.latency_s + b as f64 / l.bytes_per_s) * resend;
+                match receive {
+                    ReceiveModel::Sequential => cost[to].receive_s += (l.latency_s + b as f64 / l.bytes_per_s) * resend,
+                    ReceiveModel::Overlapped => {
+                        airtime[to] += b as f64 / l.bytes_per_s * resend;
+                        wait[to] = wait[to].max(l.latency_s * resend);
+                    }
+                }
                 cost[from].joules += (b * 8) as f64 * l.joules_per_bit * resend;
             }
+        }
+    }
+    if receive == ReceiveModel::Overlapped {
+        for (d, c) in cost.iter_mut().enumerate() {
+            c.receive_s = wait[d] + airtime[d];
         }
     }
     let mut step_s: f64 = 0.0;
