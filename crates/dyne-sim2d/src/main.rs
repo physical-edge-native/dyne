@@ -2018,7 +2018,8 @@ fn shape_metrics(sc: &Scene, f: &Fields, nx: usize, ny: usize, g: &GridGeom, mu:
         let (x, y) = pos(k);
         sc.signed_distance(x, y)
     }).collect();
-    let is_surf = |k: usize| f.w[k] > 0.0 && f.d[k].abs() < mu;
+    // the shape solver's own test for a surface cell (issue #370: a margin of a few ulps of mu)
+    let is_surf = |k: usize| f.w[k] > 0.0 && f.d[k].abs() < mu - mu * (4.0 * f64::EPSILON);
     // 2. 表面の近くの点の距離の誤差
     let mut se: Vec<f64> = (0..nx * ny).filter(|&k| is_surf(k)).map(|k| (f.phi[k] - truth[k]).abs()).collect();
     se.sort_by(|a, b| a.partial_cmp(b).unwrap());

@@ -954,7 +954,7 @@ impl Grid {
                 let c = (j + 1) * wp + (i + 1);
                 let k = j * self.nx + i;
                 let (d, w) = (self.d[k], self.w[k]);
-                let v = if w > 0.0 && fm::fabs(d) < mu {
+                let v = if is_seed(w, d, mu) {
                     d
                 } else {
                     let a = fmin(fm::fabs(self.phi[c - 1]), fm::fabs(self.phi[c + 1]));
@@ -994,7 +994,7 @@ impl Grid {
                 let c = base + (i + 1);
                 let k = j * self.nx + i;
                 let (d, w) = (self.d[k], self.w[k]);
-                let v = if w > 0.0 && fm::fabs(d) < mu {
+                let v = if is_seed(w, d, mu) {
                     d
                 } else {
                     let a = fmin(fm::fabs(self.row_cur[i]), fm::fabs(self.row_cur[i + 2]));
@@ -1283,6 +1283,14 @@ fn fmin(a: R, b: R) -> R {
 }
 
 #[inline]
+/// Whether a cell seeds the distance field with its own truncated distance `d` (a cell near a surface), rather than
+/// taking the distance from its neighbours (issue #370). A free cell's observations are all `mu`, but their running
+/// average can round a few ulps either side of `mu`; one that rounds just below must not count as a surface, so the
+/// test keeps a margin of a few ulps of `mu`.
+pub fn is_seed(w: R, d: R, mu: R) -> bool {
+    w > 0.0 && fm::fabs(d) < mu - mu * (4.0 * R::EPSILON)
+}
+
 fn clamp(v: R, lo: R, hi: R) -> R {
     if v < lo {
         lo
@@ -1438,6 +1446,22 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #370: a free cell's truncated distance (observations all `mu`) is not a surface, whichever way its
+    /// running average rounds; a cell near a surface is.
+    #[test]
+    fn a_free_cell_rounding_just_below_mu_is_not_a_seed() {
+        let mu: R = 3.0 * 0.05;
+        let below = R::from_bits(mu.to_bits() - 1); // one ulp below mu
+        let two_below = R::from_bits(mu.to_bits() - 2);
+        for d in [mu, below, two_below, 0.15, -mu, -below] {
+            assert!(!is_seed(1.0, d, mu), "d = {d:e}");
+        }
+        for d in [0.0, 0.1, -0.1, 0.99 * mu] {
+            assert!(is_seed(1.0, d, mu), "d = {d:e}");
+        }
+        assert!(!is_seed(0.0, 0.0, mu), "never observed");
+    }
 
     /// px×py に分けた区画の幾何
     fn blocks(nx: i64, ny: i64, px: i64, py: i64, h: f64) -> Vec<Geom> {
