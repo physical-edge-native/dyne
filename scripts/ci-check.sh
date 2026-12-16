@@ -266,6 +266,10 @@
 #  56. a graph split by body structure (issue #401): the example split_by_body (erg's per-leg graph, #367, with a
 #      stand-in gait model) prints exactly crates/dyne-split/examples/split_by_body.txt: 608 bytes per step for the
 #      per-leg split, bit-exact with threads and over a lossy virtual network.
+#  57. a split chosen on the PC run on simulated boards (dyne_split::boards_sim, issue #405): the boards'
+#      configurations from dyne_split::board run as split-actor.wasm (built in step 44) over a lossy, reordering
+#      virtual network; every board reports its expected checksum and the field equals the PC run bit for bit
+#      (crates/dyne-split/examples/split_on_simulated_boards.txt).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1536,6 +1540,17 @@ if [ "$SB_GOT" = "$(tr -d '\r' < "$SB")" ] \
   echo "split-by-body    PASS (output equals $SB; per leg 608 bytes per step, as #367; bit-exact with threads and over a lossy network)"
 else
   printf '%s\n' "$SB_GOT"; echo "split-by-body    FAIL (want the output in $SB; issue #401)"; fail=1
+fi
+
+echo "== [57] a split chosen on the PC, run as split-actor.wasm on simulated boards (issue #405) =="
+SS=crates/dyne-split/examples/split_on_simulated_boards.txt
+SS_GOT=$(cargo run -q -p dyne-split --example split_on_simulated_boards 2>&1 | tr -d '\r' || true)
+if [ "$SS_GOT" = "$(tr -d '\r' < "$SS")" ] \
+   && printf '%s\n' "$SS_GOT" | grep -q '^every board reports its expected checksum: yes$' \
+   && printf '%s\n' "$SS_GOT" | grep -q '^the boards. field equals the PC run bit for bit: yes$'; then
+  echo "simulated-boards PASS (output equals $SS; every board's checksum as expected over a lossy network; bit-exact with the PC)"
+else
+  printf '%s\n' "$SS_GOT"; echo "simulated-boards FAIL (want the output in $SS; issue #405)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

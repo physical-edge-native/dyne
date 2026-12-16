@@ -38,6 +38,8 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
 pub mod board;
+#[cfg(feature = "std")]
+pub mod boards_sim;
 pub mod build;
 pub mod exec;
 pub mod instructions;

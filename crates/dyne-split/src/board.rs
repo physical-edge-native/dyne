@@ -121,6 +121,9 @@ pub struct BoardConfig {
     pub own: Vec<usize>,
     /// Its neighbouring devices, in face order: (link id, neighbour's index).
     pub links: Vec<(u32, usize)>,
+    /// The configuration pairs as the numbers the board passes to `dyne_cfg`, in order (the `cfg` array of the
+    /// JSON); used to run the configuration on simulated boards ([`crate::boards_sim`], issue #405).
+    pub cfg: Vec<(u32, f64)>,
 }
 
 /// A plan the firmware cannot carry.
@@ -273,7 +276,9 @@ fn configs(
             return Err(BoardError::ConfigTooLarge { device: d, bytes: json.len() });
         }
         let mine: Vec<f64> = own.iter().map(|&v| values[v]).collect();
+        let cfg_numbers = cfg.iter().map(|(k, v)| (*k, v.parse::<f64>().expect("a configuration value is a number"))).collect();
         out.push(BoardConfig {
+            cfg: cfg_numbers,
             idx: d,
             json,
             expected_crc32: crc32(&mine),
