@@ -3,10 +3,11 @@
 //! devices; CI step 21 checks mlp-actor's WebAssembly against it).
 
 use dyne_split::build::{mlp, mlp_offsets, mlp_rows};
-use dyne_split::exec::{run, run_single, VertexModel};
+use dyne_split::exec::{run, run_single};
 use dyne_split::partition::{greedy, GreedyOptions};
 use dyne_split::{evaluate, Device, Devices, Link, Problem, Split};
-use mlp_core::{activate, clip_value, new_mlp, Mlp, ACT_ELU, ACT_NONE, ACT_RELU, ACT_TANH, LOAD_OK};
+use dyne_split::mlp_model::MlpVertices;
+use mlp_core::{new_mlp, Mlp, ACT_ELU, ACT_NONE, ACT_RELU, ACT_TANH, LOAD_OK};
 
 /// erg's policy shape (67 inputs, two hidden layers of 48, 8 outputs)
 const WIDTHS: [usize; 4] = [67, 48, 48, 8];
@@ -59,55 +60,6 @@ fn load(bytes: &[u8]) -> Box<Mlp> {
     m
 }
 
-/// mlp-core's network, vertex by vertex: row j of layer l computes
-/// act((Σ_{i ascending} W[j][i]·x_i) + b_j), the same operations in the same order as `Mlp::eval_point`.
-struct Net<'a> {
-    m: &'a Mlp,
-    x: Vec<f64>,
-    off: Vec<usize>,
-}
-
-impl Net<'_> {
-    /// (layer, row) of vertex v (layer 0 = the inputs)
-    fn at(&self, v: usize) -> (usize, usize) {
-        let l = self.off.iter().rposition(|&o| o <= v).unwrap();
-        (l, v - self.off[l])
-    }
-}
-
-impl VertexModel for Net<'_> {
-    type State = f64;
-    fn init(&self, v: usize) -> f64 {
-        let (l, j) = self.at(v);
-        if l == 0 {
-            self.x[j]
-        } else {
-            0.0
-        }
-    }
-    fn value(&self, _v: usize, s: &f64) -> f64 {
-        *s
-    }
-    fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
-        let (l, j) = self.at(v);
-        if l == 0 {
-            return *own;
-        }
-        let ly = self.m.layer(l - 1);
-        let w_row = ly.w_off + j * ly.n_in;
-        let mut acc = 0.0f64;
-        for i in 0..ly.n_in {
-            acc += self.m.param(w_row + i) * input(self.off[l - 1] + i);
-        }
-        acc += self.m.param(ly.w_off + ly.n_in * ly.n_out + j);
-        let y = activate(ly.act, acc);
-        match self.m.clip() {
-            Some((lo, hi)) if l == WIDTHS.len() - 1 => clip_value(y, lo, hi),
-            _ => y,
-        }
-    }
-}
-
 fn devices(n: usize) -> Devices {
     let mut d = Devices::default();
     for _ in 0..n {
@@ -141,7 +93,8 @@ fn check(acts: &[u32], f32w: bool, clip: Option<(f64, f64)>) {
         let mut reference = vec![0.0; WIDTHS[3]];
         let mut m2 = load(&dynm(acts, f32w, clip));
         assert_eq!(m2.eval_point(&x, &mut reference), WIDTHS[3] as i32);
-        let net = Net { m: &m, x: x.clone(), off: off.clone() };
+        let net = MlpVertices::new(&m, x.clone());
+        assert_eq!(net.widths(), &WIDTHS[..]);
         let out = |values: &[f64]| values[off[3]..off[4]].iter().map(|y| y.to_bits()).collect::<Vec<_>>();
         let want: Vec<u64> = reference.iter().map(|y| y.to_bits()).collect();
         let single = run_single(&p, &net, layers).unwrap();
@@ -185,7 +138,7 @@ fn threads_give_mlp_cores_bits_too() {
     let mut want = vec![0.0; WIDTHS[3]];
     let mut m2 = load(&dynm(&[ACT_ELU, ACT_TANH, ACT_NONE], true, Some((-0.5, 0.5))));
     m2.eval_point(&x, &mut want);
-    let net = Net { m: &m, x, off: off.clone() };
+    let net = MlpVertices::new(&m, x);
     for (name, s, _) in splits(&p) {
         for _ in 0..3 {
             let r = run_threads(&p, &s, &net, 3).unwrap();
