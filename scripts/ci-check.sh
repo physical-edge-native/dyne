@@ -1515,9 +1515,9 @@ fi
 
 echo "== [55] splits that must fit in small memories (issue #399) =="
 SR=crates/dyne-split/examples/split_on_small_ram.txt
-SR_GOT=$(cargo run -q -p dyne-split --example split_on_small_ram 2>&1 | tr -d '\r' || true)
+SR_GOT=$(cargo run -q --release -p dyne-split --example split_on_small_ram 2>&1 | tr -d '\r' || true)
 if [ "$SR_GOT" = "$(tr -d '\r' < "$SR")" ] \
-   && printf '%s\n' "$SR_GOT" | grep -q '^candidate 0 rejected: device 3 needs 48.0 KiB of memory and has 40.0 KiB$' \
+   && printf '%s\n' "$SR_GOT" | grep -q '^candidate 0 rejected: device 0 needs 300.0 KiB of memory and has 130.0 KiB$' \
    && printf '%s\n' "$SR_GOT" | tail -1 | grep -q 'single-device run: yes'; then
   echo "small-ram        PASS (output equals $SR; rejected candidates named with the memory they lack; bit-exact)"
 else
