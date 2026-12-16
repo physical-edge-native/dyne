@@ -255,6 +255,8 @@
 #  53. a small control network split with dyne-split (issue #391): the example split_leg_policy (erg's leg-policy
 #      shape, 67-48-48-8) prints exactly crates/dyne-split/examples/split_leg_policy.txt, in which every run is bit-exact
 #      and equals mlp-core's unsplit inference bit for bit.
+#  54. a 3D grid through split_and_run (issue #393): the example split_heat3d_on_pc prints exactly
+#      crates/dyne-split/examples/split_heat3d_on_pc.txt; the best split and a split cut along z are both bit-exact.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1489,6 +1491,16 @@ if [ "$L_GOT" = "$(tr -d '\r' < "$LW")" ] \
   echo "leg-policy       PASS (output equals $LW; both runs equal mlp-core's unsplit inference bit for bit)"
 else
   printf '%s\n' "$L_GOT"; echo "leg-policy       FAIL (want the output in $LW; issue #391)"; fail=1
+fi
+
+echo "== [54] a 3D grid through split_and_run (issue #393) =="
+H3=crates/dyne-split/examples/split_heat3d_on_pc.txt
+H3_GOT=$(cargo run -q -p dyne-split --example split_heat3d_on_pc 2>&1 | tr -d '\r' || true)
+if [ "$H3_GOT" = "$(tr -d '\r' < "$H3")" ] \
+   && [ "$(printf '%s\n' "$H3_GOT" | grep -c 'single-device run: yes')" -eq 2 ]; then
+  echo "split-heat3d     PASS (output equals $H3; both runs bit-exact, including a split along z)"
+else
+  printf '%s\n' "$H3_GOT"; echo "split-heat3d     FAIL (want the output in $H3; issue #393)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

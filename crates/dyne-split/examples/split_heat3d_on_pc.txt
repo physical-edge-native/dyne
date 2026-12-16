@@ -1,0 +1,26 @@
+grid 24x20x16 (7680 points), 4 devices (speeds 1, 1, 4, 4), 100 steps
+  candidate slabs 4x1x1: 20.560 ms per step, 15360 bytes between devices
+  candidate columns 2x2x1: 18.256 ms per step, 11264 bytes between devices
+  candidate columns 1x2x2: 18.896 ms per step, 13824 bytes between devices
+  candidate slabs 1x1x4 (cut along z): 23.120 ms per step, 23040 bytes between devices
+  candidate greedy regions: 15.056 ms per step, 23040 bytes between devices
+
+best by the cost model: greedy regions
+vertices per device: [768, 768, 3072, 3072]
+cost model, per step: 15.056 ms, 23040 bytes between devices, 1.897e-2 J
+  device 0: compute 5.376 ms, receive 4.840 ms, sends 3840 B, receives 3840 B
+  device 1: compute 5.376 ms, receive 9.680 ms, sends 7680 B, receives 7680 B
+  device 2: compute 5.376 ms, receive 9.680 ms, sends 7680 B, receives 7680 B
+  device 3: compute 5.376 ms, receive 4.840 ms, sends 3840 B, receives 3840 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
+
+given: slabs cut along z: slabs 1x1x4 (cut along z)
+vertices per device: [1920, 1920, 1920, 1920]
+cost model, per step: 23.120 ms, 23040 bytes between devices, 1.897e-2 J
+  device 0: compute 13.440 ms, receive 4.840 ms, sends 3840 B, receives 3840 B
+  device 1: compute 13.440 ms, receive 9.680 ms, sends 7680 B, receives 7680 B
+  device 2: compute 3.360 ms, receive 9.680 ms, sends 7680 B, receives 7680 B
+  device 3: compute 3.360 ms, receive 4.840 ms, sends 3840 B, receives 3840 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
