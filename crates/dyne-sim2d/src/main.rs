@@ -107,6 +107,11 @@
 //!     one (k = rx: node, iface, step, t_sent, t, bytes) and per finished step (k = step: node, step, t0 = start,
 //!     t1 = all border values in, t2 = done), after a header line (k = run). Times are virtual µs. The format is the one
 //!     the firmware is to write (docs/design/2026-11-26-coop-perf-log.md); scripts/coop_perf.py analyses it
+//!     With --perf-log each step line also has "fuel": the instructions that node's dyne_step executed, counted by
+//!     wasmi's fuel metering (wasmi 0.47: one unit per basic instruction, more for calls, memory and copies, by its fixed
+//!     cost table). It is deterministic and the same on every OS, and does not depend on message loss or latency. The
+//!     report adds a line `fuel (wasmi, dyne_step): split TOTAL (per node [...]) | single TOTAL` (issue #375). Without
+//!     --perf-log fuel metering is off and nothing changes.
 //!
 //! How the twin grows (2026-11-25, GitHub issue #157; nothing changes without the options):
 //!   --growth-csv PATH … scores the single-node shape solution after every step against the scene at that step, with the
@@ -616,6 +621,9 @@ const REC_END: u8 = 7;
 impl Actor2d {
     fn load(engine: &wasmi::Engine, module: &wasmi::Module) -> Self {
         let mut store = wasmi::Store::new(engine, ());
+        // --perf-log (issue #375): with fuel metering on, a full tank, so the count never stops the run (an engine
+        // without metering refuses; nothing changes then)
+        let _ = store.set_fuel(u64::MAX);
         let linker: wasmi::Linker<()> = wasmi::Linker::new(engine);
         let instance = linker
             .instantiate(&mut store, module)
@@ -1184,6 +1192,10 @@ struct Node {
     /// --perf-log: start of the current step and end of its wait (virtual µs)
     perf_t0: u64,
     perf_t1: u64,
+    /// --perf-log (issue #375): wasmi fuel the last dyne_step consumed (deterministic, the same on every OS), and
+    /// the total over the run
+    perf_fuel: u64,
+    fuel_total: u64,
     /// The device has left and does not come back (issue #142): its values are not part of the result
     gone: bool,
 }
@@ -1475,8 +1487,14 @@ impl Sim {
         if let Some(l) = n.actor.log.as_mut() {
             l.push(REC_STEP);
         }
+        let before = n.actor.store.get_fuel().ok();
         let rc = n.actor.step.call(&mut n.actor.store, ()).unwrap();
         assert_eq!(rc, STEP_OK, "未受領の界面を抱えて計算した (ノード{node})");
+        // --perf-log (issue #375): the fuel this step consumed (only with fuel metering on)
+        if let (Some(b), Ok(a)) = (before, n.actor.store.get_fuel()) {
+            n.perf_fuel = b - a;
+            n.fuel_total += b - a;
+        }
         // Nudging towards the temperature readings (issue #96): right after the step, before the next
         // exchange, in the order of the readings file (the single-node solution does the same)
         if !n.obs.is_empty() && (n.cur_step + 1) % self.cfg.obs_period == 0 {
@@ -1724,8 +1742,8 @@ impl Sim {
             let n = &self.nodes[node];
             writeln!(
                 p,
-                "{{\"k\":\"step\",\"node\":{},\"step\":{},\"t0\":{},\"t1\":{},\"t2\":{}}}",
-                node, n.cur_step, n.perf_t0, n.perf_t1, self.now_us
+                "{{\"k\":\"step\",\"node\":{},\"step\":{},\"t0\":{},\"t1\":{},\"t2\":{},\"fuel\":{}}}",
+                node, n.cur_step, n.perf_t0, n.perf_t1, self.now_us, n.perf_fuel
             )
             .unwrap();
         }
@@ -2336,7 +2354,15 @@ fn main() {
     }
 
     let bytes = std::fs::read(&cfg.wasm).expect("wasmの読み込み");
-    let engine = wasmi::Engine::default();
+    // --perf-log (issue #375): wasmi fuel metering counts the instructions each step executes, by wasmi's fixed
+    // rules, the same on every OS; off without the option, so nothing else changes
+    let engine = if cfg.perf_log.is_some() {
+        let mut c = wasmi::Config::default();
+        c.consume_fuel(true);
+        wasmi::Engine::new(&c)
+    } else {
+        wasmi::Engine::default()
+    };
     let module = wasmi::Module::new(&engine, &bytes[..]).expect("wasmのコンパイル");
     let probe = Actor2d::load(&engine, &module);
     let is_shape = probe.is_shape();
@@ -2594,6 +2620,8 @@ fn main() {
             wait_since: 0,
             perf_t0: 0,
             perf_t1: 0,
+            perf_fuel: 0,
+            fuel_total: 0,
             gone: false,
         });
     }
@@ -2712,6 +2740,8 @@ fn main() {
     let whole = Block { ix0: 0, iy0: 0, nx: cfg.nx, ny: cfg.ny, faces: [None; 4] };
     let mut single_f = blank();
     let (mut single_late, mut single_overflow) = (0u64, 0u64);
+    // --perf-log (issue #375): the single-node run's total fuel over its steps
+    let mut single_fuel: Option<u64> = None;
     if do_single {
         let single_module = cfg.single_wasm.as_ref().map(|p| {
             let b = std::fs::read(p).expect("--single-wasm の読み込み");
@@ -2766,7 +2796,11 @@ fn main() {
                     assert_eq!(single.deliver(&unit), INBOX_OK);
                 }
             }
+            let before = single.store.get_fuel().ok();
             let rc = single.step.call(&mut single.store, ()).unwrap();
+            if let (Some(b), Ok(a)) = (before, single.store.get_fuel()) {
+                *single_fuel.get_or_insert(0) += b - a;
+            }
             assert_eq!(rc, STEP_OK);
             // Nudging (issue #96): the same readings, the same steps, the same order as the split run
             if !temp.is_empty() && (s + 1) % cfg.obs_period == 0 {
@@ -3101,6 +3135,14 @@ fn main() {
     } else {
         let single_crc = if do_single { format!("single {:08x}", field_crc(&single_f.phi)) } else { "single not solved".to_string() };
         writeln!(out, "crc32: split {:08x} {}", field_crc(&split_f.phi), single_crc).unwrap();
+    }
+    // --perf-log (issue #375): instructions executed by dyne_step (wasmi fuel), per node and in total, and the
+    // single-node run's total
+    if cfg.perf_log.is_some() {
+        let per: Vec<String> = sim.nodes.iter().map(|n| n.fuel_total.to_string()).collect();
+        let total: u64 = sim.nodes.iter().map(|n| n.fuel_total).sum();
+        let single = single_fuel.map_or("not solved".to_string(), |f| f.to_string());
+        writeln!(out, "fuel (wasmi, dyne_step): split {total} (per node [{}]) | single {single}", per.join(", ")).unwrap();
     }
     // 実機の再生: 設定の食い違い、CRC32 の照合、ノードごとの計数と最後の CRC32 (scripts/hw_replay.py が読む)
     let mut replay_ok = true;

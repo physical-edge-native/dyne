@@ -238,6 +238,9 @@
 #      below 0.02 m: free cells left by a moving sensor are not surfaces, issue #370). A device leaving (--leave) or
 #      failing (--fail) with the shape solver, with static and moving sensors, equals the same blocks run in lockstep
 #      with the same schedule (issue #373). Part of the twin, so biot's own check runs it too.
+#  49. instruction count per node and step (dyne-sim2d --perf-log, "fuel", issue #375): wasmi fuel of each dyne_step;
+#      two runs give the same per-step counts, other loss and latency give the same counts, and the totals are pinned
+#      (the same on Linux, macOS and Windows).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1357,6 +1360,22 @@ if [ -n "$MEAN" ] && awk -v m="$MEAN" 'BEGIN { exit !(m < 0.02) }'; then
   echo "movesensor-score PASS (mean |phi-truth| $MEAN m < 0.02 m)"
 else
   echo "movesensor-score FAIL (mean |phi-truth| '$MEAN' m, want < 0.02 m; issue #370)"; fail=1
+fi
+
+echo "== [49] instruction count per node and step: wasmi fuel in the perf log (issue #375) =="
+FD=target/ci-fuel; rm -rf "$FD"; mkdir -p "$FD"
+FUEL_WANT="fuel (wasmi, dyne_step): split 6246650 (per node [1626750, 1563950, 1558050, 1497900]) | single 5459300"
+f1=$("$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 50 --loss 0.1 --seed 3 --perf-log "$FD/a.jsonl" | grep '^fuel' || true)
+f2=$("$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 50 --loss 0.1 --seed 3 --perf-log "$FD/b.jsonl" | grep '^fuel' || true)
+f3=$("$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 50 --loss 0.3 --lat-ms 7 --seed 9 --perf-log "$FD/c.jsonl" | grep '^fuel' || true)
+steps_fuel() { grep '"k":"step"' "$1" | sed -E 's/"t0".*"fuel"/"fuel"/' | sort; }
+if [ "$f1" = "$FUEL_WANT" ] && [ "$f2" = "$FUEL_WANT" ] && [ "$f3" = "$FUEL_WANT" ] \
+   && [ "$(steps_fuel "$FD/a.jsonl")" = "$(steps_fuel "$FD/b.jsonl")" ] \
+   && [ "$(steps_fuel "$FD/a.jsonl")" = "$(steps_fuel "$FD/c.jsonl")" ] \
+   && [ "$(grep -c '"fuel":' "$FD/a.jsonl")" -eq 200 ]; then
+  echo "perf-fuel        PASS (200 step lines; repeatable, independent of loss and latency; split 6246650, single 5459300)"
+else
+  printf '%s\n%s\n%s\n' "$f1" "$f2" "$f3"; echo "perf-fuel        FAIL (want: $FUEL_WANT)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
