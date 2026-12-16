@@ -478,3 +478,35 @@ pub fn mlp_board_configs(
     };
     configs(&p, split, steps, &values, &model_cfg, peers, gen)
 }
+
+/// A model the boards' `split-actor` can run (issue #413): its board configurations for a split, and the number of
+/// steps a run takes. Implemented for [`HeatGrid`], [`WaveGrid`] and [`MlpNet`].
+pub trait BoardModel: VertexModel {
+    /// Each board's configuration and expected checksum for running the model split by `split` for `steps` steps.
+    fn board_configs(&self, split: &Split, steps: u64, peers: &[String], gen: u64, floats: Floats) -> Result<Vec<BoardConfig>, BoardError>;
+    /// The steps a run takes when `requested` are asked for: the grids take what is asked, the network one per layer.
+    fn steps(&self, requested: u64) -> u64 {
+        requested
+    }
+}
+
+impl BoardModel for HeatGrid {
+    fn board_configs(&self, split: &Split, steps: u64, peers: &[String], gen: u64, floats: Floats) -> Result<Vec<BoardConfig>, BoardError> {
+        board_configs(self, split, steps, peers, gen, floats)
+    }
+}
+
+impl BoardModel for WaveGrid {
+    fn board_configs(&self, split: &Split, steps: u64, peers: &[String], gen: u64, floats: Floats) -> Result<Vec<BoardConfig>, BoardError> {
+        wave_board_configs(self, split, steps, peers, gen, floats)
+    }
+}
+
+impl BoardModel for MlpNet {
+    fn board_configs(&self, split: &Split, _steps: u64, peers: &[String], gen: u64, floats: Floats) -> Result<Vec<BoardConfig>, BoardError> {
+        mlp_board_configs(self, split, peers, gen, floats)
+    }
+    fn steps(&self, _requested: u64) -> u64 {
+        (self.widths.len() - 1) as u64
+    }
+}
