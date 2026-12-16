@@ -1,0 +1,12 @@
+ring of 60 masses, a chord at every 6th, 3 devices (speeds 1, 1, 4), 400 steps, broken model
+  candidate equal arcs: 2.720 ms per step, 128 bytes between devices
+  candidate greedy regions: 2.523 ms per step, 96 bytes between devices
+chosen split: greedy regions
+vertices per device: [9, 10, 41]
+cost model, per step: 2.523 ms, 96 bytes between devices, 7.752e-5 J
+  device 0: compute 0.108 ms, receive 2.240 ms, sends 24 B, receives 24 B
+  device 1: compute 0.120 ms, receive 2.320 ms, sends 32 B, receives 32 B
+  device 2: compute 0.123 ms, receive 2.400 ms, sends 40 B, receives 40 B
+bytes sent match the cost model: yes
+first difference: after step 8, vertex 0 on device 2 (split 0x3c650c17cca958e9, single 0x3c650c1b49c1af17), inputs from other devices [1]
+bit-exact with the single-device run: no

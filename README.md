@@ -297,7 +297,8 @@ Running on ESP32 boards requires ESP-IDF 5.5; see `node-esp32/` and
 `docs/2026-09-21-experiment1-runbook.md`.
 
 The English documentation is in [docs/en/](docs/en/README.md): [installation](docs/en/installation.md)
-and a [tutorial](docs/en/tutorial.md) that writes a new solver and checks it bit for bit in the simulator.
+a [tutorial](docs/en/tutorial.md) that writes a new solver and checks it bit for bit in the simulator, and a
+[guide](docs/en/split-your-own-model.md) that splits a model of your own over devices with `dyne-split`, on a PC.
 
 ## Applications and examples built on the core
 

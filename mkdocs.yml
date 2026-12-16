@@ -45,6 +45,7 @@ nav:
       - A real room, end to end: tutorials/real-room.md
       - The 2D wave equation: tutorials/wave-equation.md
       - Write your own solver: guide/tutorial.md
+      - Split your own model with dyne-split: guide/split-your-own-model.md
   - Hardware:
       - Overview: hardware.md
       - Hardware guide: guide/hardware.md
