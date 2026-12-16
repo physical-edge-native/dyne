@@ -304,4 +304,37 @@ mod tests {
             assert!(r.stats.lost > 0 && r.stats.reordered > 0, "{:?}", r.stats);
         }
     }
+
+    #[test]
+    fn the_network_boards_report_their_checksums_and_mlp_cores_output() {
+        use crate::board::{mlp_board_configs, MlpNet};
+        use crate::build::{mlp_offsets, mlp_rows};
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor");
+        let (Ok(wasm), Ok(model)) = (
+            std::fs::read(format!("{dir}/target-mlp/wasm32-unknown-unknown/release/split_actor.wasm")),
+            std::fs::read(format!("{dir}/models/test-67-48-48-8.dynm")),
+        ) else {
+            std::eprintln!("split-actor's mlp build not built: skipped (CI step 57 runs the example instead)");
+            return;
+        };
+        let x: Vec<f64> = (0..67).map(|i| (i as f64 * 0.13).sin()).collect();
+        let net = MlpNet::new(&model, x.clone()).unwrap();
+        let widths = net.widths.clone();
+        let mut m = std::boxed::Box::new(mlp_core::new_mlp());
+        m.load_buf_mut()[..model.len()].copy_from_slice(&model);
+        assert_eq!(m.model_load(model.len()), mlp_core::LOAD_OK);
+        let mut want = vec![0.0; 8];
+        m.eval_point(&x, &mut want);
+        let off = mlp_offsets(&widths);
+        for split in [mlp_rows(&widths, 3, 0), mlp_rows(&widths, 4, 1)] {
+            let nb = split.device.iter().max().unwrap() + 1;
+            let peers: Vec<String> = (0..nb).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+            let configs = mlp_board_configs(&net, &split, &peers, 1, crate::board::Floats::Exact).unwrap();
+            let r = run_boards(&wasm, &configs, 3, &NetOptions::new(0.3, 1000, 2000)).unwrap();
+            assert!(r.all_expected, "{:?}", r.crc32);
+            let field = r.field(&configs, net.problem().len());
+            let got: Vec<u64> = field[off[3]..off[4]].iter().map(|y| y.to_bits()).collect();
+            assert_eq!(got, want.iter().map(|y| y.to_bits()).collect::<Vec<_>>());
+        }
+    }
 }

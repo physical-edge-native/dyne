@@ -12,3 +12,11 @@ simulated boards (split-actor.wasm), network loss 0.2, latency 2 ms, jitter up t
   network: 480 messages delivered, 125 attempts lost and sent again, 80 arrived out of order, last step done at 1122.9 ms
 every board reports its expected checksum: yes
 the boards' field equals the PC run bit for bit: yes
+
+network [67, 48, 48, 8] (split-actor's mlp build), 3 boards
+on the PC: chosen split rows over 2 boards, bit-exact with one device: yes
+  board 0: 119 neurons and inputs, reports 0x74286ead, expected 0x74286ead: match
+  board 1: 52 neurons and inputs, reports 0x26dae0ba, expected 0x26dae0ba: match
+  network: 6 messages delivered, 3 attempts lost and sent again, 1 arrived out of order
+every board reports its expected checksum: yes
+the boards' output equals mlp-core's unsplit inference bit for bit: yes

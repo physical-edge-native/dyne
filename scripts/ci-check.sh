@@ -269,7 +269,8 @@
 #  57. a split chosen on the PC run on simulated boards (dyne_split::boards_sim, issue #405): the boards'
 #      configurations from dyne_split::board run as split-actor.wasm (built in step 44) over a lossy, reordering
 #      virtual network; every board reports its expected checksum and the field equals the PC run bit for bit
-#      (crates/dyne-split/examples/split_on_simulated_boards.txt).
+#      (crates/dyne-split/examples/split_on_simulated_boards.txt). The same for a 67-48-48-8 network on split-actor's
+#      mlp build (issue #407): every board's checksum as expected, and the output equals mlp-core's unsplit inference.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1547,8 +1548,10 @@ SS=crates/dyne-split/examples/split_on_simulated_boards.txt
 SS_GOT=$(cargo run -q -p dyne-split --example split_on_simulated_boards 2>&1 | tr -d '\r' || true)
 if [ "$SS_GOT" = "$(tr -d '\r' < "$SS")" ] \
    && printf '%s\n' "$SS_GOT" | grep -q '^every board reports its expected checksum: yes$' \
-   && printf '%s\n' "$SS_GOT" | grep -q '^the boards. field equals the PC run bit for bit: yes$'; then
-  echo "simulated-boards PASS (output equals $SS; every board's checksum as expected over a lossy network; bit-exact with the PC)"
+   && printf '%s\n' "$SS_GOT" | grep -q '^the boards. field equals the PC run bit for bit: yes$' \
+   && [ "$(printf '%s\n' "$SS_GOT" | grep -c '^every board reports its expected checksum: yes$')" -eq 2 ] \
+   && printf '%s\n' "$SS_GOT" | grep -q "^the boards' output equals mlp-core's unsplit inference bit for bit: yes$"; then
+  echo "simulated-boards PASS (output equals $SS; heat and a network: every board's checksum as expected over a lossy network; bit-exact with the PC and mlp-core)"
 else
   printf '%s\n' "$SS_GOT"; echo "simulated-boards FAIL (want the output in $SS; issue #405)"; fail=1
 fi
