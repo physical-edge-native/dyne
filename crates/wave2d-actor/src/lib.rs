@@ -433,7 +433,9 @@ impl Field {
                 self.p[e] = self.u[m] + self.kmur * (self.p[m] - self.u[e]);
             }
         }
-        core::mem::swap(&mut self.u, &mut self.p);
+        // issue #377: swap only the part the block uses, not the whole fixed-capacity arrays (every read is in it)
+        let used = (self.nx + 2) * (self.ny + 2);
+        self.u[..used].swap_with_slice(&mut self.p[..used]);
         self.apply_dirichlet();
         self.step += 1;
         self.got = [false; 4];

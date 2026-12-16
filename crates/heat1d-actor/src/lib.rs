@@ -286,7 +286,9 @@ pub extern "C" fn dyne_step() {
     s.u_next[0] = left;
     s.u_next[n - 1] = right;
 
-    core::mem::swap(&mut s.u, &mut s.u_next);
+    // issue #377: swap only the n points in use, not the whole fixed-capacity arrays (every read is in them)
+    let (u, u_next) = (&mut s.u, &mut s.u_next);
+    u[..n].swap_with_slice(&mut u_next[..n]);
 }
 
 #[no_mangle]

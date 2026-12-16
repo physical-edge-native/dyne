@@ -973,7 +973,9 @@ impl Grid {
                 self.phi_next[c] = v;
             }
         }
-        core::mem::swap(&mut self.phi, &mut self.phi_next);
+        // issue #377: swap only the padded block in use, not the whole fixed-capacity arrays (every read is in it)
+        let used = wp * (self.ny + 2);
+        self.phi[..used].swap_with_slice(&mut self.phi_next[..used]);
     }
 
     /// 距離の反復 (Jacobi、縮小版)。フル版と同じ式・同じ入力値で、φ を行ごとに上書きする。
