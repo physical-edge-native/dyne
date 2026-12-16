@@ -12,6 +12,8 @@ default = ["std"]
 std = ["dep:mlp-core", "dep:dyne-core", "dep:wasmi"]
 
 [dependencies]
+# the wave model's initial bump (src/board.rs WaveGrid), in pure Rust so every target computes the same bits
+libm = "0.2"
 # the configuration keys of split-actor (abi::split), for the boards' configurations (src/board.rs)
 dyne-wire = { path = "../dyne-wire" }
 # mlp-core's network, for the boards' network configurations and their expected values (src/board.rs; std only)

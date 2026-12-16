@@ -337,4 +337,25 @@ mod tests {
             assert_eq!(got, want.iter().map(|y| y.to_bits()).collect::<Vec<_>>());
         }
     }
+
+    #[test]
+    fn the_wave_boards_report_their_checksums() {
+        use crate::board::{wave_board_configs, WaveGrid};
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let wave = WaveGrid { nx: 33, ny: 27, nu2: 0.25, h: 1.0 / 32.0, gauss: [0.4, 0.5, 0.08, 1.0] };
+        let p = wave.problem();
+        for split in [rectangles([33, 27], [2, 2]), rectangles([33, 27], [1, 3])] {
+            let nd = split.device.iter().max().unwrap() + 1;
+            let peers: Vec<String> = (0..nd).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+            let configs = wave_board_configs(&wave, &split, 50, &peers, 1, Floats::Exact).unwrap();
+            let r = run_boards(&wasm, &configs, 50, &NetOptions::new(0.2, 1000, 1500)).unwrap();
+            assert!(r.all_expected, "{:?}", r.crc32);
+            let want = run(&p, &split, &wave, 50).unwrap().values;
+            let got = r.field(&configs, p.len());
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
 }

@@ -68,6 +68,61 @@ impl VertexModel for HeatGrid {
     }
 }
 
+/// The wave model of `split-actor` ([`MODEL_WAVE_GRID`], issue #411), also as a [`VertexModel`] for the expected
+/// result: the 2D wave equation on an `nx × ny` grid with fixed (zero) outer edge, leapfrog in time, a Gaussian bump
+/// at rest as the initial condition. The state of a point is `(u^n, u^{n-1})`; the same arithmetic as the actor and
+/// as dyne-native's `Wave2dPatch`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveGrid {
+    pub nx: usize,
+    pub ny: usize,
+    /// `ν² = (c·dt/h)²`
+    pub nu2: f64,
+    /// Grid spacing (the bump's coordinates are `i·h`, `j·h`).
+    pub h: f64,
+    /// The initial bump: centre `x0`, `y0`, width `sigma` and amplitude.
+    pub gauss: [f64; 4],
+}
+
+impl WaveGrid {
+    /// The problem graph: the grid with the five-point stencil.
+    pub fn problem(&self) -> Problem {
+        grid([self.nx, self.ny], Stencil::Axis, Vertex { ops: 10.0, memory: 24, out_bytes: 8, raw_owner: None })
+    }
+
+    fn edge(&self, v: usize) -> bool {
+        let (i, j) = (v % self.nx, v / self.nx);
+        i == 0 || j == 0 || i == self.nx - 1 || j == self.ny - 1
+    }
+}
+
+impl VertexModel for WaveGrid {
+    type State = (f64, f64);
+    fn init(&self, v: usize) -> (f64, f64) {
+        if self.edge(v) {
+            return (0.0, 0.0);
+        }
+        let (i, j) = (v % self.nx, v / self.nx);
+        let (x, y) = ((i as f64) * self.h, (j as f64) * self.h);
+        let [x0, y0, sigma, amp] = self.gauss;
+        let (dx, dy) = (x - x0, y - y0);
+        (amp * libm::exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma)), 0.0)
+    }
+    fn value(&self, _v: usize, s: &(f64, f64)) -> f64 {
+        s.0
+    }
+    fn update(&self, v: usize, step: u64, own: &(f64, f64), input: &dyn Fn(usize) -> f64) -> (f64, f64) {
+        if self.edge(v) {
+            return (0.0, own.0);
+        }
+        let nx = self.nx;
+        let u = own.0;
+        let lap = (input(v - 1) - 2.0 * u + input(v + 1)) + (input(v - nx) - 2.0 * u + input(v + nx));
+        let new = if step == 0 { u + (0.5 * self.nu2) * lap } else { 2.0 * u - own.1 + self.nu2 * lap };
+        (new, u)
+    }
+}
+
 /// How floating-point values travel in a configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Floats {
@@ -190,6 +245,32 @@ pub fn board_configs(
     let p = heat.problem();
     let values = run(&p, split, heat, steps).expect("the plan runs").values;
     configs(&p, split, steps, &values, &|_, _| pairs(&vec_cfg(heat), floats), peers, gen)
+}
+
+/// Each board's configuration for running `wave` split by `split` for `steps` steps (as [`board_configs`] for heat;
+/// issue #411).
+pub fn wave_board_configs(
+    wave: &WaveGrid,
+    split: &Split,
+    steps: u64,
+    peers: &[String],
+    gen: u64,
+    floats: Floats,
+) -> Result<Vec<BoardConfig>, BoardError> {
+    let p = wave.problem();
+    let values = run(&p, split, wave, steps).expect("the plan runs").values;
+    let vals = Vec::from([
+        (CFG_MODEL, Val::Int(MODEL_WAVE_GRID as u64)),
+        (CFG_NX, Val::Int(wave.nx as u64)),
+        (CFG_NY, Val::Int(wave.ny as u64)),
+        (CFG_NU2, Val::Float(wave.nu2)),
+        (CFG_H, Val::Float(wave.h)),
+        (CFG_GAUSS_X0, Val::Float(wave.gauss[0])),
+        (CFG_GAUSS_Y0, Val::Float(wave.gauss[1])),
+        (CFG_GAUSS_SIGMA, Val::Float(wave.gauss[2])),
+        (CFG_GAUSS_AMP, Val::Float(wave.gauss[3])),
+    ]);
+    configs(&p, split, steps, &values, &|_, _| pairs(&vals, floats), peers, gen)
 }
 
 /// The shared part: links, plan lists, faces, the JSON and the firmware's limits, for any model. `model_cfg(d, own)`

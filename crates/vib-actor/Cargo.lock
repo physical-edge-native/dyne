@@ -50,6 +50,7 @@ name = "dyne-split"
 version = "0.2.0"
 dependencies = [
  "dyne-wire",
+ "libm",
 ]
 
 [[package]]
