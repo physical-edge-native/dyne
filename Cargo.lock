@@ -89,6 +89,7 @@ dependencies = [
  "dyne-wire",
  "libm",
  "mlp-core",
+ "wasmi",
 ]
 
 [[package]]
