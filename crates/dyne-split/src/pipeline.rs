@@ -8,7 +8,18 @@
 //!    stop if it breaks one, unless [`Options::allow_violations`] is set;
 //! 3. **run it**, one thread per device exchanging only messages ([`crate::threads::run_threads`]);
 //! 4. **run the single-device reference** ([`crate::exec::run_single`]) and compare the two results bit for bit,
-//!    and the bytes actually sent with the cost model's.
+//!    and the bytes actually sent with the cost model's;
+//! 5. if the two differ, **find the first difference** ([`Difference`], issue #382): the first step after which a
+//!    vertex's value differs, the lowest such vertex, its device, both values as bits, and which of its inputs come
+//!    from other devices.
+//!
+//! The search for the first difference replays the split and the single run with the sequential executor
+//! ([`crate::exec::run`]), bisecting on the number of steps (about 2·log2(steps) replays). For a model whose update
+//! depends only on its arguments, as [`VertexModel`] asks, the sequential executor and the threads give the same
+//! bits, so the replay finds the difference the threads produced. If the replay finds none, the model depends on
+//! something outside its arguments, for example state shared between vertices or the threads' timing. The
+//! conditions under which a split stays bit-exact, and the ways it breaks, are in
+//! `docs/2026-12-12-bit-exact-conditions.md`. A reduction over a block (condition B1) is the usual cause.
 //!
 //! The pieces stay public; this module only composes them. The costs in the [`Outcome`] come from the cost model
 //! ([`crate::evaluate`]), not from timing the threads. They are only as good as the figures you give for the
@@ -50,7 +61,7 @@
 use core::fmt;
 use std::vec::Vec;
 
-use crate::exec::{run_single, ExecError, Run, VertexModel};
+use crate::exec::{run, run_single, ExecError, Run, VertexModel};
 use crate::partition::{greedy, GreedyOptions};
 use crate::threads::run_threads;
 use crate::{check, evaluate, Devices, Problem, Report, Split, Violation};
@@ -102,6 +113,64 @@ pub struct Outcome {
     pub bit_exact: bool,
     /// The bytes sent between devices in every step equal the cost model's bytes per step.
     pub traffic_matches_model: bool,
+    /// When the runs differ: where they first differ ([`Difference`]). `None` when they agree, and also when they
+    /// differ but a sequential replay does not reproduce it (the model then depends on more than its arguments).
+    pub first_difference: Option<Difference>,
+}
+
+/// Where a split run and the single-device run first differ (issue #382).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Difference {
+    /// Values first differ after this many steps (1 = after the first step).
+    pub after_steps: u64,
+    /// The lowest-numbered vertex whose value differs then.
+    pub vertex: usize,
+    /// The device that holds it in the split.
+    pub device: usize,
+    /// Its value in the split run, as bits (`f64::to_bits`).
+    pub split_bits: u64,
+    /// Its value in the single-device run, as bits.
+    pub single_bits: u64,
+    /// Its inputs held by other devices, whose values reached it as messages.
+    pub remote_inputs: Vec<usize>,
+}
+
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// The first difference between `split` and one device over `steps` steps, by bisection on replays with the
+/// sequential executor; `None` if the replays agree after `steps` steps.
+fn first_difference<M: VertexModel>(problem: &Problem, split: &Split, model: &M, steps: u64) -> Result<Option<Difference>, ExecError> {
+    let differs = |k: u64| -> Result<Option<(Vec<f64>, Vec<f64>)>, ExecError> {
+        let (a, b) = (run(problem, split, model, k)?, run_single(problem, model, k)?);
+        Ok(if same_bits(&a.values, &b.values) { None } else { Some((a.values, b.values)) })
+    };
+    if differs(steps)?.is_none() {
+        return Ok(None);
+    }
+    // the smallest k in 1..=steps whose values differ (0 steps: both hold the initial states, which agree)
+    let (mut lo, mut hi) = (0u64, steps); // values agree after lo steps, differ after hi steps
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if differs(mid)?.is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let (a, b) = differs(hi)?.expect("differs after hi steps");
+    let vertex = (0..a.len()).find(|&v| a[v].to_bits() != b[v].to_bits()).expect("a differing vertex");
+    let device = split.device[vertex];
+    let remote_inputs = problem.inputs[vertex].iter().copied().filter(|&u| split.device[u] != device).collect();
+    Ok(Some(Difference {
+        after_steps: hi,
+        vertex,
+        device,
+        split_bits: a[vertex].to_bits(),
+        single_bits: b[vertex].to_bits(),
+        remote_inputs,
+    }))
 }
 
 /// Why [`split_and_run`] stopped.
@@ -185,7 +254,8 @@ where
     let bit_exact = split_run.values.len() == single_run.values.len()
         && split_run.values.iter().zip(&single_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
     let traffic_matches_model = split_run.bytes_per_step.iter().all(|&b| b == report.bytes);
-    Ok(Outcome { split, report, violations, split_run, single_run, bit_exact, traffic_matches_model })
+    let first_difference = if bit_exact { None } else { first_difference(problem, &split, model, steps)? };
+    Ok(Outcome { split, report, violations, split_run, single_run, bit_exact, traffic_matches_model, first_difference })
 }
 
 impl Outcome {
@@ -225,6 +295,19 @@ impl fmt::Display for Outcome {
             writeln!(f, "broken constraints (run anyway): {:?}", self.violations)?;
         }
         writeln!(f, "bytes sent match the cost model: {}", if self.traffic_matches_model { "yes" } else { "no" })?;
+        if !self.bit_exact {
+            match &self.first_difference {
+                Some(d) => writeln!(
+                    f,
+                    "first difference: after step {}, vertex {} on device {} (split {:#018x}, single {:#018x}), inputs from other devices {:?}",
+                    d.after_steps, d.vertex, d.device, d.split_bits, d.single_bits, d.remote_inputs
+                )?,
+                None => writeln!(
+                    f,
+                    "first difference: not reproduced by a sequential replay; the model depends on more than its arguments (shared state or timing)"
+                )?,
+            }
+        }
         write!(f, "bit-exact with the single-device run: {}", if self.bit_exact { "yes" } else { "no" })
     }
 }
@@ -319,6 +402,75 @@ mod tests {
         opt.allow_violations = true;
         let out = split_and_run(&p, &d, &Heat, 5, &opt).unwrap();
         assert!(out.bit_exact && !out.violations.is_empty());
+    }
+
+    /// A model that breaks the contract the way a reduction over a block does (condition B1 of the bit-exact
+    /// document): from the fourth step on, vertex 10 adds a small multiple of the sum of the values updated before
+    /// it in the same step, which it learns from state shared between vertices. On one device that is vertices
+    /// 0..10; with vertices 0..15 on device 1 and 15..30 on device 0, the sequential executor updates device 0
+    /// first, so the sum also holds 15..30 and vertex 10 (on device 1) differs after step 4.
+    struct OrderDependent {
+        running: std::sync::Mutex<(u64, f64)>, // (step, sum of the values updated so far in that step)
+    }
+    impl VertexModel for OrderDependent {
+        type State = f64;
+        fn init(&self, v: usize) -> f64 {
+            *self.running.lock().unwrap() = (u64::MAX, 0.0);
+            v as f64 * 0.1
+        }
+        fn value(&self, _v: usize, s: &f64) -> f64 {
+            *s
+        }
+        fn update(&self, v: usize, step: u64, u: &f64, _input: &dyn Fn(usize) -> f64) -> f64 {
+            let mut r = self.running.lock().unwrap();
+            if r.0 != step {
+                *r = (step, 0.0);
+            }
+            r.1 += *u;
+            if v == 10 && step >= 3 {
+                // from the fourth step on, vertex 10 adds the running sum: a "reduction" over what came before it
+                *u + 1e-3 * r.1
+            } else {
+                *u
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_difference_is_named() {
+        let p = problem();
+        let d = devices(&[1e6, 1e6], 1 << 20);
+        // device 1 holds 0..15, device 0 holds 15..30: the sequential executor updates device 0's vertices first
+        let mut device = std::vec![1usize; 15];
+        device.extend(std::vec![0usize; 15]);
+        let split = Split { device };
+        let model = OrderDependent { running: std::sync::Mutex::new((u64::MAX, 0.0)) };
+        let out = split_and_run(&p, &d, &model, 8, &Options::new(Choice::Given(split))).unwrap();
+        // the threads may or may not reproduce the order of the sequential executor; when they do not differ,
+        // there is nothing to diagnose
+        if out.bit_exact {
+            assert!(out.first_difference.is_none());
+            return;
+        }
+        if let Some(diff) = &out.first_difference {
+            assert_eq!((diff.after_steps, diff.vertex, diff.device), (4, 10, 1), "{out}");
+            assert_ne!(diff.split_bits, diff.single_bits);
+            assert!(diff.remote_inputs.is_empty(), "vertex 10's neighbours are on its own device");
+            assert!(std::format!("{out}").contains("first difference: after step 4, vertex 10 on device 1"));
+        }
+    }
+
+    #[test]
+    fn the_bisection_finds_the_first_step_and_vertex() {
+        let p = problem();
+        let mut device = std::vec![1usize; 15];
+        device.extend(std::vec![0usize; 15]);
+        let split = Split { device };
+        let model = OrderDependent { running: std::sync::Mutex::new((u64::MAX, 0.0)) };
+        let diff = first_difference(&p, &split, &model, 50).unwrap().expect("the runs differ");
+        assert_eq!((diff.after_steps, diff.vertex, diff.device), (4, 10, 1));
+        // a model that follows the contract never differs
+        assert_eq!(first_difference(&p, &split, &Heat, 50).unwrap(), None);
     }
 
     #[test]
