@@ -1334,18 +1334,22 @@ else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
 # issue #421: the table from vertex to slot must not add a 64 KiB page to the device builds (8 KiB stack): 2 pages
-# (128 KiB) for heat and waves, 4 pages (256 KiB) with the network, as before the table
+# (128 KiB) for heat and waves, 4 pages (256 KiB) with the network, as before the table. Issue #429: the bytes the
+# stack and static data take (__heap_base) are printed too, so savings inside a page show
 if [ -n "$PY" ]; then
-  sa_pages=""
+  sa_pages=""; sa_used=""
   for f in "" "--features mlp"; do
-    (cd crates/split-actor && RUSTFLAGS="-C link-arg=-zstack-size=8192" cargo build --release --quiet \
-       --target wasm32-unknown-unknown $f --target-dir ../../target/split-actor-small) \
-      && sa_pages="$sa_pages $("$PY" scripts/wasm_memory_pages.py target/split-actor-small/wasm32-unknown-unknown/release/split_actor.wasm)"
+    SAW=target/split-actor-small/wasm32-unknown-unknown/release/split_actor.wasm
+    (cd crates/split-actor && RUSTFLAGS="-C link-arg=-zstack-size=8192 -C link-arg=--export=__heap_base" cargo build \
+       --release --quiet --target wasm32-unknown-unknown $f --target-dir ../../target/split-actor-small) \
+      && sa_pages="$sa_pages $("$PY" scripts/wasm_memory_pages.py "$SAW")" \
+      && sa_used="$sa_used $(( $("$PY" scripts/wasm_memory_pages.py --used "$SAW" | tr -d '\r') / 1024 ))"
   done
+  set -- $sa_used
   if [ "$sa_pages" = " 2 4" ]; then
-    echo "split-actor-mem  PASS (device builds with an 8 KiB stack: 2 pages, 4 pages with the network)"
+    echo "split-actor-mem  PASS (device builds with an 8 KiB stack: 2 pages ($1 KiB used), 4 pages with the network ($2 KiB used))"
   else
-    echo "split-actor-mem  FAIL (pages:$sa_pages, want 2 and 4; issue #421)"; fail=1
+    echo "split-actor-mem  FAIL (pages:$sa_pages, used KiB:$sa_used, want 2 and 4 pages; issues #421, #429)"; fail=1
   fi
 else
   echo "split-actor-mem  SKIP (no Python)"
