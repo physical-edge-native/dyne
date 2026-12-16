@@ -31,6 +31,7 @@ use dyne_core::net::VirtNet;
 use dyne_wire::abi::field2d::{BC_INTERFACE, INBOX_OK, STEP_OK};
 
 use crate::board::{crc32, BoardConfig};
+use crate::exec::Schedule;
 use crate::netrun::{NetOptions, NetStats};
 
 /// The result of [`run_boards`].
@@ -148,9 +149,45 @@ impl Queue {
     }
 }
 
+/// One board: a fresh instance of the module, configured with `c` and initialised as the firmware does.
+fn make_board(engine: &wasmi::Engine, module: &wasmi::Module, c: &BoardConfig, b: usize) -> Result<Board, BoardsError> {
+    let mut store = wasmi::Store::new(engine, ());
+    let linker: wasmi::Linker<()> = wasmi::Linker::new(engine);
+    let inst = linker
+        .instantiate(&mut store, module)
+        .and_then(|p| p.start(&mut store))
+        .map_err(|e| BoardsError::Module(format!("{e}")))?;
+    let mem = inst.get_memory(&store, "memory").ok_or_else(|| BoardsError::Module("no memory export".into()))?;
+    let mut board = Board { store, mem, inst, buf: 0 };
+    for &(k, v) in &c.cfg {
+        board.call::<(u32, f64), ()>("dyne_cfg", (k, v))?;
+    }
+    for (face, &(id, _)) in c.links.iter().enumerate() {
+        board.call::<(u32, u32, u64), ()>("dyne_set_face", (face as u32, BC_INTERFACE, id as u64))?;
+    }
+    // the firmware passes a 1x1 block: the plan in the configuration sets the real size
+    let code: i32 = board.call("dyne_init2d", (1u32, 1u32, 0u32, 0u32, 1.0f64, 1.0f64, 1.0f64))?;
+    if code != 0 {
+        return Err(BoardsError::Init { board: b, code });
+    }
+    board.buf = board.call("dyne_msg_buf", ())?;
+    Ok(board)
+}
+
 /// Runs every board of `configs` for `steps` steps as an instance of `wasm` (split-actor), their messages going
 /// through a virtual network built from `net`. See the module documentation.
 pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOptions) -> Result<BoardsRun, BoardsError> {
+    run_boards_schedule(wasm, configs, steps, net, &Schedule::default())
+}
+
+/// [`run_boards`] with boards leaving and rejoining by `schedule` (issue #417), the rule of
+/// [`crate::exec::run_schedule`]: a board that leaves at step L computes no step from L on and sends nothing tagged
+/// L or later, and its neighbours step without its messages for exactly those steps (`split-actor` then uses the
+/// last values it received). A board that rejoins at step R is a fresh instance of the module, configured and
+/// initialised again, with `dyne_set_step(R)`; messages for the steps it missed are dropped. A board that leaves for
+/// good reports the values it had when it left. The configurations' `expected_crc32` must be those of the scheduled
+/// run (see [`crate::board::expected_from`]).
+pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOptions, schedule: &Schedule) -> Result<BoardsRun, BoardsError> {
     let engine = wasmi::Engine::default();
     let module = wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?;
     let nb = configs.len();
@@ -158,29 +195,13 @@ pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOpt
     // link id -> the boards at its two ends
     let mut ends: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (b, c) in configs.iter().enumerate() {
-        let mut store = wasmi::Store::new(&engine, ());
-        let linker: wasmi::Linker<()> = wasmi::Linker::new(&engine);
-        let inst = linker
-            .instantiate(&mut store, &module)
-            .and_then(|p| p.start(&mut store))
-            .map_err(|e| BoardsError::Module(format!("{e}")))?;
-        let mem = inst.get_memory(&store, "memory").ok_or_else(|| BoardsError::Module("no memory export".into()))?;
-        let mut board = Board { store, mem, inst, buf: 0 };
-        for &(k, v) in &c.cfg {
-            board.call::<(u32, f64), ()>("dyne_cfg", (k, v))?;
-        }
-        for (face, &(id, _)) in c.links.iter().enumerate() {
-            board.call::<(u32, u32, u64), ()>("dyne_set_face", (face as u32, BC_INTERFACE, id as u64))?;
+        for &(id, _) in &c.links {
             ends.entry(id).or_default().push(b);
         }
-        // the firmware passes a 1x1 block: the plan in the configuration sets the real size
-        let code: i32 = board.call("dyne_init2d", (1u32, 1u32, 0u32, 0u32, 1.0f64, 1.0f64, 1.0f64))?;
-        if code != 0 {
-            return Err(BoardsError::Init { board: b, code });
-        }
-        board.buf = board.call("dyne_msg_buf", ())?;
-        boards.push(board);
+        boards.push(make_board(&engine, &module, c, b)?);
     }
+    // the steps at which a board needs a link's message: when the board at its other end is present too
+    let need = |b: usize, s: u64| configs[b].links.iter().filter(|&&(_, e)| schedule.present(e, s)).count();
 
     let mut vnet = VirtNet::new(net.loss, net.latency_us, net.jitter_us, net.partitions.clone(), net.seed);
     let mut stats = NetStats::default();
@@ -190,17 +211,34 @@ pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOpt
     let mut newest: BTreeMap<(usize, usize), u64> = BTreeMap::new();
     let mut q = Queue::default();
     for b in 0..nb {
-        let msgs = boards[b].outbox()?;
-        q.route(b, 0, msgs, &ends)?;
+        if schedule.present(b, 0) {
+            let msgs = boards[b].outbox()?;
+            q.route(b, 0, msgs, &ends)?;
+        }
     }
     // boards to try to step, at a time
     let mut pending: Vec<(usize, u64)> = (0..nb).map(|b| (b, 0)).collect();
     loop {
         for (b, t) in std::mem::take(&mut pending) {
-            // step board b as long as it holds every link's message for its current step
             while done[b] < steps {
                 let s = done[b];
-                if held.get(&(b, s)).map_or(0, Vec::len) < configs[b].links.len() {
+                if !schedule.present(b, s) {
+                    // away from step s: come back at the rejoin step as a new device, or stay away
+                    let back = schedule.absent.iter().filter(|&&(d, l, _)| d == b && l <= s).filter_map(|&(_, _, r)| r).find(|&r| r > s);
+                    let Some(r) = back else { break };
+                    let mut fresh = make_board(&engine, &module, &configs[b], b)?;
+                    let code: i32 = fresh.call("dyne_set_step", r)?;
+                    if code != 0 {
+                        return Err(BoardsError::Init { board: b, code });
+                    }
+                    boards[b] = fresh;
+                    held.retain(|&(to, st), _| to != b || st >= r);
+                    done[b] = r;
+                    let msgs = boards[b].outbox()?;
+                    q.route(b, t, msgs, &ends)?;
+                    continue;
+                }
+                if held.get(&(b, s)).map_or(0, Vec::len) < need(b, s) {
                     break;
                 }
                 for msg in held.remove(&(b, s)).unwrap_or_default() {
@@ -210,12 +248,13 @@ pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOpt
                     }
                 }
                 let code: i32 = boards[b].call("dyne_step", ())?;
-                if code != STEP_OK {
+                // a link whose other end is away is expected to be missing
+                if code != STEP_OK && need(b, s) == configs[b].links.len() {
                     return Err(BoardsError::Step { board: b, code });
                 }
                 done[b] += 1;
                 stats.finish_us = stats.finish_us.max(t);
-                if done[b] < steps {
+                if done[b] < steps && schedule.present(b, done[b]) {
                     let msgs = boards[b].outbox()?;
                     q.route(b, t, msgs, &ends)?;
                 }
@@ -239,14 +278,18 @@ pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOpt
             stats.reordered += 1;
         }
         *n = (*n).max(step);
-        held.entry((to, step)).or_default().push(msg);
-        pending.push((to, t));
+        // a message for a step at which the receiver is away is dropped
+        if schedule.present(to, step) {
+            held.entry((to, step)).or_default().push(msg);
+            pending.push((to, t));
+        }
     }
 
     let mut values = Vec::with_capacity(nb);
     let mut crcs = Vec::with_capacity(nb);
     for (b, board) in boards.iter_mut().enumerate() {
-        if done[b] != steps {
+        let finished = done[b] == steps || !schedule.present(b, done[b]);
+        if !finished {
             return Err(BoardsError::Step { board: b, code: -1 });
         }
         let n: u32 = board.call("dyne_len", ())?;
@@ -382,5 +425,41 @@ mod tests {
         assert!(on.boards.all_expected && on.outcome.bit_exact && on.configs.len() == 4);
         // a build that is not WebAssembly is refused, not run
         assert!(matches!(split_and_run_on_boards(&p, &d, &heat, 30, &opts, b"not wasm"), Err(BoardsStop::Run(_))));
+    }
+
+    #[test]
+    fn boards_that_leave_and_rejoin_equal_the_schedules_reference() {
+        use crate::board::{expected_from, wave_board_configs, WaveGrid};
+        use crate::exec::{run_schedule, Schedule};
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 30, ny: 24, r: 0.2, hot: [10, 18, 8, 14], t_hot: 100.0, t_cold: 20.0 };
+        let wave = WaveGrid { nx: 30, ny: 24, nu2: 0.25, h: 1.0 / 29.0, gauss: [0.4, 0.5, 0.1, 1.0] };
+        let split = rectangles([30, 24], [2, 2]);
+        let peers: Vec<String> = (0..4).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        // device 1 away for steps 20..35, device 3 leaves at 50 for good; device 0 away from step 0 to 5
+        let schedule = Schedule { absent: std::vec![(1, 20, Some(35)), (3, 50, None), (0, 0, Some(5))] };
+        let net = NetOptions::new(0.2, 1000, 2000);
+        // heat
+        let p = heat.problem();
+        assert_eq!(run_schedule(&p, &split, &heat, 60, &Schedule::default()).unwrap(), run(&p, &split, &heat, 60).unwrap());
+        let want = run_schedule(&p, &split, &heat, 60, &schedule).unwrap().values;
+        assert_ne!(want, run(&p, &split, &heat, 60).unwrap().values, "the absences change the result");
+        let configs = expected_from(&board_configs(&heat, &split, 60, &peers, 1, Floats::Exact).unwrap(), &want);
+        let r = run_boards_schedule(&wasm, &configs, 60, &net, &schedule).unwrap();
+        assert!(r.all_expected, "heat: {:?}", r.crc32);
+        assert!(r.field(&configs, p.len()).iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        // waves
+        let p = wave.problem();
+        let want = run_schedule(&p, &split, &wave, 60, &schedule).unwrap().values;
+        let configs = expected_from(&wave_board_configs(&wave, &split, 60, &peers, 1, Floats::Exact).unwrap(), &want);
+        let r = run_boards_schedule(&wasm, &configs, 60, &net, &schedule).unwrap();
+        assert!(r.all_expected, "wave: {:?}", r.crc32);
+        assert!(r.field(&configs, p.len()).iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        // a rejoin not after its leave is refused
+        let bad = Schedule { absent: std::vec![(1, 20, Some(20))] };
+        assert_eq!(run_schedule(&p, &split, &wave, 60, &bad), Err(crate::exec::ExecError::Malformed));
     }
 }

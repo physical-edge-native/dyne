@@ -133,6 +133,114 @@ pub fn run<M: VertexModel>(problem: &Problem, split: &Split, model: &M, steps: u
     Ok(Run { values, bytes_per_step })
 }
 
+/// Devices that leave a run and may come back (issue #417): `(device, leave, rejoin)`. The device computes no step
+/// from `leave` on and sends nothing tagged `leave` or later; with `Some(rejoin)` it comes back at step `rejoin` as a
+/// new device, with its vertices' initial states, and exchanges values again from that step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Schedule {
+    pub absent: Vec<(usize, u64, Option<u64>)>,
+}
+
+impl Schedule {
+    /// Whether `device` computes and sends at `step`.
+    pub fn present(&self, device: usize, step: u64) -> bool {
+        self.absent.iter().all(|&(d, l, r)| d != device || step < l || r.is_some_and(|r| step >= r))
+    }
+
+    /// Whether `device` comes back as a new device at `step`.
+    pub fn rejoins(&self, device: usize, step: u64) -> bool {
+        self.absent.iter().any(|&(d, _, r)| d == device && r == Some(step))
+    }
+}
+
+/// [`run`] with devices leaving and rejoining by `schedule` (issue #417): the reference for a split whose devices
+/// do so, the rule of the boards' solver (`split-actor`). Each device keeps the last value it received of every
+/// vertex it reads from another device, starting at 0.0 before any arrives. A device that is away sends nothing, so
+/// its neighbours go on with the values it sent last; one that rejoins starts again from the initial states, with a
+/// new memory of received values (all 0.0 until its neighbours' next values arrive). Without absences this is
+/// [`run`]. A rejoin not after its leave is [`ExecError::Malformed`].
+pub fn run_schedule<M: VertexModel>(problem: &Problem, split: &Split, model: &M, steps: u64, schedule: &Schedule) -> Result<Run, ExecError> {
+    let n = problem.len();
+    if split.device.len() != n || schedule.absent.iter().any(|&(_, l, r)| r.is_some_and(|r| r <= l)) {
+        return Err(ExecError::Malformed);
+    }
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    let mut mine: Vec<Vec<usize>> = vec![Vec::new(); nd];
+    for (v, &d) in split.device.iter().enumerate() {
+        mine[d].push(v);
+    }
+    let mut sends: Vec<(usize, usize)> = Vec::new();
+    for (to, ins) in problem.inputs.iter().enumerate() {
+        for &from in ins {
+            if split.device[from] != split.device[to] {
+                sends.push((from, split.device[to]));
+            }
+        }
+    }
+    sends.sort_unstable();
+    sends.dedup();
+    let bytes: u64 = sends.iter().map(|&(v, _)| problem.vertices[v].out_bytes).sum();
+    let mut state: Vec<BTreeMap<usize, M::State>> =
+        mine.iter().map(|vs| vs.iter().map(|&v| (v, model.init(v))).collect()).collect();
+    // what each device last received of each vertex it reads
+    let mut ghost: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nd];
+    let mut bytes_per_step = Vec::with_capacity(steps as usize);
+    for step in 0..steps {
+        for d in 0..nd {
+            if schedule.rejoins(d, step) {
+                state[d] = mine[d].iter().map(|&v| (v, model.init(v))).collect();
+                ghost[d] = BTreeMap::new();
+            }
+        }
+        // 1. exchange: only devices present at this step send, only devices present at this step receive
+        for &(v, to) in &sends {
+            let from = split.device[v];
+            if schedule.present(from, step) && schedule.present(to, step) {
+                ghost[to].insert(v, model.value(v, &state[from][&v]));
+            }
+        }
+        bytes_per_step.push(bytes);
+        // 2. present devices update from their own states and what they last received
+        let mut err: Option<ExecError> = None;
+        for d in 0..nd {
+            if !schedule.present(d, step) {
+                continue;
+            }
+            let (own, mail) = (&state[d], &ghost[d]);
+            let mut out = BTreeMap::new();
+            for &v in &mine[d] {
+                let ins = &problem.inputs[v];
+                let bad = core::cell::Cell::new(None);
+                let input = |u: usize| -> f64 {
+                    if !ins.contains(&u) {
+                        bad.set(Some(u));
+                        return f64::NAN;
+                    }
+                    match own.get(&u) {
+                        Some(s) => model.value(u, s),
+                        None => mail.get(&u).copied().unwrap_or(0.0),
+                    }
+                };
+                out.insert(v, model.update(v, step, &own[&v], &input));
+                if let Some(u) = bad.get() {
+                    err.get_or_insert(ExecError::NotAnInput { vertex: v, input: u });
+                }
+            }
+            state[d] = out;
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    let mut values = vec![0.0; n];
+    for dev in &state {
+        for (&v, s) in dev {
+            values[v] = model.value(v, s);
+        }
+    }
+    Ok(Run { values, bytes_per_step })
+}
+
 /// [`run`] with every vertex on one device: the reference for the bit-exact check.
 pub fn run_single<M: VertexModel>(problem: &Problem, model: &M, steps: u64) -> Result<Run, ExecError> {
     run(problem, &Split { device: vec![0; problem.len()] }, model, steps)

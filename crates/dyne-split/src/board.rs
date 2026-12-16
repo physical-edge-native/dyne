@@ -510,3 +510,15 @@ impl BoardModel for MlpNet {
         (self.widths.len() - 1) as u64
     }
 }
+
+/// The configurations with their expected checksums taken from `values`, every vertex's value at the end of a run
+/// (issue #417): for a run with devices leaving and rejoining, `values` come from [`crate::exec::run_schedule`].
+pub fn expected_from(configs: &[BoardConfig], values: &[f64]) -> Vec<BoardConfig> {
+    configs
+        .iter()
+        .map(|c| {
+            let mine: Vec<f64> = c.own.iter().map(|&v| values[v]).collect();
+            BoardConfig { expected_crc32: crc32(&mine), ..c.clone() }
+        })
+        .collect()
+}

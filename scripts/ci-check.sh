@@ -274,6 +274,8 @@
 #      (crates/dyne-split/examples/split_on_simulated_boards.txt). The same for a 67-48-48-8 network on split-actor's
 #      mlp build (issue #407): every board's checksum as expected, and the output equals mlp-core's unsplit inference.
 #      And the whole path in one call, split_and_run_on_boards, for the wave model (issue #413).
+#      dyne-split's boards_sim tests run here with the .wasm builds, none skipped, including devices that leave and
+#      rejoin against the reference with the same schedule (exec::run_schedule, issue #417).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1570,6 +1572,14 @@ else
 fi
 
 echo "== [57] a split chosen on the PC, run as split-actor.wasm on simulated boards (issue #405) =="
+# the library's own tests of the simulated boards need the .wasm builds of step 44: run them here, none skipped
+# (heat, waves and the network; leave and rejoin against run_schedule, issue #417)
+if BT=$(cargo test -q -p dyne-split --lib boards_sim 2>&1) && printf '%s\n' "$BT" | grep -q 'test result: ok' \
+   && ! printf '%s\n' "$BT" | grep -q 'not built: skipped'; then
+  echo "boards-sim-tests PASS ($(printf '%s\n' "$BT" | grep -o '[0-9]* passed' | head -1); none skipped: heat, waves, network, one call, leave and rejoin)"
+else
+  printf '%s\n' "$BT"; echo "boards-sim-tests FAIL (issue #417)"; fail=1
+fi
 SS=crates/dyne-split/examples/split_on_simulated_boards.txt
 SS_GOT=$(cargo run -q -p dyne-split --example split_on_simulated_boards 2>&1 | tr -d '\r' || true)
 if [ "$SS_GOT" = "$(tr -d '\r' < "$SS")" ] \
