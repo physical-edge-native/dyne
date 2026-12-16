@@ -203,6 +203,34 @@ pub enum Violation {
     NoLink { a: usize, b: usize },
 }
 
+impl core::fmt::Display for Violation {
+    /// A readable reason (issue #399), for example "device 0 needs 412.0 KiB of memory and has 200.0 KiB".
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Violation::Malformed => write!(f, "the split does not give every vertex a valid device"),
+            Violation::Memory { device, need, have } => write!(
+                f,
+                "device {device} needs {:.1} KiB of memory and has {:.1} KiB",
+                need as f64 / 1024.0,
+                have as f64 / 1024.0
+            ),
+            Violation::Deadline { step_s, deadline_s } => {
+                write!(f, "a step takes {:.3} ms, longer than the deadline of {:.3} ms", step_s * 1e3, deadline_s * 1e3)
+            }
+            Violation::Power { device, watts, budget_w } => {
+                write!(f, "device {device} spends {watts:.3} W on average, above its budget of {budget_w:.3} W")
+            }
+            Violation::RawPlacement { vertex, owner, device } => {
+                write!(f, "vertex {vertex} holds raw data of owner {owner} but is on device {device}, outside that owner")
+            }
+            Violation::RawSent { vertex, owner, device } => {
+                write!(f, "raw data of owner {owner} (vertex {vertex}) would be sent to device {device}, outside that owner")
+            }
+            Violation::NoLink { a, b } => write!(f, "devices {a} and {b} must exchange values but have no link"),
+        }
+    }
+}
+
 /// For each vertex, the distinct devices other than its own that need its value: `(vertex, device)` pairs in
 /// increasing order of vertex, then device.
 fn sends(problem: &Problem, split: &Split) -> Vec<(usize, usize)> {

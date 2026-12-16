@@ -1,0 +1,18 @@
+grid 64x48 (48 KiB of field), 3 small devices with 10 KiB each, 1 larger with 40 KiB and 4x the speed
+  candidate 0: all on the larger device
+  candidate 1: equal rectangles 2x2
+  candidate 2: equal strips
+  candidate 3: strips sized to speed
+  candidate 4: greedy regions
+chosen: candidate 4, greedy regions
+candidate 0 rejected: device 3 needs 48.0 KiB of memory and has 40.0 KiB
+candidate 1 rejected: device 0 needs 12.0 KiB of memory and has 10.0 KiB; device 1 needs 12.0 KiB of memory and has 10.0 KiB; device 2 needs 12.0 KiB of memory and has 10.0 KiB
+candidate 2 rejected: device 0 needs 12.0 KiB of memory and has 10.0 KiB; device 1 needs 12.0 KiB of memory and has 10.0 KiB; device 2 needs 12.0 KiB of memory and has 10.0 KiB
+vertices per device: [439, 439, 439, 1755]
+cost model, per step: 5.438 ms, 3072 bytes between devices, 2.627e-3 J
+  device 0: compute 2.414 ms, receive 1.512 ms, sends 512 B, receives 512 B
+  device 1: compute 2.414 ms, receive 3.024 ms, sends 1024 B, receives 1024 B
+  device 2: compute 2.414 ms, receive 3.024 ms, sends 1024 B, receives 1024 B
+  device 3: compute 2.413 ms, receive 1.512 ms, sends 512 B, receives 512 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
