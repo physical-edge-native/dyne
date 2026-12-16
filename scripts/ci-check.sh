@@ -242,6 +242,9 @@
 #      two runs give the same per-step counts, other loss and latency give the same counts, and the totals are pinned
 #      (the same on Linux, macOS and Windows). The wave solver's count on a 32x32 block is pinned too: it swaps only
 #      the block it uses, not its whole fixed-capacity arrays (issue #377).
+#  50. instructions per step of the 2D heat and wave solvers for dyne-split (issue #379): dyne-sim2d gives every count in
+#      crates/dyne-split/data/instructions.txt, from which dyne_split::instructions is fitted (wasmi fuel: instructions,
+#      not time or energy).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1386,6 +1389,24 @@ if [ "$WF" = "fuel (wasmi, dyne_step): split 2086720 (per node [2086720]) | sing
   echo "perf-fuel-wave   PASS (32x32, 20 steps: 2086720 instructions; no whole-array swap)"
 else
   echo "$WF"; echo "perf-fuel-wave   FAIL (want 2086720 instructions; issue #377)"; fail=1
+fi
+
+echo "== [50] instructions per step of the heat and wave solvers, for dyne-split (issue #379) =="
+IDATA=crates/dyne-split/data/instructions.txt; ibad=0; irows=0
+while read -r solver nx ny steps want; do
+  case "$solver" in ''|'#'*) continue ;; esac
+  want=${want%$'\r'}  # a checkout with CRLF line ends (Windows)
+  extra=""; [ "$solver" = heat2d ] && extra="--alpha 0.0001"
+  # shellcheck disable=SC2086
+  got=$("$SIM2" --wasm "crates/${solver}-actor/target/wasm32-unknown-unknown/release/${solver}_actor.wasm" --quiet \
+        --nx "$nx" --ny "$ny" $extra --px 1 --py 1 --steps "$steps" --perf-log "$FD/i.jsonl" | sed -n 's/.*| single //p' | tr -d '\r')
+  irows=$((irows + 1))
+  if [ "$got" != "$want" ]; then echo "  $solver ${nx}x${ny}: got '$got', want $want"; ibad=1; fi
+done < "$IDATA"
+if [ "$ibad" -eq 0 ] && [ "$irows" -ge 12 ]; then
+  echo "instructions     PASS ($irows block shapes give the counts in $IDATA)"
+else
+  echo "instructions     FAIL (a solver's instruction count changed: re-measure $IDATA and refit dyne_split::instructions; issue #379)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
