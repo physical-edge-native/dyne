@@ -43,8 +43,13 @@ use dyne_wire::abi::field2d::*;
 
 pub use dyne_wire::abi::split::*;
 
-/// Most vertices one device runs.
+/// Most vertices one device runs: 2048 for heat and waves, 256 in the build with the network (issue #437: its
+/// network has 171 vertices in all; the smaller arrays bring the device build to 2 pages of linear memory).
+#[cfg(not(feature = "mlp"))]
 pub const OWN_MAX: usize = 2048;
+/// See above: the build with the network.
+#[cfg(feature = "mlp")]
+pub const OWN_MAX: usize = 256;
 /// Most vertices sent or received over one link: what `node-esp32` carries in one datagram (`MAX_LINK_VALUES` in
 /// `dyne_split::board`; 170 × 8 bytes of values fit in 1436 bytes). Issue #429: was 512, 32 KiB more per build.
 pub const LINK_MAX: usize = 170;

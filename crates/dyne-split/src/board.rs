@@ -14,8 +14,8 @@
 //! device (split-actor's `OWN_MAX`, issue #423).
 //!
 //! **Memory on a board** (issue #423). `split-actor` holds its whole state in fixed arrays: a board's share of the
-//! field lives inside them, so it costs no memory beyond the solver's own linear memory ([`FIELDS_BUILD_MEMORY`],
-//! [`NETWORK_BUILD_MEMORY`]), and the share is limited by vertex count instead. [`board_memory`] turns a board's free
+//! field lives inside them, so it costs no memory beyond the solver's own linear memory ([`Build::memory`]), and the
+//! share is limited by vertex count instead ([`Build::max_own`]). [`board_memory`] turns a board's free
 //! memory into the [`crate::Device::memory`] that makes dyne-split's memory check ([`crate::check`],
 //! [`crate::Violation::Memory`]) say exactly that: a board too small for the solver holds nothing, any other holds
 //! at most [`MAX_OWN`] vertices. A plan that would not fit is then refused on the PC instead of failing on a board.
@@ -200,7 +200,7 @@ pub enum BoardError {
     ConfigTooLarge { device: usize, bytes: usize },
     /// `peers` does not give one address per device.
     Peers,
-    /// Device `device` runs `vertices` vertices (at most [`MAX_OWN`]).
+    /// Device `device` runs `vertices` vertices (at most [`MAX_OWN`], [`MAX_OWN_NETWORK`] for the network).
     TooManyVertices { device: usize, vertices: usize },
 }
 
@@ -210,24 +210,52 @@ pub const MAX_LINKS: usize = 4;
 pub const MAX_LINK_VALUES: usize = 170;
 /// Most bytes of a configuration: one MQTT message of `node-esp32`.
 pub const MAX_CONFIG_BYTES: usize = 4096;
-/// Most vertices one board runs: `split-actor`'s `OWN_MAX` (its fixed arrays are this long).
+/// Most vertices one board runs in `split-actor`'s build for heat and waves: its `OWN_MAX` (its fixed arrays are
+/// this long).
 pub const MAX_OWN: usize = 2048;
+/// Most vertices one board runs in the build with the network (issue #437: its `OWN_MAX` there).
+pub const MAX_OWN_NETWORK: usize = 256;
 /// Linear memory of `split-actor`'s device build for heat and waves (8 KiB stack): 2 pages of 64 KiB. CI step 44
 /// checks the page count (issue #421). The runtime that loads it on a board needs more on top; that is not counted.
 pub const FIELDS_BUILD_MEMORY: u64 = 2 << 16;
-/// Linear memory of `split-actor`'s device build with the network (`--features mlp`, 8 KiB stack): 3 pages (4 before
-/// issue #430 read the built-in model in place).
-pub const NETWORK_BUILD_MEMORY: u64 = 3 << 16;
+/// Linear memory of `split-actor`'s device build with the network (`--features mlp`, 8 KiB stack): 2 pages (4 before
+/// issue #430 read the built-in model in place, 3 before #437 sized its arrays to the network).
+pub const NETWORK_BUILD_MEMORY: u64 = 2 << 16;
 
-/// The [`crate::Device::memory`] of a board that has `free` bytes for the solver, running a build that needs
-/// `build_memory` bytes ([`FIELDS_BUILD_MEMORY`] or [`NETWORK_BUILD_MEMORY`]), for a problem whose vertices each
-/// declare `vertex_memory` bytes: 0 if the build does not fit (any share is refused), else room for exactly
-/// [`MAX_OWN`] vertices. Issue #423.
-pub fn board_memory(free: u64, build_memory: u64, vertex_memory: u64) -> u64 {
-    if free < build_memory {
+/// The two device builds of `split-actor` (issue #437).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Build {
+    /// Heat and waves (the default build).
+    Fields,
+    /// The built-in network (`--features mlp`).
+    Network,
+}
+
+impl Build {
+    /// Its linear memory: [`FIELDS_BUILD_MEMORY`] or [`NETWORK_BUILD_MEMORY`].
+    pub fn memory(self) -> u64 {
+        match self {
+            Build::Fields => FIELDS_BUILD_MEMORY,
+            Build::Network => NETWORK_BUILD_MEMORY,
+        }
+    }
+    /// The most vertices one board runs: [`MAX_OWN`] or [`MAX_OWN_NETWORK`].
+    pub fn max_own(self) -> usize {
+        match self {
+            Build::Fields => MAX_OWN,
+            Build::Network => MAX_OWN_NETWORK,
+        }
+    }
+}
+
+/// The [`crate::Device::memory`] of a board that has `free` bytes for the solver, running `build`, for a problem
+/// whose vertices each declare `vertex_memory` bytes: 0 if the build does not fit (any share is refused), else room
+/// for exactly [`Build::max_own`] vertices. Issues #423, #437.
+pub fn board_memory(free: u64, build: Build, vertex_memory: u64) -> u64 {
+    if free < build.memory() {
         0
     } else {
-        MAX_OWN as u64 * vertex_memory
+        build.max_own() as u64 * vertex_memory
     }
 }
 
@@ -274,7 +302,7 @@ pub fn board_configs(
 ) -> Result<Vec<BoardConfig>, BoardError> {
     let p = heat.problem();
     let values = run(&p, split, heat, steps).expect("the plan runs").values;
-    configs(&p, split, steps, &values, &|_, _| pairs(&vec_cfg(heat), floats), peers, gen)
+    configs(&p, split, steps, &values, &|_, _| pairs(&vec_cfg(heat), floats), peers, gen, MAX_OWN)
 }
 
 /// Each board's configuration for running `wave` split by `split` for `steps` steps (as [`board_configs`] for heat;
@@ -300,7 +328,7 @@ pub fn wave_board_configs(
         (CFG_GAUSS_SIGMA, Val::Float(wave.gauss[2])),
         (CFG_GAUSS_AMP, Val::Float(wave.gauss[3])),
     ]);
-    configs(&p, split, steps, &values, &|_, _| pairs(&vals, floats), peers, gen)
+    configs(&p, split, steps, &values, &|_, _| pairs(&vals, floats), peers, gen, MAX_OWN)
 }
 
 /// The shared part: links, plan lists, faces, the JSON and the firmware's limits, for any model. `model_cfg(d, own)`
@@ -314,6 +342,7 @@ fn configs(
     model_cfg: &dyn Fn(usize, &[usize]) -> Vec<(u32, String)>,
     peers: &[String],
     gen: u64,
+    max_own: usize,
 ) -> Result<Vec<BoardConfig>, BoardError> {
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     if peers.len() != nd {
@@ -342,7 +371,7 @@ fn configs(
     let mut out = Vec::with_capacity(nd);
     for d in 0..nd {
         let own: Vec<usize> = (0..p.len()).filter(|&v| split.device[v] == d).collect();
-        if own.len() > MAX_OWN {
+        if own.len() > max_own {
             return Err(BoardError::TooManyVertices { device: d, vertices: own.len() });
         }
         let links: Vec<(u32, usize, Vec<usize>, Vec<usize>)> = link_id
@@ -509,7 +538,7 @@ pub fn mlp_board_configs(
         c.extend(own.iter().filter(|&&v| v < n_in).map(|&v| (CFG_INPUT + v as u32, Val::Float(net.inputs[v]))));
         pairs(&c, floats)
     };
-    configs(&p, split, steps, &values, &model_cfg, peers, gen)
+    configs(&p, split, steps, &values, &model_cfg, peers, gen, MAX_OWN_NETWORK)
 }
 
 /// A model the boards' `split-actor` can run (issue #413): its board configurations for a split, and the number of
@@ -582,16 +611,39 @@ mod tests {
         let thirds = Split { device: (0..p.len()).map(|v| (v * 3 / p.len()).min(2)).collect() };
         let one = Split { device: std::vec![0; p.len()] }; // 4096
         // the placeholder budget of split_on_small_ram: 25% of 520 KiB
-        let ok = board_memory(520 * 1024 / 4, FIELDS_BUILD_MEMORY, vm);
+        let peers = |n: usize| (0..n).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect::<Vec<_>>();
+        let ok = board_memory(520 * 1024 / 4, Build::Fields, vm);
         assert!(check(&p, &boards(2, ok), &halves, f64::INFINITY).is_empty());
         assert!(check(&p, &boards(3, ok), &thirds, f64::INFINITY).is_empty());
         assert!(matches!(check(&p, &boards(1, ok), &one, f64::INFINITY)[..], [Violation::Memory { device: 0, .. }]));
-        // the network build does not fit in that budget: every share is refused
-        let none = board_memory(520 * 1024 / 4, NETWORK_BUILD_MEMORY, vm);
+        // a board below the build's memory holds nothing: every share is refused
+        let none = board_memory(100 * 1024, Build::Fields, vm);
         assert_eq!(none, 0);
         assert_eq!(check(&p, &boards(2, none), &halves, f64::INFINITY).len(), 2);
+        // issue #437: the network build fits the placeholder budget too, for at most 256 vertices per board
+        assert_eq!(board_memory(520 * 1024 / 4, Build::Network, vm), 256 * vm);
+        // and the plan writer refuses a network board over MAX_OWN_NETWORK: a 250-20 network (270 vertices)
+        let (n_in, n_out) = (250usize, 20usize);
+        let mut m = Vec::new();
+        m.extend_from_slice(&mlp_core::MAGIC);
+        m.extend_from_slice(&mlp_core::VERSION.to_le_bytes());
+        m.extend_from_slice(&0u16.to_le_bytes());
+        for x in [n_in as u32, 1, (n_in * n_out + n_out) as u32, 0, mlp_core::OP_DENSE, n_in as u32, n_out as u32, mlp_core::ACT_NONE] {
+            m.extend_from_slice(&x.to_le_bytes());
+        }
+        for k in 0..n_in * n_out + n_out {
+            m.extend_from_slice(&((k % 7) as f64 * 0.01).to_le_bytes());
+        }
+        let net = MlpNet::new(&m, std::vec![0.0; n_in]).expect("a valid model");
+        let all = Split { device: std::vec![0; n_in + n_out] };
+        assert_eq!(
+            mlp_board_configs(&net, &all, &peers(1), 1, Floats::Exact).err(),
+            Some(BoardError::TooManyVertices { device: 0, vertices: 270 })
+        );
+        let two = Split { device: (0..n_in + n_out).map(|v| usize::from(v >= 135)).collect() };
+        let r = mlp_board_configs(&net, &two, &peers(2), 1, Floats::Exact);
+        assert!(r.is_ok(), "{:?}", r.err());
         // the plan writer refuses the same share
-        let peers = |n: usize| (0..n).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect::<Vec<_>>();
         assert!(board_configs(&heat, &halves, 1, &peers(2), 1, Floats::Exact).is_ok());
         assert_eq!(
             board_configs(&heat, &one, 1, &peers(1), 1, Floats::Exact).err(),
