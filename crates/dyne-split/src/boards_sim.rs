@@ -560,4 +560,28 @@ mod tests {
         let t = calibrate(ips * 10.0 * 1e-9, ips);
         assert!((t.ns_per_instruction - 10.0).abs() < 1e-9);
     }
+
+    /// issue #421: a device whose vertices span more than split-actor's table (SLOT_MAX = 4096) still runs, through the
+    /// binary searches: two stripes far apart on one board.
+    #[test]
+    fn a_board_wider_than_the_slot_table_still_gives_the_same_bits() {
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 100, ny: 100, r: 0.2, hot: [40, 60, 40, 60], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        // board 0: rows 0..10 and 90..100 (range 0..9999); boards 1..4: rows 10..90 in bands of 20
+        let device = (0..p.len()).map(|v| {
+            let j = v / 100;
+            if !(10..90).contains(&j) { 0 } else { 1 + (j - 10) / 20 }
+        }).collect();
+        let split = crate::Split { device };
+        let peers: Vec<String> = (0..5).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let configs = board_configs(&heat, &split, 10, &peers, 1, Floats::Exact).unwrap();
+        let r = run_boards(&wasm, &configs, 10, &NetOptions::new(0.1, 1000, 1000)).unwrap();
+        assert!(r.all_expected, "{:?}", r.crc32);
+        let want = run(&p, &split, &heat, 10).unwrap().values;
+        assert!(r.field(&configs, p.len()).iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 }
