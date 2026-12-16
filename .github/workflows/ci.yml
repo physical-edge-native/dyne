@@ -20,6 +20,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # full history for the biot export check (scripts/biot-export.sh, issue #331)
+      # issue #386: the fuel checks (ci-check steps 49 and 50) build their solvers with this pinned toolchain,
+      # because wasmi fuel depends on the compiler; installed first so that stable stays the default
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+          targets: wasm32-unknown-unknown
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -49,3 +55,4 @@ jobs:
           REQUIRE_HISTORY: "1"
           REQUIRE_ONNX: "1"
           REQUIRE_MUJOCO: "1"
+          REQUIRE_FUEL_TOOLCHAIN: "1"
