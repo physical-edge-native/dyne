@@ -21,6 +21,8 @@
 //! block (condition B1 of that document).
 //!
 //! The cost model is deliberately simple and stated in [`evaluate`]; later steps of #332 can refine it.
+//! [`instructions`] gives measured instructions per step of Dyne's 2D heat and wave solvers (counts, not time or
+//! energy) for [`Vertex::ops`].
 //! `no_std` with `alloc`, so a device can carry a plan too. The `std` feature (on by default) adds [`threads`],
 //! the executor with one thread per device; build with `--no-default-features` for a microcontroller.
 //!
@@ -38,6 +40,7 @@ use alloc::vec::Vec;
 pub mod board;
 pub mod build;
 pub mod exec;
+pub mod instructions;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod threads;

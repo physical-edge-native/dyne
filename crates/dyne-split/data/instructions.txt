@@ -1,0 +1,22 @@
+# Instructions that one dyne_step of a solver executes on one device (wasmi fuel), summed over 10 steps, for a
+# single block with Dirichlet outer faces. Issue #379. Measured with:
+#   dyne-sim2d --wasm <solver>.wasm --quiet --nx NX --ny NY --px 1 --py 1 --steps 10 --perf-log <file>   (heat2d adds --alpha 0.0001)
+# and read from the report's "single" total. scripts/ci-check.sh step 50 re-measures every row; the unit test in
+# crates/dyne-split/src/instructions.rs checks that the fitted constants reproduce them.
+# solver nx ny steps instructions
+heat2d 16 16 10 217880
+heat2d 32 32 10 700760
+heat2d 64 64 10 2482520
+heat2d 128 128 10 9310040
+heat2d 32 96 10 1975640
+heat2d 96 32 10 1901400
+heat2d 48 160 10 4638680
+heat2d 190 20 10 2418400
+wave2d 16 16 10 316480
+wave2d 32 32 10 1043360
+wave2d 64 64 10 3756640
+wave2d 128 128 10 14221280
+wave2d 32 96 10 2955040
+wave2d 96 32 10 2878880
+wave2d 48 160 10 7004960
+wave2d 190 20 10 3661640
