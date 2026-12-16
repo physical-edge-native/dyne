@@ -240,11 +240,12 @@
 #      with the same schedule (issue #373). Part of the twin, so biot's own check runs it too.
 #  49. instruction count per node and step (dyne-sim2d --perf-log, "fuel", issue #375): wasmi fuel of each dyne_step;
 #      two runs give the same per-step counts, other loss and latency give the same counts, and the totals are pinned
-#      (the same on Linux, macOS and Windows). The wave solver's count on a 32x32 block is pinned too: it swaps only
+#      (the same on Linux, macOS and Windows for one compiled .wasm; the solvers are built by the pinned rustc
+#      FUEL_TOOLCHAIN, because fuel differs between compilers, issue #386). The wave solver's count on a 32x32 block is pinned too: it swaps only
 #      the block it uses, not its whole fixed-capacity arrays (issue #377).
 #  50. instructions per step of the 2D heat and wave solvers for dyne-split (issue #379): dyne-sim2d gives every count in
 #      crates/dyne-split/data/instructions.txt, from which dyne_split::instructions is fitted (wasmi fuel: instructions,
-#      not time or energy).
+#      not time or energy), built by the same pinned rustc, which the data file names (issue #386).
 #  51. one call to split a problem, run it and check it bit for bit (dyne_split::pipeline, issue #381): the PC-only
 #      example split_heat_on_pc prints exactly crates/dyne-split/examples/split_heat_on_pc.txt, ending in a bit-exact
 #      verdict.
@@ -1371,45 +1372,83 @@ fi
 
 echo "== [49] instruction count per node and step: wasmi fuel in the perf log (issue #375) =="
 FD=target/ci-fuel; rm -rf "$FD"; mkdir -p "$FD"
-FUEL_WANT="fuel (wasmi, dyne_step): split 6246650 (per node [1626750, 1563950, 1558050, 1497900]) | single 5459300"
-f1=$("$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 50 --loss 0.1 --seed 3 --perf-log "$FD/a.jsonl" | grep '^fuel' || true)
-f2=$("$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 50 --loss 0.1 --seed 3 --perf-log "$FD/b.jsonl" | grep '^fuel' || true)
-f3=$("$SIM2" --wasm "$W2" --quiet --px 2 --py 2 --steps 50 --loss 0.3 --lat-ms 7 --seed 9 --perf-log "$FD/c.jsonl" | grep '^fuel' || true)
-steps_fuel() { grep '"k":"step"' "$1" | sed -E 's/"t0".*"fuel"/"fuel"/' | sort; }
-if [ "$f1" = "$FUEL_WANT" ] && [ "$f2" = "$FUEL_WANT" ] && [ "$f3" = "$FUEL_WANT" ] \
-   && [ "$(steps_fuel "$FD/a.jsonl")" = "$(steps_fuel "$FD/b.jsonl")" ] \
-   && [ "$(steps_fuel "$FD/a.jsonl")" = "$(steps_fuel "$FD/c.jsonl")" ] \
-   && [ "$(grep -c '"fuel":' "$FD/a.jsonl")" -eq 200 ]; then
-  echo "perf-fuel        PASS (200 step lines; repeatable, independent of loss and latency; split 6246650, single 5459300)"
-else
-  printf '%s\n%s\n%s\n' "$f1" "$f2" "$f3"; echo "perf-fuel        FAIL (want: $FUEL_WANT)"; fail=1
+# issue #386: fuel counts the instructions of the compiled .wasm, so it depends on the compiler (phot#59). The fuel
+# checks build the heat and wave solvers with one pinned toolchain into their own directory; the rest of the
+# repository keeps the default toolchain. CI installs it (.github/workflows/ci.yml) and sets REQUIRE_FUEL_TOOLCHAIN=1.
+FUEL_TOOLCHAIN=1.97.0
+FUEL_CARGO=()
+if rustup run "$FUEL_TOOLCHAIN" rustc --version >/dev/null 2>&1; then
+  FUEL_CARGO=(rustup run "$FUEL_TOOLCHAIN" cargo)
+elif rustc --version 2>/dev/null | grep -q "^rustc $FUEL_TOOLCHAIN "; then
+  FUEL_CARGO=(cargo)
 fi
-# issue #377: the wave solver swaps only the block it uses, so a 32x32 block costs about 0.1 M instructions per
-# step, not 0.9 M (the whole fixed-capacity arrays were swapped before)
-WF=$("$SIM2" --wasm crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm --quiet --nx 32 --ny 32 \
-     --px 1 --py 1 --steps 20 --perf-log "$FD/w.jsonl" | grep '^fuel' || true)
-if [ "$WF" = "fuel (wasmi, dyne_step): split 2086720 (per node [2086720]) | single 2086720" ]; then
-  echo "perf-fuel-wave   PASS (32x32, 20 steps: 2086720 instructions; no whole-array swap)"
+FUEL_OK=0
+if [ "${#FUEL_CARGO[@]}" -gt 0 ]; then
+  FUEL_OK=1
+  for c in heat2d wave2d; do
+    if ! (cd "crates/${c}-actor" && "${FUEL_CARGO[@]}" build -q --release --target wasm32-unknown-unknown \
+          --target-dir "../../target/fuel-wasm/$c"); then FUEL_OK=0; fi
+  done
+fi
+FW_HEAT=target/fuel-wasm/heat2d/wasm32-unknown-unknown/release/heat2d_actor.wasm
+FW_WAVE=target/fuel-wasm/wave2d/wasm32-unknown-unknown/release/wave2d_actor.wasm
+if [ "$FUEL_OK" -eq 0 ]; then
+  if [ "${REQUIRE_FUEL_TOOLCHAIN:-0}" = "1" ]; then
+    echo "fuel-toolchain   FAIL (rustc $FUEL_TOOLCHAIN with wasm32-unknown-unknown is required; issue #386)"; fail=1
+  else
+    echo "fuel-toolchain   SKIP (rustc $FUEL_TOOLCHAIN not installed: rustup toolchain install $FUEL_TOOLCHAIN --target wasm32-unknown-unknown; steps 49 and 50 skipped)"
+  fi
 else
-  echo "$WF"; echo "perf-fuel-wave   FAIL (want 2086720 instructions; issue #377)"; fail=1
+  FUEL_WANT="fuel (wasmi, dyne_step): split 6246650 (per node [1626750, 1563950, 1558050, 1497900]) | single 5459300"
+  f1=$("$SIM2" --wasm "$FW_HEAT" --quiet --px 2 --py 2 --steps 50 --loss 0.1 --seed 3 --perf-log "$FD/a.jsonl" | grep '^fuel (wasmi' || true)
+  f2=$("$SIM2" --wasm "$FW_HEAT" --quiet --px 2 --py 2 --steps 50 --loss 0.1 --seed 3 --perf-log "$FD/b.jsonl" | grep '^fuel (wasmi' || true)
+  f3=$("$SIM2" --wasm "$FW_HEAT" --quiet --px 2 --py 2 --steps 50 --loss 0.3 --lat-ms 7 --seed 9 --perf-log "$FD/c.jsonl" | grep '^fuel (wasmi' || true)
+  fc=$("$SIM2" --wasm "$FW_HEAT" --quiet --px 2 --py 2 --steps 1 --perf-log "$FD/d.jsonl" | grep '^fuel compiler' | tr -d '\r' || true)
+  steps_fuel() { grep '"k":"step"' "$1" | sed -E 's/"t0".*"fuel"/"fuel"/' | sort; }
+  if [ "$f1" = "$FUEL_WANT" ] && [ "$f2" = "$FUEL_WANT" ] && [ "$f3" = "$FUEL_WANT" ] \
+     && [ "$(steps_fuel "$FD/a.jsonl")" = "$(steps_fuel "$FD/b.jsonl")" ] \
+     && [ "$(steps_fuel "$FD/a.jsonl")" = "$(steps_fuel "$FD/c.jsonl")" ] \
+     && [ "$(grep -c '"fuel":' "$FD/a.jsonl")" -eq 200 ] \
+     && case "$fc" in "fuel compiler: rustc $FUEL_TOOLCHAIN "*) true ;; *) false ;; esac \
+     && head -1 "$FD/a.jsonl" | grep -q "\"wasm_rustc\":\"$FUEL_TOOLCHAIN "; then
+    echo "perf-fuel        PASS (rustc $FUEL_TOOLCHAIN; 200 step lines; repeatable, independent of loss and latency; split 6246650, single 5459300; compiler named in the report and the log)"
+  else
+    printf '%s\n%s\n%s\n%s\n' "$f1" "$f2" "$f3" "$fc"; echo "perf-fuel        FAIL (want: $FUEL_WANT, built by rustc $FUEL_TOOLCHAIN)"; fail=1
+  fi
+  # issue #377: the wave solver swaps only the block it uses, so a 32x32 block costs about 0.1 M instructions per
+  # step, not 0.9 M (the whole fixed-capacity arrays were swapped before)
+  WF=$("$SIM2" --wasm "$FW_WAVE" --quiet --nx 32 --ny 32 --px 1 --py 1 --steps 20 --perf-log "$FD/w.jsonl" \
+       | grep '^fuel (wasmi' || true)
+  if [ "$WF" = "fuel (wasmi, dyne_step): split 2086720 (per node [2086720]) | single 2086720" ]; then
+    echo "perf-fuel-wave   PASS (32x32, 20 steps: 2086720 instructions; no whole-array swap)"
+  else
+    echo "$WF"; echo "perf-fuel-wave   FAIL (want 2086720 instructions; issue #377)"; fail=1
+  fi
 fi
 
 echo "== [50] instructions per step of the heat and wave solvers, for dyne-split (issue #379) =="
-IDATA=crates/dyne-split/data/instructions.txt; ibad=0; irows=0
-while read -r solver nx ny steps want; do
-  case "$solver" in ''|'#'*) continue ;; esac
-  want=${want%$'\r'}  # a checkout with CRLF line ends (Windows)
-  extra=""; [ "$solver" = heat2d ] && extra="--alpha 0.0001"
-  # shellcheck disable=SC2086
-  got=$("$SIM2" --wasm "crates/${solver}-actor/target/wasm32-unknown-unknown/release/${solver}_actor.wasm" --quiet \
-        --nx "$nx" --ny "$ny" $extra --px 1 --py 1 --steps "$steps" --perf-log "$FD/i.jsonl" | sed -n 's/.*| single //p' | tr -d '\r')
-  irows=$((irows + 1))
-  if [ "$got" != "$want" ]; then echo "  $solver ${nx}x${ny}: got '$got', want $want"; ibad=1; fi
-done < "$IDATA"
-if [ "$ibad" -eq 0 ] && [ "$irows" -ge 12 ]; then
-  echo "instructions     PASS ($irows block shapes give the counts in $IDATA)"
+IDATA=crates/dyne-split/data/instructions.txt
+if [ "$FUEL_OK" -eq 0 ]; then
+  echo "instructions     SKIP (needs rustc $FUEL_TOOLCHAIN, see step 49)"
+elif ! grep -q "^# compiler: rustc $FUEL_TOOLCHAIN " "$IDATA"; then
+  echo "instructions     FAIL ($IDATA names another compiler than rustc $FUEL_TOOLCHAIN; re-measure; issue #386)"; fail=1
 else
-  echo "instructions     FAIL (a solver's instruction count changed: re-measure $IDATA and refit dyne_split::instructions; issue #379)"; fail=1
+  ibad=0; irows=0
+  while read -r solver nx ny steps want; do
+    case "$solver" in ''|'#'*) continue ;; esac
+    want=${want%$'\r'}  # a checkout with CRLF line ends (Windows)
+    extra=""; [ "$solver" = heat2d ] && extra="--alpha 0.0001"
+    # shellcheck disable=SC2086
+    got=$("$SIM2" --wasm "target/fuel-wasm/${solver}/wasm32-unknown-unknown/release/${solver}_actor.wasm" --quiet \
+          --nx "$nx" --ny "$ny" $extra --px 1 --py 1 --steps "$steps" --perf-log "$FD/i.jsonl" | sed -n 's/.*| single //p' | tr -d '\r')
+    irows=$((irows + 1))
+    if [ "$got" != "$want" ]; then echo "  $solver ${nx}x${ny}: got '$got', want $want"; ibad=1; fi
+  done < "$IDATA"
+  if [ "$ibad" -eq 0 ] && [ "$irows" -ge 12 ]; then
+    echo "instructions     PASS (rustc $FUEL_TOOLCHAIN; $irows block shapes give the counts in $IDATA)"
+  else
+    echo "instructions     FAIL (a solver's instruction count changed: re-measure $IDATA and refit dyne_split::instructions; issue #379)"; fail=1
+  fi
 fi
 
 echo "== [51] one call to split, run and check a problem: the PC-only example (issue #381) =="

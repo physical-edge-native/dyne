@@ -1,8 +1,11 @@
 //! Instructions per step of Dyne's 2D solvers, measured (issue #379).
 //!
 //! The numbers here are **counts of WebAssembly instructions**, taken from wasmi's fuel: `dyne-sim2d --perf-log`
-//! records the fuel that each `dyne_step` of a solver uses (issue #375). Fuel is deterministic and the same on
-//! every OS. It is **not time and not energy**. To get a time or an energy, divide by a device's speed
+//! records the fuel that each `dyne_step` of a solver uses (issue #375). Fuel is deterministic, and for one compiled
+//! `.wasm` file it is the same on every OS. It is **not the same across compilers**: another rustc can compile the
+//! same solver to other instructions (issue #386). The constants below hold for the solvers built by the rustc named
+//! in the data file (1.97.0), and `scripts/ci-check.sh` builds them with that toolchain. It is **not time and not
+//! energy**. To get a time or an energy, divide by a device's speed
 //! ([`crate::Device::ops_per_s`]) or multiply by its energy per operation. Those figures depend on the board and the
 //! runtime (an interpreter, ahead-of-time compiled code, native code), so they are measured on the boards
 //! (issues #340 and #308–#311) and kept apart from this module.
