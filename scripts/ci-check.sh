@@ -276,6 +276,9 @@
 #      And the whole path in one call, split_and_run_on_boards, for the wave model (issue #413).
 #      dyne-split's boards_sim tests run here with the .wasm builds, none skipped, including devices that leave and
 #      rejoin against the reference with the same schedule (exec::run_schedule, issue #417).
+#  58. compute time on simulated boards (dyne_split::boards_sim::run_boards_timed, issue #419): split-actor built with
+#      the pinned toolchain of step 49; its instructions per step by board (wasmi fuel) and the step time predicted
+#      at a placeholder time per instruction equal crates/dyne-split/examples/predict_board_steps.txt.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1591,6 +1594,19 @@ if [ "$SS_GOT" = "$(tr -d '\r' < "$SS")" ] \
   echo "simulated-boards PASS (output equals $SS; heat, a network, and waves in one call (split_and_run_on_boards, #413): every board's checksum as expected over a lossy network; bit-exact with the PC and mlp-core)"
 else
   printf '%s\n' "$SS_GOT"; echo "simulated-boards FAIL (want the output in $SS; issue #405)"; fail=1
+fi
+
+echo "== [58] compute time on simulated boards from instruction counts (issue #419) =="
+# the instruction counts are pinned for split-actor built with the fuel checks' toolchain (step 49, issue #386)
+PB=crates/dyne-split/examples/predict_board_steps.txt
+if [ "$FUEL_OK" -eq 0 ]; then
+  echo "predict-steps    SKIP (needs rustc $FUEL_TOOLCHAIN, see step 49)"
+elif (cd crates/split-actor && "${FUEL_CARGO[@]}" build -q --release --target wasm32-unknown-unknown --target-dir ../../target/fuel-wasm/split-actor) \
+   && PB_GOT=$(cargo run -q -p dyne-split --example predict_board_steps -- target/fuel-wasm/split-actor/wasm32-unknown-unknown/release/split_actor.wasm 2>&1 | tr -d '\r') \
+   && [ "$PB_GOT" = "$(tr -d '\r' < "$PB")" ]; then
+  echo "predict-steps    PASS (rustc $FUEL_TOOLCHAIN; instructions per step by board and the predicted step time equal $PB)"
+else
+  printf '%s\n' "${PB_GOT:-}"; echo "predict-steps    FAIL (want the output in $PB; issue #419)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
