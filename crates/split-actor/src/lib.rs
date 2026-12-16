@@ -78,6 +78,8 @@ pub struct State {
     ghost: [[f64; LINK_MAX]; 4],
     got: [bool; 4],
     ready: bool,
+    /// A step has been computed since `dyne_init2d` (then `dyne_set_step` is refused)
+    stepped: bool,
     step: u64,
     rejected: u64,
     scratch: [u8; SCRATCH_CAP],
@@ -110,6 +112,7 @@ static mut S: State = State {
     ghost: [[0.0; LINK_MAX]; 4],
     got: [false; 4],
     ready: false,
+    stepped: false,
     step: 0,
     rejected: 0,
     scratch: [0; SCRATCH_CAP],
@@ -197,6 +200,7 @@ impl State {
 
     fn init(&mut self) -> i32 {
         self.ready = false;
+        self.stepped = false;
         self.step = 0;
         self.got = [false; 4];
         let n = match self.model {
@@ -391,6 +395,7 @@ impl State {
         self.u[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
         self.got = [false; 4];
         self.step += 1;
+        self.stepped = true;
         if missing {
             STEP_MISSING_GHOST
         } else {
@@ -542,6 +547,21 @@ pub extern "C" fn dyne_inbox_write(ptr: u32, len: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn dyne_step() -> i32 {
     state().step()
+}
+
+/// Sets the step number of a device that joins a run as a new device (issue #415): its next `dyne_step` computes
+/// step `step`, its messages are tagged with it, and only messages of that step are accepted. Allowed after
+/// `dyne_init2d` and before the first `dyne_step` since; returns 0, or −1 otherwise. Only the step number changes: the
+/// values stay the initial ones. The wave's start formula is used only at step 0, so a wave block that joins at a
+/// later step takes the leapfrog step with `u^{n−1} = 0`, as the PC reference does with the same initial state.
+#[no_mangle]
+pub extern "C" fn dyne_set_step(step: u64) -> i32 {
+    let s = state();
+    if !s.ready || s.stepped {
+        return -1;
+    }
+    s.step = step;
+    0
 }
 
 /// Number of vertices this device runs.

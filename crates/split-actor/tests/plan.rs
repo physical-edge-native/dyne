@@ -523,3 +523,45 @@ fn board_configurations_give_the_expected_checksums() {
         }
     }
 }
+
+/// issue #415: a device that joins as a new device sets its step number once, before its first step; its messages
+/// are tagged with that step and only messages of that step are accepted.
+#[test]
+fn set_step_moves_the_step_number_before_the_first_step_only() {
+    use dyne_wire::abi::field2d::{INBOX_REJECTED, STEP_MISSING_GHOST};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/split_actor.wasm");
+    let bytes = std::fs::read(path).expect("build split-actor for wasm32 first");
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, &bytes[..]).unwrap();
+    let p = problem();
+    let s = rectangles([NX, NY], [2, 1]);
+    let pl = plans(&p, &s);
+    // before init: refused
+    {
+        let mut store = wasmi::Store::new(&engine, ());
+        let linker: wasmi::Linker<()> = wasmi::Linker::new(&engine);
+        let f = linker.instantiate(&mut store, &module).unwrap().start(&mut store).unwrap();
+        let set = f.get_typed_func::<u64, i32>(&store, "dyne_set_step").unwrap();
+        assert_eq!(set.call(&mut store, 5).unwrap(), -1, "refused before dyne_init2d");
+    }
+    let mut a = Wasm::new(&engine, &module, &pl[0], false, &heat_cfg());
+    let mut b = Wasm::new(&engine, &module, &pl[1], false, &heat_cfg());
+    assert_eq!(a.call::<u64, i32>("dyne_set_step", 37), 0);
+    assert_eq!(a.call::<u64, i32>("dyne_set_step", 37), 0, "allowed again before the first step");
+    assert_eq!(b.call::<u64, i32>("dyne_set_step", 37), 0);
+    let (ma, mb) = (a.outbox(), b.outbox());
+    for (_, m) in ma.iter().chain(&mb) {
+        let (h, _, _) = dyne_wire::decode(&m[4..]).unwrap();
+        assert_eq!(h.step, 37, "messages are tagged with the step set");
+    }
+    // a step-0 message from a device that did not move is refused; the step-37 one is taken
+    let mut c = Wasm::new(&engine, &module, &pl[1], false, &heat_cfg());
+    let (_, stale) = &c.outbox()[0];
+    assert_eq!(a.inbox(stale), INBOX_REJECTED);
+    assert_eq!(a.inbox(&mb[0].1), INBOX_OK);
+    assert_eq!(a.call::<(), i32>("dyne_step", ()), STEP_OK);
+    assert_eq!(a.call::<(), u64>("dyne_steps_done", ()), 38);
+    assert_eq!(a.call::<u64, i32>("dyne_set_step", 3), -1, "refused after a step");
+    // a device stepping without its neighbour's message reports it (the host decides whether that is expected)
+    assert_eq!(b.call::<(), i32>("dyne_step", ()), STEP_MISSING_GHOST);
+}
