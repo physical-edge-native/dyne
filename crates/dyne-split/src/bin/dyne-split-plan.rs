@@ -4,8 +4,14 @@
 //! ```text
 //! dyne-split-plan --out DIR [--grid 41x41] [--split rect:2x2 | greedy:4 | greedy:3,1,1,2] [--steps 200]
 //!                 [--r 0.2] [--hot 15,26,12,20] [--temps 100,20] [--peers ip:port,ip:port,...] [--gen G]
+//! dyne-split-plan --model wave --out DIR [--grid 41x41] [--split ...] [--steps 200] [--nu2 0.25] [--h 0.025]
+//!                 [--gauss 0.3,0.6,0.08,1.0]
 //! dyne-split-plan --model mlp --out DIR [--dynm FILE] [--input-seed 1] [--split rows:4 | greedy:3] [--peers ...]
 //! ```
+//!
+//! With `--model wave` (issue #411) the boards run `split-actor`'s 2D wave equation: `--nu2` is `(c·dt/h)²`, `--h` the
+//! grid spacing and `--gauss` the initial bump (centre, width, amplitude); the defaults are those of `split-actor`'s
+//! tests. It takes the same `--split` forms as heat.
 //!
 //! With `--model mlp` the boards run `split-actor`'s `mlp` build, which must be built with the same `.dynm`
 //! (default `crates/split-actor/models/test-67-48-48-8.dynm`); the inputs are deterministic from `--input-seed`
@@ -35,7 +41,7 @@
 
 use std::process::exit;
 
-use dyne_split::board::{board_configs, mlp_board_configs, Floats, HeatGrid, MlpNet};
+use dyne_split::board::{board_configs, mlp_board_configs, wave_board_configs, Floats, HeatGrid, MlpNet, WaveGrid};
 use dyne_split::boards_sim::run_boards;
 use dyne_split::build::{mlp_rows, rectangles};
 use dyne_split::netrun::NetOptions;
@@ -61,6 +67,7 @@ fn main() {
         ("heat".to_string(), "crates/split-actor/models/test-67-48-48-8.dynm".to_string(), 1u64);
     let mut floats = Floats::Exact;
     let (mut devices_n, mut check_wasm, mut net_opt) = (4usize, None::<String>, "0.1,2000,2000".to_string());
+    let (mut nu2, mut h_wave, mut gauss) = (0.25f64, 0.025f64, "0.3,0.6,0.08,1.0".to_string());
     while let Some(k) = a.next() {
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
         match k.as_str() {
@@ -75,6 +82,9 @@ fn main() {
             "--gen" => gen = v.parse().unwrap_or_else(|_| die("bad --gen")),
             "--model" => model = v,
             "--dynm" => dynm = v,
+            "--nu2" => nu2 = v.parse().unwrap_or_else(|_| die("bad --nu2")),
+            "--h" => h_wave = v.parse().unwrap_or_else(|_| die("bad --h")),
+            "--gauss" => gauss = v,
             "--devices" => devices_n = v.parse().unwrap_or_else(|_| die("bad --devices")),
             "--check-wasm" => check_wasm = Some(v),
             "--net" => net_opt = v,
@@ -112,14 +122,20 @@ fn main() {
             })
             .collect();
         Some(MlpNet::new(&bytes, x).unwrap_or_else(|| die(&format!("{dynm}: mlp-core refuses the model"))))
-    } else if model == "heat" {
+    } else if model == "heat" || model == "wave" {
         None
     } else {
-        die("--model heat or mlp")
+        die("--model heat, wave or mlp")
     };
-    let problem = match &net {
-        Some(n) => n.problem(),
-        None => heat.problem(),
+    let gs: Vec<f64> = nums(&gauss, ',');
+    if gs.len() != 4 {
+        die("--gauss x0,y0,sigma,amp");
+    }
+    let wave = (model == "wave").then_some(WaveGrid { nx: g[0], ny: g[1], nu2, h: h_wave, gauss: [gs[0], gs[1], gs[2], gs[3]] });
+    let problem = match (&net, &wave) {
+        (Some(n), _) => n.problem(),
+        (None, Some(w)) => w.problem(),
+        (None, None) => heat.problem(),
     };
     // equal devices for the cost model of --split best (placeholder figures)
     let equal = |n: usize| {
@@ -149,9 +165,10 @@ fn main() {
         }
         cands.push((format!("greedy:{devices_n}"), greedy(&problem, &d, GreedyOptions::default())));
         let choice = Choice::Best(cands.iter().map(|c| c.1.clone()).collect());
-        let out = match &net {
-            None => split_and_run(&problem, &d, &heat, steps.min(50), &Options::new(choice)),
-            Some(n) => split_and_run(&problem, &d, n, (n.widths.len() - 1) as u64, &Options::new(choice)),
+        let out = match (&net, &wave) {
+            (Some(n), _) => split_and_run(&problem, &d, n, (n.widths.len() - 1) as u64, &Options::new(choice)),
+            (None, Some(w)) => split_and_run(&problem, &d, w, steps.min(50), &Options::new(choice)),
+            (None, None) => split_and_run(&problem, &d, &heat, steps.min(50), &Options::new(choice)),
         }
         .unwrap_or_else(|e| die(&format!("--split best: {e}")));
         let name = &cands.iter().find(|c| c.1 == out.split).expect("one of the candidates").0;
@@ -193,9 +210,10 @@ fn main() {
         Some(p) => p.split(',').map(|x| x.trim().to_string()).collect(),
         None => (0..nd).map(|i| format!("<idx {i}>")).collect(),
     };
-    let made = match &net {
-        Some(n) => mlp_board_configs(n, &s, &peers, gen, floats),
-        None => board_configs(&heat, &s, steps, &peers, gen, floats),
+    let made = match (&net, &wave) {
+        (Some(n), _) => mlp_board_configs(n, &s, &peers, gen, floats),
+        (None, Some(w)) => wave_board_configs(w, &s, steps, &peers, gen, floats),
+        (None, None) => board_configs(&heat, &s, steps, &peers, gen, floats),
     };
     let boards = match made {
         Ok(b) => b,
