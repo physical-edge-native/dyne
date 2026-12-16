@@ -7,6 +7,8 @@
 //! 2. **check it** against the hard constraints ([`crate::check`]: memory, deadline, power, raw data, links) and
 //!    stop if it breaks one, unless [`Options::allow_violations`] is set;
 //! 3. **run it**, one thread per device exchanging only messages ([`crate::threads::run_threads`]);
+//!    With [`Options::network`] the split runs over a virtual network with message loss, delay and reordering
+//!    instead ([`crate::netrun`]);
 //! 4. **run the single-device reference** ([`crate::exec::run_single`]) and compare the two results bit for bit,
 //!    and the bytes actually sent with the cost model's;
 //! 5. if the two differ, **find the first difference** ([`Difference`], issue #382): the first step after which a
@@ -63,6 +65,7 @@ use std::vec::Vec;
 
 use crate::exec::{run, run_single, ExecError, Run, VertexModel};
 use crate::partition::{greedy, GreedyOptions};
+use crate::netrun::{run_virtnet, NetOptions, NetStats};
 use crate::threads::run_threads;
 use crate::{check, evaluate, Devices, Problem, Report, Split, Violation};
 
@@ -87,12 +90,15 @@ pub struct Options {
     pub deadline_s: f64,
     /// Run the split even if it breaks a hard constraint (the [`Outcome`] still lists them).
     pub allow_violations: bool,
+    /// Run the split over a virtual network with message loss, delay and reordering ([`crate::netrun`], issue
+    /// #397) instead of threads that deliver every message at once. `None`: threads.
+    pub network: Option<NetOptions>,
 }
 
 impl Options {
     /// The given choice, no deadline, stop on a broken constraint.
     pub fn new(choice: Choice) -> Self {
-        Options { choice, deadline_s: f64::INFINITY, allow_violations: false }
+        Options { choice, deadline_s: f64::INFINITY, allow_violations: false, network: None }
     }
 }
 
@@ -116,6 +122,8 @@ pub struct Outcome {
     /// When the runs differ: where they first differ ([`Difference`]). `None` when they agree, and also when they
     /// differ but a sequential replay does not reproduce it (the model then depends on more than its arguments).
     pub first_difference: Option<Difference>,
+    /// What the virtual network did, when [`Options::network`] was set.
+    pub network: Option<NetStats>,
 }
 
 /// Where a split run and the single-device run first differ (issue #382).
@@ -249,13 +257,19 @@ where
         return Err(Error::Violations(split, violations));
     }
     let report = evaluate(problem, devices, &split);
-    let split_run = run_threads(problem, &split, model, steps)?;
+    let (split_run, network) = match &options.network {
+        None => (run_threads(problem, &split, model, steps)?, None),
+        Some(net) => {
+            let r = run_virtnet(problem, &split, model, steps, net)?;
+            (r.run, Some(r.stats))
+        }
+    };
     let single_run = run_single(problem, model, steps)?;
     let bit_exact = split_run.values.len() == single_run.values.len()
         && split_run.values.iter().zip(&single_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
     let traffic_matches_model = split_run.bytes_per_step.iter().all(|&b| b == report.bytes);
     let first_difference = if bit_exact { None } else { first_difference(problem, &split, model, steps)? };
-    Ok(Outcome { split, report, violations, split_run, single_run, bit_exact, traffic_matches_model, first_difference })
+    Ok(Outcome { split, report, violations, split_run, single_run, bit_exact, traffic_matches_model, first_difference, network })
 }
 
 impl Outcome {
@@ -293,6 +307,16 @@ impl fmt::Display for Outcome {
         }
         if !self.violations.is_empty() {
             writeln!(f, "broken constraints (run anyway): {:?}", self.violations)?;
+        }
+        if let Some(n) = &self.network {
+            writeln!(
+                f,
+                "virtual network: {} messages delivered, {} attempts lost and sent again, {} arrived out of order, last step done at {:.1} ms",
+                n.delivered,
+                n.lost,
+                n.reordered,
+                n.finish_us as f64 / 1e3
+            )?;
         }
         writeln!(f, "bytes sent match the cost model: {}", if self.traffic_matches_model { "yes" } else { "no" })?;
         if !self.bit_exact {
@@ -471,6 +495,18 @@ mod tests {
         assert_eq!((diff.after_steps, diff.vertex, diff.device), (4, 10, 1));
         // a model that follows the contract never differs
         assert_eq!(first_difference(&p, &split, &Heat, 50).unwrap(), None);
+    }
+
+    #[test]
+    fn over_a_lossy_network_it_stays_bit_exact() {
+        let (p, d) = (problem(), devices(&[1e6, 1e6, 4e6], 1 << 20));
+        let mut opt = Options::new(Choice::Given(rectangles([30], [3])));
+        opt.network = Some(NetOptions::new(0.3, 2000, 3000));
+        let out = split_and_run(&p, &d, &Heat, 80, &opt).unwrap();
+        assert!(out.bit_exact && out.traffic_matches_model, "{out}");
+        let n = out.network.as_ref().expect("network statistics");
+        assert!(n.lost > 0 && n.reordered > 0, "{n:?}");
+        assert!(std::format!("{out}").contains("virtual network: "));
     }
 
     #[test]
