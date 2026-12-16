@@ -10,7 +10,15 @@
 //! order).
 //!
 //! The firmware's limits are checked: at most 4 neighbouring devices, at most 170 values per link (one 1436-byte
-//! datagram), and a configuration of at most 4096 bytes (one MQTT message).
+//! datagram), a configuration of at most 4096 bytes (one MQTT message), and at most [`MAX_OWN`] vertices per
+//! device (split-actor's `OWN_MAX`, issue #423).
+//!
+//! **Memory on a board** (issue #423). `split-actor` holds its whole state in fixed arrays: a board's share of the
+//! field lives inside them, so it costs no memory beyond the solver's own linear memory ([`FIELDS_BUILD_MEMORY`],
+//! [`NETWORK_BUILD_MEMORY`]), and the share is limited by vertex count instead. [`board_memory`] turns a board's free
+//! memory into the [`crate::Device::memory`] that makes dyne-split's memory check ([`crate::check`],
+//! [`crate::Violation::Memory`]) say exactly that: a board too small for the solver holds nothing, any other holds
+//! at most [`MAX_OWN`] vertices. A plan that would not fit is then refused on the PC instead of failing on a board.
 
 use std::collections::BTreeMap;
 use std::format;
@@ -192,6 +200,8 @@ pub enum BoardError {
     ConfigTooLarge { device: usize, bytes: usize },
     /// `peers` does not give one address per device.
     Peers,
+    /// Device `device` runs `vertices` vertices (at most [`MAX_OWN`]).
+    TooManyVertices { device: usize, vertices: usize },
 }
 
 /// Most neighbouring devices of a board (`V2_MAX_IFACES` in `node-esp32`).
@@ -200,6 +210,25 @@ pub const MAX_LINKS: usize = 4;
 pub const MAX_LINK_VALUES: usize = 170;
 /// Most bytes of a configuration: one MQTT message of `node-esp32`.
 pub const MAX_CONFIG_BYTES: usize = 4096;
+/// Most vertices one board runs: `split-actor`'s `OWN_MAX` (its fixed arrays are this long).
+pub const MAX_OWN: usize = 2048;
+/// Linear memory of `split-actor`'s device build for heat and waves (8 KiB stack): 2 pages of 64 KiB. CI step 44
+/// checks the page count (issue #421). The runtime that loads it on a board needs more on top; that is not counted.
+pub const FIELDS_BUILD_MEMORY: u64 = 2 << 16;
+/// Linear memory of `split-actor`'s device build with the network (`--features mlp`, 8 KiB stack): 4 pages.
+pub const NETWORK_BUILD_MEMORY: u64 = 4 << 16;
+
+/// The [`crate::Device::memory`] of a board that has `free` bytes for the solver, running a build that needs
+/// `build_memory` bytes ([`FIELDS_BUILD_MEMORY`] or [`NETWORK_BUILD_MEMORY`]), for a problem whose vertices each
+/// declare `vertex_memory` bytes: 0 if the build does not fit (any share is refused), else room for exactly
+/// [`MAX_OWN`] vertices. Issue #423.
+pub fn board_memory(free: u64, build_memory: u64, vertex_memory: u64) -> u64 {
+    if free < build_memory {
+        0
+    } else {
+        MAX_OWN as u64 * vertex_memory
+    }
+}
 
 /// Consecutive runs of an increasing list, each as `length · 2^24 + first`.
 fn runs(xs: &[usize]) -> Vec<u64> {
@@ -312,6 +341,9 @@ fn configs(
     let mut out = Vec::with_capacity(nd);
     for d in 0..nd {
         let own: Vec<usize> = (0..p.len()).filter(|&v| split.device[v] == d).collect();
+        if own.len() > MAX_OWN {
+            return Err(BoardError::TooManyVertices { device: d, vertices: own.len() });
+        }
         let links: Vec<(u32, usize, Vec<usize>, Vec<usize>)> = link_id
             .iter()
             .filter(|((a, b), _)| *a == d || *b == d)
@@ -521,4 +553,48 @@ pub fn expected_from(configs: &[BoardConfig], values: &[f64]) -> Vec<BoardConfig
             BoardConfig { expected_crc32: crc32(&mine), ..c.clone() }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{check, Device, Devices, Violation};
+
+    fn boards(n: usize, memory: u64) -> Devices {
+        let b = Device { ops_per_s: 1e7, memory, joules_per_op: 1e-9, power_w: None, domain: 0, central: false };
+        let mut links = Vec::new();
+        for a in 0..n {
+            for b in a + 1..n {
+                links.push(crate::Link { a, b, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+            }
+        }
+        Devices { devices: std::vec![b; n], links }
+    }
+
+    /// issue #423: a board without room for the solver holds nothing; one with room holds at most MAX_OWN vertices.
+    #[test]
+    fn board_memory_refuses_what_the_boards_cannot_hold() {
+        let heat = HeatGrid { nx: 64, ny: 64, r: 0.2, hot: [20, 40, 20, 40], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let vm = p.vertices[0].memory;
+        let halves = Split { device: (0..p.len()).map(|v| v / (p.len() / 2)).collect() }; // 2048 each
+        let thirds = Split { device: (0..p.len()).map(|v| (v * 3 / p.len()).min(2)).collect() };
+        let one = Split { device: std::vec![0; p.len()] }; // 4096
+        // the placeholder budget of split_on_small_ram: 25% of 520 KiB
+        let ok = board_memory(520 * 1024 / 4, FIELDS_BUILD_MEMORY, vm);
+        assert!(check(&p, &boards(2, ok), &halves, f64::INFINITY).is_empty());
+        assert!(check(&p, &boards(3, ok), &thirds, f64::INFINITY).is_empty());
+        assert!(matches!(check(&p, &boards(1, ok), &one, f64::INFINITY)[..], [Violation::Memory { device: 0, .. }]));
+        // the network build does not fit in that budget: every share is refused
+        let none = board_memory(520 * 1024 / 4, NETWORK_BUILD_MEMORY, vm);
+        assert_eq!(none, 0);
+        assert_eq!(check(&p, &boards(2, none), &halves, f64::INFINITY).len(), 2);
+        // the plan writer refuses the same share
+        let peers = |n: usize| (0..n).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect::<Vec<_>>();
+        assert!(board_configs(&heat, &halves, 1, &peers(2), 1, Floats::Exact).is_ok());
+        assert_eq!(
+            board_configs(&heat, &one, 1, &peers(1), 1, Floats::Exact).err(),
+            Some(BoardError::TooManyVertices { device: 0, vertices: 4096 })
+        );
+    }
 }

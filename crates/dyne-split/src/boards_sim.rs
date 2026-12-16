@@ -584,4 +584,20 @@ mod tests {
         let want = run(&p, &split, &heat, 10).unwrap().values;
         assert!(r.field(&configs, p.len()).iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
+
+    /// issue #423: board::MAX_OWN is what split-actor holds: two boards of exactly MAX_OWN vertices run bit-exact.
+    #[test]
+    fn boards_of_max_own_vertices_run() {
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 64, ny: 64, r: 0.2, hot: [20, 40, 20, 40], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let split = crate::Split { device: (0..p.len()).map(|v| v / crate::board::MAX_OWN).collect() };
+        let peers: Vec<String> = (0..2).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let configs = board_configs(&heat, &split, 5, &peers, 1, Floats::Exact).unwrap();
+        let r = run_boards(&wasm, &configs, 5, &NetOptions::new(0.0, 1000, 1000)).unwrap();
+        assert!(r.all_expected, "{:?}", r.crc32);
+    }
 }
