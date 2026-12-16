@@ -48,10 +48,18 @@ pub const OWN_MAX: usize = 2048;
 /// Most vertices sent or received over one link.
 pub const LINK_MAX: usize = 512;
 /// Most vertices the table from vertex to slot covers (issue #421): the range from the lowest to the highest vertex
-/// a device holds or receives. A wider range falls back to binary searches.
-pub const SLOT_MAX: usize = 8192;
-/// A table entry for a received value: this bit, the link in bits 16..18, the index in the link's list below.
-const SLOT_GHOST: u32 = 1 << 31;
+/// a device holds or receives. A wider range falls back to binary searches. Sized so that the table (2 bytes per
+/// entry) adds no 64 KiB page of linear memory to the device build (8 KiB stack): 8 KiB here, 4 KiB in the build
+/// with the network (whose plans span a few hundred vertices).
+#[cfg(not(feature = "mlp"))]
+pub const SLOT_MAX: usize = 4096;
+/// See above: the build with the network.
+#[cfg(feature = "mlp")]
+pub const SLOT_MAX: usize = 2048;
+/// A table entry for a received value: this bit, the link in bits 9..11, the index in the link's list in bits 0..9
+/// (entries are 16 bits: an own index is at most [`OWN_MAX`] = 2^11, a received index below [`LINK_MAX`] = 2^9).
+const SLOT_GHOST: u16 = 1 << 15;
+const _: () = assert!(OWN_MAX < 1 << 15 && LINK_MAX <= 1 << 9);
 /// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value).
 const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
 
@@ -83,9 +91,9 @@ pub struct State {
     ghost: [[f64; LINK_MAX]; 4],
     got: [bool; 4],
     ready: bool,
-    /// From vertex `slot_lo + i` to where its value is: 0 none, `1 + k` own vertex k, [`SLOT_GHOST`] | link << 16 | k
+    /// From vertex `slot_lo + i` to where its value is: 0 none, `1 + k` own vertex k, [`SLOT_GHOST`] | link << 9 | k
     /// the k-th value received on that link; `slot_len` 0 when the range is wider than [`SLOT_MAX`] (issue #421)
-    slot: [u32; SLOT_MAX],
+    slot: [u16; SLOT_MAX],
     slot_lo: usize,
     slot_len: usize,
     /// A step has been computed since `dyne_init2d` (then `dyne_set_step` is refused)
@@ -371,11 +379,11 @@ impl State {
         let len = hi - lo + 1;
         self.slot[..len].fill(0);
         for (k, &v) in self.own[..self.n_own].iter().enumerate() {
-            self.slot[v as usize - lo] = 1 + k as u32;
+            self.slot[v as usize - lo] = 1 + k as u16;
         }
         for f in 0..4 {
             for (k, &v) in self.recv[f][..self.n_recv[f]].iter().enumerate() {
-                self.slot[v as usize - lo] = SLOT_GHOST | (f as u32) << 16 | k as u32;
+                self.slot[v as usize - lo] = SLOT_GHOST | (f as u16) << 9 | k as u16;
             }
         }
         self.slot_lo = lo;
@@ -393,7 +401,7 @@ impl State {
             } else if e & SLOT_GHOST == 0 {
                 self.u[(e - 1) as usize]
             } else {
-                self.ghost[((e >> 16) & 3) as usize][(e & 0xFFFF) as usize]
+                self.ghost[((e >> 9) & 3) as usize][(e & 0x1FF) as usize]
             };
         }
         if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {

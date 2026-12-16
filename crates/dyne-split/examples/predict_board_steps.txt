@@ -1,9 +1,9 @@
 41x41 heat on 4 boards, 20 steps; instructions counted by wasmi on split-actor.wasm
 rectangles 2x2:
-  instructions per step, by board: [147086, 139855, 139855, 132981]
-  at 100 ns per instruction (placeholder) and 2 ms latency: 16.35 ms per step
-  if the busiest board measured 30 ms per step: 204.0 ns per instruction
+  instructions per step, by board: [147528, 140276, 140276, 133382]
+  at 100 ns per instruction (placeholder) and 2 ms latency: 16.39 ms per step
+  if the busiest board measured 30 ms per step: 203.4 ns per instruction
 rectangles 1x4:
-  instructions per step, by board: [145687, 141254, 141254, 131582]
-  at 100 ns per instruction (placeholder) and 2 ms latency: 16.35 ms per step
-  if the busiest board measured 30 ms per step: 205.9 ns per instruction
+  instructions per step, by board: [146139, 141665, 141665, 131993]
+  at 100 ns per instruction (placeholder) and 2 ms latency: 16.39 ms per step
+  if the busiest board measured 30 ms per step: 205.3 ns per instruction

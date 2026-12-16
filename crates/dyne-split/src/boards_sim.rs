@@ -561,7 +561,7 @@ mod tests {
         assert!((t.ns_per_instruction - 10.0).abs() < 1e-9);
     }
 
-    /// issue #421: a device whose vertices span more than split-actor's table (SLOT_MAX = 8192) still runs, through the
+    /// issue #421: a device whose vertices span more than split-actor's table (SLOT_MAX = 4096) still runs, through the
     /// binary searches: two stripes far apart on one board.
     #[test]
     fn a_board_wider_than_the_slot_table_still_gives_the_same_bits() {
