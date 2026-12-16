@@ -912,6 +912,14 @@ fn apply_faces_at(a: &mut Actor2d, b: &Block, cfg: &Config, sched: &Sched, node:
     open
 }
 
+/// Gives the shape solver a sensor's pose (issue #369): its id, position and yaw
+fn set_sensor_pose(a: &mut Actor2d, id: u32, x: f64, y: f64, yaw: f64) {
+    a.cfg_set(sdf2d::CFG_SENSOR_SEL, id as f64);
+    a.cfg_set(sdf2d::CFG_SENSOR_X, x);
+    a.cfg_set(sdf2d::CFG_SENSOR_Y, y);
+    a.cfg_set(sdf2d::CFG_SENSOR_YAW, yaw);
+}
+
 /// A new device for a rejoin at step `step` (issue #142): set up as at the start of the run, then given the step
 fn rejoin_actor(engine: &wasmi::Engine, module: &wasmi::Module, b: &Block, cfg: &Config, g: &GridGeom, step: u64) -> Actor2d {
     let mut a = Actor2d::load(engine, module);
@@ -1248,6 +1256,20 @@ struct Sim {
 const STALL_LIMIT_US: u64 = 3_600_000_000;
 
 impl Sim {
+    /// Moving sensors (issue #369): the poses node `node` receives at `step`, before that step's frames:
+    /// (sensor id, x, y, yaw) of each sensor it owns that moves at `step`
+    fn pose_updates(&self, node: usize, step: u64) -> Vec<(u32, f64, f64, f64)> {
+        self.sensor_moves_at
+            .get(&step)
+            .map(|v| v.iter().filter(|m| self.owner_at(m.0, step) == node).map(|&(si, x, y, yaw)| (self.sensor_ids[si], x, y, yaw)).collect())
+            .unwrap_or_default()
+    }
+
+    /// The sensors whose frames node `node` receives at `step` (it owns them then, and they measure then)
+    fn fed_sensors(&self, node: usize, step: u64) -> Vec<usize> {
+        (0..self.sensor_ids.len()).filter(|&si| self.owner_at(si, step) == node && self.sensor_active(si, step)).collect()
+    }
+
     /// The node that feeds sensor `si` at `step` (issue #369): the node owning its position at that step
     fn owner_at(&self, si: usize, step: u64) -> usize {
         let mut owner = self.sensor_track[si][0].1;
@@ -1384,23 +1406,11 @@ impl Sim {
                 }
             }
         } else if !self.frames.is_empty() {
-            let sensors: Vec<usize> = (0..self.sensor_ids.len()).filter(|&si| self.owner_at(si, step) == node).collect();
             // moving sensors (issue #369): the new pose, before this step's frames, on the node that now owns it
-            if let Some(moves) = self.sensor_moves_at.get(&step).cloned() {
-                for (si, x, y, yaw) in moves {
-                    if self.owner_at(si, step) == node {
-                        let a = &mut self.nodes[node].actor;
-                        a.cfg_set(sdf2d::CFG_SENSOR_SEL, self.sensor_ids[si] as f64);
-                        a.cfg_set(sdf2d::CFG_SENSOR_X, x);
-                        a.cfg_set(sdf2d::CFG_SENSOR_Y, y);
-                        a.cfg_set(sdf2d::CFG_SENSOR_YAW, yaw);
-                    }
-                }
+            for (id, x, y, yaw) in self.pose_updates(node, step) {
+                set_sensor_pose(&mut self.nodes[node].actor, id, x, y, yaw);
             }
-            for si in sensors {
-                if !self.sensor_active(si, step) {
-                    continue;
-                }
+            for si in self.fed_sensors(node, step) {
                 let unit = frame_unit(self.sensor_ids[si], step, &self.frames[step as usize][si]);
                 let rc = self.nodes[node].actor.deliver(&unit);
                 assert_eq!(rc, INBOX_OK, "測距フレームが受理されない (ノード{node})");
@@ -2235,6 +2245,7 @@ fn iface_lookup(blocks: &[Block]) -> HashMap<usize, (usize, usize)> {
 /// Reference for --leave/--rejoin (issue #142): the same blocks, set up the same way, stepped together over a
 /// perfect network (every message delivered in its step), with the faces of away neighbours closed and rejoining
 /// devices rebuilt at the same steps as in the simulated run. Returns the final field; away devices are NaN.
+#[allow(clippy::too_many_arguments)]
 fn lockstep_reference(
     engine: &wasmi::Engine,
     module: &wasmi::Module,
@@ -2243,12 +2254,18 @@ fn lockstep_reference(
     g: &GridGeom,
     ifaces: &HashMap<usize, (usize, usize)>,
     sched: &Sched,
+    // the shape solver (issue #373): its settings, each device's sensors at the start, and the simulated run whose
+    // frames and sensor poses it feeds, by owner and step, in the same order (None for the field solvers)
+    shape: Option<(&ShapeCfg, &[Vec<&scene::Sensor>], &Sim)>,
 ) -> Fields {
     let n = blocks.len();
     let mut actors: Vec<Option<Actor2d>> = (0..n)
         .map(|i| {
             let mut a = Actor2d::load(engine, module);
-            setup_actor(&mut a, &blocks[i], cfg, g, None, &[], None);
+            match shape {
+                Some((sc, sensors, _)) => setup_actor(&mut a, &blocks[i], cfg, g, Some(sc), &sensors[i], None),
+                None => setup_actor(&mut a, &blocks[i], cfg, g, None, &[], None),
+            }
             Some(a)
         })
         .collect();
@@ -2288,6 +2305,17 @@ fn lockstep_reference(
         }
         for i in 0..n {
             let Some(a) = actors[i].as_mut() else { continue };
+            // the shape solver: this device's sensor poses and frames of this step, before the border messages, as in
+            // the simulated run (a device that is away receives none)
+            if let Some((_, _, sim)) = shape {
+                for (id, x, y, yaw) in sim.pose_updates(i, step) {
+                    set_sensor_pose(a, id, x, y, yaw);
+                }
+                for si in sim.fed_sensors(i, step) {
+                    let unit = frame_unit(sim.sensor_ids[si], step, &sim.frames[step as usize][si]);
+                    assert_eq!(a.deliver(&unit), INBOX_OK, "lockstep reference: a frame was refused (device {i}, step {step})");
+                }
+            }
             for unit in &inbox[i] {
                 assert_eq!(a.deliver(unit), INBOX_OK, "lockstep reference: inbox rejected (device {i}, step {step})");
             }
@@ -2358,8 +2386,9 @@ fn main() {
     let leave_mode = !cfg.leaves.is_empty() || !cfg.fails.is_empty();
     if leave_mode {
         // issue #142, first stage: field solvers without sensor input; the shape solver and replay come later
-        assert!(!is_shape && !is_imu && cfg.replay.is_none() && cfg.replay_record.is_none() && cfg.temp_sensors.is_none(),
-            "--leave/--rejoin: so far for the heat and wave solvers without sensors, replay or readings");
+        // issue #373: the shape solver too (its frames are fed by owner in both runs); not with replay or readings
+        assert!(!is_imu && cfg.replay.is_none() && cfg.replay_record.is_none() && cfg.temp_sensors.is_none(),
+            "--leave/--rejoin: for the heat, wave and shape solvers, without replay or temperature readings");
         assert!((cfg.rejoins.is_empty() && cfg.returns.is_empty()) || probe.set_step.is_some(), "--rejoin/--return need a solver with dyne_set_step (heat2d-actor)");
     }
     if let Some(path) = &cfg.model {
@@ -2453,8 +2482,8 @@ fn main() {
             sensor_ids.push(s.id);
         }
         // moving sensors (issue #369): the owner after each move, and the poses to send at each move step
-        assert!(sc.sensor_moves.is_empty() || (cfg.leaves.is_empty() && cfg.fails.is_empty()),
-            "movesensor is not supported with --leave/--rejoin/--fail (a rejoining device is set up with the start poses)");
+        assert!(sc.sensor_moves.is_empty() || (cfg.rejoins.is_empty() && cfg.returns.is_empty()),
+            "movesensor is not supported with --rejoin/--return yet (issue #373, part 2: a rejoining device would be set up with the start poses)");
         for (si, s) in sc.sensors.iter().enumerate() {
             let start = node_sensors.iter().position(|v| v.contains(&si)).unwrap();
             let mut track = vec![(0u64, start)];
@@ -2652,7 +2681,12 @@ fn main() {
     let lockstep_f = if !leave_mode {
         None
     } else {
-        Some(lockstep_reference(&engine, &module, &blocks, &cfg, &geom, &iface_lookup(&blocks), &sim.sched))
+        let start: Vec<Vec<&scene::Sensor>> = match &scene {
+            Some(sc) => node_sensors.iter().map(|v| v.iter().map(|&si| &sc.sensors[si]).collect()).collect(),
+            None => vec![Vec::new(); blocks.len()],
+        };
+        let shape = shape_cfg.as_ref().map(|s| (s, start.as_slice(), &sim));
+        Some(lockstep_reference(&engine, &module, &blocks, &cfg, &geom, &iface_lookup(&blocks), &sim.sched, shape))
     };
 
     // 分割解を全域に組み立てる
