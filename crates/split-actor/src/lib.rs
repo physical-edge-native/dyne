@@ -45,8 +45,9 @@ pub use dyne_wire::abi::split::*;
 
 /// Most vertices one device runs.
 pub const OWN_MAX: usize = 2048;
-/// Most vertices sent or received over one link.
-pub const LINK_MAX: usize = 512;
+/// Most vertices sent or received over one link: what `node-esp32` carries in one datagram (`MAX_LINK_VALUES` in
+/// `dyne_split::board`; 170 × 8 bytes of values fit in 1436 bytes). Issue #429: was 512, 32 KiB more per build.
+pub const LINK_MAX: usize = 170;
 /// Most vertices the table from vertex to slot covers (issue #421): the range from the lowest to the highest vertex
 /// a device holds or receives. A wider range falls back to binary searches. Sized so that the table (2 bytes per
 /// entry) adds no 64 KiB page of linear memory to the device build (8 KiB stack): 8 KiB here, 4 KiB in the build
@@ -401,7 +402,13 @@ impl State {
             } else if e & SLOT_GHOST == 0 {
                 self.u[(e - 1) as usize]
             } else {
-                self.ghost[((e >> 9) & 3) as usize][(e & 0x1FF) as usize]
+                {
+                    let (f, k) = (((e >> 9) & 3) as usize, (e & 0x1FF) as usize);
+                    // SAFETY: build_slots writes k below n_recv[f] <= LINK_MAX (issue #429: with LINK_MAX not a power
+                    // of two the compiler cannot drop this bounds check, which cost about 3 % of a step)
+                    debug_assert!(k < LINK_MAX);
+                    unsafe { *self.ghost[f].get_unchecked(k) }
+                }
             };
         }
         if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {
