@@ -1,0 +1,33 @@
+4 legs in a ring ["FL", "FR", "RR", "RL"], a body source, controllers [38, 32, 32, 7]; 5 devices (4 legs, 1 body), 500 control steps
+  candidate per leg (each controller on its leg): 3.398 ms per step, 608 bytes between devices
+  candidate all controllers on the body device: 5.101 ms per step, 608 bytes between devices
+  candidate greedy regions: 3.398 ms per step, 688 bytes between devices
+  per leg, leg FL: sends 80 B to FR and RL, receives 152 B
+  per leg, leg FR: sends 80 B to FL and RR, receives 152 B
+  per leg, leg RR: sends 80 B to RL and FR, receives 152 B
+  per leg, leg RL: sends 80 B to RR and FL, receives 152 B
+
+best by the cost model: per leg (each controller on its leg)
+vertices per device: [2, 2, 2, 2, 1]
+cost model, per step: 3.398 ms, 608 bytes between devices, 5.061e-4 J
+  device 0: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 1: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 2: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 3: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 4: compute 0.000 ms, receive 0.000 ms, sends 288 B, receives 0 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
+final phases (rad) ["FL", "FR", "RR", "RL"]: [3.746, 0.605, 3.747, 0.604]
+
+given: per leg, over a network losing 10% (latency 1 ms, jitter up to 2 ms): per leg (each controller on its leg)
+vertices per device: [2, 2, 2, 2, 1]
+cost model, per step: 3.398 ms, 608 bytes between devices, 5.061e-4 J
+  device 0: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 1: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 2: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 3: compute 0.246 ms, receive 3.152 ms, sends 80 B, receives 152 B
+  device 4: compute 0.000 ms, receive 0.000 ms, sends 288 B, receives 0 B
+virtual network: 6000 messages delivered, 637 attempts lost and sent again, 2669 arrived out of order, last step done at 2363.5 ms
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
+final phases (rad) ["FL", "FR", "RR", "RL"]: [3.746, 0.605, 3.747, 0.604]

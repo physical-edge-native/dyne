@@ -263,6 +263,9 @@
 #  55. splits that must fit in small memories (issue #399): the example split_on_small_ram prints exactly
 #      crates/dyne-split/examples/split_on_small_ram.txt, naming the memory each rejected candidate lacks, and the
 #      chosen split is bit-exact.
+#  56. a graph split by body structure (issue #401): the example split_by_body (erg's per-leg graph, #367, with a
+#      stand-in gait model) prints exactly crates/dyne-split/examples/split_by_body.txt: 608 bytes per step for the
+#      per-leg split, bit-exact with threads and over a lossy virtual network.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1522,6 +1525,17 @@ if [ "$SR_GOT" = "$(tr -d '\r' < "$SR")" ] \
   echo "small-ram        PASS (output equals $SR; rejected candidates named with the memory they lack; bit-exact)"
 else
   printf '%s\n' "$SR_GOT"; echo "small-ram        FAIL (want the output in $SR; issue #399)"; fail=1
+fi
+
+echo "== [56] a graph split by body structure: per-leg control (issue #401) =="
+SB=crates/dyne-split/examples/split_by_body.txt
+SB_GOT=$(cargo run -q -p dyne-split --example split_by_body 2>&1 | tr -d '\r' || true)
+if [ "$SB_GOT" = "$(tr -d '\r' < "$SB")" ] \
+   && printf '%s\n' "$SB_GOT" | grep -q 'candidate per leg (each controller on its leg): .* 608 bytes between devices' \
+   && [ "$(printf '%s\n' "$SB_GOT" | grep -c 'single-device run: yes')" -eq 2 ]; then
+  echo "split-by-body    PASS (output equals $SB; per leg 608 bytes per step, as #367; bit-exact with threads and over a lossy network)"
+else
+  printf '%s\n' "$SB_GOT"; echo "split-by-body    FAIL (want the output in $SB; issue #401)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
