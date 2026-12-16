@@ -278,6 +278,8 @@
 #      And the whole path in one call, split_and_run_on_boards, for the wave model (issue #413).
 #      dyne-split's boards_sim tests run here with the .wasm builds, none skipped, including devices that leave and
 #      rejoin against the reference with the same schedule (exec::run_schedule, issue #417).
+#      The example boards_quickstart (issue #439) runs heat and the network through split_and_run_on_boards and
+#      prints the bit checks, the memory per board and the step summaries; its key lines are checked.
 #  58. compute time on simulated boards (dyne_split::boards_sim::run_boards_timed, issue #419): split-actor built with
 #      the pinned toolchain of step 49; its instructions per step by board (wasmi fuel) and the step time predicted
 #      at a placeholder time per instruction equal crates/dyne-split/examples/predict_board_steps.txt, and so do the
@@ -1638,6 +1640,17 @@ if [ "$SS_GOT" = "$(tr -d '\r' < "$SS")" ] \
   echo "simulated-boards PASS (output equals $SS; heat, a network, and waves in one call (split_and_run_on_boards, #413): every board's checksum as expected over a lossy network; bit-exact with the PC and mlp-core)"
 else
   printf '%s\n' "$SS_GOT"; echo "simulated-boards FAIL (want the output in $SS; issue #405)"; fail=1
+fi
+# issue #439: the small example for a first user (heat and the network, one call each): its bit checks, the memory
+# per board and the step summaries. The step times depend on the compiler, so only these lines are checked
+QS_GOT=$(cargo run -q --release -p dyne-split --example boards_quickstart 2>&1 | tr -d '\r' || true)
+if [ "$(printf '%s\n' "$QS_GOT" | grep -c "bit check: every board's checksum as expected: yes; the boards' field equals the PC run: yes")" -eq 2 ] \
+   && [ "$(printf '%s\n' "$QS_GOT" | grep -c '^  memory: 128 KiB per board for the solver (130 KiB free, placeholder)$')" -eq 2 ] \
+   && [ "$(printf '%s\n' "$QS_GOT" | grep -c '^  steps (shared channel, 1 % loss, placeholders): median ')" -eq 2 ] \
+   && ! printf '%s\n' "$QS_GOT" | grep -q 'panicked'; then
+  echo "boards-quickstart PASS (heat and the network in one call each: bit checks, memory per board, step summaries)"
+else
+  printf '%s\n' "$QS_GOT"; echo "boards-quickstart FAIL (issue #439)"; fail=1
 fi
 
 echo "== [58] compute time on simulated boards from instruction counts (issue #419) =="
