@@ -52,6 +52,46 @@ pub struct BoardsRun {
     /// With a [`Timing`]: every board's virtual compute time in microseconds (instructions × the time per
     /// instruction). Zeros without.
     pub busy_us: Vec<u64>,
+    /// With a [`Timing`] (issue #435): for each step, the virtual time at which the last board present finished it.
+    /// Empty without.
+    pub step_end_us: Vec<u64>,
+}
+
+/// What a timed run's steps looked like, the figures the hardware day records (issue #435): the median time from
+/// one step's end to the next (over all boards), the steps longer than a threshold, and the attempts sent again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepSummary {
+    pub median_step_us: u64,
+    pub slow_steps: usize,
+    pub resends: u64,
+}
+
+/// One radio channel shared by all boards (issue #435), as with every board on one Wi-Fi access point: each attempt
+/// to send a message holds the channel for `hops × (per_hop_us + bytes / bytes_per_s)`, one attempt at a time over
+/// all boards (two hops through an access point), whether it is lost or not; and the receiving board spends
+/// `handle_us` on each message it receives, one after another (decoding it and writing it to the solver's inbox),
+/// before it can compute. The network's latency and jitter ([`NetOptions`]) come on top, and a lost attempt is sent
+/// again [`NetOptions::resend_us`] after it left the channel (100 ms in `node-esp32`). The figures are parameters:
+/// [`SharedChannel::placeholder`] gives values to try, not measurements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharedChannel {
+    pub hops: u32,
+    pub per_hop_us: u64,
+    pub bytes_per_s: f64,
+    pub handle_us: u64,
+}
+
+impl SharedChannel {
+    /// **Placeholders, not measurements**: two hops (one access point), 200 µs of fixed cost per hop, 1 MB/s,
+    /// 50 µs to handle a message.
+    pub fn placeholder() -> Self {
+        SharedChannel { hops: 2, per_hop_us: 200, bytes_per_s: 1e6, handle_us: 50 }
+    }
+
+    /// The channel time of one attempt to send `bytes` bytes.
+    pub fn occupancy_us(&self, bytes: usize) -> u64 {
+        (self.hops as f64 * (self.per_hop_us as f64 + bytes as f64 * 1e6 / self.bytes_per_s)).round() as u64
+    }
 }
 
 /// Compute time on the simulated boards (issue #419): each `dyne_step` takes its instruction count (wasmi fuel)
@@ -70,6 +110,20 @@ pub fn calibrate(measured_step_s: f64, instructions_per_step: f64) -> Timing {
 }
 
 impl BoardsRun {
+    /// The step figures of a timed run (issue #435): steps longer than `slow_us` count as slow (for `node-esp32`,
+    /// its 100 ms resend timeout). Zeros for a run without a [`Timing`].
+    pub fn step_summary(&self, slow_us: u64) -> StepSummary {
+        let mut d: Vec<u64> = self.step_end_us.iter().scan(0u64, |prev, &e| {
+            let x = e.saturating_sub(*prev);
+            *prev = e;
+            Some(x)
+        }).collect();
+        let slow_steps = d.iter().filter(|&&x| x > slow_us).count();
+        d.sort_unstable();
+        let median_step_us = if d.is_empty() { 0 } else { d[(d.len() - 1) / 2] };
+        StepSummary { median_step_us, slow_steps, resends: self.stats.resent }
+    }
+
     /// The whole field: vertex `v`'s value from the board that holds it (`n` vertices in all).
     pub fn field(&self, configs: &[BoardConfig], n: usize) -> Vec<f64> {
         let mut out = vec![f64::NAN; n];
@@ -232,6 +286,24 @@ pub fn run_boards_timed(
     schedule: &Schedule,
     timing: Option<Timing>,
 ) -> Result<BoardsRun, BoardsError> {
+    run_boards_on_channel(wasm, configs, steps, net, schedule, timing, None)
+}
+
+/// [`run_boards_timed`] with every board on one shared radio channel (issue #435, see [`SharedChannel`]). The
+/// channel applies only with a [`Timing`]; the results (values, checksums) depend on neither. Without a channel this
+/// is [`run_boards_timed`].
+pub fn run_boards_on_channel(
+    wasm: &[u8],
+    configs: &[BoardConfig],
+    steps: u64,
+    net: &NetOptions,
+    schedule: &Schedule,
+    timing: Option<Timing>,
+    channel: Option<SharedChannel>,
+) -> Result<BoardsRun, BoardsError> {
+    let channel = if timing.is_some() { channel } else { None };
+    let mut channel_free = 0u64;
+    let mut step_end_us: Vec<u64> = Vec::new();
     let fuel = timing.is_some();
     let engine = if fuel {
         let mut c = wasmi::Config::default();
@@ -318,6 +390,13 @@ pub fn run_boards_timed(
                     None => start,
                 };
                 free_at[b] = end;
+                if timing.is_some() {
+                    let s = s as usize;
+                    if step_end_us.len() <= s {
+                        step_end_us.resize(s + 1, 0);
+                    }
+                    step_end_us[s] = step_end_us[s].max(end);
+                }
                 steps_computed[b] += 1;
                 done[b] += 1;
                 stats.finish_us = stats.finish_us.max(end);
@@ -329,12 +408,21 @@ pub fn run_boards_timed(
         }
         let Some((t, (from, to, step, msg, delivered))) = q.pop() else { break };
         if !delivered {
-            match vnet.transit(from, to, t) {
+            // on a shared channel the attempt first waits for the channel and holds it, lost or not
+            let left = match channel {
+                Some(ch) => {
+                    let start = t.max(channel_free);
+                    channel_free = start + ch.occupancy_us(msg.len());
+                    channel_free
+                }
+                None => t,
+            };
+            match vnet.transit(from, to, left) {
                 Some(arrival) => q.push(arrival, (from, to, step, msg, true)),
                 None => {
                     stats.lost += 1;
                     stats.resent += 1;
-                    q.push(t + net.resend_us.max(1), (from, to, step, msg, false));
+                    q.push(left + net.resend_us.max(1), (from, to, step, msg, false));
                 }
             }
             continue;
@@ -348,7 +436,15 @@ pub fn run_boards_timed(
         // a message for a step at which the receiver is away is dropped
         if schedule.present(to, step) {
             held.entry((to, step)).or_default().push(msg);
-            pending.push((to, t));
+            // on a shared channel the receiver handles each message in turn before it can compute
+            let ready = match channel {
+                Some(ch) => {
+                    free_at[to] = t.max(free_at[to]) + ch.handle_us;
+                    free_at[to]
+                }
+                None => t,
+            };
+            pending.push((to, ready));
         }
     }
 
@@ -368,7 +464,7 @@ pub fn run_boards_timed(
         values.push(v);
     }
     let all_expected = crcs.iter().zip(configs).all(|(c, cfg)| *c == cfg.expected_crc32);
-    Ok(BoardsRun { values, crc32: crcs, all_expected, stats, instructions, steps_computed, busy_us })
+    Ok(BoardsRun { values, crc32: crcs, all_expected, stats, instructions, steps_computed, busy_us, step_end_us })
 }
 
 #[cfg(test)]
@@ -599,5 +695,69 @@ mod tests {
         let configs = board_configs(&heat, &split, 5, &peers, 1, Floats::Exact).unwrap();
         let r = run_boards(&wasm, &configs, 5, &NetOptions::new(0.0, 1000, 1000)).unwrap();
         assert!(r.all_expected, "{:?}", r.crc32);
+    }
+
+    /// issue #435: one shared channel. With no compute, latency or handling time, a step takes the channel time of
+    /// all its messages: 6 per step for four boards in a row, 8 for a 2x2 split, 2 hops of 1 ms each.
+    #[test]
+    fn a_shared_channel_serialises_every_boards_messages() {
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 24, ny: 24, r: 0.2, hot: [8, 14, 6, 12], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let peers: Vec<String> = (0..4).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let ch = SharedChannel { hops: 2, per_hop_us: 1000, bytes_per_s: 1e15, handle_us: 0 };
+        let none = Schedule::default();
+        let timing = Some(Timing { ns_per_instruction: 0.0 });
+        let net = NetOptions::new(0.0, 0, 0);
+        for (parts, per_step) in [([1usize, 4usize], 6u64), ([2, 2], 8)] {
+            let split = rectangles([24, 24], parts);
+            let configs = board_configs(&heat, &split, 20, &peers, 1, Floats::Exact).unwrap();
+            let r = run_boards_on_channel(&wasm, &configs, 20, &net, &none, timing, Some(ch)).unwrap();
+            assert!(r.all_expected);
+            let want = run(&p, &split, &heat, 20).unwrap().values;
+            assert!(r.field(&configs, p.len()).iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+            let sum = r.step_summary(100_000);
+            assert_eq!(sum.median_step_us, per_step * 2000, "{parts:?}: {:?}", r.step_end_us);
+            assert_eq!((sum.slow_steps, sum.resends), (0, 0));
+        }
+    }
+
+    /// issue #435: a lost message is sent again after the 100 ms timeout, so a few steps become slow and the mean
+    /// step grows a lot while the median hardly moves; the bits do not change. Without a channel nothing else changes.
+    #[test]
+    fn losses_on_a_shared_channel_show_as_slow_steps() {
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 24, ny: 24, r: 0.2, hot: [8, 14, 6, 12], t_hot: 100.0, t_cold: 20.0 };
+        let split = rectangles([24, 24], [1, 4]);
+        let peers: Vec<String> = (0..4).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let configs = board_configs(&heat, &split, 60, &peers, 1, Floats::Exact).unwrap();
+        let none = Schedule::default();
+        let timing = Some(Timing { ns_per_instruction: 100.0 }); // a placeholder, as elsewhere
+        let ch = SharedChannel::placeholder();
+        let mut clean = NetOptions::new(0.0, 1000, 0);
+        clean.resend_us = 100_000;
+        let mut lossy = clean.clone();
+        lossy.loss = 0.02;
+        let a = run_boards_on_channel(&wasm, &configs, 60, &clean, &none, timing, Some(ch)).unwrap();
+        let b = run_boards_on_channel(&wasm, &configs, 60, &lossy, &none, timing, Some(ch)).unwrap();
+        assert_eq!(a.values, b.values);
+        assert!(a.all_expected && b.all_expected);
+        let (sa, sb) = (a.step_summary(100_000), b.step_summary(100_000));
+        assert_eq!((sa.slow_steps, sa.resends), (0, 0), "{sa:?}");
+        assert!(sb.resends > 0 && sb.slow_steps > 0 && sb.slow_steps as u64 <= sb.resends, "{sb:?}");
+        // the median moves little (lost attempts still hold the channel), unlike the mean
+        let mean = |r: &BoardsRun| *r.step_end_us.last().unwrap() as f64 / r.step_end_us.len() as f64;
+        assert!((sb.median_step_us as f64) < 1.1 * sa.median_step_us as f64, "{sa:?} {sb:?}");
+        assert!(mean(&b) > 1.5 * mean(&a), "{} {}", mean(&a), mean(&b));
+        // the channel adds time: the same run without it is faster
+        let plain = run_boards_timed(&wasm, &configs, 60, &clean, &none, timing).unwrap();
+        assert!(plain.step_summary(100_000).median_step_us < sa.median_step_us);
+        assert_eq!(plain.values, a.values);
     }
 }
