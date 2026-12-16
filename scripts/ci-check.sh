@@ -250,7 +250,8 @@
 #      not time or energy), built by the same pinned rustc, which the data file names (issue #386).
 #  51. one call to split a problem, run it and check it bit for bit (dyne_split::pipeline, issue #381): the PC-only
 #      example split_heat_on_pc prints exactly crates/dyne-split/examples/split_heat_on_pc.txt, ending in a bit-exact
-#      verdict.
+#      verdict. Its second run goes over a virtual network with loss, delay and reordering (issue #397) and must be
+#      bit-exact too.
 #  52. the guide "split your own model" (docs/en/split-your-own-model.md, issue #383): its example, a ring of
 #      oscillators with chords, prints exactly the two outputs the guide quotes: bit-exact, and with the model broken
 #      on purpose, not bit-exact with the first difference named.
@@ -1466,8 +1467,10 @@ fi
 echo "== [51] one call to split, run and check a problem: the PC-only example (issue #381) =="
 EX_WANT=crates/dyne-split/examples/split_heat_on_pc.txt
 EX_GOT=$(cargo run -q -p dyne-split --example split_heat_on_pc 2>&1 | tr -d '\r' || true)
-if [ "$EX_GOT" = "$(tr -d '\r' < "$EX_WANT")" ] && printf '%s\n' "$EX_GOT" | tail -1 | grep -q 'bit-exact with the single-device run: yes'; then
-  echo "split-and-run    PASS (example output equals $EX_WANT; bit-exact: yes)"
+if [ "$EX_GOT" = "$(tr -d '\r' < "$EX_WANT")" ] \
+   && [ "$(printf '%s\n' "$EX_GOT" | grep -c 'bit-exact with the single-device run: yes')" -eq 2 ] \
+   && printf '%s\n' "$EX_GOT" | grep -q '^virtual network: .* [1-9][0-9]* attempts lost .* [1-9][0-9]* arrived out of order'; then
+  echo "split-and-run    PASS (example output equals $EX_WANT; bit-exact: yes, with threads and over a lossy, reordering virtual network)"
 else
   printf '%s\n' "$EX_GOT"; echo "split-and-run    FAIL (want the output in $EX_WANT; issue #381)"; fail=1
 fi

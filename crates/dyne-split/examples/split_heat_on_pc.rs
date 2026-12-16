@@ -8,6 +8,7 @@
 use dyne_split::build::{grid, rectangles, Stencil};
 use dyne_split::exec::VertexModel;
 use dyne_split::partition::{greedy, GreedyOptions};
+use dyne_split::netrun::NetOptions;
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::{evaluate, Device, Devices, Link, Vertex};
 
@@ -80,4 +81,13 @@ fn main() {
     }
     println!("chosen split: {}", names[chosen]);
     println!("{out}");
+
+    // 6. The same split over a virtual network that loses 20% of the messages (each lost one is sent again), with
+    //    1 ms latency and up to 4 ms jitter, so messages arrive out of order. The result must not change a bit.
+    let mut lossy = Options::new(Choice::Given(out.split.clone()));
+    lossy.network = Some(NetOptions::new(0.2, 1000, 2000));
+    let net = split_and_run(&problem, &devices, &Heat { r: 0.2 }, 200, &lossy).expect("split and run over the network");
+    println!();
+    println!("the same split over a lossy, delaying network (loss 0.2, latency 1 ms, jitter up to 4 ms):");
+    println!("{net}");
 }
