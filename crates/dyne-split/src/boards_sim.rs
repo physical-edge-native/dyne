@@ -43,8 +43,30 @@ pub struct BoardsRun {
     pub crc32: Vec<u32>,
     /// Whether every board's CRC-32 equals its configuration's `expected_crc32`.
     pub all_expected: bool,
-    /// What the virtual network did.
+    /// What the virtual network did. With a [`Timing`], `finish_us` includes the boards' compute time.
     pub stats: NetStats,
+    /// With a [`Timing`] (issue #419): every board's instructions executed by its `dyne_step`s (wasmi fuel, the same
+    /// on every OS for one compiled build, not across compilers), and the steps it computed. Zeros without.
+    pub instructions: Vec<u64>,
+    pub steps_computed: Vec<u64>,
+    /// With a [`Timing`]: every board's virtual compute time in microseconds (instructions × the time per
+    /// instruction). Zeros without.
+    pub busy_us: Vec<u64>,
+}
+
+/// Compute time on the simulated boards (issue #419): each `dyne_step` takes its instruction count (wasmi fuel)
+/// times `ns_per_instruction` of virtual time. The instruction count is a property of the compiled build; the time
+/// per instruction is not known until a board is measured, so it is a parameter: use [`calibrate`] with a board's
+/// measured time per step (the hardware day, #340).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timing {
+    pub ns_per_instruction: f64,
+}
+
+/// The time per instruction that makes a board computing `instructions_per_step` take `measured_step_s` seconds per
+/// step: the inverse of the [`Timing`] model, for calibrating it with a board's measurement.
+pub fn calibrate(measured_step_s: f64, instructions_per_step: f64) -> Timing {
+    Timing { ns_per_instruction: measured_step_s * 1e9 / instructions_per_step }
 }
 
 impl BoardsRun {
@@ -108,6 +130,10 @@ impl Board {
         Ok(out)
     }
 
+    fn fuel(&self) -> u64 {
+        self.store.get_fuel().unwrap_or(0)
+    }
+
     fn inbox(&mut self, framed: &[u8]) -> Result<i32, BoardsError> {
         let buf = self.buf;
         self.mem.write(&mut self.store, buf as usize, framed).map_err(|e| BoardsError::Module(format!("memory: {e}")))?;
@@ -150,8 +176,11 @@ impl Queue {
 }
 
 /// One board: a fresh instance of the module, configured with `c` and initialised as the firmware does.
-fn make_board(engine: &wasmi::Engine, module: &wasmi::Module, c: &BoardConfig, b: usize) -> Result<Board, BoardsError> {
+fn make_board(engine: &wasmi::Engine, module: &wasmi::Module, c: &BoardConfig, b: usize, fuel: bool) -> Result<Board, BoardsError> {
     let mut store = wasmi::Store::new(engine, ());
+    if fuel {
+        store.set_fuel(u64::MAX).map_err(|e| BoardsError::Module(format!("fuel: {e}")))?;
+    }
     let linker: wasmi::Linker<()> = wasmi::Linker::new(engine);
     let inst = linker
         .instantiate(&mut store, module)
@@ -188,7 +217,29 @@ pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOpt
 /// good reports the values it had when it left. The configurations' `expected_crc32` must be those of the scheduled
 /// run (see [`crate::board::expected_from`]).
 pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOptions, schedule: &Schedule) -> Result<BoardsRun, BoardsError> {
-    let engine = wasmi::Engine::default();
+    run_boards_timed(wasm, configs, steps, net, schedule, None)
+}
+
+/// [`run_boards_schedule`] with compute time (issue #419): with `Some(timing)`, wasmi counts each board's
+/// instructions, each `dyne_step` takes its count × [`Timing::ns_per_instruction`] of virtual time, a board starts a
+/// step only after its previous one ended, and its messages leave when its step ends. The results (values,
+/// checksums) do not depend on the timing.
+pub fn run_boards_timed(
+    wasm: &[u8],
+    configs: &[BoardConfig],
+    steps: u64,
+    net: &NetOptions,
+    schedule: &Schedule,
+    timing: Option<Timing>,
+) -> Result<BoardsRun, BoardsError> {
+    let fuel = timing.is_some();
+    let engine = if fuel {
+        let mut c = wasmi::Config::default();
+        c.consume_fuel(true);
+        wasmi::Engine::new(&c)
+    } else {
+        wasmi::Engine::default()
+    };
     let module = wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?;
     let nb = configs.len();
     let mut boards = Vec::with_capacity(nb);
@@ -198,7 +249,7 @@ pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net
         for &(id, _) in &c.links {
             ends.entry(id).or_default().push(b);
         }
-        boards.push(make_board(&engine, &module, c, b)?);
+        boards.push(make_board(&engine, &module, c, b, fuel)?);
     }
     // the steps at which a board needs a link's message: when the board at its other end is present too
     let need = |b: usize, s: u64| configs[b].links.iter().filter(|&&(_, e)| schedule.present(e, s)).count();
@@ -206,6 +257,7 @@ pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net
     let mut vnet = VirtNet::new(net.loss, net.latency_us, net.jitter_us, net.partitions.clone(), net.seed);
     let mut stats = NetStats::default();
     let mut done = vec![0u64; nb];
+    let (mut instructions, mut steps_computed, mut busy_us, mut free_at) = (vec![0u64; nb], vec![0u64; nb], vec![0u64; nb], vec![0u64; nb]);
     // messages that arrived, kept by (board, step) until the board reaches that step
     let mut held: BTreeMap<(usize, u64), Vec<Vec<u8>>> = BTreeMap::new();
     let mut newest: BTreeMap<(usize, usize), u64> = BTreeMap::new();
@@ -226,7 +278,7 @@ pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net
                     // away from step s: come back at the rejoin step as a new device, or stay away
                     let back = schedule.absent.iter().filter(|&&(d, l, _)| d == b && l <= s).filter_map(|&(_, _, r)| r).find(|&r| r > s);
                     let Some(r) = back else { break };
-                    let mut fresh = make_board(&engine, &module, &configs[b], b)?;
+                    let mut fresh = make_board(&engine, &module, &configs[b], b, fuel)?;
                     let code: i32 = fresh.call("dyne_set_step", r)?;
                     if code != 0 {
                         return Err(BoardsError::Init { board: b, code });
@@ -247,16 +299,31 @@ pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net
                         return Err(BoardsError::Inbox { board: b, code });
                     }
                 }
+                let before = boards[b].fuel();
                 let code: i32 = boards[b].call("dyne_step", ())?;
                 // a link whose other end is away is expected to be missing
                 if code != STEP_OK && need(b, s) == configs[b].links.len() {
                     return Err(BoardsError::Step { board: b, code });
                 }
+                // the step starts when its values are in and the board is free, and takes its compute time
+                let start = t.max(free_at[b]);
+                let end = match timing {
+                    Some(tm) => {
+                        let used = before - boards[b].fuel();
+                        instructions[b] += used;
+                        let d = (used as f64 * tm.ns_per_instruction / 1000.0).round() as u64;
+                        busy_us[b] += d;
+                        start + d
+                    }
+                    None => start,
+                };
+                free_at[b] = end;
+                steps_computed[b] += 1;
                 done[b] += 1;
-                stats.finish_us = stats.finish_us.max(t);
+                stats.finish_us = stats.finish_us.max(end);
                 if done[b] < steps && schedule.present(b, done[b]) {
                     let msgs = boards[b].outbox()?;
-                    q.route(b, t, msgs, &ends)?;
+                    q.route(b, end, msgs, &ends)?;
                 }
             }
         }
@@ -301,7 +368,7 @@ pub fn run_boards_schedule(wasm: &[u8], configs: &[BoardConfig], steps: u64, net
         values.push(v);
     }
     let all_expected = crcs.iter().zip(configs).all(|(c, cfg)| *c == cfg.expected_crc32);
-    Ok(BoardsRun { values, crc32: crcs, all_expected, stats })
+    Ok(BoardsRun { values, crc32: crcs, all_expected, stats, instructions, steps_computed, busy_us })
 }
 
 #[cfg(test)]
@@ -461,6 +528,37 @@ mod tests {
         // a rejoin not after its leave is refused
         let bad = Schedule { absent: std::vec![(1, 20, Some(20))] };
         assert_eq!(run_schedule(&p, &split, &wave, 60, &bad), Err(crate::exec::ExecError::Malformed));
+    }
+
+    #[test]
+    fn compute_time_follows_the_instruction_counts() {
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 24, ny: 20, r: 0.2, hot: [8, 14, 6, 12], t_hot: 100.0, t_cold: 20.0 };
+        let split = rectangles([24, 20], [2, 1]);
+        let peers: Vec<String> = (0..2).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let configs = board_configs(&heat, &split, 30, &peers, 1, Floats::Exact).unwrap();
+        let none = Schedule::default();
+        let timing = Some(Timing { ns_per_instruction: 10.0 });
+        let plain = run_boards(&wasm, &configs, 30, &NetOptions::new(0.0, 1, 0)).unwrap();
+        let a = run_boards_timed(&wasm, &configs, 30, &NetOptions::new(0.0, 1, 0), &none, timing).unwrap();
+        let b = run_boards_timed(&wasm, &configs, 30, &NetOptions::new(0.3, 2000, 3000), &none, timing).unwrap();
+        // the results do not depend on the timing, the instruction counts not on the network
+        assert_eq!(a.values, plain.values);
+        assert_eq!(a.instructions, b.instructions);
+        assert!(a.instructions.iter().all(|&i| i > 0) && a.steps_computed == std::vec![30, 30]);
+        assert!(plain.instructions.iter().all(|&i| i == 0), "no counting without a timing");
+        // with a near-perfect network (1 us latency) the run takes about 30 steps of the busier board's compute
+        let per_step = a.busy_us.iter().copied().max().unwrap() as f64 / 30.0;
+        let finish = a.stats.finish_us as f64;
+        assert!(finish >= 30.0 * per_step && finish <= 30.0 * (per_step + 3.0), "{finish} vs {per_step} per step");
+        assert!(b.stats.finish_us > a.stats.finish_us, "a lossy, slow network takes longer");
+        // calibrate is the model's inverse
+        let ips = a.instructions[0] as f64 / 30.0;
+        let t = calibrate(ips * 10.0 * 1e-9, ips);
+        assert!((t.ns_per_instruction - 10.0).abs() < 1e-9);
     }
 
     /// issue #423: board::MAX_OWN is what split-actor holds: two boards of exactly MAX_OWN vertices run bit-exact.
