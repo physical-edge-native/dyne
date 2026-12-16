@@ -122,7 +122,9 @@
 //!     same measures as the final "shape:" lines (coverage of surface samples, surface error, unobserved free points,
 //!     free points the distance has not reached yet); the last row equals the final report
 //!   --snapshot-every N --snapshot-dir DIR … writes the single-node shape field every N steps as DIR/shape_stepNNNNN.csv
-//!     (columns as --field-csv: gx, gy, x, y, phi, d, w, truth). The split solution is identical bit for bit
+//!     (columns as --field-csv: gx, gy, x, y, phi, d, w, truth). With --leave/--fail there is no single-node run:
+//!     the snapshots are the split field, with a last column `source` = split, and a device away leaves its region
+//!     empty (phi NaN, d and w 0) (issue #425). The split solution is identical bit for bit
 //!
 //! 実機の入力の再生 (2026-11-15、GitHub issue #2、docs/2026-11-15-hw-replay.md。指定しなければ従来と同じ動作):
 //!   --replay 経路 … 実機のノードがアクターへ渡した測距フレーム・IMU の標本 (scripts/hw_replay.py が MQTT の記録から作る
@@ -1241,6 +1243,8 @@ struct Sim {
     innov: Vec<f64>,
     /// --field-every (issue #318): the split field at each written step, assembled as the devices finish that step
     field_split: std::collections::BTreeMap<u64, Vec<f64>>,
+    /// --snapshot-every with --leave/--fail (issue #425): the split shape field at each written step
+    snap_split: std::collections::BTreeMap<u64, Fields>,
     /// For --rejoin (issue #142): what a new device is built from
     rejoin_ctx: Option<(wasmi::Engine, wasmi::Module, GridGeom)>,
     /// Leave/rejoin schedule (issue #142) and whether it is used
@@ -1518,6 +1522,18 @@ impl Sim {
             f.w = vec![0.0; nx * ny];
             read_block(&mut n.actor, &b, nx, &mut f);
             self.field_split.insert(n.cur_step + 1, f.phi);
+        }
+        // Split shape field every N steps when there is no single-node run (issue #425): a device away at that
+        // step does not step, so its region stays empty (phi NaN, d and w 0), as in the final split field
+        if self.leave_mode && self.cfg.snapshot_every > 0 && (n.cur_step + 1) % self.cfg.snapshot_every == 0 {
+            let total = self.cfg.nx * self.cfg.ny;
+            let b = n.block.clone();
+            let f = self.snap_split.entry(n.cur_step + 1).or_insert_with(|| Fields {
+                phi: vec![f64::NAN; total],
+                d: vec![0.0; total],
+                w: vec![0.0; total],
+            });
+            read_block(&mut n.actor, &b, self.cfg.nx, f);
         }
         n.phase = Phase::Computing;
         if self.replay.is_some() || self.rec.is_some() {
@@ -2713,6 +2729,7 @@ fn main() {
         last_progress_us: 0,
         innov: vec![f64::NAN; temp.len()],
         field_split: std::collections::BTreeMap::new(),
+        snap_split: std::collections::BTreeMap::new(),
         temp: temp.clone(),
         perf: cfg.perf_log.as_ref().map(|_| String::new()),
         rejoin_ctx: if cfg.rejoins.is_empty() && cfg.returns.is_empty() { None } else { Some((engine.clone(), module.clone(), geom)) },
@@ -2767,6 +2784,23 @@ fn main() {
         std::fs::create_dir_all(cfg.field_dir.as_ref().unwrap()).expect("--field-dir: create");
         for (step, phi) in &sim.field_split {
             write_npy(&field_path(&cfg, "split", *step), phi, cfg.ny, cfg.nx);
+        }
+    }
+    // --snapshot-every with --leave/--fail (issue #425): no single-node run, so the snapshots come from the split
+    // run, labelled by a last column `source` = split (without --leave/--fail they are the single-node field, as before)
+    if leave_mode && (cfg.snapshot_every > 0 || cfg.snapshot_dir.is_some()) {
+        assert!(is_shape, "--snapshot-every は格子型アクター用");
+        assert!(cfg.snapshot_every >= 1 && cfg.snapshot_dir.is_some(), "--snapshot-every N と --snapshot-dir DIR は組で指定する");
+        let dir = std::path::Path::new(cfg.snapshot_dir.as_ref().unwrap());
+        std::fs::create_dir_all(dir).expect("--snapshot-dir の作成");
+        for (step, f) in &sim.snap_split {
+            let now = scene.as_ref().unwrap().at_step(step - 1);
+            let mut csv = String::new();
+            for (i, line) in shape_field_csv(&now, f, cfg.nx, cfg.ny, &geom).lines().enumerate() {
+                csv.push_str(line);
+                csv.push_str(if i == 0 { ",source\n" } else { ",split\n" });
+            }
+            std::fs::write(dir.join(format!("shape_step{step:05}.csv")), csv).expect("--snapshot-dir への書き込み");
         }
     }
     if let Some(dn) = cfg.dump_node {

@@ -115,8 +115,9 @@
 #      (crates/dyne-sim2d/scenes/room6_move_pan4h.txt, 2x2 split, 64 steps) with --growth-csv and --snapshot-every;
 #      the split solution must be bit-exact, the surfaces covered and the free points without a distance yet must be
 #      the pinned values at steps 20, 40 and 64 (195 / 507, 262 / 0, 299 / 0), the last row must equal the final
-#      report, and 8 snapshots must be written. scripts/twin_growth.py draws the figures when matplotlib is there
-#      (required when REQUIRE_NUMPY=1, CI).
+#      report, and 8 snapshots must be written; their field columns are pinned. With device 3 failing at step 40 the
+#      snapshots come from the split run, labelled source=split, equal to the single-node ones up to step 40 (#425).
+#      scripts/twin_growth.py draws the figures when matplotlib is there (required when REQUIRE_NUMPY=1, CI).
 #  23. error bound when learned regions leave a residual (theory/guarantee/residual_bound.py, issue #159): on the
 #      idealised map of mixed classical and learned regions (r = 0.1, 0.3, 0.5; fixed-value and zero-gradient ends;
 #      nudging), ||Phi||_inf <= 1 and 200 steps with defects up to delta keep the error under initial error + n·delta,
@@ -876,6 +877,25 @@ elif [ "$nsnap" != "8" ]; then
   echo "twin-growth      FAIL ($nsnap snapshots, want 8)"; fail=1
 else
   echo "twin-growth      PASS (covered/no-distance $got; $nsnap snapshots)"
+fi
+# issue #425: the snapshots without --leave/--fail are the single-node field, pinned (grid, position, phi, d, w; the
+# truth column comes from the scene's geometry); with --fail they come from the split run, labelled `source` = split,
+# and equal the single-node snapshots bit for bit up to the failure step (device 3 fails at step 40)
+snap_sum=$(cat "$GD/snaps"/shape_step*.csv 2>/dev/null | tr -d '\r' | cut -d, -f1-7 | cksum | tr -d '\n')
+"$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_move_pan4h.txt --px 2 --py 2 --steps 64 --quiet \
+  --fail 3@40 --snapshot-every 8 --snapshot-dir "$GD/snaps-fail" > "$GD/fail.txt" 2>&1 || true
+snap_ok=1
+for st in 00008 00016 00024 00032 00040; do
+  cut -d, -f1-8 "$GD/snaps-fail/shape_step$st.csv" 2>/dev/null | tr -d '\r' | cmp -s - <(tr -d '\r' < "$GD/snaps/shape_step$st.csv") || snap_ok=0
+done
+nfail=$(ls "$GD/snaps-fail"/shape_step*.csv 2>/dev/null | wc -l | tr -d ' ')
+labels=$(cat "$GD/snaps-fail"/shape_step*.csv 2>/dev/null | tr -d '\r' | awk -F, 'NR>0 {print $NF}' | sort -u | tr '\n' ' ')
+if [ "$snap_sum" != "3924324136 1927500" ]; then
+  echo "twin-snapshots   FAIL (single-node snapshots changed: cksum '$snap_sum'; issue #425)"; fail=1
+elif ! grep -q "PASS (bit-exact)" "$GD/fail.txt" || [ "$nfail" != "8" ] || [ "$labels" != "source split " ] || [ "$snap_ok" != 1 ]; then
+  cat "$GD/fail.txt"; echo "twin-snapshots   FAIL (with --fail: $nfail snapshots, labels '$labels', equal before the failure: $snap_ok)"; fail=1
+else
+  echo "twin-snapshots   PASS (single-node snapshots unchanged; with --fail 8 split snapshots, labelled, bit-exact with the single-node ones up to the failure)"
 fi
 if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
   if ! "$PY" scripts/twin_growth.py --growth "$GD/growth.csv" --snapshots "$GD/snaps" --out "$GD/fig" > "$GD/fig.log" 2>&1 \
