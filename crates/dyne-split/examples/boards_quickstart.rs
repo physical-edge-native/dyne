@@ -28,9 +28,10 @@ const FREE_PER_BOARD: u64 = 520 * 1024 / 4;
 /// Time per WebAssembly instruction on a board: a placeholder until the boards are measured (#340).
 const NS_PER_INSTRUCTION: f64 = 100.0;
 
-/// `n` boards, all linked, each with the memory `board_memory` gives for `build` (placeholder speeds and links).
-fn boards(n: usize, build: Build, vertex_memory: u64) -> Devices {
-    let memory = board_memory(FREE_PER_BOARD, build, vertex_memory);
+/// `n` boards, all linked, each with the memory `board_memory` gives for `build` and `problem` (placeholder speeds
+/// and links).
+fn boards(n: usize, build: Build, problem: &Problem) -> Devices {
+    let memory = board_memory(FREE_PER_BOARD, build, problem);
     let b = Device { ops_per_s: 1e7, memory, joules_per_op: 1e-9, power_w: None, domain: 0, central: false };
     let mut d = Devices { devices: vec![b; n], links: Vec::new() };
     for a in 0..n {
@@ -51,8 +52,7 @@ where
     let wasm = std::fs::read(wasm_path).unwrap_or_else(|_| panic!("build split-actor first (see the top of this file): {wasm_path}"));
     // the boards' solver keeps a board's share in fixed arrays (and the network's weights in its build), so a board's
     // limit is the build's memory and a vertex count: board_memory gives room for that many of the largest vertex
-    let largest = problem.vertices.iter().map(|v| v.memory).max().unwrap_or(0);
-    let devices = boards(n, build, largest);
+    let devices = boards(n, build, problem);
     let mut options = Options::new(Choice::Greedy(GreedyOptions::default()));
     options.network = Some(NetOptions::new(0.1, 2000, 2000));
     // 1. one call: split on the PC, check against one device, write the boards' configurations, run them
