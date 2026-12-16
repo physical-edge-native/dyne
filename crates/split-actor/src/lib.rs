@@ -47,6 +47,11 @@ pub use dyne_wire::abi::split::*;
 pub const OWN_MAX: usize = 2048;
 /// Most vertices sent or received over one link.
 pub const LINK_MAX: usize = 512;
+/// Most vertices the table from vertex to slot covers (issue #421): the range from the lowest to the highest vertex
+/// a device holds or receives. A wider range falls back to binary searches.
+pub const SLOT_MAX: usize = 8192;
+/// A table entry for a received value: this bit, the link in bits 16..18, the index in the link's list below.
+const SLOT_GHOST: u32 = 1 << 31;
 /// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value).
 const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
 
@@ -78,6 +83,11 @@ pub struct State {
     ghost: [[f64; LINK_MAX]; 4],
     got: [bool; 4],
     ready: bool,
+    /// From vertex `slot_lo + i` to where its value is: 0 none, `1 + k` own vertex k, [`SLOT_GHOST`] | link << 16 | k
+    /// the k-th value received on that link; `slot_len` 0 when the range is wider than [`SLOT_MAX`] (issue #421)
+    slot: [u32; SLOT_MAX],
+    slot_lo: usize,
+    slot_len: usize,
     /// A step has been computed since `dyne_init2d` (then `dyne_set_step` is refused)
     stepped: bool,
     step: u64,
@@ -112,6 +122,9 @@ static mut S: State = State {
     ghost: [[0.0; LINK_MAX]; 4],
     got: [false; 4],
     ready: false,
+    slot: [0; SLOT_MAX],
+    slot_lo: 0,
+    slot_len: 0,
     stepped: false,
     step: 0,
     rejected: 0,
@@ -261,6 +274,7 @@ impl State {
                 0.0
             };
         }
+        self.build_slots();
         self.ready = true;
         0
     }
@@ -339,7 +353,49 @@ impl State {
     }
 
     /// The value of vertex `v` at the start of the step: own, or received over a link.
+    /// The table from vertex to slot over the range of vertices this device holds or receives (issue #421). It
+    /// changes where a value is found, never which value: own vertices and received values are disjoint (`init`
+    /// checks it), so the table gives what the binary searches give.
+    fn build_slots(&mut self) {
+        self.slot_len = 0;
+        let own = &self.own[..self.n_own];
+        let recv = (0..4).flat_map(|f| self.recv[f][..self.n_recv[f]].iter());
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for &v in own.iter().chain(recv) {
+            lo = lo.min(v as usize);
+            hi = hi.max(v as usize);
+        }
+        if lo == usize::MAX || hi - lo + 1 > SLOT_MAX {
+            return;
+        }
+        let len = hi - lo + 1;
+        self.slot[..len].fill(0);
+        for (k, &v) in self.own[..self.n_own].iter().enumerate() {
+            self.slot[v as usize - lo] = 1 + k as u32;
+        }
+        for f in 0..4 {
+            for (k, &v) in self.recv[f][..self.n_recv[f]].iter().enumerate() {
+                self.slot[v as usize - lo] = SLOT_GHOST | (f as u32) << 16 | k as u32;
+            }
+        }
+        self.slot_lo = lo;
+        self.slot_len = len;
+    }
+
     fn value(&self, v: usize) -> f64 {
+        if self.slot_len > 0 {
+            let e = match v.checked_sub(self.slot_lo) {
+                Some(i) if i < self.slot_len => self.slot[i],
+                _ => 0,
+            };
+            return if e == 0 {
+                f64::NAN
+            } else if e & SLOT_GHOST == 0 {
+                self.u[(e - 1) as usize]
+            } else {
+                self.ghost[((e >> 16) & 3) as usize][(e & 0xFFFF) as usize]
+            };
+        }
         if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {
             return self.u[k];
         }
