@@ -240,7 +240,8 @@
 #      with the same schedule (issue #373). Part of the twin, so biot's own check runs it too.
 #  49. instruction count per node and step (dyne-sim2d --perf-log, "fuel", issue #375): wasmi fuel of each dyne_step;
 #      two runs give the same per-step counts, other loss and latency give the same counts, and the totals are pinned
-#      (the same on Linux, macOS and Windows).
+#      (the same on Linux, macOS and Windows). The wave solver's count on a 32x32 block is pinned too: it swaps only
+#      the block it uses, not its whole fixed-capacity arrays (issue #377).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1376,6 +1377,15 @@ if [ "$f1" = "$FUEL_WANT" ] && [ "$f2" = "$FUEL_WANT" ] && [ "$f3" = "$FUEL_WANT
   echo "perf-fuel        PASS (200 step lines; repeatable, independent of loss and latency; split 6246650, single 5459300)"
 else
   printf '%s\n%s\n%s\n' "$f1" "$f2" "$f3"; echo "perf-fuel        FAIL (want: $FUEL_WANT)"; fail=1
+fi
+# issue #377: the wave solver swaps only the block it uses, so a 32x32 block costs about 0.1 M instructions per
+# step, not 0.9 M (the whole fixed-capacity arrays were swapped before)
+WF=$("$SIM2" --wasm crates/wave2d-actor/target/wasm32-unknown-unknown/release/wave2d_actor.wasm --quiet --nx 32 --ny 32 \
+     --px 1 --py 1 --steps 20 --perf-log "$FD/w.jsonl" | grep '^fuel' || true)
+if [ "$WF" = "fuel (wasmi, dyne_step): split 2086720 (per node [2086720]) | single 2086720" ]; then
+  echo "perf-fuel-wave   PASS (32x32, 20 steps: 2086720 instructions; no whole-array swap)"
+else
+  echo "$WF"; echo "perf-fuel-wave   FAIL (want 2086720 instructions; issue #377)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
