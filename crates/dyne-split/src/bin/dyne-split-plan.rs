@@ -12,6 +12,17 @@
 //! (the generator of `crates/split-actor/tests/mlp.rs`), the run takes as many steps as the network has layers, and
 //! `rows:N` splits every layer's rows into N blocks with the inputs on device 0.
 //!
+//! `--split best` (issue #409) chooses the split with `dyne_split::pipeline::split_and_run` (`Choice::Best`) among
+//! the tool's candidates for `--devices N` equal devices (default 4; placeholder figures for the cost model): every
+//! rectangle shape and greedy regions for heat, rows over N devices and greedy regions for the network. The choice is
+//! printed and checked bit for bit against one device.
+//!
+//! `--check-wasm FILE [--net loss,latency_us,jitter_us]` (issue #409) runs the configurations before writing them:
+//! each board as an instance of FILE (split-actor's build: the default one for heat, the `mlp` build for the network)
+//! on simulated boards over a virtual network (default `0.1,2000,2000`; `dyne_split::boards_sim::run_boards`). If
+//! every board reports its expected checksum, the files are written and `expected.txt` gets a line saying so;
+//! otherwise the boards that differ are printed, nothing is written, and the tool exits with code 3.
+//!
 //! `--floats exact` (the default) writes floating-point values as the two 32-bit halves of their bits, integers that
 //! every JSON reader reads exactly; `--floats decimal` writes readable decimals, which need a correctly rounding
 //! reader on the board.
@@ -19,12 +30,17 @@
 //! Writes `DIR/cfg_idx<i>.json` (publish to `dyne/cfg/<node id>` of the board that runs device `i`) and
 //! `DIR/expected.txt` (one line per device: `idx <i> crc32 0x........ vertices <n> links <ids>`). Without `--peers`
 //! the addresses are placeholders `<idx i>` to be replaced. Exits 2 if the firmware cannot carry the plan
-//! (more than 4 neighbouring devices, more than 170 values per link, or a configuration over 4096 bytes).
+//! (more than 4 neighbouring devices, more than 170 values per link, or a configuration over 4096 bytes), and 3 if
+//! the simulated boards do not report the expected checksums.
 
 use std::process::exit;
 
 use dyne_split::board::{board_configs, mlp_board_configs, Floats, HeatGrid, MlpNet};
+use dyne_split::boards_sim::run_boards;
 use dyne_split::build::{mlp_rows, rectangles};
+use dyne_split::netrun::NetOptions;
+use dyne_split::pipeline::{split_and_run, Choice, Options};
+use dyne_split::Split;
 use dyne_split::partition::{greedy, GreedyOptions};
 use dyne_split::{Device, Devices, Link};
 
@@ -44,6 +60,7 @@ fn main() {
     let (mut model, mut dynm, mut seed) =
         ("heat".to_string(), "crates/split-actor/models/test-67-48-48-8.dynm".to_string(), 1u64);
     let mut floats = Floats::Exact;
+    let (mut devices_n, mut check_wasm, mut net_opt) = (4usize, None::<String>, "0.1,2000,2000".to_string());
     while let Some(k) = a.next() {
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
         match k.as_str() {
@@ -58,6 +75,9 @@ fn main() {
             "--gen" => gen = v.parse().unwrap_or_else(|_| die("bad --gen")),
             "--model" => model = v,
             "--dynm" => dynm = v,
+            "--devices" => devices_n = v.parse().unwrap_or_else(|_| die("bad --devices")),
+            "--check-wasm" => check_wasm = Some(v),
+            "--net" => net_opt = v,
             "--input-seed" => seed = v.parse().unwrap_or_else(|_| die("bad --input-seed")),
             "--floats" => {
                 floats = match v.as_str() {
@@ -101,7 +121,49 @@ fn main() {
         Some(n) => n.problem(),
         None => heat.problem(),
     };
-    let s = match split.split_once(':') {
+    // equal devices for the cost model of --split best (placeholder figures)
+    let equal = |n: usize| {
+        let mut d = Devices::default();
+        for _ in 0..n {
+            d.devices.push(Device { ops_per_s: 1e7, memory: 1 << 30, joules_per_op: 1e-9, power_w: None, domain: 0, central: false });
+        }
+        for i in 0..n {
+            for j in i + 1..n {
+                d.links.push(Link { a: i, b: j, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+            }
+        }
+        d
+    };
+    let s = if split == "best" {
+        let d = equal(devices_n);
+        let mut cands: Vec<(String, Split)> = Vec::new();
+        match &net {
+            None => {
+                for px in 1..=devices_n {
+                    if devices_n % px == 0 && heat.nx / px >= 3 && heat.ny / (devices_n / px) >= 3 {
+                        cands.push((format!("rect:{px}x{}", devices_n / px), rectangles([heat.nx, heat.ny], [px, devices_n / px])));
+                    }
+                }
+            }
+            Some(n) => cands.push((format!("rows:{devices_n}"), mlp_rows(&n.widths, devices_n, 0))),
+        }
+        cands.push((format!("greedy:{devices_n}"), greedy(&problem, &d, GreedyOptions::default())));
+        let choice = Choice::Best(cands.iter().map(|c| c.1.clone()).collect());
+        let out = match &net {
+            None => split_and_run(&problem, &d, &heat, steps.min(50), &Options::new(choice)),
+            Some(n) => split_and_run(&problem, &d, n, (n.widths.len() - 1) as u64, &Options::new(choice)),
+        }
+        .unwrap_or_else(|e| die(&format!("--split best: {e}")));
+        let name = &cands.iter().find(|c| c.1 == out.split).expect("one of the candidates").0;
+        println!(
+            "split best: {name} ({:.3} ms per step by the cost model, {} bytes; bit-exact with one device: {})",
+            out.report.step_s * 1e3,
+            out.report.bytes,
+            if out.bit_exact { "yes" } else { "no" }
+        );
+        out.split
+    } else {
+        match split.split_once(':') {
         Some(("rect", p)) if net.is_none() => {
             let p: Vec<usize> = nums(p, 'x');
             rectangles([heat.nx, heat.ny], [p[0], p[1]])
@@ -123,7 +185,8 @@ fn main() {
             }
             greedy(&problem, &d, GreedyOptions::default())
         }
-        _ => die("--split rect:PXxPY (heat), rows:N (mlp), greedy:N or greedy:s1,s2,..."),
+        _ => die("--split rect:PXxPY (heat), rows:N (mlp), greedy:N, greedy:s1,s2,... or best"),
+        }
     };
     let nd = s.device.iter().max().map_or(0, |m| m + 1);
     let peers: Vec<String> = match peers {
@@ -141,6 +204,41 @@ fn main() {
             exit(2)
         }
     };
+    let mut checked = None;
+    if let Some(path) = &check_wasm {
+        let wasm = std::fs::read(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+        let n: Vec<f64> = nums(&net_opt, ',');
+        if n.len() != 3 {
+            die("--net loss,latency_us,jitter_us");
+        }
+        let net_o = NetOptions::new(n[0], n[1] as u64, n[2] as u64);
+        let run_steps = match &net {
+            Some(m) => (m.widths.len() - 1) as u64,
+            None => steps,
+        };
+        let r = match run_boards(&wasm, &boards, run_steps, &net_o) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("dyne-split-plan: the simulated boards could not run the plan: {e:?}");
+                exit(3)
+            }
+        };
+        if !r.all_expected {
+            for (b, crc) in boards.iter().zip(&r.crc32) {
+                if *crc != b.expected_crc32 {
+                    eprintln!("dyne-split-plan: simulated board idx {} reports 0x{crc:08X}, expected 0x{:08X}", b.idx, b.expected_crc32);
+                }
+            }
+            eprintln!("dyne-split-plan: the simulated boards differ from the plan; nothing written");
+            exit(3)
+        }
+        let line = format!(
+            "# checked on simulated boards: every board reports its expected checksum ({path}, network loss {} latency {} us jitter {} us: {} messages delivered, {} attempts lost, {} out of order)\n",
+            n[0], n[1] as u64, n[2] as u64, r.stats.delivered, r.stats.lost, r.stats.reordered
+        );
+        print!("{line}");
+        checked = Some(line);
+    }
     std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("{out}: {e}")));
     let mut expected = String::new();
     for b in &boards {
@@ -155,6 +253,9 @@ fn main() {
             b.json.len()
         );
         print!("{line}");
+        expected.push_str(&line);
+    }
+    if let Some(line) = checked {
         expected.push_str(&line);
     }
     std::fs::write(format!("{out}/expected.txt"), expected).unwrap_or_else(|e| die(&format!("{e}")));

@@ -202,6 +202,8 @@
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
 #      devices gives mlp-core's output bits on row and greedy splits of the network.
+#      dyne-split-plan --split best --check-wasm (issue #409) runs the heat and network plans on simulated boards
+#      (split-actor.wasm over a lossy network) before writing them, and refuses a plan for another build (exit 3).
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
 #      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
@@ -1326,6 +1328,27 @@ if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --s
   fi
   if [ -n "$PY" ]; then
     "$PY" scripts/tests/check_cluster_configs.py "$PL" || { echo "cluster-configs  FAIL"; fail=1; }
+  fi
+  # issue #409: the plan checked on simulated boards (split-actor.wasm over a lossy network) before it is written
+  SAW=crates/split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm
+  SAWM=crates/split-actor/target-mlp/wasm32-unknown-unknown/release/split_actor.wasm
+  rm -rf "$PL-best" "$PL-wrong" "$PL-mlpbest"
+  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL-best" --split best --check-wasm "$SAW" > "$PL-best.log" 2>&1 \
+     && grep -q '^split best: .*bit-exact with one device: yes' "$PL-best.log" \
+     && grep -q '^# checked on simulated boards: every board reports its expected checksum' "$PL-best/expected.txt" \
+     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlpbest" --split best --check-wasm "$SAWM" > "$PL-mlpbest.log" 2>&1 \
+     && grep -q '^# checked on simulated boards' "$PL-mlpbest/expected.txt"; then
+    set +e
+    cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-wrong" --split rows:3 --check-wasm "$SAW" > "$PL-wrong.log" 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -eq 3 ] && [ ! -e "$PL-wrong" ]; then
+      echo "split-plan-check PASS (--split best and --check-wasm: heat and network plans run on simulated boards before they are written; a plan for another build is refused, exit 3, nothing written)"
+    else
+      cat "$PL-wrong.log"; echo "split-plan-check FAIL (a network plan on the heat build must be refused with exit 3; got $rc)"; fail=1
+    fi
+  else
+    cat "$PL-best.log" "$PL-mlpbest.log" 2>/dev/null; echo "split-plan-check FAIL (issue #409)"; fail=1
   fi
 else
   cat "$PL.log"; echo "split-plan       FAIL"; fail=1
