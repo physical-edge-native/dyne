@@ -367,6 +367,67 @@ impl fmt::Display for Outcome {
     }
 }
 
+/// What [`split_and_run_on_boards`] found: the PC run, the boards' configurations, and the simulated boards' run.
+#[derive(Clone, Debug)]
+pub struct OnBoards {
+    /// The split chosen and checked on the PC ([`split_and_run`]).
+    pub outcome: Outcome,
+    /// Each board's configuration and the checksum it must report.
+    pub configs: Vec<crate::board::BoardConfig>,
+    /// The configurations run as the boards' WebAssembly build on simulated boards.
+    pub boards: crate::boards_sim::BoardsRun,
+}
+
+/// Why [`split_and_run_on_boards`] stopped.
+#[derive(Clone, Debug)]
+pub enum BoardsStop {
+    /// The PC part stopped ([`split_and_run`]'s error).
+    Split(Error),
+    /// The boards' firmware cannot carry the plan.
+    Plan(crate::board::BoardError),
+    /// The simulated boards could not run it.
+    Run(crate::boards_sim::BoardsError),
+    /// The boards ran, but a board's checksum or the field differs from the PC run.
+    Differs(std::boxed::Box<OnBoards>),
+}
+
+/// One call from a problem and the devices at hand to the boards' own solver (issue #413): [`split_and_run`] chooses
+/// and checks the split on the PC, the model writes each board's configuration ([`crate::board::BoardModel`]), and
+/// [`crate::boards_sim::run_boards`] runs them as `wasm` (split-actor's build for this model) on simulated boards,
+/// over [`Options::network`] or, without one, a network losing 10% of the messages with 2 ms latency and up to 4 ms
+/// jitter. Every board must report its expected checksum and the boards' field must equal the PC run bit for bit;
+/// otherwise [`BoardsStop::Differs`] carries what was found.
+pub fn split_and_run_on_boards<M>(
+    problem: &Problem,
+    devices: &Devices,
+    model: &M,
+    steps: u64,
+    options: &Options,
+    wasm: &[u8],
+) -> Result<OnBoards, BoardsStop>
+where
+    M: crate::board::BoardModel + Sync,
+    M::State: Send,
+{
+    let steps = model.steps(steps);
+    let outcome = split_and_run(problem, devices, model, steps, options).map_err(BoardsStop::Split)?;
+    let nb = outcome.split.device.iter().copied().max().map_or(0, |m| m + 1);
+    let peers: Vec<std::string::String> = (0..nb).map(|i| std::format!("<idx {i}>")).collect();
+    let configs = model
+        .board_configs(&outcome.split, steps, &peers, 1, crate::board::Floats::Exact)
+        .map_err(BoardsStop::Plan)?;
+    let net = options.network.clone().unwrap_or_else(|| NetOptions::new(0.1, 2000, 2000));
+    let boards = crate::boards_sim::run_boards(wasm, &configs, steps, &net).map_err(BoardsStop::Run)?;
+    let field = boards.field(&configs, problem.len());
+    let same = field.iter().zip(&outcome.split_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
+    let found = OnBoards { outcome, configs, boards };
+    if found.boards.all_expected && same && found.outcome.bit_exact {
+        Ok(found)
+    } else {
+        Err(BoardsStop::Differs(std::boxed::Box::new(found)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

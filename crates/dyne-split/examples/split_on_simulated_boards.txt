@@ -20,3 +20,12 @@ on the PC: chosen split rows over 2 boards, bit-exact with one device: yes
   network: 6 messages delivered, 3 attempts lost and sent again, 1 arrived out of order
 every board reports its expected checksum: yes
 the boards' output equals mlp-core's unsplit inference bit for bit: yes
+
+wave 41x41, 60 steps, in one call (split_and_run_on_boards):
+  chosen split: vertices per device [441, 420, 420, 400]
+  board 0: reports 0xd957fdc7, expected 0xd957fdc7
+  board 1: reports 0x77361f3e, expected 0x77361f3e
+  board 2: reports 0x6fcfcd3b, expected 0x6fcfcd3b
+  board 3: reports 0x93ee0291, expected 0x93ee0291
+  network: 480 messages delivered, 125 attempts lost and sent again, 80 arrived out of order
+the wave's boards report their expected checksums and equal the PC run: yes

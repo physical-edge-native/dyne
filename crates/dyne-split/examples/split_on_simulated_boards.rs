@@ -10,14 +10,16 @@
 //!
 //!     (cd crates/split-actor && cargo build --release --target wasm32-unknown-unknown --features mlp --target-dir target-mlp)
 //!
+//! Part 3 does the whole path in one call, `split_and_run_on_boards`, for split-actor's wave model (issue #413).
+//!
 //! Device and link figures are placeholders. Issue #405. Written by an AI assistant (Claude Code), 2026-12-16.
 
-use dyne_split::board::{board_configs, mlp_board_configs, Floats, HeatGrid, MlpNet};
+use dyne_split::board::{board_configs, mlp_board_configs, Floats, HeatGrid, MlpNet, WaveGrid};
 use dyne_split::boards_sim::run_boards;
 use dyne_split::build::{mlp_offsets, mlp_rows, rectangles};
 use dyne_split::netrun::NetOptions;
 use dyne_split::partition::{greedy, GreedyOptions};
-use dyne_split::pipeline::{split_and_run, Choice, Options};
+use dyne_split::pipeline::{split_and_run, split_and_run_on_boards, Choice, Options};
 use dyne_split::{Device, Devices, Link};
 
 const WASM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm");
@@ -132,4 +134,28 @@ fn main() {
     let same = field[off[widths.len() - 1]..].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
     println!("every board reports its expected checksum: {}", if r.all_expected { "yes" } else { "no" });
     println!("the boards' output equals mlp-core's unsplit inference bit for bit: {}", if same { "yes" } else { "no" });
+
+    // part 3: the whole path in one call, for split-actor's wave model
+    println!();
+    let wave = WaveGrid { nx: 41, ny: 41, nu2: 0.25, h: 0.025, gauss: [0.3, 0.6, 0.08, 1.0] };
+    let problem = wave.problem();
+    let candidates = vec![rectangles([41, 41], [2, 2]), rectangles([41, 41], [4, 1]), greedy(&problem, &devices, GreedyOptions::default())];
+    let mut options = Options::new(Choice::Best(candidates));
+    options.network = Some(NetOptions::new(0.2, 2000, 3000));
+    let wasm = std::fs::read(WASM).expect("build split-actor for wasm32 first");
+    match split_and_run_on_boards(&problem, &devices, &wave, STEPS, &options, &wasm) {
+        Ok(on) => {
+            println!("wave 41x41, {STEPS} steps, in one call (split_and_run_on_boards):");
+            println!("  chosen split: vertices per device {:?}", on.outcome.vertices_per_device());
+            for (c, crc) in on.configs.iter().zip(&on.boards.crc32) {
+                println!("  board {}: reports {:#010x}, expected {:#010x}", c.idx, crc, c.expected_crc32);
+            }
+            println!(
+                "  network: {} messages delivered, {} attempts lost and sent again, {} arrived out of order",
+                on.boards.stats.delivered, on.boards.stats.lost, on.boards.stats.reordered
+            );
+            println!("the wave's boards report their expected checksums and equal the PC run: yes");
+        }
+        Err(e) => println!("the wave's boards differ from the PC run: {e:?}"),
+    }
 }

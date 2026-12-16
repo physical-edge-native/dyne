@@ -358,4 +358,29 @@ mod tests {
             assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
     }
+
+    #[test]
+    fn one_call_from_the_pc_to_the_boards() {
+        use crate::pipeline::{split_and_run_on_boards, BoardsStop, Choice, Options};
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 24, ny: 20, r: 0.2, hot: [8, 14, 6, 12], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let mut d = Devices::default();
+        for _ in 0..4 {
+            d.devices.push(Device { ops_per_s: 1e7, memory: 1 << 20, joules_per_op: 1e-9, power_w: None, domain: 0, central: false });
+        }
+        for a in 0..4 {
+            for b in a + 1..4 {
+                d.links.push(Link { a, b, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+            }
+        }
+        let opts = Options::new(Choice::Best(std::vec![rectangles([24, 20], [2, 2]), rectangles([24, 20], [4, 1])]));
+        let on = split_and_run_on_boards(&p, &d, &heat, 30, &opts, &wasm).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(on.boards.all_expected && on.outcome.bit_exact && on.configs.len() == 4);
+        // a build that is not WebAssembly is refused, not run
+        assert!(matches!(split_and_run_on_boards(&p, &d, &heat, 30, &opts, b"not wasm"), Err(BoardsStop::Run(_))));
+    }
 }
