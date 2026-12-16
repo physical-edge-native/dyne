@@ -3,6 +3,9 @@
 #   dyne-sim2d --wasm <solver>.wasm --quiet --nx NX --ny NY --px 1 --py 1 --steps 10 --perf-log <file>   (heat2d adds --alpha 0.0001)
 # and read from the report's "single" total. scripts/ci-check.sh step 50 re-measures every row; the unit test in
 # crates/dyne-split/src/instructions.rs checks that the fitted constants reproduce them.
+# Fuel depends on the compiler (issue #386): these counts hold for the solvers built by the rustc below, and
+# ci-check builds them with that toolchain. Re-measure and refit when it moves.
+# compiler: rustc 1.97.0 (2d8144b78 2026-07-07)
 # solver nx ny steps instructions
 heat2d 16 16 10 217880
 heat2d 32 32 10 700760
