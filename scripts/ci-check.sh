@@ -241,6 +241,9 @@
 #  49. instruction count per node and step (dyne-sim2d --perf-log, "fuel", issue #375): wasmi fuel of each dyne_step;
 #      two runs give the same per-step counts, other loss and latency give the same counts, and the totals are pinned
 #      (the same on Linux, macOS and Windows).
+#  51. one call to split a problem, run it and check it bit for bit (dyne_split::pipeline, issue #381): the PC-only
+#      example split_heat_on_pc prints exactly crates/dyne-split/examples/split_heat_on_pc.txt, ending in a bit-exact
+#      verdict.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1376,6 +1379,15 @@ if [ "$f1" = "$FUEL_WANT" ] && [ "$f2" = "$FUEL_WANT" ] && [ "$f3" = "$FUEL_WANT
   echo "perf-fuel        PASS (200 step lines; repeatable, independent of loss and latency; split 6246650, single 5459300)"
 else
   printf '%s\n%s\n%s\n' "$f1" "$f2" "$f3"; echo "perf-fuel        FAIL (want: $FUEL_WANT)"; fail=1
+fi
+
+echo "== [51] one call to split, run and check a problem: the PC-only example (issue #381) =="
+EX_WANT=crates/dyne-split/examples/split_heat_on_pc.txt
+EX_GOT=$(cargo run -q -p dyne-split --example split_heat_on_pc 2>&1 | tr -d '\r' || true)
+if [ "$EX_GOT" = "$(tr -d '\r' < "$EX_WANT")" ] && printf '%s\n' "$EX_GOT" | tail -1 | grep -q 'bit-exact with the single-device run: yes'; then
+  echo "split-and-run    PASS (example output equals $EX_WANT; bit-exact: yes)"
+else
+  printf '%s\n' "$EX_GOT"; echo "split-and-run    FAIL (want the output in $EX_WANT; issue #381)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

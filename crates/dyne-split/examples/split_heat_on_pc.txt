@@ -1,0 +1,14 @@
+grid 48x32, 4 devices (speeds 1, 1, 4, 4), 200 steps
+  candidate rectangles 4x1: 4.624 ms per step, 1536 bytes between devices
+  candidate rectangles 2x2: 4.432 ms per step, 1280 bytes between devices
+  candidate rectangles 1x4: 4.880 ms per step, 2304 bytes between devices
+  candidate greedy regions: 3.615 ms per step, 2304 bytes between devices
+chosen split: greedy regions
+vertices per device: [154, 154, 615, 613]
+cost model, per step: 3.615 ms, 2304 bytes between devices, 1.928e-3 J
+  device 0: compute 0.847 ms, receive 1.384 ms, sends 384 B, receives 384 B
+  device 1: compute 0.847 ms, receive 2.768 ms, sends 768 B, receives 768 B
+  device 2: compute 0.846 ms, receive 2.768 ms, sends 768 B, receives 768 B
+  device 3: compute 0.843 ms, receive 1.384 ms, sends 384 B, receives 384 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
