@@ -235,8 +235,9 @@
 #  48. distance sensors that move per step (movesensor in a scene, issue #369, for phot): the shape solver fed by sensors
 #      carried across the devices' borders (crates/dyne-sim2d/scenes/room6_movesensor.txt) equals the single-device run
 #      bit for bit, on 2x2 and on 3x2 with loss and latency, and its shape score is like a static scene's (mean error
-#      below 0.02 m: free cells left by a moving sensor are not surfaces, issue #370). Part of the twin, so biot's own
-#      check runs it too.
+#      below 0.02 m: free cells left by a moving sensor are not surfaces, issue #370). A device leaving (--leave) or
+#      failing (--fail) with the shape solver, with static and moving sensors, equals the same blocks run in lockstep
+#      with the same schedule (issue #373). Part of the twin, so biot's own check runs it too.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1344,6 +1345,11 @@ echo "== [48] distance sensors that move per step, split = single (issue #369) =
 WS="crates/sdf2d-grid-actor/target/wasm32-unknown-unknown/release/sdf2d_grid_actor.wasm"
 expect_pass "movesensor-2x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet
 expect_pass "movesensor-3x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 3 --py 2 --steps 120 --loss 0.15 --lat-ms 5 --seed 4 --quiet
+# issue #373: a device leaving or failing with the shape solver, with static and with moving sensors, equals the same
+# blocks run in lockstep with the same schedule (frames and sensor poses fed by owner in both)
+expect_pass "shape-leave"      "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6.txt --px 3 --py 2 --steps 120 --leave 4@40 --loss 0.1 --lat-ms 3 --seed 2 --quiet
+expect_pass "movesensor-leave" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --leave 1@50 --quiet
+expect_pass "movesensor-fail"  "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --fail 3@60 --quiet
 # issue #370: free cells left by a moving sensor are not counted as surface; the score is like the static scene's
 MEAN=$("$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet \
        | sed -n 's/^shape: surface points [0-9]* | |phi-truth| mean \([0-9.]*\) m.*/\1/p')
