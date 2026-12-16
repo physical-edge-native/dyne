@@ -1,0 +1,25 @@
+network [67, 48, 48, 8] (6008 parameters), 3 devices (speeds 1, 1, 4), one inference = 3 steps
+  candidate all on the fast device: 0.886 ms per inference, 0 bytes between devices
+  candidate rows over 2 devices: 7.531 ms per inference, 3912 bytes between devices
+  candidate rows over 3 devices: 10.334 ms per inference, 7824 bytes between devices
+  candidate greedy regions: 7.262 ms per inference, 3864 bytes between devices
+
+best by the cost model: all on the fast device
+vertices per device: [0, 0, 171]
+cost model, per step: 0.295 ms, 0 bytes between devices, 1.181e-5 J
+  device 0: compute 0.000 ms, receive 0.000 ms, sends 0 B, receives 0 B
+  device 1: compute 0.000 ms, receive 0.000 ms, sends 0 B, receives 0 B
+  device 2: compute 0.295 ms, receive 0.000 ms, sends 0 B, receives 0 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
+output equals mlp-core's unsplit inference bit for bit: yes
+
+given: rows over 3 devices: rows over 3 devices
+vertices per device: [102, 35, 34]
+cost model, per step: 3.445 ms, 2608 bytes between devices, 2.098e-3 J
+  device 0: compute 0.397 ms, receive 2.512 ms, sends 1584 B, receives 512 B
+  device 1: compute 0.397 ms, receive 3.048 ms, sends 512 B, receives 1048 B
+  device 2: compute 0.097 ms, receive 3.048 ms, sends 512 B, receives 1048 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes
+output equals mlp-core's unsplit inference bit for bit: yes

@@ -252,6 +252,9 @@
 #  52. the guide "split your own model" (docs/en/split-your-own-model.md, issue #383): its example, a ring of
 #      oscillators with chords, prints exactly the two outputs the guide quotes: bit-exact, and with the model broken
 #      on purpose, not bit-exact with the first difference named.
+#  53. a small control network split with dyne-split (issue #391): the example split_leg_policy (erg's leg-policy
+#      shape, 67-48-48-8) prints exactly crates/dyne-split/examples/split_leg_policy.txt, in which every run is bit-exact
+#      and equals mlp-core's unsplit inference bit for bit.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1475,6 +1478,17 @@ if [ "$R_GOT" = "$(tr -d '\r' < "$RW")" ] && [ "$B_GOT" = "$(tr -d '\r' < "$RB")
   echo "guide-ring       PASS (outputs equal $RW and $RB: bit-exact, and the broken model's first difference named)"
 else
   printf '%s\n----\n%s\n' "$R_GOT" "$B_GOT"; echo "guide-ring       FAIL (want the outputs in $RW and $RB; issue #383)"; fail=1
+fi
+
+echo "== [53] a small control network split with dyne-split: erg's leg-policy shape (issue #391) =="
+LW=crates/dyne-split/examples/split_leg_policy.txt
+L_GOT=$(cargo run -q -p dyne-split --example split_leg_policy 2>&1 | tr -d '\r' || true)
+if [ "$L_GOT" = "$(tr -d '\r' < "$LW")" ] \
+   && [ "$(printf '%s\n' "$L_GOT" | grep -c "inference bit for bit: yes")" -eq 2 ] \
+   && ! printf '%s\n' "$L_GOT" | grep -q 'single-device run: no'; then
+  echo "leg-policy       PASS (output equals $LW; both runs equal mlp-core's unsplit inference bit for bit)"
+else
+  printf '%s\n' "$L_GOT"; echo "leg-policy       FAIL (want the output in $LW; issue #391)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
