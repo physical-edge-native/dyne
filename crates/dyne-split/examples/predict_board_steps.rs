@@ -6,11 +6,13 @@
 //!
 //! The instruction counts are those of one compiled build (CI builds it with the pinned toolchain of issue #386).
 //! The time per instruction is **a placeholder** until the boards are measured: on the hardware day (#340), a board's
-//! measured time per step goes into `calibrate`, and the prediction uses the result. Written by an AI assistant
-//! (Claude Code), 2026-12-16.
+//! measured time per step goes into `calibrate`, and the prediction uses the result. Each shape also runs on one
+//! shared radio channel (issue #435, `SharedChannel::placeholder`: placeholder figures too) with 1 % loss and the
+//! firmware's 100 ms resend, printing the median step, the steps over 100 ms and the resends, the figures the
+//! hardware day records. Written by an AI assistant (Claude Code), 2026-12-16.
 
 use dyne_split::board::{board_configs, Floats, HeatGrid};
-use dyne_split::boards_sim::{calibrate, run_boards_timed, Timing};
+use dyne_split::boards_sim::{calibrate, run_boards_on_channel, run_boards_timed, SharedChannel, Timing};
 use dyne_split::build::rectangles;
 use dyne_split::exec::Schedule;
 use dyne_split::netrun::NetOptions;
@@ -19,6 +21,8 @@ const DEFAULT_WASM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/
 const STEPS: u64 = 20;
 /// A placeholder time per instruction, not a measurement.
 const PLACEHOLDER_NS: f64 = 100.0;
+/// Steps of the shared-channel run (issue #435), as many as the hardware day runs per shape.
+const STEPS_CHANNEL: u64 = 200;
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| DEFAULT_WASM.to_string());
@@ -50,5 +54,20 @@ fn main() {
         let t = calibrate(0.03, busiest);
         println!("  if the busiest board measured 30 ms per step: {:.1} ns per instruction", t.ns_per_instruction);
         assert!(r.all_expected, "the timing does not change the results");
+        // issue #435: all boards on one shared channel (placeholder figures) with node-esp32's 100 ms resend, and
+        // the figures the hardware day records: median step, slow steps, resends
+        let configs = board_configs(&heat, &split, STEPS_CHANNEL, &peers, 1, Floats::Exact).expect("the plan fits");
+        let mut net = NetOptions::new(0.01, 2000, 0);
+        net.resend_us = 100_000;
+        let ch = SharedChannel::placeholder();
+        let r = run_boards_on_channel(&wasm, &configs, STEPS_CHANNEL, &net, &Schedule::default(), Some(Timing { ns_per_instruction: PLACEHOLDER_NS }), Some(ch))
+            .expect("the boards run");
+        let s = r.step_summary(100_000);
+        println!(
+            "  on one shared channel ({} hops, {} us per hop, {} MB/s, {} us per message received: placeholders), 1 % loss, 100 ms resend, {STEPS_CHANNEL} steps:",
+            ch.hops, ch.per_hop_us, ch.bytes_per_s / 1e6, ch.handle_us
+        );
+        println!("    median step {:.2} ms, {} steps over 100 ms, {} resends", s.median_step_us as f64 / 1e3, s.slow_steps, s.resends);
+        assert!(r.all_expected, "the channel does not change the results");
     }
 }
