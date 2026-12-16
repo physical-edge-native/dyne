@@ -249,6 +249,9 @@
 #  51. one call to split a problem, run it and check it bit for bit (dyne_split::pipeline, issue #381): the PC-only
 #      example split_heat_on_pc prints exactly crates/dyne-split/examples/split_heat_on_pc.txt, ending in a bit-exact
 #      verdict.
+#  52. the guide "split your own model" (docs/en/split-your-own-model.md, issue #383): its example, a ring of
+#      oscillators with chords, prints exactly the two outputs the guide quotes: bit-exact, and with the model broken
+#      on purpose, not bit-exact with the first difference named.
 #  53. a small control network split with dyne-split (issue #391): the example split_leg_policy (erg's leg-policy
 #      shape, 67-48-48-8) prints exactly crates/dyne-split/examples/split_leg_policy.txt, in which every run is bit-exact
 #      and equals mlp-core's unsplit inference bit for bit.
@@ -1461,6 +1464,20 @@ if [ "$EX_GOT" = "$(tr -d '\r' < "$EX_WANT")" ] && printf '%s\n' "$EX_GOT" | tai
   echo "split-and-run    PASS (example output equals $EX_WANT; bit-exact: yes)"
 else
   printf '%s\n' "$EX_GOT"; echo "split-and-run    FAIL (want the output in $EX_WANT; issue #381)"; fail=1
+fi
+
+echo "== [52] guide: split your own model, a ring of oscillators (issue #383) =="
+RW=crates/dyne-split/examples/split_ring_oscillators.txt
+RB=crates/dyne-split/examples/split_ring_oscillators_broken.txt
+R_GOT=$(cargo run -q -p dyne-split --example split_ring_oscillators 2>&1 | tr -d '\r' || true)
+B_GOT=$(cargo run -q -p dyne-split --example split_ring_oscillators -- --broken 2>&1 | tr -d '\r' || true)
+if [ "$R_GOT" = "$(tr -d '\r' < "$RW")" ] && [ "$B_GOT" = "$(tr -d '\r' < "$RB")" ] \
+   && printf '%s\n' "$R_GOT" | tail -1 | grep -q 'single-device run: yes' \
+   && printf '%s\n' "$B_GOT" | grep -q '^first difference: after step' \
+   && printf '%s\n' "$B_GOT" | tail -1 | grep -q 'single-device run: no'; then
+  echo "guide-ring       PASS (outputs equal $RW and $RB: bit-exact, and the broken model's first difference named)"
+else
+  printf '%s\n----\n%s\n' "$R_GOT" "$B_GOT"; echo "guide-ring       FAIL (want the outputs in $RW and $RB; issue #383)"; fail=1
 fi
 
 echo "== [53] a small control network split with dyne-split: erg's leg-policy shape (issue #391) =="
