@@ -199,7 +199,7 @@
 #      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
 #      field equals dyne_split::exec::run bit for bit, for heat and for waves (issue #350; the wave also equals
 #      dyne-native's own solver); a malformed plan is refused. The device builds (8 KiB stack) need 2 pages of
-#      linear memory, 3 with the network (#430) (issue #421: the table from vertex to slot adds none). The boards' configurations
+#      linear memory, also with the network (#430, #437) (issue #421: the table from vertex to slot adds none). The boards' configurations
 #      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives, and
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
@@ -1336,7 +1336,7 @@ else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
 # issue #421: the table from vertex to slot must not add a 64 KiB page to the device builds (8 KiB stack): 2 pages
-# (128 KiB) for heat and waves; 3 pages (192 KiB) with the network since issue #430 (4 before: the model was copied).
+# (128 KiB) for heat and waves, and 2 with the network since issue #437 (3 after #430, 4 before: the model was copied).
 # Issue #429: the bytes the stack and static data take (__heap_base) are printed too, so savings inside a page show
 if [ -n "$PY" ]; then
   sa_pages=""; sa_used=""
@@ -1348,10 +1348,10 @@ if [ -n "$PY" ]; then
       && sa_used="$sa_used $(( $("$PY" scripts/wasm_memory_pages.py --used "$SAW" | tr -d '\r') / 1024 ))"
   done
   set -- $sa_used
-  if [ "$sa_pages" = " 2 3" ]; then
-    echo "split-actor-mem  PASS (device builds with an 8 KiB stack: 2 pages ($1 KiB used), 3 pages with the network ($2 KiB used))"
+  if [ "$sa_pages" = " 2 2" ]; then
+    echo "split-actor-mem  PASS (device builds with an 8 KiB stack: 2 pages ($1 KiB used), 2 pages with the network ($2 KiB used))"
   else
-    echo "split-actor-mem  FAIL (pages:$sa_pages, used KiB:$sa_used, want 2 and 3 pages; issues #421, #429, #430)"; fail=1
+    echo "split-actor-mem  FAIL (pages:$sa_pages, used KiB:$sa_used, want 2 and 2 pages; issues #421, #429, #430, #437)"; fail=1
   fi
 else
   echo "split-actor-mem  SKIP (no Python)"
