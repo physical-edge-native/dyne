@@ -44,6 +44,8 @@ pub mod instructions;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod threads;
+#[cfg(feature = "std")]
+pub mod pipeline;
 
 /// A unit of work and state.
 #[derive(Clone, Copy, Debug, PartialEq)]

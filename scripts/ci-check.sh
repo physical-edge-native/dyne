@@ -246,6 +246,9 @@
 #  50. instructions per step of the 2D heat and wave solvers for dyne-split (issue #379): dyne-sim2d gives every count in
 #      crates/dyne-split/data/instructions.txt, from which dyne_split::instructions is fitted (wasmi fuel: instructions,
 #      not time or energy), built by the same pinned rustc, which the data file names (issue #386).
+#  51. one call to split a problem, run it and check it bit for bit (dyne_split::pipeline, issue #381): the PC-only
+#      example split_heat_on_pc prints exactly crates/dyne-split/examples/split_heat_on_pc.txt, ending in a bit-exact
+#      verdict.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1446,6 +1449,15 @@ else
   else
     echo "instructions     FAIL (a solver's instruction count changed: re-measure $IDATA and refit dyne_split::instructions; issue #379)"; fail=1
   fi
+fi
+
+echo "== [51] one call to split, run and check a problem: the PC-only example (issue #381) =="
+EX_WANT=crates/dyne-split/examples/split_heat_on_pc.txt
+EX_GOT=$(cargo run -q -p dyne-split --example split_heat_on_pc 2>&1 | tr -d '\r' || true)
+if [ "$EX_GOT" = "$(tr -d '\r' < "$EX_WANT")" ] && printf '%s\n' "$EX_GOT" | tail -1 | grep -q 'bit-exact with the single-device run: yes'; then
+  echo "split-and-run    PASS (example output equals $EX_WANT; bit-exact: yes)"
+else
+  printf '%s\n' "$EX_GOT"; echo "split-and-run    FAIL (want the output in $EX_WANT; issue #381)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
