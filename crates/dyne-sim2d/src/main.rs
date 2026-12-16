@@ -109,9 +109,13 @@
 //!     the firmware is to write (docs/design/2026-11-26-coop-perf-log.md); scripts/coop_perf.py analyses it
 //!     With --perf-log each step line also has "fuel": the instructions that node's dyne_step executed, counted by
 //!     wasmi's fuel metering (wasmi 0.47: one unit per basic instruction, more for calls, memory and copies, by its fixed
-//!     cost table). It is deterministic and the same on every OS, and does not depend on message loss or latency. The
-//!     report adds a line `fuel (wasmi, dyne_step): split TOTAL (per node [...]) | single TOTAL` (issue #375). Without
-//!     --perf-log fuel metering is off and nothing changes.
+//!     cost table). It is deterministic: for one compiled .wasm file it is the same on every OS, and it does not depend
+//!     on message loss or latency. It is NOT the same across compilers: another rustc can compile the same solver to
+//!     other instructions (issue #386, phot#59). The report adds a line
+//!     `fuel (wasmi, dyne_step): split TOTAL (per node [...]) | single TOTAL` (issue #375) and a line
+//!     `fuel compiler: rustc X` with the compiler named in the .wasm file's producers section; the perf log's run
+//!     header records it as "wasm_rustc" (null if the file names none). Without --perf-log fuel metering is off and
+//!     nothing changes.
 //!
 //! How the twin grows (2026-11-25, GitHub issue #157; nothing changes without the options):
 //!   --growth-csv PATH … scores the single-node shape solution after every step against the scene at that step, with the
@@ -1192,7 +1196,7 @@ struct Node {
     /// --perf-log: start of the current step and end of its wait (virtual µs)
     perf_t0: u64,
     perf_t1: u64,
-    /// --perf-log (issue #375): wasmi fuel the last dyne_step consumed (deterministic, the same on every OS), and
+    /// --perf-log (issue #375): wasmi fuel the last dyne_step consumed (deterministic for one .wasm file; issue #386), and
     /// the total over the run
     perf_fuel: u64,
     fuel_total: u64,
@@ -2332,6 +2336,61 @@ fn lockstep_reference(
     f
 }
 
+/// The rustc version that built a .wasm file, from its "producers" custom section (`processed-by` field, `rustc`
+/// entry), or None if the file names none (issue #386: wasmi fuel depends on the compiler).
+fn wasm_rustc(wasm: &[u8]) -> Option<String> {
+    fn leb(b: &[u8], i: &mut usize) -> Option<usize> {
+        let (mut v, mut shift) = (0usize, 0);
+        loop {
+            let x = *b.get(*i)?;
+            *i += 1;
+            v |= ((x & 0x7f) as usize) << shift;
+            if x & 0x80 == 0 {
+                return Some(v);
+            }
+            shift += 7;
+            if shift > 35 {
+                return None;
+            }
+        }
+    }
+    fn name<'a>(b: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+        let n = leb(b, i)?;
+        let s = b.get(*i..*i + n)?;
+        *i += n;
+        Some(s)
+    }
+    if wasm.get(0..4)? != b"\0asm" {
+        return None;
+    }
+    let mut i = 8;
+    while i < wasm.len() {
+        let id = wasm[i];
+        i += 1;
+        let size = leb(wasm, &mut i)?;
+        let end = i.checked_add(size)?;
+        let body = wasm.get(i..end)?;
+        i = end;
+        if id != 0 {
+            continue;
+        }
+        let mut j = 0;
+        if name(body, &mut j)? != b"producers" {
+            continue;
+        }
+        for _ in 0..leb(body, &mut j)? {
+            let field = name(body, &mut j)?;
+            for _ in 0..leb(body, &mut j)? {
+                let (tool, version) = (name(body, &mut j)?, name(body, &mut j)?);
+                if field == b"processed-by" && tool == b"rustc" {
+                    return std::str::from_utf8(version).ok().map(str::to_string);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     let mut cfg = parse_args();
     let (px, py) = (cfg.px, cfg.py);
@@ -2355,7 +2414,8 @@ fn main() {
 
     let bytes = std::fs::read(&cfg.wasm).expect("wasmの読み込み");
     // --perf-log (issue #375): wasmi fuel metering counts the instructions each step executes, by wasmi's fixed
-    // rules, the same on every OS; off without the option, so nothing else changes
+    // rules: the same on every OS for this .wasm file, not across compilers (issue #386); off without the option
+    let wasm_rustc = wasm_rustc(&bytes);
     let engine = if cfg.perf_log.is_some() {
         let mut c = wasmi::Config::default();
         c.consume_fuel(true);
@@ -2665,8 +2725,9 @@ fn main() {
     sim.run();
     if let (Some(path), Some(lines)) = (&cfg.perf_log, &sim.perf) {
         let head = format!(
-            "{{\"k\":\"run\",\"source\":\"dyne-sim2d\",\"nodes\":{},\"steps\":{},\"step_us\":{},\"lat_us\":{},\"lat_jitter_us\":{},\"loss\":{},\"seed\":{}}}\n",
-            sim.nodes.len(), cfg.steps, cfg.step_us, cfg.lat_us, cfg.lat_jitter_us, cfg.loss, cfg.seed
+            "{{\"k\":\"run\",\"source\":\"dyne-sim2d\",\"nodes\":{},\"steps\":{},\"step_us\":{},\"lat_us\":{},\"lat_jitter_us\":{},\"loss\":{},\"seed\":{},\"wasm_rustc\":{}}}\n",
+            sim.nodes.len(), cfg.steps, cfg.step_us, cfg.lat_us, cfg.lat_jitter_us, cfg.loss, cfg.seed,
+            wasm_rustc.as_ref().map_or("null".to_string(), |r| format!("\"{r}\""))
         );
         std::fs::write(path, head + lines).expect("--perf-log の書き込み");
     }
@@ -3143,6 +3204,8 @@ fn main() {
         let total: u64 = sim.nodes.iter().map(|n| n.fuel_total).sum();
         let single = single_fuel.map_or("not solved".to_string(), |f| f.to_string());
         writeln!(out, "fuel (wasmi, dyne_step): split {total} (per node [{}]) | single {single}", per.join(", ")).unwrap();
+        // issue #386: fuel depends on the compiled code, so name the compiler next to it
+        writeln!(out, "fuel compiler: {}", wasm_rustc.as_ref().map_or("unknown (no producers section)".to_string(), |r| format!("rustc {r}"))).unwrap();
     }
     // 実機の再生: 設定の食い違い、CRC32 の照合、ノードごとの計数と最後の CRC32 (scripts/hw_replay.py が読む)
     let mut replay_ok = true;
@@ -3273,4 +3336,34 @@ fn main() {
 
     let diverged_run = do_single && !leave_mode && (diverged.0 > 0 || diverged.1 > 0);
     std::process::exit(if diverged_run { 2 } else if mismatch == 0 && pass { 0 } else { 1 });
+}
+
+#[cfg(test)]
+mod wasm_rustc_tests {
+    use super::wasm_rustc;
+
+    fn custom(name: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![name.len() as u8];
+        body.extend_from_slice(name);
+        body.extend_from_slice(payload);
+        let mut s = vec![0u8, body.len() as u8];
+        s.extend(body);
+        s
+    }
+
+    /// issue #386: the compiler is read from the producers section, after any other section
+    #[test]
+    fn reads_the_rustc_version_from_the_producers_section() {
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend([1u8, 1, 0]); // a type section with no types
+        w.extend(custom(b"name", b"\0"));
+        let mut p = vec![2u8];
+        p.extend(b"\x08language\x01\x04Rust\x00");
+        p.extend(b"\x0cprocessed-by\x01\x05rustc\x061.97.0");
+        w.extend(custom(b"producers", &p));
+        assert_eq!(wasm_rustc(&w).as_deref(), Some("1.97.0"));
+        assert_eq!(wasm_rustc(b"\0asm\x01\0\0\0"), None);
+        assert_eq!(wasm_rustc(b"not wasm"), None);
+        assert_eq!(wasm_rustc(&w[..w.len() - 3]), None, "a cut file gives none, not a panic");
+    }
 }
