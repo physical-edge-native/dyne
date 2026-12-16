@@ -229,6 +229,8 @@
 #      --predict (issue #363) with the boards' figures of docs/research/2026-12-15-grid-split-on-the-boards.md (41x41 on
 #      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model and rect:2x2 in the
 #      overlapped one, as the note and the hardware-day plan (#340) state.
+#      The table with measured instructions per point (--ops-per-point heat2d, issue #395) equals
+#      crates/dyne-split/tests/compare-heat2d.md.
 #  47. the bit-exact conditions document (docs/2026-12-12-bit-exact-conditions.md, issue #365): every row of its
 #      tables names what backs it, and every CI step a row cites exists in this script
 #      (scripts/tests/check_bit_exact_doc.py).
@@ -1334,8 +1336,10 @@ echo "== [46] partitioners compared on Dyne's cases (dyne-split-compare, issue #
 if cargo run -q --release -p dyne-split --bin dyne-split-compare > target/ci-split-compare.md 2> target/ci-split-compare.log \
    && diff -u <(tr -d '\r' < crates/dyne-split/tests/compare.md) <(tr -d '\r' < target/ci-split-compare.md) > target/ci-split-compare.diff; then
   # (a Windows checkout may give the pinned files CRLF line ends)
-  if diff -q <(grep '^|' docs/research/2026-12-14-partitioner-comparison.md | tr -d '\r') <(tr -d '\r' < crates/dyne-split/tests/compare.md) > /dev/null; then
-    echo "split-compare    PASS ($(grep -c '^| [gn]' target/ci-split-compare.md) rows equal the pinned table and the research note)"
+  if diff -q <(grep '^|' docs/research/2026-12-14-partitioner-comparison.md | tr -d '\r') <(tr -d '\r' < crates/dyne-split/tests/compare.md) > /dev/null \
+     && diff -q <(target/release/dyne-split-compare${EXE} --ops-per-point heat2d | tr -d '\r') \
+                <(tr -d '\r' < crates/dyne-split/tests/compare-heat2d.md) > /dev/null; then
+    echo "split-compare    PASS ($(grep -c '^| [gn]' target/ci-split-compare.md) rows equal the pinned table and the research note; the table with measured instructions per point (heat2d, issue #395) equals its pinned copy)"
   else
     echo "split-compare    FAIL (the research note's table differs from crates/dyne-split/tests/compare.md)"; fail=1
   fi

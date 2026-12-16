@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! dyne-split-compare            # prints the table (Markdown) to standard output
+//! dyne-split-compare --ops-per-point heat2d   # the same with measured instructions per grid point
 //! dyne-split-compare --predict --grid 41 --devices 4 --us-per-point 67 --rtt-ms 4 [--bytes-per-s 1e6]
 //! ```
 //!
@@ -31,10 +32,18 @@
 //! links of 10^6 bytes per second, 1 ms latency, no loss and 10^-7 J per bit. They are not measurements of the
 //! ESP32 boards (issue #247 measures those). Every number is computed, deterministically, so CI pins the table.
 //!
+//! `--ops-per-point heat2d|wave2d|<number>` (issue #395) replaces the grid cases' placeholder of 10 operations per
+//! point: `heat2d` and `wave2d` take the measured per-point instructions of Dyne's solvers
+//! (`dyne_split::instructions`, 53.1 and 82; the per-block and per-face terms are left out because a vertex cannot
+//! carry them). Device speed is then read as instructions per second, still a placeholder. CI pins the `heat2d`
+//! table too (`crates/dyne-split/tests/compare-heat2d.md`); with it every case's best shape stays the same as with
+//! the placeholder, and only the step times grow.
+//!
 //! Written by an AI assistant (Claude Code), 2026-12-14.
 
 use dyne_split::build::{grid, mlp, mlp_rows, rectangles, Stencil};
 use dyne_split::partition::{best_grid_split, best_rectangles, greedy, weighted_runs, GreedyOptions, GridShape};
+use dyne_split::instructions::{HEAT2D, WAVE2D};
 use dyne_split::{evaluate, evaluate_with, Device, Devices, Link, Problem, ReceiveModel, Split, Vertex};
 
 /// Devices of the given relative speeds (1.0 = 10^7 operations per second), every pair linked.
@@ -161,7 +170,16 @@ fn main() {
     println!("| case | devices | partitioner | bytes/step | step (ms) | max load / ideal | J/step | max neighbours |");
     println!("|---|---|---|---:|---:|---:|---:|---:|");
     // heat and waves share this graph (the 5-point stencil); only the operations per point differ
-    let point = Vertex { ops: 10.0, memory: 16, out_bytes: 8, raw_owner: None };
+    let ops = match args.iter().position(|a| a == "--ops-per-point").map(|i| args.get(i + 1).map(String::as_str)) {
+        None => 10.0,
+        Some(Some("heat2d")) => HEAT2D.per_point,
+        Some(Some("wave2d")) => WAVE2D.per_point,
+        Some(v) => v.and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+            eprintln!("dyne-split-compare: --ops-per-point needs heat2d, wave2d or a number");
+            std::process::exit(1)
+        }),
+    };
+    let point = Vertex { ops, memory: 16, out_bytes: 8, raw_owner: None };
     let speed_sets: [&[f64]; 5] = [&[1.0; 2], &[1.0; 4], &[1.0; 6], &[1.0; 9], &[3.0, 1.0, 1.0, 2.0]];
     for n in [41usize, 161] {
         let p = grid([n, n], Stencil::Axis, point);
