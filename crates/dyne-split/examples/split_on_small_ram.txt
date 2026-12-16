@@ -1,0 +1,17 @@
+grid 160x120 (300.0 KiB of field); 4 ESP32 boards, 520 KiB SRAM each (datasheet), 25% of it for the field: 130.0 KiB
+  candidate 0: all on one board
+  candidate 1: strips over 2 boards
+  candidate 2: strips over 3 boards
+  candidate 3: rectangles 2x2 over 4 boards
+  candidate 4: greedy regions
+chosen: candidate 3, rectangles 2x2 over 4 boards
+candidate 0 rejected: device 0 needs 300.0 KiB of memory and has 130.0 KiB
+candidate 1 rejected: device 0 needs 150.0 KiB of memory and has 130.0 KiB; device 1 needs 150.0 KiB of memory and has 130.0 KiB
+vertices per device: [4800, 4800, 4800, 4800]
+cost model, per step: 29.520 ms, 4480 bytes between devices, 4.640e-3 J
+  device 0: compute 26.400 ms, receive 3.120 ms, sends 1120 B, receives 1120 B
+  device 1: compute 26.400 ms, receive 3.120 ms, sends 1120 B, receives 1120 B
+  device 2: compute 26.400 ms, receive 3.120 ms, sends 1120 B, receives 1120 B
+  device 3: compute 26.400 ms, receive 3.120 ms, sends 1120 B, receives 1120 B
+bytes sent match the cost model: yes
+bit-exact with the single-device run: yes

@@ -124,6 +124,22 @@ pub struct Outcome {
     pub first_difference: Option<Difference>,
     /// What the virtual network did, when [`Options::network`] was set.
     pub network: Option<NetStats>,
+    /// With [`Choice::Best`]: every candidate as evaluated, in the order given, with the hard constraints it breaks
+    /// (issue #399). Empty for the other choices.
+    pub candidates: Vec<Candidate>,
+}
+
+/// A candidate split of [`Choice::Best`] as evaluated by the cost model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    /// Its position in the list given.
+    pub index: usize,
+    /// Its modelled step time in seconds (infinite if the split is malformed).
+    pub step_s: f64,
+    /// Its modelled bytes between devices per step.
+    pub bytes: u64,
+    /// The hard constraints it breaks; empty if it is allowed.
+    pub violations: Vec<Violation>,
 }
 
 /// Where a split run and the single-device run first differ (issue #382).
@@ -202,7 +218,13 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::NoCandidate => write!(f, "no candidate split was given"),
-            Error::Violations(_, v) => write!(f, "the split breaks {} hard constraint(s): {:?}", v.len(), v),
+            Error::Violations(_, v) => {
+                write!(f, "the split breaks {} hard constraint(s)", v.len())?;
+                for x in v {
+                    write!(f, "; {x}")?;
+                }
+                Ok(())
+            }
             Error::Exec(e) => write!(f, "the run failed: {e:?}"),
         }
     }
@@ -210,14 +232,14 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn choose(problem: &Problem, devices: &Devices, choice: &Choice, deadline_s: f64) -> Result<Split, Error> {
+fn choose(problem: &Problem, devices: &Devices, choice: &Choice, deadline_s: f64) -> Result<(Split, Vec<Candidate>), Error> {
     match choice {
-        Choice::Given(s) => Ok(s.clone()),
-        Choice::Greedy(opt) => Ok(greedy(problem, devices, *opt)),
+        Choice::Given(s) => Ok((s.clone(), Vec::new())),
+        Choice::Greedy(opt) => Ok((greedy(problem, devices, *opt), Vec::new())),
         Choice::Best(cands) => {
-            let mut best: Option<(bool, f64, u64, &Split)> = None;
-            for s in cands {
-                let broken = !check(problem, devices, s, deadline_s).is_empty();
+            let mut evaluated = Vec::with_capacity(cands.len());
+            for (index, s) in cands.iter().enumerate() {
+                let violations = check(problem, devices, s, deadline_s);
                 // a malformed split cannot be evaluated: rank it last
                 let (step_s, bytes) = if s.device.len() == problem.len()
                     && s.device.iter().all(|&d| d < devices.devices.len())
@@ -227,16 +249,18 @@ fn choose(problem: &Problem, devices: &Devices, choice: &Choice, deadline_s: f64
                 } else {
                     (f64::INFINITY, u64::MAX)
                 };
-                let better = match best {
-                    None => true,
-                    // strictly better only, so the earliest candidate wins ties
-                    Some((b_broken, b_step, b_bytes, _)) => (broken, step_s, bytes) < (b_broken, b_step, b_bytes),
-                };
-                if better {
-                    best = Some((broken, step_s, bytes, s));
+                evaluated.push(Candidate { index, step_s, bytes, violations });
+            }
+            let mut best: Option<&Candidate> = None;
+            for c in &evaluated {
+                let key = (!c.violations.is_empty(), c.step_s, c.bytes);
+                // strictly better only, so the earliest candidate wins ties
+                if best.is_none_or(|b| key < (!b.violations.is_empty(), b.step_s, b.bytes)) {
+                    best = Some(c);
                 }
             }
-            best.map(|b| b.3.clone()).ok_or(Error::NoCandidate)
+            let i = best.ok_or(Error::NoCandidate)?.index;
+            Ok((cands[i].clone(), evaluated))
         }
     }
 }
@@ -248,7 +272,7 @@ where
     M: VertexModel + Sync,
     M::State: Send,
 {
-    let split = choose(problem, devices, &options.choice, options.deadline_s)?;
+    let (split, candidates) = choose(problem, devices, &options.choice, options.deadline_s)?;
     let violations = check(problem, devices, &split, options.deadline_s);
     if violations.contains(&Violation::Malformed) {
         return Err(Error::Exec(ExecError::Malformed));
@@ -269,7 +293,7 @@ where
         && split_run.values.iter().zip(&single_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
     let traffic_matches_model = split_run.bytes_per_step.iter().all(|&b| b == report.bytes);
     let first_difference = if bit_exact { None } else { first_difference(problem, &split, model, steps)? };
-    Ok(Outcome { split, report, violations, split_run, single_run, bit_exact, traffic_matches_model, first_difference, network })
+    Ok(Outcome { split, report, violations, split_run, single_run, bit_exact, traffic_matches_model, first_difference, network, candidates })
 }
 
 impl Outcome {
@@ -287,6 +311,13 @@ impl Outcome {
 impl fmt::Display for Outcome {
     /// A short summary: the split, its modelled costs, and the verdicts.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.candidates.iter().filter(|c| !c.violations.is_empty()) {
+            write!(f, "candidate {} rejected:", c.index)?;
+            for (k, v) in c.violations.iter().enumerate() {
+                write!(f, "{} {v}", if k == 0 { "" } else { ";" })?;
+            }
+            writeln!(f)?;
+        }
         writeln!(f, "vertices per device: {:?}", self.vertices_per_device())?;
         writeln!(
             f,
@@ -507,6 +538,24 @@ mod tests {
         let n = out.network.as_ref().expect("network statistics");
         assert!(n.lost > 0 && n.reordered > 0, "{n:?}");
         assert!(std::format!("{out}").contains("virtual network: "));
+    }
+
+    #[test]
+    fn best_says_why_candidates_are_rejected() {
+        // 16 bytes per vertex: 30 vertices need 480 bytes; devices of 200 bytes hold at most 12
+        let (p, d) = (problem(), devices(&[1e6, 1e6, 1e6], 200));
+        let even = rectangles([30], [3]); // 10 each: 160 bytes, fits
+        let lopsided = split_of(&[20, 5, 5]); // device 0 needs 320 bytes
+        let out = split_and_run(&p, &d, &Heat, 5, &Options::new(Choice::Best(std::vec![lopsided, even.clone()]))).unwrap();
+        assert_eq!(out.split, even);
+        assert_eq!(out.candidates.len(), 2);
+        assert_eq!(out.candidates[0].violations, std::vec![Violation::Memory { device: 0, need: 320, have: 200 }]);
+        assert!(out.candidates[1].violations.is_empty());
+        let text = std::format!("{out}");
+        assert!(text.contains("candidate 0 rejected: device 0 needs 0.3 KiB of memory and has 0.2 KiB"), "{text}");
+        // when every candidate breaks a constraint, the error says why in words
+        let e = split_and_run(&p, &d, &Heat, 5, &Options::new(Choice::Given(split_of(&[20, 5, 5])))).unwrap_err();
+        assert_eq!(std::format!("{e}"), "the split breaks 1 hard constraint(s); device 0 needs 0.3 KiB of memory and has 0.2 KiB");
     }
 
     #[test]

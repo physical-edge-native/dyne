@@ -260,6 +260,9 @@
 #      and equals mlp-core's unsplit inference bit for bit.
 #  54. a 3D grid through split_and_run (issue #393): the example split_heat3d_on_pc prints exactly
 #      crates/dyne-split/examples/split_heat3d_on_pc.txt; the best split and a split cut along z are both bit-exact.
+#  55. splits that must fit in small memories (issue #399): the example split_on_small_ram prints exactly
+#      crates/dyne-split/examples/split_on_small_ram.txt, naming the memory each rejected candidate lacks, and the
+#      chosen split is bit-exact.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1508,6 +1511,17 @@ if [ "$H3_GOT" = "$(tr -d '\r' < "$H3")" ] \
   echo "split-heat3d     PASS (output equals $H3; both runs bit-exact, including a split along z)"
 else
   printf '%s\n' "$H3_GOT"; echo "split-heat3d     FAIL (want the output in $H3; issue #393)"; fail=1
+fi
+
+echo "== [55] splits that must fit in small memories (issue #399) =="
+SR=crates/dyne-split/examples/split_on_small_ram.txt
+SR_GOT=$(cargo run -q --release -p dyne-split --example split_on_small_ram 2>&1 | tr -d '\r' || true)
+if [ "$SR_GOT" = "$(tr -d '\r' < "$SR")" ] \
+   && printf '%s\n' "$SR_GOT" | grep -q '^candidate 0 rejected: device 0 needs 300.0 KiB of memory and has 130.0 KiB$' \
+   && printf '%s\n' "$SR_GOT" | tail -1 | grep -q 'single-device run: yes'; then
+  echo "small-ram        PASS (output equals $SR; rejected candidates named with the memory they lack; bit-exact)"
+else
+  printf '%s\n' "$SR_GOT"; echo "small-ram        FAIL (want the output in $SR; issue #399)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
