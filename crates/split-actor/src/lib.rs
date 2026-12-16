@@ -494,17 +494,18 @@ fn mlp_is_input(v: usize) -> bool {
 /// same operations in the same order as `mlp_core::Mlp::eval_point`, then the output clip on the last layer.
 #[cfg(feature = "mlp")]
 mod mlp {
-    use mlp_core::{activate, clip_value, new_mlp, Mlp, LAYER_MAX, LOAD_OK};
+    use mlp_core::{activate, clip_value, mlp_over, MlpStatic, LAYER_MAX, LOAD_OK};
 
     /// The model built into this solver.
     pub static MODEL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/models/test-67-48-48-8.dynm"));
 
-    static mut NET: Mlp = new_mlp();
+    /// The network, read in place from [`MODEL`] (issue #430: no second copy in a load buffer)
+    static mut NET: MlpStatic = mlp_over(MODEL);
     /// First vertex of each layer (layer 0 = the inputs) and the number of vertices.
     static mut OFF: [usize; LAYER_MAX + 2] = [0; LAYER_MAX + 2];
     static mut LAYERS: usize = 0;
 
-    fn net() -> &'static mut Mlp {
+    fn net() -> &'static mut MlpStatic {
         unsafe { &mut *core::ptr::addr_of_mut!(NET) }
     }
     fn off() -> &'static mut [usize; LAYER_MAX + 2] {
@@ -514,10 +515,6 @@ mod mlp {
     /// Loads the model; returns the number of vertices (inputs and all rows), or None.
     pub fn init() -> Option<usize> {
         let m = net();
-        if MODEL.len() > m.load_buf_mut().len() {
-            return None;
-        }
-        m.load_buf_mut()[..MODEL.len()].copy_from_slice(MODEL);
         if m.model_load(MODEL.len()) != LOAD_OK {
             return None;
         }

@@ -134,8 +134,11 @@ pub struct Layer {
 
 const EMPTY_LAYER: Layer = Layer { n_in: 0, n_out: 0, act: 0, w_off: 0 };
 
-pub struct Mlp {
-    load: [u8; LOAD_CAP],
+/// A network and the bytes of its `.dynm` model, held in `B`: a load buffer ([`Mlp`], which `dyne_load_buf` writes
+/// into), or a model already in memory, read in place without a copy ([`MlpStatic`], issue #430). The parsing and
+/// the arithmetic are the same code for both, so the results are the same bits.
+pub struct MlpOn<B> {
+    load: B,
     /// 有効なモデルがあるか
     ready: bool,
     f32w: bool,
@@ -153,9 +156,33 @@ pub struct Mlp {
     act_b: [f64; WIDTH_MAX],
 }
 
+/// A network with its own load buffer of [`LOAD_CAP`] bytes.
+pub type Mlp = MlpOn<[u8; LOAD_CAP]>;
+/// A network read in place from a model in static memory (for example `include_bytes!`), issue #430.
+pub type MlpStatic = MlpOn<&'static [u8]>;
+
 pub const fn new_mlp() -> Mlp {
-    Mlp {
+    MlpOn {
         load: [0; LOAD_CAP],
+        ready: false,
+        f32w: false,
+        n_in: 0,
+        n_layers: 0,
+        n_params: 0,
+        data_off: 0,
+        clip: None,
+        layers: [EMPTY_LAYER; LAYER_MAX],
+        input: [0.0; IO_CAP],
+        output: [0.0; IO_CAP],
+        act_a: [0.0; WIDTH_MAX],
+        act_b: [0.0; WIDTH_MAX],
+    }
+}
+
+/// A network over `model`, read in place; call [`MlpOn::model_load`] with `model.len()` to check and use it.
+pub const fn mlp_over(model: &'static [u8]) -> MlpStatic {
+    MlpOn {
+        load: model,
         ready: false,
         f32w: false,
         n_in: 0,
@@ -233,17 +260,25 @@ pub fn activate(act: u32, v: f64) -> f64 {
 }
 
 impl Mlp {
+    /// 読み込み領域 (ホストが .dynm を書き込む先)
+    pub fn load_buf_mut(&mut self) -> &mut [u8; LOAD_CAP] {
+        &mut self.load
+    }
+}
+
+impl<B: AsRef<[u8]>> MlpOn<B> {
     /// パラメータ k (通し番号) の値
     #[inline]
     pub fn param(&self, k: usize) -> f64 {
         if self.f32w {
             let o = self.data_off + 4 * k;
-            f32::from_le_bytes([self.load[o], self.load[o + 1], self.load[o + 2], self.load[o + 3]])
+            let b = self.load.as_ref();
+            f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
                 as f64
         } else {
             let o = self.data_off + 8 * k;
             let mut a = [0u8; 8];
-            a.copy_from_slice(&self.load[o..o + 8]);
+            a.copy_from_slice(&self.load.as_ref()[o..o + 8]);
             f64::from_le_bytes(a)
         }
     }
@@ -251,10 +286,10 @@ impl Mlp {
     /// load[..len] を検証して有効にする。失敗したら以前のモデルも無効になる
     pub fn model_load(&mut self, len: usize) -> i32 {
         self.ready = false;
-        if len < HEADER_LEN || len > LOAD_CAP {
+        if len < HEADER_LEN || len > self.load.as_ref().len() {
             return LOAD_BAD_LEN;
         }
-        let b = &self.load[..len];
+        let b = &self.load.as_ref()[..len];
         if b[0..4] != MAGIC {
             return LOAD_BAD_MAGIC;
         }
@@ -343,10 +378,6 @@ impl Mlp {
         LOAD_OK
     }
 
-    /// 読み込み領域 (ホストが .dynm を書き込む先)
-    pub fn load_buf_mut(&mut self) -> &mut [u8; LOAD_CAP] {
-        &mut self.load
-    }
 
     /// 推論の入力の領域 (f64 が IO_CAP 個) の先頭
     pub fn input_ptr(&self) -> *const f64 {
@@ -414,12 +445,12 @@ impl Mlp {
                 let x = &self.act_a[..ly.n_in];
                 if self.f32w {
                     let o = self.data_off + 4 * w_row;
-                    for (c, xi) in self.load[o..o + 4 * ly.n_in].chunks_exact(4).zip(x) {
+                    for (c, xi) in self.load.as_ref()[o..o + 4 * ly.n_in].chunks_exact(4).zip(x) {
                         acc += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 * *xi;
                     }
                 } else {
                     let o = self.data_off + 8 * w_row;
-                    for (c, xi) in self.load[o..o + 8 * ly.n_in].chunks_exact(8).zip(x) {
+                    for (c, xi) in self.load.as_ref()[o..o + 8 * ly.n_in].chunks_exact(8).zip(x) {
                         acc += f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * *xi;
                     }
                 }
