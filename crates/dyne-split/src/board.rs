@@ -215,8 +215,9 @@ pub const MAX_OWN: usize = 2048;
 /// Linear memory of `split-actor`'s device build for heat and waves (8 KiB stack): 2 pages of 64 KiB. CI step 44
 /// checks the page count (issue #421). The runtime that loads it on a board needs more on top; that is not counted.
 pub const FIELDS_BUILD_MEMORY: u64 = 2 << 16;
-/// Linear memory of `split-actor`'s device build with the network (`--features mlp`, 8 KiB stack): 4 pages.
-pub const NETWORK_BUILD_MEMORY: u64 = 4 << 16;
+/// Linear memory of `split-actor`'s device build with the network (`--features mlp`, 8 KiB stack): 3 pages (4 before
+/// issue #430 read the built-in model in place).
+pub const NETWORK_BUILD_MEMORY: u64 = 3 << 16;
 
 /// The [`crate::Device::memory`] of a board that has `free` bytes for the solver, running a build that needs
 /// `build_memory` bytes ([`FIELDS_BUILD_MEMORY`] or [`NETWORK_BUILD_MEMORY`]), for a problem whose vertices each

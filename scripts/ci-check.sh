@@ -199,7 +199,7 @@
 #      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
 #      field equals dyne_split::exec::run bit for bit, for heat and for waves (issue #350; the wave also equals
 #      dyne-native's own solver); a malformed plan is refused. The device builds (8 KiB stack) need 2 pages of
-#      linear memory, 4 with the network (issue #421: the table from vertex to slot adds none). The boards' configurations
+#      linear memory, 3 with the network (#430) (issue #421: the table from vertex to slot adds none). The boards' configurations
 #      written by dyne-split-plan (dyne_split::board) drive the devices to the checksums the tool gives, and
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
@@ -1334,7 +1334,7 @@ else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
 # issue #421: the table from vertex to slot must not add a 64 KiB page to the device builds (8 KiB stack): 2 pages
-# (128 KiB) for heat and waves, 4 pages (256 KiB) with the network, as before the table
+# (128 KiB) for heat and waves; 3 pages (192 KiB) with the network since issue #430 (4 before: the model was copied)
 if [ -n "$PY" ]; then
   sa_pages=""
   for f in "" "--features mlp"; do
@@ -1342,10 +1342,10 @@ if [ -n "$PY" ]; then
        --target wasm32-unknown-unknown $f --target-dir ../../target/split-actor-small) \
       && sa_pages="$sa_pages $("$PY" scripts/wasm_memory_pages.py target/split-actor-small/wasm32-unknown-unknown/release/split_actor.wasm)"
   done
-  if [ "$sa_pages" = " 2 4" ]; then
-    echo "split-actor-mem  PASS (device builds with an 8 KiB stack: 2 pages, 4 pages with the network)"
+  if [ "$sa_pages" = " 2 3" ]; then
+    echo "split-actor-mem  PASS (device builds with an 8 KiB stack: 2 pages, 3 pages with the network)"
   else
-    echo "split-actor-mem  FAIL (pages:$sa_pages, want 2 and 4; issue #421)"; fail=1
+    echo "split-actor-mem  FAIL (pages:$sa_pages, want 2 and 3; issues #421, #430)"; fail=1
   fi
 else
   echo "split-actor-mem  SKIP (no Python)"
