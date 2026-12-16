@@ -139,6 +139,23 @@ graph, the 5-point stencil, and differ only in operations per point.
      points.
      A last refinement step on the chosen shape could close that gap, at the price of irregular block borders.
 
+## With measured instructions per point (added 2026-12-16, issue #395)
+
+The table gives every grid point a placeholder of 10 operations per step. Issue #379 measured Dyne's own
+solvers: about 53 instructions per point and step for heat and 82 for waves on large blocks
+(`dyne_split::instructions`, WebAssembly instructions for one compiler). The same table with heat's 53.1 is
+pinned as `crates/dyne-split/tests/compare-heat2d.md`
+(`dyne-split-compare --ops-per-point heat2d`, checked in CI step 46). With it:
+
+- every case's best shape by the cost model is the same as above;
+- the order of the partitioners within each case is the same. The one exception is `greedy` on the 161×161 grid
+  with speeds 3:1:1:2: it falls 0.05% behind the strips it tied with above;
+- step times grow, by 1.3× on 41×41 with 9 devices and by 4.7× on 161×161 with 2 devices, because compute now
+  weighs more against the link's latency.
+
+So the conclusions above do not hinge on the placeholder for operations per point. Device speed and energy per
+instruction are still placeholders; the board run of #340 measures them.
+
 ## Limits
 
 - **Modelled, not measured.** The step time and energy come from the cost model with placeholder device and link
