@@ -6,11 +6,15 @@
 //!     (cd crates/split-actor && cargo build --release --target wasm32-unknown-unknown)
 //!     cargo run -p dyne-split --example split_on_simulated_boards
 //!
+//! Part 2 does the same for a 67-48-48-8 network on split-actor's `mlp` build (issue #407):
+//!
+//!     (cd crates/split-actor && cargo build --release --target wasm32-unknown-unknown --features mlp --target-dir target-mlp)
+//!
 //! Device and link figures are placeholders. Issue #405. Written by an AI assistant (Claude Code), 2026-12-16.
 
-use dyne_split::board::{board_configs, Floats, HeatGrid};
+use dyne_split::board::{board_configs, mlp_board_configs, Floats, HeatGrid, MlpNet};
 use dyne_split::boards_sim::run_boards;
-use dyne_split::build::rectangles;
+use dyne_split::build::{mlp_offsets, mlp_rows, rectangles};
 use dyne_split::netrun::NetOptions;
 use dyne_split::partition::{greedy, GreedyOptions};
 use dyne_split::pipeline::{split_and_run, Choice, Options};
@@ -18,6 +22,9 @@ use dyne_split::{Device, Devices, Link};
 
 const WASM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm");
 const STEPS: u64 = 60;
+const WASM_MLP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/target-mlp/wasm32-unknown-unknown/release/split_actor.wasm");
+/// The network built into split-actor's `mlp` build (the same bytes).
+const MODEL: &[u8] = include_bytes!("../../split-actor/models/test-67-48-48-8.dynm");
 
 fn main() {
     // split-actor's heat model: a 41x41 grid, r = 0.2, a hot box
@@ -80,4 +87,49 @@ fn main() {
     let same = field.iter().zip(&out.split_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
     println!("every board reports its expected checksum: {}", if r.all_expected { "yes" } else { "no" });
     println!("the boards' field equals the PC run bit for bit: {}", if same { "yes" } else { "no" });
+
+    // part 2: a network on split-actor's mlp build, split by the cost model, run on simulated boards
+    println!();
+    let x: Vec<f64> = (0..67).map(|i| ((i * 37 % 101) as f64 / 50.0) - 1.0).collect();
+    let net = MlpNet::new(MODEL, x.clone()).expect("the model loads");
+    let problem = net.problem();
+    let widths = net.widths.clone();
+    let layers = (widths.len() - 1) as u64;
+    let three = Devices { devices: devices.devices[..3].to_vec(), links: devices.links.iter().filter(|l| l.a < 3 && l.b < 3).copied().collect() };
+    let candidates = vec![mlp_rows(&widths, 2, 0), mlp_rows(&widths, 3, 0), greedy(&problem, &three, GreedyOptions::default())];
+    let names = ["rows over 2 boards", "rows over 3 boards", "greedy regions"];
+    let out = split_and_run(&problem, &three, &net, layers, &Options::new(Choice::Best(candidates.clone()))).expect("split and run");
+    let chosen = candidates.iter().position(|s| *s == out.split).expect("one of the candidates");
+    println!("network {widths:?} (split-actor's mlp build), 3 boards");
+    println!("on the PC: chosen split {}, bit-exact with one device: {}", names[chosen], if out.bit_exact { "yes" } else { "no" });
+    let nb = out.split.device.iter().max().unwrap() + 1;
+    let peers: Vec<String> = (0..nb).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+    let configs = mlp_board_configs(&net, &out.split, &peers, 1, Floats::Exact).expect("the plan fits the firmware");
+    let wasm = std::fs::read(WASM_MLP).expect("build split-actor's mlp build first (see the top of this file)");
+    let r = run_boards(&wasm, &configs, layers, &NetOptions::new(0.2, 2000, 3000)).expect("the boards run");
+    for (c, crc) in configs.iter().zip(&r.crc32) {
+        println!(
+            "  board {}: {} neurons and inputs, reports {:#010x}, expected {:#010x}: {}",
+            c.idx,
+            c.own.len(),
+            crc,
+            c.expected_crc32,
+            if *crc == c.expected_crc32 { "match" } else { "MISMATCH" }
+        );
+    }
+    println!(
+        "  network: {} messages delivered, {} attempts lost and sent again, {} arrived out of order",
+        r.stats.delivered, r.stats.lost, r.stats.reordered
+    );
+    // mlp-core's own inference, not split
+    let mut m = Box::new(mlp_core::new_mlp());
+    m.load_buf_mut()[..MODEL.len()].copy_from_slice(MODEL);
+    assert_eq!(m.model_load(MODEL.len()), mlp_core::LOAD_OK);
+    let mut want = vec![0.0; widths[widths.len() - 1]];
+    m.eval_point(&x, &mut want);
+    let off = mlp_offsets(&widths);
+    let field = r.field(&configs, problem.len());
+    let same = field[off[widths.len() - 1]..].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+    println!("every board reports its expected checksum: {}", if r.all_expected { "yes" } else { "no" });
+    println!("the boards' output equals mlp-core's unsplit inference bit for bit: {}", if same { "yes" } else { "no" });
 }
