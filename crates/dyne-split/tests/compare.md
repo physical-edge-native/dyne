@@ -68,6 +68,40 @@
 | grid 161x161 | 3:1:1:2 | multilevel, at most 4 neighbours | 8840 | 9.827 | 1.043 | 7.331e-3 | 3 | yes |
 | grid 161x161 | 3:1:1:2 | best by cost model: strips by speed, across axis 0 | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 | yes |
 | grid 161x161 | 3:1:1:2 | scattered | 414720 | 112.160 | 1.750 | 3.320e-1 | 2 | yes |
+| grid 24x20x16 | 2 equal | blocks 2x1x1 | 5120 | 7.400 | 1.000 | 4.173e-3 | 1 | yes |
+| grid 24x20x16 | 2 equal | slabs (weighted runs) | 7680 | 8.680 | 1.000 | 6.221e-3 | 1 | yes |
+| grid 24x20x16 | 2 equal | greedy | 7680 | 8.680 | 1.000 | 6.221e-3 | 1 | yes |
+| grid 24x20x16 | 2 equal | multilevel | 7272 | 8.656 | 1.050 | 5.894e-3 | 1 | yes |
+| grid 24x20x16 | 2 equal | multilevel, at most 4 neighbours | 9640 | 9.704 | 1.000 | 7.789e-3 | 1 | yes |
+| grid 24x20x16 | 2 equal | best by cost model: blocks 2x1x1 | 5120 | 7.400 | 1.000 | 4.173e-3 | 1 | yes |
+| grid 24x20x16 | 2 equal | scattered | 61440 | 35.560 | 1.000 | 4.923e-2 | 1 | yes |
+| grid 24x20x16 | 4 equal | blocks 2x2x1 | 11264 | 6.736 | 1.000 | 9.088e-3 | 2 | yes |
+| grid 24x20x16 | 4 equal | slabs (weighted runs) | 23040 | 11.600 | 1.000 | 1.851e-2 | 2 | yes |
+| grid 24x20x16 | 4 equal | greedy | 23040 | 11.600 | 1.000 | 1.851e-2 | 2 | yes |
+| grid 24x20x16 | 4 equal | multilevel | 15360 | 10.040 | 1.000 | 1.236e-2 | 3 | yes |
+| grid 24x20x16 | 4 equal | multilevel, at most 4 neighbours | 17304 | 9.768 | 1.033 | 1.392e-2 | 3 | yes |
+| grid 24x20x16 | 4 equal | best by cost model: blocks 2x2x1 | 11264 | 6.736 | 1.000 | 9.088e-3 | 2 | yes |
+| grid 24x20x16 | 4 equal | scattered | 117760 | 34.640 | 1.000 | 9.428e-2 | 2 | yes |
+| grid 24x20x16 | 6 equal | blocks 3x2x1 | 16384 | 7.864 | 1.000 | 1.318e-2 | 3 | yes |
+| grid 24x20x16 | 6 equal | slabs (weighted runs) | 38400 | 11.120 | 1.125 | 3.080e-2 | 2 | yes |
+| grid 24x20x16 | 6 equal | greedy | 38400 | 10.960 | 1.000 | 3.080e-2 | 2 | yes |
+| grid 24x20x16 | 6 equal | multilevel | 17920 | 8.120 | 1.000 | 1.441e-2 | 3 | yes |
+| grid 24x20x16 | 6 equal | multilevel, at most 4 neighbours | 29704 | 12.936 | 1.050 | 2.384e-2 | 4 | yes |
+| grid 24x20x16 | 6 equal | best by cost model: blocks 3x2x1 | 16384 | 7.864 | 1.000 | 1.318e-2 | 3 | yes |
+| grid 24x20x16 | 6 equal | scattered | 117760 | 23.760 | 1.000 | 9.428e-2 | 2 | yes |
+| grid 24x20x16 | 9 equal | blocks 3x3x1 | 22528 | 8.736 | 1.050 | 1.810e-2 | 4 | yes |
+| grid 24x20x16 | 9 equal | slabs (weighted runs) | 61440 | 10.640 | 1.125 | 4.923e-2 | 2 | yes |
+| grid 24x20x16 | 9 equal | greedy | 60992 | 11.534 | 1.003 | 4.887e-2 | 3 | yes |
+| grid 24x20x16 | 9 equal | multilevel | 29584 | 10.800 | 1.050 | 2.374e-2 | 6 | yes |
+| grid 24x20x16 | 9 equal | multilevel, at most 4 neighbours | 43104 | 11.712 | 1.050 | 3.456e-2 | 4 | yes |
+| grid 24x20x16 | 9 equal | best by cost model: blocks 3x3x1 | 22528 | 8.736 | 1.050 | 1.810e-2 | 4 | yes |
+| grid 24x20x16 | 9 equal | scattered | 240256 | 32.134 | 1.001 | 1.923e-1 | 4 | yes |
+| grid 24x20x16 | 3:1:1:2 | slabs (weighted runs) | 23040 | 10.640 | 1.094 | 1.851e-2 | 2 | yes |
+| grid 24x20x16 | 3:1:1:2 | greedy | 23040 | 10.778 | 1.001 | 1.851e-2 | 2 | yes |
+| grid 24x20x16 | 3:1:1:2 | multilevel | 14288 | 8.384 | 1.050 | 1.151e-2 | 3 | yes |
+| grid 24x20x16 | 3:1:1:2 | multilevel, at most 4 neighbours | 19288 | 9.312 | 1.050 | 1.551e-2 | 3 | yes |
+| grid 24x20x16 | 3:1:1:2 | best by cost model: slabs by speed, across axis 0 | 15360 | 8.400 | 1.167 | 1.236e-2 | 2 | yes |
+| grid 24x20x16 | 3:1:1:2 | scattered | 117760 | 34.640 | 1.750 | 9.428e-2 | 2 | yes |
 | network 67-48-48-8 | 2 equal | rows (mlp_rows) | 1304 | 2.510 | 1.000 | 1.055e-3 | 1 | yes |
 | network 67-48-48-8 | 2 equal | greedy | 904 | 2.468 | 1.044 | 7.350e-4 | 1 | yes |
 | network 67-48-48-8 | 2 equal | multilevel | 944 | 2.474 | 1.047 | 7.670e-4 | 1 | yes |
