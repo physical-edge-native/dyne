@@ -797,4 +797,51 @@ mod tests {
         let on = split_and_run_on_boards(&p, &d, &heat, 10, &opts, &wasm).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(on.outcome.split, rect);
     }
+
+    /// issue #457: Choice::Auto picks the cost model's fastest of the caller's shapes and the general partitioners;
+    /// on the boards only those within the 4 neighbours, and the run is bit-exact on simulated boards.
+    #[test]
+    fn auto_picks_the_fastest_and_keeps_the_boards_limit() {
+        use crate::board::{most_neighbours, MAX_LINKS};
+        use crate::partition::{greedy, multilevel, GreedyOptions, MultilevelOptions};
+        use crate::pipeline::{split_and_run, split_and_run_on_boards, Choice, Options};
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 41, ny: 41, r: 0.2, hot: [15, 26, 12, 20], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let mut d = Devices::default();
+        for _ in 0..9 {
+            d.devices.push(Device { ops_per_s: 1e7, memory: 1 << 20, joules_per_op: 1e-9, power_w: None, domain: 0, central: false });
+        }
+        for a in 0..9 {
+            for b in a + 1..9 {
+                d.links.push(Link { a, b, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+            }
+        }
+        let rect = rectangles([41, 41], [3, 3]);
+        // on the PC: the fastest of everything by the cost model
+        let out = split_and_run(&p, &d, &heat, 10, &Options::new(Choice::Auto(std::vec![rect.clone()]))).unwrap();
+        let g4 = GreedyOptions { max_neighbours: Some(MAX_LINKS), ..GreedyOptions::default() };
+        let m4 = MultilevelOptions { max_neighbours: Some(MAX_LINKS), ..MultilevelOptions::default() };
+        let all = [
+            rect.clone(),
+            greedy(&p, &d, GreedyOptions::default()),
+            greedy(&p, &d, g4),
+            multilevel(&p, &d, MultilevelOptions::default()),
+            multilevel(&p, &d, m4),
+        ];
+        let fastest = all.iter().map(|s| crate::evaluate(&p, &d, s).step_s).fold(f64::INFINITY, f64::min);
+        assert_eq!(out.report.step_s, fastest);
+        assert_eq!(out.candidates.len(), 5);
+        assert!(out.bit_exact);
+        // on the boards: within the limit, bit-exact, every checksum as expected
+        let mut opts = Options::new(Choice::Auto(std::vec![rect]));
+        opts.network = Some(NetOptions::new(0.1, 1000, 1000));
+        let on = split_and_run_on_boards(&p, &d, &heat, 10, &opts, &wasm).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(most_neighbours(&p, &on.outcome.split) <= MAX_LINKS);
+        assert!(on.boards.all_expected && on.outcome.bit_exact);
+        assert_eq!(on.outcome.candidates.len(), 3, "the rectangles and the two limited general splits");
+    }
 }

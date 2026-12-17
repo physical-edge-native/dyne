@@ -81,6 +81,30 @@ pub enum Choice {
     Greedy(GreedyOptions),
     /// Coarsen, split and refine level by level ([`crate::partition::multilevel`], issue #451); any problem graph.
     Multilevel(MultilevelOptions),
+    /// The cost model's best (as [`Choice::Best`]) of these candidates followed by the general partitioners:
+    /// `greedy` and `multilevel`, each without a neighbour limit and with the boards' limit of
+    /// [`crate::board::MAX_LINKS`] (issue #457). Give the structured shapes you know as candidates (for example
+    /// [`crate::partition::best_grid_split`] or rectangles); [`Outcome::candidates`] lists them first, then the four
+    /// general splits in that order.
+    Auto(Vec<Split>),
+}
+
+/// The general partitioners [`Choice::Auto`] adds: greedy and multilevel without a limit (when `limited_only` is
+/// false) and with the boards' neighbour limit.
+fn general_candidates(problem: &Problem, devices: &Devices, limited_only: bool) -> Vec<Split> {
+    use crate::board::MAX_LINKS;
+    let g4 = GreedyOptions { max_neighbours: Some(MAX_LINKS), ..GreedyOptions::default() };
+    let m4 = MultilevelOptions { max_neighbours: Some(MAX_LINKS), ..MultilevelOptions::default() };
+    let mut out = Vec::new();
+    if !limited_only {
+        out.push(greedy(problem, devices, GreedyOptions::default()));
+    }
+    out.push(greedy(problem, devices, g4));
+    if !limited_only {
+        out.push(multilevel(problem, devices, MultilevelOptions::default()));
+    }
+    out.push(multilevel(problem, devices, m4));
+    out
 }
 
 /// Options of [`split_and_run`].
@@ -239,6 +263,11 @@ fn choose(problem: &Problem, devices: &Devices, choice: &Choice, deadline_s: f64
         Choice::Given(s) => Ok((s.clone(), Vec::new())),
         Choice::Greedy(opt) => Ok((greedy(problem, devices, *opt), Vec::new())),
         Choice::Multilevel(opt) => Ok((multilevel(problem, devices, *opt), Vec::new())),
+        Choice::Auto(extra) => {
+            let mut all = extra.clone();
+            all.extend(general_candidates(problem, devices, false));
+            choose(problem, devices, &Choice::Best(all), deadline_s)
+        }
         Choice::Best(cands) => {
             let mut evaluated = Vec::with_capacity(cands.len());
             for (index, s) in cands.iter().enumerate() {
@@ -395,9 +424,10 @@ pub enum BoardsStop {
 }
 
 /// `options` with the boards' neighbour limit (issue #451): `Greedy` and `Multilevel` without a limit get
-/// [`crate::board::MAX_LINKS`], and `Best` drops the candidates over it while at least one is left. A `Given` split
+/// [`crate::board::MAX_LINKS`], `Best` drops the candidates over it while at least one is left, and `Auto` keeps its
+/// candidates within it and adds only the limited general partitioners (issue #457). A `Given` split
 /// over the limit is refused by [`crate::board::board_configs`] with a readable reason.
-fn for_boards(problem: &Problem, options: &Options) -> Options {
+fn for_boards(problem: &Problem, devices: &Devices, options: &Options) -> Options {
     use crate::board::{most_neighbours, MAX_LINKS};
     let mut o = options.clone();
     match &mut o.choice {
@@ -412,6 +442,12 @@ fn for_boards(problem: &Problem, options: &Options) -> Options {
             if !within.is_empty() {
                 *cands = within;
             }
+        }
+        Choice::Auto(extra) => {
+            // the caller's shapes within the limit, then the general partitioners with the limit
+            let mut all: Vec<Split> = extra.iter().filter(|s| most_neighbours(problem, s) <= MAX_LINKS).cloned().collect();
+            all.extend(general_candidates(problem, devices, true));
+            o.choice = Choice::Best(all);
         }
         Choice::Given(_) => {}
     }
@@ -438,7 +474,7 @@ where
     M::State: Send,
 {
     let steps = model.steps(steps);
-    let options = for_boards(problem, options);
+    let options = for_boards(problem, devices, options);
     let outcome = split_and_run(problem, devices, model, steps, &options).map_err(BoardsStop::Split)?;
     let nb = outcome.split.device.iter().copied().max().map_or(0, |m| m + 1);
     let peers: Vec<std::string::String> = (0..nb).map(|i| std::format!("<idx {i}>")).collect();
