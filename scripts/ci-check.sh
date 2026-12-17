@@ -1671,6 +1671,22 @@ if [ "$(printf '%s\n' "$QS_GOT" | grep -c "bit check: every board's checksum as 
 else
   printf '%s\n' "$QS_GOT"; echo "boards-quickstart FAIL (issue #439)"; fail=1
 fi
+# issue #463: the hardware day's one command per split run. Its summary of a run directory (the boards' MQTT perf
+# batches, result.json, the plan) must equal the summary of the same records as one log (step 24's log, step 44's plan),
+# and --dry-run must name the plan, boards and summary steps
+HW=target/ci-hwday
+if [ -z "$PY" ]; then
+  echo "hwday-split      FAIL (no Python 3.8+ found)"; fail=1
+elif [ ! -f target/ci-perf.jsonl ] || [ ! -f target/ci-split-plan/expected.txt ]; then
+  echo "hwday-split      FAIL (needs the logs of steps 24 and 44)"; fail=1
+elif "$PY" scripts/tests/check_hwday_split.py target/ci-perf.jsonl target/ci-split-plan "$HW" > "$HW.log" 2>&1 \
+     && "$PY" scripts/hwday_split.py run --split rect:2x2 --nodes 1,2,3,4 --broker 127.0.0.1 --out "$HW-dry" --dry-run \
+        > "$HW-dry.log" 2>&1 \
+     && grep -q 'dyne-split-plan' "$HW-dry.log" && grep -q 'wave2d_cluster.py' "$HW-dry.log"; then
+  echo "hwday-split      PASS ($(tail -n 1 "$HW.log"))"
+else
+  cat "$HW.log" "$HW-dry.log" 2>/dev/null; echo "hwday-split      FAIL (issue #463)"; fail=1
+fi
 
 echo "== [58] compute time on simulated boards from instruction counts (issue #419) =="
 # the instruction counts are pinned for split-actor built with the fuel checks' toolchain (step 49, issue #386)

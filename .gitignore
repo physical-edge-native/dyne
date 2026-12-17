@@ -160,3 +160,4 @@ pps-recorder/dependencies.lock
 /crates/split-actor/target-mlp/
 # node-esp32/ built by the CI workflow .github/workflows/firmware.yml (issue #347)
 node-esp32/build-ci-*/
+hwday_out/
