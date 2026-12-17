@@ -64,7 +64,7 @@ use core::fmt;
 use std::vec::Vec;
 
 use crate::exec::{run, run_single, ExecError, Run, VertexModel};
-use crate::partition::{greedy, GreedyOptions};
+use crate::partition::{greedy, multilevel, GreedyOptions, MultilevelOptions};
 use crate::netrun::{run_virtnet, NetOptions, NetStats};
 use crate::threads::run_threads;
 use crate::{check, evaluate, Devices, Problem, Report, Split, Violation};
@@ -79,6 +79,8 @@ pub enum Choice {
     Best(Vec<Split>),
     /// Grow one region per device and refine it ([`crate::partition::greedy`]); works on any problem graph.
     Greedy(GreedyOptions),
+    /// Coarsen, split and refine level by level ([`crate::partition::multilevel`], issue #451); any problem graph.
+    Multilevel(MultilevelOptions),
 }
 
 /// Options of [`split_and_run`].
@@ -236,6 +238,7 @@ fn choose(problem: &Problem, devices: &Devices, choice: &Choice, deadline_s: f64
     match choice {
         Choice::Given(s) => Ok((s.clone(), Vec::new())),
         Choice::Greedy(opt) => Ok((greedy(problem, devices, *opt), Vec::new())),
+        Choice::Multilevel(opt) => Ok((multilevel(problem, devices, *opt), Vec::new())),
         Choice::Best(cands) => {
             let mut evaluated = Vec::with_capacity(cands.len());
             for (index, s) in cands.iter().enumerate() {
@@ -391,11 +394,36 @@ pub enum BoardsStop {
     Differs(std::boxed::Box<OnBoards>),
 }
 
+/// `options` with the boards' neighbour limit (issue #451): `Greedy` and `Multilevel` without a limit get
+/// [`crate::board::MAX_LINKS`], and `Best` drops the candidates over it while at least one is left. A `Given` split
+/// over the limit is refused by [`crate::board::board_configs`] with a readable reason.
+fn for_boards(problem: &Problem, options: &Options) -> Options {
+    use crate::board::{most_neighbours, MAX_LINKS};
+    let mut o = options.clone();
+    match &mut o.choice {
+        Choice::Greedy(g) => {
+            g.max_neighbours.get_or_insert(MAX_LINKS);
+        }
+        Choice::Multilevel(m) => {
+            m.max_neighbours.get_or_insert(MAX_LINKS);
+        }
+        Choice::Best(cands) => {
+            let within: Vec<Split> = cands.iter().filter(|s| most_neighbours(problem, s) <= MAX_LINKS).cloned().collect();
+            if !within.is_empty() {
+                *cands = within;
+            }
+        }
+        Choice::Given(_) => {}
+    }
+    o
+}
+
 /// One call from a problem and the devices at hand to the boards' own solver (issue #413): [`split_and_run`] chooses
 /// and checks the split on the PC, the model writes each board's configuration ([`crate::board::BoardModel`]), and
 /// [`crate::boards_sim::run_boards`] runs them as `wasm` (split-actor's build for this model) on simulated boards,
 /// over [`Options::network`] or, without one, a network losing 10% of the messages with 2 ms latency and up to 4 ms
-/// jitter. Every board must report its expected checksum and the boards' field must equal the PC run bit for bit;
+/// jitter. The split keeps within the boards' limit of [`crate::board::MAX_LINKS`] neighbours where the choice
+/// allows it (issue #451): `Greedy` and `Multilevel` are given the limit, and `Best` drops candidates over it. Every board must report its expected checksum and the boards' field must equal the PC run bit for bit;
 /// otherwise [`BoardsStop::Differs`] carries what was found.
 pub fn split_and_run_on_boards<M>(
     problem: &Problem,
@@ -410,7 +438,8 @@ where
     M::State: Send,
 {
     let steps = model.steps(steps);
-    let outcome = split_and_run(problem, devices, model, steps, options).map_err(BoardsStop::Split)?;
+    let options = for_boards(problem, options);
+    let outcome = split_and_run(problem, devices, model, steps, &options).map_err(BoardsStop::Split)?;
     let nb = outcome.split.device.iter().copied().max().map_or(0, |m| m + 1);
     let peers: Vec<std::string::String> = (0..nb).map(|i| std::format!("<idx {i}>")).collect();
     let configs = model

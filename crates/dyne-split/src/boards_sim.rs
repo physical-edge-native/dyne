@@ -760,4 +760,41 @@ mod tests {
         assert!(plain.step_summary(100_000).median_step_us < sa.median_step_us);
         assert_eq!(plain.values, a.values);
     }
+
+    /// issue #451: split_and_run_on_boards gives Multilevel the boards' limit of 4 neighbours (free it reaches 6 on
+    /// 9 devices of a 41x41 grid, which board_configs would refuse), and drops Best candidates over it.
+    #[test]
+    fn the_one_call_keeps_the_boards_neighbour_limit() {
+        use crate::board::{most_neighbours, MAX_LINKS};
+        use crate::partition::{multilevel, MultilevelOptions};
+        use crate::pipeline::{split_and_run_on_boards, Choice, Options};
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 41, ny: 41, r: 0.2, hot: [15, 26, 12, 20], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let mut d = Devices::default();
+        for _ in 0..9 {
+            d.devices.push(Device { ops_per_s: 1e7, memory: 1 << 20, joules_per_op: 1e-9, power_w: None, domain: 0, central: false });
+        }
+        for a in 0..9 {
+            for b in a + 1..9 {
+                d.links.push(Link { a, b, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+            }
+        }
+        let free = multilevel(&p, &d, MultilevelOptions::default());
+        assert!(most_neighbours(&p, &free) > MAX_LINKS, "the case needs the limit");
+        assert!(board_configs(&heat, &free, 10, &(0..9).map(|i| format!("<idx {i}>")).collect::<Vec<_>>(), 1, Floats::Exact).is_err());
+        let mut opts = Options::new(Choice::Multilevel(MultilevelOptions::default()));
+        opts.network = Some(NetOptions::new(0.1, 1000, 1000));
+        let on = split_and_run_on_boards(&p, &d, &heat, 10, &opts, &wasm).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(most_neighbours(&p, &on.outcome.split) <= MAX_LINKS);
+        assert!(on.boards.all_expected && on.outcome.bit_exact);
+        // Best: the over-limit candidate is dropped even where the cost model would rank it first
+        let rect = rectangles([41, 41], [3, 3]);
+        let opts = Options::new(Choice::Best(std::vec![free.clone(), rect.clone()]));
+        let on = split_and_run_on_boards(&p, &d, &heat, 10, &opts, &wasm).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(on.outcome.split, rect);
+    }
 }
