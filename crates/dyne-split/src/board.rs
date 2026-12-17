@@ -248,14 +248,15 @@ impl Build {
     }
 }
 
-/// The [`crate::Device::memory`] of a board that has `free` bytes for the solver, running `build`, for a problem
-/// whose vertices each declare `vertex_memory` bytes: 0 if the build does not fit (any share is refused), else room
-/// for exactly [`Build::max_own`] vertices. Issues #423, #437.
-pub fn board_memory(free: u64, build: Build, vertex_memory: u64) -> u64 {
+/// The [`crate::Device::memory`] of a board that has `free` bytes for the solver, running `build`, for `problem`:
+/// 0 if the build does not fit (any share is refused), else room for [`Build::max_own`] vertices of the problem's
+/// largest declared memory (a network's vertices declare their weights, so they differ). The vertex limit itself is
+/// enforced by [`board_configs`] and [`mlp_board_configs`]. Issues #423, #437, #441.
+pub fn board_memory(free: u64, build: Build, problem: &Problem) -> u64 {
     if free < build.memory() {
         0
     } else {
-        build.max_own() as u64 * vertex_memory
+        build.max_own() as u64 * problem.vertices.iter().map(|v| v.memory).max().unwrap_or(0)
     }
 }
 
@@ -612,16 +613,16 @@ mod tests {
         let one = Split { device: std::vec![0; p.len()] }; // 4096
         // the placeholder budget of split_on_small_ram: 25% of 520 KiB
         let peers = |n: usize| (0..n).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect::<Vec<_>>();
-        let ok = board_memory(520 * 1024 / 4, Build::Fields, vm);
+        let ok = board_memory(520 * 1024 / 4, Build::Fields, &p);
         assert!(check(&p, &boards(2, ok), &halves, f64::INFINITY).is_empty());
         assert!(check(&p, &boards(3, ok), &thirds, f64::INFINITY).is_empty());
         assert!(matches!(check(&p, &boards(1, ok), &one, f64::INFINITY)[..], [Violation::Memory { device: 0, .. }]));
         // a board below the build's memory holds nothing: every share is refused
-        let none = board_memory(100 * 1024, Build::Fields, vm);
+        let none = board_memory(100 * 1024, Build::Fields, &p);
         assert_eq!(none, 0);
         assert_eq!(check(&p, &boards(2, none), &halves, f64::INFINITY).len(), 2);
         // issue #437: the network build fits the placeholder budget too, for at most 256 vertices per board
-        assert_eq!(board_memory(520 * 1024 / 4, Build::Network, vm), 256 * vm);
+        assert_eq!(board_memory(520 * 1024 / 4, Build::Network, &p), 256 * vm);
         // and the plan writer refuses a network board over MAX_OWN_NETWORK: a 250-20 network (270 vertices)
         let (n_in, n_out) = (250usize, 20usize);
         let mut m = Vec::new();
@@ -643,6 +644,14 @@ mod tests {
         let two = Split { device: (0..n_in + n_out).map(|v| usize::from(v >= 135)).collect() };
         let r = mlp_board_configs(&net, &two, &peers(2), 1, Floats::Exact);
         assert!(r.is_ok(), "{:?}", r.err());
+        // issue #441: the network's first vertex (an input) declares far less memory than a neuron with its
+        // weights. Room for 256 of the first vertex refused every split; board_memory now uses the largest vertex
+        let np = net.problem();
+        assert!(np.vertices[0].memory < np.vertices.iter().map(|v| v.memory).max().unwrap());
+        let small = 256 * np.vertices[0].memory;
+        assert!(!check(&np, &boards(2, small), &two, f64::INFINITY).is_empty(), "the old call refuses this split");
+        let mem = board_memory(520 * 1024 / 4, Build::Network, &np);
+        assert!(check(&np, &boards(2, mem), &two, f64::INFINITY).is_empty());
         // the plan writer refuses the same share
         assert!(board_configs(&heat, &halves, 1, &peers(2), 1, Floats::Exact).is_ok());
         assert_eq!(
