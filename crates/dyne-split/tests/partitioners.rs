@@ -1,7 +1,7 @@
 //! Partitioners on Dyne's cases (issue #332, step 2): structure-aware against general.
 
 use dyne_split::build::{chain, dense, grid, rectangles, rows, runs, Stencil};
-use dyne_split::partition::{best_grid_split, best_rectangles, greedy, weighted_runs, GreedyOptions, GridShape};
+use dyne_split::partition::{best_grid_split, best_rectangles, greedy, multilevel, weighted_runs, GreedyOptions, GridShape, MultilevelOptions};
 use dyne_split::{check, evaluate, Device, Devices, Link, Problem, Split, Vertex};
 
 /// The devices here run at a few operations per second (only the ratios matter), so the deadline is generous.
@@ -184,4 +184,64 @@ fn the_cost_model_chooses_the_grid_split() {
     // nothing fits: 9 devices on a 5 x 5 grid with at least 3 points per block
     let p = grid([5, 5], Stencil::Axis, POINT);
     assert!(best_grid_split(&p, [5, 5], &group(&speeds(&[1.0; 9]), 1 << 30), 3).is_none());
+}
+
+/// issue #443: the multilevel partitioner covers every vertex, is deterministic, stays within the imbalance, and on a
+/// grid cuts about as little as the structure-aware rectangles.
+#[test]
+fn multilevel_is_deterministic_balanced_and_cuts_little_on_a_grid() {
+    let pts = [161usize, 161];
+    let p = grid(pts, Stencil::Axis, POINT);
+    for k in [2usize, 4, 9] {
+        let d = group(&vec![1.0; k], 1 << 30);
+        let s = multilevel(&p, &d, MultilevelOptions::default());
+        assert_eq!(s, multilevel(&p, &d, MultilevelOptions::default()));
+        assert_eq!(s.device.len(), p.len());
+        assert!(s.device.iter().all(|&x| x < k));
+        assert!(check(&p, &d, &s, DEADLINE).is_empty());
+        let share = 161.0 * 161.0 * 10.0 / k as f64;
+        for l in loads(&p, &s, k) {
+            assert!(l <= share * 1.06 + 10.0 * 64.0 && l >= share * 0.8, "{k}: load {l} share {share}");
+        }
+        let rect = evaluate(&p, &d, &rectangles(pts, best_rectangles(pts, k, 3).unwrap())).bytes;
+        let ml = evaluate(&p, &d, &s).bytes;
+        let scattered = evaluate(&p, &d, &Split { device: (0..p.len()).map(|v| (7919 * v) % k).collect() }).bytes;
+        println!("161x161 on {k}: rectangles {rect}, multilevel {ml}, scattered {scattered} bytes per step");
+        assert!(ml <= 2 * rect && ml * 20 < scattered, "{k}: multilevel {ml} rectangles {rect} scattered {scattered}");
+    }
+}
+
+#[test]
+fn multilevel_follows_speeds_memory_and_raw_data() {
+    // speeds: a chain on a 3:1 pair is cut once, at about three quarters
+    let p = chain(400, POINT);
+    let d = group(&[3.0, 1.0], 1 << 30);
+    let s = multilevel(&p, &d, MultilevelOptions::default());
+    let l = loads(&p, &s, 2);
+    assert!((l[0] / (l[0] + l[1]) - 0.75).abs() < 0.05, "{l:?}");
+    assert_eq!(evaluate(&p, &d, &s).bytes, 16);
+    // memory: the fast device can hold only half
+    let p = chain(100, POINT);
+    let mut d = group(&[10.0, 1.0], 1 << 30);
+    d.devices[0].memory = 800;
+    let s = multilevel(&p, &d, MultilevelOptions::default());
+    assert!(check(&p, &d, &s, DEADLINE).is_empty(), "{:?}", check(&p, &d, &s, DEADLINE));
+    // raw data stays in its owner's domain
+    let mut p = Problem::default();
+    let mut model = Vec::new();
+    for _ in 0..8 {
+        let s = p.add(Vertex { ops: 1.0, memory: 8, out_bytes: 8, raw_owner: Some(1) });
+        let m = p.add(POINT);
+        p.need(m, s);
+        model.push(m);
+    }
+    for w in model.windows(2) {
+        p.need(w[0], w[1]);
+        p.need(w[1], w[0]);
+    }
+    let mut d = group(&[1.0, 1.0], 1 << 30);
+    d.devices[0].domain = 1;
+    d.devices[1].central = true;
+    let s = multilevel(&p, &d, MultilevelOptions::default());
+    assert!(check(&p, &d, &s, DEADLINE).is_empty(), "{:?}", check(&p, &d, &s, DEADLINE));
 }
