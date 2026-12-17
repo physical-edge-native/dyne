@@ -228,7 +228,8 @@
 #      has a NaN; a few unstable steps before the overflow still give "PASS (bit-exact)".
 #  46. structure-aware and general partitioners compared on Dyne's cases (dyne-split-compare, issue #355): the tool's
 #      table (bytes, step time, load, energy and neighbours per partitioner, from dyne_split::evaluate with placeholder
-#      device figures) equals crates/dyne-split/tests/compare.md, and the research note
+#      device figures, and a bit check of every split against one device; the multilevel partitioner of issue #443 has
+#      a row in every case) equals crates/dyne-split/tests/compare.md, and the research note
 #      docs/research/2026-12-14-partitioner-comparison.md carries the same table.
 #      --predict (issue #363) with the boards' figures of docs/research/2026-12-15-grid-split-on-the-boards.md (41x41 on
 #      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model and rect:2x2 in the
@@ -1428,7 +1429,7 @@ if cargo run -q --release -p dyne-split --bin dyne-split-compare > target/ci-spl
   if diff -q <(grep '^|' docs/research/2026-12-14-partitioner-comparison.md | tr -d '\r') <(tr -d '\r' < crates/dyne-split/tests/compare.md) > /dev/null \
      && diff -q <(target/release/dyne-split-compare${EXE} --ops-per-point heat2d | tr -d '\r') \
                 <(tr -d '\r' < crates/dyne-split/tests/compare-heat2d.md) > /dev/null; then
-    echo "split-compare    PASS ($(grep -c '^| [gn]' target/ci-split-compare.md) rows equal the pinned table and the research note; the table with measured instructions per point (heat2d, issue #395) equals its pinned copy)"
+    echo "split-compare    PASS ($(grep -c '^| [gn]' target/ci-split-compare.md) rows, $(grep -c '| yes |$' target/ci-split-compare.md) bit-exact, equal the pinned table and the research note; the table with measured instructions per point (heat2d, issue #395) equals its pinned copy)"
   else
     echo "split-compare    FAIL (the research note's table differs from crates/dyne-split/tests/compare.md)"; fail=1
   fi

@@ -311,3 +311,288 @@ pub fn greedy(problem: &Problem, devices: &Devices, opt: GreedyOptions) -> Split
     }
     Split { device: dev }
 }
+
+/// Options for [`multilevel`].
+#[derive(Clone, Copy, Debug)]
+pub struct MultilevelOptions {
+    /// A device's compute may exceed its share by this fraction during refinement (as in [`GreedyOptions`]).
+    pub imbalance: f64,
+    /// Refinement passes at each level (it stops earlier when a pass moves nothing).
+    pub passes: usize,
+    /// Coarsening stops when the graph has at most this many vertices per device.
+    pub coarse_per_device: usize,
+}
+
+impl Default for MultilevelOptions {
+    fn default() -> Self {
+        MultilevelOptions { imbalance: 0.05, passes: 8, coarse_per_device: 16 }
+    }
+}
+
+/// One level of the coarsening: vertex weights (operations, memory), the raw-data domain a vertex must stay in
+/// (`None`: any), and weighted undirected edges (sorted by neighbour).
+struct Level {
+    ops: Vec<f64>,
+    mem: Vec<u64>,
+    domain: Vec<Option<u32>>,
+    adj: Vec<Vec<(usize, u64)>>,
+}
+
+/// A split of any problem graph in the way of the usual general graph partitioners (METIS, KaHIP, Scotch): the
+/// graph is coarsened by heavy-edge matching, the coarsest graph is split by growing one region per device, and the
+/// split is projected back level by level, with boundary refinement at each level. Issue #443.
+///
+/// - **Edges** join a vertex and each of its inputs; the weight of an edge is the bytes both ends send
+///   (`out_bytes`, at least 1 each), so a cut edge costs about what crossing it sends.
+/// - **Coarsening**: in vertex order, an unmatched vertex is merged with the unmatched neighbour of the heaviest edge
+///   (the lowest number on ties), if both may live in the same domain. It stops at
+///   `coarse_per_device × devices` vertices, or when a level shrinks by less than a tenth.
+/// - **Initial split**: device `d` grows a region by its share of the operations (proportional to its speed), from
+///   the lowest free vertex, taking the free vertex most strongly connected to the region (as [`greedy`] does,
+///   weighted), within its memory and domain. The last device takes what is left.
+/// - **Refinement**, at every level from the coarsest to the problem itself: in vertex order, a vertex moves to the
+///   neighbouring device it is most strongly connected to if that lowers the cut weight, the receiving device stays
+///   within `1 + imbalance` of its share and within its memory, and the vertex may live there. A device over
+///   `1 + imbalance` of its share also gives vertices to a neighbouring device below its share, gain or not.
+///
+/// Deterministic. The raw-data rule is that of [`crate::check`]: a vertex that holds or reads raw data stays on a
+/// device of the owner's domain. The result may still break constraints (a deadline, for example); check it with
+/// [`crate::check`].
+pub fn multilevel(problem: &Problem, devices: &Devices, opt: MultilevelOptions) -> Split {
+    let n = problem.len();
+    let nd = devices.devices.len();
+    assert!(nd > 0, "no devices");
+    // the finest level: the problem itself
+    let mut adj: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
+    let w = |u: usize| problem.vertices[u].out_bytes.max(1);
+    for (to, ins) in problem.inputs.iter().enumerate() {
+        for &from in ins {
+            let e = w(from) + w(to);
+            adj[to].push((from, e));
+            adj[from].push((to, e));
+        }
+    }
+    for a in adj.iter_mut() {
+        merge_edges(a);
+    }
+    let domain: Vec<Option<u32>> = (0..n)
+        .map(|v| {
+            let own = problem.vertices[v].raw_owner;
+            own.or_else(|| problem.inputs[v].iter().find_map(|&u| problem.vertices[u].raw_owner))
+        })
+        .collect();
+    let mut levels = vec![Level {
+        ops: problem.vertices.iter().map(|v| v.ops).collect(),
+        mem: problem.vertices.iter().map(|v| v.memory).collect(),
+        domain,
+        adj,
+    }];
+    // maps[k][v]: the vertex of level k + 1 that vertex v of level k became
+    let mut maps: Vec<Vec<usize>> = Vec::new();
+    let target = (opt.coarse_per_device * nd).max(nd);
+    loop {
+        let fine = levels.last().expect("a level");
+        let m = fine.ops.len();
+        if m <= target {
+            break;
+        }
+        let (map, coarse) = coarsen(fine);
+        if coarse.ops.len() * 10 > m * 9 {
+            break;
+        }
+        maps.push(map);
+        levels.push(coarse);
+    }
+
+    let total_speed: f64 = devices.devices.iter().map(|d| d.ops_per_s).sum();
+    let total_ops: f64 = levels[0].ops.iter().sum();
+    let share: Vec<f64> = devices.devices.iter().map(|d| total_ops * d.ops_per_s / total_speed).collect();
+    let fits_domain = |dom: Option<u32>, d: usize| dom.is_none_or(|o| o == devices.devices[d].domain);
+
+    // initial split of the coarsest level
+    let coarsest = levels.last().expect("a level");
+    let mut dev = grow(coarsest, devices, &share, &fits_domain);
+    refine(coarsest, devices, &share, &fits_domain, &mut dev, opt);
+    // project back and refine at every level
+    for k in (0..maps.len()).rev() {
+        dev = maps[k].iter().map(|&c| dev[c]).collect();
+        refine(&levels[k], devices, &share, &fits_domain, &mut dev, opt);
+    }
+    Split { device: dev }
+}
+
+/// Sums the weights of repeated neighbours and sorts by neighbour.
+fn merge_edges(a: &mut Vec<(usize, u64)>) {
+    a.sort_unstable();
+    let mut out: Vec<(usize, u64)> = Vec::with_capacity(a.len());
+    for &(u, e) in a.iter() {
+        match out.last_mut() {
+            Some(last) if last.0 == u => last.1 += e,
+            _ => out.push((u, e)),
+        }
+    }
+    *a = out;
+}
+
+/// One coarsening step by heavy-edge matching.
+fn coarsen(fine: &Level) -> (Vec<usize>, Level) {
+    let m = fine.ops.len();
+    const NONE: usize = usize::MAX;
+    let mut mate = vec![NONE; m];
+    for v in 0..m {
+        if mate[v] != NONE {
+            continue;
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for &(u, e) in &fine.adj[v] {
+            let same_domain = match (fine.domain[v], fine.domain[u]) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            if u != v && mate[u] == NONE && same_domain && best.is_none_or(|(_, b)| e > b) {
+                best = Some((u, e));
+            }
+        }
+        match best {
+            Some((u, _)) => {
+                mate[v] = u;
+                mate[u] = v;
+            }
+            None => mate[v] = v,
+        }
+    }
+    let mut map = vec![NONE; m];
+    let mut next = 0usize;
+    for v in 0..m {
+        if map[v] == NONE {
+            map[v] = next;
+            map[mate[v]] = next;
+            next += 1;
+        }
+    }
+    let mut coarse = Level { ops: vec![0.0; next], mem: vec![0; next], domain: vec![None; next], adj: vec![Vec::new(); next] };
+    for v in 0..m {
+        let c = map[v];
+        coarse.ops[c] += fine.ops[v];
+        coarse.mem[c] += fine.mem[v];
+        coarse.domain[c] = coarse.domain[c].or(fine.domain[v]);
+        for &(u, e) in &fine.adj[v] {
+            if map[u] != c {
+                coarse.adj[c].push((map[u], e));
+            }
+        }
+    }
+    for a in coarse.adj.iter_mut() {
+        merge_edges(a);
+    }
+    (map, coarse)
+}
+
+/// Region growing on a level: device `d` takes its share of the operations, the last device what is left.
+fn grow(level: &Level, devices: &Devices, share: &[f64], fits_domain: &dyn Fn(Option<u32>, usize) -> bool) -> Vec<usize> {
+    let m = level.ops.len();
+    let nd = devices.devices.len();
+    const FREE: usize = usize::MAX;
+    let mut dev = vec![FREE; m];
+    let mut ops = vec![0.0f64; nd];
+    let mut mem = vec![0u64; nd];
+    let mut conn = vec![0u64; m];
+    for d in 0..nd {
+        let last = d == nd - 1;
+        conn.iter_mut().for_each(|c| *c = 0);
+        loop {
+            if !last && ops[d] >= share[d] {
+                break;
+            }
+            let mut pick: Option<usize> = None;
+            for v in 0..m {
+                if dev[v] != FREE || !fits_domain(level.domain[v], d) || mem[d] + level.mem[v] > devices.devices[d].memory {
+                    continue;
+                }
+                match pick {
+                    None => pick = Some(v),
+                    Some(p) if conn[v] > conn[p] => pick = Some(v),
+                    _ => {}
+                }
+            }
+            let Some(v) = pick else { break };
+            // a coarse vertex can be large: stop before it would overshoot the share by more than half of it
+            if !last && ops[d] > 0.0 && ops[d] + level.ops[v] / 2.0 > share[d] {
+                break;
+            }
+            dev[v] = d;
+            ops[d] += level.ops[v];
+            mem[d] += level.mem[v];
+            for &(u, e) in &level.adj[v] {
+                conn[u] += e;
+            }
+        }
+    }
+    for v in 0..m {
+        if dev[v] == FREE {
+            dev[v] = (0..nd).find(|&d| fits_domain(level.domain[v], d)).unwrap_or(0);
+        }
+    }
+    dev
+}
+
+/// Boundary refinement on a level: moves that lower the cut weight within the balance, memory and domain.
+fn refine(
+    level: &Level,
+    devices: &Devices,
+    share: &[f64],
+    fits_domain: &dyn Fn(Option<u32>, usize) -> bool,
+    dev: &mut [usize],
+    opt: MultilevelOptions,
+) {
+    let m = level.ops.len();
+    let nd = devices.devices.len();
+    let mut ops = vec![0.0f64; nd];
+    let mut mem = vec![0u64; nd];
+    for v in 0..m {
+        ops[dev[v]] += level.ops[v];
+        mem[dev[v]] += level.mem[v];
+    }
+    let mut to_dev = vec![0u64; nd];
+    for _ in 0..opt.passes {
+        let mut moved = false;
+        for v in 0..m {
+            let from = dev[v];
+            for &(u, e) in &level.adj[v] {
+                to_dev[dev[u]] += e;
+            }
+            let own = to_dev[from];
+            // an overloaded device gives vertices away even without a gain, to a device below its share
+            let over = ops[from] > share[from] * (1.0 + opt.imbalance);
+            let mut best: Option<(usize, u64)> = None;
+            for &(u, _) in &level.adj[v] {
+                let to = dev[u];
+                let there = to_dev[to];
+                if to == from || (!over && there <= own) || best.is_some_and(|(_, b)| there <= b) {
+                    continue;
+                }
+                let room = if over { share[to] } else { share[to] * (1.0 + opt.imbalance) };
+                let fits = ops[to] + level.ops[v] <= room
+                    && mem[to] + level.mem[v] <= devices.devices[to].memory
+                    && fits_domain(level.domain[v], to);
+                if fits {
+                    best = Some((to, there));
+                }
+            }
+            for &(u, _) in &level.adj[v] {
+                to_dev[dev[u]] = 0;
+            }
+            if let Some((to, _)) = best {
+                ops[from] -= level.ops[v];
+                mem[from] -= level.mem[v];
+                ops[to] += level.ops[v];
+                mem[to] += level.mem[v];
+                dev[v] = to;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+}

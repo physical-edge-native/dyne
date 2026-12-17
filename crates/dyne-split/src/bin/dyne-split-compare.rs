@@ -41,8 +41,10 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-14.
 
+use dyne_split::board::{HeatGrid, MlpNet};
 use dyne_split::build::{grid, mlp, mlp_rows, rectangles, Stencil};
-use dyne_split::partition::{best_grid_split, best_rectangles, greedy, weighted_runs, GreedyOptions, GridShape};
+use dyne_split::exec::{run, VertexModel};
+use dyne_split::partition::{best_grid_split, best_rectangles, greedy, multilevel, weighted_runs, GreedyOptions, GridShape, MultilevelOptions};
 use dyne_split::instructions::{HEAT2D, WAVE2D};
 use dyne_split::{evaluate, evaluate_with, Device, Devices, Link, Problem, ReceiveModel, Split, Vertex};
 
@@ -69,12 +71,28 @@ fn strips(nx: usize, ny: usize, speeds: &[f64]) -> Split {
     Split { device }
 }
 
+/// The network built into split-actor's network build (the same bytes), for the bit check of the network rows.
+const MODEL: &[u8] = include_bytes!("../../../split-actor/models/test-67-48-48-8.dynm");
+/// Steps of the bit check on the grids.
+const BIT_STEPS: u64 = 10;
+
+/// Whether `model` split by `s` gives the same bits as on one device after `steps` steps (issue #443).
+fn bits<M: VertexModel>(p: &Problem, model: &M, s: &Split, steps: u64, single: &[f64]) -> &'static str {
+    let split = run(p, s, model, steps).expect("the split runs").values;
+    assert_eq!(split.len(), single.len());
+    if split.iter().zip(single).all(|(a, b)| a.to_bits() == b.to_bits()) {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 fn scattered(n: usize, devices: usize) -> Split {
     Split { device: (0..n).map(|v| (7919 * v) % devices).collect() }
 }
 
-/// One row of the table.
-fn row(case: &str, devs: &str, name: &str, p: &Problem, d: &Devices, s: &Split) -> String {
+/// One row of the table; `bit` is the bit check's answer.
+fn row(case: &str, devs: &str, name: &str, p: &Problem, d: &Devices, s: &Split, bit: &str) -> String {
     let r = evaluate(p, d, s);
     let total_ops: f64 = r.devices.iter().map(|c| c.ops).sum();
     let total_speed: f64 = d.devices.iter().map(|x| x.ops_per_s).sum();
@@ -88,7 +106,7 @@ fn row(case: &str, devs: &str, name: &str, p: &Problem, d: &Devices, s: &Split) 
     }
     let max_nb = nb.iter().map(|x| x.iter().filter(|&&b| b).count()).max().unwrap_or(0);
     format!(
-        "| {case} | {devs} | {name} | {} | {:.3} | {:.3} | {:.3e} | {max_nb} |",
+        "| {case} | {devs} | {name} | {} | {:.3} | {:.3} | {:.3e} | {max_nb} | {bit} |",
         r.bytes,
         r.step_s * 1e3,
         load,
@@ -167,8 +185,8 @@ fn main() {
     if args.iter().any(|a| a == "--predict") {
         return predict(&args);
     }
-    println!("| case | devices | partitioner | bytes/step | step (ms) | max load / ideal | J/step | max neighbours |");
-    println!("|---|---|---|---:|---:|---:|---:|---:|");
+    println!("| case | devices | partitioner | bytes/step | step (ms) | max load / ideal | J/step | max neighbours | bit-exact |");
+    println!("|---|---|---|---:|---:|---:|---:|---:|---|");
     // heat and waves share this graph (the 5-point stencil); only the operations per point differ
     let ops = match args.iter().position(|a| a == "--ops-per-point").map(|i| args.get(i + 1).map(String::as_str)) {
         None => 10.0,
@@ -184,6 +202,10 @@ fn main() {
     for n in [41usize, 161] {
         let p = grid([n, n], Stencil::Axis, point);
         let case = format!("grid {n}x{n}");
+        // the bit check runs split-actor's heat model on the same graph
+        let heat = HeatGrid { nx: n, ny: n, r: 0.2, hot: [n / 3, n / 2, n / 3, n / 2], t_hot: 100.0, t_cold: 20.0 };
+        let single = run(&heat.problem(), &Split { device: vec![0; p.len()] }, &heat, BIT_STEPS).expect("one device").values;
+        let bit = |s: &Split| bits(&heat.problem(), &heat, s, BIT_STEPS, &single);
         for speeds in speed_sets {
             let d = devices(speeds);
             let label = speeds_label(speeds);
@@ -191,12 +213,16 @@ fn main() {
             if equal {
                 if let Some(parts) = best_rectangles([n, n], speeds.len(), 3) {
                     let name = format!("rectangles {}x{}", parts[0], parts[1]);
-                    println!("{}", row(&case, &label, &name, &p, &d, &rectangles([n, n], parts)));
+                    let s = rectangles([n, n], parts);
+                    println!("{}", row(&case, &label, &name, &p, &d, &s, bit(&s)));
                 }
             }
-            println!("{}", row(&case, &label, "strips (weighted runs)", &p, &d, &strips(n, n, speeds)));
+            let st = strips(n, n, speeds);
+            println!("{}", row(&case, &label, "strips (weighted runs)", &p, &d, &st, bit(&st)));
             let g = greedy(&p, &d, GreedyOptions::default());
-            println!("{}", row(&case, &label, "greedy", &p, &d, &g));
+            println!("{}", row(&case, &label, "greedy", &p, &d, &g, bit(&g)));
+            let ml = multilevel(&p, &d, MultilevelOptions::default());
+            println!("{}", row(&case, &label, "multilevel", &p, &d, &ml, bit(&ml)));
             if let Some((s, shape)) = best_grid_split(&p, [n, n], &d, 3) {
                 let name = match shape {
                     GridShape::Rectangles(q) if q[0] == 1 || q[1] == 1 => {
@@ -205,21 +231,34 @@ fn main() {
                     GridShape::Rectangles(q) => format!("best by cost model: rectangles {}x{}", q[0], q[1]),
                     GridShape::Strips(a) => format!("best by cost model: strips by speed, across axis {a}"),
                 };
-                println!("{}", row(&case, &label, &name, &p, &d, &s));
+                println!("{}", row(&case, &label, &name, &p, &d, &s, bit(&s)));
             }
-            println!("{}", row(&case, &label, "scattered", &p, &d, &scattered(p.len(), speeds.len())));
+            let sc = scattered(p.len(), speeds.len());
+            println!("{}", row(&case, &label, "scattered", &p, &d, &sc, bit(&sc)));
         }
     }
     // the 67-48-48-8 network of split-actor's mlp build
     let widths = [67usize, 48, 48, 8];
     let p = mlp(&widths);
+    // the bit check runs the network itself (split-actor's model), one inference, against mlp-core on one device
+    let x: Vec<f64> = (0..67).map(|i| ((i * 37 % 101) as f64 / 50.0) - 1.0).collect();
+    let net = MlpNet::new(MODEL, x).expect("the model loads");
+    let np = net.problem();
+    assert_eq!(np.inputs, p.inputs, "the network's graph is the table's");
+    let layers = (widths.len() - 1) as u64;
+    let single = run(&np, &Split { device: vec![0; np.len()] }, &net, layers).expect("one device").values;
+    let bit = |s: &Split| bits(&np, &net, s, layers, &single);
     for k in [2usize, 3, 4] {
         let speeds = vec![1.0; k];
         let d = devices(&speeds);
         let label = speeds_label(&speeds);
-        println!("{}", row("network 67-48-48-8", &label, "rows (mlp_rows)", &p, &d, &mlp_rows(&widths, k, 0)));
+        let r = mlp_rows(&widths, k, 0);
+        println!("{}", row("network 67-48-48-8", &label, "rows (mlp_rows)", &p, &d, &r, bit(&r)));
         let g = greedy(&p, &d, GreedyOptions::default());
-        println!("{}", row("network 67-48-48-8", &label, "greedy", &p, &d, &g));
-        println!("{}", row("network 67-48-48-8", &label, "scattered", &p, &d, &scattered(p.len(), k)));
+        println!("{}", row("network 67-48-48-8", &label, "greedy", &p, &d, &g, bit(&g)));
+        let ml = multilevel(&p, &d, MultilevelOptions::default());
+        println!("{}", row("network 67-48-48-8", &label, "multilevel", &p, &d, &ml, bit(&ml)));
+        let sc = scattered(p.len(), k);
+        println!("{}", row("network 67-48-48-8", &label, "scattered", &p, &d, &sc, bit(&sc)));
     }
 }
