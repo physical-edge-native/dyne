@@ -229,6 +229,22 @@ impl core::fmt::Display for BoardError {
     }
 }
 
+/// The most devices one device of `split` exchanges values with (issue #451): what [`MAX_LINKS`] limits.
+pub fn most_neighbours(problem: &Problem, split: &Split) -> usize {
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    let mut nb = std::vec![std::collections::BTreeSet::new(); nd];
+    for (to, ins) in problem.inputs.iter().enumerate() {
+        for &from in ins {
+            let (a, b) = (split.device[from], split.device[to]);
+            if a != b {
+                nb[a].insert(b);
+                nb[b].insert(a);
+            }
+        }
+    }
+    nb.iter().map(|x| x.len()).max().unwrap_or(0)
+}
+
 /// Most neighbouring devices of a board (`V2_MAX_IFACES` in `node-esp32`).
 pub const MAX_LINKS: usize = 4;
 /// Most values per link: one datagram of at most 1436 bytes.
