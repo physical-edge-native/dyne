@@ -19,7 +19,8 @@
 //! - **structure-aware**: `rectangles` with the block counts of `best_rectangles` (equal devices only), strips of rows
 //!   sized by `weighted_runs` to each device's speed, and for the network `mlp_rows` (every layer's rows in
 //!   consecutive blocks, the inputs on device 0);
-//! - **general**: `greedy` with its default options;
+//! - **general**: `greedy` with its default options, `multilevel` (issue #443), and `multilevel` with at most 4
+//!   neighbours per device, `node-esp32`'s limit (issue #445);
 //! - **chosen by the cost model**: `best_grid_split` (issue #357), the structured grid shape with the shortest step;
 //! - **worst case**: a scattered split (vertex `v` on device `(7919·v) mod n`), which no partitioner would choose.
 //!
@@ -223,6 +224,8 @@ fn main() {
             println!("{}", row(&case, &label, "greedy", &p, &d, &g, bit(&g)));
             let ml = multilevel(&p, &d, MultilevelOptions::default());
             println!("{}", row(&case, &label, "multilevel", &p, &d, &ml, bit(&ml)));
+            let ml4 = multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() });
+            println!("{}", row(&case, &label, "multilevel, at most 4 neighbours", &p, &d, &ml4, bit(&ml4)));
             if let Some((s, shape)) = best_grid_split(&p, [n, n], &d, 3) {
                 let name = match shape {
                     GridShape::Rectangles(q) if q[0] == 1 || q[1] == 1 => {
@@ -258,6 +261,8 @@ fn main() {
         println!("{}", row("network 67-48-48-8", &label, "greedy", &p, &d, &g, bit(&g)));
         let ml = multilevel(&p, &d, MultilevelOptions::default());
         println!("{}", row("network 67-48-48-8", &label, "multilevel", &p, &d, &ml, bit(&ml)));
+        let ml4 = multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() });
+        println!("{}", row("network 67-48-48-8", &label, "multilevel, at most 4 neighbours", &p, &d, &ml4, bit(&ml4)));
         let sc = scattered(p.len(), k);
         println!("{}", row("network 67-48-48-8", &label, "scattered", &p, &d, &sc, bit(&sc)));
     }

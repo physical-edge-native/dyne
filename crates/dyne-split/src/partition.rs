@@ -321,11 +321,14 @@ pub struct MultilevelOptions {
     pub passes: usize,
     /// Coarsening stops when the graph has at most this many vertices per device.
     pub coarse_per_device: usize,
+    /// The most devices one device may exchange with (issue #445; `node-esp32` allows 4, `board::MAX_LINKS`).
+    /// `None`: no limit.
+    pub max_neighbours: Option<usize>,
 }
 
 impl Default for MultilevelOptions {
     fn default() -> Self {
-        MultilevelOptions { imbalance: 0.05, passes: 8, coarse_per_device: 16 }
+        MultilevelOptions { imbalance: 0.05, passes: 8, coarse_per_device: 16, max_neighbours: None }
     }
 }
 
@@ -354,6 +357,11 @@ struct Level {
 ///   neighbouring device it is most strongly connected to if that lowers the cut weight, the receiving device stays
 ///   within `1 + imbalance` of its share and within its memory, and the vertex may live there. A device over
 ///   `1 + imbalance` of its share also gives vertices to a neighbouring device below its share, gain or not.
+/// - **Neighbour limit** (`max_neighbours`, issue #445): the coarsest graph is split instead into consecutive runs
+///   of a breadth-first order, so each region borders about two others; no move may raise the excess (the devices' neighbours over
+///   the limit, summed over devices); while the split is over the limit, moves that lower the excess are taken even
+///   without a gain. A split still over the limit at the end (when no such move exists) is refused by
+///   `board::board_configs` with a readable [`crate::board::BoardError`].
 ///
 /// Deterministic. The raw-data rule is that of [`crate::check`]: a vertex that holds or reads raw data stays on a
 /// device of the owner's domain. The result may still break constraints (a deadline, for example); check it with
@@ -411,7 +419,12 @@ pub fn multilevel(problem: &Problem, devices: &Devices, opt: MultilevelOptions) 
 
     // initial split of the coarsest level
     let coarsest = levels.last().expect("a level");
-    let mut dev = grow(coarsest, devices, &share, &fits_domain);
+    let mut dev = match opt.max_neighbours {
+        // with a neighbour limit: consecutive runs of a breadth-first order (each region touches about the one
+        // before and the one after), which refinement then keeps within the limit
+        Some(_) => grow_in_order(coarsest, devices, &share, &fits_domain),
+        None => grow(coarsest, devices, &share, &fits_domain),
+    };
     refine(coarsest, devices, &share, &fits_domain, &mut dev, opt);
     // project back and refine at every level
     for k in (0..maps.len()).rev() {
@@ -536,6 +549,50 @@ fn grow(level: &Level, devices: &Devices, share: &[f64], fits_domain: &dyn Fn(Op
     dev
 }
 
+/// Region growing along a breadth-first order of the level (from vertex 0; every unreached vertex starts a new
+/// search): device `d` takes the next consecutive run of that order up to its share, so a region borders mostly
+/// the region before and the one after it. Issue #445.
+fn grow_in_order(level: &Level, devices: &Devices, share: &[f64], fits_domain: &dyn Fn(Option<u32>, usize) -> bool) -> Vec<usize> {
+    let m = level.ops.len();
+    let nd = devices.devices.len();
+    let mut order = Vec::with_capacity(m);
+    let mut seen = vec![false; m];
+    for start in 0..m {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut head = order.len();
+        order.push(start);
+        while head < order.len() {
+            let v = order[head];
+            head += 1;
+            for &(u, _) in &level.adj[v] {
+                if !seen[u] {
+                    seen[u] = true;
+                    order.push(u);
+                }
+            }
+        }
+    }
+    let mut dev = vec![0usize; m];
+    let mut ops = vec![0.0f64; nd];
+    let mut mem = vec![0u64; nd];
+    let mut d = 0usize;
+    for &v in &order {
+        // move on when this vertex would overshoot the share by more than half of it
+        while d + 1 < nd && ops[d] > 0.0 && ops[d] + level.ops[v] / 2.0 > share[d] {
+            d += 1;
+        }
+        let fits = |x: usize| fits_domain(level.domain[v], x) && mem[x] + level.mem[v] <= devices.devices[x].memory;
+        let to = if fits(d) { d } else { (0..nd).find(|&x| fits(x)).unwrap_or(d) };
+        dev[v] = to;
+        ops[to] += level.ops[v];
+        mem[to] += level.mem[v];
+    }
+    dev
+}
+
 /// Boundary refinement on a level: moves that lower the cut weight within the balance, memory and domain.
 fn refine(
     level: &Level,
@@ -554,6 +611,17 @@ fn refine(
         mem[dev[v]] += level.mem[v];
     }
     let mut to_dev = vec![0u64; nd];
+    // pairs[a][b]: edges between devices a and b (a != b), for the neighbour limit
+    let mut pairs = vec![vec![0u64; nd]; nd];
+    if opt.max_neighbours.is_some() {
+        for v in 0..m {
+            for &(u, _) in &level.adj[v] {
+                if dev[u] != dev[v] {
+                    pairs[dev[v]][dev[u]] += 1;
+                }
+            }
+        }
+    }
     for _ in 0..opt.passes {
         let mut moved = false;
         for v in 0..m {
@@ -564,25 +632,46 @@ fn refine(
             let own = to_dev[from];
             // an overloaded device gives vertices away even without a gain, to a device below its share
             let over = ops[from] > share[from] * (1.0 + opt.imbalance);
+            let excess_now = opt.max_neighbours.map_or(0, |k| excess(&pairs, k));
             let mut best: Option<(usize, u64)> = None;
+            let mut best_excess = excess_now;
             for &(u, _) in &level.adj[v] {
                 let to = dev[u];
                 let there = to_dev[to];
-                if to == from || (!over && there <= own) || best.is_some_and(|(_, b)| there <= b) {
+                if to == from {
                     continue;
                 }
-                let room = if over { share[to] } else { share[to] * (1.0 + opt.imbalance) };
+                // the neighbour limit: never raise the excess; while over it, a lower excess is worth a move
+                let ex = match opt.max_neighbours {
+                    Some(k) => {
+                        shift(&mut pairs, &level.adj[v], dev, v, from, to);
+                        let e = excess(&pairs, k);
+                        shift(&mut pairs, &level.adj[v], dev, v, to, from);
+                        e
+                    }
+                    None => 0,
+                };
+                let fixes = ex < best_excess;
+                if ex > excess_now || (!fixes && ((!over && there <= own) || best.is_some_and(|(_, b)| there <= b))) {
+                    continue;
+                }
+                // an overloaded device only gives to a device below its share, unless the move lowers the excess
+                let room = if over && !fixes { share[to] } else { share[to] * (1.0 + opt.imbalance) };
                 let fits = ops[to] + level.ops[v] <= room
                     && mem[to] + level.mem[v] <= devices.devices[to].memory
                     && fits_domain(level.domain[v], to);
                 if fits {
                     best = Some((to, there));
+                    best_excess = ex;
                 }
             }
             for &(u, _) in &level.adj[v] {
                 to_dev[dev[u]] = 0;
             }
             if let Some((to, _)) = best {
+                if opt.max_neighbours.is_some() {
+                    shift(&mut pairs, &level.adj[v], dev, v, from, to);
+                }
                 ops[from] -= level.ops[v];
                 mem[from] -= level.mem[v];
                 ops[to] += level.ops[v];
@@ -593,6 +682,26 @@ fn refine(
         }
         if !moved {
             break;
+        }
+    }
+}
+
+/// The devices' neighbours over `limit`, summed over the devices.
+fn excess(pairs: &[Vec<u64>], limit: usize) -> usize {
+    pairs.iter().map(|row| row.iter().filter(|&&c| c > 0).count().saturating_sub(limit)).sum()
+}
+
+/// Updates `pairs` as if vertex `v` (whose neighbours are `adj`, on devices `dev`) moved from device `a` to `b`.
+fn shift(pairs: &mut [Vec<u64>], adj: &[(usize, u64)], dev: &[usize], v: usize, a: usize, b: usize) {
+    for &(u, _) in adj {
+        let du = if u == v { b } else { dev[u] };
+        if du != a {
+            pairs[a][du] -= 1;
+            pairs[du][a] -= 1;
+        }
+        if du != b {
+            pairs[b][du] += 1;
+            pairs[du][b] += 1;
         }
     }
 }

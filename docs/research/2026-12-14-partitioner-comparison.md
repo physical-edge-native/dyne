@@ -18,7 +18,10 @@ this table.*
   - `multilevel` (added 2026-12-17, issue #443), the scheme of the usual general graph partitioners (METIS, KaHIP,
     Scotch), written inside dyne-split with no outside dependency: the graph is coarsened by heavy-edge matching,
     the coarsest graph is split by region growing, and the split is projected back with boundary refinement at
-    every level.
+    every level;
+  - `multilevel` with at most 4 neighbours per device (added 2026-12-17, issue #445), `node-esp32`'s limit: the
+    coarsest graph is split into consecutive runs of a breadth-first order, and refinement never raises the
+    devices' neighbours over the limit.
 - **Chosen by the cost model** (added in issue #357): `best_grid_split` evaluates the structured grid shapes and
   keeps the one with the shortest step. Those shapes are every factorisation into equal blocks when the devices are
   equal, and strips sized to the speeds across each axis.
@@ -52,71 +55,84 @@ graph, the 5-point stencil, and differ only in operations per point.
 | grid 41x41 | 2 equal | strips (weighted runs) | 656 | 2.189 | 1.024 | 5.416e-4 | 1 | yes |
 | grid 41x41 | 2 equal | greedy | 656 | 2.169 | 1.001 | 5.416e-4 | 1 | yes |
 | grid 41x41 | 2 equal | multilevel | 848 | 2.303 | 1.046 | 6.952e-4 | 1 | yes |
+| grid 41x41 | 2 equal | multilevel, at most 4 neighbours | 832 | 2.298 | 1.049 | 6.824e-4 | 1 | yes |
 | grid 41x41 | 2 equal | best by cost model: strips (rectangles 1x2) | 656 | 2.189 | 1.024 | 5.416e-4 | 1 | yes |
 | grid 41x41 | 2 equal | scattered | 13448 | 8.568 | 1.001 | 1.078e-2 | 1 | yes |
 | grid 41x41 | 4 equal | rectangles 2x2 | 1312 | 2.777 | 1.049 | 1.066e-3 | 2 | yes |
 | grid 41x41 | 4 equal | strips (weighted runs) | 1968 | 3.066 | 1.073 | 1.591e-3 | 2 | yes |
 | grid 41x41 | 4 equal | greedy | 1968 | 3.077 | 1.002 | 1.591e-3 | 2 | yes |
 | grid 41x41 | 4 equal | multilevel | 1616 | 3.984 | 1.028 | 1.310e-3 | 3 | yes |
+| grid 41x41 | 4 equal | multilevel, at most 4 neighbours | 2336 | 3.208 | 1.028 | 1.886e-3 | 2 | yes |
 | grid 41x41 | 4 equal | best by cost model: rectangles 2x2 | 1312 | 2.777 | 1.049 | 1.066e-3 | 2 | yes |
 | grid 41x41 | 4 equal | scattered | 26880 | 9.141 | 1.002 | 2.152e-2 | 2 | yes |
 | grid 41x41 | 6 equal | rectangles 2x3 | 1968 | 3.742 | 1.049 | 1.591e-3 | 3 | yes |
 | grid 41x41 | 6 equal | strips (weighted runs) | 3280 | 2.943 | 1.024 | 2.641e-3 | 2 | yes |
 | grid 41x41 | 6 equal | greedy | 3280 | 2.937 | 1.003 | 2.641e-3 | 2 | yes |
 | grid 41x41 | 6 equal | multilevel | 2736 | 4.928 | 1.035 | 2.206e-3 | 4 | yes |
+| grid 41x41 | 6 equal | multilevel, at most 4 neighbours | 3368 | 5.058 | 1.049 | 2.711e-3 | 4 | yes |
 | grid 41x41 | 6 equal | best by cost model: strips (rectangles 1x6) | 3280 | 2.943 | 1.024 | 2.641e-3 | 2 | yes |
 | grid 41x41 | 6 equal | scattered | 26880 | 6.761 | 1.003 | 2.152e-2 | 2 | yes |
 | grid 41x41 | 9 equal | rectangles 3x3 | 2624 | 4.644 | 1.049 | 2.116e-3 | 4 | yes |
 | grid 41x41 | 9 equal | strips (weighted runs) | 5248 | 2.861 | 1.098 | 4.215e-3 | 2 | yes |
 | grid 41x41 | 9 equal | greedy | 5248 | 2.843 | 1.001 | 4.215e-3 | 2 | yes |
 | grid 41x41 | 9 equal | multilevel | 4080 | 6.610 | 1.049 | 3.281e-3 | 6 | yes |
+| grid 41x41 | 9 equal | multilevel, at most 4 neighbours | 4944 | 4.880 | 1.028 | 3.972e-3 | 4 | yes |
 | grid 41x41 | 9 equal | best by cost model: strips (rectangles 1x9) | 5248 | 2.861 | 1.098 | 4.215e-3 | 2 | yes |
 | grid 41x41 | 9 equal | scattered | 52480 | 10.027 | 1.001 | 4.200e-2 | 4 | yes |
 | grid 41x41 | 3:1:1:2 | strips (weighted runs) | 1968 | 2.902 | 1.024 | 1.591e-3 | 2 | yes |
 | grid 41x41 | 3:1:1:2 | greedy | 1968 | 2.897 | 1.004 | 1.591e-3 | 2 | yes |
 | grid 41x41 | 3:1:1:2 | multilevel | 1776 | 3.888 | 1.033 | 1.438e-3 | 3 | yes |
+| grid 41x41 | 3:1:1:2 | multilevel, at most 4 neighbours | 2296 | 4.024 | 1.041 | 1.854e-3 | 3 | yes |
 | grid 41x41 | 3:1:1:2 | best by cost model: strips by speed, across axis 0 | 1968 | 2.902 | 1.024 | 1.591e-3 | 2 | yes |
 | grid 41x41 | 3:1:1:2 | scattered | 26880 | 9.140 | 1.749 | 2.152e-2 | 2 | yes |
 | grid 161x161 | 2 equal | rectangles 1x2 | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 | yes |
 | grid 161x161 | 2 equal | strips (weighted runs) | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 | yes |
 | grid 161x161 | 2 equal | greedy | 2576 | 15.249 | 1.000 | 2.320e-3 | 1 | yes |
 | grid 161x161 | 2 equal | multilevel | 3328 | 16.038 | 1.032 | 2.922e-3 | 1 | yes |
+| grid 161x161 | 2 equal | multilevel, at most 4 neighbours | 3824 | 15.967 | 1.007 | 3.318e-3 | 1 | yes |
 | grid 161x161 | 2 equal | best by cost model: strips (rectangles 1x2) | 2576 | 15.329 | 1.006 | 2.320e-3 | 1 | yes |
 | grid 161x161 | 2 equal | scattered | 207368 | 117.648 | 1.000 | 1.662e-1 | 1 | yes |
 | grid 161x161 | 4 equal | rectangles 2x2 | 5152 | 9.857 | 1.012 | 4.381e-3 | 2 | yes |
 | grid 161x161 | 4 equal | strips (weighted runs) | 7728 | 11.016 | 1.019 | 6.442e-3 | 2 | yes |
 | grid 161x161 | 4 equal | greedy | 7728 | 11.057 | 1.000 | 6.442e-3 | 2 | yes |
 | grid 161x161 | 4 equal | multilevel | 6672 | 11.952 | 1.047 | 5.597e-3 | 3 | yes |
+| grid 161x161 | 4 equal | multilevel, at most 4 neighbours | 10040 | 12.032 | 1.037 | 8.291e-3 | 2 | yes |
 | grid 161x161 | 4 equal | best by cost model: rectangles 2x2 | 5152 | 9.857 | 1.012 | 4.381e-3 | 2 | yes |
 | grid 161x161 | 4 equal | scattered | 414720 | 112.161 | 1.000 | 3.320e-1 | 2 | yes |
 | grid 161x161 | 6 equal | rectangles 2x3 | 7728 | 9.102 | 1.012 | 6.442e-3 | 3 | yes |
 | grid 161x161 | 6 equal | strips (weighted runs) | 12880 | 8.923 | 1.006 | 1.056e-2 | 2 | yes |
 | grid 161x161 | 6 equal | greedy | 12880 | 8.897 | 1.000 | 1.056e-2 | 2 | yes |
 | grid 161x161 | 6 equal | multilevel | 11808 | 12.320 | 1.050 | 9.706e-3 | 5 | yes |
+| grid 161x161 | 6 equal | multilevel, at most 4 neighbours | 16128 | 12.201 | 1.156 | 1.316e-2 | 4 | yes |
 | grid 161x161 | 6 equal | best by cost model: strips (rectangles 1x6) | 12880 | 8.923 | 1.006 | 1.056e-2 | 2 | yes |
 | grid 161x161 | 6 equal | scattered | 414720 | 75.441 | 1.000 | 3.320e-1 | 2 | yes |
 | grid 161x161 | 9 equal | rectangles 3x3 | 10304 | 8.644 | 1.012 | 8.502e-3 | 4 | yes |
 | grid 161x161 | 9 equal | strips (weighted runs) | 20608 | 7.474 | 1.006 | 1.675e-2 | 2 | yes |
 | grid 161x161 | 9 equal | greedy | 20608 | 7.457 | 1.000 | 1.675e-2 | 2 | yes |
 | grid 161x161 | 9 equal | multilevel | 19640 | 11.522 | 1.081 | 1.597e-2 | 7 | yes |
+| grid 161x161 | 9 equal | multilevel, at most 4 neighbours | 21880 | 10.296 | 1.050 | 1.776e-2 | 4 | yes |
 | grid 161x161 | 9 equal | best by cost model: strips (rectangles 1x9) | 20608 | 7.474 | 1.006 | 1.675e-2 | 2 | yes |
 | grid 161x161 | 9 equal | scattered | 414720 | 50.961 | 1.000 | 3.320e-1 | 2 | yes |
 | grid 161x161 | 3:1:1:2 | strips (weighted runs) | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 | yes |
 | grid 161x161 | 3:1:1:2 | greedy | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 | yes |
 | grid 161x161 | 3:1:1:2 | multilevel | 7064 | 8.995 | 1.049 | 5.910e-3 | 3 | yes |
+| grid 161x161 | 3:1:1:2 | multilevel, at most 4 neighbours | 8840 | 9.827 | 1.043 | 7.331e-3 | 3 | yes |
 | grid 161x161 | 3:1:1:2 | best by cost model: strips by speed, across axis 0 | 7728 | 8.279 | 1.000 | 6.442e-3 | 2 | yes |
 | grid 161x161 | 3:1:1:2 | scattered | 414720 | 112.160 | 1.750 | 3.320e-1 | 2 | yes |
 | network 67-48-48-8 | 2 equal | rows (mlp_rows) | 1304 | 2.510 | 1.000 | 1.055e-3 | 1 | yes |
 | network 67-48-48-8 | 2 equal | greedy | 904 | 2.468 | 1.044 | 7.350e-4 | 1 | yes |
 | network 67-48-48-8 | 2 equal | multilevel | 944 | 2.474 | 1.047 | 7.670e-4 | 1 | yes |
+| network 67-48-48-8 | 2 equal | multilevel, at most 4 neighbours | 944 | 2.474 | 1.047 | 7.670e-4 | 1 | yes |
 | network 67-48-48-8 | 2 equal | scattered | 1304 | 2.246 | 1.000 | 1.055e-3 | 1 | yes |
 | network 67-48-48-8 | 3 equal | rows (mlp_rows) | 2608 | 3.445 | 1.008 | 2.098e-3 | 2 | yes |
 | network 67-48-48-8 | 3 equal | greedy | 2008 | 3.451 | 1.046 | 1.618e-3 | 2 | yes |
 | network 67-48-48-8 | 3 equal | multilevel | 2040 | 3.461 | 1.028 | 1.644e-3 | 2 | yes |
+| network 67-48-48-8 | 3 equal | multilevel, at most 4 neighbours | 2040 | 3.461 | 1.028 | 1.644e-3 | 2 | yes |
 | network 67-48-48-8 | 3 equal | scattered | 2608 | 3.269 | 1.008 | 2.098e-3 | 2 | yes |
 | network 67-48-48-8 | 4 equal | rows (mlp_rows) | 3912 | 4.407 | 1.000 | 3.141e-3 | 3 | yes |
 | network 67-48-48-8 | 4 equal | greedy | 2784 | 4.429 | 1.047 | 2.239e-3 | 3 | yes |
 | network 67-48-48-8 | 4 equal | multilevel | 2984 | 4.429 | 1.047 | 2.399e-3 | 3 | yes |
+| network 67-48-48-8 | 4 equal | multilevel, at most 4 neighbours | 2984 | 4.429 | 1.047 | 2.399e-3 | 3 | yes |
 | network 67-48-48-8 | 4 equal | scattered | 3912 | 4.279 | 1.000 | 3.141e-3 | 3 | yes |
 
 ## What the table shows
@@ -162,7 +178,7 @@ graph, the 5-point stencil, and differ only in operations per point.
 
 ## The multilevel partitioner (added 2026-12-17, issue #443)
 
-- **All 70 rows are bit-exact**, `multilevel` included, as point 5 says they must be.
+- **All 70 rows (then) are bit-exact**, `multilevel` included, as point 5 says they must be.
 - **On grids with 4 or more devices, `multilevel` sends fewer bytes than `greedy` and the strips, but more than the
   rectangles.** For example 1616 bytes against 1968 and 1312 on 41×41 with 4 devices, and 6672 against 7728 and 5152
   on 161×161 with 4. Coarsening lets it find a two-dimensional cut, the weakness of greedy noted in point 3, but its
@@ -180,6 +196,21 @@ graph, the 5-point stencil, and differ only in operations per point.
   that structure (the network), the general partitioners are the ones to use. `greedy` is still the better of the
   two here. A full multilevel partitioner (METIS itself) would do better on bytes than this small one. It would not
   remove the extra neighbours, which the boards' measurement (#340) prices.
+
+### With the boards' neighbour limit (added 2026-12-17, issue #445)
+
+- **Every row with the limit has at most 4 neighbours, and all 83 rows are bit-exact.**
+- **The limit costs bytes.** The breadth-first runs are diagonal strips, so they cut more than free `multilevel`
+  and more than straight strips. For example 2336 bytes on 41×41 with 4 devices, against 1616 without the limit and
+  1968 for strips; and 21880 on 161×161 with 9, against 19640 and 20608.
+- **Its step is shorter than free `multilevel` with many devices**, because the neighbours, not the bytes,
+  dominate this cost model at these sizes: 4.88 ms against 6.61 ms on 41×41 with 9. It is still behind the strips
+  (2.84 ms).
+- **One case loses the balance:** 161×161 with 6 devices reaches a load of 1.156. Refinement cannot move enough
+  vertices without breaking the limit.
+- **On the network nothing changes:** free `multilevel` already stays within 3 neighbours there.
+- **Where the limit cannot be met**, `board::board_configs` refuses the plan with a readable reason, for example
+  "board 3 would exchange with 6 boards; node-esp32 allows at most 4".
 
 ## With measured instructions per point (added 2026-12-16, issue #395)
 

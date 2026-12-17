@@ -245,3 +245,35 @@ fn multilevel_follows_speeds_memory_and_raw_data() {
     let s = multilevel(&p, &d, MultilevelOptions::default());
     assert!(check(&p, &d, &s, DEADLINE).is_empty(), "{:?}", check(&p, &d, &s, DEADLINE));
 }
+
+/// The most devices one device exchanges with.
+fn most_neighbours(p: &Problem, s: &Split, nd: usize) -> usize {
+    let mut nb = vec![vec![false; nd]; nd];
+    for (to, ins) in p.inputs.iter().enumerate() {
+        for &from in ins {
+            let (a, b) = (s.device[from], s.device[to]);
+            if a != b {
+                nb[a][b] = true;
+                nb[b][a] = true;
+            }
+        }
+    }
+    nb.iter().map(|r| r.iter().filter(|&&x| x).count()).max().unwrap_or(0)
+}
+
+/// issue #445: with a neighbour limit of 4 (node-esp32's), multilevel's splits of the compare cases stay within it.
+#[test]
+fn multilevel_respects_the_neighbour_limit() {
+    let opt = MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() };
+    for n in [41usize, 161] {
+        let p = grid([n, n], Stencil::Axis, POINT);
+        for speeds in [vec![1.0; 6], vec![1.0; 9], vec![3.0, 1.0, 1.0, 2.0]] {
+            let d = group(&speeds, 1 << 30);
+            let free = multilevel(&p, &d, MultilevelOptions::default());
+            let s = multilevel(&p, &d, opt);
+            println!("{n}x{n} on {speeds:?}: neighbours {} without the limit, {} with", most_neighbours(&p, &free, speeds.len()), most_neighbours(&p, &s, speeds.len()));
+            assert!(most_neighbours(&p, &s, speeds.len()) <= 4, "{n} {speeds:?}");
+            assert!(check(&p, &d, &s, DEADLINE).is_empty());
+        }
+    }
+}
