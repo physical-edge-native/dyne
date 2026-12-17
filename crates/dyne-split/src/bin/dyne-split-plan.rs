@@ -2,7 +2,7 @@
 //! the checksum each board must report (issue #340).
 //!
 //! ```text
-//! dyne-split-plan --out DIR [--grid 41x41] [--split rect:2x2 | greedy:4 | greedy:3,1,1,2] [--steps 200]
+//! dyne-split-plan --out DIR [--grid 41x41] [--split rect:2x2 | greedy:4 | greedy:3,1,1,2 | multilevel:9] [--steps 200]
 //!                 [--r 0.2] [--hot 15,26,12,20] [--temps 100,20] [--peers ip:port,ip:port,...] [--gen G]
 //! dyne-split-plan --model wave --out DIR [--grid 41x41] [--split ...] [--steps 200] [--nu2 0.25] [--h 0.025]
 //!                 [--gauss 0.3,0.6,0.08,1.0]
@@ -18,9 +18,14 @@
 //! (the generator of `crates/split-actor/tests/mlp.rs`), the run takes as many steps as the network has layers, and
 //! `rows:N` splits every layer's rows into N blocks with the inputs on device 0.
 //!
+//! `greedy:N`, `greedy:s1,s2,...` and `multilevel:N` / `multilevel:s1,s2,...` (issue #453) split any of the models
+//! for N equal devices or devices of those speeds, keeping every board within `node-esp32`'s limit of 4 neighbouring
+//! boards (`dyne_split::board::MAX_LINKS`).
+//!
 //! `--split best` (issue #409) chooses the split with `dyne_split::pipeline::split_and_run` (`Choice::Best`) among
 //! the tool's candidates for `--devices N` equal devices (default 4; placeholder figures for the cost model): every
-//! rectangle shape and greedy regions for heat, rows over N devices and greedy regions for the network. The choice is
+//! rectangle shape, greedy regions and multilevel regions for heat (the last two within the neighbour limit), rows
+//! over N devices and the same regions for the network. The choice is
 //! printed and checked bit for bit against one device.
 //!
 //! `--check-wasm FILE [--net loss,latency_us,jitter_us]` (issue #409) runs the configurations before writing them:
@@ -47,7 +52,8 @@ use dyne_split::build::{mlp_rows, rectangles};
 use dyne_split::netrun::NetOptions;
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::Split;
-use dyne_split::partition::{greedy, GreedyOptions};
+use dyne_split::board::MAX_LINKS;
+use dyne_split::partition::{greedy, multilevel, GreedyOptions, MultilevelOptions};
 use dyne_split::{Device, Devices, Link};
 
 fn nums<T: std::str::FromStr>(s: &str, sep: char) -> Vec<T> {
@@ -163,7 +169,8 @@ fn main() {
             }
             Some(n) => cands.push((format!("rows:{devices_n}"), mlp_rows(&n.widths, devices_n, 0))),
         }
-        cands.push((format!("greedy:{devices_n}"), greedy(&problem, &d, GreedyOptions::default())));
+        cands.push((format!("greedy:{devices_n}"), greedy(&problem, &d, limited_greedy())));
+        cands.push((format!("multilevel:{devices_n}"), multilevel(&problem, &d, limited_multilevel())));
         let choice = Choice::Best(cands.iter().map(|c| c.1.clone()).collect());
         let out = match (&net, &wave) {
             (Some(n), _) => split_and_run(&problem, &d, n, (n.widths.len() - 1) as u64, &Options::new(choice)),
@@ -189,7 +196,7 @@ fn main() {
             let parts: usize = p.parse().unwrap_or_else(|_| die("bad rows:N"));
             mlp_rows(&net.as_ref().unwrap().widths, parts, 0)
         }
-        Some(("greedy", sp)) => {
+        Some((kind @ ("greedy" | "multilevel"), sp)) => {
             let speeds: Vec<f64> = if sp.contains(',') { nums(sp, ',') } else { vec![1.0; sp.parse().unwrap_or(4)] };
             let mut d = Devices::default();
             for &ops_per_s in &speeds {
@@ -200,9 +207,13 @@ fn main() {
                     d.links.push(Link { a: i, b: j, bytes_per_s: 1e6, latency_s: 0.0, loss: 0.0, joules_per_bit: 0.0 });
                 }
             }
-            greedy(&problem, &d, GreedyOptions::default())
+            if kind == "greedy" {
+                greedy(&problem, &d, limited_greedy())
+            } else {
+                multilevel(&problem, &d, limited_multilevel())
+            }
         }
-        _ => die("--split rect:PXxPY (heat), rows:N (mlp), greedy:N, greedy:s1,s2,... or best"),
+        _ => die("--split rect:PXxPY (heat), rows:N (mlp), greedy:N, greedy:s1,s2,..., multilevel:N, multilevel:s1,s2,... or best"),
         }
     };
     let nd = s.device.iter().max().map_or(0, |m| m + 1);
@@ -218,7 +229,7 @@ fn main() {
     let boards = match made {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("dyne-split-plan: the firmware cannot carry this plan: {e:?}");
+            eprintln!("dyne-split-plan: the firmware cannot carry this plan: {e}");
             exit(2)
         }
     };
@@ -277,4 +288,14 @@ fn main() {
         expected.push_str(&line);
     }
     std::fs::write(format!("{out}/expected.txt"), expected).unwrap_or_else(|e| die(&format!("{e}")));
+}
+
+/// `greedy` within the boards' neighbour limit (issue #453).
+fn limited_greedy() -> GreedyOptions {
+    GreedyOptions { max_neighbours: Some(MAX_LINKS), ..GreedyOptions::default() }
+}
+
+/// `multilevel` within the boards' neighbour limit (issue #453).
+fn limited_multilevel() -> MultilevelOptions {
+    MultilevelOptions { max_neighbours: Some(MAX_LINKS), ..MultilevelOptions::default() }
 }

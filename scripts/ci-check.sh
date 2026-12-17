@@ -206,6 +206,8 @@
 #      devices gives mlp-core's output bits on row and greedy splits of the network.
 #      dyne-split-plan --split best --check-wasm (issue #409) runs the heat, wave (#411) and network plans on simulated boards
 #      (split-actor.wasm over a lossy network) before writing them, and refuses a plan for another build (exit 3).
+#      dyne-split-plan --split multilevel:9 (issue #453) keeps all 9 boards within node-esp32's 4 neighbours, checked on
+#      simulated boards.
 #  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
 #      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
 #      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
@@ -1382,6 +1384,17 @@ if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --s
   fi
   if [ -n "$PY" ]; then
     "$PY" scripts/tests/check_cluster_configs.py "$PL" || { echo "cluster-configs  FAIL"; fail=1; }
+  fi
+  # issue #453: multilevel regions on 9 boards, within node-esp32's 4 neighbours, checked on simulated boards
+  rm -rf "$PL-ml9"
+  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL-ml9" --split multilevel:9 \
+       --check-wasm crates/split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm > "$PL-ml9.log" 2>&1 \
+     && [ "$(grep -c '^idx .* crc32 0x' "$PL-ml9/expected.txt")" -eq 9 ] \
+     && grep -q '^# checked on simulated boards: every board reports its expected checksum' "$PL-ml9/expected.txt" \
+     && [ "$(grep '^idx ' "$PL-ml9/expected.txt" | awk '{print $8}' | awk -F, '{print NF}' | sort -n | tail -1)" -le 4 ]; then
+    echo "split-plan-ml    PASS (multilevel:9 on 41x41: 9 boards, at most 4 neighbours each, every checksum as expected on simulated boards)"
+  else
+    cat "$PL-ml9.log"; echo "split-plan-ml    FAIL (issue #453)"; fail=1
   fi
   # issue #409: the plan checked on simulated boards (split-actor.wasm over a lossy network) before it is written
   SAW=crates/split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm
