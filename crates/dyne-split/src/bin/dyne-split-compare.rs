@@ -88,6 +88,49 @@ fn bits<M: VertexModel>(p: &Problem, model: &M, s: &Split, steps: u64, single: &
     }
 }
 
+/// Slabs of z-planes of an `nx × ny × nz` grid, sized to the devices' speeds (issue #447).
+fn slabs(nx: usize, ny: usize, nz: usize, speeds: &[f64]) -> Split {
+    let mut device = Vec::with_capacity(nx * ny * nz);
+    for (d, &(_, planes)) in weighted_runs(nz, speeds).iter().enumerate() {
+        device.extend(core::iter::repeat_n(d, planes * nx * ny));
+    }
+    Split { device }
+}
+
+/// The explicit heat equation on a 7-point stencil (fixed faces, a hot box inside), for the 3D bit check (#447).
+struct Heat3d {
+    n: [usize; 3],
+}
+
+impl VertexModel for Heat3d {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        let [nx, ny, nz] = self.n;
+        let (i, j, k) = (v % nx, (v / nx) % ny, v / (nx * ny));
+        if (nx / 3..nx / 2).contains(&i) && (ny / 3..ny / 2).contains(&j) && (nz / 3..nz / 2).contains(&k) {
+            100.0
+        } else {
+            20.0
+        }
+    }
+    fn value(&self, _v: usize, u: &f64) -> f64 {
+        *u
+    }
+    fn update(&self, v: usize, _step: u64, u: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+        let [nx, ny, nz] = self.n;
+        let (i, j, k) = (v % nx, (v / nx) % ny, v / (nx * ny));
+        if i == 0 || j == 0 || k == 0 || i == nx - 1 || j == ny - 1 || k == nz - 1 {
+            return *u;
+        }
+        let u = *u;
+        let sz = nx * ny;
+        u + 0.15
+            * ((input(v - 1) - 2.0 * u + input(v + 1))
+                + (input(v - nx) - 2.0 * u + input(v + nx))
+                + (input(v - sz) - 2.0 * u + input(v + sz)))
+    }
+}
+
 fn scattered(n: usize, devices: usize) -> Split {
     Split { device: (0..n).map(|v| (7919 * v) % devices).collect() }
 }
@@ -239,6 +282,40 @@ fn main() {
             let sc = scattered(p.len(), speeds.len());
             println!("{}", row(&case, &label, "scattered", &p, &d, &sc, bit(&sc)));
         }
+    }
+    // a 3D grid (issue #447): the 7-point stencil, the same device sets, every partitioner that applies
+    let n3 = [24usize, 20, 16];
+    let p = grid(n3, Stencil::Axis, point);
+    let case = format!("grid {}x{}x{}", n3[0], n3[1], n3[2]);
+    let heat3 = Heat3d { n: n3 };
+    let single = run(&p, &Split { device: vec![0; p.len()] }, &heat3, BIT_STEPS).expect("one device").values;
+    let bit = |s: &Split| bits(&p, &heat3, s, BIT_STEPS, &single);
+    for speeds in speed_sets {
+        let d = devices(speeds);
+        let label = speeds_label(speeds);
+        if speeds.iter().all(|&x| x == speeds[0]) {
+            if let Some(q) = best_rectangles(n3, speeds.len(), 3) {
+                let s = rectangles(n3, q);
+                println!("{}", row(&case, &label, &format!("blocks {}x{}x{}", q[0], q[1], q[2]), &p, &d, &s, bit(&s)));
+            }
+        }
+        let sl = slabs(n3[0], n3[1], n3[2], speeds);
+        println!("{}", row(&case, &label, "slabs (weighted runs)", &p, &d, &sl, bit(&sl)));
+        let g = greedy(&p, &d, GreedyOptions::default());
+        println!("{}", row(&case, &label, "greedy", &p, &d, &g, bit(&g)));
+        let ml = multilevel(&p, &d, MultilevelOptions::default());
+        println!("{}", row(&case, &label, "multilevel", &p, &d, &ml, bit(&ml)));
+        let ml4 = multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() });
+        println!("{}", row(&case, &label, "multilevel, at most 4 neighbours", &p, &d, &ml4, bit(&ml4)));
+        if let Some((s, shape)) = best_grid_split(&p, n3, &d, 3) {
+            let name = match shape {
+                GridShape::Rectangles(q) => format!("best by cost model: blocks {}x{}x{}", q[0], q[1], q[2]),
+                GridShape::Strips(a) => format!("best by cost model: slabs by speed, across axis {a}"),
+            };
+            println!("{}", row(&case, &label, &name, &p, &d, &s, bit(&s)));
+        }
+        let sc = scattered(p.len(), speeds.len());
+        println!("{}", row(&case, &label, "scattered", &p, &d, &sc, bit(&sc)));
     }
     // the 67-48-48-8 network of split-actor's mlp build
     let widths = [67usize, 48, 48, 8];
