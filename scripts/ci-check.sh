@@ -229,7 +229,8 @@
 #  46. structure-aware and general partitioners compared on Dyne's cases (dyne-split-compare, issue #355): the tool's
 #      table (bytes, step time, load, energy and neighbours per partitioner, from dyne_split::evaluate with placeholder
 #      device figures, and a bit check of every split against one device; the multilevel partitioner of issue #443 has
-#      a row in every case, and so does multilevel with node-esp32's limit of 4 neighbours, issue #445; a 3D grid case, issue #447) equals crates/dyne-split/tests/compare.md, and the research note
+#      a row in every case, and so do multilevel and greedy with node-esp32's limit of 4 neighbours, issues #445, #449; a 3D grid case, issue
+#      #447) equals crates/dyne-split/tests/compare.md, and the research note
 #      docs/research/2026-12-14-partitioner-comparison.md carries the same table.
 #      --predict (issue #363) with the boards' figures of docs/research/2026-12-15-grid-split-on-the-boards.md (41x41 on
 #      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model and rect:2x2 in the

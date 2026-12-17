@@ -1,6 +1,6 @@
 //! Partitioners on Dyne's cases (issue #332, step 2): structure-aware against general.
 
-use dyne_split::build::{chain, dense, grid, rectangles, rows, runs, Stencil};
+use dyne_split::build::{chain, dense, grid, mlp, rectangles, rows, runs, Stencil};
 use dyne_split::partition::{best_grid_split, best_rectangles, greedy, multilevel, weighted_runs, GreedyOptions, GridShape, MultilevelOptions};
 use dyne_split::{check, evaluate, Device, Devices, Link, Problem, Split, Vertex};
 
@@ -274,6 +274,40 @@ fn multilevel_respects_the_neighbour_limit() {
             println!("{n}x{n} on {speeds:?}: neighbours {} without the limit, {} with", most_neighbours(&p, &free, speeds.len()), most_neighbours(&p, &s, speeds.len()));
             assert!(most_neighbours(&p, &s, speeds.len()) <= 4, "{n} {speeds:?}");
             assert!(check(&p, &d, &s, DEADLINE).is_empty());
+        }
+    }
+}
+
+/// issue #449: greedy with a neighbour limit of 4 stays within it on 2D and 3D grids; on dense networks, where the
+/// limit may be out of reach, it never makes the split worse.
+#[test]
+fn greedy_respects_the_neighbour_limit() {
+    let opt = GreedyOptions { max_neighbours: Some(4), ..GreedyOptions::default() };
+    let cases: Vec<(Problem, &str)> = vec![
+        (grid([41usize, 41], Stencil::Axis, POINT), "41x41"),
+        (grid([161usize, 161], Stencil::Axis, POINT), "161x161"),
+        (grid([24usize, 20, 16], Stencil::Axis, POINT), "24x20x16"),
+        (grid([41usize, 41], Stencil::Box, POINT), "41x41, 9-point"),
+        (mlp(&[67, 48, 48, 8]), "network 67-48-48-8"),
+        (mlp(&[32, 32, 32, 32, 32, 32]), "network 32x6"),
+    ];
+    for (p, name) in &cases {
+        for speeds in [vec![1.0; 6], vec![1.0; 9], vec![3.0, 1.0, 1.0, 2.0]] {
+            let d = group(&speeds, 1 << 30);
+            let free = greedy(p, &d, GreedyOptions::default());
+            let s = greedy(p, &d, opt);
+            println!("{name} on {} devices: neighbours {} without the limit, {} with", speeds.len(), most_neighbours(p, &free, speeds.len()), most_neighbours(p, &s, speeds.len()));
+            let (k_free, k) = (most_neighbours(p, &free, speeds.len()), most_neighbours(p, &s, speeds.len()));
+            if name.starts_with("network") {
+                // dense layers: every device holding rows of a layer needs the whole layer before it, so with 6 or
+                // more devices the limit may not be reachable at all; the limit must never make it worse, and
+                // board_configs refuses what is left with a readable reason
+                assert!(k <= k_free.max(4), "{name} {speeds:?}: {k} with, {k_free} without");
+            } else {
+                assert!(k <= 4, "{name} {speeds:?}");
+            }
+            assert!(check(p, &d, &s, DEADLINE).is_empty());
+            assert_eq!(s, greedy(p, &d, opt));
         }
     }
 }

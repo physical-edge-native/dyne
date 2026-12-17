@@ -19,8 +19,8 @@
 //! - **structure-aware**: `rectangles` with the block counts of `best_rectangles` (equal devices only), strips of rows
 //!   sized by `weighted_runs` to each device's speed, and for the network `mlp_rows` (every layer's rows in
 //!   consecutive blocks, the inputs on device 0);
-//! - **general**: `greedy` with its default options, `multilevel` (issue #443), and `multilevel` with at most 4
-//!   neighbours per device, `node-esp32`'s limit (issue #445);
+//! - **general**: `greedy` with its default options, `multilevel` (issue #443), and both with at most 4 neighbours
+//!   per device, `node-esp32`'s limit (issues #445, #449);
 //! - **chosen by the cost model**: `best_grid_split` (issue #357), the structured grid shape with the shortest step;
 //! - **worst case**: a scattered split (vertex `v` on device `(7919·v) mod n`), which no partitioner would choose.
 //!
@@ -265,6 +265,8 @@ fn main() {
             println!("{}", row(&case, &label, "strips (weighted runs)", &p, &d, &st, bit(&st)));
             let g = greedy(&p, &d, GreedyOptions::default());
             println!("{}", row(&case, &label, "greedy", &p, &d, &g, bit(&g)));
+            let g4 = greedy(&p, &d, GreedyOptions { max_neighbours: Some(4), ..GreedyOptions::default() });
+            println!("{}", row(&case, &label, "greedy, at most 4 neighbours", &p, &d, &g4, bit(&g4)));
             let ml = multilevel(&p, &d, MultilevelOptions::default());
             println!("{}", row(&case, &label, "multilevel", &p, &d, &ml, bit(&ml)));
             let ml4 = multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() });
@@ -303,6 +305,8 @@ fn main() {
         println!("{}", row(&case, &label, "slabs (weighted runs)", &p, &d, &sl, bit(&sl)));
         let g = greedy(&p, &d, GreedyOptions::default());
         println!("{}", row(&case, &label, "greedy", &p, &d, &g, bit(&g)));
+        let g4 = greedy(&p, &d, GreedyOptions { max_neighbours: Some(4), ..GreedyOptions::default() });
+        println!("{}", row(&case, &label, "greedy, at most 4 neighbours", &p, &d, &g4, bit(&g4)));
         let ml = multilevel(&p, &d, MultilevelOptions::default());
         println!("{}", row(&case, &label, "multilevel", &p, &d, &ml, bit(&ml)));
         let ml4 = multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() });
@@ -336,6 +340,8 @@ fn main() {
         println!("{}", row("network 67-48-48-8", &label, "rows (mlp_rows)", &p, &d, &r, bit(&r)));
         let g = greedy(&p, &d, GreedyOptions::default());
         println!("{}", row("network 67-48-48-8", &label, "greedy", &p, &d, &g, bit(&g)));
+        let g4 = greedy(&p, &d, GreedyOptions { max_neighbours: Some(4), ..GreedyOptions::default() });
+        println!("{}", row("network 67-48-48-8", &label, "greedy, at most 4 neighbours", &p, &d, &g4, bit(&g4)));
         let ml = multilevel(&p, &d, MultilevelOptions::default());
         println!("{}", row("network 67-48-48-8", &label, "multilevel", &p, &d, &ml, bit(&ml)));
         let ml4 = multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() });

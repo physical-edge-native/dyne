@@ -193,11 +193,13 @@ pub struct GreedyOptions {
     pub imbalance: f64,
     /// Refinement passes over all vertices (it stops earlier when a pass moves nothing).
     pub passes: usize,
+    /// The most devices one device may exchange with (issue #449; `node-esp32` allows 4). `None`: no limit.
+    pub max_neighbours: Option<usize>,
 }
 
 impl Default for GreedyOptions {
     fn default() -> Self {
-        GreedyOptions { imbalance: 0.05, passes: 8 }
+        GreedyOptions { imbalance: 0.05, passes: 8, max_neighbours: None }
     }
 }
 
@@ -212,8 +214,21 @@ impl Default for GreedyOptions {
 /// of neighbours in other regions (weighted by the neighbours' value sizes), the receiving device stays within
 /// `1 + imbalance` of its share and within its memory, and the vertex may live there.
 ///
+/// With a neighbour limit (`max_neighbours`, issue #449) the regions are grown instead along a breadth-first order,
+/// one consecutive run per device, and refined as [`multilevel`] refines: no move raises the devices' neighbours
+/// over the limit, and moves that lower the excess are taken. Without a limit nothing changes.
+///
 /// The result may still break constraints (for example a deadline); check it with [`crate::check`].
 pub fn greedy(problem: &Problem, devices: &Devices, opt: GreedyOptions) -> Split {
+    if let Some(limit) = opt.max_neighbours {
+        let level = finest_level(problem);
+        let share = shares(&level, devices);
+        let fits_domain = |dom: Option<u32>, d: usize| dom.is_none_or(|o| o == devices.devices[d].domain);
+        let mut dev = grow_in_order(&level, devices, &share, &fits_domain);
+        let ml = MultilevelOptions { imbalance: opt.imbalance, passes: opt.passes, coarse_per_device: 0, max_neighbours: Some(limit) };
+        refine(&level, devices, &share, &fits_domain, &mut dev, ml);
+        return Split { device: dev };
+    }
     let n = problem.len();
     let nd = devices.devices.len();
     assert!(nd > 0, "no devices");
@@ -367,10 +382,56 @@ struct Level {
 /// device of the owner's domain. The result may still break constraints (a deadline, for example); check it with
 /// [`crate::check`].
 pub fn multilevel(problem: &Problem, devices: &Devices, opt: MultilevelOptions) -> Split {
-    let n = problem.len();
     let nd = devices.devices.len();
     assert!(nd > 0, "no devices");
-    // the finest level: the problem itself
+    let mut levels = vec![finest_level(problem)];
+    // maps[k][v]: the vertex of level k + 1 that vertex v of level k became
+    let mut maps: Vec<Vec<usize>> = Vec::new();
+    let target = (opt.coarse_per_device * nd).max(nd);
+    loop {
+        let fine = levels.last().expect("a level");
+        let m = fine.ops.len();
+        if m <= target {
+            break;
+        }
+        let (map, coarse) = coarsen(fine);
+        if coarse.ops.len() * 10 > m * 9 {
+            break;
+        }
+        maps.push(map);
+        levels.push(coarse);
+    }
+
+    let share = shares(&levels[0], devices);
+    let fits_domain = |dom: Option<u32>, d: usize| dom.is_none_or(|o| o == devices.devices[d].domain);
+    // initial split of the coarsest level
+    let coarsest = levels.last().expect("a level");
+    let mut dev = match opt.max_neighbours {
+        // with a neighbour limit: consecutive runs of a breadth-first order (each region touches about the one
+        // before and the one after), which refinement then keeps within the limit
+        Some(_) => grow_in_order(coarsest, devices, &share, &fits_domain),
+        None => grow(coarsest, devices, &share, &fits_domain),
+    };
+    refine(coarsest, devices, &share, &fits_domain, &mut dev, opt);
+    // project back and refine at every level
+    for k in (0..maps.len()).rev() {
+        dev = maps[k].iter().map(|&c| dev[c]).collect();
+        refine(&levels[k], devices, &share, &fits_domain, &mut dev, opt);
+    }
+    Split { device: dev }
+}
+
+/// Each device's share of the operations (proportional to its speed).
+fn shares(level: &Level, devices: &Devices) -> Vec<f64> {
+    let total_speed: f64 = devices.devices.iter().map(|d| d.ops_per_s).sum();
+    let total_ops: f64 = level.ops.iter().sum();
+    devices.devices.iter().map(|d| total_ops * d.ops_per_s / total_speed).collect()
+}
+
+/// The finest level: the problem itself, with an edge between a vertex and each of its inputs weighted by the bytes
+/// both ends send, and the raw-data domain each vertex must stay in.
+fn finest_level(problem: &Problem) -> Level {
+    let n = problem.len();
     let mut adj: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
     let w = |u: usize| problem.vertices[u].out_bytes.max(1);
     for (to, ins) in problem.inputs.iter().enumerate() {
@@ -389,49 +450,12 @@ pub fn multilevel(problem: &Problem, devices: &Devices, opt: MultilevelOptions) 
             own.or_else(|| problem.inputs[v].iter().find_map(|&u| problem.vertices[u].raw_owner))
         })
         .collect();
-    let mut levels = vec![Level {
+    Level {
         ops: problem.vertices.iter().map(|v| v.ops).collect(),
         mem: problem.vertices.iter().map(|v| v.memory).collect(),
         domain,
         adj,
-    }];
-    // maps[k][v]: the vertex of level k + 1 that vertex v of level k became
-    let mut maps: Vec<Vec<usize>> = Vec::new();
-    let target = (opt.coarse_per_device * nd).max(nd);
-    loop {
-        let fine = levels.last().expect("a level");
-        let m = fine.ops.len();
-        if m <= target {
-            break;
-        }
-        let (map, coarse) = coarsen(fine);
-        if coarse.ops.len() * 10 > m * 9 {
-            break;
-        }
-        maps.push(map);
-        levels.push(coarse);
     }
-
-    let total_speed: f64 = devices.devices.iter().map(|d| d.ops_per_s).sum();
-    let total_ops: f64 = levels[0].ops.iter().sum();
-    let share: Vec<f64> = devices.devices.iter().map(|d| total_ops * d.ops_per_s / total_speed).collect();
-    let fits_domain = |dom: Option<u32>, d: usize| dom.is_none_or(|o| o == devices.devices[d].domain);
-
-    // initial split of the coarsest level
-    let coarsest = levels.last().expect("a level");
-    let mut dev = match opt.max_neighbours {
-        // with a neighbour limit: consecutive runs of a breadth-first order (each region touches about the one
-        // before and the one after), which refinement then keeps within the limit
-        Some(_) => grow_in_order(coarsest, devices, &share, &fits_domain),
-        None => grow(coarsest, devices, &share, &fits_domain),
-    };
-    refine(coarsest, devices, &share, &fits_domain, &mut dev, opt);
-    // project back and refine at every level
-    for k in (0..maps.len()).rev() {
-        dev = maps[k].iter().map(|&c| dev[c]).collect();
-        refine(&levels[k], devices, &share, &fits_domain, &mut dev, opt);
-    }
-    Split { device: dev }
 }
 
 /// Sums the weights of repeated neighbours and sorts by neighbour.
