@@ -15,7 +15,6 @@ use dyne_split::board::{board_memory, BoardModel, Build, HeatGrid, MlpNet};
 use dyne_split::boards_sim::{run_boards_on_channel, SharedChannel, Timing};
 use dyne_split::exec::Schedule;
 use dyne_split::netrun::NetOptions;
-use dyne_split::partition::GreedyOptions;
 use dyne_split::pipeline::{split_and_run_on_boards, BoardsStop, Choice, Options};
 use dyne_split::{Device, Devices, Link, Problem};
 
@@ -53,7 +52,9 @@ where
     // the boards' solver keeps a board's share in fixed arrays (and the network's weights in its build), so a board's
     // limit is the build's memory and a vertex count: board_memory gives room for that many of the largest vertex
     let devices = boards(n, build, problem);
-    let mut options = Options::new(Choice::Greedy(GreedyOptions::default()));
+    // the cost model's best split for these boards (issue #457): the general partitioners within the boards' limit
+    // of 4 neighbours; known shapes such as rectangles could be added as candidates
+    let mut options = Options::new(Choice::Auto(Vec::new()));
     options.network = Some(NetOptions::new(0.1, 2000, 2000));
     // 1. one call: split on the PC, check against one device, write the boards' configurations, run them
     let on = match split_and_run_on_boards(problem, &devices, model, steps, &options, &wasm) {
