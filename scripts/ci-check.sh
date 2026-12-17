@@ -288,7 +288,8 @@
 #  58. compute time on simulated boards (dyne_split::boards_sim::run_boards_timed, issue #419): split-actor built with
 #      the pinned toolchain of step 49; its instructions per step by board (wasmi fuel) and the step time predicted
 #      at a placeholder time per instruction equal crates/dyne-split/examples/predict_board_steps.txt, and so do the
-#      median step, slow steps and resends of each shape on one shared radio channel (issue #435, placeholder figures).
+#      median step, slow steps and resends of each shape on one shared radio channel (issue #435, placeholder figures),
+#      and the step skew between boards and the age of the values they use (issue #461).
 #      The boards_sim tests of step 57 check the channel model itself.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh

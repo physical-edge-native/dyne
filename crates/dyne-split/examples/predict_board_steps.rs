@@ -68,6 +68,15 @@ fn main() {
             ch.hops, ch.per_hop_us, ch.bytes_per_s / 1e6, ch.handle_us
         );
         println!("    median step {:.2} ms, {} steps over 100 ms, {} resends", s.median_step_us as f64 / 1e3, s.slow_steps, s.resends);
+        // issue #461: how far apart the boards ran, and how old a neighbour's value was when it was used
+        let dl = r.delay_summary(&configs);
+        println!(
+            "    step skew: at most {} between neighbours, {} overall; value age: median {:.2} ms, largest {:.2} ms",
+            dl.max_neighbour_skew,
+            dl.max_skew,
+            dl.median_value_age_us as f64 / 1e3,
+            dl.max_value_age_us as f64 / 1e3
+        );
         assert!(r.all_expected, "the channel does not change the results");
     }
 }
