@@ -285,6 +285,9 @@
 #      rejoin against the reference with the same schedule (exec::run_schedule, issue #417).
 #      The example boards_quickstart (issue #439) runs heat and the network through split_and_run_on_boards and
 #      prints the bit checks, the memory per board and the step summaries; its key lines are checked.
+#      The example runtime_compare (issue #459) runs one board's heat plan as native Rust (exec::run) and as
+#      split-actor.wasm under wasmi, and scripts/runtime_compare_wasmtime.py under wasmtime: all three give the plan's
+#      expected CRC-32 (times printed, not checked; wasmtime required when REQUIRE_NUMPY=1).
 #  58. compute time on simulated boards (dyne_split::boards_sim::run_boards_timed, issue #419): split-actor built with
 #      the pinned toolchain of step 49; its instructions per step by board (wasmi fuel) and the step time predicted
 #      at a placeholder time per instruction equal crates/dyne-split/examples/predict_board_steps.txt, and so do the
@@ -1671,6 +1674,25 @@ if [ "$(printf '%s\n' "$QS_GOT" | grep -c "bit check: every board's checksum as 
   echo "boards-quickstart PASS (heat and the network in one call each: bit checks, memory per board, step summaries)"
 else
   printf '%s\n' "$QS_GOT"; echo "boards-quickstart FAIL (issue #439)"; fail=1
+fi
+
+# issue #459: one board's heat plan as native Rust, under wasmi and under wasmtime: the same CRC-32 (the times are
+# printed, not checked)
+RT_GOT=$(cargo run -q --release -p dyne-split --example runtime_compare -- target/ci-runtime-cfg.json 2>&1 | tr -d '\r' || true)
+if printf '%s\n' "$RT_GOT" | grep -q '^native and wasmi give the expected CRC-32: yes$'; then
+  if [ -n "$PY" ] && "$PY" -c "import wasmtime" > /dev/null 2>&1; then
+    if RT_WT=$("$PY" scripts/runtime_compare_wasmtime.py target/ci-runtime-cfg.json crates/split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm 2>&1); then
+      echo "runtime-compare  PASS (native Rust, wasmi and wasmtime give the expected CRC-32; times on this machine: $(printf '%s\n' "$RT_GOT" "$RT_WT" | grep -o '[0-9.]* us per step' | tr '\n' ' '))"
+    else
+      printf '%s\n' "$RT_WT"; echo "runtime-compare  FAIL (wasmtime; issue #459)"; fail=1
+    fi
+  elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+    echo "runtime-compare  FAIL (wasmtime is required here)"; fail=1
+  else
+    echo "runtime-compare  PASS (native Rust and wasmi give the expected CRC-32; wasmtime not installed, skipped)"
+  fi
+else
+  printf '%s\n' "$RT_GOT"; echo "runtime-compare  FAIL (issue #459)"; fail=1
 fi
 
 echo "== [58] compute time on simulated boards from instruction counts (issue #419) =="
