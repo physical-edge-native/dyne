@@ -204,6 +204,31 @@ pub enum BoardError {
     TooManyVertices { device: usize, vertices: usize },
 }
 
+impl core::fmt::Display for BoardError {
+    /// A readable reason (issue #445), for example "board 3 would exchange with 6 boards; node-esp32 allows at most 4".
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            BoardError::TooManyNeighbours { device, neighbours } => write!(
+                f,
+                "board {device} would exchange with {neighbours} boards; node-esp32 allows at most {MAX_LINKS} \
+                 (split with fewer neighbours, for example multilevel with max_neighbours: Some({MAX_LINKS}))"
+            ),
+            BoardError::LinkTooLong { device, values } => write!(
+                f,
+                "a link of board {device} carries {values} values; one datagram carries at most {MAX_LINK_VALUES}"
+            ),
+            BoardError::ConfigTooLarge { device, bytes } => write!(
+                f,
+                "the configuration of board {device} is {bytes} bytes; one MQTT message carries at most {MAX_CONFIG_BYTES}"
+            ),
+            BoardError::Peers => write!(f, "the peers do not give one address per board"),
+            BoardError::TooManyVertices { device, vertices } => {
+                write!(f, "board {device} would run {vertices} vertices, more than the solver build holds")
+            }
+        }
+    }
+}
+
 /// Most neighbouring devices of a board (`V2_MAX_IFACES` in `node-esp32`).
 pub const MAX_LINKS: usize = 4;
 /// Most values per link: one datagram of at most 1436 bytes.
@@ -658,5 +683,11 @@ mod tests {
             board_configs(&heat, &one, 1, &peers(1), 1, Floats::Exact).err(),
             Some(BoardError::TooManyVertices { device: 0, vertices: 4096 })
         );
+        // issue #445: a split with too many neighbouring boards is refused with a readable reason
+        // 8x8 blocks of the 64x64 grid on 9 boards, board 0 bordering 8 others
+        let blocks = Split { device: (0..p.len()).map(|v| ((v % 64 / 8) * 5 + (v / 64 / 8) * (v / 64 / 8) * 2) % 9).collect() };
+        let e = board_configs(&heat, &blocks, 1, &peers(9), 1, Floats::Exact).err().expect("refused");
+        assert!(matches!(e, BoardError::TooManyNeighbours { .. }), "{e:?}");
+        assert!(format!("{e}").contains("node-esp32 allows at most 4"), "{e}");
     }
 }
