@@ -5,9 +5,11 @@ rectangles 2x2:
   if the busiest board measured 30 ms per step: 201.2 ns per instruction
   on one shared channel (2 hops, 200 us per hop, 1 MB/s, 50 us per message received: placeholders), 1 % loss, 100 ms resend, 200 steps:
     median step 18.79 ms, 10 steps over 100 ms, 12 resends
+    step skew: at most 1 between neighbours, 2 overall; value age: median 4.44 ms, largest 205.23 ms
 rectangles 1x4:
   instructions per step, by board: [147699, 143225, 143225, 133397]
   at 100 ns per instruction (placeholder) and 2 ms latency: 16.55 ms per step
   if the busiest board measured 30 ms per step: 203.1 ns per instruction
   on one shared channel (2 hops, 200 us per hop, 1 MB/s, 50 us per message received: placeholders), 1 % loss, 100 ms resend, 200 steps:
     median step 18.63 ms, 10 steps over 100 ms, 12 resends
+    step skew: at most 1 between neighbours, 3 overall; value age: median 4.59 ms, largest 207.69 ms

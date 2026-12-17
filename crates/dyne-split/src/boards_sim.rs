@@ -55,6 +55,23 @@ pub struct BoardsRun {
     /// With a [`Timing`] (issue #435): for each step, the virtual time at which the last board present finished it.
     /// Empty without.
     pub step_end_us: Vec<u64>,
+    /// With a [`Timing`] (issue #461): for each board, `(step, start_us, end_us)` of every step it computed, in order.
+    /// Empty without.
+    pub board_steps: Vec<Vec<(u64, u64, u64)>>,
+}
+
+/// How far apart the boards ran (issue #461): the boards run in lockstep with their neighbours, so a fast board
+/// waits for a slow one, and boards drift apart by at most one step per hop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DelaySummary {
+    /// The most steps any board had done beyond another board when it finished a step.
+    pub max_skew: u64,
+    /// The same between neighbouring boards (at most 1 in lockstep).
+    pub max_neighbour_skew: u64,
+    /// The time from the end of a neighbour's step that produced a value to the start of the step that used it:
+    /// median and largest, in microseconds.
+    pub median_value_age_us: u64,
+    pub max_value_age_us: u64,
 }
 
 /// What a timed run's steps looked like, the figures the hardware day records (issue #435): the median time from
@@ -110,6 +127,47 @@ pub fn calibrate(measured_step_s: f64, instructions_per_step: f64) -> Timing {
 }
 
 impl BoardsRun {
+    /// The step skew and value age of a timed run (issue #461); `configs` give the boards' neighbours. Zeros for a run
+    /// without a [`Timing`].
+    pub fn delay_summary(&self, configs: &[BoardConfig]) -> DelaySummary {
+        let nb = self.board_steps.len();
+        // steps board b had finished by time t (its step ends are increasing)
+        let done_by = |b: usize, t: u64| self.board_steps[b].iter().take_while(|x| x.2 <= t).count() as u64;
+        let neighbours: Vec<Vec<usize>> = configs.iter().map(|c| c.links.iter().map(|&(_, e)| e).collect()).collect();
+        let (mut max_skew, mut max_nb) = (0u64, 0u64);
+        for b in 0..nb {
+            for (k, &(_, _, end)) in self.board_steps[b].iter().enumerate() {
+                let mine = k as u64 + 1;
+                for o in 0..nb {
+                    if o == b {
+                        continue;
+                    }
+                    let skew = mine.saturating_sub(done_by(o, end));
+                    max_skew = max_skew.max(skew);
+                    if neighbours.get(b).is_some_and(|n| n.contains(&o)) {
+                        max_nb = max_nb.max(skew);
+                    }
+                }
+            }
+        }
+        let mut ages: Vec<u64> = Vec::new();
+        for b in 0..nb {
+            for &(s, start, _) in &self.board_steps[b] {
+                if s == 0 {
+                    continue;
+                }
+                for &e in neighbours.get(b).map(|n| n.as_slice()).unwrap_or(&[]) {
+                    if let Some(&(_, _, made)) = self.board_steps.get(e).and_then(|v| v.iter().find(|x| x.0 == s - 1)) {
+                        ages.push(start.saturating_sub(made));
+                    }
+                }
+            }
+        }
+        ages.sort_unstable();
+        let median_value_age_us = if ages.is_empty() { 0 } else { ages[(ages.len() - 1) / 2] };
+        DelaySummary { max_skew, max_neighbour_skew: max_nb, median_value_age_us, max_value_age_us: ages.last().copied().unwrap_or(0) }
+    }
+
     /// The step figures of a timed run (issue #435): steps longer than `slow_us` count as slow (for `node-esp32`,
     /// its 100 ms resend timeout). Zeros for a run without a [`Timing`].
     pub fn step_summary(&self, slow_us: u64) -> StepSummary {
@@ -304,6 +362,7 @@ pub fn run_boards_on_channel(
     let channel = if timing.is_some() { channel } else { None };
     let mut channel_free = 0u64;
     let mut step_end_us: Vec<u64> = Vec::new();
+    let mut board_steps: Vec<Vec<(u64, u64, u64)>> = if timing.is_some() { vec![Vec::new(); configs.len()] } else { Vec::new() };
     let fuel = timing.is_some();
     let engine = if fuel {
         let mut c = wasmi::Config::default();
@@ -396,6 +455,7 @@ pub fn run_boards_on_channel(
                         step_end_us.resize(s + 1, 0);
                     }
                     step_end_us[s] = step_end_us[s].max(end);
+                    board_steps[b].push((s as u64, start, end));
                 }
                 steps_computed[b] += 1;
                 done[b] += 1;
@@ -464,7 +524,7 @@ pub fn run_boards_on_channel(
         values.push(v);
     }
     let all_expected = crcs.iter().zip(configs).all(|(c, cfg)| *c == cfg.expected_crc32);
-    Ok(BoardsRun { values, crc32: crcs, all_expected, stats, instructions, steps_computed, busy_us, step_end_us })
+    Ok(BoardsRun { values, crc32: crcs, all_expected, stats, instructions, steps_computed, busy_us, step_end_us, board_steps })
 }
 
 #[cfg(test)]
@@ -843,5 +903,44 @@ mod tests {
         assert!(most_neighbours(&p, &on.outcome.split) <= MAX_LINKS);
         assert!(on.boards.all_expected && on.outcome.bit_exact);
         assert_eq!(on.outcome.candidates.len(), 3, "the rectangles and the two limited general splits");
+    }
+
+    /// issue #461: boards in lockstep drift apart by at most one step per hop, and an uneven split makes the fast
+    /// boards wait, which shows as the age of the values they use; the bits do not change.
+    #[test]
+    fn step_skew_and_value_age() {
+        use crate::partition::weighted_runs;
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 24, ny: 40, r: 0.2, hot: [8, 14, 10, 20], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let peers: Vec<String> = (0..4).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let rows = |w: &[f64]| {
+            let mut device = Vec::new();
+            for (d, &(_, r)) in weighted_runs(40, w).iter().enumerate() {
+                device.extend(std::iter::repeat_n(d, r * 24));
+            }
+            crate::Split { device }
+        };
+        let timing = Some(Timing { ns_per_instruction: 100.0 });
+        let net = NetOptions::new(0.0, 500, 0);
+        let none = Schedule::default();
+        let mut ages = Vec::new();
+        for w in [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 3.0]] {
+            let split = rows(&w);
+            let configs = board_configs(&heat, &split, 40, &peers, 1, Floats::Exact).unwrap();
+            let r = run_boards_timed(&wasm, &configs, 40, &net, &none, timing).unwrap();
+            assert!(r.all_expected);
+            assert_eq!(r.values, run_boards(&wasm, &configs, 40, &net).unwrap().values);
+            let d = r.delay_summary(&configs);
+            std::println!("{w:?}: {d:?}");
+            assert!(d.max_neighbour_skew <= 1, "{d:?}");
+            assert!(d.max_skew <= 3, "a chain of 4 boards: at most 3 hops, {d:?}");
+            ages.push(d.median_value_age_us);
+        }
+        // with the last board three times as loaded, its neighbours' values wait longer before they are used
+        assert!(ages[1] > ages[0], "{ages:?}");
     }
 }
