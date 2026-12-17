@@ -7,7 +7,8 @@
 //! ```
 //!
 //! `--predict` (issue #363) is for the boards' measured figures: for a `grid × grid` heat field on `devices` equal
-//! boards it prints every shape of equal rectangles (strips included) with its predicted step time under both receive
+//! boards it prints every shape of equal rectangles (strips included), and `greedy:N` and `multilevel:N` within the
+//! boards' 4 neighbours as `dyne-split-plan` writes them (issue #455), with its predicted step time under both receive
 //! models of `dyne_split::evaluate_with` (#361), and the shape each model puts first. A grid point costs
 //! `us-per-point` microseconds of compute (10 operations, as below), a message waits half of `rtt-ms`, and the link
 //! carries `bytes-per-s`. On the hardware day (#340) the measured order of the shapes tells which model the boards
@@ -200,13 +201,18 @@ fn predict(args: &[String]) {
     println!("| shape | bytes/step | step, sequential (ms) | step, overlapped (ms) |");
     println!("|---|---:|---:|---:|");
     let mut best: [Option<(String, f64)>; 2] = [None, None];
+    let mut shapes: Vec<(String, Split)> = Vec::new();
     for px in 1..=nd {
         if nd % px != 0 || n / px < 3 || n / (nd / px) < 3 {
             continue;
         }
         let parts = [px, nd / px];
-        let s = rectangles([n, n], parts);
-        let name = format!("rect:{}x{}", parts[0], parts[1]);
+        shapes.push((format!("rect:{}x{}", parts[0], parts[1]), rectangles([n, n], parts)));
+    }
+    // issue #455: the general partitioners within the boards' 4 neighbours, as dyne-split-plan writes them
+    shapes.push((format!("greedy:{nd}"), greedy(&p, &d, GreedyOptions { max_neighbours: Some(4), ..GreedyOptions::default() })));
+    shapes.push((format!("multilevel:{nd}"), multilevel(&p, &d, MultilevelOptions { max_neighbours: Some(4), ..MultilevelOptions::default() })));
+    for (name, s) in shapes {
         let seq = evaluate_with(&p, &d, &s, ReceiveModel::Sequential);
         let ovl = evaluate_with(&p, &d, &s, ReceiveModel::Overlapped);
         println!("| {name} | {} | {:.2} | {:.2} |", seq.bytes, seq.step_s * 1e3, ovl.step_s * 1e3);

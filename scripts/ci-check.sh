@@ -235,8 +235,9 @@
 #      #447) equals crates/dyne-split/tests/compare.md, and the research note
 #      docs/research/2026-12-14-partitioner-comparison.md carries the same table.
 #      --predict (issue #363) with the boards' figures of docs/research/2026-12-15-grid-split-on-the-boards.md (41x41 on
-#      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model and rect:2x2 in the
-#      overlapped one, as the note and the hardware-day plan (#340) state.
+#      4 boards, 67 us per point, 4 ms round trip) puts rect:1x4 first in the sequential model; in the overlapped one
+#      greedy:4 within the boards' 4 neighbours (issue #455) now comes before rect:2x2, which the note and the
+#      hardware-day plan (#340) compared with rect:1x4.
 #      The table with measured instructions per point (--ops-per-point heat2d, issue #395) equals
 #      crates/dyne-split/tests/compare-heat2d.md.
 #  47. the bit-exact conditions document (docs/2026-12-12-bit-exact-conditions.md, issue #365): every row of its
@@ -1451,8 +1452,11 @@ else
   cat target/ci-split-compare.log target/ci-split-compare.diff; echo "split-compare    FAIL (the table changed)"; fail=1
 fi
 PRED=$(cargo run -q --release -p dyne-split --bin dyne-split-compare -- --predict --grid 41 --devices 4 --us-per-point 67 --rtt-ms 4 2>&1 || true)
-if printf '%s\n' "$PRED" | grep -q '^fastest, sequential: rect:1x4 ' && printf '%s\n' "$PRED" | grep -q '^fastest, overlapped: rect:2x2 '; then
-  echo "split-predict    PASS (boards' figures: sequential puts rect:1x4 first, overlapped rect:2x2)"
+# issue #455: greedy:4 and multilevel:4 within the boards' neighbour limit are predicted too; under the overlapped
+# model greedy's diagonal cut comes first, under the sequential one rect:1x4
+if printf '%s\n' "$PRED" | grep -q '^fastest, sequential: rect:1x4 ' && printf '%s\n' "$PRED" | grep -q '^fastest, overlapped: greedy:4 ' \
+   && printf '%s\n' "$PRED" | grep -q '^| rect:2x2 ' && printf '%s\n' "$PRED" | grep -q '^| multilevel:4 '; then
+  echo "split-predict    PASS (boards' figures: sequential puts rect:1x4 first, overlapped greedy:4; rect:2x2 and multilevel:4 listed)"
 else
   printf '%s\n' "$PRED"; echo "split-predict    FAIL (the order of the shapes changed)"; fail=1
 fi
