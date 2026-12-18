@@ -260,6 +260,10 @@
 #      different worker counts and queue seeds (the last with the regions on disk), gives the same SHA-256 of the
 #      final state every time, equal to the pinned 49c526e5..., and every value is finite; a disk run stopped at
 #      step 30 and continued with --resume gives the same digest.
+#  66. G1's three-way comparison at the coarse size in simulation (issue #487 with #486's placement): the example
+#      g1_three_way prints exactly crates/dyne-native/examples/g1_three_way.txt: the room at 32x24x12 split by
+#      walls and places, by places only, by multilevel, and all central, with bytes, byte-hops, hops, memory and
+#      neighbours; every split that runs as devices is bit-exact against the single run.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1467,6 +1471,15 @@ if [ "$F3_OK" -eq 1 ]; then
   echo "flow3d-split    PASS ($F3_N runs with 1, 2, 8 and 27 regions, memory and disk, one resumed at step 30, all sha256 ${F3_WANT:0:16}...)"
 else
   echo "flow3d-split    FAIL (want sha256 $F3_WANT in every run; issue #487)"; fail=1
+fi
+
+echo "== [66] G1 three-way comparison: walls and places, multilevel, all central (issue #487) =="
+TW=crates/dyne-native/examples/g1_three_way.txt
+TW_GOT=$(cargo run -q --release -p dyne-native --example g1_three_way 2>&1 | tr -d '\r' || true)
+if [ "$TW_GOT" = "$(tr -d '\r' < "$TW")" ] && printf '%s\n' "$TW_GOT" | grep -q '^all splits bit-exact: yes$'; then
+  echo "three-way       PASS (output equals $TW; every split bit-exact)"
+else
+  printf '%s\n' "$TW_GOT"; echo "three-way       FAIL (want the output in $TW; issue #487)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
