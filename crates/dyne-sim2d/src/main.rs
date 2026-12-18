@@ -1,7 +1,8 @@
 //! dyne-sim2d: 2次元の領域分割シミュレータ (2026-10-10)
 //!
-//! 設計書 docs/2026-10-10-order10-design.md の「2次元の土台」と、
-//! docs/2026-10-10-shape-grid-actor-design.md の「測距による形状構成」のシミュレータ段。
+//! 設計書 docs/2026-10-10-order10-design.md の「2次元の土台」。
+//! The shape grid solver (distance sensors in a simulated room, sdf2d-grid-actor) and its scenes, scoring, placement
+//! planner and growth output moved to physical-edge-native/biot (`biot-sim2d`) with the digital twin (dyne issue #331).
 //! 1次元の dyne-sim には触れず (回帰の基盤を守るため)、dyne-core の共通部品 (乱数・
 //! 離散イベント・仮想ネットワーク) の上に別のホストとして作る (群れの dyne-swarm-sim と同じ構成)。
 //!
@@ -26,9 +27,7 @@
 //!
 //! アクターの種類はWASMのエクスポートで見分ける:
 //! - 熱拡散 (heat2d-actor): 値固定0の境界なら解析解との誤差も出す。
-//! - 格子型アクター (sdf2d-grid-actor。dyne_get_aux を持つ): --scene の模擬の部屋と
-//!   模擬のセンサから測距フレームを作り、センサのあるノードへ渡す。φ・d・w の全格子点で
-//!   ビット一致を判定し、正解の形状に対する採点を出す (scene.rs)。
+//! - A solver with dyne_get_aux (the shape grid solver) is refused: it runs in biot's `biot-sim2d` (issue #331).
 //!
 //! 使い方:
 //!   dyne-sim2d --wasm heat2d_actor.wasm --px 2 --py 2 --nx 41 --ny 41 --steps 500 \
@@ -39,15 +38,14 @@
 //!   device 1 computes no steps from step 100; its neighbours close the shared faces (zero gradient) for those
 //!   steps; at step 300 it comes back as a new device (initial values, dyne_set_step). Without --rejoin it stays
 //!   away and its region is left out of the result. The reference is then the same blocks stepped in lockstep with
-//!   the same leave and rejoin steps (not the single-domain solution). So far for the heat and wave solvers without
-//!   sensors, replay or readings; --rejoin needs dyne_set_step (heat2d-actor).
+//!   the same leave and rejoin steps (not the single-domain solution). For the heat and wave solvers without
+//!   replay or readings; --rejoin needs dyne_set_step (heat2d-actor).
 //!   --fail 1@100 --return 1@20000 [--detect-ms 2000] [--detect pc|neighbour] [--join-margin 10] (detection mode,
 //!   issue #142): device 1 stops before step 100 and sends and answers nothing; after --detect-ms of virtual time the
 //!   PC announces the leave and each neighbour closes the face from the first step it lacks the device's values (with
 //!   --detect neighbour each neighbour decides alone after waiting --detect-ms, which cascades); at 20 s the device
 //!   comes back and joins at the neighbours' latest step + --join-margin. The report prints the events and the
 //!   resulting schedule (closed faces, device/face:from-to); the reference is a lockstep run of that schedule.
-//!   dyne-sim2d --wasm sdf2d_grid_actor.wasm --scene scenes/empty.txt --px 2 --py 2 --steps 300
 //!   dyne-sim2d --wasm heat2d_mlp_actor.wasm --model field.dynm --px 2 --py 2 --steps 500
 //!   (--model: 外部で学習したモデル (ONNX → scripts/onnx_import.py → .dynm) を各ノードに配り、
 //!    各ノードが自分の区画の初期場をそのモデルの予測で作る。dyne_model_load を持つアクター用。
@@ -55,15 +53,12 @@
 //!
 //! Field export (2026-11-16, GitHub issue #57; nothing changes without the option):
 //!   --vti PATH … writes the final split field as a VTK ImageData file (.vti) for ParaView or PyVista
-//!     (crates/dyne-export): array `u` for the heat and wave solvers; arrays `phi`, `d`, `w` and the true
-//!     signed distance `truth` for the shape grid solver. Origin and spacing are those of the grid
-//!     (origin 0 and h = 1/(nx − 1), or the scene's corner and --h). `dyne-vti info PATH` reads it back
+//!     (crates/dyne-export): array `u`. Origin and spacing are those of the grid
+//!     (origin 0 and h = 1/(nx − 1)). `dyne-vti info PATH` reads it back
 //!     and prints the CRC-32 of each array, equal to the `crc32: split` values.
 //!
 //! Temperature from point readings (2026-11-18, GitHub issue #96, docs/en/tutorial-room.md; nothing changes
 //! without --temp-sensors / --init-value):
-//!   --scene PATH --h H … with the heat solver: the grid covers the scene's bounding rectangle with spacing H
-//!     (only the extent is used; walls, furniture and distance sensors are ignored by the heat solver)
 //!   --init-value T0 … every grid point starts at T0 (written with dyne_set after dyne_init2d)
 //!   --source x0,y0,vx,vy,amp,sigma,freq,on,off … a source term (issue #317; heat2d-actor and wave2d-actor): position
 //!     (x0, y0) moving at (vx, vy), strength amp, Gaussian width sigma (0 = one grid point), frequency freq (0 =
@@ -73,34 +68,13 @@
 //!     and the single-node field after every N-th step as DIR/split_stepNNNNN.npy and DIR/single_stepNNNNN.npy
 //!     (NumPy .npy, little-endian f64, shape (ny, nx), row j = grid row j). Each device's block is copied when that
 //!     device finishes the step, so the split file is the same step everywhere; points of a device that is away are NaN
-//!   --temp-sensors CSV … point readings (columns id, x, y, T). Each reading goes to the node owning its nearest
+//!   --temp-sensors CSV … point readings (columns id, x, y, T; positions on the grid: origin 0, spacing
+//!     h = 1/(nx − 1); a room's extent and --scene moved to biot with the twin, issue #331). Each reading goes to the node owning its nearest
 //!     grid point; after every --obs-period K-th step (default 1) that node calls dyne_observe(k, T, gamma), i.e.
 //!     u_k ← u_k + gamma·(T − u_k) (nudging, gamma = --nudge-gamma, default 0.5, 0 < gamma ≤ 1). The single-node
 //!     solution applies the same readings at the same steps in the same order, so the PASS (bit-exact) check still
 //!     holds. The line "nudging: ..." reports |T − u| at the reading points after the last step. The result is a
 //!     model state kept close to the readings, not a measured field: the model has no heat sources.
-//!
-//! 形の変化への追従 (2026-11-11、docs/2026-11-11-dynamic-shape.md):
-//!   --decay λ --w-forget w --disagree τ --disagree-w w … 古い観測を忘れる仕組みの設定
-//!   --yaw-error ID:DEG,... … angle error of the simulated distance sensors (issue #153): the rays of those sensor ids
-//!     point DEG degrees off their scene yaw, while the shape solver is told the scene yaw (as with an uncalibrated servo)
-//!   --yaw-error-sigma-deg S … one angle error per device (a device = a distinct sensor position, whose pan positions
-//!     share it), drawn from N(0, S degrees) with --seed; ignored when --yaw-error is given. Without either option the
-//!     frames are unchanged
-//!   --calibrate-yaw FILE … angle calibration (issue #153, step 2): before the run, the devices look at the known target
-//!     FILE (a scene file whose room/box/poly/circle lines are the target; its sensor lines are ignored and the
-//!     --scene's sensors are used), with the same angle errors and noise; each device's offset is estimated from those
-//!     frames (scene::calibrate_yaw) and the shape solver is told yaw + estimate. Search +-10 deg
-//!   --calibrate-frames N … frames of the target for the calibration (default 20)
-//!   --calibrate-target-err-mm S … the target as measured by hand: every vertex of it is off by N(0, S mm) on each
-//!     axis (from --seed) in what the calibration is given, while the devices see the true target (issue #153)
-//!   --sweep-every n … 形の格子型アクターの距離の反復を n ステップに1回にする (既定 毎ステップ)
-//!   --decay-in-view … 減衰・忘却を視野の中 (そのステップに統合する光線が通る格子点) だけに効かせる
-//!   --decay-out λ … --decay-in-view のとき、視野の外の格子点を毎ステップ λ で減衰させる (既定 保つ)
-//!   --track-scale-m L … --track-csv の採点 (幻の表面の閾値 2L・覆い率の半径 L) を刻み h の代わりに L で行う
-//!     (指定しなければアクターに渡さず、従来と同じ動作・出力)
-//!   --track-csv 経路 [--track-every N] … 単一ノード解の N ステップごとの採点を CSV に書く
-//!     (その時刻の正解の形状に対して。動く箱のある場面ファイルで追従の時間を測る)
 //!
 //! Cooperative-run log (2026-11-26, GitHub issue #167; nothing changes without the option):
 //!   --perf-log PATH … one JSON line per sent border message (k = tx: node, iface, step, t, bytes, resend), per received
@@ -117,15 +91,6 @@
 //!     header records it as "wasm_rustc" (null if the file names none). Without --perf-log fuel metering is off and
 //!     nothing changes.
 //!
-//! How the twin grows (2026-11-25, GitHub issue #157; nothing changes without the options):
-//!   --growth-csv PATH … scores the single-node shape solution after every step against the scene at that step, with the
-//!     same measures as the final "shape:" lines (coverage of surface samples, surface error, unobserved free points,
-//!     free points the distance has not reached yet); the last row equals the final report
-//!   --snapshot-every N --snapshot-dir DIR … writes the single-node shape field every N steps as DIR/shape_stepNNNNN.csv
-//!     (columns as --field-csv: gx, gy, x, y, phi, d, w, truth). With --leave/--fail there is no single-node run:
-//!     the snapshots are the split field, with a last column `source` = split, and a device away leaves its region
-//!     empty (phi NaN, d and w 0) (issue #425). The split solution is identical bit for bit
-//!
 //! 実機の入力の再生 (2026-11-15、GitHub issue #2、docs/2026-11-15-hw-replay.md。指定しなければ従来と同じ動作):
 //!   --replay 経路 … 実機のノードがアクターへ渡した測距フレーム・IMU の標本 (scripts/hw_replay.py が MQTT の記録から作る
 //!     再生の入力) を同じステップで渡し、ノードが報告した CRC32 と比べる (`replay-check ... OK|DIFF`)。
@@ -134,7 +99,6 @@
 //!     同じ形の JSON Lines に書く (合成の記録。既定 N = 50 = ファームの field_every の既定)
 
 mod replay;
-mod scene;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -143,13 +107,7 @@ use dyne_core::event::EventQueue;
 use dyne_core::net::VirtNet;
 use dyne_core::rng::derive_seed;
 use dyne_wire::abi::field2d::*;
-use dyne_wire::abi::sdf2d;
 use dyne_wire::MailboxReader;
-
-use scene::{Scene, SensorModel};
-
-/// UDPの1通に分割なしで入る目安 (イーサネットのMTU 1500 − IPヘッダ20 − UDPヘッダ8)
-const UDP_PAYLOAD_MAX: usize = 1472;
 
 // ---------- 設定 ----------
 
@@ -208,60 +166,13 @@ struct Config {
     /// 初期場のモデル (.dynm) の経路と中身 (heat2d-mlp-actor 用。None なら使わない)
     model: Option<String>,
     model_bytes: Option<Vec<u8>>,
-    // ---- 格子型アクター (測距による形状構成) ----
-    scene: Option<String>,
-    /// 格子の刻み [m]
-    h: f64,
-    /// 切り詰め幅 μ [m] (None = 3h)
-    mu: Option<f64>,
-    w_max: f64,
-    /// 統合の遅れ L (None = px + py − 1)
-    delay: Option<u64>,
-    noise_m: f64,
-    /// --yaw-error ID:DEG,... (issue #153): angle error of given sensor ids (the solver is not told)
-    yaw_error: Vec<(u32, f64)>,
-    /// --yaw-error-sigma-deg S (issue #153): one random angle error per device, N(0, S), from --seed
-    yaw_error_sigma_deg: Option<f64>,
-    /// --calibrate-yaw FILE (issue #153, step 2): known target for the angle calibration
-    calibrate_yaw: Option<String>,
-    /// --calibrate-frames N: frames of the target for the calibration
-    calibrate_frames: u64,
-    /// --calibrate-target-err-mm S (issue #153): tape-measure error of the calibration target
-    calibrate_target_err_mm: f64,
-    range_def: u32,
-    carve: bool,
-    fov_deg: f64,
-    max_range: f64,
-    zones: u32,
-    /// 古い観測を忘れる仕組み (None = アクターに渡さない = アクターの既定値)
-    decay: Option<f64>,
-    w_forget: Option<f64>,
-    dis_tau: Option<f64>,
-    dis_w: Option<f64>,
-    /// --sweep-every n: 形の格子型アクターの距離の反復を n ステップに1回にする (既定は渡さない = 毎ステップ。
-    /// 2026-11-11、docs/2026-11-11-shape-speedup.md)
-    sweep_every: Option<f64>,
-    /// --decay-in-view: 減衰・忘却を視野の中の格子点だけに効かせる (2026-11-13、docs/2026-11-11-shape-speedup.md)
-    decay_in_view: Option<f64>,
-    /// --decay-out λ: --decay-in-view のとき視野の外の格子点に掛ける減衰率 (既定は渡さない = 保つ)
-    decay_out: Option<f64>,
-    /// --track-scale-m L: --track-csv の採点の尺度を格子の刻みの代わりに固定の長さ L にする (2026-11-13)
-    track_scale: Option<f64>,
-    track_csv: Option<String>,
-    track_every: u64,
-    /// --growth-csv 経路: 形の格子型アクターの単一ノード解を毎ステップ採点し、最後の "shape:" の行と同じ指標を
-    /// CSV に書く (ツインが育つ様子。GitHub issue #157)
-    growth_csv: Option<String>,
     /// --perf-log PATH: one JSON line per sent and received border message and per step (times, bytes), in the format
     /// of docs/design/2026-11-26-coop-perf-log.md (GitHub issue #167)
     perf_log: Option<String>,
-    /// --snapshot-every N --snapshot-dir DIR: N ステップごとに単一ノード解の形の場 (phi, d, w, truth) を書く (#157)
-    snapshot_every: u64,
     /// --field-every N --field-dir DIR (issue #318): split and single-node fields every N steps, as .npy
     field_every: u64,
     field_dir: Option<String>,
-    snapshot_dir: Option<String>,
-    /// --cfg キー=値 (繰り返し可): 格子型以外のアクターへ dyne_init2d の前に dyne_cfg で渡す
+    /// --cfg キー=値 (繰り返し可): dyne_cfg を持つアクターへ dyne_init2d の前に渡す
     /// (波動方程式のアクターの初期条件・吸収境界など。2026-11-11、docs/2026-11-11-wave2d.md)
     extra_cfg: Vec<(u32, f64)>,
     /// --dump-node N --dump-file 経路: ノード N のアクターへの呼び出し (設定・面・初期化・
@@ -334,38 +245,9 @@ fn parse_args() -> Config {
         allow_unstable: false,
         model: None,
         model_bytes: None,
-        scene: None,
-        h: 0.05,
-        mu: None,
-        w_max: 50.0,
-        delay: None,
-        noise_m: 0.01,
-        yaw_error: Vec::new(),
-        yaw_error_sigma_deg: None,
-        calibrate_yaw: None,
-        calibrate_frames: 20,
-        calibrate_target_err_mm: 0.0,
-        range_def: sdf2d::RANGE_DEF_RADIAL,
-        carve: false,
-        fov_deg: 45.0,
-        max_range: 4.0,
-        zones: 8,
-        decay: None,
-        w_forget: None,
-        dis_tau: None,
-        dis_w: None,
-        sweep_every: None,
-        decay_in_view: None,
-        decay_out: None,
-        track_scale: None,
-        track_csv: None,
-        track_every: 1,
-        growth_csv: None,
         perf_log: None,
-        snapshot_every: 0,
         field_every: 0,
         field_dir: None,
-        snapshot_dir: None,
         extra_cfg: Vec::new(),
         dump_node: None,
         dump_file: None,
@@ -460,60 +342,9 @@ fn parse_args() -> Config {
             "--field-csv" => c.field_csv = Some(val),
             "--vti" => c.vti = Some(val),
             "--model" => c.model = Some(val),
-            "--scene" => c.scene = Some(val),
-            "--h" => c.h = val.parse().unwrap(),
-            "--mu" => c.mu = Some(val.parse().unwrap()),
-            "--w-max" => c.w_max = val.parse().unwrap(),
-            "--delay" => c.delay = Some(val.parse().unwrap()),
-            "--noise-m" => c.noise_m = val.parse().unwrap(),
-            "--yaw-error" => {
-                c.yaw_error = val
-                    .split(',')
-                    .map(|t| {
-                        let (id, deg) = t.split_once(':').expect("--yaw-error ID:DEG,...");
-                        (id.trim().parse().expect("--yaw-error: sensor id"), deg.trim().parse::<f64>().expect("--yaw-error: degrees").to_radians())
-                    })
-                    .collect()
-            }
-            "--yaw-error-sigma-deg" => c.yaw_error_sigma_deg = Some(val.parse().expect("--yaw-error-sigma-deg <degrees>")),
-            "--calibrate-yaw" => c.calibrate_yaw = Some(val),
-            "--calibrate-frames" => c.calibrate_frames = val.parse().expect("--calibrate-frames <count>"),
-            "--calibrate-target-err-mm" => {
-                c.calibrate_target_err_mm = val.parse().expect("--calibrate-target-err-mm <millimetres>")
-            }
-            "--range-def" => {
-                c.range_def = match val.as_str() {
-                    "radial" => sdf2d::RANGE_DEF_RADIAL,
-                    "perpendicular" => sdf2d::RANGE_DEF_PERPENDICULAR,
-                    _ => panic!("--range-def は radial か perpendicular"),
-                }
-            }
-            "--carve" => {
-                c.carve = true;
-                used = false;
-            }
-            "--fov-deg" => c.fov_deg = val.parse().unwrap(),
-            "--max-range" => c.max_range = val.parse().unwrap(),
-            "--zones" => c.zones = val.parse().unwrap(),
-            "--decay" => c.decay = Some(val.parse().unwrap()),
-            "--w-forget" => c.w_forget = Some(val.parse().unwrap()),
-            "--disagree" => c.dis_tau = Some(val.parse().unwrap()),
-            "--disagree-w" => c.dis_w = Some(val.parse().unwrap()),
-            "--sweep-every" => c.sweep_every = Some(val.parse().unwrap()),
-            "--decay-out" => c.decay_out = Some(val.parse().unwrap()),
-            "--decay-in-view" => {
-                c.decay_in_view = Some(1.0);
-                used = false;
-            }
-            "--track-csv" => c.track_csv = Some(val),
-            "--track-every" => c.track_every = val.parse().unwrap(),
-            "--growth-csv" => c.growth_csv = Some(val),
             "--perf-log" => c.perf_log = Some(val),
-            "--snapshot-every" => c.snapshot_every = val.parse().unwrap(),
             "--field-every" => c.field_every = val.parse().expect("--field-every <steps>"),
             "--field-dir" => c.field_dir = Some(val),
-            "--snapshot-dir" => c.snapshot_dir = Some(val),
-            "--track-scale-m" => c.track_scale = Some(val.parse().unwrap()),
             "--dump-node" => c.dump_node = Some(val.parse().unwrap()),
             "--dump-file" => c.dump_file = Some(val),
             "--single-wasm" => c.single_wasm = Some(val),
@@ -545,6 +376,9 @@ fn parse_args() -> Config {
                 c.allow_unstable = true;
                 used = false;
             }
+            "--scene" | "--h" | "--snapshot-every" | "--growth-csv" | "--track-csv" | "--yaw-error" | "--calibrate-yaw" => {
+                panic!("{key}: the shape grid solver and its scenes moved to physical-edge-native/biot (biot-sim2d, dyne issue #331)")
+            }
             _ => panic!("未知の引数: {}", key),
         }
         i += if used { 2 } else { 1 };
@@ -574,12 +408,10 @@ struct Actor2d {
     dropped: wasmi::TypedFunc<(), u64>,
     rejected: wasmi::TypedFunc<(), u64>,
     missing: wasmi::TypedFunc<(), u64>,
-    // ---- 格子型アクターのみ ----
+    /// dyne_cfg (--cfg, and the settings of a replayed record)
     cfg: Option<wasmi::TypedFunc<(u32, f64), ()>>,
-    get_aux: Option<wasmi::TypedFunc<(u32, u32), f64>>,
-    late: Option<wasmi::TypedFunc<(), u64>>,
-    overflow: Option<wasmi::TypedFunc<(), u64>>,
-    pending: Option<wasmi::TypedFunc<(), u32>>,
+    /// dyne_get_aux: only the shape grid solver has it; it runs in biot (issue #331), so here it is refused
+    get_aux: bool,
     // ---- 初期場をモデルで作るアクターのみ (heat2d-mlp-actor) ----
     model_buf: Option<wasmi::TypedFunc<(), u32>>,
     model_load: Option<wasmi::TypedFunc<u32, i32>>,
@@ -661,10 +493,7 @@ impl Actor2d {
             rejected: func!("dyne_rejected", (), u64),
             missing: func!("dyne_missing", (), u64),
             cfg: opt!("dyne_cfg", (u32, f64), ()),
-            get_aux: opt!("dyne_get_aux", (u32, u32), f64),
-            late: opt!("dyne_late", (), u64),
-            overflow: opt!("dyne_overflow", (), u64),
-            pending: opt!("dyne_pending", (), u32),
+            get_aux: instance.get_export(&store, "dyne_get_aux").is_some(),
             model_buf: opt!("dyne_load_buf", (), u32),
             model_load: opt!("dyne_model_load", u32, i32),
             model_init: opt!("dyne_model_init_field", (), i32),
@@ -688,7 +517,7 @@ impl Actor2d {
     }
 
     fn is_shape(&self) -> bool {
-        self.get_aux.is_some()
+        self.get_aux
     }
 
     /// 送信メールボックスの中身 (枠つきメッセージ列) を取り出す
@@ -750,10 +579,6 @@ impl Actor2d {
             v.push(u);
         }
         (field_crc(&v), lo, hi)
-    }
-
-    fn aux(&mut self, q: u32, k: u32) -> f64 {
-        self.get_aux.unwrap().call(&mut self.store, (q, k)).unwrap()
     }
 
     fn count(&mut self, f: Option<wasmi::TypedFunc<(), u64>>) -> u64 {
@@ -825,19 +650,12 @@ fn build_blocks(cfg: &Config) -> Vec<Block> {
     blocks
 }
 
-/// 格子の幾何 (熱拡散: 原点0・刻み1/(nx−1)。格子型: 部屋の外接長方形から)
+/// 格子の幾何 (原点0・刻み1/(nx−1))
 #[derive(Clone, Copy, Debug)]
 struct GridGeom {
     x0: f64,
     y0: f64,
     h: f64,
-}
-
-/// 格子型アクターの設定一式 (全ノード共通の部分)
-#[derive(Clone, Debug)]
-struct ShapeCfg {
-    mu: f64,
-    delay: u64,
 }
 
 /// Which devices are away and which faces are closed, step by step (issue #142). Intervals are [from, to);
@@ -918,18 +736,10 @@ fn apply_faces_at(a: &mut Actor2d, b: &Block, cfg: &Config, sched: &Sched, node:
     open
 }
 
-/// Gives the shape solver a sensor's pose (issue #369): its id, position and yaw
-fn set_sensor_pose(a: &mut Actor2d, id: u32, x: f64, y: f64, yaw: f64) {
-    a.cfg_set(sdf2d::CFG_SENSOR_SEL, id as f64);
-    a.cfg_set(sdf2d::CFG_SENSOR_X, x);
-    a.cfg_set(sdf2d::CFG_SENSOR_Y, y);
-    a.cfg_set(sdf2d::CFG_SENSOR_YAW, yaw);
-}
-
 /// A new device for a rejoin at step `step` (issue #142): set up as at the start of the run, then given the step
 fn rejoin_actor(engine: &wasmi::Engine, module: &wasmi::Module, b: &Block, cfg: &Config, g: &GridGeom, step: u64) -> Actor2d {
     let mut a = Actor2d::load(engine, module);
-    setup_actor(&mut a, b, cfg, g, None, &[], None);
+    setup_actor(&mut a, b, cfg, g, None);
     let f = a.set_step.expect("--rejoin needs a solver with dyne_set_step (heat2d-actor)");
     assert_eq!(f.call(&mut a.store, step).unwrap(), 0, "dyne_set_step failed");
     a
@@ -947,63 +757,14 @@ fn face_settings(b: &Block, cfg: &Config) -> [(u32, u64); 4] {
     out
 }
 
-/// アクターに設定・面を入れて初期化する。sensors はこのアクターに付けるセンサ。
+/// アクターに設定・面を入れて初期化する。
 /// cfg_override が Some なら、dyne_cfg はシミュレータ自身の設定の代わりにその列だけを渡す (実機の記録の再生)
-fn setup_actor(
-    a: &mut Actor2d,
-    b: &Block,
-    cfg: &Config,
-    g: &GridGeom,
-    shape: Option<&ShapeCfg>,
-    sensors: &[&scene::Sensor],
-    cfg_override: Option<&[(u32, f64)]>,
-) {
-    if let Some(list) = cfg_override {
-        for &(key, v) in list {
-            a.cfg_set(key, v);
-        }
-    } else {
-        setup_cfg(a, cfg, g, shape, sensors);
-    }
-    setup_faces_init(a, b, cfg, g);
-}
-
-/// シミュレータ自身の dyne_cfg の列 (従来の setup_actor の前半)
-fn setup_cfg(a: &mut Actor2d, cfg: &Config, g: &GridGeom, shape: Option<&ShapeCfg>, sensors: &[&scene::Sensor]) {
-    for &(key, v) in &cfg.extra_cfg {
+fn setup_actor(a: &mut Actor2d, b: &Block, cfg: &Config, g: &GridGeom, cfg_override: Option<&[(u32, f64)]>) {
+    let list = cfg_override.unwrap_or(&cfg.extra_cfg);
+    for &(key, v) in list {
         a.cfg_set(key, v);
     }
-    if let Some(sc) = shape {
-        a.cfg_set(sdf2d::CFG_ORIGIN_X, g.x0);
-        a.cfg_set(sdf2d::CFG_ORIGIN_Y, g.y0);
-        a.cfg_set(sdf2d::CFG_MU, sc.mu);
-        a.cfg_set(sdf2d::CFG_W_MAX, cfg.w_max);
-        a.cfg_set(sdf2d::CFG_DELAY, sc.delay as f64);
-        a.cfg_set(sdf2d::CFG_RANGE_DEF, cfg.range_def as f64);
-        a.cfg_set(sdf2d::CFG_CARVE_NO_TARGET, if cfg.carve { 1.0 } else { 0.0 });
-        a.cfg_set(sdf2d::CFG_MAX_RANGE, cfg.max_range);
-        a.cfg_set(sdf2d::CFG_FOV, cfg.fov_deg.to_radians());
-        a.cfg_set(sdf2d::CFG_ZONE_ROW, 0.0);
-        for (key, v) in [
-            (sdf2d::CFG_DECAY, cfg.decay),
-            (sdf2d::CFG_W_FORGET, cfg.w_forget),
-            (sdf2d::CFG_DISAGREE, cfg.dis_tau),
-            (sdf2d::CFG_DISAGREE_W, cfg.dis_w),
-            (sdf2d::CFG_SWEEP_EVERY, cfg.sweep_every),
-            (sdf2d::CFG_DECAY_IN_VIEW, cfg.decay_in_view),
-            (sdf2d::CFG_DECAY_OUT, cfg.decay_out),
-        ] {
-            if let Some(v) = v {
-                a.cfg_set(key, v);
-            }
-        }
-        for s in sensors {
-            a.cfg_set(sdf2d::CFG_SENSOR_SEL, s.id as f64);
-            a.cfg_set(sdf2d::CFG_SENSOR_X, s.x);
-            a.cfg_set(sdf2d::CFG_SENSOR_Y, s.y);
-            a.cfg_set(sdf2d::CFG_SENSOR_YAW, s.yaw);
-        }
-    }
+    setup_faces_init(a, b, cfg, g);
 }
 
 /// 面の設定と dyne_init2d (と、あればモデルによる初期場)。従来の setup_actor の後半
@@ -1105,12 +866,6 @@ fn push_framed(out: &mut Vec<u8>, msg: &[u8]) {
     out.extend_from_slice(msg);
 }
 
-/// 測距フレームのメッセージ (枠つき)
-fn frame_unit(sensor: u32, step: u64, zones: &[(f64, u32)]) -> Vec<u8> {
-    let n = zones.len() as u32;
-    frame_unit_full(sensor, step, 0, zones.iter().copied(), n, n)
-}
-
 /// 記録した測距フレーム (実機の再生) のメッセージ (枠つき)。ファームの dyne_range_frame_build と同じ並び
 fn frame_unit_rec(step: u64, r: &replay::RangeRec) -> Vec<u8> {
     frame_unit_full(r.sid, step, r.t_us, r.d.iter().copied().zip(r.st.iter().copied()), r.count, r.cols)
@@ -1174,8 +929,6 @@ struct Node {
     block: Block,
     /// 界面ID の一覧 (面の順 W, E, S, N のうち界面のもの)
     ifaces: Vec<usize>,
-    /// このノードに付いているセンサ (場面のセンサ一覧の添字)
-    sensors: Vec<usize>,
     /// Temperature readings on this node (issue #96): (index in Sim::temp, local grid point k)
     obs: Vec<(usize, u32)>,
     phase: Phase,
@@ -1214,15 +967,6 @@ struct Sim {
     queue: EventQueue<Ev>,
     net: VirtNet,
     now_us: u64,
-    /// 測距フレーム [ステップ][センサ添字] (格子型アクターのみ)
-    frames: Vec<Vec<Vec<(f64, u32)>>>,
-    sensor_ids: Vec<u32>,
-    /// Moving sensors (issue #369): per sensor, (from step, owning node), starting with (0, the node at the start)
-    sensor_track: Vec<Vec<(u64, usize)>>,
-    /// Moving sensors: at each step where some sensor moves, (sensor index, x, y, yaw) in scene order
-    sensor_moves_at: std::collections::BTreeMap<u64, Vec<(usize, f64, f64, f64)>>,
-    /// サーボの首振りの模擬 (場面ファイルの pan N D。無ければ全センサが毎ステップ測る)
-    pan: Option<(u32, u64)>,
     // ---- 実機の入力の再生 (2026-11-15。--replay / --replay-record を指定したときだけ使う) ----
     /// 記録した入力 (Some なら模擬のセンサの代わりにこれを渡す)
     replay: Option<Vec<replay::ReplayNode>>,
@@ -1243,8 +987,6 @@ struct Sim {
     innov: Vec<f64>,
     /// --field-every (issue #318): the split field at each written step, assembled as the devices finish that step
     field_split: std::collections::BTreeMap<u64, Vec<f64>>,
-    /// --snapshot-every with --leave/--fail (issue #425): the split shape field at each written step
-    snap_split: std::collections::BTreeMap<u64, Fields>,
     /// For --rejoin (issue #142): what a new device is built from
     rejoin_ctx: Option<(wasmi::Engine, wasmi::Module, GridGeom)>,
     /// Leave/rejoin schedule (issue #142) and whether it is used
@@ -1264,39 +1006,6 @@ struct Sim {
 const STALL_LIMIT_US: u64 = 3_600_000_000;
 
 impl Sim {
-    /// Moving sensors (issue #369): the poses node `node` receives at `step`, before that step's frames:
-    /// (sensor id, x, y, yaw) of each sensor it owns that moves at `step`
-    fn pose_updates(&self, node: usize, step: u64) -> Vec<(u32, f64, f64, f64)> {
-        self.sensor_moves_at
-            .get(&step)
-            .map(|v| v.iter().filter(|m| self.owner_at(m.0, step) == node).map(|&(si, x, y, yaw)| (self.sensor_ids[si], x, y, yaw)).collect())
-            .unwrap_or_default()
-    }
-
-    /// The sensors whose frames node `node` receives at `step` (it owns them then, and they measure then)
-    fn fed_sensors(&self, node: usize, step: u64) -> Vec<usize> {
-        (0..self.sensor_ids.len()).filter(|&si| self.owner_at(si, step) == node && self.sensor_active(si, step)).collect()
-    }
-
-    /// The node that feeds sensor `si` at `step` (issue #369): the node owning its position at that step
-    fn owner_at(&self, si: usize, step: u64) -> usize {
-        let mut owner = self.sensor_track[si][0].1;
-        for &(s, o) in &self.sensor_track[si] {
-            if s <= step {
-                owner = o;
-            }
-        }
-        owner
-    }
-
-    /// センサ (場面のセンサ一覧の添字 si) がステップ step で測るか (pan N D の首振りの模擬)
-    fn sensor_active(&self, si: usize, step: u64) -> bool {
-        match self.pan {
-            Some((n, d)) => self.sensor_ids[si] % n == ((step / d) % n as u64) as u32,
-            None => true,
-        }
-    }
-
     fn schedule(&mut self, t: u64, ev: Ev) {
         self.queue.schedule(t, ev);
     }
@@ -1413,23 +1122,6 @@ impl Sim {
                     w.range(self.now_us, node, step, r.sid, r.t_us, r.count, r.cols, &r.d, &r.st);
                 }
             }
-        } else if !self.frames.is_empty() {
-            // moving sensors (issue #369): the new pose, before this step's frames, on the node that now owns it
-            for (id, x, y, yaw) in self.pose_updates(node, step) {
-                set_sensor_pose(&mut self.nodes[node].actor, id, x, y, yaw);
-            }
-            for si in self.fed_sensors(node, step) {
-                let unit = frame_unit(self.sensor_ids[si], step, &self.frames[step as usize][si]);
-                let rc = self.nodes[node].actor.deliver(&unit);
-                assert_eq!(rc, INBOX_OK, "測距フレームが受理されない (ノード{node})");
-                if let Some(w) = self.rec.as_mut() {
-                    self.rcount[node].range_fed += 1;
-                    let z = &self.frames[step as usize][si];
-                    let d: Vec<f64> = z.iter().map(|x| x.0).collect();
-                    let st: Vec<u32> = z.iter().map(|x| x.1).collect();
-                    w.range(self.now_us, node, step, self.sensor_ids[si], 0, z.len() as u32, z.len() as u32, &d, &st);
-                }
-            }
         }
         let now = self.now_us;
         let n = &mut self.nodes[node];
@@ -1516,24 +1208,9 @@ impl Sim {
         if self.cfg.field_every > 0 && (n.cur_step + 1) % self.cfg.field_every == 0 {
             let (nx, ny) = (self.cfg.nx, self.cfg.ny);
             let b = n.block.clone();
-            let mut f = Fields { phi: Vec::new(), d: Vec::new(), w: Vec::new() };
-            f.phi = std::mem::take(self.field_split.entry(n.cur_step + 1).or_insert_with(|| vec![f64::NAN; nx * ny]));
-            f.d = vec![0.0; nx * ny];
-            f.w = vec![0.0; nx * ny];
+            let mut f = Fields { phi: std::mem::take(self.field_split.entry(n.cur_step + 1).or_insert_with(|| vec![f64::NAN; nx * ny])) };
             read_block(&mut n.actor, &b, nx, &mut f);
             self.field_split.insert(n.cur_step + 1, f.phi);
-        }
-        // Split shape field every N steps when there is no single-node run (issue #425): a device away at that
-        // step does not step, so its region stays empty (phi NaN, d and w 0), as in the final split field
-        if self.leave_mode && self.cfg.snapshot_every > 0 && (n.cur_step + 1) % self.cfg.snapshot_every == 0 {
-            let total = self.cfg.nx * self.cfg.ny;
-            let b = n.block.clone();
-            let f = self.snap_split.entry(n.cur_step + 1).or_insert_with(|| Fields {
-                phi: vec![f64::NAN; total],
-                d: vec![0.0; total],
-                w: vec![0.0; total],
-            });
-            read_block(&mut n.actor, &b, self.cfg.nx, f);
         }
         n.phase = Phase::Computing;
         if self.replay.is_some() || self.rec.is_some() {
@@ -1569,7 +1246,7 @@ impl Sim {
             let w = self.rec.as_mut().unwrap();
             w.field2d(now, node, step, b.nx, b.ny, b.ix0, b.iy0, crc, lo, hi);
             if last {
-                let has_range = !self.frames.is_empty() || self.replay.as_ref().is_some_and(|rp| !rp[node].range.is_empty());
+                let has_range = self.replay.as_ref().is_some_and(|rp| !rp[node].range.is_empty());
                 let has_imu = n.actor.imu_push.is_some();
                 w.done(now, node, crc, &self.rcount[node], has_range, has_imu);
             }
@@ -1910,11 +1587,9 @@ fn field_crc(u: &[f64]) -> u32 {
     crc32_ieee(&bytes)
 }
 
-/// 全域の場 (φ と、格子型アクターなら d・w)
+/// 全域の場
 struct Fields {
     phi: Vec<f64>,
-    d: Vec<f64>,
-    w: Vec<f64>,
 }
 
 /// DIR/<kind>_stepNNNNN.npy for --field-every (issue #318)
@@ -1942,16 +1617,11 @@ fn write_npy(path: &std::path::Path, data: &[f64], rows: usize, cols: usize) {
 }
 
 fn read_block(a: &mut Actor2d, b: &Block, nx: usize, f: &mut Fields) {
-    let shape = a.is_shape();
     for j in 0..b.ny {
         for i in 0..b.nx {
             let k = (j * b.nx + i) as u32;
             let g = (b.iy0 + j) * nx + (b.ix0 + i);
             f.phi[g] = a.get.call(&mut a.store, k).unwrap();
-            if shape {
-                f.d[g] = a.aux(sdf2d::AUX_D, k);
-                f.w[g] = a.aux(sdf2d::AUX_W, k);
-            }
         }
     }
 }
@@ -1978,248 +1648,6 @@ fn count_mismatch(a: &[f64], b: &[f64]) -> (usize, f64) {
         }
     }
     (n, m)
-}
-
-/// 正解の形状に対する採点の結果 (設計書 §4.3)。最後の "shape:" の行と --growth-csv の行が同じ値を使う
-struct ShapeMetrics {
-    se: Vec<f64>,
-    covered: usize,
-    samples: usize,
-    fe: Vec<f64>,
-    unknown: usize,
-    free: usize,
-    unreached: usize,
-}
-
-fn mean_of(v: &[f64]) -> f64 {
-    if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
-}
-
-fn pct_of(v: &[f64], p: f64) -> f64 {
-    if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * p) as usize] }
-}
-
-/// 正解の形状に対する採点 (設計書 §4.3)
-fn shape_report(out: &mut String, sc: &Scene, f: &Fields, nx: usize, ny: usize, g: &GridGeom, mu: f64) {
-    let m = shape_metrics(sc, f, nx, ny, g, mu);
-    let (se, fe) = (&m.se, &m.fe);
-    let (mean, pct) = (mean_of, pct_of);
-    let (covered, samples, unknown, free, unreached) = (m.covered, m.samples, m.unknown, m.free, m.unreached);
-    writeln!(
-        out,
-        "shape: surface points {} | |phi-truth| mean {:.4} m p95 {:.4} m max {:.4} m",
-        se.len(), mean(se), pct(se, 0.95), se.last().copied().unwrap_or(f64::NAN)
-    ).unwrap();
-    writeln!(
-        out,
-        "shape: coverage {:.1}% ({} / {} surface samples at h)",
-        100.0 * covered as f64 / samples.max(1) as f64, covered, samples
-    ).unwrap();
-    writeln!(
-        out,
-        "shape: observed-free points {} | |phi-truth| mean {:.4} m p95 {:.4} m max {:.4} m",
-        fe.len(), mean(fe), pct(fe, 0.95), fe.last().copied().unwrap_or(f64::NAN)
-    ).unwrap();
-    writeln!(
-        out,
-        "shape: unobserved {:.1}% of free grid points ({} / {}), no distance yet {}",
-        100.0 * unknown as f64 / free.max(1) as f64, unknown, free, unreached
-    ).unwrap();
-}
-
-/// --growth-csv の見出しと1行 (#157)。steps_done は計算を終えたステップの数 (最後の行は "shape:" の行と同じ値)
-const GROWTH_HEADER: &str = "steps_done,coverage_pct,covered,surface_samples,surface_err_mean_m,surface_err_p95_m,unobserved_pct,unobserved,free_points,no_distance_yet";
-
-fn growth_row(steps_done: u64, sc: &Scene, f: &Fields, nx: usize, ny: usize, g: &GridGeom, mu: f64) -> String {
-    let m = shape_metrics(sc, f, nx, ny, g, mu);
-    format!(
-        "{},{:.4},{},{},{:.6},{:.6},{:.4},{},{},{}",
-        steps_done,
-        100.0 * m.covered as f64 / m.samples.max(1) as f64,
-        m.covered,
-        m.samples,
-        mean_of(&m.se),
-        pct_of(&m.se, 0.95),
-        100.0 * m.unknown as f64 / m.free.max(1) as f64,
-        m.unknown,
-        m.free,
-        m.unreached
-    )
-}
-
-/// 形の場を CSV に書く (--field-csv と同じ列。truth はそのステップの正解の符号つき距離)
-fn shape_field_csv(sc: &Scene, f: &Fields, nx: usize, ny: usize, g: &GridGeom) -> String {
-    let mut s = String::from("gx,gy,x,y,phi,d,w,truth\n");
-    for gy in 0..ny {
-        for gx in 0..nx {
-            let k = gy * nx + gx;
-            let (x, y) = (g.x0 + gx as f64 * g.h, g.y0 + gy as f64 * g.h);
-            writeln!(s, "{},{},{},{},{:e},{:e},{},{:e}", gx, gy, x, y, f.phi[k], f.d[k], f.w[k], sc.signed_distance(x, y)).unwrap();
-        }
-    }
-    s
-}
-
-fn shape_metrics(sc: &Scene, f: &Fields, nx: usize, ny: usize, g: &GridGeom, mu: f64) -> ShapeMetrics {
-    let pos = |k: usize| (g.x0 + (k % nx) as f64 * g.h, g.y0 + (k / nx) as f64 * g.h);
-    let truth: Vec<f64> = (0..nx * ny).map(|k| {
-        let (x, y) = pos(k);
-        sc.signed_distance(x, y)
-    }).collect();
-    // the shape solver's own test for a surface cell (issue #370: a margin of a few ulps of mu)
-    let is_surf = |k: usize| f.w[k] > 0.0 && f.d[k].abs() < mu - mu * (4.0 * f64::EPSILON);
-    // 2. 表面の近くの点の距離の誤差
-    let mut se: Vec<f64> = (0..nx * ny).filter(|&k| is_surf(k)).map(|k| (f.phi[k] - truth[k]).abs()).collect();
-    se.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // 3. 表面の覆い率
-    let samples = sc.surface_samples(g.h);
-    let mut covered = 0usize;
-    for &(x, y) in &samples {
-        let ci = ((x - g.x0) / g.h).round() as i64;
-        let cj = ((y - g.y0) / g.h).round() as i64;
-        let mut hit = false;
-        for dj in -1..=1 {
-            for di in -1..=1 {
-                let (i, j) = (ci + di, cj + dj);
-                if i < 0 || j < 0 || i >= nx as i64 || j >= ny as i64 {
-                    continue;
-                }
-                let k = j as usize * nx + i as usize;
-                let (px, py) = pos(k);
-                if is_surf(k) && ((px - x).powi(2) + (py - y).powi(2)).sqrt() <= g.h {
-                    hit = true;
-                }
-            }
-        }
-        if hit {
-            covered += 1;
-        }
-    }
-    // 4. 観測済みの空きの点 (表面の近く以外) の距離の場の誤差
-    let mut fe: Vec<f64> = (0..nx * ny)
-        .filter(|&k| f.w[k] > 0.0 && !is_surf(k) && f.d[k] > 0.0 && f.phi[k] < 1e29)
-        .map(|k| (f.phi[k] - truth[k]).abs())
-        .collect();
-    fe.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // 5. 未観測の割合 (部屋の空きの格子点のうち w = 0)
-    let free: Vec<usize> = (0..nx * ny).filter(|&k| truth[k] > 0.0).collect();
-    let unknown = free.iter().filter(|&&k| f.w[k] == 0.0).count();
-    let unreached = free.iter().filter(|&&k| f.phi[k] >= 1e29).count();
-    ShapeMetrics { se, covered, samples: samples.len(), fe, unknown, free: free.len(), unreached }
-}
-
-/// 推定した表面 (φ のゼロ等値線) の通過点。表示 (scripts/twin_demo.py) と同じく、
-/// 観測済み (w>0) で |φ| < 2μ の隣り合う2点の間で符号が変わる所を線形補間で取る
-fn zero_crossings(f: &Fields, nx: usize, ny: usize, g: &GridGeom, mu: f64) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    let ok = |k: usize| f.w[k] > 0.0 && f.phi[k].abs() < 2.0 * mu;
-    for j in 0..ny {
-        for i in 0..nx {
-            let a = j * nx + i;
-            for (b, dx, dy) in [(a + 1, 1.0, 0.0), (a + nx, 0.0, 1.0)] {
-                if (dx > 0.0 && i + 1 >= nx) || (dy > 0.0 && j + 1 >= ny) {
-                    continue;
-                }
-                if !ok(a) || !ok(b) || (f.phi[a] < 0.0) == (f.phi[b] < 0.0) {
-                    continue;
-                }
-                let t = f.phi[a] / (f.phi[a] - f.phi[b]);
-                out.push((g.x0 + (i as f64 + t * dx) * g.h, g.y0 + (j as f64 + t * dy) * g.h));
-            }
-        }
-    }
-    out
-}
-
-/// 点から多角形の周までの距離
-fn poly_dist(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
-    let n = poly.len();
-    (0..n)
-        .map(|i| {
-            let (a, b) = (poly[i], poly[(i + 1) % n]);
-            let (ex, ey) = (b.0 - a.0, b.1 - a.1);
-            let l2 = ex * ex + ey * ey;
-            let t = if l2 > 0.0 { (((p.0 - a.0) * ex + (p.1 - a.1) * ey) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            ((a.0 + t * ex - p.0).powi(2) + (a.1 + t * ey - p.1).powi(2)).sqrt()
-        })
-        .fold(f64::MAX, f64::min)
-}
-
-/// 追従の採点 (CSV の1行)。step の時刻の正解の形状に対して:
-/// 通過点の数, 静止した表面の付近の通過点の位置の誤差 (平均・95%点), 幻の表面 (正解の表面から 2h より
-/// 遠い通過点) の数, そのうち動く箱の今でない位置の付近 (μ 以内) のもの, 動く箱の今の位置の
-/// 表面の覆い率と誤差の平均, 静止した表面の覆い率
-fn track_row(full: &Scene, step: u64, f: &Fields, nx: usize, ny: usize, g: &GridGeom, mu: f64, sc: f64) -> String {
-    // sc = 採点の尺度 (幻の表面の閾値 2·sc、覆い率の半径・標本の間隔 sc)。既定は格子の刻み h
-    // (--track-scale-m で固定の長さにでき、刻みの違う実行を同じ基準で比べられる)
-    let now = full.at_step(step);
-    let xs = zero_crossings(f, nx, ny, g, mu);
-    let cur: Vec<&Vec<(f64, f64)>> = full.movers.iter().filter_map(|m| m.pose_at(step)).collect();
-    let all_poses: Vec<&Vec<(f64, f64)>> =
-        full.movers.iter().flat_map(|m| m.poses.iter().filter_map(|(_, p)| p.as_ref())).collect();
-    let others: Vec<&Vec<(f64, f64)>> =
-        all_poses.iter().copied().filter(|p| !cur.iter().any(|c| std::ptr::eq(*c, *p))).collect();
-    let near = |p: (f64, f64), set: &[&Vec<(f64, f64)>], r: f64| set.iter().any(|q| poly_dist(p, q) <= r);
-    let tau = 2.0 * sc;
-    let mut stat = Vec::new();
-    let mut mov = Vec::new();
-    let (mut phantom, mut phantom_old) = (0usize, 0usize);
-    for &p in &xs {
-        let e = now.signed_distance(p.0, p.1).abs();
-        if e > tau {
-            phantom += 1;
-            if near(p, &others, mu) {
-                phantom_old += 1;
-            }
-            continue;
-        }
-        if near(p, &cur, tau) {
-            mov.push(e);
-        } else if !near(p, &all_poses, tau) {
-            stat.push(e);
-        }
-    }
-    stat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
-    let p95 = |v: &[f64]| if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * 0.95) as usize] };
-    // 覆い率: 表面上の間隔 h の標本点のうち、h 以内に通過点があるもの
-    let covered = |pts: &[(f64, f64)]| -> (usize, usize) {
-        let c = pts
-            .iter()
-            .filter(|s| xs.iter().any(|x| (x.0 - s.0).powi(2) + (x.1 - s.1).powi(2) <= sc * sc))
-            .count();
-        (c, pts.len())
-    };
-    let mut mov_samples = Vec::new();
-    for p in &cur {
-        let tmp = Scene { room: (*p).clone(), polys: Vec::new(), circles: Vec::new(), sensors: Vec::new(), movers: Vec::new(), pan: None, sensor_moves: Vec::new() };
-        mov_samples.extend(tmp.surface_samples(sc));
-    }
-    // 静止した表面 = 動く箱を除いた場面の表面
-    let stat_scene = Scene {
-        room: full.room.clone(),
-        polys: full.polys.clone(),
-        circles: full.circles.clone(),
-        sensors: Vec::new(),
-        movers: Vec::new(),
-        pan: None,
-        sensor_moves: Vec::new(),
-    };
-    let stat_samples = stat_scene.surface_samples(sc);
-    let (mc, mn) = covered(&mov_samples);
-    let (sc, sn) = covered(&stat_samples);
-    format!(
-        "{},{},{:.6},{:.6},{},{},{:.4},{:.6},{:.4}",
-        step,
-        xs.len(),
-        mean(&stat),
-        p95(&stat),
-        phantom,
-        phantom_old,
-        if mn > 0 { mc as f64 / mn as f64 } else { f64::NAN },
-        mean(&mov),
-        sc as f64 / sn.max(1) as f64
-    )
 }
 
 /// 記録した初期化の値・面と、シミュレータの区画・面の食い違いを `replay-setup` の行にする。
@@ -2274,18 +1702,12 @@ fn lockstep_reference(
     g: &GridGeom,
     ifaces: &HashMap<usize, (usize, usize)>,
     sched: &Sched,
-    // the shape solver (issue #373): its settings, each device's sensors at the start, and the simulated run whose
-    // frames and sensor poses it feeds, by owner and step, in the same order (None for the field solvers)
-    shape: Option<(&ShapeCfg, &[Vec<&scene::Sensor>], &Sim)>,
 ) -> Fields {
     let n = blocks.len();
     let mut actors: Vec<Option<Actor2d>> = (0..n)
         .map(|i| {
             let mut a = Actor2d::load(engine, module);
-            match shape {
-                Some((sc, sensors, _)) => setup_actor(&mut a, &blocks[i], cfg, g, Some(sc), &sensors[i], None),
-                None => setup_actor(&mut a, &blocks[i], cfg, g, None, &[], None),
-            }
+            setup_actor(&mut a, &blocks[i], cfg, g, None);
             Some(a)
         })
         .collect();
@@ -2325,17 +1747,6 @@ fn lockstep_reference(
         }
         for i in 0..n {
             let Some(a) = actors[i].as_mut() else { continue };
-            // the shape solver: this device's sensor poses and frames of this step, before the border messages, as in
-            // the simulated run (a device that is away receives none)
-            if let Some((_, _, sim)) = shape {
-                for (id, x, y, yaw) in sim.pose_updates(i, step) {
-                    set_sensor_pose(a, id, x, y, yaw);
-                }
-                for si in sim.fed_sensors(i, step) {
-                    let unit = frame_unit(sim.sensor_ids[si], step, &sim.frames[step as usize][si]);
-                    assert_eq!(a.deliver(&unit), INBOX_OK, "lockstep reference: a frame was refused (device {i}, step {step})");
-                }
-            }
             for unit in &inbox[i] {
                 assert_eq!(a.deliver(unit), INBOX_OK, "lockstep reference: inbox rejected (device {i}, step {step})");
             }
@@ -2343,7 +1754,7 @@ fn lockstep_reference(
         }
     }
     let total = cfg.nx * cfg.ny;
-    let mut f = Fields { phi: vec![f64::NAN; total], d: vec![0.0; total], w: vec![0.0; total] };
+    let mut f = Fields { phi: vec![f64::NAN; total] };
     for i in 0..n {
         if let Some(a) = actors[i].as_mut() {
             read_block(a, &blocks[i], cfg.nx, &mut f);
@@ -2441,7 +1852,10 @@ fn main() {
     };
     let module = wasmi::Module::new(&engine, &bytes[..]).expect("wasmのコンパイル");
     let probe = Actor2d::load(&engine, &module);
-    let is_shape = probe.is_shape();
+    assert!(
+        !probe.is_shape(),
+        "the shape grid solver (dyne_get_aux) moved to physical-edge-native/biot with the digital twin: run it with biot-sim2d (dyne issue #331)"
+    );
     // 波動方程式のアクター (dyne_courant を持つ。alpha = 波の速さ c): 熱拡散の安定条件の検査と
     // 解析解を使わず、クーラン数と最大振幅を報告する (限界をまたぐ掃引のため止めない)
     let is_wave = module.exports().any(|e| e.name() == "dyne_courant");
@@ -2450,7 +1864,7 @@ fn main() {
     let is_imu = probe.imu_push.is_some();
     assert!(!cfg.replay_single || cfg.replay.is_some(), "--replay-single は --replay と使う");
     assert!(!(cfg.replay_single && is_imu), "IMU の融合のアクターの再生では単一ノード解と比べられない (--replay-single を外す)");
-    assert!(cfg.extra_cfg.is_empty() || (!is_shape && probe.cfg.is_some()), "--cfg は dyne_cfg を持つ格子型以外のアクター用");
+    assert!(cfg.extra_cfg.is_empty() || probe.cfg.is_some(), "--cfg は dyne_cfg を持つアクター用");
     for &(n, s) in &cfg.fails {
         assert!(n < n_nodes && s >= 1, "--fail node@step: node in range, step >= 1");
         assert_eq!(cfg.fails.iter().filter(|&&(m, _)| m == n).count(), 1, "one --fail per device");
@@ -2461,14 +1875,12 @@ fn main() {
     assert!(cfg.leaves.is_empty() || cfg.fails.is_empty(), "use either --leave/--rejoin or --fail/--return");
     let leave_mode = !cfg.leaves.is_empty() || !cfg.fails.is_empty();
     if leave_mode {
-        // issue #142, first stage: field solvers without sensor input; the shape solver and replay come later
-        // issue #373: the shape solver too (its frames are fed by owner in both runs); not with replay or readings
+        // issue #142: field solvers without sensor input, replay or readings
         assert!(!is_imu && cfg.replay.is_none() && cfg.replay_record.is_none() && cfg.temp_sensors.is_none(),
-            "--leave/--rejoin: for the heat, wave and shape solvers, without replay or temperature readings");
+            "--leave/--rejoin: for the heat and wave solvers, without replay or temperature readings");
         assert!((cfg.rejoins.is_empty() && cfg.returns.is_empty()) || probe.set_step.is_some(), "--rejoin/--return need a solver with dyne_set_step (heat2d-actor)");
     }
     if let Some(path) = &cfg.model {
-        assert!(!is_shape, "--model は熱拡散のアクター用");
         assert!(
             probe.model_load.is_some() && probe.model_init.is_some(),
             "--model には dyne_model_load / dyne_model_init_field を持つアクター (heat2d-mlp-actor) が必要"
@@ -2477,39 +1889,15 @@ fn main() {
     }
     drop(probe);
 
-    // 格子の幾何と、格子型アクターなら場面・測距フレーム
-    let (geom, mut scene, shape_cfg) = if is_shape {
-        let path = cfg.scene.clone().expect("格子型アクターには --scene が必要");
-        let sc = Scene::parse(&std::fs::read_to_string(&path).expect("場面ファイルの読み込み"));
-        let (x0, y0, x1, y1) = sc.bounds();
-        cfg.nx = ((x1 - x0) / cfg.h).round() as usize + 1;
-        cfg.ny = ((y1 - y0) / cfg.h).round() as usize + 1;
-        let shape = ShapeCfg {
-            mu: cfg.mu.unwrap_or(3.0 * cfg.h),
-            delay: cfg.delay.unwrap_or((px + py - 1) as u64),
-        };
-        (GridGeom { x0, y0, h: cfg.h }, Some(sc), Some(shape))
-    } else if let Some(path) = cfg.scene.clone() {
-        // Heat solver in a room (issue #96): the grid covers the scene's bounding rectangle with spacing
-        // --h, like the shape grid actor. Only the room's extent is used (not the walls, furniture or
-        // distance sensors): the heat solver diffuses over the whole rectangle
-        assert!(cfg.temp_sensors.is_some(), "--scene with a heat solver is for --temp-sensors (issue #96)");
-        assert!(!is_wave && !is_imu && cfg.model.is_none(), "--temp-sensors is for the heat solver (heat2d-actor)");
-        let sc = Scene::parse(&std::fs::read_to_string(&path).expect("場面ファイルの読み込み"));
-        let (x0, y0, x1, y1) = sc.bounds();
-        cfg.nx = ((x1 - x0) / cfg.h).round() as usize + 1;
-        cfg.ny = ((y1 - y0) / cfg.h).round() as usize + 1;
-        let r = cfg.alpha * cfg.dt / (cfg.h * cfg.h);
-        assert!(cfg.allow_unstable || r <= 0.25, "陽解法の安定条件 r = α·dt/h² ≤ 1/4 を満たさない (r = {r})");
-        (GridGeom { x0, y0, h: cfg.h }, None, None)
-    } else {
+    // 格子の幾何 (原点0・刻み1/(nx−1))
+    let geom = {
         let h = 1.0 / ((cfg.nx - 1) as f64);
         let r = cfg.alpha * cfg.dt / (h * h);
         assert!(is_wave || is_imu || cfg.allow_unstable || r <= 0.25, "陽解法の安定条件 r = α·dt/h² ≤ 1/4 を満たさない (r = {r})");
-        (GridGeom { x0: 0.0, y0: 0.0, h }, None, None)
+        GridGeom { x0: 0.0, y0: 0.0, h }
     };
     if cfg.temp_sensors.is_some() {
-        assert!(!is_shape && !is_wave && !is_imu, "--temp-sensors is for the heat solver (heat2d-actor)");
+        assert!(!is_wave && !is_imu && cfg.model.is_none(), "--temp-sensors is for the heat solver (heat2d-actor)");
         assert!(cfg.nudge_gamma > 0.0 && cfg.nudge_gamma <= 1.0, "--nudge-gamma must be in (0, 1]");
         assert!(cfg.obs_period >= 1, "--obs-period must be at least 1");
         assert!(cfg.replay.is_none() && cfg.dump_node.is_none(), "--temp-sensors cannot be used with --replay or --dump-node");
@@ -2542,107 +1930,6 @@ fn main() {
         }
     }
 
-    // センサの割り当て (センサの位置の最寄りの格子点を持つノード)
-    let mut node_sensors: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    let mut frames = Vec::new();
-    let mut sensor_ids = Vec::new();
-    let mut sensor_track: Vec<Vec<(u64, usize)>> = Vec::new();
-    let mut sensor_moves_at: std::collections::BTreeMap<u64, Vec<(usize, f64, f64, f64)>> = std::collections::BTreeMap::new();
-    let mut calibration: Vec<(u32, f64)> = Vec::new();
-    if let Some(sc) = &scene {
-        for (si, s) in sc.sensors.iter().enumerate() {
-            let gi = ((s.x - geom.x0) / geom.h + 0.5).floor() as i64;
-            let gj = ((s.y - geom.y0) / geom.h + 0.5).floor() as i64;
-            let owner = blocks.iter().position(|b| b.owns(gi, gj)).expect("センサが格子の外");
-            node_sensors[owner].push(si);
-            sensor_ids.push(s.id);
-        }
-        // moving sensors (issue #369): the owner after each move, and the poses to send at each move step
-        assert!(sc.sensor_moves.is_empty() || (cfg.rejoins.is_empty() && cfg.returns.is_empty()),
-            "movesensor is not supported with --rejoin/--return yet (issue #373, part 2: a rejoining device would be set up with the start poses)");
-        for (si, s) in sc.sensors.iter().enumerate() {
-            let start = node_sensors.iter().position(|v| v.contains(&si)).unwrap();
-            let mut track = vec![(0u64, start)];
-            for &(id, step, x, y, yaw) in &sc.sensor_moves {
-                if id != s.id {
-                    continue;
-                }
-                let gi = ((x - geom.x0) / geom.h + 0.5).floor() as i64;
-                let gj = ((y - geom.y0) / geom.h + 0.5).floor() as i64;
-                let owner = blocks.iter().position(|b| b.owns(gi, gj)).expect("movesensor: the sensor leaves the grid");
-                track.push((step, owner));
-                sensor_moves_at.entry(step).or_insert_with(Vec::new).push((si, x, y, yaw));
-            }
-            sensor_track.push(track);
-        }
-        for v in sensor_moves_at.values_mut() {
-            v.sort_by_key(|m| m.0);
-        }
-        let model = SensorModel {
-            cols: cfg.zones,
-            fov: cfg.fov_deg.to_radians(),
-            max_range: cfg.max_range,
-            noise_m: cfg.noise_m,
-            range_def: cfg.range_def,
-            yaw_err: if !cfg.yaw_error.is_empty() {
-                cfg.yaw_error.clone()
-            } else if let Some(sd) = cfg.yaw_error_sigma_deg {
-                scene::yaw_errors_per_device(sc, sd.to_radians(), cfg.seed)
-            } else {
-                Vec::new()
-            },
-        };
-        if !model.yaw_err.is_empty() {
-            let mut errs: Vec<f64> = model.yaw_err.iter().map(|e| e.1.to_degrees()).collect();
-            errs.dedup();
-            let rms = (errs.iter().map(|e| e * e).sum::<f64>() / errs.len() as f64).sqrt();
-            println!(
-                "yaw error (issue #153): {} sensors, {} distinct errors, rms {:.3} deg, max |e| {:.3} deg",
-                model.yaw_err.len(),
-                errs.len(),
-                rms,
-                errs.iter().fold(0.0f64, |m, e| m.max(e.abs()))
-            );
-        }
-        frames = scene::make_frames(sc, &model, cfg.steps, cfg.seed);
-        if let Some(path) = &cfg.calibrate_yaw {
-            // The known target, seen from the scene's devices with the same angle errors; its own random streams
-            let mut target = Scene::parse(&std::fs::read_to_string(path).expect("--calibrate-yaw: target file"));
-            target.sensors = sc.sensors.clone();
-            assert!(cfg.calibrate_frames >= 1, "--calibrate-frames must be at least 1");
-            let cal_frames = scene::make_frames(&target, &model, cfg.calibrate_frames, derive_seed(cfg.seed, 0xCA11B));
-            let told = SensorModel { yaw_err: Vec::new(), ..model.clone() };
-            // What the calibration is told about the target: exact, or as measured by hand (the frames saw the true one)
-            let believed = if cfg.calibrate_target_err_mm > 0.0 {
-                let b = scene::believed_target(&target, cfg.calibrate_target_err_mm / 1000.0, cfg.seed);
-                println!("calibration target (issue #153): vertices off by N(0, {} mm) on each axis", cfg.calibrate_target_err_mm);
-                b
-            } else {
-                target.clone()
-            };
-            calibration = scene::calibrate_yaw(&believed, &told, &cal_frames, 10f64.to_radians(), 0.1f64.to_radians());
-            let resid: Vec<f64> = calibration
-                .iter()
-                .map(|&(id, est)| (model.yaw_error(id).unwrap_or(0.0) - est).to_degrees())
-                .collect();
-            let rms = (resid.iter().map(|e| e * e).sum::<f64>() / resid.len() as f64).sqrt();
-            println!(
-                "yaw calibration (issue #153): {} sensors from {} frames of the target, residual error rms {:.3} deg, max |e| {:.3} deg",
-                calibration.len(),
-                cfg.calibrate_frames,
-                rms,
-                resid.iter().fold(0.0f64, |m, e| m.max(e.abs()))
-            );
-        }
-    }
-    // The solver is told the calibrated angles (the frames above keep the true, uncorrected rays)
-    if let Some(sc) = scene.as_mut() {
-        for (s, &(id, est)) in sc.sensors.iter_mut().zip(&calibration) {
-            debug_assert_eq!(s.id, id);
-            s.yaw += est;
-        }
-    }
-
     // 実機の入力の再生 (--replay) と記録 (--replay-record)
     let replay_in = cfg.replay.as_ref().map(|p| {
         replay::parse(&std::fs::read_to_string(p).expect("--replay の読み込み"), n_nodes, cfg.steps)
@@ -2658,16 +1945,12 @@ fn main() {
             assert!(cfg.model_bytes.is_none(), "--dump-node は --model と併用できない");
             actor.log = Some(b"DYNEREC1".to_vec());
         }
-        let mine: Vec<&scene::Sensor> = match &scene {
-            Some(sc) => node_sensors[ni].iter().map(|&si| &sc.sensors[si]).collect(),
-            None => Vec::new(),
-        };
         let rnode = replay_in.as_ref().map(|rp| &rp[ni]);
         let cfg_override = rnode.filter(|r| r.setup.is_some()).map(|r| r.cfg.as_slice());
         if let Some(r) = rnode {
             setup_diff.extend(replay_setup_diff(ni, r, b, &cfg, &geom, is_imu));
         }
-        setup_actor(&mut actor, b, &cfg, &geom, shape_cfg.as_ref(), &mine, cfg_override);
+        setup_actor(&mut actor, b, &cfg, &geom, cfg_override);
         if let Some(w) = recorder.as_mut() {
             let trace = actor.cfg_trace.clone();
             w.setup(ni, &trace, &face_settings(b, &cfg), b.nx, b.ny, b.ix0, b.iy0, geom.h, cfg.alpha, cfg.dt);
@@ -2678,7 +1961,6 @@ fn main() {
             block: b.clone(),
             got: vec![false; ifaces.len()],
             ifaces,
-            sensors: node_sensors[ni].clone(),
             obs: node_obs[ni].clone(),
             phase: Phase::Waiting { step: 0 },
             cur_step: 0,
@@ -2716,11 +1998,6 @@ fn main() {
         iface_nodes,
         queue: EventQueue::new(),
         now_us: 0,
-        frames,
-        sensor_ids,
-        sensor_track,
-        sensor_moves_at,
-        pan: scene.as_ref().and_then(|s| s.pan),
         replay: replay_in,
         rec: recorder,
         rcount: vec![replay::Counts::default(); n_nodes],
@@ -2729,7 +2006,6 @@ fn main() {
         last_progress_us: 0,
         innov: vec![f64::NAN; temp.len()],
         field_split: std::collections::BTreeMap::new(),
-        snap_split: std::collections::BTreeMap::new(),
         temp: temp.clone(),
         perf: cfg.perf_log.as_ref().map(|_| String::new()),
         rejoin_ctx: if cfg.rejoins.is_empty() && cfg.returns.is_empty() { None } else { Some((engine.clone(), module.clone(), geom)) },
@@ -2759,17 +2035,12 @@ fn main() {
     let lockstep_f = if !leave_mode {
         None
     } else {
-        let start: Vec<Vec<&scene::Sensor>> = match &scene {
-            Some(sc) => node_sensors.iter().map(|v| v.iter().map(|&si| &sc.sensors[si]).collect()).collect(),
-            None => vec![Vec::new(); blocks.len()],
-        };
-        let shape = shape_cfg.as_ref().map(|s| (s, start.as_slice(), &sim));
-        Some(lockstep_reference(&engine, &module, &blocks, &cfg, &geom, &iface_lookup(&blocks), &sim.sched, shape))
+        Some(lockstep_reference(&engine, &module, &blocks, &cfg, &geom, &iface_lookup(&blocks), &sim.sched))
     };
 
     // 分割解を全域に組み立てる
     let total = cfg.nx * cfg.ny;
-    let blank = || Fields { phi: vec![f64::NAN; total], d: vec![0.0; total], w: vec![0.0; total] };
+    let blank = || Fields { phi: vec![f64::NAN; total] };
     let mut split_f = blank();
     for n in sim.nodes.iter_mut() {
         if n.gone {
@@ -2780,27 +2051,9 @@ fn main() {
     }
     if cfg.field_every > 0 || cfg.field_dir.is_some() {
         assert!(cfg.field_every >= 1 && cfg.field_dir.is_some(), "--field-every N and --field-dir DIR go together");
-        assert!(!is_shape, "--field-every is for single-field solvers (heat, waves); the shape solver has --snapshot-every");
         std::fs::create_dir_all(cfg.field_dir.as_ref().unwrap()).expect("--field-dir: create");
         for (step, phi) in &sim.field_split {
             write_npy(&field_path(&cfg, "split", *step), phi, cfg.ny, cfg.nx);
-        }
-    }
-    // --snapshot-every with --leave/--fail (issue #425): no single-node run, so the snapshots come from the split
-    // run, labelled by a last column `source` = split (without --leave/--fail they are the single-node field, as before)
-    if leave_mode && (cfg.snapshot_every > 0 || cfg.snapshot_dir.is_some()) {
-        assert!(is_shape, "--snapshot-every は格子型アクター用");
-        assert!(cfg.snapshot_every >= 1 && cfg.snapshot_dir.is_some(), "--snapshot-every N と --snapshot-dir DIR は組で指定する");
-        let dir = std::path::Path::new(cfg.snapshot_dir.as_ref().unwrap());
-        std::fs::create_dir_all(dir).expect("--snapshot-dir の作成");
-        for (step, f) in &sim.snap_split {
-            let now = scene.as_ref().unwrap().at_step(step - 1);
-            let mut csv = String::new();
-            for (i, line) in shape_field_csv(&now, f, cfg.nx, cfg.ny, &geom).lines().enumerate() {
-                csv.push_str(line);
-                csv.push_str(if i == 0 { ",source\n" } else { ",split\n" });
-            }
-            std::fs::write(dir.join(format!("shape_step{step:05}.csv")), csv).expect("--snapshot-dir への書き込み");
         }
     }
     if let Some(dn) = cfg.dump_node {
@@ -2808,16 +2061,9 @@ fn main() {
         let n = &mut sim.nodes[dn];
         let b = n.block.clone();
         let cnt = b.nx * b.ny;
-        let shape = n.actor.is_shape();
-        let (mut phi, mut d, mut w) = (Vec::new(), Vec::new(), Vec::new());
-        for k in 0..cnt as u32 {
-            phi.push(n.actor.get.call(&mut n.actor.store, k).unwrap());
-            if shape {
-                d.push(n.actor.aux(sdf2d::AUX_D, k));
-                w.push(n.actor.aux(sdf2d::AUX_W, k));
-            }
-        }
-        let crcs = [field_crc(&phi), if shape { field_crc(&d) } else { 0 }, if shape { field_crc(&w) } else { 0 }];
+        let phi: Vec<f64> = (0..cnt as u32).map(|k| n.actor.get.call(&mut n.actor.store, k).unwrap()).collect();
+        // the record's END keeps three CRCs (bench-c5 reads them); d and w were the shape solver's and are 0 here
+        let crcs = [field_crc(&phi), 0, 0];
         let mut l = n.actor.log.take().unwrap();
         l.push(REC_END);
         l.extend_from_slice(&(cnt as u32).to_le_bytes());
@@ -2827,14 +2073,13 @@ fn main() {
         std::fs::write(&path, &l).expect("--dump-file の書き込み");
         eprintln!(
             "dump: node {dn} block {}x{} at ({}, {}) sensors {} -> {path} ({} bytes) crc phi {:08x} d {:08x} w {:08x}",
-            b.nx, b.ny, b.ix0, b.iy0, n.sensors.len(), l.len(), crcs[0], crcs[1], crcs[2]
+            b.nx, b.ny, b.ix0, b.iy0, 0, l.len(), crcs[0], crcs[1], crcs[2]
         );
     }
 
-    // 単一ノード解 (同じWASMの別インスタンスで全域を解く。センサは全部このノードに付ける)
+    // 単一ノード解 (同じWASMの別インスタンスで全域を解く)
     let whole = Block { ix0: 0, iy0: 0, nx: cfg.nx, ny: cfg.ny, faces: [None; 4] };
     let mut single_f = blank();
-    let (mut single_late, mut single_overflow) = (0u64, 0u64);
     // --perf-log (issue #375): the single-node run's total fuel over its steps
     let mut single_fuel: Option<u64> = None;
     if do_single {
@@ -2843,28 +2088,7 @@ fn main() {
             wasmi::Module::new(&engine, &b[..]).expect("--single-wasm のコンパイル")
         });
         let mut single = Actor2d::load(&engine, single_module.as_ref().unwrap_or(&module));
-        let all_sensors: Vec<&scene::Sensor> = match &scene {
-            Some(sc) => sc.sensors.iter().collect(),
-            None => Vec::new(),
-        };
-        setup_actor(&mut single, &whole, &cfg, &geom, shape_cfg.as_ref(), &all_sensors, None);
-        let mut track = String::new();
-        if cfg.track_csv.is_some() {
-            assert!(is_shape, "--track-csv は格子型アクター用");
-            assert!(cfg.track_every >= 1, "--track-every は1以上");
-            track.push_str("step,n_cross,static_err_mean,static_err_p95,phantom,phantom_old,mover_cov,mover_err_mean,static_cov\n");
-        }
-        let mut growth = String::new();
-        if cfg.growth_csv.is_some() {
-            assert!(is_shape, "--growth-csv は格子型アクター用");
-            growth.push_str(GROWTH_HEADER);
-            growth.push('\n');
-        }
-        if cfg.snapshot_every > 0 || cfg.snapshot_dir.is_some() {
-            assert!(is_shape, "--snapshot-every は格子型アクター用");
-            assert!(cfg.snapshot_every >= 1 && cfg.snapshot_dir.is_some(), "--snapshot-every N と --snapshot-dir DIR は組で指定する");
-            std::fs::create_dir_all(cfg.snapshot_dir.as_ref().unwrap()).expect("--snapshot-dir の作成");
-        }
+        setup_actor(&mut single, &whole, &cfg, &geom, None);
         for s in 0..cfg.steps {
             if let Some(rp) = &sim.replay {
                 // 再生 (--replay-single): 全ノードの記録したフレームを、ノードの順・記録の順に渡す
@@ -2872,23 +2096,6 @@ fn main() {
                     for r in nd.range.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
                         single.deliver(&frame_unit_rec(s, r));
                     }
-                }
-            } else {
-                // moving sensors (issue #369): the same poses at the same steps as the split run
-                if let Some(moves) = sim.sensor_moves_at.get(&s) {
-                    for &(si, x, y, yaw) in moves {
-                        single.cfg_set(sdf2d::CFG_SENSOR_SEL, sim.sensor_ids[si] as f64);
-                        single.cfg_set(sdf2d::CFG_SENSOR_X, x);
-                        single.cfg_set(sdf2d::CFG_SENSOR_Y, y);
-                        single.cfg_set(sdf2d::CFG_SENSOR_YAW, yaw);
-                    }
-                }
-                for si in 0..sim.sensor_ids.len() {
-                    if !sim.sensor_active(si, s) {
-                        continue;
-                    }
-                    let unit = frame_unit(sim.sensor_ids[si], s, &sim.frames[s as usize][si]);
-                    assert_eq!(single.deliver(&unit), INBOX_OK);
                 }
             }
             let before = single.store.get_fuel().ok();
@@ -2909,64 +2116,23 @@ fn main() {
                 read_block(&mut single, &whole, cfg.nx, &mut ff);
                 write_npy(&field_path(&cfg, "single", s + 1), &ff.phi, cfg.ny, cfg.nx);
             }
-            if cfg.track_csv.is_some() && (s + 1) % cfg.track_every == 0 {
-                let mut tf = blank();
-                read_block(&mut single, &whole, cfg.nx, &mut tf);
-                let sc = cfg.track_scale.unwrap_or(geom.h);
-                let row = track_row(scene.as_ref().unwrap(), s, &tf, cfg.nx, cfg.ny, &geom, shape_cfg.as_ref().unwrap().mu, sc);
-                track.push_str(&row);
-                track.push('\n');
-            }
-            let snap_now = cfg.snapshot_every > 0 && (s + 1) % cfg.snapshot_every == 0;
-            if cfg.growth_csv.is_some() || snap_now {
-                let mut gf = blank();
-                read_block(&mut single, &whole, cfg.nx, &mut gf);
-                let now = scene.as_ref().unwrap().at_step(s);
-                let mu = shape_cfg.as_ref().unwrap().mu;
-                if cfg.growth_csv.is_some() {
-                    growth.push_str(&growth_row(s + 1, &now, &gf, cfg.nx, cfg.ny, &geom, mu));
-                    growth.push('\n');
-                }
-                if snap_now {
-                    let path = std::path::Path::new(cfg.snapshot_dir.as_ref().unwrap()).join(format!("shape_step{:05}.csv", s + 1));
-                    std::fs::write(path, shape_field_csv(&now, &gf, cfg.nx, cfg.ny, &geom)).expect("--snapshot-dir への書き込み");
-                }
-            }
-        }
-        if let Some(path) = &cfg.track_csv {
-            std::fs::write(path, &track).expect("--track-csv の書き込み");
-        }
-        if let Some(path) = &cfg.growth_csv {
-            std::fs::write(path, &growth).expect("--growth-csv の書き込み");
         }
         read_block(&mut single, &whole, cfg.nx, &mut single_f);
-        single_late = single.count(single.late);
-        single_overflow = single.count(single.overflow);
     } else if let Some(f) = lockstep_f {
         single_f = f;
     } else {
         // 再生で単一ノード解を解かない: 比較の相手を分割解そのものにして、分割解と単一ノード解の判定を出さない
-        assert!(cfg.track_csv.is_none(), "--track-csv は単一ノード解を使う (再生では --replay-single と使う)");
-        single_f = Fields { phi: split_f.phi.clone(), d: split_f.d.clone(), w: split_f.w.clone() };
+        single_f = Fields { phi: split_f.phi.clone() };
     }
 
-    let (mut mismatch, mut max_diff) = count_mismatch(&split_f.phi, &single_f.phi);
-    let mut diverged = count_nonfinite(&split_f.phi, &single_f.phi);
-    if is_shape {
-        for (a, b) in [(&split_f.d, &single_f.d), (&split_f.w, &single_f.w)] {
-            let (n, m) = count_mismatch(a, b);
-            mismatch += n;
-            max_diff = max_diff.max(m);
-            let (na, nb, d) = count_nonfinite(a, b);
-            diverged = (diverged.0 + na, diverged.1 + nb, diverged.2 + d);
-        }
-    }
+    let (mismatch, max_diff) = count_mismatch(&split_f.phi, &single_f.phi);
+    let diverged = count_nonfinite(&split_f.phi, &single_f.phi);
 
     // 解析解 (熱拡散で値固定0の外周のとき): u = exp(−2π²αt)·sin(πx)·sin(πy)。
     // 領域が正方形 (nx=ny) のときだけ厳密解になる
     let pi = std::f64::consts::PI;
     let t_end = cfg.steps as f64 * cfg.dt;
-    let analytic_linf = if !leave_mode && !is_shape && !is_wave && !is_imu && temp.is_empty() && cfg.init_value.is_none() && cfg.outer_kind == BC_DIRICHLET && cfg.outer_value == 0.0 && cfg.nx == cfg.ny {
+    let analytic_linf = if !leave_mode && !is_wave && !is_imu && temp.is_empty() && cfg.init_value.is_none() && cfg.outer_kind == BC_DIRICHLET && cfg.outer_value == 0.0 && cfg.nx == cfg.ny {
         let h = geom.h;
         let decay = libm::exp(-2.0 * pi * pi * cfg.alpha * t_end);
         let mut e = 0.0f64;
@@ -2983,72 +2149,7 @@ fn main() {
 
     // 報告
     let mut out = String::new();
-    if let Some(sc) = &shape_cfg {
-        writeln!(
-            out,
-            "dyne-sim2d: {}x{} nodes, grid {}x{} (h = {} m, origin ({}, {})), steps {}, shape grid actor, mu = {} m, delay L = {}, wasm memory {} pages",
-            px, py, cfg.nx, cfg.ny, geom.h, geom.x0, geom.y0, cfg.steps, sc.mu, sc.delay, mem_pages
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "scene: {} | sensors {} | zones {} fov {} deg max-range {} m noise {} m range-def {} carve {}",
-            cfg.scene.as_deref().unwrap_or(""),
-            sim.sensor_ids.len(),
-            cfg.zones,
-            cfg.fov_deg,
-            cfg.max_range,
-            cfg.noise_m,
-            if cfg.range_def == sdf2d::RANGE_DEF_PERPENDICULAR { "perpendicular" } else { "radial" },
-            cfg.carve
-        )
-        .unwrap();
-        if cfg.decay.is_some() || cfg.w_forget.is_some() || cfg.dis_tau.is_some() || cfg.dis_w.is_some() {
-            let show = |v: Option<f64>| v.map_or("default".to_string(), |x| x.to_string());
-            writeln!(
-                out,
-                "forget: w-max {} decay {} w-forget {} disagree {} disagree-w {}",
-                cfg.w_max,
-                show(cfg.decay),
-                show(cfg.w_forget),
-                show(cfg.dis_tau),
-                show(cfg.dis_w)
-            )
-            .unwrap();
-        }
-        if cfg.decay_in_view.is_some() {
-            writeln!(out, "decay-in-view: on (out-of-view decay {})", cfg.decay_out.map_or("none".to_string(), |x| x.to_string())).unwrap();
-        }
-        if let Some(n) = cfg.sweep_every {
-            writeln!(out, "sweep-every: {}", n).unwrap();
-        }
-        if let Some(scn) = &scene {
-            for m in &scn.movers {
-                let poses: Vec<String> = m
-                    .poses
-                    .iter()
-                    .map(|(st, p)| match p {
-                        Some(p) => format!("{}@({:.2},{:.2})-({:.2},{:.2})", st, p[0].0, p[0].1, p[2].0, p[2].1),
-                        None => format!("{}@off", st),
-                    })
-                    .collect();
-                writeln!(out, "mover {}: {}", m.name, poses.join(" -> ")).unwrap();
-            }
-        }
-        if !cfg.quiet {
-            if let Some(scn) = &scene {
-                for (si, se) in scn.sensors.iter().enumerate() {
-                    let node = node_sensors.iter().position(|v| v.contains(&si)).unwrap();
-                    writeln!(
-                        out,
-                        "sensor {}: at ({}, {}) yaw {} deg height {} m -> node {}",
-                        se.id, se.x, se.y, se.yaw.to_degrees().round(), se.height, node
-                    )
-                    .unwrap();
-                }
-            }
-        }
-    } else {
+    {
         let r = cfg.alpha * cfg.dt / (geom.h * geom.h);
         let outer = if cfg.outer_kind == BC_ZERO_GRAD {
             "zero_grad".to_string()
@@ -3103,36 +2204,15 @@ fn main() {
     if !cfg.pauses.is_empty() || !cfg.partitions.is_empty() {
         writeln!(out, "faults: pauses {:?} partitions {:?}", cfg.pauses, cfg.partitions).unwrap();
     }
-    let mut late_total = 0u64;
-    let mut overflow_total = 0u64;
-    let mut max_unit = 0usize;
     for (i, n) in sim.nodes.iter_mut().enumerate() {
         let dropped = n.actor.count(Some(n.actor.dropped));
         let rejected = n.actor.count(Some(n.actor.rejected));
         let missing = n.actor.count(Some(n.actor.missing));
-        let late = n.actor.count(n.actor.late);
-        let overflow = n.actor.count(n.actor.overflow);
-        late_total += late;
-        overflow_total += overflow;
-        max_unit = max_unit.max(n.stat_max_unit);
         if !cfg.quiet {
             let b = &n.block;
-            let extra = if is_shape {
-                let pend = n.actor.pending.map(|f| f.call(&mut n.actor.store, ()).unwrap()).unwrap_or(0);
-                format!(
-                    " sensors {:?} max-unit {} B late {} overflow {} pending {}",
-                    n.sensors.iter().map(|&si| sim.sensor_ids[si]).collect::<Vec<_>>(),
-                    n.stat_max_unit,
-                    late,
-                    overflow,
-                    pend
-                )
-            } else {
-                String::new()
-            };
             writeln!(
                 out,
-                "node {:>2}: [{}..{})x[{}..{}) ifaces {:?} sent {} ({} B) lost {} resend {} replay {} wait {:.1}ms dropped {} rejected {} missing {}{}",
+                "node {:>2}: [{}..{})x[{}..{}) ifaces {:?} sent {} ({} B) lost {} resend {} replay {} wait {:.1}ms dropped {} rejected {} missing {}",
                 i,
                 b.ix0,
                 b.ix0 + b.nx,
@@ -3147,8 +2227,7 @@ fn main() {
                 n.wait_us as f64 / 1000.0,
                 dropped,
                 rejected,
-                missing,
-                extra
+                missing
             )
             .unwrap();
         }
@@ -3191,43 +2270,7 @@ fn main() {
         .unwrap();
     }
     let mut pass = mismatch == 0;
-    if let (Some(sc), Some(shape)) = (&scene, &shape_cfg) {
-        let single_rays = if do_single {
-            format!("(single: late {} overflow {})", single_late, single_overflow)
-        } else {
-            "(single: not solved)".to_string()
-        };
-        writeln!(
-            out,
-            "rays: late {} overflow {} {} | max delivery unit {} B{}",
-            late_total,
-            overflow_total,
-            single_rays,
-            max_unit,
-            if max_unit > UDP_PAYLOAD_MAX { format!(" — WARNING: exceeds one UDP datagram ({} B)", UDP_PAYLOAD_MAX) } else { String::new() }
-        )
-        .unwrap();
-        if late_total + overflow_total + single_late + single_overflow > 0 {
-            pass = false;
-        }
-        // 採点は最後のステップの形に対して (動く箱の無い場面では場面そのもの)
-        let last = sc.at_step(cfg.steps.saturating_sub(1));
-        shape_report(&mut out, &last, &split_f, cfg.nx, cfg.ny, &geom, shape.mu);
-        let single_crc = if do_single {
-            format!("single phi {:08x} d {:08x} w {:08x}", field_crc(&single_f.phi), field_crc(&single_f.d), field_crc(&single_f.w))
-        } else {
-            "single not solved".to_string()
-        };
-        writeln!(
-            out,
-            "crc32: split phi {:08x} d {:08x} w {:08x} | {}",
-            field_crc(&split_f.phi),
-            field_crc(&split_f.d),
-            field_crc(&split_f.w),
-            single_crc
-        )
-        .unwrap();
-    } else {
+    {
         let single_crc = if do_single { format!("single {:08x}", field_crc(&single_f.phi)) } else { "single not solved".to_string() };
         writeln!(out, "crc32: split {:08x} {}", field_crc(&split_f.phi), single_crc).unwrap();
     }
@@ -3305,8 +2348,6 @@ fn main() {
         .unwrap();
     } else if mismatch == 0 && pass {
         writeln!(out, "PASS (bit-exact): {} points", total).unwrap();
-    } else if mismatch == 0 {
-        writeln!(out, "FAIL: bit-exact but rays were late or overflowed").unwrap();
     } else {
         writeln!(out, "FAIL: {} values differ, max |diff| = {:e}", mismatch, max_diff).unwrap();
     }
@@ -3315,22 +2356,7 @@ fn main() {
 
     if let Some(path) = &cfg.field_csv {
         let mut s = String::new();
-        if let Some(sc) = &scene {
-            let last = sc.at_step(cfg.steps.saturating_sub(1));
-            s.push_str("gx,gy,x,y,phi,d,w,truth\n");
-            for gy in 0..cfg.ny {
-                for gx in 0..cfg.nx {
-                    let k = gy * cfg.nx + gx;
-                    let (x, y) = (geom.x0 + gx as f64 * geom.h, geom.y0 + gy as f64 * geom.h);
-                    writeln!(
-                        s,
-                        "{},{},{},{},{:e},{:e},{},{:e}",
-                        gx, gy, x, y, split_f.phi[k], split_f.d[k], split_f.w[k], last.signed_distance(x, y)
-                    )
-                    .unwrap();
-                }
-            }
-        } else {
+        {
             s.push_str("gx,gy,x,y,u_split,u_single\n");
             for gy in 0..cfg.ny {
                 for gx in 0..cfg.nx {
@@ -3353,13 +2379,7 @@ fn main() {
     }
     if let Some(path) = &cfg.vti {
         let mut d = dyne_export::vti::ImageData::new_2d([cfg.nx, cfg.ny], [geom.x0, geom.y0], [geom.h, geom.h]);
-        if let Some(sc) = &scene {
-            let last = sc.at_step(cfg.steps.saturating_sub(1));
-            let truth: Vec<f64> = (0..cfg.nx * cfg.ny)
-                .map(|k| last.signed_distance(geom.x0 + (k % cfg.nx) as f64 * geom.h, geom.y0 + (k / cfg.nx) as f64 * geom.h))
-                .collect();
-            d.add("phi", split_f.phi.clone()).add("d", split_f.d.clone()).add("w", split_f.w.clone()).add("truth", truth);
-        } else {
+        {
             d.add("u", split_f.phi.clone());
         }
         if let Err(e) = d.write_vti(path) {

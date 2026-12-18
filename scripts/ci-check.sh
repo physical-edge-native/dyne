@@ -24,7 +24,8 @@
 #      the per-face schedule of a device that loses a neighbour and gets it back (issue #143), the
 #      cooperative-run log kept on the devices (records, JSON, batches; issue #167), and the C decoder
 #      of wire format v2: golden bytes and malformed input (issue #230)
-#   7. hardware-input replay: synthetic records (range frames, IMU samples) replay bit for bit;
+#   7. hardware-input replay: a synthetic IMU record replays bit for bit (the range-frame replay with the shape grid
+#      solver moved to biot with the digital twin, issue #331);
 #      a one-bit change in an input is detected (needs Python 3.8+, standard library only); the PC side of a device
 #      leaving and rejoining (scripts/rejoin_announcer.py --self-test, issue #143)
 #   8. 1D baseline: all outputs of the 12 regression scenarios match the stored hashes of the
@@ -63,24 +64,6 @@
 #      simulator run and FAIL when one value of it is changed by one unit in the last place.
 #  16. API documentation of the core crates (dyne-wire, dyne-core, dyne-native, dyne-export, dyne-split): cargo doc with
 #      warnings as errors, so broken links and undocumented public items fail (issue #7)
-#  17. OpenFOAM case with the walls of a room (crates/dyne-export; OpenFOAM itself is not run here): the
-#      shape grid solver builds the furnished room of crates/dyne-sim2d/scenes/room6.txt from simulated
-#      distance sensors (dyne-sim2d, 2x2 split), and dyne-foam writes a case without the cells inside walls
-#      and furniture (patch "walls"). The mesh check without OpenFOAM must pass with one region, and the
-#      cell count, wall face count and CRC-32 of T must be the pinned ones; the same shape read from the
-#      CSV file must give byte-identical mesh files. The small case of crates/dyne-export/tests/fixtures/
-#      foam-walls-4x3 (checked once with OpenFOAM's checkMesh) is compared byte for byte by the unit tests
-#      of step 1 (issue #91)
-#  18. initial temperature from point sensors (crates/dyne-export/src/sensors.rs, inverse-distance weighting;
-#      OpenFOAM not run here): five dummy readings (crates/dyne-export/tests/fixtures/sensors-room6.csv) give
-#      the initial T of the walled room of step 17, on the grid of the CSV shape and on the grid of the .vti
-#      file; both must give the pinned CRC-32 of T, and T must stay within the range of the readings
-#      (20.9 to 23.1) (issue #92)
-#  19. room tutorial, simulator part (scripts/tutorial_room.sh --sim-only, docs/en/tutorial-room.md): the shape of
-#      the dummy room on 32 simulated devices and the 2D heat model nudged to the 12 dummy thermometer readings
-#      (crates/dyne-sim2d/scenes/room6_temp.csv) must both print "PASS (bit-exact)" with the pinned CRC-32
-#      (shape phi fb9361d4 d ba49ba95 w fc4d6fa3, temperature b9bf5cb8), and the OpenFOAM case written from the
-#      temperature must carry the same CRC-32; OpenFOAM and Isaac Lab are not run (issue #96).
 #  20. IMU analysis on a low-rate record (scripts/imu_analyze_check.py): a deterministic synthetic record at
 #      12.5 Hz with per-device zero offsets, mounting yaw up to 10 degrees, dropped samples and an empty
 #      imu_fused.csv; scripts/imu_analyze.py must pick a 1 s epoch, reduce the static noise by about sqrt(4)
@@ -111,13 +94,6 @@
 #      (bench-c5/tools/bench_ref.py expect), with the committed assets and with the mlp-actor rebuilt from this tree,
 #      equal bench-c5/expected.txt, including networks of erg's policy shapes on the full mlp-actor, whose outputs
 #      also equal the Python reference bit for bit (bench_ref.py check-ref; issue #156).
-#  22. how the room twin grows (issue #157): the shape grid solver with panning distance sensors
-#      (crates/dyne-sim2d/scenes/room6_move_pan4h.txt, 2x2 split, 64 steps) with --growth-csv and --snapshot-every;
-#      the split solution must be bit-exact, the surfaces covered and the free points without a distance yet must be
-#      the pinned values at steps 20, 40 and 64 (195 / 507, 262 / 0, 299 / 0), the last row must equal the final
-#      report, and 8 snapshots must be written; their field columns are pinned. With device 3 failing at step 40 the
-#      snapshots come from the split run, labelled source=split, equal to the single-node ones up to step 40 (#425).
-#      scripts/twin_growth.py draws the figures when matplotlib is there (required when REQUIRE_NUMPY=1, CI).
 #  23. error bound when learned regions leave a residual (theory/guarantee/residual_bound.py, issue #159): on the
 #      idealised map of mixed classical and learned regions (r = 0.1, 0.3, 0.5; fixed-value and zero-gradient ends;
 #      nudging), ||Phi||_inf <= 1 and 200 steps with defects up to delta keep the error under initial error + n·delta,
@@ -137,16 +113,6 @@
 #      must be the pinned ones (3552 / 3204). Standard library only. Device side: the batches written by the host test of
 #      step 6 with the firmware's C code (node-esp32/main/dyne_perf_core.c) must be put back into one log by
 #      coop_perf.py --from-mqtt and give the latency the test used (median 5 ms, 3..7 ms).
-#  25. room shape as MJCF for MuJoCo (dyne-mjcf, crates/dyne-export/src/mjcf.rs, issue #193): from the shape of the
-#      room tutorial (step 19), the .vti file and the CSV file must give the same bytes with the pinned CRC-32 (MJCF
-#      158 geoms, crc32 3fbbe905; spawn JSON 10968 points, crc32 39f2dcfa); from the 2026-11-21 real room
-#      (docs/demo/siteA-openfoam/shape.csv) the files must equal docs/demo/siteA-mujoco/ byte for byte (line ends
-#      aside). If the mujoco package is installed, scripts/mjcf_room_check.py loads both rooms (geom count, static boxes
-#      on the floor, spawn points outside every box, a dropped ball rests on the floor); skipped with a note when it is
-#      missing, required when REQUIRE_MUJOCO=1 (CI).
-#  26. the boundary figure (scripts/boundary_figure.py, issue #195): the geometry of the tutorial room's regions,
-#      interfaces and boundary (counts and the boundary's length, with and without four regions) equals fixed values;
-#      the picture itself is not compared (needs numpy).
 #  27. IMU fusion run on the devices (scripts/imu_fusion_run.py selftest, issue #194): the 7-device chain's
 #      configurations on fixed values, and the documented hw_replay.py check command on a simulated record whose
 #      actor_setup has the firmware's form of those configurations (ALL PASS, no setup difference).
@@ -155,9 +121,6 @@
 #  29. central load against the number of devices (scripts/central_load.py, issue #246): for N = 4 and 16 devices
 #      of the 2D heat solver in dyne-sim2d, the per-device neighbour traffic and the PC's monitoring traffic of PENA's
 #      form, and the PC's traffic of the central form, equal pinned values (wall times are not checked).
-#  30. time until the hardware room shape is complete (scripts/room_shape_completion.py, issue #161): the 67 shape
-#      exports of the 2026-11-21 run are scored against the measured room; the complete export, its time from the start
-#      and the final coverage equal pinned values (needs numpy).
 #  31. host compile check of the bench firmware (bench-c5/main/bench.c, issue #156): the host C compiler with
 #      -fsyntax-only against the stub ESP-IDF and WAMR headers in scripts/fw-stubs/, with ESP-IDF's error flags
 #      (-Werror=all, unused code only warned), for the Kconfig defaults, AOT on, and the optional parts off. Catches
@@ -166,9 +129,6 @@
 #  32. layouts for the nodes' small wave2d actor (scripts/wave2d_cluster.py check-layout, issue #83): 2x2, 4x2 and 4x4
 #      fit; 1x1, 2x1 and 3x1 are refused with exit code 2 and a message naming the 48-point limit; the limits in the
 #      script equal SIDE_MAX and PAD_MAX of the small build in crates/wave2d-actor/src/lib.rs. Standard library only.
-#  33. Windows console encoding of scripts/isaaclab_go2_room.py (issue #120): with PYTHONIOENCODING=cp932, main()
-#      with --check-only must print "m²" without a UnicodeEncodeError (the USD check itself is replaced by a stub,
-#      because CI has no pxr). Standard library only.
 #  34. the first-flashing tool's tests (scripts/tests/test_first_flash.py, issues #1 and #84): synthetic boot logs
 #      and esptool outputs, including the internal-RAM check after the services start and the CSV with the added
 #      columns. Standard library only.
@@ -176,24 +136,15 @@
 #      energies, onset, and the tap-location fit (10 fixed taps on a 3 x 3 layout, located within the 0.05 m grid);
 #      the crate also builds for wasm32. The simulated floor that drives it (crates/dyne-native/tests/vibration_floor.rs:
 #      samples identical over 1, 4 and 9 patches, 10 taps located within 0.25 m) runs with the unit tests of step 1.
-#  36. angle errors of the simulated distance sensors (dyne-sim2d --yaw-error-sigma-deg, scripts/yaw_error_sweep.py --check,
-#      issue #153): on the measured 2026-11-21 room (seed 1, 300 steps) the error without angle errors equals pinned values,
-#      and a 3-degree sigma raises it; with the angle calibration (--calibrate-yaw, step 2 of the issue) the 3-degree case
-#      comes back to pinned values within 0.2 mm of the baseline's mean, with a residual angle error below 0.05 deg.
-#      The unit tests run in step 1.
-#  37. device placement planner (dyne-place, issue #200, step 1): on the measured 2026-11-21 room and the tutorial
-#      room the planned coverage for 2, 4 and 6 devices equals pinned lines, and the shape computation on the planned
-#      4-device scene of the measured room covers the pinned share of the surfaces (the planner's ray model against
-#      the simulator's own score). Step 36 is in pull request #273.
 #  38. the vibration solver (crates/vib-actor, issue #202): builds the WebAssembly file, then its tests compare every
 #      window's band energies, peak and onset with vib-core called directly, and the WebAssembly build with the
 #      native one, bit for bit (through wasmi). Nine devices on a 3 x 3 grid exchange through their mailboxes: three taps
 #      are each located by exactly one device within 0.25 m, equal to vib-core's fit, and nine WebAssembly devices
 #      give the same bits as nine native ones. The simulated floor of step 35 also drives the nine devices: its 10
 #      taps are each located within 0.25 m, and WebAssembly equals native. Steps 36 and 37 are in pull requests #273 and #275.
-#  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes its three
-#      figures from the 2026-11-21 records and the boundary geometry without error. Needs numpy and matplotlib
-#      (required when REQUIRE_NUMPY=1, CI). Steps 36-38 are in pull requests #273, #275 and #277.
+#  39. slide-size figures from published records (scripts/report_figures.py, issue #204): the script makes the IMU
+#      noise figure from the 2026-11-21 record and the error-bound figure without error (the room twin's figures moved
+#      to biot, issue #331). Needs numpy and matplotlib (required when REQUIRE_NUMPY=1, CI).
 #  44. one device's share of a split plan on the devices' solver interface (crates/split-actor, issue #340): the
 #      .wasm builds; on several simulated devices configured from dyne-split plans (rectangles, greedy regions, at
 #      most 4 neighbouring devices each) with messages routed by link id, shuffled, stale and duplicated, the heat
@@ -208,11 +159,6 @@
 #      (split-actor.wasm over a lossy network) before writing them, and refuses a plan for another build (exit 3).
 #      dyne-split-plan --split multilevel:9 (issue #453) keeps all 9 boards within node-esp32's 4 neighbours, checked on
 #      simulated boards.
-#  40. export of the digital twin for biot (scripts/biot-export.sh, issue #331): the moved directories keep their
-#      history (git subtree split) and every moved directory and file equals dyne's at HEAD; then the export, with
-#      the workspace, CI and README of scripts/biot-skeleton/, builds and passes biot's own check (Dyne's crates
-#      taken from this checkout instead of the git pin). Needs the full history
-#      (skipped in a shallow clone; required when REQUIRE_HISTORY=1, as in CI).
 #  41. PPS recorder (pps-recorder/, issue #291), the parts that need no hardware: the host test of its core (32 to
 #      64-bit unwrapping, the offset between the two capture timers, ticks to ns), a host syntax check of its
 #      firmware with stub headers, and scripts/pps_analyze.py --selftest (logic-analyzer VCD and CSV, one recorder,
@@ -243,12 +189,6 @@
 #  47. the bit-exact conditions document (docs/2026-12-12-bit-exact-conditions.md, issue #365): every row of its
 #      tables names what backs it, and every CI step a row cites exists in this script
 #      (scripts/tests/check_bit_exact_doc.py).
-#  48. distance sensors that move per step (movesensor in a scene, issue #369, for phot): the shape solver fed by sensors
-#      carried across the devices' borders (crates/dyne-sim2d/scenes/room6_movesensor.txt) equals the single-device run
-#      bit for bit, on 2x2 and on 3x2 with loss and latency, and its shape score is like a static scene's (mean error
-#      below 0.02 m: free cells left by a moving sensor are not surfaces, issue #370). A device leaving (--leave) or
-#      failing (--fail) with the shape solver, with static and moving sensors, equals the same blocks run in lockstep
-#      with the same schedule (issue #373). Part of the twin, so biot's own check runs it too.
 #  49. instruction count per node and step (dyne-sim2d --perf-log, "fuel", issue #375): wasmi fuel of each dyne_step;
 #      two runs give the same per-step counts, other loss and latency give the same counts, and the totals are pinned
 #      (the same on Linux, macOS and Windows for one compiled .wasm; the solvers are built by the pinned rustc
@@ -294,6 +234,10 @@
 #      median step, slow steps and resends of each shape on one shared radio channel (issue #435, placeholder figures),
 #      and the step skew between boards and the age of the values they use (issue #461).
 #      The boards_sim tests of step 57 check the channel model itself.
+#  59. heat solver nudged toward point readings (--temp-sensors, issue #96, kept in dyne after the room tutorial moved
+#      to biot, issue #331): five readings on the plain 33x33 grid, a 3x2 split with loss and latency, nudged every
+#      5 steps, equals the single-device run bit for bit with the pinned CRC-32 43d29ef2 (A4 and A6 of
+#      docs/2026-12-12-bit-exact-conditions.md).
 #  60. a network too big for one small device, split across smaller ones (issue #469): the example split_ladder prints
 #      exactly crates/dyne-split/examples/split_ladder.txt: two networks (48-48-48-16 and erg's 67-48-48-8) on four
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
@@ -482,9 +426,9 @@ else
 fi
 
 echo "== [7] hardware-input replay on synthetic records (issue #2) =="
-# A recorded run (range frames + node hashes, same format the firmware publishes over MQTT) must replay
-# bit for bit even with a different seed and network loss; flipping one bit of one input must fail.
-# Same for the IMU fusion actor with a synthetic IMU record.
+# A recorded run of the IMU fusion actor (IMU samples + node hashes, same format the firmware publishes over MQTT)
+# must replay bit for bit even with a different seed and network loss; flipping one bit of one input must fail.
+# The same check with range frames and the shape grid solver runs in biot (issue #331).
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
   for c in .venv/Scripts/python.exe .venv/bin/python python3 python; do
@@ -492,9 +436,7 @@ if [ -z "$PY" ]; then
   done
 fi
 if [ -z "$PY" ]; then echo "no Python 3.8+ found (set PYTHON=...): FAIL"; fail=1; else
-  (cd crates/sdf2d-grid-actor && cargo build --release --target wasm32-unknown-unknown)
   (cd crates/imu-fusion-actor && cargo build --release --target wasm32-unknown-unknown)
-  WS="crates/sdf2d-grid-actor/target/wasm32-unknown-unknown/release/sdf2d_grid_actor.wasm"
   WI="crates/imu-fusion-actor/target/wasm32-unknown-unknown/release/imu_fusion_actor.wasm"
   RT="target/ci-replay"
   rm -rf "$RT"; mkdir -p "$RT"
@@ -505,11 +447,6 @@ if [ -z "$PY" ]; then echo "no Python 3.8+ found (set PYTHON=...): FAIL"; fail=1
     if [ "$got" -eq "$want" ] && grep -qE "$pat" "$RT/$name.log"; then printf '%-16s OK (exit %s)\n' "$name" "$got"
     else printf '%-16s FAIL (exit %s, expected %s and /%s/; see %s)\n' "$name" "$got" "$want" "$pat" "$RT/$name.log"; fail=1; fi
   }
-  SHAPE=(--scene crates/dyne-sim2d/scenes/empty.txt --px 2 --py 2 --steps 120 --quiet)
-  expect_code "range-record" 0 "^PASS \(bit-exact\)" "$SIM2" --wasm "$WS" "${SHAPE[@]}" --loss 0.1 --replay-record "$RT/range.jsonl" --replay-hash-every 10
-  expect_code "range-replay" 0 "^ALL PASS" "$PY" scripts/hw_replay.py check "$RT/range.jsonl" --wasm "$WS" --sim "$SIM2" --out "$RT/r1" -- "${SHAPE[@]}" --seed 7 --loss 0.2 --lat-ms 5
-  "$PY" scripts/hw_replay.py corrupt "$RT/range.jsonl" "$RT/range_bad.jsonl" --node 1 --kind range --step 30 > /dev/null
-  expect_code "range-1bit" 1 "^FAIL[[:space:]]*$" "$PY" scripts/hw_replay.py check "$RT/range_bad.jsonl" --wasm "$WS" --sim "$SIM2" --out "$RT/r2" -- "${SHAPE[@]}"
   IMU=(--px 2 --py 2 --nx 6 --ny 6 --dt 0.02 --steps 120 --quiet)
   "$PY" scripts/hw_replay.py synth-imu "$RT/imu_synth.jsonl" --nodes 4 --steps 120 --dt 0.02 > /dev/null
   "$PY" scripts/hw_replay.py convert "$RT/imu_synth.jsonl" --out "$RT/imu_synth.txt" --steps 120 > /dev/null
@@ -743,67 +680,6 @@ else
   echo "dyne-split       FAIL (no_std build for wasm32)"; fail=1
 fi
 
-echo "== [17] OpenFOAM case with the walls of a simulated room (OpenFOAM not run) (issue #91) =="
-(cd crates/sdf2d-grid-actor && cargo build --release --target wasm32-unknown-unknown)
-WS="crates/sdf2d-grid-actor/target/wasm32-unknown-unknown/release/sdf2d_grid_actor.wasm"
-RD="target/ci-foam-room"
-rm -rf "$RD"; mkdir -p "$RD"
-ROOM_CELLS=2711; ROOM_WALL_FACES=387; ROOM_T_CRC=1e8f4034
-out=$("$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6.txt --px 2 --py 2 --steps 120 --quiet \
-      --vti "$RD/room6.vti" --field-csv "$RD/room6.csv") || true
-if ! printf '%s\n' "$out" | grep -q "PASS (bit-exact)"; then
-  echo "$out"; echo "foam room walls  FAIL (dyne-sim2d run)"; fail=1
-elif ! "$FOAM" case --vti "$RD/room6.vti" --array truth --shape "$RD/room6.vti" --out "$RD/vti" > "$RD/vti.log" 2>&1 \
-     || ! "$FOAM" case --vti "$RD/room6.vti" --array truth --shape "$RD/room6.csv" --out "$RD/csv" > "$RD/csv.log" 2>&1; then
-  cat "$RD/vti.log" "$RD/csv.log"; echo "foam room walls  FAIL (export)"; fail=1
-elif info=$("$FOAM" info "$RD/vti" 2>&1) \
-     && printf '%s\n' "$info" | grep -q "^T: $ROOM_CELLS values, crc32 $ROOM_T_CRC\$" \
-     && printf '%s\n' "$info" | grep -q "^mesh (constant/polyMesh): $ROOM_CELLS cells, .* 1 region(s); .*walls $ROOM_WALL_FACES," \
-     && (for f in points faces owner neighbour boundary; do cmp -s "$RD/vti/constant/polyMesh/$f" "$RD/csv/constant/polyMesh/$f" || exit 1; done); then
-  echo "foam room walls  OK ($ROOM_CELLS cells, $ROOM_WALL_FACES wall faces, T crc32 $ROOM_T_CRC; CSV shape gives the same mesh)"
-else
-  echo "${info:-}"; echo "foam room walls  FAIL (expected $ROOM_CELLS cells, $ROOM_WALL_FACES wall faces, T crc32 $ROOM_T_CRC, same mesh from CSV)"; fail=1
-fi
-
-echo "== [18] initial temperature from point sensors in the walled room (OpenFOAM not run) (issue #92) =="
-SENS="crates/dyne-export/tests/fixtures/sensors-room6.csv"
-SENS_T_CRC=15d3b993
-if [ ! -f "$RD/room6.csv" ]; then
-  echo "foam sensors     FAIL (no shape from step 17)"; fail=1
-elif out=$("$FOAM" case --sensors "$SENS" --shape "$RD/room6.csv" --out "$RD/sensors" 2>&1) \
-     && printf '%s\n' "$out" | grep -q "^$RD/sensors: 2D case, 73x55x1 cells, T from 5 readings of $SENS (crc32 $SENS_T_CRC)\$" \
-     && printf '%s\n' "$out" | grep -q "^initial T (inverse-distance weighting): $ROOM_CELLS cells, min 20.9, max 23.1\$" \
-     && ! printf '%s\n' "$out" | grep -q "WARNING" \
-     && out2=$("$FOAM" case --sensors "$SENS" --vti "$RD/room6.vti" --shape "$RD/room6.vti" --out "$RD/sensors-vti" 2>&1) \
-     && printf '%s\n' "$out2" | grep -q "(crc32 $SENS_T_CRC)\$" \
-     && info2=$("$FOAM" info "$RD/sensors" 2>&1) \
-     && printf '%s\n' "$info2" | grep -q "^T: $ROOM_CELLS values, crc32 $SENS_T_CRC\$"; then
-  echo "foam sensors     OK (5 readings, $ROOM_CELLS cells, T in [20.9, 23.1], crc32 $SENS_T_CRC on both grids)"
-else
-  echo "$out"; echo "${out2:-}"; echo "foam sensors     FAIL (expected T crc32 $SENS_T_CRC, range 20.9 to 23.1)"; fail=1
-fi
-
-echo "== [19] room tutorial, simulator part: shape and nudged temperature, pinned bits (issue #96) =="
-TL="target/ci-tutorial-room"
-rm -rf "$TL"; mkdir -p "$TL"
-if bash scripts/tutorial_room.sh --sim-only --out "$TL/out" > "$TL/run.log" 2>&1; then
-  tut_ok=1
-  for pat in "^crc32: split phi fb9361d4 d ba49ba95 w fc4d6fa3 \| single phi fb9361d4 d ba49ba95 w fc4d6fa3$" \
-             "^crc32: split b9bf5cb8 single b9bf5cb8$" \
-             "^PASS \(bit-exact\): 15805 points$" \
-             "^PASS \(bit-exact\): 1036 points$" \
-             "^T: 1036 values, crc32 b9bf5cb8$"; do
-    grep -qE "$pat" "$TL/run.log" || { echo "tutorial-room    missing /$pat/"; tut_ok=0; }
-  done
-  if [ "$tut_ok" -eq 1 ]; then
-    echo "tutorial-room    OK (shape phi fb9361d4, temperature b9bf5cb8, OpenFOAM case T b9bf5cb8)"
-  else
-    echo "tutorial-room    FAIL (see $TL/run.log)"; fail=1
-  fi
-else
-  tail -n 20 "$TL/run.log"; echo "tutorial-room    FAIL (run)"; fail=1
-fi
-
 echo "== [20] IMU analysis on a low-rate synthetic record (issue #121) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
   if "$PY" scripts/imu_analyze_check.py target/ci-imu-analyze > target/ci-imu-analyze.log 2>&1; then
@@ -875,59 +751,6 @@ else
   echo "bench-expected   SKIP (numpy or wasmtime not installed)"
 fi
 
-echo "== [22] how the room twin grows: coverage per step and snapshots (issue #157) =="
-GD=target/ci-twin-growth
-rm -rf "$GD"; mkdir -p "$GD"
-out=$("$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_move_pan4h.txt --px 2 --py 2 --steps 64 --quiet \
-      --growth-csv "$GD/growth.csv" --snapshot-every 8 --snapshot-dir "$GD/snaps") || true
-# columns: steps_done, coverage_pct, covered, ..., no_distance_yet (10th)
-got=$(awk -F, '$1==20||$1==40||$1==64 {printf "%s:%s/%s ", $1, $3, $10}' "$GD/growth.csv" 2>/dev/null || true)
-want="20:195/515 40:262/0 64:299/0 "
-last=$(tail -n 1 "$GD/growth.csv" 2>/dev/null | awk -F, '{printf "coverage %.1f%% (%s / %s", $2, $3, $4}')
-nsnap=$(ls "$GD/snaps"/shape_step*.csv 2>/dev/null | wc -l | tr -d ' ')
-if ! printf '%s\n' "$out" | grep -q "PASS (bit-exact)"; then
-  echo "$out"; echo "twin-growth      FAIL (split run)"; fail=1
-elif [ "$got" != "$want" ]; then
-  echo "twin-growth      FAIL (covered/no-distance at steps 20,40,64: got '$got', want '$want')"; fail=1
-elif ! printf '%s\n' "$out" | grep -qF "shape: $last"; then
-  echo "twin-growth      FAIL (last growth row '$last' differs from the final report)"; fail=1
-elif [ "$nsnap" != "8" ]; then
-  echo "twin-growth      FAIL ($nsnap snapshots, want 8)"; fail=1
-else
-  echo "twin-growth      PASS (covered/no-distance $got; $nsnap snapshots)"
-fi
-# issue #425: the snapshots without --leave/--fail are the single-node field, pinned (grid, position, phi, d, w; the
-# truth column comes from the scene's geometry); with --fail they come from the split run, labelled `source` = split,
-# and equal the single-node snapshots bit for bit up to the failure step (device 3 fails at step 40)
-snap_sum=$(cat "$GD/snaps"/shape_step*.csv 2>/dev/null | tr -d '\r' | cut -d, -f1-7 | cksum | tr -d '\n')
-"$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_move_pan4h.txt --px 2 --py 2 --steps 64 --quiet \
-  --fail 3@40 --snapshot-every 8 --snapshot-dir "$GD/snaps-fail" > "$GD/fail.txt" 2>&1 || true
-snap_ok=1
-for st in 00008 00016 00024 00032 00040; do
-  cut -d, -f1-8 "$GD/snaps-fail/shape_step$st.csv" 2>/dev/null | tr -d '\r' | cmp -s - <(tr -d '\r' < "$GD/snaps/shape_step$st.csv") || snap_ok=0
-done
-nfail=$(ls "$GD/snaps-fail"/shape_step*.csv 2>/dev/null | wc -l | tr -d ' ')
-labels=$(cat "$GD/snaps-fail"/shape_step*.csv 2>/dev/null | tr -d '\r' | awk -F, 'NR>0 {print $NF}' | sort -u | tr '\n' ' ')
-if [ "$snap_sum" != "3924324136 1927500" ]; then
-  echo "twin-snapshots   FAIL (single-node snapshots changed: cksum '$snap_sum'; issue #425)"; fail=1
-elif ! grep -q "PASS (bit-exact)" "$GD/fail.txt" || [ "$nfail" != "8" ] || [ "$labels" != "source split " ] || [ "$snap_ok" != 1 ]; then
-  cat "$GD/fail.txt"; echo "twin-snapshots   FAIL (with --fail: $nfail snapshots, labels '$labels', equal before the failure: $snap_ok)"; fail=1
-else
-  echo "twin-snapshots   PASS (single-node snapshots unchanged; with --fail 8 split snapshots, labelled, bit-exact with the single-node ones up to the failure)"
-fi
-if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
-  if ! "$PY" scripts/twin_growth.py --growth "$GD/growth.csv" --snapshots "$GD/snaps" --out "$GD/fig" > "$GD/fig.log" 2>&1 \
-     || [ ! -s "$GD/fig/growth.png" ] || [ ! -s "$GD/fig/snapshots.png" ]; then
-    cat "$GD/fig.log"; echo "twin-growth-fig  FAIL"; fail=1
-  else
-    echo "twin-growth-fig  PASS ($(head -n 1 "$GD/fig.log"))"
-  fi
-elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
-  echo "twin-growth-fig  FAIL (numpy and matplotlib are required here)"; fail=1
-else
-  echo "twin-growth-fig  SKIP (numpy or matplotlib not installed)"
-fi
-
 echo "== [23] error bound with residuals of the learned solver (issue #159) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown)
@@ -983,53 +806,6 @@ else
   cat target/ci-perf-mqtt.log 2>/dev/null; echo "coop-perf-mqtt   FAIL"; fail=1
 fi
 
-echo "== [25] room shape as MJCF for MuJoCo, tutorial room and 2026-11-21 real room (issue #193) =="
-MJ="target/release/dyne-mjcf${EXE}"
-MD="target/ci-mjcf"
-rm -rf "$MD"; mkdir -p "$MD"
-MJ_TUT_XML=3fbbe905; MJ_TUT_SPAWN=39f2dcfa; MJ_TUT_GEOMS=158; MJ_REAL_GEOMS=56
-mj_ok=1
-if [ ! -f "$TL/out/shape.vti" ] || [ ! -f "$TL/out/shape.csv" ]; then
-  echo "mjcf room        FAIL (no tutorial shape from step 19)"; mj_ok=0
-elif ! "$MJ" --shape "$TL/out/shape.vti" --out "$MD/tut_vti.xml" > "$MD/tut_vti.log" 2>&1 \
-     || ! "$MJ" --shape "$TL/out/shape.csv" --out "$MD/tut_csv.xml" > "$MD/tut_csv.log" 2>&1 \
-     || ! "$MJ" --shape docs/demo/siteA-openfoam/shape.csv --out "$MD/real.xml" > "$MD/real.log" 2>&1; then
-  cat "$MD"/*.log; echo "mjcf room        FAIL (export)"; mj_ok=0
-elif ! grep -q "tut_vti.xml: $MJ_TUT_GEOMS geoms .* crc32 $MJ_TUT_XML\$" "$MD/tut_vti.log" \
-     || ! grep -q "tut_vti_spawn.json: 10968 spawn points .* crc32 $MJ_TUT_SPAWN\$" "$MD/tut_vti.log" \
-     || ! cmp -s "$MD/tut_vti.xml" "$MD/tut_csv.xml" || ! cmp -s "$MD/tut_vti_spawn.json" "$MD/tut_csv_spawn.json"; then
-  cat "$MD/tut_vti.log"; echo "mjcf room        FAIL (expected $MJ_TUT_GEOMS geoms, crc32 $MJ_TUT_XML / $MJ_TUT_SPAWN, same files from .vti and CSV)"; mj_ok=0
-elif ! diff -q <(tr -d '\r' < docs/demo/siteA-mujoco/room.xml) "$MD/real.xml" > /dev/null \
-     || ! diff -q <(tr -d '\r' < docs/demo/siteA-mujoco/room_spawn.json) "$MD/real_spawn.json" > /dev/null; then
-  cat "$MD/real.log"; echo "mjcf room        FAIL (real room differs from docs/demo/siteA-mujoco/)"; mj_ok=0
-else
-  echo "mjcf room        OK (tutorial: $MJ_TUT_GEOMS geoms, crc32 $MJ_TUT_XML, spawn $MJ_TUT_SPAWN, same from .vti and CSV; real room equals docs/demo/siteA-mujoco/)"
-fi
-[ "$mj_ok" -eq 1 ] || fail=1
-if [ "$mj_ok" -eq 1 ] && [ -n "$PY" ] && "$PY" -c "import mujoco, numpy" > /dev/null 2>&1; then
-  if "$PY" scripts/mjcf_room_check.py "$MD/tut_vti.xml" "$MD/tut_vti_spawn.json" --geoms "$MJ_TUT_GEOMS" \
-     && "$PY" scripts/mjcf_room_check.py "$MD/real.xml" "$MD/real_spawn.json" --geoms "$MJ_REAL_GEOMS"; then
-    :
-  else
-    echo "mjcf-mujoco      FAIL"; fail=1
-  fi
-elif [ "$mj_ok" -eq 1 ] && [ "${REQUIRE_MUJOCO:-0}" = "1" ]; then
-  echo "mjcf-mujoco      FAIL (the mujoco package is required here: pip install mujoco)"; fail=1
-elif [ "$mj_ok" -eq 1 ]; then
-  echo "mjcf-mujoco      SKIP (the mujoco Python package is not installed; pip install mujoco to load the rooms in MuJoCo)"
-fi
-
-echo "== [26] the boundary figure: regions, interfaces and boundary of the tutorial room (issue #195) =="
-if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
-  if ! "$PY" scripts/boundary_figure.py --check; then
-    echo "boundary-figure  FAIL"; fail=1
-  fi
-elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
-  echo "boundary-figure  FAIL (needs: pip install numpy)"; fail=1
-else
-  echo "boundary-figure  SKIP (numpy not installed)"
-fi
-
 echo "== [27] IMU fusion run on the devices: configurations and the replay check command (issue #194) =="
 WI="crates/imu-fusion-actor/target/wasm32-unknown-unknown/release/imu_fusion_actor.wasm"
 if [ -n "$PY" ] && [ -f "$WI" ]; then
@@ -1064,19 +840,6 @@ if [ -n "$PY" ] && [ -f "$HEAT2D" ]; then
   fi
 else
   echo "central-load     SKIP (no Python, or the heat2d actor was not built)"
-fi
-
-echo "== [30] time until the hardware room shape is complete, 2026-11-21 shape exports (issue #161) =="
-if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
-  if ! "$PY" scripts/room_shape_completion.py --check --quiet > target/ci-room-complete.log 2>&1; then
-    cat target/ci-room-complete.log; echo "room-complete    FAIL"; fail=1
-  else
-    echo "room-complete    PASS (67 exports, complete export and time pinned)"
-  fi
-elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
-  echo "room-complete    FAIL (needs: pip install numpy)"; fail=1
-else
-  echo "room-complete    SKIP (numpy not installed)"
 fi
 
 echo "== [31] host compile check of the bench firmware with stub headers (issue #156) =="
@@ -1141,24 +904,6 @@ else
   echo "wave2d-layout    SKIP (no Python)"
 fi
 
-echo "== [33] scripts/isaaclab_go2_room.py prints on a cp932 console (issue #120) =="
-if [ -n "$PY" ]; then
-  if PYTHONIOENCODING=cp932 "$PY" - > target/ci-go2-console.log 2>&1 <<'PYEOF'
-import sys
-sys.path.insert(0, "scripts")
-import isaaclab_go2_room as m
-m.check = lambda args: print("[dyne] stub check: 1.00 m\u00b2, \u00b10.05 m") or True
-sys.exit(m.main(["--usd", "unused.usda", "--check-only"]))
-PYEOF
-  then
-    echo "go2-console      PASS (cp932 console, --check-only)"
-  else
-    cat target/ci-go2-console.log; echo "go2-console      FAIL"; fail=1
-  fi
-else
-  echo "go2-console      SKIP (no Python)"
-fi
-
 echo "== [34] first-flashing tool: synthetic boot logs, internal RAM after the services start (issue #84) =="
 if [ -n "$PY" ]; then
   if "$PY" -m unittest scripts/tests/test_first_flash.py > target/ci-first-flash.log 2>&1; then
@@ -1178,43 +923,6 @@ else
   cat target/ci-vib-core.log; echo "vib-core         FAIL"; fail=1
 fi
 
-echo "== [36] room shape with angle errors of the distance sensors (issue #153) =="
-if [ -n "$PY" ]; then
-  if "$PY" scripts/yaw_error_sweep.py --check > target/ci-yaw-error.log 2>&1; then
-    echo "yaw-error        PASS ($(head -n 1 target/ci-yaw-error.log))"
-  else
-    cat target/ci-yaw-error.log; echo "yaw-error        FAIL"; fail=1
-  fi
-else
-  echo "yaw-error        SKIP (no Python)"
-fi
-
-echo "== [37] device placement planner (issue #200) =="
-PLACE="target/release/dyne-place$EXE"
-PD="target/ci-place"; rm -rf "$PD"; mkdir -p "$PD"
-place_ok=1
-p1=$("$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') \
-  || place_ok=0
-p2=$("$PLACE" --scene crates/dyne-sim2d/scenes/room6.txt --devices 2,4,6 | grep -E '^place: [0-9]+ devices') || place_ok=0
-want1='place: 2 devices, coverage 99.3% (135 / 136), seen twice 28.7%, reachable 100.0% (136 / 136)
-place: 4 devices, coverage 100.0% (136 / 136), seen twice 99.3%, reachable 100.0% (136 / 136)
-place: 6 devices, coverage 100.0% (136 / 136), seen twice 100.0%, reachable 100.0% (136 / 136)'
-want2='place: 2 devices, coverage 52.4% (129 / 246), seen twice 0.0%, reachable 58.5% (144 / 246)
-place: 4 devices, coverage 58.5% (144 / 246), seen twice 45.1%, reachable 58.5% (144 / 246)
-place: 6 devices, coverage 58.5% (144 / 246), seen twice 57.7%, reachable 58.5% (144 / 246)'
-[ "$p1" = "$want1" ] || { echo "$p1"; place_ok=0; }
-[ "$p2" = "$want2" ] || { echo "$p2"; place_ok=0; }
-# the shape run on the 4-device plan (--out-scene writes the plan of the largest N given)
-"$PLACE" --scene measured/2026-11-21-siteA-shape/scene/room1120_meas.txt --devices 4 --out-scene "$PD/room1120_4.txt" > /dev/null || place_ok=0
-cov=$("$SIM2" --wasm "$WS" --scene "$PD/room1120_4.txt" --px 1 --py 1 --h 0.1 --steps 300 --seed 1 --quiet \
-      | grep -E '^shape: coverage') || place_ok=0
-[ "$cov" = "shape: coverage 98.5% (134 / 136 surface samples at h)" ] || { echo "$cov"; place_ok=0; }
-if [ "$place_ok" -eq 1 ]; then
-  echo "place            PASS (planned 2/4/6 devices on two rooms; 4-device plan covers 98.5% in the shape run)"
-else
-  echo "place            FAIL"; fail=1
-fi
-
 echo "== [38] vibration solver: own windows, exchange and fit (crates/vib-actor, issue #202) =="
 if (cd crates/vib-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-vib-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-vib-actor.log 2>&1); then
@@ -1231,9 +939,7 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, matplotlib" > /dev/null 2>&1; then
   (cd crates/heat1d-pinn-actor && cargo build --release --target wasm32-unknown-unknown) > /dev/null 2>&1
   if "$PY" scripts/report_figures.py --out target/ci-report --sim "$SIM1" --wasm "$WPF" --fd-wasm "$W1" \
        > target/ci-report.log 2>&1 \
-     && [ -s target/ci-report/room-completion-2026-11-21.png ] && [ -s target/ci-report/imu-noise-2026-11-21.png ] \
-     && [ -s target/ci-report/boundary.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ] \
-     && [ -s target/ci-report/twin-growth-2026-11-21.png ]; then
+     && [ -s target/ci-report/imu-noise-2026-11-21.png ] && [ -s target/ci-report/error-bound-mixed-chain.png ]; then
     echo "report-figures   PASS ($(tail -n 1 target/ci-report.log))"
   else
     cat target/ci-report.log; echo "report-figures   FAIL"; fail=1
@@ -1242,35 +948,6 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "report-figures   FAIL (numpy and matplotlib are required here: pip install numpy matplotlib)"; fail=1
 else
   echo "report-figures   SKIP (numpy or matplotlib not installed)"
-fi
-
-echo "== [40] export of the digital twin for biot, with history (scripts/biot-export.sh, issue #331) =="
-# (git subtree is a script in git's exec path; `git subtree --help` fails where no man page is installed, e.g. macOS)
-if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "false" ] && [ -e "$(git --exec-path)/git-subtree" ]; then
-  rm -rf target/ci-biot-export
-  if bash scripts/biot-export.sh target/ci-biot-export HEAD > target/ci-biot-export.log 2>&1; then
-    echo "biot-export      PASS ($(tail -1 target/ci-biot-export.log | grep -o '[0-9]* commits'); moved paths equal dyne's)"
-    # biot builds and passes its own check (scripts/ci-check.sh in the export), with Dyne's crates taken from this
-    # checkout instead of the git pin (the pinned commit of a pull request is not fetchable)
-    B=target/ci-biot-export; DR=$(pwd -W 2>/dev/null || pwd)
-    for dep in dyne-core dyne-wire dyne-split; do
-      for f in "$B/Cargo.toml" "$B/crates/sdf2d-grid-actor/Cargo.toml"; do
-        sed -i.bak -E "s#^$dep = \{ git = \"https://github.com/physical-edge-native/dyne\", rev = \"[0-9a-f]+\"#$dep = { path = \"$DR/crates/$dep\"#" "$f"
-        rm -f "$f.bak"
-      done
-    done
-    if (cd "$B" && DYNE_SRC="$DR" bash scripts/ci-check.sh) > target/ci-biot-check.log 2>&1; then
-      echo "biot-check       PASS ($(grep -E '^foam room walls' target/ci-biot-check.log | cut -c18-))"
-    else
-      tail -40 target/ci-biot-check.log; echo "biot-check       FAIL (biot's own check on the export)"; fail=1
-    fi
-  else
-    cat target/ci-biot-export.log; echo "biot-export      FAIL"; fail=1
-  fi
-elif [ "${REQUIRE_HISTORY:-0}" = "1" ]; then
-  echo "biot-export      FAIL (needs the full history and git subtree)"; fail=1
-else
-  echo "biot-export      SKIP (shallow clone or no git subtree)"
 fi
 
 echo "== [41] PPS recorder: core host test, firmware syntax check, pps_analyze self-test (issues #154, #291) =="
@@ -1479,24 +1156,6 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "bit-exact-doc    SKIP (no Python)"
-fi
-
-echo "== [48] distance sensors that move per step, split = single (issue #369) =="
-WS="crates/sdf2d-grid-actor/target/wasm32-unknown-unknown/release/sdf2d_grid_actor.wasm"
-expect_pass "movesensor-2x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet
-expect_pass "movesensor-3x2" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 3 --py 2 --steps 120 --loss 0.15 --lat-ms 5 --seed 4 --quiet
-# issue #373: a device leaving or failing with the shape solver, with static and with moving sensors, equals the same
-# blocks run in lockstep with the same schedule (frames and sensor poses fed by owner in both)
-expect_pass "shape-leave"      "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6.txt --px 3 --py 2 --steps 120 --leave 4@40 --loss 0.1 --lat-ms 3 --seed 2 --quiet
-expect_pass "movesensor-leave" "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --leave 1@50 --quiet
-expect_pass "movesensor-fail"  "$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --fail 3@60 --quiet
-# issue #370: free cells left by a moving sensor are not counted as surface; the score is like the static scene's
-MEAN=$("$SIM2" --wasm "$WS" --scene crates/dyne-sim2d/scenes/room6_movesensor.txt --px 2 --py 2 --steps 120 --quiet \
-       | sed -n 's/^shape: surface points [0-9]* | |phi-truth| mean \([0-9.]*\) m.*/\1/p')
-if [ -n "$MEAN" ] && awk -v m="$MEAN" 'BEGIN { exit !(m < 0.02) }'; then
-  echo "movesensor-score PASS (mean |phi-truth| $MEAN m < 0.02 m)"
-else
-  echo "movesensor-score FAIL (mean |phi-truth| '$MEAN' m, want < 0.02 m; issue #370)"; fail=1
 fi
 
 echo "== [49] instruction count per node and step: wasmi fuel in the perf log (issue #375) =="
@@ -1727,6 +1386,18 @@ elif (cd crates/split-actor && "${FUEL_CARGO[@]}" build -q --release --target wa
   echo "predict-steps    PASS (rustc $FUEL_TOOLCHAIN; instructions per step by board and the predicted step time equal $PB)"
 else
   printf '%s\n' "${PB_GOT:-}"; echo "predict-steps    FAIL (want the output in $PB; issue #419)"; fail=1
+fi
+
+echo "== [59] heat solver nudged toward point readings, split = single, pinned bits (issue #96) =="
+ND=target/ci-nudge; rm -rf "$ND"; mkdir -p "$ND"
+printf 'id,x,y,T\nt1,0.25,0.25,21.5\nt2,0.75,0.25,23.0\nt3,0.5,0.5,22.0\nt4,0.25,0.75,20.5\nt5,0.75,0.75,24.0\n' > "$ND/readings.csv"
+ND_GOT=$("$SIM2" --wasm "$W2" --px 3 --py 2 --nx 33 --ny 33 --dt 1e-4 --steps 400 --init-value 20 --outer-bc 'dirichlet(20)' \
+         --temp-sensors "$ND/readings.csv" --nudge-gamma 0.5 --obs-period 5 --loss 0.1 --lat-ms 3 --quiet 2>&1 | tr -d '\r' || true)
+if printf '%s\n' "$ND_GOT" | grep -q '^crc32: split 43d29ef2 single 43d29ef2$' \
+   && printf '%s\n' "$ND_GOT" | grep -q '^PASS (bit-exact): 1089 points$'; then
+  echo "nudge-readings   PASS (bit-exact): 5 readings, 3x2 split with loss, crc32 43d29ef2"
+else
+  printf '%s\n' "$ND_GOT"; echo "nudge-readings   FAIL (issue #96)"; fail=1
 fi
 
 echo "== [60] a network too big for one small device, split across smaller ones (issue #469) =="
