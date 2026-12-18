@@ -1,0 +1,89 @@
+# What a structure-aware split is measured on, against the baseline partitioners
+
+- Date: 2026-12-18
+- Issues: #472 (structure-aware splitting), #475 (baselines of today's set-ups); context #332 (the maintainer's
+  intent: the split follows the model's structure; general graph partitioners are the baseline, kept minimal)
+- Status: design, written **before** further comparisons, as the coordinator asked (2026-12-18). The measures follow
+  gal's shared definitions (`docs/design/2026-12-11-effect-study-definitions.md` on gal `ae8be98`, decided in
+  gal#18). The thresholds of the hypotheses are the maintainer's; this record proposes them as open.
+- Written by an AI assistant (Claude Code).
+
+## Question
+
+When a split follows the model's structure (grid blocks for a field, limbs for a body, layer rows or layer groups for
+a network), what does it do better or worse than a general partitioner (greedy, multilevel) on the same devices,
+**besides bytes and memory**? The first examples (split_ladder #470, split_from_structure #480) already show cases
+where the structure-aware split sends **more** bytes, takes **longer** by the cost model, or **breaks** a board's
+memory. The comparison has to say where structure helps, if anywhere, with measures fixed before looking.
+
+## What is compared
+
+- **Set-ups**: for one problem and one set of devices, the structure-aware splits the model suggests
+  (`dyne_split::structure`, `build::mlp_rows`, grid rectangles) and the baseline: `partition::greedy` and
+  `partition::multilevel` with the same device count and, on boards, the same neighbour limit (`board::MAX_LINKS`).
+- **Problems**: a field (2D heat and waves), a body (a joint tree from MJCF), a dense network (from `.dynm`). The
+  same problem, devices and seeds for every set-up (gal section 1, items 1, 2, 4).
+- **What is not compared**: quality. Every split computes the same bits as the unsplit run (dyne's check), so gal's Q
+  is equal by construction and is a validity condition here, not a measure (below). Training (T) does not arise:
+  splitting does not change a trained model.
+
+## Validity conditions (gal section 3)
+
+A result counts only if all hold:
+
+1. **Bit-exact**: every split's output equals the one-device run bit for bit (`Outcome::bit_exact`), also under the
+   network faults of R below. A split that is not bit-exact is a failure of dyne, reported as such, not a data point.
+2. **Counts reproduced by two methods**: bytes per step from the cost model (`evaluate`) equal the bytes the executor
+   sent (`Outcome::traffic_matches_model`), and repeated runs give identical output.
+3. Every seed reported; none dropped.
+
+## Measures
+
+gal's identifiers where they apply; **counted** measures are exact and need no rule; **measured** ones are from the
+simulator with seeded faults and use gal's rule for "differ" (at least 5 seeds, per-seed ranges that do not overlap;
+otherwise "no difference shown").
+
+| Id | Measure | Unit | How | Kind |
+|---|---|---|---|---|
+| C | Computation per step in three columns: total / central device (if any) / the largest edge device; memory of the largest edge device | operations, bytes | cost model from the problem's vertex figures | counted |
+| D | Data sent per step: total, the most loaded link, the most loaded cut; raw data crossing an owner's domain | bytes per step | cost model, cross-checked by the executor's traffic | counted |
+| L | Delay of one step: the longest chain of cross-device dependencies a value passes through in one step of the problem (for a layered network: device boundaries crossed from input to output) | simulation steps | counted from the split and the graph; milliseconds only as a marked **upper-bound estimate** from C and a stated device rate | counted |
+| N | **Neighbours per device** (largest), and whether every device stays within the boards' limit of 4 | count; yes/no | `board::most_neighbours` | counted |
+| F | **Fits the boards' solver interface**: values per link ≤ 170 (`MAX_LINK_VALUES`), vertices per board ≤ the build's limit (`MAX_OWN` / `MAX_OWN_NETWORK`), configuration ≤ 4096 B (`MAX_CONFIG_BYTES`) | yes/no per limit; the configuration's bytes | `board::board_configs` / `mlp_board_configs` refusals and sizes | counted |
+| S | **Configuration size**: bytes of the boards' configurations (a regular shape is described by runs, an irregular one vertex by vertex) | bytes per board, largest and total | the written configurations | counted |
+| R | Robustness under network faults: steps and resends to finish under message loss 0–30 %, extra delay 0–2 steps with jitter, and one device stopping and coming back; bit-exactness must hold throughout (validity 1) | steps to finish, resends | `split_and_run` with `Options::network` and the leave-and-rejoin schedule, 5 seeds | measured |
+| K | **Reach of one device stopping**: the share of the problem's outputs (a network's outputs, a body's joints, a field's points) whose next value waits on that device, for the worst device | share | counted from the graph and the split | counted |
+| G | GPU use of a part placed on a GPU-class device: operations and bytes moved, time only as a roofline lower bound | operations, bytes; time bound | from C and D | bound |
+| E | Energy per step | joules | only with dyne's ESP32 measurement (#247) for ESP32-class devices; for others, a limit (gal section 5) | estimate |
+
+Not reported, with the reason: Q (equal by construction, a validity condition), T (no training), P (no agreed prices;
+pena-meta 2026-12-11 item 3), B (perception only).
+
+## Hypotheses (thresholds open for the maintainer)
+
+Each with its refuting outcome, reported with the same weight. The thresholds *a*, *b*, *c* are the maintainer's to
+fix before the runs.
+
+- **H1 (fit)**: on boards, a structure-aware split stays within N and F at least as often as the baseline over the
+  problems compared. Refuted if the baseline fits in more cases. (First evidence against it: split_from_structure,
+  where the network's structural splits break memory on 3 boards and greedy fits.)
+- **H2 (delay)**: the structure-aware split's L is at most the baseline's in at least *a* of the cases. Refuted
+  otherwise.
+- **H3 (reach)**: the structure-aware split's K is smaller than the baseline's by at least *b* (one limb stopping
+  stops one limb). Refuted if not.
+- **H4 (configuration)**: S of a regular structural split is at most *c* times the baseline's. Refuted if larger.
+- **Bytes (D)**: no hypothesis; reported. The first examples show the baseline sending fewer bytes in several cases.
+
+## How it is used
+
+- #472's next steps and #475's baselines report these measures, in one table per comparison with every set-up, each
+  number marked counted, measured, bound or estimate (gal section 4).
+- New counted measures L, N, F, S, K go into `dyne_split` as functions next to `evaluate`, with tests, before the
+  comparison runs; R reuses `netrun` and the leave-and-rejoin schedule.
+
+## Alternatives considered
+
+- **Bytes and time only** (what the examples print now): too narrow; it hides what structure is meant to give
+  (fixed delay pattern, fit to the boards, small reach of a fault) and makes the baseline look better than it may be
+  on those.
+- **A single score** combining the measures: rejected, as in gal: no claim that one set-up is better overall.
