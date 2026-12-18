@@ -1,0 +1,55 @@
+<!-- A small quadruped written for dyne-split's structure example (issue #472): a trunk and four legs, each with a
+     hip abduction, a hip flexion and a knee joint. Its proportions are round numbers, not those of a real robot.
+     Only its joint tree is read. Written by an AI assistant (Claude Code), 2026-12-18. MIT OR Apache-2.0. -->
+<mujoco model="quadruped">
+  <worldbody>
+    <body name="trunk" pos="0 0 0.35">
+      <freejoint/>
+      <geom type="box" size="0.25 0.1 0.05"/>
+      <body name="FL" pos="0.2 0.1 0">
+        <joint name="FL_abduction" axis="1 0 0"/>
+        <body name="FL_thigh">
+          <joint name="FL_hip" axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+          <body name="FL_shin" pos="0 0 -0.15">
+            <joint name="FL_knee" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.015"/>
+          </body>
+        </body>
+      </body>
+      <body name="FR" pos="0.2 -0.1 0">
+        <joint name="FR_abduction" axis="1 0 0"/>
+        <body name="FR_thigh">
+          <joint name="FR_hip" axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+          <body name="FR_shin" pos="0 0 -0.15">
+            <joint name="FR_knee" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.015"/>
+          </body>
+        </body>
+      </body>
+      <body name="RR" pos="-0.2 -0.1 0">
+        <joint name="RR_abduction" axis="1 0 0"/>
+        <body name="RR_thigh">
+          <joint name="RR_hip" axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+          <body name="RR_shin" pos="0 0 -0.15">
+            <joint name="RR_knee" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.015"/>
+          </body>
+        </body>
+      </body>
+      <body name="RL" pos="-0.2 0.1 0">
+        <joint name="RL_abduction" axis="1 0 0"/>
+        <body name="RL_thigh">
+          <joint name="RL_hip" axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+          <body name="RL_shin" pos="0 0 -0.15">
+            <joint name="RL_knee" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0 0 -0.15" size="0.015"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

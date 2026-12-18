@@ -237,6 +237,10 @@
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
 #      split, greedy and multilevel as the baseline, and a central GPU PC with three boards (all central, all edge,
 #      shared); all 18 runs equal mlp-core's unsplit inference bit for bit, and a heat sanity line.
+#  61. splits read from a model's own structure (issue #472): the example split_from_structure prints exactly
+#      crates/dyne-split/examples/split_from_structure.txt: a quadruped's joint tree read from MJCF and erg's leg
+#      network read from its .dynm, each split by its structure (per limb; rows, and whole layers) and by greedy and
+#      multilevel as the baseline, every run bit-exact; the MJCF reader's own tests are in step 1.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1375,6 +1379,15 @@ if [ "$LD_GOT" = "$(tr -d '\r' < "$LD")" ] \
   echo "split-ladder     PASS (output equals $LD; 18 runs: structure-aware splits, baselines, central/edge/shared; all equal mlp-core's unsplit inference bit for bit)"
 else
   printf '%s\n' "$LD_GOT"; echo "split-ladder     FAIL (want the output in $LD; issue #469)"; fail=1
+fi
+
+echo "== [61] splits read from a model's own structure: MJCF body, .dynm network (issue #472) =="
+SF=crates/dyne-split/examples/split_from_structure.txt
+SF_GOT=$(cargo run -q --release -p dyne-split --example split_from_structure 2>&1 | tr -d '\r' || true)
+if [ "$SF_GOT" = "$(tr -d '\r' < "$SF")" ] && [ "$(printf '%s\n' "$SF_GOT" | grep -c 'bit-exact: yes$')" -eq 8 ]; then
+  echo "split-structure  PASS (output equals $SF; 8 runs from the MJCF joint tree and the .dynm graph, all bit-exact)"
+else
+  printf '%s\n' "$SF_GOT"; echo "split-structure  FAIL (want the output in $SF; issue #472)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

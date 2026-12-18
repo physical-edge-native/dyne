@@ -44,6 +44,7 @@ pub mod build;
 pub mod exec;
 pub mod instructions;
 pub mod partition;
+pub mod structure;
 #[cfg(feature = "std")]
 pub mod threads;
 #[cfg(feature = "std")]
