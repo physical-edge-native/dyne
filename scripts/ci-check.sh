@@ -238,6 +238,10 @@
 #      to biot, issue #331): five readings on the plain 33x33 grid, a 3x2 split with loss and latency, nudged every
 #      5 steps, equals the single-device run bit for bit with the pinned CRC-32 43d29ef2 (A4 and A6 of
 #      docs/2026-12-12-bit-exact-conditions.md).
+#  61. splits read from a model's own structure (issue #472): the example split_from_structure prints exactly
+#      crates/dyne-split/examples/split_from_structure.txt: a quadruped's joint tree read from MJCF and erg's leg
+#      network read from its .dynm, each split by its structure (per limb; rows, and whole layers) and by greedy and
+#      multilevel as the baseline, every run bit-exact; the MJCF reader's own tests are in step 1.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1393,6 +1397,15 @@ if printf '%s\n' "$ND_GOT" | grep -q '^crc32: split 43d29ef2 single 43d29ef2$' \
   echo "nudge-readings   PASS (bit-exact): 5 readings, 3x2 split with loss, crc32 43d29ef2"
 else
   printf '%s\n' "$ND_GOT"; echo "nudge-readings   FAIL (issue #96)"; fail=1
+fi
+
+echo "== [61] splits read from a model's own structure: MJCF body, .dynm network (issue #472) =="
+SF=crates/dyne-split/examples/split_from_structure.txt
+SF_GOT=$(cargo run -q --release -p dyne-split --example split_from_structure 2>&1 | tr -d '\r' || true)
+if [ "$SF_GOT" = "$(tr -d '\r' < "$SF")" ] && [ "$(printf '%s\n' "$SF_GOT" | grep -c 'bit-exact: yes$')" -eq 8 ]; then
+  echo "split-structure  PASS (output equals $SF; 8 runs from the MJCF joint tree and the .dynm graph, all bit-exact)"
+else
+  printf '%s\n' "$SF_GOT"; echo "split-structure  FAIL (want the output in $SF; issue #472)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
