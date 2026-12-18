@@ -237,6 +237,10 @@
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
 #      split, greedy and multilevel as the baseline, and a central GPU PC with three boards (all central, all edge,
 #      shared); all 18 runs equal mlp-core's unsplit inference bit for bit, and a heat sanity line.
+#  64. structure-aware splits against greedy and multilevel, judged by the design record
+#      docs/design/2026-12-18-structure-aware-split-measures.md (issue #472): the example split_compare_structure prints
+#      exactly crates/dyne-split/examples/split_compare_structure.txt: five cases on boards (heat, waves, a quadruped,
+#      two networks), every split bit-exact, the counted measures and the verdicts on H1-H4.
 #  61. splits read from a model's own structure (issue #472): the example split_from_structure prints exactly
 #      crates/dyne-split/examples/split_from_structure.txt: a quadruped's joint tree read from MJCF and erg's leg
 #      network read from its .dynm, each split by its structure (per limb; rows, and whole layers) and by greedy and
@@ -1388,6 +1392,15 @@ if [ "$SF_GOT" = "$(tr -d '\r' < "$SF")" ] && [ "$(printf '%s\n' "$SF_GOT" | gre
   echo "split-structure  PASS (output equals $SF; 8 runs from the MJCF joint tree and the .dynm graph, all bit-exact)"
 else
   printf '%s\n' "$SF_GOT"; echo "split-structure  FAIL (want the output in $SF; issue #472)"; fail=1
+fi
+
+echo "== [64] structure-aware splits against the baseline partitioners, H1-H4 (issue #472) =="
+CS=crates/dyne-split/examples/split_compare_structure.txt
+CS_GOT=$(cargo run -q --release -p dyne-split --example split_compare_structure 2>&1 | tr -d '\r' || true)
+if [ "$CS_GOT" = "$(tr -d '\r' < "$CS")" ] && [ "$(printf '%s\n' "$CS_GOT" | grep -c '^H[1-4] ')" -eq 4 ]; then
+  echo "structure-compare PASS (output equals $CS; $(printf '%s\n' "$CS_GOT" | grep -c ': held$') of 4 hypotheses held)"
+else
+  printf '%s\n' "$CS_GOT"; echo "structure-compare FAIL (want the output in $CS; issue #472)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
