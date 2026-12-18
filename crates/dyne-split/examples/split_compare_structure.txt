@@ -1,0 +1,50 @@
+Placeholder devices; counted measures; every split bit-exact (checked). Thresholds a = 3/4, b = 0.25, c = 1.0.
+  heat 41x41, 4 boards:
+    structure rectangles 2x2                     D   1312 B/step,   2.777 ms/step, N 2, L 1, K  29%, S   6076, fits: yes
+    structure strips 1x4                         D   1968 B/step,   3.066 ms/step, N 2, L 1, K  29%, S   2364, fits: yes
+    baseline  greedy                             D   1600 B/step,   2.982 ms/step, N 2, L 1, K  29%, S   9780, fits: yes
+    baseline  multilevel                         D   2336 B/step,   3.208 ms/step, N 2, L 1, K  31%, S   5081, fits: yes
+  waves 41x41, 4 boards:
+    structure rectangles 2x2                     D   1312 B/step,   2.777 ms/step, N 2, L 1, K  29%, S   6388, fits: yes
+    structure strips 1x4                         D   1968 B/step,   3.066 ms/step, N 2, L 1, K  29%, S   2676, fits: yes
+    baseline  greedy                             D   1600 B/step,   2.982 ms/step, N 2, L 1, K  29%, S  10092, fits: yes
+    baseline  multilevel                         D   2336 B/step,   3.208 ms/step, N 2, L 1, K  31%, S   5393, fits: yes
+  quadruped from MJCF, 5 boards:
+    structure per limb                           D    352 B/step,   4.114 ms/step, N 4, L 1, K  38%, S      -, fits: yes
+    baseline  greedy                             D    360 B/step,   2.864 ms/step, N 2, L 1, K  62%, S      -, fits: yes
+    baseline  multilevel                         D    360 B/step,   2.864 ms/step, N 2, L 1, K  62%, S      -, fits: yes
+  erg's leg network 67-48-48-8, 4 boards:
+    structure layer rows                         D   3912 B/step,   4.407 ms/step, N 3, L 3, K 100%, S   5105, fits: yes
+    structure whole layers                       D    768 B/step,   1.845 ms/step, N 2, L 2, K 100%, S   3628, fits: no (2 memory/other violations)
+    baseline  greedy                             D   2784 B/step,   4.429 ms/step, N 3, L 3, K 100%, S   4698, fits: yes
+    baseline  multilevel                         D   2984 B/step,   4.429 ms/step, N 3, L 3, K 100%, S   5025, fits: yes
+  network 48-48-48-16, 3 boards:
+    structure layer rows                         D   2304 B/step,   3.251 ms/step, N 2, L 3, K 100%, S   3445, fits: yes
+    structure whole layers                       D    768 B/step,   1.845 ms/step, N 2, L 2, K 100%, S   2955, fits: no (2 memory/other violations)
+    baseline  greedy                             D   1464 B/step,   3.254 ms/step, N 2, L 3, K 100%, S   3217, fits: yes
+    baseline  multilevel                         D   1944 B/step,   3.286 ms/step, N 2, L 3, K 100%, S   3353, fits: yes
+
+chosen per case (the fastest of each kind):
+  heat 41x41, 4 boards: structure rectangles 2x2 (fits true, L 1, K 29%, S 6076) | baseline greedy (fits true, L 1, K 29%, S 9780)
+  waves 41x41, 4 boards: structure rectangles 2x2 (fits true, L 1, K 29%, S 6388) | baseline greedy (fits true, L 1, K 29%, S 10092)
+  quadruped from MJCF, 5 boards: structure per limb (fits true, L 1, K 38%, S -) | baseline greedy (fits true, L 1, K 62%, S -)
+  erg's leg network 67-48-48-8, 4 boards: structure layer rows (fits true, L 3, K 100%, S 5105) | baseline greedy (fits true, L 3, K 100%, S 4698)
+  network 48-48-48-16, 3 boards: structure layer rows (fits true, L 3, K 100%, S 3445) | baseline greedy (fits true, L 3, K 100%, S 3217)
+
+H1 fit: structure fits in 5 of 5 cases, baseline in 5: held
+H2 delay: structure's L at most the baseline's in 5 of 5 cases (needs 4): held
+H3 reach: structure's K smaller by at least 0.25 in 0 of 5 cases (needs 4, this example's reading): refuted
+H4 configuration: structure's S at most the baseline's in 2 of 4 cases with board configurations (needs 3, this example's reading): refuted
+bytes (no hypothesis): structure sends fewer bytes per step in 3 of 5 cases
+
+R (no hypothesis in the record): 30 % loss, 1 ms latency, 0.5 ms jitter, seeds 1-5; median [lowest, highest]; every run bit-exact
+  heat 41x41, 4 boards: finish us structure 406161 [374840, 441417] | baseline 371136 [311903, 414935]: no difference shown
+  heat 41x41, 4 boards: resends   structure 208 [203, 244] | baseline 159 [134, 197]: differ: baseline lower
+  waves 41x41, 4 boards: finish us structure 406161 [374840, 441417] | baseline 371136 [311903, 414935]: no difference shown
+  waves 41x41, 4 boards: resends   structure 208 [203, 244] | baseline 159 [134, 197]: differ: baseline lower
+  quadruped from MJCF, 5 boards: finish us structure 1289400 [1277120, 1322751] | baseline 1368222 [1314057, 1413107]: no difference shown
+  quadruped from MJCF, 5 boards: resends   structure 721 [680, 732] | baseline 886 [863, 896]: differ: structure lower
+  erg's leg network 67-48-48-8, 4 boards: finish us structure 27586 [17592, 33292] | baseline 21269 [19787, 27339]: no difference shown
+  erg's leg network 67-48-48-8, 4 boards: resends   structure 16 [12, 19] | baseline 10 [7, 14]: no difference shown
+  network 48-48-48-16, 3 boards: finish us structure 16045 [12848, 36402] | baseline 13720 [8116, 18903]: no difference shown
+  network 48-48-48-16, 3 boards: resends   structure 6 [5, 12] | baseline 5 [2, 9]: no difference shown
