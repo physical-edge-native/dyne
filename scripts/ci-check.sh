@@ -50,12 +50,6 @@
 #      the CRC-32 of the array must equal the hash the run printed (for the wave solvers also the pinned
 #      hashes of steps 10 and 12): the field was written and read back bit for bit. The unit tests of
 #      dyne-export also cover NaN (with payloads), infinities, -0.0 and subnormal values (issue #57)
-#  14. OpenFOAM cases (crates/dyne-export; OpenFOAM itself is not run): the .vti fields of step 13
-#      (dyne-sim2d heat 2D, native wave 3D) are written as scalarTransportFoam cases with dyne-foam; reading
-#      each case back (every file checked against the others) must give the same cell counts and the same
-#      CRC-32 of T as the run. A synthetic OpenFOAM velocity field (crates/dyne-export/tests/fixtures/
-#      openfoam-velocity, hand-written in OpenFOAM's layout) is imported onto Dyne's grid: the CRC-32 of each
-#      component must be the pinned one, also after writing it to .vti and reading it back (issue #57)
 #  15. tutorial solver (examples/decay1d-actor, docs/en/tutorial.md): built as written in the tutorial, it must
 #      give "RESULT: PASS (bit-exact)" split over 4 devices, and over 8 devices with 10% loss, delay and one
 #      device replaced while running (issue #7)
@@ -248,6 +242,10 @@
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
 #      split, greedy and multilevel as the baseline, and a central GPU PC with three boards (all central, all edge,
 #      shared); all 18 runs equal mlp-core's unsplit inference bit for bit, and a heat sanity line.
+#  61. splits read from a model's own structure (issue #472): the example split_from_structure prints exactly
+#      crates/dyne-split/examples/split_from_structure.txt: a quadruped's joint tree read from MJCF and erg's leg
+#      network read from its .dynm, each split by its structure (per limb; rows, and whole layers) and by greedy and
+#      multilevel as the baseline, every run bit-exact; the MJCF reader's own tests are in step 1.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -559,48 +557,6 @@ if [ -n "$crc" ] && printf '%s\n' "$out" | grep -q "PASS (bit-exact)"; then
   vti_check "vti sim2d heat" "$VD/heat2d.vti" u "$crc" 33x25x1
 else
   echo "$out"; echo "vti sim2d heat   FAIL (run)"; fail=1
-fi
-
-echo "== [14] OpenFOAM case export and velocity import (OpenFOAM not run) (issue #57) =="
-FOAM="target/release/dyne-foam${EXE}"
-FD="target/ci-foam"
-rm -rf "$FD"; mkdir -p "$FD"
-foam_check() { # name, case dir, expected cells (NXxNYxNZ), expected crc32 of T
-  local name="$1" dir="$2" cells="$3" crc="$4" info
-  if info=$("$FOAM" info "$dir" 2>&1) \
-     && printf '%s\n' "$info" | grep -q "^$dir: .* case, $cells cells," \
-     && printf '%s\n' "$info" | grep -q "^T: .* crc32 $crc\$"; then
-    printf '%-16s OK (%s cells, T crc32 %s)\n' "$name" "$cells" "$crc"
-  else
-    echo "$info"; printf '%-16s FAIL (expected %s cells, T crc32 %s)\n' "$name" "$cells" "$crc"; fail=1
-  fi
-}
-if [ -n "${crc:-}" ] && "$FOAM" case --vti "$VD/heat2d.vti" --out "$FD/heat2d" --diffusivity 1e-3 --velocity 0.05,0.02,0 \
-     --faces fixed:0,fixed:0,zero-gradient,inlet-outlet:0 --end-time 10 --delta-t 0.01 --write-interval 1 > /dev/null; then
-  foam_check "foam sim2d heat" "$FD/heat2d" 33x25x1 "$crc"
-else
-  echo "foam sim2d heat  FAIL (export)"; fail=1
-fi
-if "$FOAM" case --vti "$VD/wave3d.vti" --out "$FD/wave3d" > /dev/null; then
-  foam_check "foam wave3d" "$FD/wave3d" 25x23x21 2ca26bb5
-else
-  echo "foam wave3d      FAIL (export)"; fail=1
-fi
-FX="crates/dyne-export/tests/fixtures/openfoam-velocity"
-U_CRC="ux 488e48e0 uy 1c058935 uz bca80f3a"
-u_ok() { # output of dyne-foam velocity or dyne-vti info
-  local out="$1" a c
-  set -- $U_CRC
-  while [ $# -gt 0 ]; do
-    a="$1"; c="$2"; shift 2
-    printf '%s\n' "$out" | grep -q "^array $a: 12 values, crc32 $c\$" || return 1
-  done
-}
-if out=$("$FOAM" velocity "$FX" 0 --vti "$FD/velocity.vti" 2>&1) && u_ok "$out" \
-   && out2=$("$VTI" info "$FD/velocity.vti" 2>&1) && u_ok "$out2"; then
-  echo "foam velocity    OK (3x2x2 fixture, $U_CRC)"
-else
-  echo "$out"; echo "${out2:-}"; echo "foam velocity    FAIL (expected $U_CRC)"; fail=1
 fi
 
 echo "== [15] tutorial solver: decay1d (docs/en/tutorial.md) =="
@@ -1360,6 +1316,20 @@ elif "$PY" scripts/tests/check_hwday_split.py target/ci-perf.jsonl target/ci-spl
 else
   cat "$HW.log" "$HW-dry.log" 2>/dev/null; echo "hwday-split      FAIL (issue #463)"; fail=1
 fi
+# issue #467: the hardware day's energy measurement, one command per state. summarise on a synthetic day gives the
+# energies computed by hand; --dry-run names the commands of the sending and the radio-off states
+HE=target/ci-hwday-energy
+if [ -z "$PY" ]; then
+  echo "hwday-energy     FAIL (no Python 3.8+ found)"; fail=1
+elif "$PY" scripts/tests/check_hwday_energy.py "$HE" > "$HE.log" 2>&1 \
+     && "$PY" scripts/hwday_energy.py state S1a --run "$HE-dry" --broker 127.0.0.1 --node 1 --pc-ip 127.0.0.1 --dry-run > "$HE-dry.log" 2>&1 \
+     && "$PY" scripts/hwday_energy.py state S3 --run "$HE-dry" --broker 127.0.0.1 --node 1 --dry-run >> "$HE-dry.log" 2>&1 \
+     && grep -q '"cmd": "energy_send"' "$HE-dry.log" && grep -q '"cmd": "energy_radio"' "$HE-dry.log" \
+     && grep -q 'rect:1x1' "$HE-dry.log"; then
+  echo "hwday-energy     PASS ($(tail -n 1 "$HE.log"))"
+else
+  cat "$HE.log" "$HE-dry.log" 2>/dev/null; echo "hwday-energy     FAIL (issue #467)"; fail=1
+fi
 
 # issue #459: one board's heat plan as native Rust, under wasmi and under wasmtime: the same CRC-32 (the times are
 # printed, not checked)
@@ -1414,6 +1384,15 @@ if [ "$LD_GOT" = "$(tr -d '\r' < "$LD")" ] \
   echo "split-ladder     PASS (output equals $LD; 18 runs: structure-aware splits, baselines, central/edge/shared; all equal mlp-core's unsplit inference bit for bit)"
 else
   printf '%s\n' "$LD_GOT"; echo "split-ladder     FAIL (want the output in $LD; issue #469)"; fail=1
+fi
+
+echo "== [61] splits read from a model's own structure: MJCF body, .dynm network (issue #472) =="
+SF=crates/dyne-split/examples/split_from_structure.txt
+SF_GOT=$(cargo run -q --release -p dyne-split --example split_from_structure 2>&1 | tr -d '\r' || true)
+if [ "$SF_GOT" = "$(tr -d '\r' < "$SF")" ] && [ "$(printf '%s\n' "$SF_GOT" | grep -c 'bit-exact: yes$')" -eq 8 ]; then
+  echo "split-structure  PASS (output equals $SF; 8 runs from the MJCF joint tree and the .dynm graph, all bit-exact)"
+else
+  printf '%s\n' "$SF_GOT"; echo "split-structure  FAIL (want the output in $SF; issue #472)"; fail=1
 fi
 
 echo "== [62] sharing with a central machine: all central, all edge, shared (issue #473) =="

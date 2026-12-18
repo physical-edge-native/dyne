@@ -31,36 +31,30 @@ Dyne は、大きな問題を小さな問題に分け、その時その場にあ
   docs/draft/2026-09-26-spec.md(仕様の集約版。正本は docs/2026-08-04-dyne-spec-review.md)。
   どちらも、上の改訂より前に書かれた部分は、ここと pena-meta の決定が優先する。
 
-### デジタルツインの部分(新しいリポジトリ biot へ移る予定)
+### デジタルツインの部分(biot へ移った、2026-12-18)
 
-デジタルツイン(部屋の形とその上の物理場を予測するモデル)の実装は、新しいリポジトリ **biot**(2026-12-12 にユーザーが名づけた。CGS 単位系の電流の単位)へ
-移る。**移るまでは dyne に置いたままにし、動く状態を保つ**(回帰・CI も今のまま)。移すこと自体は、新しいリポジトリが
-できてからの別の Issue で行う。移る見込みのもの(正確な一覧は移す Issue で決める):
+デジタルツイン(部屋の形とその上の物理場を予測するモデル)の実装は、リポジトリ **biot**
+(https://github.com/physical-edge-native/biot。2026-12-12 にユーザーが名づけた。CGS 単位系の電流の単位)へ移った
+(#331。dyne の 60671f2 から履歴つきで書き出し、biot#1 でマージ。dyne の側は PR #465・#477 と 3c の PR で外した)。
+移ったもの: 部屋の形の計算部品 crates/sdf2d-grid-actor と、dyne-sim2d の場面(scene)・測距・形の採点・置き方の機能
+(biot では biot-sim2d)、dyne-export の OpenFOAM・MJCF・部屋の壁・センサの書き出し(biot では biot-export)、
+scripts/ の部屋のツインの道具、vl53-eval/、measured/ の部屋の記録2つ、docs/demo/ の部屋の2つ。
+dyne に残したもの: VTK の書き出し(dyne-export の vti)、温度の読みへの同化(--temp-sensors。2027-02-21 のあとに
+二度目の移動で扱う、#331 の 3 節)、scripts/dyne_shape_msg.py(node-esp32 の確認が使う)、文書のサイトの部屋のページ
+(文書の作り直しまで。README の位置づけはユーザーの判断、#478)。
 
-- 部屋の形の計算部品と、それを使う場面: crates/sdf2d-grid-actor、dyne-sim2d の場面(scene)・測距・形の採点の機能、
-  measured/ の部屋の記録、scripts/ の部屋のツインの道具(twin_demo.py、twin_growth.py、room_shape_completion.py、
-  wave2d_cluster.py の部屋の部分など)と Isaac Lab・MuJoCo 向けの部屋の道具
-- 環境の書き出し(USD・MJCF。crates/dyne-export)。これは dyne が持ち erg が使う約束ごとなので、持ち主の移動は
-  先に pena-meta で提案する(座標系 Z 上向き・単位メートルは変えない)
-- 空間の物理場の同化の道具(温度・振動・IMU の場のうち、部屋のツインとして使う部分)
+- **環境の書き出し(USD・MJCF)**は erg が使う約束ごと。持ち主の移動は pena-meta で扱う(座標系 Z 上向き・単位メートルは
+  変えない)。dyne と biot の間の変更は、biot が dyne を固定しているコミットを動かす Issue で受け渡す(erg・phot と同じ)。
+- ツインの前提(先読みの位置づけ、測距センサを位置推定に使わない)は biot が引き継ぐ。
 
-デジタルツインの部分の前提(biot へ一緒に移る。移るまでは dyne で守る):
-
-- **先読みの位置づけ**: 汎用の場の物理のソフト(OpenFOAM等)の代わりではなく、「実空間とつながった
-  場の同化と先読み」(部屋の規模の天気予報に近い)。精度で専門の道具と競わない。詳しい予測は、
-  同化した状態を専門の道具へ書き出して任せる。書き出し先は、利用者の多さを調べて選ぶ
-  (2026-11-16 ユーザー決定)。
-- 測距センサは位置推定に使わない。ノードの位置・向きは差し替え可能な情報源
-  (PCからの注入、電波強度による推定、その他)から与える。
-
-dyne に残るもの: 区画分割と受け渡し(dyne-wire、dyne-core、dyne-sim、dyne-sim2d の分割の部分、dyne-native)、
+dyne に残るもの: 区画分割と受け渡し(dyne-wire、dyne-core、dyne-sim、dyne-sim2d、dyne-native、dyne-split)、
 計算部品(熱・波動・学習型など)、ビット一致の確認、ファームウェア node-esp32、bench-c5。
 
 ### 作業の順序とこの時期の約束(2026-12-11〜)
 
 - **dyne の作業の順序**: (1) 効果の検証(ESP32 で1ビット送るエネルギーと1回の計算のエネルギーを、テスター
   (マルチメータ)で測る: #308・#309・#310・#311・#247。混在の解の精度と安定性。stokes が dyne の熱と波動の
-  計算部品を使えるようにする: #316・#317・#318)、(2) デジタルツインの移動(biot のリポジトリができてから)、
+  計算部品を使えるようにする: #316・#317・#318)、(2) デジタルツインの移動(2026-12-18 に済んだ。#331)、
   (3) ライブラリとしての文書(README と使い方を利用者の立場で書き直す)。
 - 12月〜1月の目標(足りなければ上から守る): 効果の検証、デジタルツインの移動と使いやすいライブラリ化、分割の共通の形の
   設計と既存の道具の調査(出典つき)、ビット一致の条件の文書(試験つき)、分割の試作(熱・波動・小さな NN を同じ
@@ -150,6 +144,10 @@ dyne に残るもの: 区画分割と受け渡し(dyne-wire、dyne-core、dyne-s
   境目の値だけを交換する実行器、次元によらない区画分割、2次元の波動(crates/wave2d-actor とビット一致)・3次元の波動、
   k 層の広い境目、解析解との収束の次数の確認。道具は dyne-native-wave2d・dyne-native-wave3d。役割は群の検証の参照解と
   多数ノードの高速な模擬(docs/design/2026-11-16-native-backend-from-barye.md)。汎用の場の物理のパッケージにはしない
+- crates/dyne-split/ … 分割のライブラリ(問題のグラフ・装置・分割・費用の見積もり・実行器・仮想ネットワーク・ボードの模擬・
+  ボードの設定の書き出し dyne-split-plan)。分割はモデルの構造に沿うものが主で、一般のグラフ分割器(greedy・multilevel)は
+  比べる基準として最小限に保つ(ユーザーの意図、#332、2026-12-18)
+- crates/split-actor/ … ボードで分割の計画の自分の分を動かす計算部品(熱・波動、--features mlp で NN)
 - crates/heat1d-actor/ … WASMアクター(1次元熱伝導、no_std、状態=温度配列)。フル版と実機用の縮小版(--features small)の2系統
 - crates/heat1d-pinn-actor/ … 学習型WASMアクター(時間離散化PINN+LM法)
 - crates/swarm-agent-actor/ … 生物の群れを再現したデモのエージェントのWASMアクター(メールボックス方式の最初の実装)
@@ -158,17 +156,16 @@ dyne に残るもの: 区画分割と受け渡し(dyne-wire、dyne-core、dyne-s
 - crates/dyne-host/ … 過去のPC2プロセス版ホスト(2プロセスで境界同期・ビット一致を最初に示した)。使用しないが、成果物として保存している
 - crates/dyne-proto/ … dyne-host用のワイヤ形式v1(40バイト固定長+CRC32)。使用しないが成果物として保存。
   現役の node-esp32 はこのv1と同じレイアウトをCで書き直したものを使っている
-- crates/dyne-sim2d/ … 2次元の分割の模擬(離散イベント・決定論。熱・波動・形の計算部品を分割して動かし、単一ノード解と
-  ビット一致を確かめる)。場面(scene)・測距・形の採点の機能はデジタルツインの部分(移る予定)
+- crates/dyne-sim2d/ … 2次元の分割の模擬(離散イベント・決定論。熱・波動などの計算部品を分割して動かし、単一ノード解と
+  ビット一致を確かめる)。形の計算部品と場面・測距・採点の機能は biot へ移った(biot-sim2d)
 - 2次元の計算部品(WASMアクター): crates/heat2d-actor(熱)、crates/wave2d-actor(波動)、crates/heat2d-mlp-actor と
   crates/mlp-core・mlp-actor・mlp-train-actor(学習型)、crates/vib-core・vib-actor(振動の場)、crates/imu-fusion-actor
-  (IMU の融合)、crates/sdf2d-grid-actor(部屋の形。デジタルツインの部分)
-- crates/dyne-export/ … USD・MJCF への書き出し(デジタルツインの部分。erg が使う約束ごと。持ち主の移動は pena-meta で提案)
+  (IMU の融合)。部屋の形の crates/sdf2d-grid-actor は biot へ移った
+- crates/dyne-export/ … 場の VTK(.vti)への書き出し。OpenFOAM・MJCF の書き出しは biot へ移った(biot-export)
 - bench-c5/ … マイコン上の計算部品の速さとビット一致の計測用のファーム(node-esp32 とは独立)
 - docs/research/ … 調査メモ(英語。夜の作業が書きためる)
 - node-esp32/ … 現役のESP32実機ファームウェア(全台同一、役割は設定注入で決まる)
 - m1-esp32/, m2-esp32/ … ESP32実機ファームウェア(ESP-IDF。歴史的成果物)
-- vl53-eval/ … 距離センサVL53L5CXの性能評価用ファーム(本番とは独立。記録は scripts/vl53_log.py)
 - reference/ … 数値計算の安定性の理論文書(web版Claudeの壁打ち会話の成果。正本)
 - theory/, transcribed/ … 理論値の計算スクリプトと報告書からの転記データ(実装照合済み。各READMEに出所)
 - measured/ … 実機実測の記録の正本(*.csvの例外として追跡。README参照)
