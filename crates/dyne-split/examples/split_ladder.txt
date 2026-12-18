@@ -1,0 +1,38 @@
+Every device figure is a placeholder (cited specifications where named in the source); GPU rows are
+estimates from the cost model, without kernel launch time (microseconds per layer on a real GPU).
+
+main network: network [48, 48, 48, 16], 5488 parameters, 43.2 KiB of f64 weights and inputs; one inference = 3 steps (one per layer)
+  one ESP32 board holds 16 KiB (mlp-core's device build, 2048 parameters): too big for one board
+  one large GPU-class device (estimate; a GPU executor is planned on a GTX 1060): 1 device needed
+    structure-aware (layer rows): 0 B, 0.025 us, 1.117e-5 J per inference; memory per device at most 43.2 KiB; within the limits; bit-exact: yes
+  a few cheap GPU-class devices (estimate; a GPU executor is planned on a GTX 1060): 1 device needed
+    structure-aware (layer rows): 0 B, 0.230 us, 2.765e-5 J per inference; memory per device at most 43.2 KiB; within the limits; bit-exact: yes
+  the cores of a PC's CPU (placeholder figures): 1 device needed
+    structure-aware (layer rows): 0 B, 3.226 us, 4.838e-5 J per inference; memory per device at most 43.2 KiB; within the limits; bit-exact: yes
+  ESP32 boards (placeholder figures; memory = mlp-core's device build (2048 parameters)): 3 devices needed
+    structure-aware (layer rows): 6912 B, 9.754 ms, 5.852e-3 J per inference; memory per device at most 14.9 KiB; within the limits; bit-exact: yes
+    baseline: greedy: 4392 B, 9.763 ms, 3.836e-3 J per inference; memory per device at most 15.3 KiB; within the limits; bit-exact: yes
+    baseline: multilevel: 5832 B, 9.859 ms, 4.988e-3 J per inference; memory per device at most 15.3 KiB; within the limits; bit-exact: yes
+  a central GPU PC (as the cheap GPU-class device, estimate) and three ESP32 boards, inputs from board 1:
+    all on the central PC: 1152 B, 4.152 ms, 9.492e-4 J per inference; memory per device at most 42.9 KiB; within the limits; bit-exact: yes
+    all on the boards (layer rows): 6912 B, 9.754 ms, 5.852e-3 J per inference; memory per device at most 14.9 KiB; within the limits; bit-exact: yes
+    shared: first layer on the boards, the rest on the PC: 3456 B, 10.152 ms, 2.919e-3 J per inference; memory per device at most 24.5 KiB; within the limits; bit-exact: yes
+
+erg's per-leg policy: network [67, 48, 48, 8], 6008 parameters, 47.5 KiB of f64 weights and inputs; one inference = 3 steps (one per layer)
+  one ESP32 board holds 16 KiB (mlp-core's device build, 2048 parameters): too big for one board
+  one large GPU-class device (estimate; a GPU executor is planned on a GTX 1060): 1 device needed
+    structure-aware (layer rows): 0 B, 0.027 us, 1.226e-5 J per inference; memory per device at most 47.5 KiB; within the limits; bit-exact: yes
+  a few cheap GPU-class devices (estimate; a GPU executor is planned on a GTX 1060): 1 device needed
+    structure-aware (layer rows): 0 B, 0.253 us, 3.036e-5 J per inference; memory per device at most 47.5 KiB; within the limits; bit-exact: yes
+  the cores of a PC's CPU (placeholder figures): 1 device needed
+    structure-aware (layer rows): 0 B, 3.542 us, 5.314e-5 J per inference; memory per device at most 47.5 KiB; within the limits; bit-exact: yes
+  ESP32 boards (placeholder figures; memory = mlp-core's device build (2048 parameters)): 4 devices needed
+    structure-aware (layer rows): 11736 B, 13.222 ms, 9.743e-3 J per inference; memory per device at most 12.3 KiB; within the limits; bit-exact: yes
+    baseline: greedy: 8352 B, 13.287 ms, 7.036e-3 J per inference; memory per device at most 12.7 KiB; within the limits; bit-exact: yes
+    baseline: multilevel: 8952 B, 13.287 ms, 7.516e-3 J per inference; memory per device at most 12.6 KiB; within the limits; bit-exact: yes
+  a central GPU PC (as the cheap GPU-class device, estimate) and three ESP32 boards, inputs from board 1:
+    all on the central PC: 1608 B, 4.608 ms, 1.317e-3 J per inference; memory per device at most 46.9 KiB; within the limits; bit-exact: yes
+    all on the boards (layer rows): 7824 B, 10.334 ms, 6.613e-3 J per inference; memory per device at most 16.3 KiB; breaks: device 1 needs 16.3 KiB of 16 KiB; bit-exact: yes
+    shared: first layer on the boards, the rest on the PC: 4368 B, 10.152 ms, 3.701e-3 J per inference; memory per device at most 21.4 KiB; within the limits; bit-exact: yes
+
+heat on a 41x41 grid, 60 steps, four CPU cores: split run equals the one-device run bit for bit: yes
