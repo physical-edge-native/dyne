@@ -232,6 +232,10 @@
 #      to biot, issue #331): five readings on the plain 33x33 grid, a 3x2 split with loss and latency, nudged every
 #      5 steps, equals the single-device run bit for bit with the pinned CRC-32 43d29ef2 (A4 and A6 of
 #      docs/2026-12-12-bit-exact-conditions.md).
+#  63. classical or learned solver per region in the split decision (issue #474): the example split_solver_choice prints
+#      exactly crates/dyne-split/examples/split_solver_choice.txt: with the learned solver's defect measured in step 23,
+#      a strict accuracy target refuses it in every region and a looser one allows it; the module's tests (step 1)
+#      cover a region where it is chosen.
 #  60. a network too big for one small device, split across smaller ones (issue #469): the example split_ladder prints
 #      exactly crates/dyne-split/examples/split_ladder.txt: two networks (48-48-48-16 and erg's 67-48-48-8) on four
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
@@ -1375,6 +1379,15 @@ if [ "$LD_GOT" = "$(tr -d '\r' < "$LD")" ] \
   echo "split-ladder     PASS (output equals $LD; 18 runs: structure-aware splits, baselines, central/edge/shared; all equal mlp-core's unsplit inference bit for bit)"
 else
   printf '%s\n' "$LD_GOT"; echo "split-ladder     FAIL (want the output in $LD; issue #469)"; fail=1
+fi
+
+echo "== [63] classical or learned solver per region (issue #474) =="
+SC=crates/dyne-split/examples/split_solver_choice.txt
+SC_GOT=$(cargo run -q --release -p dyne-split --example split_solver_choice 2>&1 | tr -d '\r' || true)
+if [ "$SC_GOT" = "$(tr -d '\r' < "$SC")" ]; then
+  echo "solver-choice    PASS (output equals $SC: the measured defect refuses the learned solver under a strict target)"
+else
+  printf '%s\n' "$SC_GOT"; echo "solver-choice    FAIL (want the output in $SC; issue #474)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
