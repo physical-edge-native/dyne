@@ -7,6 +7,12 @@ Devices spread through the space measure its shape and its physical fields, and
 keep a model of both on the devices themselves; Dyne hands the result to the
 tools you already use.
 
+> **Note (2026-12-18).** The digital twin — the room shape from range sensors, its USD, MJCF and OpenFOAM exports,
+> the room records and the room tutorial — moved to [physical-edge-native/biot](https://github.com/physical-edge-native/biot),
+> with its history ([#331](https://github.com/physical-edge-native/dyne/issues/331)). Until this README is rewritten
+> ([#478](https://github.com/physical-edge-native/dyne/issues/478)), its sections about the room describe code that is
+> now in biot, and their `dyne-foam` and `dyne-mjcf` commands run there (as `biot-export`).
+
 **Documentation:** <https://physical-edge-native.github.io/dyne/> ·
 **Architecture (assumptions, principles, limits):** <https://physical-edge-native.github.io/> ·
 **Questions and ideas:** [GitHub Discussions](https://github.com/physical-edge-native/dyne/discussions)
@@ -477,14 +483,12 @@ is in [docs/design/2026-11-17-state-of-the-field.md](docs/design/2026-11-17-stat
 | `crates/dyne-core` | deterministic RNG, discrete-event clock, virtual network, WebAssembly loader |
 | `crates/dyne-sim`, `crates/dyne-sim2d` | N-device simulators (1D / 2D) |
 | `crates/dyne-native` | native PC solvers (2D/3D wave), bit-exact with the WebAssembly solvers; reference and fast backend |
-| `crates/dyne-export` | connections to other tools: VTK image data, OpenFOAM cases and velocity import (`dyne-vti`, `dyne-foam`) |
+| `crates/dyne-export` | VTK image data export (`dyne-vti`); the OpenFOAM and MJCF exports moved to biot |
 | `crates/heat1d-actor`, `crates/heat2d-actor` | finite-difference solvers compiled to WebAssembly |
 | `crates/heat1d-pinn-actor` | learned solver (time-discrete physics-informed network) |
-| `crates/sdf2d-grid-actor` | room-shape reconstruction from range sensors (simulator stage) |
 | `crates/swarm-*` | flocking demo on the same runtime |
 | `crates/dyne-host`, `crates/dyne-proto`, `m1-esp32/`, `m2-esp32/` | earlier milestones, kept for reproducibility |
 | `node-esp32/` | current ESP32 firmware (all devices identical; role set at runtime) |
-| `vl53-eval/` | evaluation firmware for the VL53L5CX range sensor |
 | `theory/`, `reference/` | stability analysis and theoretical values |
 | `measured/`, `figs/` | raw measurements from hardware runs and figures |
 | `docs/` | design documents, reports and status (Japanese) |
