@@ -44,6 +44,7 @@ pub mod build;
 pub mod central;
 pub mod exec;
 pub mod instructions;
+pub mod measures;
 pub mod partition;
 pub mod solver_choice;
 pub mod structure;

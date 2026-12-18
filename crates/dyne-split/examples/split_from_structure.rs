@@ -11,6 +11,10 @@
 //!    with deterministic test weights): the layer widths are read from the file, and the computation graph gives
 //!    two splits, the rows of every layer in blocks and whole layers in a pipeline.
 //!
+//! Each row also gives the counted measures of the design record `docs/design/2026-12-18-structure-aware-split-measures.md`:
+//! neighbours per device (N), the delay of one step in message hops (L) and the share of outputs the worst device's
+//! stopping reaches (K).
+//!
 //! **Everything about the devices is a placeholder**, and so are the body's vertex costs; the body's model is a
 //! stand-in (coupled phase oscillators along the joint tree), not a controller. The rows compare traffic, time and
 //! energy by the cost model, and report the limits a split breaks; they do not say that one split is better.
@@ -20,6 +24,7 @@
 use dyne_split::board::{most_neighbours, MAX_LINKS};
 use dyne_split::build::{mlp, mlp_rows};
 use dyne_split::exec::VertexModel;
+use dyne_split::measures::{delay_hops, reach};
 use dyne_split::mlp_model::MlpVertices;
 use dyne_split::partition::{GreedyOptions, MultilevelOptions};
 use dyne_split::pipeline::{split_and_run, Choice, Options, Outcome};
@@ -58,12 +63,14 @@ fn row(label: &str, out: &Outcome, p: &Problem, steps: u64, extra: bool) {
         broken.push(format!("{nb} neighbours (limit {MAX_LINKS})"));
     }
     println!(
-        "  {label}: {} B, {:.3} ms, {:.3e} J per {}; {} neighbours at most; {}; bit-exact: {}",
+        "  {label}: {} B, {:.3} ms, {:.3e} J per {}; {} neighbours at most; delay {} hops; one device stopping reaches {:.0}% of the outputs; {}; bit-exact: {}",
         out.report.bytes * steps,
         out.report.step_s * 1e3 * steps as f64,
         out.report.joules * steps as f64,
         if steps == 1 { "step" } else { "inference" },
         nb,
+        delay_hops(p, &out.split),
+        reach(p, &out.split).1 * 100.0,
         if broken.is_empty() { "within the limits".to_string() } else { format!("breaks: {}", broken.join("; ")) },
         if out.bit_exact && extra { "yes" } else { "no" }
     );

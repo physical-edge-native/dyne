@@ -2,13 +2,13 @@ Every device figure and the body's vertex costs are placeholders; the body's mod
 
 body from MJCF: root "trunk", limbs ["FL", "FR", "RR", "RL"], 12 joints (first: ["FL_abduction", "FL_hip", "FL_knee"])
 5 boards (one per limb, one for the trunk), 200 control steps; per step:
-  structure-aware (per limb): 352 B, 4.114 ms, 5.266e-4 J per step; 4 neighbours at most; within the limits; bit-exact: yes
-  all on the trunk's board: 0 B, 2.450 ms, 2.450e-4 J per step; 0 neighbours at most; within the limits; bit-exact: yes
-  baseline: greedy: 360 B, 2.864 ms, 5.330e-4 J per step; 2 neighbours at most; within the limits; bit-exact: yes
-  baseline: multilevel: 360 B, 2.864 ms, 5.330e-4 J per step; 2 neighbours at most; within the limits; bit-exact: yes
+  structure-aware (per limb): 352 B, 4.114 ms, 5.266e-4 J per step; 4 neighbours at most; delay 1 hops; one device stopping reaches 38% of the outputs; within the limits; bit-exact: yes
+  all on the trunk's board: 0 B, 2.450 ms, 2.450e-4 J per step; 0 neighbours at most; delay 0 hops; one device stopping reaches 100% of the outputs; within the limits; bit-exact: yes
+  baseline: greedy: 360 B, 2.864 ms, 5.330e-4 J per step; 2 neighbours at most; delay 1 hops; one device stopping reaches 62% of the outputs; within the limits; bit-exact: yes
+  baseline: multilevel: 360 B, 2.864 ms, 5.330e-4 J per step; 2 neighbours at most; delay 1 hops; one device stopping reaches 62% of the outputs; within the limits; bit-exact: yes
 
 network from .dynm: widths [67, 48, 48, 8] read from the file, 6008 parameters; 3 boards of 16 KiB for weights; per inference:
-  structure-aware (rows of every layer): 7824 B, 10.334 ms, 6.613e-3 J per inference; 2 neighbours at most; breaks: Memory { device: 0, need: 16688, have: 16384 }; bit-exact: yes
-  structure-aware (whole layers, a pipeline): 2304 B, 5.534 ms, 2.197e-3 J per inference; 2 neighbours at most; breaks: Memory { device: 0, need: 26648, have: 16384 }; Memory { device: 1, need: 18816, have: 16384 }; bit-exact: yes
-  baseline: greedy: 4944 B, 9.307 ms, 4.309e-3 J per inference; 2 neighbours at most; within the limits; bit-exact: yes
-  baseline: multilevel: 5112 B, 9.890 ms, 4.444e-3 J per inference; 2 neighbours at most; within the limits; bit-exact: yes
+  structure-aware (rows of every layer): 7824 B, 10.334 ms, 6.613e-3 J per inference; 2 neighbours at most; delay 3 hops; one device stopping reaches 100% of the outputs; breaks: Memory { device: 0, need: 16688, have: 16384 }; bit-exact: yes
+  structure-aware (whole layers, a pipeline): 2304 B, 5.534 ms, 2.197e-3 J per inference; 2 neighbours at most; delay 2 hops; one device stopping reaches 100% of the outputs; breaks: Memory { device: 0, need: 26648, have: 16384 }; Memory { device: 1, need: 18816, have: 16384 }; bit-exact: yes
+  baseline: greedy: 4944 B, 9.307 ms, 4.309e-3 J per inference; 2 neighbours at most; delay 3 hops; one device stopping reaches 100% of the outputs; within the limits; bit-exact: yes
+  baseline: multilevel: 5112 B, 9.890 ms, 4.444e-3 J per inference; 2 neighbours at most; delay 3 hops; one device stopping reaches 100% of the outputs; within the limits; bit-exact: yes
