@@ -5,7 +5,8 @@
   intent: the split follows the model's structure; general graph partitioners are the baseline, kept minimal)
 - Status: design, written **before** further comparisons, as the coordinator asked (2026-12-18). The measures follow
   gal's shared definitions (`docs/design/2026-12-11-effect-study-definitions.md` on gal `ae8be98`, decided in
-  gal#18). The thresholds of the hypotheses are the maintainer's; this record proposes them as open.
+  gal#18). The thresholds of the hypotheses were decided by the coordinator on 2026-12-18 (#483; level 1 under
+  pena-meta `decisions/2026-12-13-coordinator-decides-except-spending.md`); the maintainer can overrule them.
 - Written by an AI assistant (Claude Code).
 
 ## Question
@@ -59,19 +60,24 @@ otherwise "no difference shown").
 Not reported, with the reason: Q (equal by construction, a validity condition), T (no training), P (no agreed prices;
 pena-meta 2026-12-11 item 3), B (perception only).
 
-## Hypotheses (thresholds open for the maintainer)
+## Hypotheses
 
-Each with its refuting outcome, reported with the same weight. The thresholds *a*, *b*, *c* are the maintainer's to
-fix before the runs.
+Each with its refuting outcome, reported with the same weight. Thresholds decided by the coordinator on 2026-12-18
+(#483), before any run; the maintainer can overrule them:
+
+- *a* = 3/4 of the cases compared (all of them when fewer than 4 cases are compared);
+- *b* = 0.25 of the outputs, absolute, for the worst device;
+- *c* = 1.0.
 
 - **H1 (fit)**: on boards, a structure-aware split stays within N and F at least as often as the baseline over the
   problems compared. Refuted if the baseline fits in more cases. (First evidence against it: split_from_structure,
   where the network's structural splits break memory on 3 boards and greedy fits.)
-- **H2 (delay)**: the structure-aware split's L is at most the baseline's in at least *a* of the cases. Refuted
+- **H2 (delay)**: the structure-aware split's L is at most the baseline's in at least *a* (3/4) of the cases. Refuted
   otherwise.
-- **H3 (reach)**: the structure-aware split's K is smaller than the baseline's by at least *b* (one limb stopping
-  stops one limb). Refuted if not.
-- **H4 (configuration)**: S of a regular structural split is at most *c* times the baseline's. Refuted if larger.
+- **H3 (reach)**: the structure-aware split's K is smaller than the baseline's by at least *b* (0.25 of the outputs,
+  absolute, for the worst device; one limb stopping stops one limb). Refuted if not.
+- **H4 (configuration)**: S of a regular structural split is at most *c* (1.0) times the baseline's, that is not
+  larger. Refuted if larger.
 - **Bytes (D)**: no hypothesis; reported. The first examples show the baseline sending fewer bytes in several cases.
 
 ## How it is used
