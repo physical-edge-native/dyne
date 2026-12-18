@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! dyne-native-flow3d [--grid 448x320x160] [--parts 4x4x2] [--steps 2000] [--workers N] [--seed S]
-//!                    [--disk DIR] [--block K] [--tau 0.8] [--speed 0.04]
+//!                    [--disk DIR [--resume]] [--block K] [--tau 0.8] [--speed 0.04]
 //! ```
 //!
 //! It prints the grid, the bytes of state (19 f64 populations in two copies per cell), the split,
@@ -19,11 +19,20 @@
 //! written `K` times less often, for some repeated work in a band of `K` cells around each region.
 //! The bits do not change. Progress goes to standard error. On Linux the tool also prints its peak
 //! resident memory (`VmHWM`), and with `--disk` the bytes the store's files take.
+//!
+//! With `--disk`, the run goes one block of `K` steps at a time, and after each block every region
+//! is at the same step; `DIR/progress.txt` then records the step and which copy holds it. Within a
+//! block a task reads one copy and writes only the other, so the recorded copy is intact if the run
+//! is stopped (Ctrl+C, a reboot). `--resume` continues from `DIR/progress.txt` (the grid, split,
+//! block, `tau` and speed must be the same) and gives the same bits as an uninterrupted run. The
+//! time printed is that of this invocation.
 
 use std::process::ExitCode;
 
 use dyne_native::flow3d::Flow3dProblem;
-use dyne_native::flow3d_queue::{digest, for_each_row, run_queue, DiskStore, MemStore, QueueOptions, Store, Tiling};
+use dyne_native::flow3d_queue::{
+    digest, for_each_row, run_queue, run_queue_from, DiskStore, MemStore, QueueOptions, QueueReport, Store, Tiling,
+};
 
 fn triple(s: &str) -> Result<[usize; 3], String> {
     let v: Vec<usize> = s.split('x').map(|t| t.parse::<usize>().map_err(|e| format!("{s}: {e}"))).collect::<Result<_, _>>()?;
@@ -37,6 +46,71 @@ fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+type Setup = ([usize; 3], [usize; 3], f64, f64);
+
+fn progress_line(setup: Setup, block: u64, step: u64, parity: usize) -> String {
+    let (g, p, tau, speed) = setup;
+    format!(
+        "grid {}x{}x{} parts {}x{}x{} block {block} tau {tau} speed {speed} step {step} parity {parity}\n",
+        g[0], g[1], g[2], p[0], p[1], p[2]
+    )
+}
+
+/// Run on disk one block at a time, recording the step after each block in `dir/progress.txt`, and
+/// continuing from it with `resume`.
+#[allow(clippy::too_many_arguments)]
+fn run_blocks(
+    problem: &Flow3dProblem,
+    tiling: &Tiling,
+    store: &dyn Store,
+    dir: &std::path::Path,
+    steps: u64,
+    opts: QueueOptions,
+    resume: bool,
+    setup: Setup,
+) -> std::io::Result<QueueReport> {
+    let file = dir.join("progress.txt");
+    let block = opts.block.max(1);
+    let (mut step, mut parity) = (0u64, None);
+    if resume {
+        let text = std::fs::read_to_string(&file)?;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let field = |k: &str| words.iter().position(|w| *w == k).and_then(|i| words.get(i + 1)).copied();
+        let (s, p) = (field("step"), field("parity"));
+        let (Some(s), Some(p)) = (s.and_then(|v| v.parse().ok()), p.and_then(|v| v.parse().ok())) else {
+            return Err(std::io::Error::other(format!("{}: no step and parity", file.display())));
+        };
+        if progress_line(setup, block, s, p) != text {
+            return Err(std::io::Error::other(format!("{}: recorded for another set-up: {}", file.display(), text.trim())));
+        }
+        println!("resume from step {s}");
+        (step, parity) = (s, Some(p));
+    }
+    let t0 = std::time::Instant::now();
+    let mut total = QueueReport { parity: parity.unwrap_or(0), ..Default::default() };
+    let mut shown = 0;
+    while step < steps {
+        let k = block.min(steps - step);
+        let r = run_queue_from(problem, tiling, store, parity, k, opts)?;
+        step += k;
+        parity = Some(r.parity);
+        let tmp = dir.join("progress.tmp");
+        std::fs::write(&tmp, progress_line(setup, block, step, r.parity))?;
+        std::fs::rename(&tmp, &file)?;
+        total.tasks += r.tasks;
+        total.bytes_read += r.bytes_read;
+        total.bytes_written += r.bytes_written;
+        total.peak_task_bytes = total.peak_task_bytes.max(r.peak_task_bytes);
+        total.parity = r.parity;
+        if step * 20 / steps > shown {
+            shown = step * 20 / steps;
+            eprintln!("step {step} of {steps}, {:.0} s", t0.elapsed().as_secs_f64());
+        }
+    }
+    total.elapsed_s = t0.elapsed().as_secs_f64();
+    Ok(total)
+}
+
 fn main() -> ExitCode {
     let mut grid = [448, 320, 160];
     let mut parts = [4, 4, 2];
@@ -47,10 +121,16 @@ fn main() -> ExitCode {
     let mut tau = 0.8;
     let mut speed = 0.04;
     let mut block = 1u64;
+    let mut resume = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let parsed = (|| -> Result<(), String> {
         while i < args.len() {
+            if args[i] == "--resume" {
+                resume = true;
+                i += 1;
+                continue;
+            }
             let v = args.get(i + 1).ok_or(format!("{} needs a value", args[i]))?;
             match args[i].as_str() {
                 "--grid" => grid = triple(v)?,
@@ -102,7 +182,16 @@ fn main() -> ExitCode {
             }
         },
     };
-    let rep = match run_queue(&problem, &tiling, store, steps, QueueOptions { workers, seed, block, progress: true }) {
+    if resume && disk.is_none() {
+        eprintln!("dyne-native-flow3d: --resume needs --disk");
+        return ExitCode::from(2);
+    }
+    let opts = QueueOptions { workers, seed, block, progress: disk.is_none() };
+    let result = match &disk {
+        None => run_queue(&problem, &tiling, store, steps, opts),
+        Some(d) => run_blocks(&problem, &tiling, store, std::path::Path::new(d), steps, opts, resume, (grid, parts, tau, speed)),
+    };
+    let rep = match result {
         Ok(r) => r,
         Err(e) => {
             eprintln!("dyne-native-flow3d: {e}");

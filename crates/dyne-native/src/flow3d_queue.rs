@@ -378,7 +378,25 @@ pub fn run_queue(
     steps: u64,
     opts: QueueOptions,
 ) -> io::Result<QueueReport> {
+    run_queue_from(problem, tiling, store, None, steps, opts)
+}
+
+/// As [`run_queue`], but when `start` is `Some(parity)` the store already holds every region's state
+/// in that parity (all regions at the same step, for example after an earlier run), and the run
+/// continues from it instead of writing the initial state. The final state is in parity
+/// [`QueueReport::parity`]. Within one block a task reads one parity and writes only the other, so
+/// when a run of a single block is interrupted, the parity it started from is still intact: running
+/// one block at a time is what makes a long run resumable (`dyne-native-flow3d --resume`).
+pub fn run_queue_from(
+    problem: &Flow3dProblem,
+    tiling: &Tiling,
+    store: &dyn Store,
+    start: Option<usize>,
+    steps: u64,
+    opts: QueueOptions,
+) -> io::Result<QueueReport> {
     let t0 = Instant::now();
+    let p0 = start.unwrap_or(0);
     let k = tiling.regions.len();
     let block = opts.block.max(1);
     let blocks = steps.div_ceil(block);
@@ -394,10 +412,12 @@ pub fn run_queue(
         }
     };
     let mut written = 0u64;
-    for (j, r) in tiling.regions.iter().enumerate() {
-        let f = initial(problem, r);
-        store.put(j, 0, &f)?;
-        written += (f.len() * 8) as u64;
+    if start.is_none() {
+        for (j, r) in tiling.regions.iter().enumerate() {
+            let f = initial(problem, r);
+            store.put(j, 0, &f)?;
+            written += (f.len() * 8) as u64;
+        }
     }
     let sched = Mutex::new(Sched {
         level: vec![0; k],
@@ -405,7 +425,7 @@ pub fn run_queue(
         rng: opts.seed,
         task_bytes: 0,
         shown: 0,
-        report: QueueReport { bytes_written: written, parity: (blocks % 2) as usize, ..Default::default() },
+        report: QueueReport { bytes_written: written, parity: ((p0 as u64 + blocks) % 2) as usize, ..Default::default() },
         error: None,
     });
     let cv = Condvar::new();
@@ -444,7 +464,7 @@ pub fn run_queue(
                 };
                 // Run it outside the lock.
                 let (pl, kk) = plan_for(j, b);
-                let p = (b % 2) as usize;
+                let p = ((p0 as u64 + b) % 2) as usize;
                 let result =
                     advance(problem, tiling, store, pl, j, p, kk).and_then(|(out, read)| store.put(j, 1 - p, &out).map(|_| read));
                 let mut s = sched.lock().expect("scheduler lock");
@@ -585,6 +605,22 @@ mod tests {
             let got = gather(&t, &s, rep.parity).unwrap();
             assert_eq!(bits(&got), bits(&want), "parts {parts:?} block {block}");
         }
+    }
+
+    #[test]
+    fn continuing_block_by_block_equals_one_run() {
+        let n = [12, 9, 7];
+        let p = Flow3dProblem::room(n, 0.8, 0.04);
+        let want = single(&p, 20);
+        let t = Tiling::new(n, [3, 2, 2]);
+        let s = MemStore::new(t.regions().len());
+        let opts = QueueOptions { workers: 3, seed: 5, block: 4, progress: false };
+        // 4 steps, then 4 + 4 + 4 + 4 more, each continuing from where the store is.
+        let mut rep = run_queue(&p, &t, &s, 4, opts).unwrap();
+        for _ in 0..4 {
+            rep = run_queue_from(&p, &t, &s, Some(rep.parity), 4, opts).unwrap();
+        }
+        assert_eq!(bits(&gather(&t, &s, rep.parity).unwrap()), bits(&want));
     }
 
     #[test]
