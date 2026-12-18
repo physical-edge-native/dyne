@@ -17,3 +17,16 @@ const char *dyne_energy_check(int32_t bytes, int32_t rate_per_s, int32_t seconds
     if (seconds < 1 || seconds > 3600) return "seconds must be 1..3600";
     return NULL;
 }
+
+const char *dyne_energy_check_mark(int32_t mark_gpio)
+{
+    if (mark_gpio == -1) return NULL;
+    if (mark_gpio < 0 || mark_gpio > 33) return "mark_gpio must be -1 or an output pin 0..33";
+    return NULL;
+}
+
+const char *dyne_energy_check_radio(int32_t off_s, int32_t mark_gpio)
+{
+    if (off_s < 1 || off_s > 3600) return "off_s must be 1..3600";
+    return dyne_energy_check_mark(mark_gpio);
+}

@@ -137,6 +137,7 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (dyne_energy_radio_off()) return; /* issue #466: the radio is off on purpose; energy_radio starts it again */
         ESP_LOGW(TAG, "wifi disconnected, retrying...");
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_wifi_connect();
