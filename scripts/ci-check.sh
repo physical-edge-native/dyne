@@ -258,7 +258,8 @@
 #  65. G1's 3D airflow split into regions (issue #487, design record docs/design/2026-12-18-g1-room-airflow.md,
 #      condition P3a): dyne-native-flow3d on the room at 64x48x32 for 60 steps, as 1, 2, 8 and 27 regions with
 #      different worker counts and queue seeds (the last with the regions on disk), gives the same SHA-256 of the
-#      final state every time, equal to the pinned 49c526e5..., and every value is finite.
+#      final state every time, equal to the pinned 49c526e5..., and every value is finite; a disk run stopped at
+#      step 30 and continued with --resume gives the same digest.
 #  66. G1's three-way comparison at the coarse size in simulation (issue #487 with #486's placement): the example
 #      g1_three_way prints exactly crates/dyne-native/examples/g1_three_way.txt: the room at 32x24x12 split by
 #      walls and places, by places only, by multilevel, and all central, with bytes, byte-hops, hops, memory and
@@ -1456,9 +1457,18 @@ for F3_ARGS in "--parts 1x1x1 --workers 1 --seed 1" "--parts 2x1x1 --workers 2 -
     printf '%s\n' "$F3_GOT"; F3_OK=0
   fi
 done
-rm -rf "$F3_DIR"
+# Resume (issue #487): 30 steps on disk in blocks of 6, then --resume to 60, gives the same digest.
+F3_DIR2=$(mktemp -d)
+target/release/dyne-native-flow3d --grid 64x48x32 --steps 30 --parts 4x3x2 --workers 3 --block 6 --disk "$F3_DIR2" > /dev/null 2>&1 || true
+F3_GOT=$(target/release/dyne-native-flow3d --grid 64x48x32 --steps 60 --parts 4x3x2 --workers 3 --block 6 --disk "$F3_DIR2" --resume 2>&1 | tr -d '\r' || true)
+if [ "$(printf '%s\n' "$F3_GOT" | sed -n 's/^sha256 //p')" = "$F3_WANT" ] && printf '%s\n' "$F3_GOT" | grep -q '^resume from step 30$'; then
+  F3_N=$((F3_N + 1))
+else
+  printf '%s\n' "$F3_GOT"; F3_OK=0
+fi
+rm -rf "$F3_DIR" "$F3_DIR2"
 if [ "$F3_OK" -eq 1 ]; then
-  echo "flow3d-split    PASS ($F3_N runs with 1, 2, 8 and 27 regions, memory and disk, all sha256 ${F3_WANT:0:16}...)"
+  echo "flow3d-split    PASS ($F3_N runs with 1, 2, 8 and 27 regions, memory and disk, one resumed at step 30, all sha256 ${F3_WANT:0:16}...)"
 else
   echo "flow3d-split    FAIL (want sha256 $F3_WANT in every run; issue #487)"; fail=1
 fi
