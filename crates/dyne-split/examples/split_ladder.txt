@@ -1,0 +1,44 @@
+Every device figure is a placeholder (cited specifications where named in the source); GPU rows are
+estimates from the cost model, without kernel launch time (microseconds per layer on a real GPU).
+
+main network: network [48, 48, 48, 16], 5488 parameters, 43.2 KiB of f64 weights and inputs; one inference = 3 steps (one per layer)
+  one ESP32 board holds 16 KiB (mlp-core's device build, 2048 parameters): too big for one board
+  one large GPU-class device (estimate; a GPU executor is planned on a GTX 1060):
+    devices: 1 needed, 1 used; memory per device at most 43.2 KiB of 24 GiB
+    per inference (cost model): 0 bytes between devices, 0.025 us time, 1.117e-5 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+  a few cheap GPU-class devices (estimate; a GPU executor is planned on a GTX 1060):
+    devices: 1 needed, 1 used; memory per device at most 43.2 KiB of 6 GiB
+    per inference (cost model): 0 bytes between devices, 0.230 us time, 2.765e-5 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+  the cores of a PC's CPU (placeholder figures):
+    devices: 1 needed, 1 used; memory per device at most 43.2 KiB of 2 GiB
+    per inference (cost model): 0 bytes between devices, 3.226 us time, 4.838e-5 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+  ESP32 boards (placeholder figures; memory = mlp-core's device build (2048 parameters)):
+    devices: 3 needed, 3 used; memory per device at most 14.9 KiB of 16 KiB
+    boards' rules: 2 neighbours at most (limit 4); 86 vertices on the fullest board
+    per inference (cost model): 6912 bytes between devices, 9.754 ms time, 5.852e-3 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+
+erg's per-leg policy: network [67, 48, 48, 8], 6008 parameters, 47.5 KiB of f64 weights and inputs; one inference = 3 steps (one per layer)
+  one ESP32 board holds 16 KiB (mlp-core's device build, 2048 parameters): too big for one board
+  one large GPU-class device (estimate; a GPU executor is planned on a GTX 1060):
+    devices: 1 needed, 1 used; memory per device at most 47.5 KiB of 24 GiB
+    per inference (cost model): 0 bytes between devices, 0.027 us time, 1.226e-5 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+  a few cheap GPU-class devices (estimate; a GPU executor is planned on a GTX 1060):
+    devices: 1 needed, 1 used; memory per device at most 47.5 KiB of 6 GiB
+    per inference (cost model): 0 bytes between devices, 0.253 us time, 3.036e-5 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+  the cores of a PC's CPU (placeholder figures):
+    devices: 1 needed, 1 used; memory per device at most 47.5 KiB of 2 GiB
+    per inference (cost model): 0 bytes between devices, 3.542 us time, 5.314e-5 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+  ESP32 boards (placeholder figures; memory = mlp-core's device build (2048 parameters)):
+    devices: 3 needed, 3 used; memory per device at most 16.0 KiB of 16 KiB
+    boards' rules: 2 neighbours at most (limit 4); 73 vertices on the fullest board
+    per inference (cost model): 4944 bytes between devices, 9.307 ms time, 4.309e-3 J
+    output equals mlp-core's unsplit inference bit for bit: yes; split run equals the one-device run: yes
+
+heat on a 41x41 grid, 60 steps, four CPU cores: split run equals the one-device run bit for bit: yes

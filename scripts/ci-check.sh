@@ -294,6 +294,10 @@
 #      median step, slow steps and resends of each shape on one shared radio channel (issue #435, placeholder figures),
 #      and the step skew between boards and the age of the values they use (issue #461).
 #      The boards_sim tests of step 57 check the channel model itself.
+#  60. a network too big for one small device, split across smaller ones (issue #469): the example split_ladder prints
+#      exactly crates/dyne-split/examples/split_ladder.txt: two networks (48-48-48-16 and erg's 67-48-48-8) on four
+#      sets of devices with placeholder figures, each on the fewest devices that hold it, every run equal to
+#      mlp-core's unsplit inference bit for bit, and a heat sanity line.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1722,6 +1726,17 @@ elif (cd crates/split-actor && "${FUEL_CARGO[@]}" build -q --release --target wa
   echo "predict-steps    PASS (rustc $FUEL_TOOLCHAIN; instructions per step by board and the predicted step time equal $PB)"
 else
   printf '%s\n' "${PB_GOT:-}"; echo "predict-steps    FAIL (want the output in $PB; issue #419)"; fail=1
+fi
+
+echo "== [60] a network too big for one small device, split across smaller ones (issue #469) =="
+LD=crates/dyne-split/examples/split_ladder.txt
+LD_GOT=$(cargo run -q --release -p dyne-split --example split_ladder 2>&1 | tr -d '\r' || true)
+if [ "$LD_GOT" = "$(tr -d '\r' < "$LD")" ] \
+   && [ "$(printf '%s\n' "$LD_GOT" | grep -c "inference bit for bit: yes; split run equals the one-device run: yes")" -eq 8 ] \
+   && printf '%s\n' "$LD_GOT" | grep -q 'heat .*bit for bit: yes$'; then
+  echo "split-ladder     PASS (output equals $LD; 8 runs on four device sets equal mlp-core's unsplit inference bit for bit)"
+else
+  printf '%s\n' "$LD_GOT"; echo "split-ladder     FAIL (want the output in $LD; issue #469)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
