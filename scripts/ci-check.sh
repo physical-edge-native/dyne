@@ -255,6 +255,10 @@
 #      exactly crates/dyne-split/examples/split_compare_structure.txt: five cases on boards (heat, waves, a quadruped,
 #      two networks), every split bit-exact, the counted measures, the verdicts on H1-H4, and robustness (R) under
 #      30 % loss over 5 seeds, reported without a hypothesis.
+#  65. G1's 3D airflow split into regions (issue #487, design record docs/design/2026-12-18-g1-room-airflow.md,
+#      condition P3a): dyne-native-flow3d on the room at 64x48x32 for 60 steps, as 1, 2, 8 and 27 regions with
+#      different worker counts and queue seeds (the last with the regions on disk), gives the same SHA-256 of the
+#      final state every time, equal to the pinned 49c526e5..., and every value is finite.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1430,6 +1434,29 @@ if [ "$CS_GOT" = "$(tr -d '\r' < "$CS")" ] && [ "$(printf '%s\n' "$CS_GOT" | gre
   echo "structure-compare PASS (output equals $CS; $(printf '%s\n' "$CS_GOT" | grep -c ': held$') of 4 hypotheses held)"
 else
   printf '%s\n' "$CS_GOT"; echo "structure-compare FAIL (want the output in $CS; issue #472)"; fail=1
+fi
+
+echo "== [65] G1 3D airflow: same SHA-256 for 1, 2, 8, 27 regions and any queue order (issue #487) =="
+F3_WANT=49c526e550fc313d65c73c8c7a85f6ddc98af1c80f176611b09e117b8547aaee
+F3_DIR=$(mktemp -d)
+F3_OK=1
+F3_N=0
+cargo build -q --release -p dyne-native --bin dyne-native-flow3d
+for F3_ARGS in "--parts 1x1x1 --workers 1 --seed 1" "--parts 2x1x1 --workers 2 --seed 2" \
+               "--parts 2x2x2 --workers 4 --seed 3" "--parts 3x3x3 --workers 3 --seed 4 --disk $F3_DIR"; do
+  # shellcheck disable=SC2086
+  F3_GOT=$(target/release/dyne-native-flow3d --grid 64x48x32 --steps 60 $F3_ARGS 2>&1 | tr -d '\r' || true)
+  if [ "$(printf '%s\n' "$F3_GOT" | sed -n 's/^sha256 //p')" = "$F3_WANT" ] && printf '%s\n' "$F3_GOT" | grep -q '^finite: yes$'; then
+    F3_N=$((F3_N + 1))
+  else
+    printf '%s\n' "$F3_GOT"; F3_OK=0
+  fi
+done
+rm -rf "$F3_DIR"
+if [ "$F3_OK" -eq 1 ]; then
+  echo "flow3d-split    PASS ($F3_N runs with 1, 2, 8 and 27 regions, memory and disk, all sha256 ${F3_WANT:0:16}...)"
+else
+  echo "flow3d-split    FAIL (want sha256 $F3_WANT in every run; issue #487)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
