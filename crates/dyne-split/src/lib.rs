@@ -41,6 +41,7 @@ pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;
 pub mod build;
+pub mod central;
 pub mod exec;
 pub mod instructions;
 pub mod partition;
