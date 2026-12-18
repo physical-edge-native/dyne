@@ -1,16 +1,19 @@
 //! A network too big for one small device, split across smaller ones. The same dense network (a multilayer
 //! perceptron, MLP) is given to four sets of devices: one large GPU-class device, a few cheap GPU-class devices,
-//! the cores of a PC's CPU, and ESP32 boards. For each set the example takes the fewest devices whose memory holds
-//! the network, lets the cost model choose the split ([`Choice::Auto`]), runs it on the PC with one thread per
-//! device, and checks the output against mlp-core's own unsplit inference, bit for bit. Runs on a PC only.
+//! the cores of a PC's CPU, and ESP32 boards. Each set uses the fewest devices that hold the network's
+//! **structure-aware split**: the rows of each layer in consecutive blocks, read from the network's computation
+//! graph. Where more than one device is needed, the general graph partitioners (greedy and multilevel) are shown
+//! as the **baseline** on the same devices, including where they do better. A last set puts a central GPU PC next
+//! to three boards: all on the PC, all on the boards, or shared. Every split is run on the PC with one thread per
+//! device and checked against mlp-core's own unsplit inference, bit for bit. Runs on a PC only.
 //!
 //!     cargo run --release -p dyne-split --example split_ladder
 //!
 //! **Why these widths.** On a board, a network runs in the device build of mlp-core (`--features small`, one 64 KiB
 //! page of WebAssembly memory), which loads at most 2048 parameters: 16 KiB of f64 weights. On the PC, the unsplit
 //! reference is mlp-core's full build, which loads at most 8192. The main network, 48-48-48-16, has 5488 parameters:
-//! about 2.7 times one board's limit, so one board refuses it and the cost model needs three boards, which stay
-//! within the boards' limit of 4 neighbours. A larger network could not be checked against mlp-core's full build.
+//! about 2.7 times one board's limit, so one board refuses it and the layer-row split needs three boards, within
+//! the boards' limit of 4 neighbours. A larger network could not be checked against mlp-core's full build.
 //! The second network is erg's per-leg policy, 67-48-48-8 (6008 parameters, the sizes of `split_leg_policy`).
 //!
 //! **Every device figure is a placeholder.** Where a figure comes from a published specification, the comment
@@ -26,8 +29,9 @@
 use dyne_split::board::{HeatGrid, MAX_LINKS, most_neighbours};
 use dyne_split::build::{mlp, mlp_rows};
 use dyne_split::mlp_model::MlpVertices;
-use dyne_split::pipeline::{split_and_run, Choice, Error, Options, Outcome};
-use dyne_split::{Device, Devices, Link, Problem, Split};
+use dyne_split::partition::{GreedyOptions, MultilevelOptions};
+use dyne_split::pipeline::{split_and_run, Choice, Options, Outcome};
+use dyne_split::{Device, Devices, Link, Problem, Split, Violation};
 use mlp_core::{new_mlp, Mlp, LOAD_OK};
 
 /// One board's limit for a network's weights: mlp-core's device build loads at most 2048 parameters (f64).
@@ -153,20 +157,53 @@ fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|y| y.to_bits()).collect()
 }
 
-/// The fewest devices of `set` that hold the network, the split the cost model chose there, and the run.
+/// A split run with the given choice on `d`; violations are reported, not refused, so that a baseline that breaks a
+/// limit is shown with the reason.
+fn run(problem: &Problem, d: &Devices, net: &MlpVertices, choice: Choice) -> Outcome {
+    let mut o = Options::new(choice);
+    o.allow_violations = true;
+    split_and_run(problem, d, net, net.steps(), &o).expect("split and run")
+}
+
+/// The structure-aware split: the rows of each layer in `n` consecutive blocks, the inputs with the first block.
+fn rows(widths: &[usize], n: usize) -> Split {
+    mlp_rows(widths, n, 0)
+}
+
+/// The fewest devices of `set` whose memory holds the structure-aware split, and its run.
 fn fewest(set: &Set, problem: &Problem, widths: &[usize], net: &MlpVertices) -> Option<(usize, Outcome)> {
-    for n in 1..=set.max {
-        let d = devices(set, n);
-        // the rows of each layer in n blocks, as a known shape; Auto adds the general partitioners (within the
-        // boards' neighbour limit)
-        let extra = if n > 1 { vec![mlp_rows(widths, n, 0)] } else { vec![Split { device: vec![0; problem.len()] }] };
-        match split_and_run(problem, &d, net, net.steps(), &Options::new(Choice::Auto(extra))) {
-            Ok(out) if !set.boards || most_neighbours(problem, &out.split) <= MAX_LINKS => return Some((n, out)),
-            Ok(_) | Err(Error::Violations(..)) => continue,
-            Err(e) => panic!("{}: {e:?}", set.name),
-        }
+    (1..=set.max).find_map(|n| {
+        let out = run(problem, &devices(set, n), net, Choice::Given(rows(widths, n)));
+        let fits = out.violations.is_empty() && (!set.boards || most_neighbours(problem, &out.split) <= MAX_LINKS);
+        fits.then_some((n, out))
+    })
+}
+
+/// One printed row: traffic, time and energy per inference by the cost model, the limits it breaks, and the bits.
+fn row(label: &str, out: &Outcome, problem: &Problem, net: &MlpVertices, reference: &[f64], boards: bool) {
+    let steps = net.steps();
+    let most = out.report.devices.iter().map(|c| c.memory).max().unwrap_or(0);
+    let same = bits(net.output(&out.split_run.values)) == bits(reference);
+    let mut broken: Vec<String> = out
+        .violations
+        .iter()
+        .map(|v| match v {
+            Violation::Memory { device, need, have } => format!("device {device} needs {:.1} KiB of {}", *need as f64 / 1024.0, kib(*have)),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    if boards && most_neighbours(problem, &out.split) > MAX_LINKS {
+        broken.push(format!("{} neighbours (limit {MAX_LINKS})", most_neighbours(problem, &out.split)));
     }
-    None
+    println!(
+        "    {label}: {} B, {}, {:.3e} J per inference; memory per device at most {:.1} KiB; {}; bit-exact: {}",
+        out.report.bytes * steps,
+        time(out.report.step_s * steps as f64),
+        out.report.joules * steps as f64,
+        most as f64 / 1024.0,
+        if broken.is_empty() { "within the limits".to_string() } else { format!("breaks: {}", broken.join(", ")) },
+        yes(same && out.bit_exact)
+    );
 }
 
 fn ladder(title: &str, widths: &[usize]) {
@@ -178,30 +215,52 @@ fn ladder(title: &str, widths: &[usize]) {
     let net = MlpVertices::new(&m, x);
     let problem = mlp(widths);
     let weights: u64 = problem.vertices.iter().map(|v| v.memory).sum();
-    let steps = net.steps();
-    println!("{title}: network {widths:?}, {} parameters, {:.1} KiB of f64 weights and inputs; one inference = {steps} steps (one per layer)", m.n_params(), weights as f64 / 1024.0);
+    println!("{title}: network {widths:?}, {} parameters, {:.1} KiB of f64 weights and inputs; one inference = {} steps (one per layer)", m.n_params(), weights as f64 / 1024.0, net.steps());
     println!("  one ESP32 board holds {} KiB (mlp-core's device build, 2048 parameters): {}", BOARD_WEIGHTS / 1024, if weights > BOARD_WEIGHTS { "too big for one board" } else { "fits one board" });
     for set in sets() {
         let Some((n, out)) = fewest(&set, &problem, widths, &net) else {
-            println!("  {}: does not fit on {} devices", set.name, set.max);
+            println!("  {}: the layer-row split does not fit on {} devices", set.name, set.max);
             continue;
         };
-        let used = (0..n).filter(|d| out.split.device.contains(d)).count();
-        let most = out.report.devices.iter().map(|c| c.memory).max().unwrap_or(0);
-        let same = bits(net.output(&out.split_run.values)) == bits(&reference);
-        println!("  {} ({}):", set.name, set.note);
-        println!("    devices: {n} needed, {used} used; memory per device at most {:.1} KiB of {}", most as f64 / 1024.0, kib(set.device.memory));
-        if set.boards {
-            let rows = (0..n).map(|d| out.split.device.iter().filter(|&&x| x == d).count()).max().unwrap_or(0);
-            println!("    boards' rules: {} neighbours at most (limit {MAX_LINKS}); {rows} vertices on the fullest board", most_neighbours(&problem, &out.split));
+        println!("  {} ({}): {n} device{} needed", set.name, set.note, if n == 1 { "" } else { "s" });
+        row("structure-aware (layer rows)", &out, &problem, &net, &reference, set.boards);
+        if n > 1 {
+            // the general partitioners, as the baseline to compare with (within the boards' neighbour limit)
+            let d = devices(&set, n);
+            let lim = if set.boards { Some(MAX_LINKS) } else { None };
+            let g = run(&problem, &d, &net, Choice::Greedy(GreedyOptions { max_neighbours: lim, ..GreedyOptions::default() }));
+            row("baseline: greedy", &g, &problem, &net, &reference, set.boards);
+            let ml = run(&problem, &d, &net, Choice::Multilevel(MultilevelOptions { max_neighbours: lim, ..MultilevelOptions::default() }));
+            row("baseline: multilevel", &ml, &problem, &net, &reference, set.boards);
         }
-        println!(
-            "    per inference (cost model): {} bytes between devices, {} time, {:.3e} J",
-            out.report.bytes * steps,
-            time(out.report.step_s * steps as f64),
-            out.report.joules * steps as f64
-        );
-        println!("    output equals mlp-core's unsplit inference bit for bit: {}; split run equals the one-device run: {}", yes(same), yes(out.bit_exact));
+    }
+    central_and_edge(widths, &problem, &net, &reference);
+}
+
+/// A central GPU PC with three ESP32 boards; the inputs come from board 1's sensors. All on the PC, all on the
+/// boards, or shared: the first layer on the boards and the rest on the PC. Estimates from the cost model.
+fn central_and_edge(widths: &[usize], problem: &Problem, net: &MlpVertices, reference: &[f64]) {
+    let all = sets();
+    let (gpu, board) = (&all[1], &all[3]);
+    let mut pc = gpu.device;
+    pc.central = true;
+    let mut d = Devices { devices: vec![pc, board.device, board.device, board.device], links: Vec::new() };
+    for a in 0..4 {
+        for b in a + 1..4 {
+            // every link is the boards' Wi-Fi (placeholder): the PC is reached over the same radio
+            let (bytes_per_s, latency_s, joules_per_bit) = board.link;
+            d.links.push(Link { a, b, bytes_per_s, latency_s, loss: 0.0, joules_per_bit });
+        }
+    }
+    let n_in = widths[0];
+    let on_boards = rows(widths, 3).device.iter().map(|&x| x + 1).collect::<Vec<_>>();
+    let first_layer_end = n_in + widths[1];
+    let central: Vec<usize> = (0..problem.len()).map(|v| if v < n_in { 1 } else { 0 }).collect();
+    let shared: Vec<usize> = (0..problem.len()).map(|v| if v < first_layer_end { on_boards[v] } else { 0 }).collect();
+    println!("  a central GPU PC (as the cheap GPU-class device, estimate) and three ESP32 boards, inputs from board 1:");
+    for (label, device) in [("all on the central PC", central), ("all on the boards (layer rows)", on_boards.clone()), ("shared: first layer on the boards, the rest on the PC", shared)] {
+        let out = run(problem, &d, net, Choice::Given(Split { device }));
+        row(label, &out, problem, net, reference, true);
     }
 }
 
