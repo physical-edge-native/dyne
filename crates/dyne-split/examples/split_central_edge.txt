@@ -1,0 +1,25 @@
+Every figure is a placeholder; the central rows are estimates from the cost model (no GPU ran).
+
+network 48-48-48-16, inputs = the household's sensor readings; boards hold 16 KiB of weights (split_ladder):
+  next to a home PC in the household (estimate):
+    all central: 1152 B, 4.152 ms, 9.492e-4 J per inference; allowed; bit-exact: yes
+    all edge: 6912 B, 9.754 ms, 5.852e-3 J per inference; allowed; bit-exact: yes
+    shared: 3456 B, 10.152 ms, 2.919e-3 J per inference; allowed; bit-exact: yes
+    chosen by the cost model among the allowed: all central
+  next to a cloud GPU outside the household (estimate):
+    all central: 1152 B, 94.152 ms, 9.328e-4 J per inference; refused: 48 readings would leave the household's domain; bit-exact: yes
+    all edge: 6912 B, 9.754 ms, 5.852e-3 J per inference; allowed; bit-exact: yes
+    shared: 3456 B, 280.152 ms, 2.909e-3 J per inference; allowed; bit-exact: yes
+    chosen by the cost model among the allowed: all edge
+
+heat on a 41x41 grid, five points are the household's thermometers; 60 steps:
+  next to a home PC in the household (estimate):
+    all central: 200 B, 3.040 ms, 1.749e-4 J per step; allowed; bit-exact: yes
+    all edge: 1312 B, 3.230 ms, 1.218e-3 J per step; allowed; bit-exact: yes
+    shared: 2080 B, 3.960 ms, 1.701e-3 J per step; allowed; bit-exact: yes
+    chosen by the cost model among the allowed: all central
+  next to a cloud GPU outside the household (estimate):
+    all central: 200 B, 93.040 ms, 1.663e-4 J per step; refused: 5 readings would leave the household's domain; bit-exact: yes
+    all edge: 1312 B, 3.230 ms, 1.218e-3 J per step; allowed; bit-exact: yes
+    shared: 2080 B, 93.960 ms, 1.693e-3 J per step; allowed; bit-exact: yes
+    chosen by the cost model among the allowed: all edge

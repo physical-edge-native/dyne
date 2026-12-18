@@ -232,6 +232,11 @@
 #      to biot, issue #331): five readings on the plain 33x33 grid, a 3x2 split with loss and latency, nudged every
 #      5 steps, equals the single-device run bit for bit with the pinned CRC-32 43d29ef2 (A4 and A6 of
 #      docs/2026-12-12-bit-exact-conditions.md).
+#  62. sharing with a central machine in the split decision (issue #473): the example split_central_edge prints exactly
+#      crates/dyne-split/examples/split_central_edge.txt: a network and a heat field whose sensor readings belong to a
+#      household, each all central, all edge and shared, next to a home PC (in the household) and a cloud GPU
+#      (outside it); sending readings to the cloud is refused, the cost model chooses among the allowed, every run is
+#      bit-exact. The candidates' own tests are in step 1 (dyne_split::central).
 #  60. a network too big for one small device, split across smaller ones (issue #469): the example split_ladder prints
 #      exactly crates/dyne-split/examples/split_ladder.txt: two networks (48-48-48-16 and erg's 67-48-48-8) on four
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
@@ -1388,6 +1393,16 @@ if [ "$SF_GOT" = "$(tr -d '\r' < "$SF")" ] && [ "$(printf '%s\n' "$SF_GOT" | gre
   echo "split-structure  PASS (output equals $SF; 8 runs from the MJCF joint tree and the .dynm graph, all bit-exact)"
 else
   printf '%s\n' "$SF_GOT"; echo "split-structure  FAIL (want the output in $SF; issue #472)"; fail=1
+fi
+
+echo "== [62] sharing with a central machine: all central, all edge, shared (issue #473) =="
+CE=crates/dyne-split/examples/split_central_edge.txt
+CE_GOT=$(cargo run -q --release -p dyne-split --example split_central_edge 2>&1 | tr -d '\r' || true)
+if [ "$CE_GOT" = "$(tr -d '\r' < "$CE")" ] && [ "$(printf '%s\n' "$CE_GOT" | grep -c 'bit-exact: yes$')" -eq 12 ] \
+   && [ "$(printf '%s\n' "$CE_GOT" | grep -c "refused: .* readings would leave the household's domain")" -eq 2 ]; then
+  echo "central-edge     PASS (output equals $CE; 12 runs bit-exact; readings to the cloud refused in both problems)"
+else
+  printf '%s\n' "$CE_GOT"; echo "central-edge     FAIL (want the output in $CE; issue #473)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
