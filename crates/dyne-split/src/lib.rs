@@ -41,10 +41,12 @@ pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;
 pub mod build;
+pub mod central;
 pub mod exec;
 pub mod instructions;
 pub mod measures;
 pub mod partition;
+pub mod solver_choice;
 pub mod structure;
 #[cfg(feature = "std")]
 pub mod threads;

@@ -237,14 +237,24 @@
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
 #      split, greedy and multilevel as the baseline, and a central GPU PC with three boards (all central, all edge,
 #      shared); all 18 runs equal mlp-core's unsplit inference bit for bit, and a heat sanity line.
-#  64. structure-aware splits against greedy and multilevel, judged by the design record (H1-H4), plus R under 30 % loss over 5 seeds
-#      docs/design/2026-12-18-structure-aware-split-measures.md (issue #472): the example split_compare_structure prints
-#      exactly crates/dyne-split/examples/split_compare_structure.txt: five cases on boards (heat, waves, a quadruped,
-#      two networks), every split bit-exact, the counted measures and the verdicts on H1-H4.
 #  61. splits read from a model's own structure (issue #472): the example split_from_structure prints exactly
 #      crates/dyne-split/examples/split_from_structure.txt: a quadruped's joint tree read from MJCF and erg's leg
 #      network read from its .dynm, each split by its structure (per limb; rows, and whole layers) and by greedy and
 #      multilevel as the baseline, every run bit-exact; the MJCF reader's own tests are in step 1.
+#  62. sharing with a central machine in the split decision (issue #473): the example split_central_edge prints exactly
+#      crates/dyne-split/examples/split_central_edge.txt: a network and a heat field whose sensor readings belong to a
+#      household, each all central, all edge and shared, next to a home PC (in the household) and a cloud GPU
+#      (outside it); sending readings to the cloud is refused, the cost model chooses among the allowed, every run is
+#      bit-exact. The candidates' own tests are in step 1 (dyne_split::central).
+#  63. classical or learned solver per region in the split decision (issue #474): the example split_solver_choice prints
+#      exactly crates/dyne-split/examples/split_solver_choice.txt: with the learned solver's defect measured in step 23,
+#      a strict accuracy target refuses it in every region and a looser one allows it; the module's tests (step 1)
+#      cover a region where it is chosen.
+#  64. structure-aware splits against greedy and multilevel, judged by the design record
+#      docs/design/2026-12-18-structure-aware-split-measures.md (issue #472): the example split_compare_structure prints
+#      exactly crates/dyne-split/examples/split_compare_structure.txt: five cases on boards (heat, waves, a quadruped,
+#      two networks), every split bit-exact, the counted measures, the verdicts on H1-H4, and robustness (R) under
+#      30 % loss over 5 seeds, reported without a hypothesis.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1392,6 +1402,25 @@ if [ "$SF_GOT" = "$(tr -d '\r' < "$SF")" ] && [ "$(printf '%s\n' "$SF_GOT" | gre
   echo "split-structure  PASS (output equals $SF; 8 runs from the MJCF joint tree and the .dynm graph, all bit-exact)"
 else
   printf '%s\n' "$SF_GOT"; echo "split-structure  FAIL (want the output in $SF; issue #472)"; fail=1
+fi
+
+echo "== [62] sharing with a central machine: all central, all edge, shared (issue #473) =="
+CE=crates/dyne-split/examples/split_central_edge.txt
+CE_GOT=$(cargo run -q --release -p dyne-split --example split_central_edge 2>&1 | tr -d '\r' || true)
+if [ "$CE_GOT" = "$(tr -d '\r' < "$CE")" ] && [ "$(printf '%s\n' "$CE_GOT" | grep -c 'bit-exact: yes$')" -eq 12 ] \
+   && [ "$(printf '%s\n' "$CE_GOT" | grep -c "refused: .* readings would leave the household's domain")" -eq 2 ]; then
+  echo "central-edge     PASS (output equals $CE; 12 runs bit-exact; readings to the cloud refused in both problems)"
+else
+  printf '%s\n' "$CE_GOT"; echo "central-edge     FAIL (want the output in $CE; issue #473)"; fail=1
+fi
+
+echo "== [63] classical or learned solver per region (issue #474) =="
+SC=crates/dyne-split/examples/split_solver_choice.txt
+SC_GOT=$(cargo run -q --release -p dyne-split --example split_solver_choice 2>&1 | tr -d '\r' || true)
+if [ "$SC_GOT" = "$(tr -d '\r' < "$SC")" ]; then
+  echo "solver-choice    PASS (output equals $SC: the measured defect refuses the learned solver under a strict target)"
+else
+  printf '%s\n' "$SC_GOT"; echo "solver-choice    FAIL (want the output in $SC; issue #474)"; fail=1
 fi
 
 echo "== [64] structure-aware splits against the baseline partitioners, H1-H4 (issue #472) =="

@@ -1,0 +1,7 @@
+1D heat chain, 65 points on 4 devices, 39 steps; per region: classical or learned
+learned solver's defect: 1.410e-4 over 39 steps (measured, CI step 23); other figures are placeholders
+  target 1e-5: chosen ["classical", "classical", "classical", "classical"]; bound 0.000e0; step 2.024 ms by the cost model
+    refused: region 0 learned (accuracy), region 1 learned (accuracy), region 2 learned (accuracy), region 3 learned (accuracy)
+  target 1e-3: chosen ["classical", "classical", "classical", "classical"]; bound 0.000e0; step 2.024 ms by the cost model
+    refused: none (learned allowed in every region, not chosen: it costs more per point here)
+  measured in CI step 23 with learned on regions 1 and 3: bound 1.410e-4 (the sum of defects; final error 5.065e-05)
