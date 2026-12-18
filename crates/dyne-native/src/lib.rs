@@ -27,6 +27,8 @@
 //!   fixed order of floating-point operations;
 //! - [`flow3d`]: a room's 3D airflow (lattice Boltzmann, D3Q19) split into regions, bit-exact
 //!   however it is split and in whatever order regions are computed (issue #487, G1);
+//! - [`flow3d_parts`]: [`flow3d`] over any assignment of cells to devices, with the messages counted
+//!   (G1's three-way comparison);
 //! - [`flow3d_queue`]: a work queue that advances [`flow3d`]'s regions with worker threads in any
 //!   order their dependencies allow, with the regions in memory or on disk (issue #487, G1);
 //! - [`convergence`]: the convergence-order check of the wave solvers against analytic standing waves.
@@ -38,6 +40,7 @@
 pub mod convergence;
 pub mod decomp;
 pub mod flow3d;
+pub mod flow3d_parts;
 pub mod flow3d_queue;
 pub mod halo;
 pub mod patch;

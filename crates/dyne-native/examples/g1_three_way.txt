@@ -1,0 +1,12 @@
+G1 three-way comparison, coarse size, simulation (issue #487)
+room 32x24x12 cells (9216 cells, 6.72 x 4.80 x 2.40 m), 60 steps, 16 devices, radio reach 3 m (placeholder)
+split                    | bytes/step | byte-hops/step | most hops | largest device memory | most neighbours | bit-exact
+A  walls and places      |     690840 |         690840 |         1 |          257792 bytes |               5 | yes
+A' places only           |     690840 |         690840 |         1 |          257792 bytes |               5 | yes
+B  general (multilevel)  |     788576 |        1188488 |         3 |          245024 bytes |              12 | yes
+C  all central           |        512 |            512 | 1 each way |         2801664 bytes |              16 | yes (it is the single run)
+G1-H1 A sends fewer bytes per step than B: held (690840 vs 788576)
+G1-H2 A's mean hops per byte are no more than B's: held (1.000 vs 1.507)
+G1-H3 C sends more bytes per step through the access point than A over all links: refuted (512 vs 690840)
+G1-H4 C's delay from a reading to its use is longer than A's one-step delay: not judged in simulation (milliseconds on hardware)
+all splits bit-exact: yes
