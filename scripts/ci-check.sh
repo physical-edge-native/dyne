@@ -238,6 +238,11 @@
 #      to biot, issue #331): five readings on the plain 33x33 grid, a 3x2 split with loss and latency, nudged every
 #      5 steps, equals the single-device run bit for bit with the pinned CRC-32 43d29ef2 (A4 and A6 of
 #      docs/2026-12-12-bit-exact-conditions.md).
+#  60. a network too big for one small device, split across smaller ones (issue #469): the example split_ladder prints
+#      exactly crates/dyne-split/examples/split_ladder.txt: two networks (48-48-48-16 and erg's 67-48-48-8) on four
+#      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
+#      split, greedy and multilevel as the baseline, and a central GPU PC with three boards (all central, all edge,
+#      shared); all 18 runs equal mlp-core's unsplit inference bit for bit, and a heat sanity line.
 #  61. splits read from a model's own structure (issue #472): the example split_from_structure prints exactly
 #      crates/dyne-split/examples/split_from_structure.txt: a quadruped's joint tree read from MJCF and erg's leg
 #      network read from its .dynm, each split by its structure (per limb; rows, and whole layers) and by greedy and
@@ -1397,6 +1402,17 @@ if printf '%s\n' "$ND_GOT" | grep -q '^crc32: split 43d29ef2 single 43d29ef2$' \
   echo "nudge-readings   PASS (bit-exact): 5 readings, 3x2 split with loss, crc32 43d29ef2"
 else
   printf '%s\n' "$ND_GOT"; echo "nudge-readings   FAIL (issue #96)"; fail=1
+fi
+
+echo "== [60] a network too big for one small device, split across smaller ones (issue #469) =="
+LD=crates/dyne-split/examples/split_ladder.txt
+LD_GOT=$(cargo run -q --release -p dyne-split --example split_ladder 2>&1 | tr -d '\r' || true)
+if [ "$LD_GOT" = "$(tr -d '\r' < "$LD")" ] \
+   && [ "$(printf '%s\n' "$LD_GOT" | grep -c 'bit-exact: yes$')" -eq 18 ] \
+   && printf '%s\n' "$LD_GOT" | grep -q 'heat .*bit for bit: yes$'; then
+  echo "split-ladder     PASS (output equals $LD; 18 runs: structure-aware splits, baselines, central/edge/shared; all equal mlp-core's unsplit inference bit for bit)"
+else
+  printf '%s\n' "$LD_GOT"; echo "split-ladder     FAIL (want the output in $LD; issue #469)"; fail=1
 fi
 
 echo "== [61] splits read from a model's own structure: MJCF body, .dynm network (issue #472) =="
