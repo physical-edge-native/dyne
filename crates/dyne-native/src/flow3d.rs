@@ -114,6 +114,12 @@ pub struct Flow3dProblem {
     pub tau: f64,
     /// The inlet velocity (lattice units; keep its magnitude at or below about 0.05).
     pub inlet_velocity: [f64; 3],
+    /// Axes that wrap around (periodic). A region must then span the whole axis: the split never
+    /// cuts a periodic axis. All `false` for the room.
+    pub periodic: [bool; 3],
+    /// A body force per unit volume on the air (lattice units), applied with Guo's forcing scheme.
+    /// Zero for the room; when it is zero the collision performs exactly the operations above.
+    pub force: [f64; 3],
 }
 
 /// A block of cells: the lower corner and the size.
@@ -179,8 +185,20 @@ impl Flow3dProblem {
         p[0] + self.n[0] * (p[1] + self.n[1] * p[2])
     }
 
-    /// The kind of the cell at `p`; outside the grid is solid.
+    /// `p` with its periodic coordinates wrapped into the grid; other coordinates unchanged.
+    pub fn wrap(&self, p: [isize; 3]) -> [isize; 3] {
+        let mut q = p;
+        for a in 0..3 {
+            if self.periodic[a] {
+                q[a] = p[a].rem_euclid(self.n[a] as isize);
+            }
+        }
+        q
+    }
+
+    /// The kind of the cell at `p`; outside the grid is solid, except along periodic axes, which wrap.
     pub fn cell(&self, p: [isize; 3]) -> Cell {
+        let p = self.wrap(p);
         if (0..3).any(|a| p[a] < 0 || p[a] as usize >= self.n[a]) {
             return Cell::Solid;
         }
@@ -262,6 +280,8 @@ impl Flow3dProblem {
             cells,
             tau,
             inlet_velocity: [0.0, 0.0, -inlet_speed],
+            periodic: [false; 3],
+            force: [0.0; 3],
         }
     }
 }
@@ -296,11 +316,55 @@ pub fn moments(f: &[f64]) -> (f64, [f64; 3]) {
     (rho, [j[0] / rho, j[1] / rho, j[2] / rho])
 }
 
-/// The post-collision populations of one cell of kind `kind` with populations `f`.
-fn post_collision(kind: Cell, f: &[f64], omega: f64, out: &mut [f64]) {
+/// The velocity of a cell's populations under a body force `force` (Guo's scheme: half the force
+/// is added to the momentum before dividing by the density). With no force it is [`moments`]'s.
+pub fn velocity(f: &[f64], force: [f64; 3]) -> [f64; 3] {
+    if force == [0.0; 3] {
+        return moments(f).1;
+    }
+    let (rho, j) = sums(f);
+    [(j[0] + 0.5 * force[0]) / rho, (j[1] + 0.5 * force[1]) / rho, (j[2] + 0.5 * force[2]) / rho]
+}
+
+/// Density and momentum, in the order of [`moments`].
+fn sums(f: &[f64]) -> (f64, [f64; 3]) {
+    let mut rho = f[0];
+    for v in &f[1..Q] {
+        rho += *v;
+    }
+    let mut j = [f[0] * C[0][0] as f64, f[0] * C[0][1] as f64, f[0] * C[0][2] as f64];
+    for i in 1..Q {
+        for a in 0..3 {
+            j[a] += f[i] * C[i][a] as f64;
+        }
+    }
+    (rho, j)
+}
+
+/// The post-collision populations of one cell of kind `kind` with populations `f`. With a body force,
+/// Guo's scheme (Guo, Zheng and Shi, Phys. Rev. E 65, 046308, 2002): the velocity is
+/// `(j + F/2) / rho` and each population gains
+/// `S_i = (1 − omega/2) · w_i · (3 (c_i − u)·F + 9 (c_i·u)(c_i·F))`.
+fn post_collision(kind: Cell, f: &[f64], omega: f64, force: [f64; 3], out: &mut [f64]) {
     match kind {
         Cell::Solid => out[..Q].fill(0.0),
         Cell::Inlet | Cell::Outlet => out[..Q].copy_from_slice(&f[..Q]),
+        Cell::Fluid if force != [0.0; 3] => {
+            let (rho, j) = sums(f);
+            let u = [(j[0] + 0.5 * force[0]) / rho, (j[1] + 0.5 * force[1]) / rho, (j[2] + 0.5 * force[2]) / rho];
+            let mut feq = [0.0; Q];
+            equilibrium(rho, u, &mut feq);
+            let w = weights();
+            let k = 1.0 - 0.5 * omega;
+            for i in 0..Q {
+                let c = [C[i][0] as f64, C[i][1] as f64, C[i][2] as f64];
+                let cu = (c[0] * u[0] + c[1] * u[1]) + c[2] * u[2];
+                let cf = (c[0] * force[0] + c[1] * force[1]) + c[2] * force[2];
+                let cmu_f = ((c[0] - u[0]) * force[0] + (c[1] - u[1]) * force[1]) + (c[2] - u[2]) * force[2];
+                let s_i = (k * w[i]) * (3.0 * cmu_f + (9.0 * cu) * cf);
+                out[i] = (f[i] - omega * (f[i] - feq[i])) + s_i;
+            }
+        }
         Cell::Fluid => {
             let (rho, u) = moments(f);
             let mut feq = [0.0; Q];
@@ -384,6 +448,12 @@ pub fn step_region(
     out: &mut [f64],
 ) {
     let omega = 1.0 / problem.tau;
+    for a in 0..3 {
+        assert!(
+            !problem.periodic[a] || (r.lo[a] == 0 && r.n[a] == problem.n[a]),
+            "a region must span a periodic axis"
+        );
+    }
     // Padded post-collision buffer: the region plus a one-cell shell (corners unused).
     let pn = [r.n[0] + 2, r.n[1] + 2, r.n[2] + 2];
     let pidx = |p: [isize; 3]| -> usize {
@@ -405,7 +475,7 @@ pub fn step_region(
                 ];
                 let k = (x + r.n[0] * (y + r.n[1] * z)) * Q;
                 let o = pidx(g);
-                post_collision(problem.cell(g), &own[k..k + Q], omega, &mut post[o..o + Q]);
+                post_collision(problem.cell(g), &own[k..k + Q], omega, problem.force, &mut post[o..o + Q]);
             }
         }
     }
@@ -416,6 +486,7 @@ pub fn step_region(
             problem.cell(g),
             &halo[s * Q..(s + 1) * Q],
             omega,
+            problem.force,
             &mut post[o..o + Q],
         );
     }
@@ -446,6 +517,7 @@ pub fn step_region(
                                 g[1] - C[i][1] as isize,
                                 g[2] - C[i][2] as isize,
                             ];
+                            let src = problem.wrap(src);
                             dst[i] = if problem.cell(src) == Cell::Solid {
                                 post[here + opp(i)]
                             } else {
@@ -530,6 +602,57 @@ pub fn mass(problem: &Flow3dProblem, f: &[f64]) -> f64 {
     m
 }
 
+
+/// G1's condition P0 (design record, section 1): fully developed flow in a square duct of `n × n`
+/// cells (walls by half-way bounce-back, the duct axis z periodic and one cell long), driven by a body
+/// force along z chosen so the centre speed is about 0.01, run to steady state, against the series
+/// solution (for example White, *Viscous Fluid Flow*, square-duct Poiseuille flow). Returns the
+/// relative L2 error of the axial velocity over the cross-section.
+pub fn duct_error(n: usize, tau: f64) -> f64 {
+    let nu = (tau - 0.5) / 3.0;
+    let a = n as f64 / 2.0;
+    // Centre speed of the square duct: about 0.2947 · G a² / mu (with rho = 1, mu = nu).
+    let g = 0.01 * nu / (0.2947 * a * a);
+    let problem = Flow3dProblem {
+        n: [n, n, 1],
+        cells: vec![Cell::Fluid; n * n],
+        tau,
+        inlet_velocity: [0.0; 3],
+        periodic: [false, false, true],
+        force: [0.0, 0.0, g],
+    };
+    let r = Region { lo: [0, 0, 0], n: problem.n };
+    let mut f = initial(&problem, &r);
+    let mut next = vec![0.0; f.len()];
+    let steps = (6.0 * a * a / nu).ceil() as u64;
+    for _ in 0..steps {
+        step_region(&problem, &r, &f, &[], &mut next);
+        std::mem::swap(&mut f, &mut next);
+    }
+    let analytic = |x: f64, y: f64| -> f64 {
+        let mut sum = 0.0;
+        let pi = std::f64::consts::PI;
+        for k in 0..200 {
+            let m = (2 * k + 1) as f64;
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            sum += sign * (1.0 - libm::cosh(m * pi * y / (2.0 * a)) / libm::cosh(m * pi / 2.0)) * libm::cos(m * pi * x / (2.0 * a))
+                / (m * m * m);
+        }
+        16.0 * a * a * g / (nu * pi * pi * pi) * sum
+    };
+    let (mut num, mut den) = (0.0, 0.0);
+    for y in 0..n {
+        for x in 0..n {
+            let c = (x + n * y) * Q;
+            let u = velocity(&f[c..c + Q], problem.force)[2];
+            let ua = analytic(x as f64 + 0.5 - a, y as f64 + 0.5 - a);
+            num += (u - ua) * (u - ua);
+            den += ua * ua;
+        }
+    }
+    (num / den).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +663,30 @@ mod tests {
 
     fn in_order(k: usize) -> impl Fn(u64) -> Vec<usize> {
         move |_| (0..k).collect()
+    }
+
+    #[test]
+    fn duct_flow_is_second_order_accurate() {
+        // P0: the observed order over 8, 16 and 32 cells must lie in [1.8, 2.2].
+        let e: Vec<f64> = [8, 16, 32].iter().map(|&n| duct_error(n, 0.8)).collect();
+        let orders: Vec<f64> = e.windows(2).map(|w| (w[0] / w[1]).log2()).collect();
+        assert!(e.iter().all(|x| x.is_finite() && *x < 0.05), "errors {e:?}");
+        for o in &orders {
+            assert!((1.8..=2.2).contains(o), "errors {e:?}, orders {orders:?}");
+        }
+    }
+
+    #[test]
+    fn zero_force_and_no_periodic_axis_change_nothing() {
+        // The room's bits must not depend on the forcing code: a zero force takes the old path.
+        let n = [10, 8, 6];
+        let p = Flow3dProblem::room(n, 0.8, 0.04);
+        let mut q = p.clone();
+        q.force = [0.0; 3];
+        q.periodic = [false; 3];
+        let a = run(&p, &regions(n, [2, 2, 1]), 15, &|_| vec![0, 1, 2, 3]);
+        let b = run(&q, &regions(n, [2, 2, 1]), 15, &|_| vec![0, 1, 2, 3]);
+        assert_eq!(bits(&a), bits(&b));
     }
 
     #[test]
@@ -570,7 +717,7 @@ mod tests {
             n,
             cells: vec![Cell::Fluid; 120],
             tau: 0.8,
-            inlet_velocity: [0.0; 3],
+            inlet_velocity: [0.0; 3], periodic: [false; 3], force: [0.0; 3],
         };
         let r = regions(n, [1, 1, 1]);
         let f0 = run(&p, &r, 0, &in_order(1));
@@ -679,7 +826,7 @@ mod tests {
             n: [448, 320, 160],
             cells: Vec::new(),
             tau: 0.8,
-            inlet_velocity: [0.0; 3],
+            inlet_velocity: [0.0; 3], periodic: [false; 3], force: [0.0; 3],
         };
         assert_eq!(big.len(), 22_937_600);
         assert_eq!(big.state_bytes(), 6_973_030_400);
@@ -693,7 +840,7 @@ mod tests {
             n,
             cells: vec![Cell::Fluid; 1000],
             tau: 0.8,
-            inlet_velocity: [0.0; 3],
+            inlet_velocity: [0.0; 3], periodic: [false; 3], force: [0.0; 3],
         };
         let r = Region {
             lo: [3, 3, 3],
