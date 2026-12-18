@@ -80,6 +80,13 @@ config DYNE_PPS_GPIO
         試験モード (ロジックアナライザでノード間のずれを測る) で切り替えるピン。
         -1 のときは ctl の timesync 命令の pps_gpio で指定する。
 
+config DYNE_ENERGY_MARK_GPIO
+    int "Energy measurement: pin held high during a state (-1 = none)"
+    default -1
+    help
+        Issue #466: high while energy_send sends and while energy_radio has the radio off, for an LED or a scope.
+        -1 = no pin. A command can give its own pin with mark_gpio. An LED adds its own current to the reading.
+
 config DYNE_OTA_VALIDATE_TIMEOUT_S
     int "OTA: seconds allowed for the self-check after an update before rolling back"
     default 120

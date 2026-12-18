@@ -31,6 +31,16 @@ int main(void)
     CHECK(dyne_energy_check(1401, 200, 60) != NULL);
     CHECK(dyne_energy_check(256, 1001, 60) != NULL);
     CHECK(dyne_energy_check(256, 200, 0) != NULL);
+    /* issue #466: the radio-off state and the marker pin */
+    CHECK(dyne_energy_check_radio(60, -1) == NULL);
+    CHECK(dyne_energy_check_radio(3600, 26) == NULL);
+    CHECK(dyne_energy_check_radio(0, -1) != NULL);
+    CHECK(dyne_energy_check_radio(3601, -1) != NULL);
+    CHECK(dyne_energy_check_radio(60, 34) != NULL); /* input-only pin */
+    CHECK(dyne_energy_check_radio(60, -2) != NULL);
+    CHECK(dyne_energy_check_mark(-1) == NULL);
+    CHECK(dyne_energy_check_mark(2) == NULL);
+    CHECK(dyne_energy_check_mark(39) != NULL);
     printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

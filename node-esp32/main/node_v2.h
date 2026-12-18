@@ -19,3 +19,5 @@ void dyne_v2_run_bsp(void);
 /* 2026-11-29 (issue #143): ctl commands "leave" / "join" for a device leaving and rejoining a run (format at the top
  * of node_v2.c). Returns true if the command was one of them */
 bool dyne_v2_on_ctl(const char *cmd, const cJSON *root);
+/* issue #466: whether a run is in its step loop, and the step it is computing (for the energy measurement's reports) */
+bool dyne_v2_running(uint64_t *step);

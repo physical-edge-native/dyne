@@ -485,10 +485,17 @@ static portMUX_TYPE s_ann_mux = portMUX_INITIALIZER_UNLOCKED;
 static v2ann_t s_ann[V2_ANN_MAX];
 static int s_ann_n;
 static volatile bool s_running;                           /* dyne_v2_run_bsp is in its step loop */
+static volatile uint64_t s_step_now;                      /* issue #466: the step being computed (energy report) */
 static volatile uint64_t s_join_self = DYNE_MEMBER_NEVER; /* this device rejoins at this step */
 static dyne_member_face_t s_mem[V2_MAX_IFACES];           /* per link: steps the face is closed */
 static bool s_mem_open[V2_MAX_IFACES];                    /* the kind last given to the actor (true = interface) */
 static int s_mem_face[V2_MAX_IFACES];                     /* per link: face index (W, E, S, N) */
+
+bool dyne_v2_running(uint64_t *step)
+{
+    if (step) *step = s_step_now;
+    return s_running;
+}
 
 bool dyne_v2_on_ctl(const char *cmd, const cJSON *root)
 {
@@ -1207,6 +1214,7 @@ void dyne_v2_run_bsp(void)
     }
     s_running = true; /* 2026-11-29 (issue #143): leave/join commands are queued from now on */
     for (uint64_t step = first; step < s_c.steps && !aborted && !fail; step++) {
+        s_step_now = step; /* issue #466 */
         member_faces_at(nl, step); /* 2026-11-29 (issue #143) */
         if (s_c.step_period_ms > 0) {
             int64_t target = pace0 + (int64_t)(step - first) * s_c.step_period_ms * 1000;
