@@ -32,6 +32,7 @@ use dyne_wire::abi::field2d::{BC_INTERFACE, INBOX_OK, STEP_OK};
 
 use crate::board::{crc32, BoardConfig};
 use crate::exec::Schedule;
+use crate::placement::Placement;
 use crate::netrun::{NetOptions, NetStats};
 
 /// The result of [`run_boards`].
@@ -109,6 +110,73 @@ impl SharedChannel {
     pub fn occupancy_us(&self, bytes: usize) -> u64 {
         (self.hops as f64 * (self.per_hop_us as f64 + bytes as f64 * 1e6 / self.bytes_per_s)).round() as u64
     }
+}
+
+/// Radios that follow the devices' places (issue #486, step 2), instead of one shared access point: board `b`
+/// stands at device `b` of [`MeshRadio::placement`], a message goes along the shortest chain of devices whose
+/// radios reach each other ([`Placement::reaches`]; ties to the lower device index), and each hop holds the radios
+/// of both its ends for `per_hop_us + bytes / bytes_per_s`, one hop at a time. Hops on different devices overlap; a
+/// radio does one hop at a time. The receiving board then spends `handle_us` on the message, as with
+/// [`SharedChannel`]. **Placeholders** until the radio is measured (#247): [`MeshRadio::placeholder`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshRadio {
+    pub placement: Placement,
+    pub per_hop_us: u64,
+    pub bytes_per_s: f64,
+    pub handle_us: u64,
+}
+
+impl MeshRadio {
+    /// The placement with [`SharedChannel::placeholder`]'s figures per hop: 200 µs, 1 MB/s, 50 µs to handle.
+    pub fn placeholder(placement: Placement) -> Self {
+        MeshRadio { placement, per_hop_us: 200, bytes_per_s: 1e6, handle_us: 50 }
+    }
+
+    /// The devices a message from `a` to `b` passes, `a` first and `b` last: a shortest chain by hops (breadth
+    /// first, lower indices first); `None` when no chain connects them.
+    pub fn path(&self, a: usize, b: usize) -> Option<Vec<usize>> {
+        let n = self.placement.len();
+        if a >= n || b >= n {
+            return None;
+        }
+        let mut parent = vec![usize::MAX; n];
+        parent[a] = a;
+        let mut frontier = vec![a];
+        while !frontier.is_empty() && parent[b] == usize::MAX {
+            let mut next = Vec::new();
+            for &u in &frontier {
+                for (v, pv) in parent.iter_mut().enumerate() {
+                    if *pv == usize::MAX && self.placement.reaches(u, v) {
+                        *pv = u;
+                        next.push(v);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        if parent[b] == usize::MAX {
+            return None;
+        }
+        let mut path = vec![b];
+        while *path.last().expect("non-empty") != a {
+            path.push(parent[*path.last().expect("non-empty")]);
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// The radio time of one hop of `bytes` bytes.
+    pub fn hop_us(&self, bytes: usize) -> u64 {
+        (self.per_hop_us as f64 + bytes as f64 * 1e6 / self.bytes_per_s).round() as u64
+    }
+}
+
+/// How the simulated boards' messages take radio time: one shared access point, or radios that follow the devices'
+/// places.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Radio {
+    Shared(SharedChannel),
+    Mesh(MeshRadio),
 }
 
 /// Compute time on the simulated boards (issue #419): each `dyne_step` takes its instruction count (wasmi fuel)
@@ -207,6 +275,9 @@ pub enum BoardsError {
     Step { board: usize, code: i32 },
     /// A message names a link that no other board has.
     UnknownLink { board: usize, link: u32 },
+    /// With a [`MeshRadio`], no chain of devices within reach connects two boards that exchange values (or the
+    /// placement has fewer devices than there are boards).
+    Unreachable { from: usize, to: usize },
 }
 
 struct Board {
@@ -359,7 +430,48 @@ pub fn run_boards_on_channel(
     timing: Option<Timing>,
     channel: Option<SharedChannel>,
 ) -> Result<BoardsRun, BoardsError> {
-    let channel = if timing.is_some() { channel } else { None };
+    run_boards_on_radio(wasm, configs, steps, net, schedule, timing, channel.map(Radio::Shared))
+}
+
+/// [`run_boards_timed`] with the boards' messages taking radio time ([`Radio`]): one shared access point
+/// ([`SharedChannel`], as [`run_boards_on_channel`]) or radios that follow the devices' places ([`MeshRadio`], issue
+/// #486). The radio applies only with a [`Timing`]; the results (values, checksums) depend on neither.
+pub fn run_boards_on_radio(
+    wasm: &[u8],
+    configs: &[BoardConfig],
+    steps: u64,
+    net: &NetOptions,
+    schedule: &Schedule,
+    timing: Option<Timing>,
+    radio: Option<Radio>,
+) -> Result<BoardsRun, BoardsError> {
+    let radio = if timing.is_some() { radio } else { None };
+    let channel = match &radio {
+        Some(Radio::Shared(ch)) => Some(*ch),
+        _ => None,
+    };
+    let mesh = match &radio {
+        Some(Radio::Mesh(m)) => Some(m),
+        _ => None,
+    };
+    // The chains of devices between boards that exchange values, found before the run.
+    let mut paths: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    if let Some(m) = mesh {
+        for (b, c) in configs.iter().enumerate() {
+            for &(_, e) in &c.links {
+                for (from, to) in [(b, e), (e, b)] {
+                    let path = m.path(from, to).ok_or(BoardsError::Unreachable { from, to })?;
+                    paths.insert((from, to), path);
+                }
+            }
+        }
+    }
+    let mut radio_free = vec![0u64; mesh.map(|m| m.placement.len()).unwrap_or(0)];
+    let handle_us = match &radio {
+        Some(Radio::Shared(ch)) => Some(ch.handle_us),
+        Some(Radio::Mesh(m)) => Some(m.handle_us),
+        None => None,
+    };
     let mut channel_free = 0u64;
     let mut step_end_us: Vec<u64> = Vec::new();
     let mut board_steps: Vec<Vec<(u64, u64, u64)>> = if timing.is_some() { vec![Vec::new(); configs.len()] } else { Vec::new() };
@@ -475,7 +587,21 @@ pub fn run_boards_on_channel(
                     channel_free = start + ch.occupancy_us(msg.len());
                     channel_free
                 }
-                None => t,
+                None => match mesh {
+                    Some(m) => {
+                        // each hop waits for the radios at both its ends and holds them
+                        let mut time = t;
+                        let path = paths.get(&(from, to)).ok_or(BoardsError::Unreachable { from, to })?;
+                        for w in path.windows(2) {
+                            let start = time.max(radio_free[w[0]]).max(radio_free[w[1]]);
+                            time = start + m.hop_us(msg.len());
+                            radio_free[w[0]] = time;
+                            radio_free[w[1]] = time;
+                        }
+                        time
+                    }
+                    None => t,
+                },
             };
             match vnet.transit(from, to, left) {
                 Some(arrival) => q.push(arrival, (from, to, step, msg, true)),
@@ -497,9 +623,9 @@ pub fn run_boards_on_channel(
         if schedule.present(to, step) {
             held.entry((to, step)).or_default().push(msg);
             // on a shared channel the receiver handles each message in turn before it can compute
-            let ready = match channel {
-                Some(ch) => {
-                    free_at[to] = t.max(free_at[to]) + ch.handle_us;
+            let ready = match handle_us {
+                Some(h) => {
+                    free_at[to] = t.max(free_at[to]) + h;
                     free_at[to]
                 }
                 None => t,
@@ -783,6 +909,60 @@ mod tests {
             assert_eq!(sum.median_step_us, per_step * 2000, "{parts:?}: {:?}", r.step_end_us);
             assert_eq!((sum.slow_steps, sum.resends), (0, 0));
         }
+    }
+
+    /// issue #486: radios that follow the devices' places. Four boards in a row exchange with their neighbours; with
+    /// every neighbour in reach each message takes one hop and hops on different devices overlap, so a step is
+    /// shorter than on one shared access point. Placing board 1 out of board 0's reach makes their messages go
+    /// through board 2 (two hops) and the step longer. Out of reach altogether is refused. The bits never change.
+    #[test]
+    fn mesh_radios_follow_the_placement() {
+        use crate::placement::Placement;
+        let Some(wasm) = wasm() else {
+            std::eprintln!("split_actor.wasm not built: skipped");
+            return;
+        };
+        let heat = HeatGrid { nx: 24, ny: 24, r: 0.2, hot: [8, 14, 6, 12], t_hot: 100.0, t_cold: 20.0 };
+        let p = heat.problem();
+        let peers: Vec<String> = (0..4).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
+        let split = rectangles([24, 24], [1, 4]);
+        let configs = board_configs(&heat, &split, 20, &peers, 1, Floats::Exact).unwrap();
+        let none = Schedule::default();
+        let timing = Some(Timing { ns_per_instruction: 0.0 });
+        let net = NetOptions::new(0.0, 0, 0);
+        let want = run(&p, &split, &heat, 20).unwrap().values;
+        let place = |xs: [f64; 4], reach: f64| MeshRadio {
+            placement: Placement { positions: xs.iter().map(|&x| [x, 0.0, 1.0]).collect(), zones: vec![0; 4], reach_m: reach },
+            per_hop_us: 1000,
+            bytes_per_s: 1e15,
+            handle_us: 0,
+        };
+        let go = |radio: Radio| {
+            let r = run_boards_on_radio(&wasm, &configs, 20, &net, &none, timing, Some(radio)).unwrap();
+            assert!(r.all_expected);
+            assert!(r.field(&configs, p.len()).iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+            r.step_summary(100_000).median_step_us
+        };
+        let shared = go(Radio::Shared(SharedChannel { hops: 2, per_hop_us: 1000, bytes_per_s: 1e15, handle_us: 0 }));
+        let in_line = place([0.0, 2.0, 4.0, 6.0], 2.5);
+        assert_eq!(in_line.path(0, 1), Some(vec![0, 1]));
+        let near = go(Radio::Mesh(in_line));
+        // board 1 stands beyond board 2: 0 -> 2 -> 1
+        let far_one = place([0.0, 4.0, 2.0, 6.0], 2.5);
+        assert_eq!(far_one.path(0, 1), Some(vec![0, 2, 1]));
+        let far = go(Radio::Mesh(far_one));
+        std::eprintln!("median step: shared {shared} us, mesh in line {near} us, mesh with two hops {far} us");
+        assert!(near < shared, "mesh {near} us, shared {shared} us");
+        assert!(far > near, "two hops {far} us, one hop {near} us");
+        // out of reach altogether
+        let apart = place([0.0, 5.0, 10.0, 15.0], 2.5);
+        let e = run_boards_on_radio(&wasm, &configs, 20, &net, &none, timing, Some(Radio::Mesh(apart))).unwrap_err();
+        assert!(matches!(e, BoardsError::Unreachable { .. }), "{e:?}");
+        // the shared channel through either function gives the same timings
+        let ch = SharedChannel::placeholder();
+        let a = run_boards_on_channel(&wasm, &configs, 20, &net, &none, timing, Some(ch)).unwrap();
+        let b = run_boards_on_radio(&wasm, &configs, 20, &net, &none, timing, Some(Radio::Shared(ch))).unwrap();
+        assert_eq!(a.step_end_us, b.step_end_us);
     }
 
     /// issue #435: a lost message is sent again after the 100 ms timeout, so a few steps become slow and the mean
