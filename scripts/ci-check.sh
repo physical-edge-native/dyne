@@ -1691,6 +1691,20 @@ elif "$PY" scripts/tests/check_hwday_split.py target/ci-perf.jsonl target/ci-spl
 else
   cat "$HW.log" "$HW-dry.log" 2>/dev/null; echo "hwday-split      FAIL (issue #463)"; fail=1
 fi
+# issue #467: the hardware day's energy measurement, one command per state. summarise on a synthetic day gives the
+# energies computed by hand; --dry-run names the commands of the sending and the radio-off states
+HE=target/ci-hwday-energy
+if [ -z "$PY" ]; then
+  echo "hwday-energy     FAIL (no Python 3.8+ found)"; fail=1
+elif "$PY" scripts/tests/check_hwday_energy.py "$HE" > "$HE.log" 2>&1 \
+     && "$PY" scripts/hwday_energy.py state S1a --run "$HE-dry" --broker 127.0.0.1 --node 1 --pc-ip 127.0.0.1 --dry-run > "$HE-dry.log" 2>&1 \
+     && "$PY" scripts/hwday_energy.py state S3 --run "$HE-dry" --broker 127.0.0.1 --node 1 --dry-run >> "$HE-dry.log" 2>&1 \
+     && grep -q '"cmd": "energy_send"' "$HE-dry.log" && grep -q '"cmd": "energy_radio"' "$HE-dry.log" \
+     && grep -q 'rect:1x1' "$HE-dry.log"; then
+  echo "hwday-energy     PASS ($(tail -n 1 "$HE.log"))"
+else
+  cat "$HE.log" "$HE-dry.log" 2>/dev/null; echo "hwday-energy     FAIL (issue #467)"; fail=1
+fi
 
 # issue #459: one board's heat plan as native Rust, under wasmi and under wasmtime: the same CRC-32 (the times are
 # printed, not checked)
