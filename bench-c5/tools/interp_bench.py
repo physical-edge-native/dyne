@@ -17,11 +17,12 @@
              (ファイルを指定。省略すると標準入力から読む。貼り付けて Ctrl+Z, Enter で終わる)
 
 使い方 (リポジトリ直下で):
+  set BIOT_SRC=..\\biot    (形のアクターとその場面は physical-edge-native/biot へ移った。dyne issue #331)
   .venv\\Scripts\\python.exe bench-c5\\tools\\interp_bench.py make
   .venv\\Scripts\\python.exe bench-c5\\tools\\interp_bench.py verdict 実機ログ.txt
 
 記録の条件 (make が使う。bench.c の再生とは記録の書式だけで結びつく):
-  形: crates/dyne-sim2d/scenes/room6_move.txt、刻み 2.5cm (145×109点)、4×4 分割 (統合の遅れ L = 7)、
+  形: biot の crates/biot-sim2d/scenes/room6_move.txt (BIOT_SRC の下。シミュレータも biot の dyne-sim2d)、刻み 2.5cm (145×109点)、4×4 分割 (統合の遅れ L = 7)、
       雑音 8mm、推奨の忘れる仕組み (食い違い 0.1 + 減衰 0.9 + 忘却 0.3)、200 ステップ。
       ノード13 = センサを2台持つ区画 (36×27点)、ノード5 = 光線の中継が最も多い区画 (36×27点、界面4つ)。
       shape_p4h は room6_move_pan4h.txt (首振り7台) で、1ステップの燃料が最も多いノード15 (センサ8 ID)。
@@ -41,9 +42,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
 ROOT = os.path.dirname(BENCH)
 ASSETS = os.path.join(BENCH, "assets")
-SIM = os.path.join(ROOT, "target", "release", "dyne-sim2d.exe")
+EXE = ".exe" if os.name == "nt" else ""
+SIM = os.path.join(ROOT, "target", "release", "dyne-sim2d" + EXE)
+# The shape grid solver, its scenes and the simulator that runs it moved to physical-edge-native/biot with the digital
+# twin (dyne issue #331): `make` takes them from a biot checkout named by the environment variable BIOT_SRC.
+BIOT = os.environ.get("BIOT_SRC", os.path.join(os.path.dirname(ROOT), "biot"))
+SIM_SHAPE = os.path.join(BIOT, "target", "release", "dyne-sim2d" + EXE)
 
-SDF = os.path.join(ROOT, "crates", "sdf2d-grid-actor")
+SDF = os.path.join(BIOT, "crates", "sdf2d-grid-actor")
 WAVE = os.path.join(ROOT, "crates", "wave2d-actor")
 REL = os.path.join("wasm32-unknown-unknown", "release")
 SDF_FULL = os.path.join(SDF, "target", REL, "sdf2d_grid_actor.wasm")
@@ -51,13 +57,13 @@ SDF_SMALL = os.path.join(SDF, "target-small", REL, "sdf2d_grid_actor.wasm")
 SDF_SMALL_STD = os.path.join(SDF, "target-small-std", REL, "sdf2d_grid_actor.wasm")
 SDF_SMALL_F32 = os.path.join(SDF, "target-small-f32std", REL, "sdf2d_grid_actor.wasm")
 SDF_FULL_F32 = os.path.join(SDF, "target-f32", REL, "sdf2d_grid_actor.wasm")
-SCENES = os.path.join(ROOT, "crates", "dyne-sim2d", "scenes")
+SCENES = os.path.join(BIOT, "crates", "biot-sim2d", "scenes")
 # PAN4H (首振り7台) の記録に使うノード (1ステップの燃料が最も多いノード。recfuel で選んだ)
 P4H_NODE = 15
 WAVE_FULL = os.path.join(WAVE, "target", REL, "wave2d_actor.wasm")
 WAVE_SMALL = os.path.join(WAVE, "target-small", REL, "wave2d_actor.wasm")
 
-SHAPE_ARGS = ["--scene", os.path.join(ROOT, "crates", "dyne-sim2d", "scenes", "room6_move.txt"),
+SHAPE_ARGS = ["--scene", os.path.join(SCENES, "room6_move.txt"),
               "--h", "0.025", "--step-ms", "66.667", "--noise-m", "0.008",
               "--disagree", "0.1", "--decay", "0.9", "--w-forget", "0.3",
               "--px", "4", "--py", "4", "--steps", "200"]
@@ -95,6 +101,8 @@ def cargo_wasm(crate, small, stack, features="small", target_dir="target-small")
 
 
 def cmd_make(a):
+    if not os.path.isdir(SDF):
+        sys.exit(f"the shape grid solver is in physical-edge-native/biot: set BIOT_SRC to a biot checkout (looked in {BIOT})")
     # 形のアクター: フル版 (f64・f32) と縮小版 3種 (libm の sqrt / std-math / f32+std-math)。
     # 縮小版のスタックは 4KB (使用は約1.2KB。2026-11-13、docs/2026-11-11-shape-speedup.md)
     cargo_wasm(SDF, False, 0, features=None, target_dir=None)
@@ -105,6 +113,7 @@ def cmd_make(a):
     cargo_wasm(WAVE, False, 0, features=None, target_dir=None)
     cargo_wasm(WAVE, True, 8192)
     run(["cargo", "build", "--release", "-p", "dyne-sim2d"], cwd=ROOT)
+    run(["cargo", "build", "--release", "-p", "biot-sim2d"], cwd=BIOT)
     os.makedirs(ASSETS, exist_ok=True)
     if not os.path.exists(os.path.join(ASSETS, "sdf2d_base_small.wasm")):
         sys.exit("assets/sdf2d_base_small.wasm (工夫の前の縮小版、比較用の固定の素材) がありません")
@@ -127,7 +136,8 @@ def cmd_make(a):
     total = 0
     for name, small, full, args, node in jobs:
         path = os.path.join(ASSETS, name)
-        out = run([SIM, "--wasm", small, "--single-wasm", full, "--quiet"] + args +
+        sim = SIM if name.startswith("wave") else SIM_SHAPE  # the shape records come from biot's simulator
+        out = run([sim, "--wasm", small, "--single-wasm", full, "--quiet"] + args +
                   ["--dump-node", str(node), "--dump-file", path])
         ok = "PASS (bit-exact)" in out
         dump = [l for l in out.splitlines() if l.startswith("dump:")]

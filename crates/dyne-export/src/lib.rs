@@ -9,32 +9,16 @@
 //!   ParaView and PyVista. Values are stored losslessly (raw little-endian `Float64`), and
 //!   [`vti::ImageData::from_vti_bytes`] reads back exactly what [`vti::ImageData::to_vti_bytes`]
 //!   writes, so a round trip can be checked bit for bit.
-//! - [`foam`]: a scalar field on a regular 2D or 3D grid as an OpenFOAM case for `scalarTransportFoam`
-//!   (advection–diffusion in a given velocity field): mesh, initial field, face conditions, velocity,
-//!   diffusivity. One OpenFOAM cell per Dyne grid point, values in shortest round-trip decimal form;
-//!   [`foam::Case::read`] reads a written case back bit for bit. In the other direction,
-//!   [`foam::import_velocity`] reads a velocity field computed by OpenFOAM on such a mesh.
-//! - [`walls`] and [`polymesh`]: the room shape built by Dyne's devices (a signed distance field) as
-//!   solid grid points, and the OpenFOAM mesh without them, whose faces towards walls and obstacles form
-//!   the patch `walls`.
-//! - [`mjcf`]: the same room shape as an MJCF file for MuJoCo (static boxes merged from the solid grid
-//!   points, a floor plane, the frame of the USD export) and the free floor where a robot can start.
-//! - [`sensors`]: an initial field from a few point sensors (inverse-distance weighting), e.g. the
-//!   temperature readings of the devices for the initial `T` of an OpenFOAM case.
+//!
+//! The OpenFOAM, MJCF, room-wall and sensor exports of the digital twin moved to physical-edge-native/biot
+//! (`biot-export`) with the twin (dyne issue #331).
 //!
 //! The binary `dyne-vti` prints the grid and the CRC-32 of every array of a `.vti` file written by
-//! this crate ([`field_crc32`], the field hash that Dyne's simulators print). The binary `dyne-foam`
-//! writes an OpenFOAM case from a `.vti` file, reads a case back (printing the CRC-32 of the field),
-//! and imports a velocity field into a `.vti` file. The binary `dyne-mjcf` writes the room shape as MJCF.
+//! this crate ([`field_crc32`], the field hash that Dyne's simulators print).
 
 #![warn(missing_docs)]
 
-pub mod foam;
-pub mod mjcf;
-pub mod polymesh;
-pub mod sensors;
 pub mod vti;
-pub mod walls;
 
 /// CRC-32 (IEEE 802.3) of the little-endian bits of a field: the field hash that Dyne's simulators
 /// and native solvers print, so that an exported field can be compared with a run's output.
