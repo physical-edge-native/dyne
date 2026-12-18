@@ -184,36 +184,85 @@ pub struct QueueOptions {
     pub workers: usize,
     /// Seed of the sequence that picks the next ready task.
     pub seed: u64,
+    /// Steps per task (temporal blocking, at least 1). With `block = k` a task reads its region and a
+    /// band of `k` cells around it once, advances `k` steps on a shrinking box, and writes its region
+    /// once: the store is read and written `k` times less often, for some repeated work in the band.
+    pub block: u64,
+    /// Print the progress to standard error, about every 5 % of the steps.
+    pub progress: bool,
+}
+
+impl Default for QueueOptions {
+    fn default() -> Self {
+        QueueOptions { workers: 1, seed: 1, block: 1, progress: false }
+    }
 }
 
 /// What a queue run did. The time is recorded, not compared.
 #[derive(Debug, Clone, Default)]
 pub struct QueueReport {
-    /// Tasks run (regions × steps).
+    /// Tasks run (regions × blocks of steps).
     pub tasks: u64,
     /// Bytes read from the store.
     pub bytes_read: u64,
     /// Bytes written to the store (the initial state included).
     pub bytes_written: u64,
-    /// The largest sum, over tasks running at the same time, of the bytes a task holds (its region
-    /// at steps `n` and `n + 1` and its shell): the memory the queue needs beyond the store.
+    /// The largest sum, over tasks running at the same time, of the bytes a task holds (its box of
+    /// cells, twice): the memory the queue needs beyond the store.
     pub peak_task_bytes: u64,
+    /// The parity of the store that holds the final state.
+    pub parity: usize,
     /// Wall-clock seconds.
     pub elapsed_s: f64,
 }
 
-/// For one region: its neighbours, and for each neighbour the local cells of its shell, ascending,
-/// with where each goes in the shell order of [`shell`].
+/// For one region and a block of `kk` steps: the regions it reads from, and for each the local cells
+/// it reads, ascending, with where each goes (in the shell order of [`shell`] when `kk` is 1, in the
+/// region's box grown by `kk` otherwise).
 struct Plan {
     neighbours: Vec<usize>,
     reads: Vec<(usize, Vec<usize>, Vec<usize>)>,
-    shell_len: usize,
+    held: usize,
 }
 
-fn plan(problem: &Flow3dProblem, tiling: &Tiling, j: usize) -> Plan {
-    let cells = shell(problem, &tiling.regions[j]);
+/// Region `r` grown by `a` cells on every side, clipped to the grid.
+fn grow(problem: &Flow3dProblem, r: &Region, a: usize) -> Region {
+    let mut lo = [0; 3];
+    let mut n = [0; 3];
+    for ax in 0..3 {
+        lo[ax] = r.lo[ax].saturating_sub(a);
+        n[ax] = (r.lo[ax] + r.n[ax] + a).min(problem.n[ax]) - lo[ax];
+    }
+    Region { lo, n }
+}
+
+fn box_index(b: &Region, p: [usize; 3]) -> usize {
+    (p[0] - b.lo[0]) + b.n[0] * ((p[1] - b.lo[1]) + b.n[1] * (p[2] - b.lo[2]))
+}
+
+fn plan(problem: &Flow3dProblem, tiling: &Tiling, j: usize, kk: u64) -> Plan {
+    let r = &tiling.regions[j];
+    let (cells, held): (Vec<([usize; 3], usize)>, usize) = if kk == 1 {
+        let s = shell(problem, r);
+        let len = s.len();
+        (s.into_iter().enumerate().map(|(i, p)| (p, i)).collect(), 2 * r.len() + len)
+    } else {
+        let b = grow(problem, r, kk as usize);
+        let mut v = Vec::new();
+        for z in b.lo[2]..b.lo[2] + b.n[2] {
+            for y in b.lo[1]..b.lo[1] + b.n[1] {
+                for x in b.lo[0]..b.lo[0] + b.n[0] {
+                    let p = [x, y, z];
+                    if !r.contains(p) {
+                        v.push((p, box_index(&b, p)));
+                    }
+                }
+            }
+        }
+        (v, 2 * b.len())
+    };
     let mut by_owner: Vec<(usize, usize, usize)> =
-        cells.iter().enumerate().map(|(s, p)| (tiling.owner(*p), tiling.local(tiling.owner(*p), *p), s)).collect();
+        cells.iter().map(|(p, s)| (tiling.owner(*p), tiling.local(tiling.owner(*p), *p), *s)).collect();
     by_owner.sort_unstable();
     let mut reads: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
     for (o, c, s) in by_owner {
@@ -225,7 +274,76 @@ fn plan(problem: &Flow3dProblem, tiling: &Tiling, j: usize) -> Plan {
             _ => reads.push((o, vec![c], vec![s])),
         }
     }
-    Plan { neighbours: reads.iter().map(|r| r.0).collect(), reads, shell_len: cells.len() }
+    Plan { neighbours: reads.iter().map(|r| r.0).collect(), reads, held }
+}
+
+/// Advance region `j` by `kk` steps from the store's copy `p`, returning its new populations and the
+/// bytes read.
+fn advance(
+    problem: &Flow3dProblem,
+    tiling: &Tiling,
+    store: &dyn Store,
+    plan: &Plan,
+    j: usize,
+    p: usize,
+    kk: u64,
+) -> io::Result<(Vec<f64>, u64)> {
+    let r = &tiling.regions[j];
+    let own = store.get(j, p)?;
+    let mut read = (own.len() * 8) as u64;
+    if kk == 1 {
+        let mut halo = vec![0.0; (plan.held - 2 * r.len()) * Q];
+        for (o, cells, slots) in &plan.reads {
+            let v = store.get_cells(*o, p, cells)?;
+            read += (v.len() * 8) as u64;
+            for (t, &s) in slots.iter().enumerate() {
+                halo[s * Q..(s + 1) * Q].copy_from_slice(&v[t * Q..(t + 1) * Q]);
+            }
+        }
+        let mut out = vec![0.0; own.len()];
+        step_region(problem, r, &own, &halo, &mut out);
+        return Ok((out, read));
+    }
+    // The box grown by kk: the region's own cells and the band read from the neighbours.
+    let mut b = grow(problem, r, kk as usize);
+    let mut cur = vec![0.0; b.len() * Q];
+    for z in 0..r.n[2] {
+        for y in 0..r.n[1] {
+            let src = (r.n[0] * (y + r.n[1] * z)) * Q;
+            let dst = box_index(&b, [r.lo[0], r.lo[1] + y, r.lo[2] + z]) * Q;
+            cur[dst..dst + r.n[0] * Q].copy_from_slice(&own[src..src + r.n[0] * Q]);
+        }
+    }
+    for (o, cells, slots) in &plan.reads {
+        let v = store.get_cells(*o, p, cells)?;
+        read += (v.len() * 8) as u64;
+        for (t, &s) in slots.iter().enumerate() {
+            cur[s * Q..(s + 1) * Q].copy_from_slice(&v[t * Q..(t + 1) * Q]);
+        }
+    }
+    // kk steps, each on the box shrunk by one cell: the same step_region, so the same bits.
+    for t in 0..kk {
+        let inner = grow(problem, r, (kk - t - 1) as usize);
+        let mut own_i = vec![0.0; inner.len() * Q];
+        for z in 0..inner.n[2] {
+            for y in 0..inner.n[1] {
+                let dst = (inner.n[0] * (y + inner.n[1] * z)) * Q;
+                let src = box_index(&b, [inner.lo[0], inner.lo[1] + y, inner.lo[2] + z]) * Q;
+                own_i[dst..dst + inner.n[0] * Q].copy_from_slice(&cur[src..src + inner.n[0] * Q]);
+            }
+        }
+        let sh = shell(problem, &inner);
+        let mut halo = vec![0.0; sh.len() * Q];
+        for (s, c) in sh.iter().enumerate() {
+            let k = box_index(&b, *c) * Q;
+            halo[s * Q..(s + 1) * Q].copy_from_slice(&cur[k..k + Q]);
+        }
+        let mut next = vec![0.0; own_i.len()];
+        step_region(problem, &inner, &own_i, &halo, &mut next);
+        cur = next;
+        b = inner;
+    }
+    Ok((cur, read))
 }
 
 struct Sched {
@@ -233,6 +351,7 @@ struct Sched {
     running: Vec<bool>,
     rng: u64,
     task_bytes: u64,
+    shown: u64,
     report: QueueReport,
     error: Option<io::Error>,
 }
@@ -247,7 +366,11 @@ fn next_rand(s: &mut u64) -> u64 {
 }
 
 /// Put the initial state of every region in `store`, then advance all regions `steps` steps with the
-/// work queue. The final state is in parity `steps % 2` of the store.
+/// work queue, `opts.block` steps per task (the last block shorter if needed). A region's copies
+/// alternate per block, so the final state is in parity [`QueueReport::parity`] of the store
+/// (the number of blocks modulo 2). A task for region `j` and block `b` is ready when every region
+/// within the band of a full block (a symmetric relation, also for a shorter last block) has
+/// completed `b` or `b + 1` blocks.
 pub fn run_queue(
     problem: &Flow3dProblem,
     tiling: &Tiling,
@@ -257,7 +380,19 @@ pub fn run_queue(
 ) -> io::Result<QueueReport> {
     let t0 = Instant::now();
     let k = tiling.regions.len();
-    let plans: Vec<Plan> = (0..k).map(|j| plan(problem, tiling, j)).collect();
+    let block = opts.block.max(1);
+    let blocks = steps.div_ceil(block);
+    let last = steps - block * blocks.saturating_sub(1);
+    let plans: Vec<Plan> = (0..k).map(|j| plan(problem, tiling, j, block)).collect();
+    let last_plans: Vec<Plan> =
+        if last != block && blocks > 0 { (0..k).map(|j| plan(problem, tiling, j, last)).collect() } else { Vec::new() };
+    let plan_for = |j: usize, b: u64| -> (&Plan, u64) {
+        if b + 1 == blocks && !last_plans.is_empty() {
+            (&last_plans[j], last)
+        } else {
+            (&plans[j], block)
+        }
+    };
     let mut written = 0u64;
     for (j, r) in tiling.regions.iter().enumerate() {
         let f = initial(problem, r);
@@ -269,7 +404,8 @@ pub fn run_queue(
         running: vec![false; k],
         rng: opts.seed,
         task_bytes: 0,
-        report: QueueReport { bytes_written: written, ..Default::default() },
+        shown: 0,
+        report: QueueReport { bytes_written: written, parity: (blocks % 2) as usize, ..Default::default() },
         error: None,
     });
     let cv = Condvar::new();
@@ -277,19 +413,19 @@ pub fn run_queue(
         for _ in 0..opts.workers.max(1) {
             scope.spawn(|| loop {
                 // Take a ready task.
-                let (j, n, bytes) = {
+                let (j, b, bytes) = {
                     let mut s = sched.lock().expect("scheduler lock");
                     loop {
-                        if s.error.is_some() || s.level.iter().all(|&l| l == steps) {
+                        if s.error.is_some() || s.level.iter().all(|&l| l == blocks) {
                             cv.notify_all();
                             return;
                         }
                         let ready: Vec<usize> = (0..k)
                             .filter(|&j| {
-                                let n = s.level[j];
+                                let b = s.level[j];
                                 !s.running[j]
-                                    && n < steps
-                                    && plans[j].neighbours.iter().all(|&o| s.level[o] == n || s.level[o] == n + 1)
+                                    && b < blocks
+                                    && plans[j].neighbours.iter().all(|&o| s.level[o] == b || s.level[o] == b + 1)
                             })
                             .collect();
                         if ready.is_empty() {
@@ -299,31 +435,18 @@ pub fn run_queue(
                         let pick = (next_rand(&mut s.rng) % ready.len() as u64) as usize;
                         let j = ready[pick];
                         s.running[j] = true;
-                        let r = &tiling.regions[j];
-                        let bytes = ((2 * r.len() + plans[j].shell_len) * Q * 8) as u64;
+                        let b = s.level[j];
+                        let bytes = (plan_for(j, b).0.held * Q * 8) as u64;
                         s.task_bytes += bytes;
                         s.report.peak_task_bytes = s.report.peak_task_bytes.max(s.task_bytes);
-                        break (j, s.level[j], bytes);
+                        break (j, b, bytes);
                     }
                 };
                 // Run it outside the lock.
-                let result = (|| -> io::Result<u64> {
-                    let p = (n % 2) as usize;
-                    let own = store.get(j, p)?;
-                    let mut halo = vec![0.0; plans[j].shell_len * Q];
-                    let mut read = (own.len() * 8) as u64;
-                    for (o, cells, slots) in &plans[j].reads {
-                        let v = store.get_cells(*o, p, cells)?;
-                        read += (v.len() * 8) as u64;
-                        for (t, &s) in slots.iter().enumerate() {
-                            halo[s * Q..(s + 1) * Q].copy_from_slice(&v[t * Q..(t + 1) * Q]);
-                        }
-                    }
-                    let mut out = vec![0.0; own.len()];
-                    step_region(problem, &tiling.regions[j], &own, &halo, &mut out);
-                    store.put(j, 1 - p, &out)?;
-                    Ok(read)
-                })();
+                let (pl, kk) = plan_for(j, b);
+                let p = (b % 2) as usize;
+                let result =
+                    advance(problem, tiling, store, pl, j, p, kk).and_then(|(out, read)| store.put(j, 1 - p, &out).map(|_| read));
                 let mut s = sched.lock().expect("scheduler lock");
                 s.running[j] = false;
                 s.task_bytes -= bytes;
@@ -333,6 +456,13 @@ pub fn run_queue(
                         s.report.tasks += 1;
                         s.report.bytes_read += read;
                         s.report.bytes_written += (tiling.regions[j].len() * Q * 8) as u64;
+                        if opts.progress && steps > 0 {
+                            let done = (s.level.iter().min().copied().unwrap_or(0) * block).min(steps);
+                            if done * 20 / steps > s.shown {
+                                s.shown = done * 20 / steps;
+                                eprintln!("step {done} of {steps}, {:.0} s", t0.elapsed().as_secs_f64());
+                            }
+                        }
                     }
                     Err(e) => s.error = Some(e),
                 }
@@ -433,11 +563,27 @@ mod tests {
         {
             let t = Tiling::new(n, parts);
             let s = MemStore::new(t.regions().len());
-            let rep = run_queue(&p, &t, &s, steps, QueueOptions { workers, seed }).unwrap();
+            let rep = run_queue(&p, &t, &s, steps, QueueOptions { workers, seed, ..Default::default() }).unwrap();
             assert_eq!(rep.tasks, steps * t.regions().len() as u64);
-            let got = gather(&t, &s, (steps % 2) as usize).unwrap();
+            let got = gather(&t, &s, rep.parity).unwrap();
             assert_eq!(bits(&got), bits(&want), "parts {parts:?} workers {workers} seed {seed}");
-            assert_eq!(digest(&t, &s, (steps % 2) as usize).unwrap(), digest_of(&want));
+            assert_eq!(digest(&t, &s, rep.parity).unwrap(), digest_of(&want));
+        }
+    }
+
+    #[test]
+    fn temporal_blocking_equals_single() {
+        let n = [14, 10, 8];
+        let p = Flow3dProblem::room(n, 0.8, 0.04);
+        let steps = 23;
+        let want = single(&p, steps);
+        // Blocks that divide the steps and that do not (a shorter last block), bands wider than a region.
+        for (parts, workers, block) in [([2, 2, 2], 4, 2), ([3, 2, 2], 3, 4), ([7, 5, 4], 4, 5), ([1, 1, 1], 1, 23), ([2, 1, 1], 2, 30)] {
+            let t = Tiling::new(n, parts);
+            let s = MemStore::new(t.regions().len());
+            let rep = run_queue(&p, &t, &s, steps, QueueOptions { workers, seed: block, block, progress: false }).unwrap();
+            let got = gather(&t, &s, rep.parity).unwrap();
+            assert_eq!(bits(&got), bits(&want), "parts {parts:?} block {block}");
         }
     }
 
@@ -450,11 +596,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dyne-flow3d-queue-{}", std::process::id()));
         let t = Tiling::new(n, [3, 2, 2]);
         let s = DiskStore::new(&dir).unwrap();
-        let rep = run_queue(&p, &t, &s, steps, QueueOptions { workers: 3, seed: 7 }).unwrap();
-        let got = gather(&t, &s, (steps % 2) as usize).unwrap();
-        let _ = fs::remove_dir_all(&dir);
+        let rep = run_queue(&p, &t, &s, steps, QueueOptions { workers: 3, seed: 7, block: 1, progress: false }).unwrap();
+        let got = gather(&t, &s, rep.parity).unwrap();
         assert_eq!(bits(&got), bits(&want));
         // Only the running tasks are in memory: at most 3 regions' worth plus shells.
         assert!(rep.peak_task_bytes < p.state_bytes(), "{} >= {}", rep.peak_task_bytes, p.state_bytes());
+        // Temporal blocking on disk (a shorter last block: 15 = 4 + 4 + 4 + 3).
+        let rep = run_queue(&p, &t, &s, steps, QueueOptions { workers: 3, seed: 8, block: 4, progress: false }).unwrap();
+        let got = gather(&t, &s, rep.parity).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(bits(&got), bits(&want));
     }
 }

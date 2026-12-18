@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! dyne-native-flow3d [--grid 448x320x160] [--parts 4x4x2] [--steps 2000] [--workers N] [--seed S]
-//!                    [--disk DIR] [--tau 0.8] [--speed 0.04]
+//!                    [--disk DIR] [--block K] [--tau 0.8] [--speed 0.04]
 //! ```
 //!
 //! It prints the grid, the bytes of state (19 f64 populations in two copies per cell), the split,
@@ -14,6 +14,11 @@
 //! Without `--disk` the regions stay in memory; with it they are kept in `DIR`, one file per region
 //! and parity, so only the running tasks are in memory. The final state is checked to be finite
 //! (G1's condition P2); a non-finite value gives exit code 1.
+//!
+//! `--block K` advances each region `K` steps per task (temporal blocking): the store is read and
+//! written `K` times less often, for some repeated work in a band of `K` cells around each region.
+//! The bits do not change. Progress goes to standard error. On Linux the tool also prints its peak
+//! resident memory (`VmHWM`), and with `--disk` the bytes the store's files take.
 
 use std::process::ExitCode;
 
@@ -41,6 +46,7 @@ fn main() -> ExitCode {
     let mut disk: Option<String> = None;
     let mut tau = 0.8;
     let mut speed = 0.04;
+    let mut block = 1u64;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let parsed = (|| -> Result<(), String> {
@@ -53,6 +59,7 @@ fn main() -> ExitCode {
                 "--workers" => workers = v.parse().map_err(|e| format!("--workers: {e}"))?,
                 "--seed" => seed = v.parse().map_err(|e| format!("--seed: {e}"))?,
                 "--disk" => disk = Some(v.clone()),
+                "--block" => block = v.parse().map_err(|e| format!("--block: {e}"))?,
                 "--tau" => tau = v.parse().map_err(|e| format!("--tau: {e}"))?,
                 "--speed" => speed = v.parse().map_err(|e| format!("--speed: {e}"))?,
                 other => return Err(format!("unknown option {other}")),
@@ -70,7 +77,7 @@ fn main() -> ExitCode {
     println!("grid {}x{}x{} = {} cells, tau {tau}, inlet speed {speed}", grid[0], grid[1], grid[2], problem.len());
     println!("state {} bytes (19 f64 populations, two copies per cell)", problem.state_bytes());
     println!(
-        "split {}x{}x{} = {} regions, {workers} workers, seed {seed}, store {}",
+        "split {}x{}x{} = {} regions, {workers} workers, seed {seed}, {block} steps per task, store {}",
         parts[0],
         parts[1],
         parts[2],
@@ -95,14 +102,14 @@ fn main() -> ExitCode {
             }
         },
     };
-    let rep = match run_queue(&problem, &tiling, store, steps, QueueOptions { workers, seed }) {
+    let rep = match run_queue(&problem, &tiling, store, steps, QueueOptions { workers, seed, block, progress: true }) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("dyne-native-flow3d: {e}");
             return ExitCode::from(1);
         }
     };
-    let parity = (steps % 2) as usize;
+    let parity = rep.parity;
     let mut finite = true;
     if let Err(e) = for_each_row(&tiling, store, parity, |v| finite &= v.iter().all(|x| x.is_finite())) {
         eprintln!("dyne-native-flow3d: {e}");
@@ -119,6 +126,20 @@ fn main() -> ExitCode {
     println!("sha256 {}", hex(&d));
     println!("read {} bytes, written {} bytes, running tasks held at most {} bytes", rep.bytes_read, rep.bytes_written, rep.peak_task_bytes);
     println!("time {:.1} s ({:.1} million cell updates per second)", rep.elapsed_s, (problem.len() as f64 * steps as f64) / rep.elapsed_s / 1e6);
+    match std::fs::read_to_string("/proc/self/status") {
+        Ok(st) => {
+            if let Some(l) = st.lines().find(|l| l.starts_with("VmHWM:")) {
+                println!("peak resident memory {}", l["VmHWM:".len()..].trim());
+            }
+        }
+        Err(_) => println!("peak resident memory: not available on this OS"),
+    }
+    if let Some(d) = &disk {
+        let used: u64 = std::fs::read_dir(d)
+            .map(|it| it.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+            .unwrap_or(0);
+        println!("disk used {used} bytes in {d}");
+    }
     if finite {
         println!("finite: yes");
         ExitCode::SUCCESS
