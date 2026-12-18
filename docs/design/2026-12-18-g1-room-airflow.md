@@ -32,7 +32,7 @@ central machine?
   - a 1.5 cm grid, which gives **448 × 320 × 160 = 22 937 600 cells**;
   - an interior partition wall with a doorway, two box obstacles (furniture), one ceiling vent and one opening.
 - **State**: 19 f64 populations, in two copies (old and new), are 304 bytes per cell. The grid holds
-  **6 973 030 400 bytes**, plus one byte per cell for the solid mask. The GTX 1060's 6 GiB is 6 442 450 944 bytes,
+  **6 973 030 400 bytes**, plus one byte per cell for the solid mask. The 6144 MiB (6 GiB) of the GPU at hand, a GTX 1660 SUPER, is 6 442 450 944 bytes,
   so the condition "larger than 6 GB" holds with about 8 % to spare, whichever way 6 GB is read.
 - **Physics, honestly**: the viscosity is raised so the BGK collision stays stable (relaxation time τ ≥ 0.51, lattice
   velocity ≤ 0.05). The flow is laminar and far below real air's Reynolds number. This is a demonstration of solver
@@ -134,11 +134,16 @@ measures once they are added:
 - **f32 to halve the state.** This would drop the run below 6 GB at this grid, or need a larger grid. The boards and
   the PC must use the same precision for P4, and f64 matches the existing solvers.
 
-## 7. Open questions (answered before the build reaches them)
+## 7. Open questions, answered on 2026-12-18 (coordinator, from the maintainer)
 
-- **The PC's RAM and free disk.** These decide in memory or on disk (section 2). They are answered from
-  dyne-private's equipment list, which this cloud session does not read. The coordinator or the maintainer confirms
-  them.
-- **Which 16 ESP32 boards, and their memory** (with or without PSRAM). From the same list. If fewer than 16 are on
-  hand, the cut order applies.
-- **Where the shared-channel and path-loss placeholders come from.** They are measured on hardware in #247.
+- **The PC**: a Windows PC with an AMD Ryzen 3 3100 (4 cores, 8 threads), 15.9 GB of memory and about 297 GB free on
+  a second drive. Two copies of the state (about 14 GB) do not fit in memory beside Windows. So **the disk store
+  through the work queue is the main path** on that PC, with the scratch files on the second drive; memory is an
+  option where enough is free. The tool must build and run on Windows. Each region's working set should stay at a few
+  hundred MB, with 8 worker threads. An in-place streaming scheme (such as the AA pattern), which would need only one
+  copy, is an option only if it stays bit-exact; it is not chosen now.
+- **The boards**: 16 of the ESP32-DevKitC-VE boards on hand.
+- **The GPU at hand** (for the size condition and #471): a GTX 1660 SUPER with 6144 MiB.
+- **The run of record** for P2 is on that PC. The run on the agent's cloud machine is a rehearsal
+  (`docs/2026-12-18-g1-large-run.md`).
+- **Still open**: where the shared-channel and path-loss placeholders come from; they are measured on hardware in #247.

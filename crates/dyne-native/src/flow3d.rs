@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn g1_sizes() {
-        // The design record's numbers: the large grid's state is above a GTX 1060's 6 GiB.
+        // The design record's numbers: the large grid's state is above the 6144 MiB (6 GiB) of the GPU at hand.
         let big = Flow3dProblem {
             n: [448, 320, 160],
             cells: Vec::new(),
