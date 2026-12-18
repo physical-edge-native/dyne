@@ -105,7 +105,7 @@ fn main() {
     for _ in 0..cells {
         graph.add(vertex);
     }
-    let plain = Flow3dProblem { n: N, cells: vec![dyne_native::flow3d::Cell::Fluid; cells], tau: 0.8, inlet_velocity: [0.0; 3] };
+    let plain = Flow3dProblem { n: N, cells: vec![dyne_native::flow3d::Cell::Fluid; cells], tau: 0.8, inlet_velocity: [0.0; 3], periodic: [false; 3], force: [0.0; 3] };
     for c in 0..cells {
         let p = [c % N[0], (c / N[0]) % N[1], c / (N[0] * N[1])];
         let r = dyne_native::flow3d::Region { lo: p, n: [1, 1, 1] };

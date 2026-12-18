@@ -264,6 +264,9 @@
 #      g1_three_way prints exactly crates/dyne-native/examples/g1_three_way.txt: the room at 32x24x12 split by
 #      walls and places, by places only, by multilevel, and all central, with bytes, byte-hops, hops, memory and
 #      neighbours; every split that runs as devices is bit-exact against the single run.
+#  67. G1's condition P0 (issue #487): the example g1_duct_order prints exactly
+#      crates/dyne-native/examples/g1_duct_order.txt: the airflow solver against fully developed square-duct flow
+#      (body force, periodic duct axis) at 8, 16 and 32 cells, with observed orders in [1.8, 2.2].
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1480,6 +1483,15 @@ if [ "$TW_GOT" = "$(tr -d '\r' < "$TW")" ] && printf '%s\n' "$TW_GOT" | grep -q 
   echo "three-way       PASS (output equals $TW; every split bit-exact)"
 else
   printf '%s\n' "$TW_GOT"; echo "three-way       FAIL (want the output in $TW; issue #487)"; fail=1
+fi
+
+echo "== [67] G1 P0: order of accuracy against square-duct flow (issue #487) =="
+DO=crates/dyne-native/examples/g1_duct_order.txt
+DO_GOT=$(cargo run -q --release -p dyne-native --example g1_duct_order 2>&1 | tr -d '\r' || true)
+if [ "$DO_GOT" = "$(tr -d '\r' < "$DO")" ] && printf '%s\n' "$DO_GOT" | grep -q '^P0 holds'; then
+  echo "duct-order      PASS (output equals $DO; orders $(printf '%s\n' "$DO_GOT" | sed -n 's/^order [0-9>-]*: //p' | tr '\n' ' '))"
+else
+  printf '%s\n' "$DO_GOT"; echo "duct-order      FAIL (want the output in $DO; issue #487)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
