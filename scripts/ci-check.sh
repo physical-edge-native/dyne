@@ -237,7 +237,7 @@
 #      sets of devices with placeholder figures, each on the fewest devices that hold the structure-aware layer-row
 #      split, greedy and multilevel as the baseline, and a central GPU PC with three boards (all central, all edge,
 #      shared); all 18 runs equal mlp-core's unsplit inference bit for bit, and a heat sanity line.
-#  64. structure-aware splits against greedy and multilevel, judged by the design record
+#  64. structure-aware splits against greedy and multilevel, judged by the design record (H1-H4), plus R under 30 % loss over 5 seeds
 #      docs/design/2026-12-18-structure-aware-split-measures.md (issue #472): the example split_compare_structure prints
 #      exactly crates/dyne-split/examples/split_compare_structure.txt: five cases on boards (heat, waves, a quadruped,
 #      two networks), every split bit-exact, the counted measures and the verdicts on H1-H4.

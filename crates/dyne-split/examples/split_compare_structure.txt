@@ -36,3 +36,15 @@ H2 delay: structure's L at most the baseline's in 5 of 5 cases (needs 4): held
 H3 reach: structure's K smaller by at least 0.25 in 0 of 5 cases (needs 4, this example's reading): refuted
 H4 configuration: structure's S at most the baseline's in 2 of 4 cases with board configurations (needs 3, this example's reading): refuted
 bytes (no hypothesis): structure sends fewer bytes per step in 3 of 5 cases
+
+R (no hypothesis in the record): 30 % loss, 1 ms latency, 0.5 ms jitter, seeds 1-5; median [lowest, highest]; every run bit-exact
+  heat 41x41, 4 boards: finish us structure 406161 [374840, 441417] | baseline 371136 [311903, 414935]: no difference shown
+  heat 41x41, 4 boards: resends   structure 208 [203, 244] | baseline 159 [134, 197]: differ: baseline lower
+  waves 41x41, 4 boards: finish us structure 406161 [374840, 441417] | baseline 371136 [311903, 414935]: no difference shown
+  waves 41x41, 4 boards: resends   structure 208 [203, 244] | baseline 159 [134, 197]: differ: baseline lower
+  quadruped from MJCF, 5 boards: finish us structure 1289400 [1277120, 1322751] | baseline 1368222 [1314057, 1413107]: no difference shown
+  quadruped from MJCF, 5 boards: resends   structure 721 [680, 732] | baseline 886 [863, 896]: differ: structure lower
+  erg's leg network 67-48-48-8, 4 boards: finish us structure 27586 [17592, 33292] | baseline 21269 [19787, 27339]: no difference shown
+  erg's leg network 67-48-48-8, 4 boards: resends   structure 16 [12, 19] | baseline 10 [7, 14]: no difference shown
+  network 48-48-48-16, 3 boards: finish us structure 16045 [12848, 36402] | baseline 13720 [8116, 18903]: no difference shown
+  network 48-48-48-16, 3 boards: resends   structure 6 [5, 12] | baseline 5 [2, 9]: no difference shown

@@ -17,7 +17,10 @@
 //! time by the cost model (an estimate with placeholder devices), N neighbours per device, L delay in hops, K the share
 //! of outputs the worst device's stopping reaches, F whether the split fits the boards (memory, 4 neighbours, and the
 //! boards' configuration rules where a board configuration exists), S the total bytes of the boards' configurations
-//! (none for the body, which has no board solver). R under network faults (5 seeds) is not run here yet.
+//! (none for the body, which has no board solver). R: the chosen split of each kind under 30 % message loss with
+//! jitter, five seeds, judged by gal's rule (they differ only when the per-seed ranges do not overlap); the record has
+//! no hypothesis for R, so it is reported. The network's behaviour depends on the graph and the split, not on the
+//! values, so heat and waves give the same R. Leaving and rejoining are not run here.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-18.
 
@@ -28,6 +31,7 @@ use dyne_split::board::{
 use dyne_split::build::{mlp_rows, rectangles};
 use dyne_split::exec::VertexModel;
 use dyne_split::measures::{delay_hops, reach};
+use dyne_split::netrun::NetOptions;
 use dyne_split::partition::{greedy, multilevel, GreedyOptions, MultilevelOptions};
 use dyne_split::pipeline::{split_and_run, Choice, Options, Outcome};
 use dyne_split::structure::{mlp_layers, Body};
@@ -63,6 +67,7 @@ struct Row {
     fits: bool,
     why: String,
     s: Option<usize>,
+    split: Split,
 }
 
 fn measure<M>(name: &str, p: &Problem, d: &Devices, m: &M, steps: u64, split: Split, configs: Configs) -> Row
@@ -99,7 +104,51 @@ where
         fits: why.is_empty(),
         why: why.join("; "),
         s,
+        split,
     }
+}
+
+/// R (the record): the chosen split over a virtual network with 30 % loss, 1 ms latency and 0.5 ms jitter, five
+/// seeds; per seed the virtual time to finish (µs) and the attempts sent again. Every run must stay bit-exact.
+fn robust<M>(p: &Problem, d: &Devices, m: &M, steps: u64, split: &Split) -> Vec<(u64, u64)>
+where
+    M: VertexModel + Sync,
+    M::State: Send,
+{
+    (1..=5u64)
+        .map(|seed| {
+            let mut o = Options::new(Choice::Given(split.clone()));
+            o.allow_violations = true;
+            let mut net = NetOptions::new(0.3, 1000, 500);
+            net.seed = seed;
+            o.network = Some(net);
+            let out = split_and_run(p, d, m, steps, &o).expect("split and run");
+            assert!(out.bit_exact, "not bit-exact under loss (validity condition)");
+            let n = out.network.expect("network stats");
+            (n.finish_us, n.resent)
+        })
+        .collect()
+}
+
+/// gal's rule: two set-ups differ only when each has at least 5 seeds and their per-seed ranges do not overlap.
+fn differ(a: &[u64], b: &[u64]) -> &'static str {
+    let (lo_a, hi_a) = (a.iter().min().unwrap(), a.iter().max().unwrap());
+    let (lo_b, hi_b) = (b.iter().min().unwrap(), b.iter().max().unwrap());
+    if a.len() < 5 || b.len() < 5 {
+        "no difference shown (fewer than 5 seeds)"
+    } else if hi_a < lo_b {
+        "differ: structure lower"
+    } else if hi_b < lo_a {
+        "differ: baseline lower"
+    } else {
+        "no difference shown"
+    }
+}
+
+fn median(v: &[u64]) -> u64 {
+    let mut s = v.to_vec();
+    s.sort();
+    s[s.len() / 2]
 }
 
 fn print(r: &Row, tag: &str) {
@@ -130,6 +179,8 @@ struct Case {
     name: &'static str,
     structural: Row,
     baseline: Row,
+    /// R per seed: (finish µs, resends), for the structural split and the baseline
+    r: (Vec<(u64, u64)>, Vec<(u64, u64)>),
 }
 
 fn baselines<M>(p: &Problem, d: &Devices, m: &M, steps: u64, configs: Configs) -> Vec<Row>
@@ -156,7 +207,9 @@ where
     for r in &b {
         print(r, "baseline");
     }
-    Case { name, structural: fastest(s), baseline: fastest(b) }
+    let (structural, baseline) = (fastest(s), fastest(b));
+    let r = (robust(p, d, m, steps, &structural.split), robust(p, d, m, steps, &baseline.split));
+    Case { name, structural, baseline, r }
 }
 
 fn peers(n: usize) -> Vec<String> {
@@ -303,4 +356,15 @@ fn main() {
     let h4 = with_s.iter().filter(|c| c.structural.s.unwrap() as f64 <= 1.0 * c.baseline.s.unwrap() as f64).count();
     println!("H4 configuration: structure's S at most the baseline's in {h4} of {} cases with board configurations (needs {}, this example's reading): {}", with_s.len(), need(with_s.len()), if h4 >= need(with_s.len()) { "held" } else { "refuted" });
     println!("bytes (no hypothesis): structure sends fewer bytes per step in {} of {n} cases", cases.iter().filter(|c| c.structural.bytes < c.baseline.bytes).count());
+    println!();
+    println!("R (no hypothesis in the record): 30 % loss, 1 ms latency, 0.5 ms jitter, seeds 1-5; median [lowest, highest]; every run bit-exact");
+    for c in &cases {
+        let fin = |v: &[(u64, u64)]| v.iter().map(|x| x.0).collect::<Vec<_>>();
+        let res = |v: &[(u64, u64)]| v.iter().map(|x| x.1).collect::<Vec<_>>();
+        let show = |v: &[u64]| format!("{} [{}, {}]", median(v), v.iter().min().unwrap(), v.iter().max().unwrap());
+        let (fs, fb) = (fin(&c.r.0), fin(&c.r.1));
+        let (rs, rb) = (res(&c.r.0), res(&c.r.1));
+        println!("  {}: finish us structure {} | baseline {}: {}", c.name, show(&fs), show(&fb), differ(&fs, &fb));
+        println!("  {}: resends   structure {} | baseline {}: {}", c.name, show(&rs), show(&rb), differ(&rs, &rb));
+    }
 }
