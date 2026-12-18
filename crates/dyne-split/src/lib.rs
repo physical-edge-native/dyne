@@ -46,6 +46,7 @@ pub mod exec;
 pub mod instructions;
 pub mod measures;
 pub mod partition;
+pub mod placement;
 pub mod solver_choice;
 pub mod structure;
 #[cfg(feature = "std")]
