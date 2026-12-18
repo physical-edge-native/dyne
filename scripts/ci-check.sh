@@ -232,6 +232,10 @@
 #      to biot, issue #331): five readings on the plain 33x33 grid, a 3x2 split with loss and latency, nudged every
 #      5 steps, equals the single-device run bit for bit with the pinned CRC-32 43d29ef2 (A4 and A6 of
 #      docs/2026-12-12-bit-exact-conditions.md).
+#  63. classical or learned solver per region in the split decision (issue #474): the example split_solver_choice prints
+#      exactly crates/dyne-split/examples/split_solver_choice.txt: with the learned solver's defect measured in step 23,
+#      a strict accuracy target refuses it in every region and a looser one allows it; the module's tests (step 1)
+#      cover a region where it is chosen.
 #  62. sharing with a central machine in the split decision (issue #473): the example split_central_edge prints exactly
 #      crates/dyne-split/examples/split_central_edge.txt: a network and a heat field whose sensor readings belong to a
 #      household, each all central, all edge and shared, next to a home PC (in the household) and a cloud GPU
@@ -1403,6 +1407,15 @@ if [ "$CE_GOT" = "$(tr -d '\r' < "$CE")" ] && [ "$(printf '%s\n' "$CE_GOT" | gre
   echo "central-edge     PASS (output equals $CE; 12 runs bit-exact; readings to the cloud refused in both problems)"
 else
   printf '%s\n' "$CE_GOT"; echo "central-edge     FAIL (want the output in $CE; issue #473)"; fail=1
+fi
+
+echo "== [63] classical or learned solver per region (issue #474) =="
+SC=crates/dyne-split/examples/split_solver_choice.txt
+SC_GOT=$(cargo run -q --release -p dyne-split --example split_solver_choice 2>&1 | tr -d '\r' || true)
+if [ "$SC_GOT" = "$(tr -d '\r' < "$SC")" ]; then
+  echo "solver-choice    PASS (output equals $SC: the measured defect refuses the learned solver under a strict target)"
+else
+  printf '%s\n' "$SC_GOT"; echo "solver-choice    FAIL (want the output in $SC; issue #474)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

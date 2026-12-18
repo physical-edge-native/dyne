@@ -45,6 +45,7 @@ pub mod central;
 pub mod exec;
 pub mod instructions;
 pub mod partition;
+pub mod solver_choice;
 pub mod structure;
 #[cfg(feature = "std")]
 pub mod threads;
