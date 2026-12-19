@@ -29,6 +29,7 @@ expected, before computing it.
 | R | raw bytes the device's sensors produce (the sweep) |
 | S | bytes of the summary the device would send instead; fixed per scene |
 | k | operations per raw byte to make the summary; fixed per scene |
+| k0 | operations per summary that do not depend on R, such as a small network run once per summary; fixed per scene |
 | h_c | radio hops to the central machine: 1 through the access point; one hop is one transmission by the device |
 | h_s | radio hops for the summary: h_c when the summary goes to the central machine; the reach graph's hops (#501) when it goes to neighbours |
 | e_bit | energy per bit sent by the device's radio (#247) |
@@ -36,7 +37,7 @@ expected, before computing it.
 
 **The two set-ups:**
 - (a) **All raw data to the central machine.** Device bytes: R. Device energy: `E_a = e_bit · 8R · h_c`.
-- (b) **A summary from each device.** Device bytes: S. Device energy: `E_b = e_bit · 8S · h_s + e_op · k · R`.
+- (b) **A summary from each device.** Device bytes: S. Device energy: `E_b = e_bit · 8S · h_s + e_op · (k · R + k0)`.
 
 **Totals** are summed over the scene's devices. The central machine's computation is on mains power. It is reported
 as operations, not added to the devices' energy, because no agreed figure exists for a PC's energy per operation (gal's
@@ -44,7 +45,7 @@ P and B are not used).
 
 **The crossovers:**
 - **In bytes:** at R = S.
-- **In energy:** where `E_a = E_b`, which is `R*_E = 8 e_bit S h_s / (8 e_bit h_c − e_op k)`. This crossover exists
+- **In energy:** where `E_a = E_b`, which is `R*_E = (8 e_bit S h_s + e_op k0) / (8 e_bit h_c − e_op k)`. This crossover exists
   only when sending a raw byte costs more than summarising it, that is `8 e_bit h_c > e_op k`. Otherwise sending raw
   data always uses less device energy, and that is reported as the result.
 
