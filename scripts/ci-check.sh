@@ -267,6 +267,10 @@
 #  67. G1's condition P0 (issue #487): the example g1_duct_order prints exactly
 #      crates/dyne-native/examples/g1_duct_order.txt: the airflow solver against fully developed square-duct flow
 #      (body force, periodic duct axis) at 8, 16 and 32 cells, with observed orders in [1.8, 2.2].
+#  68. raw data or summaries (issue #503, design record docs/design/2026-12-19-raw-data-or-summaries.md): the example
+#      raw_or_summary prints exactly crates/dyne-split/examples/raw_or_summary.txt: device bytes and energy against the
+#      raw size per device, erg's leg and phot's room placed, the analytic crossovers equal to the swept ones, and the
+#      verdicts on RS-H1 to RS-H4 with placeholder energy until #247.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1492,6 +1496,15 @@ if [ "$DO_GOT" = "$(tr -d '\r' < "$DO")" ] && printf '%s\n' "$DO_GOT" | grep -q 
   echo "duct-order      PASS (output equals $DO; orders $(printf '%s\n' "$DO_GOT" | sed -n 's/^order [0-9>-]*: //p' | tr '\n' ' '))"
 else
   printf '%s\n' "$DO_GOT"; echo "duct-order      FAIL (want the output in $DO; issue #487)"; fail=1
+fi
+
+echo "== [68] raw data or summaries: crossover in bytes and energy (issue #503) =="
+RS=crates/dyne-split/examples/raw_or_summary.txt
+RS_GOT=$(cargo run -q --release -p dyne-split --example raw_or_summary 2>&1 | tr -d '\r' || true)
+if [ "$RS_GOT" = "$(tr -d '\r' < "$RS")" ] && printf '%s\n' "$RS_GOT" | grep -q '^analytic and swept crossovers agree within one step: yes$'; then
+  echo "raw-or-summary  PASS (output equals $RS; $(printf '%s\n' "$RS_GOT" | grep -c ': held') of 4 hypotheses held, placeholder energy)"
+else
+  printf '%s\n' "$RS_GOT"; echo "raw-or-summary  FAIL (want the output in $RS; issue #503)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
