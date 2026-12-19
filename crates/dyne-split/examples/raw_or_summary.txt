@@ -1,0 +1,51 @@
+Raw data or summaries (#503): device bytes and device energy per step, one device
+energy placeholders until #247: e_bit = 1e-7 J/bit, e_op = 1e-9 J/op; h_c = h_s = 1
+
+sweep: raw bytes R | (a) raw: bytes, energy | per scene (b) summary: bytes, energy
+R        8 B | raw        8 B       6.400 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R       16 B | raw       16 B      12.800 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R       32 B | raw       32 B      25.600 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R       64 B | raw       64 B      51.200 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R      128 B | raw      128 B     102.400 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R      256 B | raw      256 B     204.800 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R      512 B | raw      512 B     409.600 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R     1024 B | raw     1024 B     819.200 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R     2048 B | raw     2048 B    1638.400 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R     4096 B | raw     4096 B    3276.800 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R     8192 B | raw     8192 B    6553.600 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R    16384 B | raw    16384 B   13107.200 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R    32768 B | raw    32768 B   26214.400 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R    65536 B | raw    65536 B   52428.800 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R   131072 B | raw   131072 B  104857.600 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R   262144 B | raw   262144 B  209715.200 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R   524288 B | raw   524288 B  419430.400 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+R  1048576 B | raw  1048576 B  838860.800 uJ |    136 B     120.816 uJ |   1500 B   20300.000 uJ |  94000 B   94300.000 uJ
+
+erg's leg sensors, per-leg summary at 25 Hz
+  summary S = 136 B, k = 0 op/B, k0 = 12016 op
+  bytes crossover: R = S = 136 B
+  energy crossover: R*_E = 151.0 B (sweep: 256 B; within one step: yes)
+  point 50 Hz (erg's firmware): R = 62 B; raw 49.600 uJ vs summary 120.816 uJ; bytes 62 vs 136: the raw sends fewer bytes, the raw uses less device energy
+  point 200 Hz (synthetic): R = 248 B; raw 198.400 uJ vs summary 120.816 uJ; bytes 248 vs 136: the summary sends fewer bytes, the summary uses less device energy
+  point 1 kHz (synthetic): R = 1240 B; raw 992.000 uJ vs summary 120.816 uJ; bytes 1240 vs 136: the summary sends fewer bytes, the summary uses less device energy
+  point 50 Hz as 18 f64 values (144 B per sample): R = 288 B; raw 230.400 uJ vs summary 120.816 uJ; bytes 288 vs 136: the summary sends fewer bytes, the summary uses less device energy
+phot's room, changes above 5 mm (placeholder until phot#85)
+  summary S = 1500 B, k = 0 op/B, k0 = 19100000 op
+  bytes crossover: R = S = 1500 B
+  energy crossover: R*_E = 25375.0 B (sweep: 32768 B; within one step: yes)
+  point raw up from the robot: R = 6336 B; raw 5068.800 uJ vs summary 20300.000 uJ; bytes 6336 vs 1500: the summary sends fewer bytes, the raw uses less device energy
+phot's room, all map changes (placeholder until phot#85)
+  summary S = 94000 B, k = 0 op/B, k0 = 19100000 op
+  bytes crossover: R = S = 94000 B
+  energy crossover: R*_E = 117875.0 B (sweep: 131072 B; within one step: yes)
+  point raw up from the robot: R = 6336 B; raw 5068.800 uJ vs summary 94300.000 uJ; bytes 6336 vs 94000: the raw sends fewer bytes, the raw uses less device energy
+
+light end, dyne's own results (the split side computes the whole model, not a summary):
+  #494 airflow, 16 devices: all central 512 B per step (8 B up, 24 B down per device); split by walls and places 690840 B per step
+  #470 network 48-48-48-16, three boards: all central 1152 B per inference; all on the boards 6912 B per inference
+
+RS-H1 (by construction) a summary smaller than the raw data sends fewer bytes: held
+RS-H2 the energy crossover exists for phot's room and erg's scene: held (placeholder energy)
+RS-H3 #494's one reading (8 B) lies below the crossover and erg's 1 kHz scene (1240 B) above it (151.0 B): held (placeholder energy)
+RS-H4 at phot's measured raw size the summary uses less device energy: refuted (placeholder energy and placeholder phot inputs)
+analytic and swept crossovers agree within one step: yes
