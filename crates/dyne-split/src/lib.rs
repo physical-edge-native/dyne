@@ -79,6 +79,12 @@ pub struct Problem {
     pub vertices: Vec<Vertex>,
     /// `inputs[v]`: the vertices whose values `v` needs each step, without repeats and without `v` itself.
     pub inputs: Vec<Vec<usize>>,
+    /// Optional coupling strength of each input (issue #486; design record
+    /// `docs/design/2026-12-22-coupling-time-scales-slow-exchange.md`): `couplings[v][k]` belongs to
+    /// `inputs[v][k]`, for example `k Δt / h²` of the face between two heat cells. Empty when none is given, which is
+    /// how every problem starts; set it with [`Problem::set_couplings`] once the graph is complete. In the default,
+    /// bit-exact mode it changes nothing but this: an input of coupling exactly zero is not needed and is dropped.
+    pub couplings: Vec<Vec<f64>>,
 }
 
 impl Problem {
@@ -94,6 +100,35 @@ impl Problem {
         if to != from && !self.inputs[to].contains(&from) {
             self.inputs[to].push(from);
         }
+    }
+
+    /// Gives every input the coupling `coupling(to, from)` and drops the inputs whose coupling is exactly zero (an
+    /// insulating wall: the value is not read, so it need not be sent). Returns how many inputs were dropped.
+    pub fn set_couplings(&mut self, coupling: impl Fn(usize, usize) -> f64) -> usize {
+        let mut dropped = 0;
+        let mut couplings = Vec::with_capacity(self.inputs.len());
+        for (to, ins) in self.inputs.iter_mut().enumerate() {
+            let mut kept = Vec::with_capacity(ins.len());
+            let mut cs = Vec::with_capacity(ins.len());
+            for &from in ins.iter() {
+                let c = coupling(to, from);
+                if c == 0.0 {
+                    dropped += 1;
+                } else {
+                    kept.push(from);
+                    cs.push(c);
+                }
+            }
+            *ins = kept;
+            couplings.push(cs);
+        }
+        self.couplings = couplings;
+        dropped
+    }
+
+    /// The coupling of `inputs[to][k]`, if couplings were given.
+    pub fn coupling(&self, to: usize, k: usize) -> Option<f64> {
+        self.couplings.get(to).and_then(|c| c.get(k)).copied()
     }
 
     pub fn len(&self) -> usize {
