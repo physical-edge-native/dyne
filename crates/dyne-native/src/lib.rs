@@ -31,6 +31,8 @@
 //!   (G1's three-way comparison);
 //! - [`flow3d_queue`]: a work queue that advances [`flow3d`]'s regions with worker threads in any
 //!   order their dependencies allow, with the regions in memory or on disk (issue #487, G1);
+//! - [`heat2d_k`]: 2D heat with a conductivity on each face (insulating walls), in flux form, split into regions
+//!   bit-exact (issue #486);
 //! - [`split_train`]: G7's small split training, a learned stencil trained over several threads with the
 //!   parameters bit-identical to one machine (issue #502);
 //! - [`convergence`]: the convergence-order check of the wave solvers against analytic standing waves.
@@ -45,6 +47,7 @@ pub mod flow3d;
 pub mod flow3d_parts;
 pub mod flow3d_queue;
 pub mod halo;
+pub mod heat2d_k;
 pub mod patch;
 pub mod split_train;
 pub mod wasm2d;
