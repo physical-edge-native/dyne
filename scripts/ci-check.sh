@@ -278,7 +278,8 @@
 #  70. the slower exchange across weak cut faces (issue #486, design record
 #      docs/design/2026-12-22-coupling-time-scales-slow-exchange.md): the example slow_exchange prints exactly
 #      crates/dyne-native/examples/slow_exchange.txt: naive and conservative stale exchanges, k = 4 and 8, weak and strong
-#      walls, every split run equal to the same-schedule single run, and the verdicts on CT-H2 and CT-H3 as they come.
+#      walls, uniform intervals (refused when k*r > 1/2) and per-face intervals (min(k, floor(1/(2r)))), every run that
+#      is not refused equal to its same-schedule single run, and the verdict on CT-H4.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1527,8 +1528,8 @@ fi
 echo "== [70] slower exchange across weak cut faces: naive and conservative (issue #486) =="
 SE=crates/dyne-native/examples/slow_exchange.txt
 SE_GOT=$(cargo run -q --release -p dyne-native --example slow_exchange 2>&1 | tr -d '\r' || true)
-if [ "$SE_GOT" = "$(tr -d '\r' < "$SE")" ] && [ "$(printf '%s\n' "$SE_GOT" | grep -c 'split = same-schedule single: yes$')" -eq 8 ]; then
-  echo "slow-exchange   PASS (output equals $SE; 8 runs equal their same-schedule single runs)"
+if [ "$SE_GOT" = "$(tr -d '\r' < "$SE")" ] && [ "$(printf '%s\n' "$SE_GOT" | grep -c 'split = same-schedule single: yes$')" -eq 12 ]; then
+  echo "slow-exchange   PASS (output equals $SE; 12 runs equal their same-schedule single runs, 4 refused)"
 else
   printf '%s\n' "$SE_GOT"; echo "slow-exchange   FAIL (want the output in $SE; issue #486)"; fail=1
 fi
