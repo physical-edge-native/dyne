@@ -1,0 +1,10 @@
+G7 split training (#502): learned stencil 5 -> 8 (tanh) -> 1, 57 parameters
+data: 2D heat stencil r = 0.2 on 34x34 cells, 20 steps, 20480 interior samples; 8 regions (2x4); 300 full-batch updates, rate 0.5
+one-step error before training: 3.467068e-1
+1 device(s): parameters sha256 ac5c3b81ad64ee79; bytes per update 0 (formula 0); neighbour values once 0 B; memory per device max 983952 B, min 983952 B; one-step error 7.443730e-3; finite yes
+2 device(s): parameters sha256 ac5c3b81ad64ee79; bytes per update 912 (formula 912); neighbour values once 10752 B; memory per device max 492432 B, min 492432 B; one-step error 7.443730e-3; finite yes
+4 device(s): parameters sha256 ac5c3b81ad64ee79; bytes per update 2736 (formula 2736); neighbour values once 32256 B; memory per device max 246672 B, min 246672 B; one-step error 7.443730e-3; finite yes
+8 device(s): parameters sha256 ac5c3b81ad64ee79; bytes per update 6384 (formula 6384); neighbour values once 43008 B; memory per device max 123792 B, min 123792 B; one-step error 7.443730e-3; finite yes
+T-H1 the parameters are bit-identical for 1, 2, 4 and 8 devices: held
+T-H2 the bytes per update counted from the messages equal P * 8 * 2 * (D - 1): held
+T-H3 memory per device falls roughly as 1/D (largest device against one device, for 1, 2, 4, 8): 1.000, 0.500, 0.251, 0.126 (reported)

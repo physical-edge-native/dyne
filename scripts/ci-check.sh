@@ -271,6 +271,10 @@
 #      raw_or_summary prints exactly crates/dyne-split/examples/raw_or_summary.txt: device bytes and energy against the
 #      raw size per device, erg's leg and phot's room placed, the analytic crossovers equal to the swept ones, and the
 #      verdicts on RS-H1 to RS-H4 with placeholder energy until #247.
+#  69. G7's small split training (issue #502): the example g7_split_train prints exactly
+#      crates/dyne-native/examples/g7_split_train.txt: a learned heat stencil trained over 1, 2, 4 and 8 threads with
+#      the gradient folded along the chain of devices in region order; the parameters' SHA-256 is the same for every
+#      device count (T-H1), and the bytes counted from the messages equal the formula (T-H2).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1505,6 +1509,15 @@ if [ "$RS_GOT" = "$(tr -d '\r' < "$RS")" ] && printf '%s\n' "$RS_GOT" | grep -q 
   echo "raw-or-summary  PASS (output equals $RS; $(printf '%s\n' "$RS_GOT" | grep -c ': held') of 4 hypotheses held, placeholder energy)"
 else
   printf '%s\n' "$RS_GOT"; echo "raw-or-summary  FAIL (want the output in $RS; issue #503)"; fail=1
+fi
+
+echo "== [69] G7 split training: the same parameters for 1, 2, 4 and 8 devices (issue #502) =="
+ST=crates/dyne-native/examples/g7_split_train.txt
+ST_GOT=$(cargo run -q --release -p dyne-native --example g7_split_train 2>&1 | tr -d '\r' || true)
+if [ "$ST_GOT" = "$(tr -d '\r' < "$ST")" ] && printf '%s\n' "$ST_GOT" | grep -q '^T-H1 .*: held$'; then
+  echo "split-train     PASS (output equals $ST; parameters bit-identical for 1, 2, 4 and 8 devices)"
+else
+  printf '%s\n' "$ST_GOT"; echo "split-train     FAIL (want the output in $ST; issue #502)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
