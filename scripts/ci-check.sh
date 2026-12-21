@@ -275,6 +275,10 @@
 #      crates/dyne-native/examples/g7_split_train.txt: a learned heat stencil trained over 1, 2, 4 and 8 threads with
 #      the gradient folded along the chain of devices in region order; the parameters' SHA-256 is the same for every
 #      device count (T-H1), and the bytes counted from the messages equal the formula (T-H2).
+#  70. the slower exchange across weak cut faces (issue #486, design record
+#      docs/design/2026-12-22-coupling-time-scales-slow-exchange.md): the example slow_exchange prints exactly
+#      crates/dyne-native/examples/slow_exchange.txt: naive and conservative stale exchanges, k = 4 and 8, weak and strong
+#      walls, every split run equal to the same-schedule single run, and the verdicts on CT-H2 and CT-H3 as they come.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1518,6 +1522,15 @@ if [ "$ST_GOT" = "$(tr -d '\r' < "$ST")" ] && printf '%s\n' "$ST_GOT" | grep -q 
   echo "split-train     PASS (output equals $ST; parameters bit-identical for 1, 2, 4 and 8 devices)"
 else
   printf '%s\n' "$ST_GOT"; echo "split-train     FAIL (want the output in $ST; issue #502)"; fail=1
+fi
+
+echo "== [70] slower exchange across weak cut faces: naive and conservative (issue #486) =="
+SE=crates/dyne-native/examples/slow_exchange.txt
+SE_GOT=$(cargo run -q --release -p dyne-native --example slow_exchange 2>&1 | tr -d '\r' || true)
+if [ "$SE_GOT" = "$(tr -d '\r' < "$SE")" ] && [ "$(printf '%s\n' "$SE_GOT" | grep -c 'split = same-schedule single: yes$')" -eq 8 ]; then
+  echo "slow-exchange   PASS (output equals $SE; 8 runs equal their same-schedule single runs)"
+else
+  printf '%s\n' "$SE_GOT"; echo "slow-exchange   FAIL (want the output in $SE; issue #486)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
