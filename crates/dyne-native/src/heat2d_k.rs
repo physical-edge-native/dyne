@@ -216,51 +216,96 @@ impl HeatK {
 /// `docs/design/2026-12-22-coupling-time-scales-slow-exchange.md`, section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlowMode {
-    /// Each side uses the neighbour's value from the last exchange with its own current value: the two sides of a
-    /// face no longer see exact negatives, so the total heat can drift.
+    /// Each side uses the neighbour's value from the face's last exchange with its own current value: the two sides
+    /// of a face no longer see exact negatives, so the total heat can drift.
     Naive,
-    /// Both sides use the face's flux computed from the same pair of values, the snapshot of the last exchange:
-    /// `F = r · (u_high − u_low)`, added by the low cell and subtracted by the high cell. Exact negatives, so the
-    /// delay does not change the total heat.
+    /// Both sides use the face's flux computed from the same pair of values, the snapshot of the face's last
+    /// exchange: `F = r · (u_high − u_low)`, added by the low cell and subtracted by the high cell. Exact negatives,
+    /// so the delay does not change the total heat.
     Conservative,
 }
 
+/// How often slow faces are exchanged (design record, change of 2026-12-22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interval {
+    /// Every slow face once every `k` steps. Refused when a slow face has `k · r > 1/2`.
+    Uniform(usize),
+    /// Each slow face once every `min(k, ⌊1 / (2 r)⌋)` steps, at least 1.
+    PerFace(usize),
+}
+
 impl HeatK {
-    /// Face index of the face between `(x, y)` and `(x + 1, y)` (x faces first), or `(x, y)` and `(x, y + 1)`.
+    /// Face index of the face between `(x, y)` and `(x + 1, y)` (x faces first).
     fn xface(&self, x: usize, y: usize) -> usize {
         x + (self.n[0] - 1) * y
     }
 
+    /// Face index of the face between `(x, y)` and `(x, y + 1)`.
     fn yface(&self, x: usize, y: usize) -> usize {
         (self.n[0] - 1) * self.n[1] + x + self.n[0] * y
+    }
+
+    /// The coefficient and the low and high cells of face `f`.
+    fn face_cells(&self, f: usize) -> (f64, (usize, usize), (usize, usize)) {
+        let [nx, ny] = self.n;
+        if f < (nx - 1) * ny {
+            let (x, y) = (f % (nx - 1), f / (nx - 1));
+            (self.rx[f], (x, y), (x + 1, y))
+        } else {
+            let g = f - (nx - 1) * ny;
+            let (x, y) = (g % nx, g / nx);
+            (self.ry[g], (x, y), (x, y + 1))
+        }
     }
 
     /// The slow faces for `regions`: faces of coefficient `0 < r <= threshold` whose two cells lie in different
     /// regions.
     pub fn slow_faces(&self, regions: &[Rect], threshold: f64) -> Vec<bool> {
-        let [nx, ny] = self.n;
         let owner = |x: usize, y: usize| regions.iter().position(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
-        let mut slow = vec![false; (nx - 1) * ny + nx * (ny - 1)];
-        for y in 0..ny {
-            for x in 0..nx {
-                if x + 1 < nx {
-                    let r = self.rx[x + (nx - 1) * y];
-                    slow[self.xface(x, y)] = r > 0.0 && r <= threshold && owner(x, y) != owner(x + 1, y);
-                }
-                if y + 1 < ny {
-                    let r = self.ry[x + nx * y];
-                    slow[self.yface(x, y)] = r > 0.0 && r <= threshold && owner(x, y) != owner(x, y + 1);
-                }
-            }
-        }
-        slow
+        let faces = (self.n[0] - 1) * self.n[1] + self.n[0] * (self.n[1] - 1);
+        (0..faces)
+            .map(|f| {
+                let (r, a, b) = self.face_cells(f);
+                r > 0.0 && r <= threshold && owner(a.0, a.1) != owner(b.0, b.1)
+            })
+            .collect()
     }
 
-    /// The flux into `(x, y)` with slow faces: `cur` gives current values, `snap` the values of the last exchange.
+    /// Each slow face's exchange interval (0 for faces that are not slow), or the first slow face a uniform interval
+    /// would make unstable, named.
+    pub fn intervals(&self, slow: &[bool], interval: Interval) -> Result<Vec<usize>, String> {
+        let mut out = vec![0usize; slow.len()];
+        for (f, &is_slow) in slow.iter().enumerate() {
+            if !is_slow {
+                continue;
+            }
+            let (r, a, b) = self.face_cells(f);
+            out[f] = match interval {
+                Interval::Uniform(k) => {
+                    if k as f64 * r > 0.5 {
+                        return Err(format!(
+                            "refused: the face between cells ({}, {}) and ({}, {}) has r = {r}, and k = {k} gives k*r = {} > 1/2",
+                            a.0,
+                            a.1,
+                            b.0,
+                            b.1,
+                            k as f64 * r
+                        ));
+                    }
+                    k.max(1)
+                }
+                Interval::PerFace(k) => k.min((0.5 / r).floor() as usize).max(1),
+            };
+        }
+        Ok(out)
+    }
+
+    /// The flux into `(x, y)` with slow faces: `cur` gives current values; `held(f)` the face's last exchanged pair
+    /// `(u_low, u_high)`.
     fn inflow_slow(
         &self,
         cur: &dyn Fn(usize, usize) -> f64,
-        snap: &dyn Fn(usize, usize) -> f64,
+        held: &dyn Fn(usize) -> (f64, f64),
         slow: &[bool],
         mode: SlowMode,
         x: usize,
@@ -268,7 +313,7 @@ impl HeatK {
     ) -> f64 {
         let [nx, ny] = self.n;
         let here = cur(x, y);
-        // the flux into (x, y) across the face to (a, b); `low` says whether (x, y) is the face's low cell
+        // the flux into (x, y) across face f to (a, b); `low` says whether (x, y) is the face's low cell
         let face = |r: f64, f: usize, a: usize, b: usize, low: bool| -> f64 {
             if r == 0.0 {
                 return 0.0;
@@ -276,11 +321,12 @@ impl HeatK {
             if !slow[f] {
                 return if low { r * (cur(a, b) - here) } else { -(r * (here - cur(a, b))) };
             }
+            let (lo, hi) = held(f);
             match (mode, low) {
-                (SlowMode::Naive, true) => r * (snap(a, b) - here),
-                (SlowMode::Naive, false) => -(r * (here - snap(a, b))),
-                (SlowMode::Conservative, true) => r * (snap(a, b) - snap(x, y)),
-                (SlowMode::Conservative, false) => -(r * (snap(x, y) - snap(a, b))),
+                (SlowMode::Naive, true) => r * (hi - here),
+                (SlowMode::Naive, false) => -(r * (here - lo)),
+                (SlowMode::Conservative, true) => r * (hi - lo),
+                (SlowMode::Conservative, false) => -(r * (hi - lo)),
             }
         };
         let west = if x > 0 { face(self.rx[(x - 1) + (nx - 1) * y], self.xface(x - 1, y), x - 1, y, false) } else { 0.0 };
@@ -290,80 +336,94 @@ impl HeatK {
         ((west + east) + south) + north
     }
 
-    /// One machine with the slow faces of `regions` exchanged once every `k` steps (at steps 0, k, 2k, …): the
-    /// reference the split run must equal bit for bit.
-    pub fn run_slow_single(&self, regions: &[Rect], threshold: f64, k: usize, mode: SlowMode, steps: usize) -> Vec<f64> {
+    /// One machine with the slow faces of `regions` exchanged at their intervals (face f at steps 0, k_f, 2k_f, …):
+    /// the reference the split run must equal bit for bit.
+    pub fn run_slow_single(
+        &self,
+        regions: &[Rect],
+        threshold: f64,
+        interval: Interval,
+        mode: SlowMode,
+        steps: usize,
+    ) -> Result<Vec<f64>, String> {
         let nx = self.n[0];
         let slow = self.slow_faces(regions, threshold);
+        let ks = self.intervals(&slow, interval)?;
         let mut u = self.u0.clone();
-        let mut snapshot = u.clone();
+        let mut held = vec![(0.0, 0.0); slow.len()];
         for n in 0..steps {
-            if n % k.max(1) == 0 {
-                snapshot = u.clone();
+            for (f, (h, (&is_slow, &k))) in held.iter_mut().zip(slow.iter().zip(&ks)).enumerate() {
+                if is_slow && n % k == 0 {
+                    let (_, a, b) = self.face_cells(f);
+                    *h = (u[a.0 + nx * a.1], u[b.0 + nx * b.1]);
+                }
             }
             let old = u.clone();
             let cur = |x: usize, y: usize| old[x + nx * y];
-            let snap = |x: usize, y: usize| snapshot[x + nx * y];
+            let h = |f: usize| held[f];
             for y in 0..self.n[1] {
                 for x in 0..nx {
-                    u[x + nx * y] = old[x + nx * y] + self.inflow_slow(&cur, &snap, &slow, mode, x, y);
+                    u[x + nx * y] = old[x + nx * y] + self.inflow_slow(&cur, &h, &slow, mode, x, y);
                 }
             }
         }
-        u
+        Ok(u)
     }
 
-    /// Split into `regions`, the slow faces exchanged once every `k` steps and the others every step. Returns the
+    /// Split into `regions`: slow faces exchanged at their intervals, the others every step. Each region keeps its
+    /// own copy of every slow face's pair: its own side from its own values, the other side received. Returns the
     /// whole field and the values received, summed over the regions and averaged per step.
-    pub fn run_slow_split(&self, regions: &[Rect], threshold: f64, k: usize, mode: SlowMode, steps: usize) -> (Vec<f64>, f64) {
+    pub fn run_slow_split(
+        &self,
+        regions: &[Rect],
+        threshold: f64,
+        interval: Interval,
+        mode: SlowMode,
+        steps: usize,
+    ) -> Result<(Vec<f64>, f64), String> {
         let [nx, ny] = self.n;
         let slow = self.slow_faces(regions, threshold);
+        let ks = self.intervals(&slow, interval)?;
         let owner = |x: usize, y: usize| regions.iter().position(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
-        // per region: outside cells read every step (fast) and at exchanges only (slow)
+        // per region: outside cells read every step, and the slow faces it touches
         let mut fast: Vec<Vec<(usize, usize)>> = vec![Vec::new(); regions.len()];
-        let mut slow_cells: Vec<Vec<(usize, usize)>> = vec![Vec::new(); regions.len()];
-        for (k_r, r) in regions.iter().enumerate() {
-            for y in r.y0..r.y1 {
-                for x in r.x0..r.x1 {
-                    let mut near: Vec<(usize, usize, f64, usize)> = Vec::new();
-                    if x > 0 {
-                        near.push((x - 1, y, self.rx[(x - 1) + (nx - 1) * y], self.xface(x - 1, y)));
-                    }
-                    if x + 1 < nx {
-                        near.push((x + 1, y, self.rx[x + (nx - 1) * y], self.xface(x, y)));
-                    }
-                    if y > 0 {
-                        near.push((x, y - 1, self.ry[x + nx * (y - 1)], self.yface(x, y - 1)));
-                    }
-                    if y + 1 < ny {
-                        near.push((x, y + 1, self.ry[x + nx * y], self.yface(x, y)));
-                    }
-                    for (a, b, r, f) in near {
-                        if r == 0.0 || owner(a, b) == Some(k_r) {
-                            continue;
-                        }
-                        let list = if slow[f] { &mut slow_cells[k_r] } else { &mut fast[k_r] };
-                        if !list.contains(&(a, b)) {
-                            list.push((a, b));
-                        }
-                    }
+        let mut faces: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+        for (f, &is_slow) in slow.iter().enumerate() {
+            let (r, a, b) = self.face_cells(f);
+            if r == 0.0 {
+                continue;
+            }
+            let (oa, ob) = (owner(a.0, a.1).expect("owner"), owner(b.0, b.1).expect("owner"));
+            if oa == ob {
+                continue;
+            }
+            if is_slow {
+                faces[oa].push(f);
+                faces[ob].push(f);
+            } else {
+                if !fast[oa].contains(&b) {
+                    fast[oa].push(b);
+                }
+                if !fast[ob].contains(&a) {
+                    fast[ob].push(a);
                 }
             }
         }
-        let fresh = |r: &Rect| {
-            let mut v = vec![f64::NAN; nx * ny];
-            for y in r.y0..r.y1 {
-                for x in r.x0..r.x1 {
-                    v[x + nx * y] = self.u0[x + nx * y];
+        let mut own: Vec<Vec<f64>> = regions
+            .iter()
+            .map(|r| {
+                let mut v = vec![f64::NAN; nx * ny];
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        v[x + nx * y] = self.u0[x + nx * y];
+                    }
                 }
-            }
-            v
-        };
-        let mut own: Vec<Vec<f64>> = regions.iter().map(fresh).collect();
-        let mut snaps: Vec<Vec<f64>> = regions.iter().map(|_| vec![f64::NAN; nx * ny]).collect();
+                v
+            })
+            .collect();
+        let mut held: Vec<Vec<(f64, f64)>> = regions.iter().map(|_| vec![(f64::NAN, f64::NAN); slow.len()]).collect();
         let mut received = 0u64;
         for n in 0..steps {
-            let exchange = n % k.max(1) == 0;
             for kr in 0..regions.len() {
                 for &(x, y) in &fast[kr] {
                     let o = owner(x, y).expect("owner");
@@ -371,30 +431,26 @@ impl HeatK {
                     received += 1;
                 }
             }
-            if exchange {
-                for (kr, r) in regions.iter().enumerate() {
-                    for y in r.y0..r.y1 {
-                        for x in r.x0..r.x1 {
-                            snaps[kr][x + nx * y] = own[kr][x + nx * y];
-                        }
+            for kr in 0..regions.len() {
+                for &f in &faces[kr] {
+                    if n % ks[f] != 0 {
+                        continue;
                     }
-                }
-                for kr in 0..regions.len() {
-                    for &(x, y) in &slow_cells[kr] {
-                        let o = owner(x, y).expect("owner");
-                        snaps[kr][x + nx * y] = own[o][x + nx * y];
-                        received += 1;
-                    }
+                    let (_, a, b) = self.face_cells(f);
+                    let (oa, ob) = (owner(a.0, a.1).expect("owner"), owner(b.0, b.1).expect("owner"));
+                    // own side from own values, the other side received
+                    held[kr][f] = (own[oa][a.0 + nx * a.1], own[ob][b.0 + nx * b.1]);
+                    received += 1;
                 }
             }
             for (kr, r) in regions.iter().enumerate() {
                 let old = own[kr].clone();
-                let sn = &snaps[kr];
+                let hs = &held[kr];
                 let cur = |x: usize, y: usize| old[x + nx * y];
-                let snap = |x: usize, y: usize| sn[x + nx * y];
+                let h = |f: usize| hs[f];
                 for y in r.y0..r.y1 {
                     for x in r.x0..r.x1 {
-                        own[kr][x + nx * y] = old[x + nx * y] + self.inflow_slow(&cur, &snap, &slow, mode, x, y);
+                        own[kr][x + nx * y] = old[x + nx * y] + self.inflow_slow(&cur, &h, &slow, mode, x, y);
                     }
                 }
             }
@@ -407,7 +463,7 @@ impl HeatK {
                 }
             }
         }
-        (out, received as f64 / steps.max(1) as f64)
+        Ok((out, received as f64 / steps.max(1) as f64))
     }
 }
 
@@ -460,17 +516,33 @@ mod tests {
             let p = HeatK::room([24, 16], 0.2, 12, wall_r);
             let rs = rects(p.n, [2, 2]);
             for mode in [SlowMode::Naive, SlowMode::Conservative] {
-                for k in [1, 4, 8] {
-                    let single = p.run_slow_single(&rs, threshold, k, mode, 300);
-                    let (split, _) = p.run_slow_split(&rs, threshold, k, mode, 300);
-                    assert_eq!(bits(&split), bits(&single), "wall {wall_r}, {mode:?}, k {k}");
+                for iv in [Interval::Uniform(1), Interval::Uniform(2), Interval::PerFace(4), Interval::PerFace(8)] {
+                    let single = p.run_slow_single(&rs, threshold, iv, mode, 300).unwrap();
+                    let (split, _) = p.run_slow_split(&rs, threshold, iv, mode, 300).unwrap();
+                    assert_eq!(bits(&split), bits(&single), "wall {wall_r}, {mode:?}, {iv:?}");
                 }
             }
         }
         // with k = 1 the slow run is the every-step run
         let p = HeatK::room([24, 16], 0.2, 12, 0.01);
         let rs = rects(p.n, [2, 1]);
-        assert_eq!(bits(&p.run_slow_single(&rs, 0.01, 1, SlowMode::Naive, 200)), bits(&p.run_single(200)));
+        let one = p.run_slow_single(&rs, 0.01, Interval::Uniform(1), SlowMode::Naive, 200).unwrap();
+        assert_eq!(bits(&one), bits(&p.run_single(200)));
+    }
+
+    #[test]
+    fn an_unstable_uniform_interval_is_refused_and_per_face_intervals_are_capped() {
+        let p = HeatK::room([24, 16], 0.2, 12, 0.2);
+        let rs = rects(p.n, [2, 1]);
+        let e = p.run_slow_single(&rs, 0.2, Interval::Uniform(8), SlowMode::Conservative, 10).unwrap_err();
+        assert!(e.contains("(11, 0) and (12, 0)") && e.contains("k*r = 1.6"), "{e}");
+        let slow = p.slow_faces(&rs, 0.2);
+        let ks = p.intervals(&slow, Interval::PerFace(8)).unwrap();
+        // r = 0.2: floor(1 / 0.4) = 2
+        assert!(ks.iter().zip(&slow).all(|(&k, &s)| if s { k == 2 } else { k == 0 }));
+        let q = HeatK::room([24, 16], 0.2, 12, 0.01);
+        let ks = q.intervals(&q.slow_faces(&rs, 0.01), Interval::PerFace(8)).unwrap();
+        assert!(ks.iter().all(|&k| k == 0 || k == 8));
     }
 
     #[test]

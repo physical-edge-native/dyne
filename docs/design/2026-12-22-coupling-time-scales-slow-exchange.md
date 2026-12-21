@@ -88,6 +88,27 @@ For each split:
 - **CT-H3:** at the same k, the error against the every-step run is smaller when the slow faces are weak couplings
   (r ≤ 0.01) than when they are strong ones (r = 0.2), and it stays within the bound of section 2.
 
+### Change of 2026-12-22, after step 3 (PR #510), decided by the coordinator on #486
+
+Step 3's results refuted CT-H2 and CT-H3, and they stay recorded as refuted.
+- **CT-H2:** the conservative exchange kept the total heat to about 5e-16 where it was stable. But with a strong wall
+  (r = 0.2) at k = 8 it diverged.
+- **CT-H3:** in the conservative mode at k = 4, the weak wall erred more (6.7e-6) than the strong one (1.3e-6).
+- **The reason:** holding a face's value or flux for k steps acts like an explicit step k times longer on that face,
+  so stability needs roughly `k · r ≤ 1/2`.
+
+**The rule from now on:**
+- Each slow face gets its own `k_f = min(k, ⌊1 / (2 r_f)⌋)`, at least 1, where k is the requested exchange interval.
+- A uniform k given explicitly is refused when any slow face has `k · r > 1/2`, and the refusal names the face.
+- The default stays every step, and bit-exact.
+
+**CT-H4, stated before running the rule:** with the per-face k and requested k = 4 and 8, on both the weak (r = 0.01)
+and the strong (r = 0.2) wall:
+- every run stays finite and bounded;
+- the conservative mode keeps the total heat's relative drift below 1e-12;
+- every run's largest error against the every-step run is within its bound estimate;
+- every split run equals its same-schedule single run, bit for bit.
+
 ## 6. Pass conditions
 
 1. The default stays bit-exact. Existing CI steps keep their pinned outputs.

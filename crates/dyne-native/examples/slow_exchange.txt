@@ -1,16 +1,19 @@
 slower exchange across the cut (#486): 32x16 heat cells, r = 0.2, wall between columns 15 and 16, split in two along it, 1000 steps
-wall r = 0.01, k = 4, k*r = 0.04, Naive: values received per step 8.00 (every step: 32); total heat drift 9.449e-4; largest error 4.017e-5; bound estimate 1.632e-3; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.01, k = 4, k*r = 0.04, Conservative: values received per step 8.00 (every step: 32); total heat drift 5.329e-16; largest error 6.663e-6; bound estimate 1.632e-3; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.01, k = 8, k*r = 0.08, Naive: values received per step 4.00 (every step: 32); total heat drift 2.215e-3; largest error 9.409e-5; bound estimate 3.806e-3; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.01, k = 8, k*r = 0.08, Conservative: values received per step 4.00 (every step: 32); total heat drift 1.776e-16; largest error 1.537e-5; bound estimate 3.806e-3; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.2, k = 4, k*r = 0.80, Naive: values received per step 8.00 (every step: 32); total heat drift 2.192e-2; largest error 8.652e-4; bound estimate 2.108e-2; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.2, k = 4, k*r = 0.80, Conservative: values received per step 8.00 (every step: 32); total heat drift 5.329e-16; largest error 1.293e-6; bound estimate 2.108e-2; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.2, k = 8, k*r = 1.60, Naive: values received per step 4.00 (every step: 32); total heat drift 5.357e-2; largest error 2.120e-3; bound estimate 4.919e-2; finite and bounded: yes; split = same-schedule single: yes
-wall r = 0.2, k = 8, k*r = 1.60, Conservative: values received per step 4.00 (every step: 32); total heat drift 7.751e-1; largest error 3.374e16; bound estimate 4.919e-2; finite and bounded: NO (diverged); split = same-schedule single: yes
-CT-H2 conservative drift below 1e-12 and naive drift above it, k = 4 and 8, both walls: refuted
-  CT-H3 part, k = 4, Naive: weak error 4.017e-5 < strong error 8.652e-4; within bound estimates: yes
-  CT-H3 part, k = 4, Conservative: weak error 6.663e-6 >= strong error 1.293e-6; within bound estimates: yes
-  CT-H3 part, k = 8, Naive: weak error 9.409e-5 < strong error 2.120e-3; within bound estimates: yes
-  CT-H3 part, k = 8, Conservative: weak error 1.537e-5 < strong error 3.374e16; within bound estimates: no
-CT-H3 weak slow faces err less than strong ones at the same k, each within its bound estimate: refuted
-finding: holding a face's flux for k steps acts like an explicit step k times longer on that face; with k*r = 1.6 (r = 0.2, k = 8) the conservative run diverges. A coupling's time scale limits k (roughly k*r <= 1/2).
+CT-H2 and CT-H3: refuted in #510 and kept as refuted (a held face behaves like a k times longer explicit step; with k*r = 1.6 the conservative run diverged)
+wall r = 0.01, k = 4, uniform (used 4, k*r = 0.04), Naive: values received per step 8.00 (every step: 32); total heat drift 9.449e-4; largest error 4.017e-5; bound estimate 1.632e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 4, uniform (used 4, k*r = 0.04), Conservative: values received per step 8.00 (every step: 32); total heat drift 5.329e-16; largest error 6.663e-6; bound estimate 1.632e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 4, per face (used 4, k*r = 0.04), Naive: values received per step 8.00 (every step: 32); total heat drift 9.449e-4; largest error 4.017e-5; bound estimate 1.632e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 4, per face (used 4, k*r = 0.04), Conservative: values received per step 8.00 (every step: 32); total heat drift 5.329e-16; largest error 6.663e-6; bound estimate 1.632e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 8, uniform (used 8, k*r = 0.08), Naive: values received per step 4.00 (every step: 32); total heat drift 2.215e-3; largest error 9.409e-5; bound estimate 3.806e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 8, uniform (used 8, k*r = 0.08), Conservative: values received per step 4.00 (every step: 32); total heat drift 1.776e-16; largest error 1.537e-5; bound estimate 3.806e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 8, per face (used 8, k*r = 0.08), Naive: values received per step 4.00 (every step: 32); total heat drift 2.215e-3; largest error 9.409e-5; bound estimate 3.806e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.01, k = 8, per face (used 8, k*r = 0.08), Conservative: values received per step 4.00 (every step: 32); total heat drift 1.776e-16; largest error 1.537e-5; bound estimate 3.806e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.2, k = 4, uniform, Naive: refused: the face between cells (15, 0) and (16, 0) has r = 0.2, and k = 4 gives k*r = 0.8 > 1/2
+wall r = 0.2, k = 4, uniform, Conservative: refused: the face between cells (15, 0) and (16, 0) has r = 0.2, and k = 4 gives k*r = 0.8 > 1/2
+wall r = 0.2, k = 4, per face (used 2, k*r = 0.40), Naive: values received per step 16.00 (every step: 32); total heat drift 6.993e-3; largest error 2.757e-4; bound estimate 7.028e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.2, k = 4, per face (used 2, k*r = 0.40), Conservative: values received per step 16.00 (every step: 32); total heat drift 5.329e-16; largest error 4.319e-7; bound estimate 7.028e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.2, k = 8, uniform, Naive: refused: the face between cells (15, 0) and (16, 0) has r = 0.2, and k = 8 gives k*r = 1.6 > 1/2
+wall r = 0.2, k = 8, uniform, Conservative: refused: the face between cells (15, 0) and (16, 0) has r = 0.2, and k = 8 gives k*r = 1.6 > 1/2
+wall r = 0.2, k = 8, per face (used 2, k*r = 0.40), Naive: values received per step 16.00 (every step: 32); total heat drift 6.993e-3; largest error 2.757e-4; bound estimate 7.028e-3; finite and bounded: yes; split = same-schedule single: yes
+wall r = 0.2, k = 8, per face (used 2, k*r = 0.40), Conservative: values received per step 16.00 (every step: 32); total heat drift 5.329e-16; largest error 4.319e-7; bound estimate 7.028e-3; finite and bounded: yes; split = same-schedule single: yes
+CT-H4 with the per-face interval every run is finite and bounded, the conservative drift is below 1e-12, every error is within its bound estimate and every split equals its same-schedule single run: held
