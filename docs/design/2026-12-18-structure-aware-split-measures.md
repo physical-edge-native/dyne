@@ -57,6 +57,34 @@ otherwise "no difference shown").
 | G | GPU use of a part placed on a GPU-class device: operations and bytes moved, time only as a roofline lower bound | operations, bytes; time bound | from C and D | bound |
 | E | Energy per step | joules | only with dyne's ESP32 measurement (#247) for ESP32-class devices; for others, a limit (gal section 5) | estimate |
 
+### Placement and physics measures (added 2026-12-22, issue #486)
+
+These measures come from the devices' placement (#493, #501) and the physics of couplings (design record
+`docs/design/2026-12-22-coupling-time-scales-slow-exchange.md`, #507). They are added with gal's identifiers left
+free, and each names where dyne computes it.
+
+| Id | Measure | Unit | How | Kind |
+|---|---|---|---|---|
+| H | **Radio hops**: the most hops between two devices that exchange values, and the mean hops per byte | hops | `placement::radio_cost` over the reach graph (`Placement::hops`); a placeholder reach until #247 | counted |
+| DH | **Distance-weighted traffic**: bytes × hops per step (each hop sends the bytes again) | byte-hops per step | `placement::radio_cost` | counted |
+| M | **Regions moved from their place**: the share of the problem's points on a device other than the nearest one in their zone | share | `Placement::assign` compared with the split | counted |
+| W | **Bytes across zero-coupling walls**: expected 0 for a split whose cut lies on an insulating wall | bytes per step | `Problem::set_couplings` and `evaluate`; `heat2d_k::run_split` | counted |
+| A | **Delay allowed against delay used, per coupling**: the exchange interval of each slow face against `⌊1 / (2 r)⌋`, and whether any face exceeds it | steps | `heat2d_k::HeatK::intervals` (an explicit uniform interval beyond it is refused) | counted |
+| SM | **Stability margin of the slower exchange**: the largest `k · r` over slow faces, against 1/2 | number | `heat2d_k::HeatK::intervals` | counted |
+| X | **Slower exchange against every step**: values sent per step, the largest error against the every-step run with its bound estimate, and the total heat's relative drift | values per step; error; drift | example `slow_exchange` (CI step 70) | counted on a fixed run |
+
+**First values, from runs already pinned in CI:**
+- **H and DH**, G1's three-way table (#494, CI step 66), with 16 devices and a 3 m reach:
+  - the split by walls and places: at most 1 hop, 690 840 byte-hops per step;
+  - multilevel: at most 3 hops, 1 188 488 byte-hops per step.
+- **W**: an 8 × 4 grid with an insulating wall: 0 bytes across the wall, against 64 bytes for a cut one column away
+  (`dyne-split` test `coupling`, CT-H1).
+- **A, SM and X** (CI step 70):
+  - with per-face intervals, a strong wall (r = 0.2) is held at most 2 steps (k·r = 0.4) and a weak one (r = 0.01)
+    the requested 8 (k·r = 0.08);
+  - the conservative exchange drifts below 1e-12 in every run;
+  - a uniform interval with k·r > 1/2 is refused, naming the face.
+
 Not reported, with the reason: Q (equal by construction, a validity condition), T (no training), P (no agreed prices;
 pena-meta 2026-12-11 item 3), B (perception only).
 
