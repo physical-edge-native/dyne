@@ -284,6 +284,10 @@
 #      crates/dyne-native/examples/split_summary.txt: per-region summaries (mean, plain and exact totals) every k
 #      steps for 1x1, 2x1, 2x2 and 4x4 regions, the devices' summaries equal one machine's (SU-H1), the exact room total
 #      the same bits for every partitioning (SU-H2), and the drift under the slower exchange (SU-H4).
+#  72. #473's three set-ups costed side by side: the example split_three_setups prints exactly
+#      crates/dyne-native/examples/split_three_setups.txt: all central, all on site and split (summaries every 1, 4, 8
+#      steps) for a heat room next to a home PC and next to a cloud machine, with bytes, operations, the age of the
+#      central device's view, the boards' energy (placeholders), the constraints, and the choice among the allowed.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1545,6 +1549,15 @@ if [ "$SU_GOT" = "$(tr -d '\r' < "$SU")" ] && printf '%s\n' "$SU_GOT" | grep -q 
   echo "split-summary   PASS (output equals $SU; exact room total bit-identical across partitionings)"
 else
   printf '%s\n' "$SU_GOT"; echo "split-summary   FAIL (want the output in $SU; issue #473)"; fail=1
+fi
+
+echo "== [72] three set-ups for a heat field: all central, all on site, split (issue #473) =="
+TS=crates/dyne-native/examples/split_three_setups.txt
+TS_GOT=$(cargo run -q --release -p dyne-native --example split_three_setups 2>&1 | tr -d '\r' || true)
+if [ "$TS_GOT" = "$(tr -d '\r' < "$TS")" ] && ! printf '%s\n' "$TS_GOT" | grep -q 'bit-exact: no'; then
+  echo "three-setups    PASS (output equals $TS; every set-up bit-exact)"
+else
+  printf '%s\n' "$TS_GOT"; echo "three-setups    FAIL (want the output in $TS; issue #473)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

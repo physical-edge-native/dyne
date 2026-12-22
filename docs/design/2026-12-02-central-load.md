@@ -82,3 +82,15 @@ from `dyne-sim2d`'s counters and the formulas above, so they are deterministic. 
 - Real radio contention, or MQTT broker cost per message. Here the broker is counted as part of "central".
 - Larger problems per device, or other solvers.
 - A PC that joins temporarily to forecast (#55). That is a separate, temporary load.
+
+## Later: the three set-ups with a central device (2026-12-23, #473)
+
+`crates/dyne-split/examples/split_central_edge.rs` (CI step 62) and
+`crates/dyne-native/examples/split_three_setups.rs` (CI step 72) weigh the central device in the split decision.
+For a heat room they compare three set-ups: all central (the boards send their readings and the central device
+steps the room), all on site (no central device), and split (the boards step the room and send one summary per
+region every k steps, as in `split_summary`, CI step 71). Next to a home PC in the household, the boards' energy is
+lowest for all central. Next to a cloud machine, all central is refused because the readings would leave the
+household, and the split with summaries every 8 steps is chosen. Every energy figure is a placeholder until #247.
+The choice is made among these three candidates, not by a search over every placement. That limit stands for
+2027-02-21.
