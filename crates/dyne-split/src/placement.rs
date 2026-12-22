@@ -132,6 +132,90 @@ pub fn radio_cost(placement: &Placement, traffic: &[Vec<u64>]) -> RadioCost {
     c
 }
 
+/// The log-distance path-loss model that turns received signal strength into distance (issue #486, step 6):
+/// `rssi = p0 − 10 · n · log10(d / 1 m)`. **Placeholders** until the radio is measured (#247):
+/// [`PathLoss::placeholder`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathLoss {
+    /// Received strength at 1 m, in dBm.
+    pub p0_dbm: f64,
+    /// Path-loss exponent (2 in free space, larger indoors).
+    pub exponent: f64,
+}
+
+impl PathLoss {
+    /// **Placeholders, not measurements**: −40 dBm at 1 m, exponent 2.5 (a typical indoor value).
+    pub fn placeholder() -> Self {
+        PathLoss { p0_dbm: -40.0, exponent: 2.5 }
+    }
+
+    /// The distance, in metres, that a received strength `rssi_dbm` means under the model.
+    pub fn distance(&self, rssi_dbm: f64) -> f64 {
+        libm::pow(10.0, (self.p0_dbm - rssi_dbm) / (10.0 * self.exponent))
+    }
+
+    /// The received strength, in dBm, at `d` metres under the model.
+    pub fn rssi(&self, d: f64) -> f64 {
+        self.p0_dbm - 10.0 * self.exponent * libm::log10(d)
+    }
+}
+
+/// Estimate the positions of devices from the signal strengths they receive from anchors, devices whose positions are
+/// known (injected from a PC). `rssi[u][a]` is device `u`'s received strength from anchor `a` in dBm, or `None` when
+/// it is not heard. Each device's position is the least-squares fit of its distances to the anchors it hears
+/// (Gauss–Newton, a fixed 50 iterations from the centroid of those anchors, so the result is deterministic); a device
+/// that hears fewer than three anchors gets `None`. `z` is kept at the anchors' mean height (devices on a floor
+/// plan); the fit is in x and y.
+pub fn positions_from_rssi(anchors: &[[f64; 3]], rssi: &[Vec<Option<f64>>], model: PathLoss) -> Vec<Option<[f64; 3]>> {
+    rssi.iter()
+        .map(|row| {
+            let heard: Vec<([f64; 3], f64)> = row
+                .iter()
+                .zip(anchors)
+                .filter_map(|(r, a)| r.map(|v| (*a, model.distance(v))))
+                .collect();
+            if heard.len() < 3 {
+                return None;
+            }
+            let k = heard.len() as f64;
+            let mut p = [0.0; 3];
+            for (a, _) in &heard {
+                for i in 0..3 {
+                    p[i] += a[i];
+                }
+            }
+            for v in p.iter_mut() {
+                *v /= k;
+            }
+            for _ in 0..50 {
+                // normal equations of the 2-parameter fit: J^T J dp = −J^T r
+                let (mut a11, mut a12, mut a22, mut b1, mut b2) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                for (a, d) in &heard {
+                    let (dx, dy, dz) = (p[0] - a[0], p[1] - a[1], p[2] - a[2]);
+                    let dist = libm::sqrt((dx * dx + dy * dy) + dz * dz);
+                    if dist == 0.0 {
+                        continue;
+                    }
+                    let (jx, jy) = (dx / dist, dy / dist);
+                    let r = dist - d;
+                    a11 += jx * jx;
+                    a12 += jx * jy;
+                    a22 += jy * jy;
+                    b1 -= jx * r;
+                    b2 -= jy * r;
+                }
+                let det = a11 * a22 - a12 * a12;
+                if det.abs() < 1e-12 {
+                    break;
+                }
+                p[0] += (a22 * b1 - a12 * b2) / det;
+                p[1] += (a11 * b2 - a12 * b1) / det;
+            }
+            Some(p)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +257,35 @@ mod tests {
         assert_eq!(a, vec![1, 0]);
         // A zone without devices falls back to the nearest device.
         assert_eq!(p.assign(&[[3.1, 0.0, 1.0]], &[7]), vec![0]);
+    }
+
+    #[test]
+    fn positions_come_back_from_noise_free_signal_strengths() {
+        let model = PathLoss::placeholder();
+        let anchors = [[0.0, 0.0, 1.0], [6.0, 0.0, 1.0], [0.0, 4.0, 1.0], [6.0, 4.0, 1.0]];
+        let truth = [[1.5, 1.0, 1.0], [4.2, 3.1, 1.0], [3.0, 2.0, 1.0]];
+        let rssi: Vec<Vec<Option<f64>>> =
+            truth.iter().map(|t| anchors.iter().map(|a| Some(model.rssi(distance(*t, *a)))).collect()).collect();
+        let est = positions_from_rssi(&anchors, &rssi, model);
+        for (e, t) in est.iter().zip(&truth) {
+            let e = e.expect("heard four anchors");
+            assert!(distance(e, *t) < 1e-9, "{e:?} vs {t:?}");
+        }
+    }
+
+    #[test]
+    fn noisy_signal_strengths_give_a_stated_error_and_too_few_anchors_give_none() {
+        let model = PathLoss::placeholder();
+        let anchors = [[0.0, 0.0, 1.0], [6.0, 0.0, 1.0], [0.0, 4.0, 1.0], [6.0, 4.0, 1.0]];
+        let t = [2.0, 1.5, 1.0];
+        // +-2 dB on each reading, a fixed pattern
+        let noise = [2.0, -2.0, -2.0, 2.0];
+        let row: Vec<Option<f64>> =
+            anchors.iter().zip(noise).map(|(a, n)| Some(model.rssi(distance(t, *a)) + n)).collect();
+        let e = positions_from_rssi(&anchors, &[row], model)[0].expect("four anchors");
+        // 2 dB at exponent 2.5 is a distance factor of 10^(2/25), about 20 %: the error stays within a metre here
+        assert!(distance(e, t) < 1.0, "{e:?}");
+        let few = vec![Some(-50.0), None, None, Some(-55.0)];
+        assert_eq!(positions_from_rssi(&anchors, &[few], model), vec![None]);
     }
 }
