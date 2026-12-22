@@ -1,0 +1,17 @@
+three set-ups for a heat field (#473); every figure is a placeholder (e_bit 1e-7 J/bit, e_op 1e-9 J/op)
+room 32x16 cells, r = 0.2, a wall of r = 0.01, 40 steps; 16 boards of 32 cells (4x4 regions), one thermometer each
+boards' exchange at the cuts: 48 messages, 288 values per step; at most 4 neighbouring boards; the split field equals the one-device field bit for bit: yes
+next to a home PC in the household:
+  all central: boards send 512.0 B, 0.0 ops on the busiest board, 6928.0 ops on the central device, whole-room view at most 1 step old, boards' energy 4.096e-4 J per step; allowed; bit-exact: yes
+  all on site: boards send 3456.0 B, 448.0 ops on the busiest board, 0.0 ops on the central device, whole-room view none, boards' energy 2.772e-3 J per step; refused: the central device gets no whole-room view; bit-exact: yes
+  split, summaries every 1 steps: boards send 4400.0 B, 512.0 ops on the busiest board, 32.0 ops on the central device, whole-room view at most 1 step old, boards' energy 3.528e-3 J per step; allowed; bit-exact: yes
+  split, summaries every 4 steps: boards send 3690.0 B, 464.0 ops on the busiest board, 8.0 ops on the central device, whole-room view at most 4 steps old, boards' energy 2.959e-3 J per step; allowed; bit-exact: yes
+  split, summaries every 8 steps: boards send 3573.0 B, 456.0 ops on the busiest board, 4.0 ops on the central device, whole-room view at most 8 steps old, boards' energy 2.865e-3 J per step; allowed; bit-exact: yes
+  chosen by the boards' energy among the allowed: all central
+next to a cloud machine outside the household:
+  all central: boards send 512.0 B, 0.0 ops on the busiest board, 6928.0 ops on the central device, whole-room view at most 1 step old, boards' energy 4.096e-4 J per step; refused: 16 readings would leave the household's domain; bit-exact: yes
+  all on site: boards send 3456.0 B, 448.0 ops on the busiest board, 0.0 ops on the central device, whole-room view none, boards' energy 2.772e-3 J per step; refused: the central device gets no whole-room view; bit-exact: yes
+  split, summaries every 1 steps: boards send 4400.0 B, 512.0 ops on the busiest board, 32.0 ops on the central device, whole-room view at most 1 step old, boards' energy 3.528e-3 J per step; allowed; bit-exact: yes
+  split, summaries every 4 steps: boards send 3690.0 B, 464.0 ops on the busiest board, 8.0 ops on the central device, whole-room view at most 4 steps old, boards' energy 2.959e-3 J per step; allowed; bit-exact: yes
+  split, summaries every 8 steps: boards send 3573.0 B, 456.0 ops on the busiest board, 4.0 ops on the central device, whole-room view at most 8 steps old, boards' energy 2.865e-3 J per step; allowed; bit-exact: yes
+  chosen by the boards' energy among the allowed: split, summaries every 8 steps
