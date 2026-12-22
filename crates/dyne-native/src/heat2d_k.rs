@@ -467,6 +467,51 @@ impl HeatK {
     }
 }
 
+/// One region's summary for the central device in #473's split set-up: its cells, its total heat summed in index
+/// order (plain f64), its mean, and its exact total ([`crate::exact_sum::ExactSum`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionSummary {
+    /// Cells in the region.
+    pub cells: usize,
+    /// The region's total heat, summed in index order (rows, then columns).
+    pub plain_total: f64,
+    /// `plain_total / cells`.
+    pub mean: f64,
+    /// The region's total heat, exactly.
+    pub exact: crate::exact_sum::ExactSum,
+}
+
+/// The summary of each region of `field` (row-major, `nx` columns), computed from the region's own cells only.
+pub fn summaries(field: &[f64], nx: usize, regions: &[Rect]) -> Vec<RegionSummary> {
+    regions
+        .iter()
+        .map(|r| {
+            let mut plain = 0.0;
+            let mut exact = crate::exact_sum::ExactSum::new();
+            for y in r.y0..r.y1 {
+                for x in r.x0..r.x1 {
+                    plain += field[x + nx * y];
+                    exact.add(field[x + nx * y]);
+                }
+            }
+            let cells = (r.x1 - r.x0) * (r.y1 - r.y0);
+            RegionSummary { cells, plain_total: plain, mean: plain / cells as f64, exact }
+        })
+        .collect()
+}
+
+/// The room's total from the regions' summaries, as the central device computes it: the plain totals folded in region
+/// order, and the exact totals merged (the same bits for every partitioning).
+pub fn room_total(s: &[RegionSummary]) -> (f64, f64) {
+    let mut plain = 0.0;
+    let mut exact = crate::exact_sum::ExactSum::new();
+    for r in s {
+        plain += r.plain_total;
+        exact.merge(&r.exact);
+    }
+    (plain, exact.value())
+}
+
 /// The total heat, summed in cell order.
 pub fn total(u: &[f64]) -> f64 {
     let mut s = 0.0;

@@ -280,6 +280,10 @@
 #      crates/dyne-native/examples/slow_exchange.txt: naive and conservative stale exchanges, k = 4 and 8, weak and strong
 #      walls, uniform intervals (refused when k*r > 1/2) and per-face intervals (min(k, floor(1/(2r)))), every run that
 #      is not refused equal to its same-schedule single run, and the verdict on CT-H4.
+#  71. the split set-up's summaries (issue #473): the example split_summary prints exactly
+#      crates/dyne-native/examples/split_summary.txt: per-region summaries (mean, plain and exact totals) every k
+#      steps for 1x1, 2x1, 2x2 and 4x4 regions, the devices' summaries equal one machine's (SU-H1), the exact room total
+#      the same bits for every partitioning (SU-H2), and the drift under the slower exchange (SU-H4).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1532,6 +1536,15 @@ if [ "$SE_GOT" = "$(tr -d '\r' < "$SE")" ] && [ "$(printf '%s\n' "$SE_GOT" | gre
   echo "slow-exchange   PASS (output equals $SE; 12 runs equal their same-schedule single runs, 4 refused)"
 else
   printf '%s\n' "$SE_GOT"; echo "slow-exchange   FAIL (want the output in $SE; issue #486)"; fail=1
+fi
+
+echo "== [71] split set-up summaries: exact room total the same for every partitioning (issue #473) =="
+SU=crates/dyne-native/examples/split_summary.txt
+SU_GOT=$(cargo run -q --release -p dyne-native --example split_summary 2>&1 | tr -d '\r' || true)
+if [ "$SU_GOT" = "$(tr -d '\r' < "$SU")" ] && printf '%s\n' "$SU_GOT" | grep -q '^SU-H2 .*: held$'; then
+  echo "split-summary   PASS (output equals $SU; exact room total bit-identical across partitionings)"
+else
+  printf '%s\n' "$SU_GOT"; echo "split-summary   FAIL (want the output in $SU; issue #473)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

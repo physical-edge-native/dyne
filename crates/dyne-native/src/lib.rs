@@ -25,6 +25,7 @@
 //! - [`wasm2d`]: running Dyne's 2D WebAssembly patch solvers as patches;
 //! - [`wave3d`]: a native 3D wave-equation patch solver (seven-point Laplacian) with a documented,
 //!   fixed order of floating-point operations;
+//! - [`exact_sum`]: an exact, order-independent sum of f64 values (the room's total in #473's split set-up);
 //! - [`flow3d`]: a room's 3D airflow (lattice Boltzmann, D3Q19) split into regions, bit-exact
 //!   however it is split and in whatever order regions are computed (issue #487, G1);
 //! - [`flow3d_parts`]: [`flow3d`] over any assignment of cells to devices, with the messages counted
@@ -43,6 +44,7 @@
 
 pub mod convergence;
 pub mod decomp;
+pub mod exact_sum;
 pub mod flow3d;
 pub mod flow3d_parts;
 pub mod flow3d_queue;
