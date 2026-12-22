@@ -1,0 +1,19 @@
+split set-up summaries (#473): 32x16 heat cells, r = 0.2, wall r = 0.01 between columns 15 and 16, 40 steps
+k = 1, 1x1 (1 regions): summary bytes 34 every 1 steps = 34.0 bytes per step
+k = 1, 2x1 (2 regions): summary bytes 44 every 1 steps = 44.0 bytes per step
+k = 1, 2x2 (4 regions): summary bytes 88 every 1 steps = 88.0 bytes per step
+k = 1, 4x4 (16 regions): summary bytes 304 every 1 steps = 304.0 bytes per step
+k = 4, 1x1 (1 regions): summary bytes 34 every 4 steps = 8.5 bytes per step
+k = 4, 2x1 (2 regions): summary bytes 44 every 4 steps = 11.0 bytes per step
+k = 4, 2x2 (4 regions): summary bytes 88 every 4 steps = 22.0 bytes per step
+k = 4, 4x4 (16 regions): summary bytes 304 every 4 steps = 76.0 bytes per step
+k = 8, 1x1 (1 regions): summary bytes 34 every 8 steps = 4.2 bytes per step
+k = 8, 2x1 (2 regions): summary bytes 60 every 8 steps = 7.5 bytes per step
+k = 8, 2x2 (4 regions): summary bytes 104 every 8 steps = 13.0 bytes per step
+k = 8, 4x4 (16 regions): summary bytes 368 every 8 steps = 46.0 bytes per step
+SU-H1 devices' summaries equal one machine's for the same regions, bit for bit: held
+SU-H2 the exact room total is bit-identical across 1x1, 2x1, 2x2 and 4x4 at every summary step: held
+SU-H3 the plain fixed-order total differs across partitionings: yes (largest relative difference 1.954e-15)
+slower exchange, per face (k = 4 on the wall), conservative: largest drift of the exact total from the summaries 1.776e-16 (below 1e-12: yes)
+slower exchange, per face (k = 4 on the wall), naive: largest drift of the exact total from the summaries 9.449e-4, against the run's error bound estimate 1.632e-3 (reported)
+SU-H4 the conservative mode's drift measured from the summaries stays below 1e-12: held
