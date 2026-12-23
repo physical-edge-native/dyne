@@ -1,0 +1,17 @@
+mixed classical and learned regions in 2D (#474 step 2): 34x34 cells, r = 0.2, 20 steps, G7's trained stencil
+  2x2 none: error 0.000e0, bound 0.000e0, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2 all: error 1.911e-1, bound 6.179e-1, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2 region 0: error 1.804e-1, bound 6.179e-1, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2 region 1: error 1.894e-1, bound 4.513e-1, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2 region 2: error 1.516e-1, bound 3.783e-1, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2 region 3: error 1.194e-1, bound 3.344e-1, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2 checkerboard: error 1.804e-1, bound 6.179e-1, bound holds at every step: yes; split equals one machine: yes (128 values per step)
+  2x2: largest error / bound over all steps and assignments 1.000
+  2x2 MX-H3: eps 1.136e0; 3 of 4 regions allowed learned; measured bound 4.512e-1 (largest region defect 5.682e-2 together, 5.682e-2 alone): held
+  4x4 none: error 0.000e0, bound 0.000e0, bound holds at every step: yes; split equals one machine: yes (384 values per step)
+  4x4 all: error 1.911e-1, bound 6.179e-1, bound holds at every step: yes; split equals one machine: yes (384 values per step)
+  4x4 checkerboard: error 1.499e-1, bound 5.944e-1, bound holds at every step: yes; split equals one machine: yes (384 values per step)
+  4x4: largest error / bound over all steps and assignments 1.000
+  4x4 MX-H3: eps 7.529e-1; 9 of 16 regions allowed learned; measured bound 3.547e-1 (largest region defect 3.764e-2 together, 3.764e-2 alone): held
+MX-H1 the mixed run stays within the sum of its defects at every step: held
+MX-H2 the split mixed run equals the one-machine mixed run bit for bit: held

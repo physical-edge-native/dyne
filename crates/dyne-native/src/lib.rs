@@ -50,6 +50,7 @@ pub mod flow3d_parts;
 pub mod flow3d_queue;
 pub mod halo;
 pub mod heat2d_k;
+pub mod mixed2d;
 pub mod patch;
 pub mod split_train;
 pub mod wasm2d;

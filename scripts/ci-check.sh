@@ -292,6 +292,10 @@
 #      crates/dyne-native/examples/walls_comparison.txt: placement and physics, multilevel and all central on a room
 #      with an insulating and a weak wall, every step and with per-face intervals, the measures H, DH, M, W, A, SM, X,
 #      the verdicts on PP-H1 to PP-H4, and every run equal to its same-schedule single run bit for bit.
+#  74. classical and learned regions mixed in 2D (issue #474, step 2): the example mixed_solver_2d prints exactly
+#      crates/dyne-native/examples/mixed_solver_2d.txt: G7's trained stencil on some regions of a 2D heat run, the
+#      mixed run within the sum of its measured defects at every step (MX-H1), the split run equal to the one-machine
+#      run bit for bit (MX-H2), and the per-region test against the measured bound (MX-H3, reported).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1571,6 +1575,15 @@ if [ "$WC_GOT" = "$(tr -d '\r' < "$WC")" ] && printf '%s\n' "$WC_GOT" | grep -q 
   echo "walls-compare   PASS (output equals $WC; every run bit-exact)"
 else
   printf '%s\n' "$WC_GOT"; echo "walls-compare   FAIL (want the output in $WC; issue #486)"; fail=1
+fi
+
+echo "== [74] classical and learned regions mixed in 2D (issue #474) =="
+MX=crates/dyne-native/examples/mixed_solver_2d.txt
+MX_GOT=$(cargo run -q --release -p dyne-native --example mixed_solver_2d 2>&1 | tr -d '\r' || true)
+if [ "$MX_GOT" = "$(tr -d '\r' < "$MX")" ] && printf '%s\n' "$MX_GOT" | grep -q '^MX-H2 .*: held$'; then
+  echo "mixed-2d        PASS (output equals $MX; bound holds and split is bit-exact)"
+else
+  printf '%s\n' "$MX_GOT"; echo "mixed-2d        FAIL (want the output in $MX; issue #474)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
