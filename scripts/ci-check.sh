@@ -288,6 +288,10 @@
 #      crates/dyne-native/examples/split_three_setups.txt: all central, all on site and split (summaries every 1, 4, 8
 #      steps) for a heat room next to a home PC and next to a cloud machine, with bytes, operations, the age of the
 #      central device's view, the boards' energy (placeholders), the constraints, and the choice among the allowed.
+#  73. #486's comparison on heat with walls: the example walls_comparison prints exactly
+#      crates/dyne-native/examples/walls_comparison.txt: placement and physics, multilevel and all central on a room
+#      with an insulating and a weak wall, every step and with per-face intervals, the measures H, DH, M, W, A, SM, X,
+#      the verdicts on PP-H1 to PP-H4, and every run equal to its same-schedule single run bit for bit.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1558,6 +1562,15 @@ if [ "$TS_GOT" = "$(tr -d '\r' < "$TS")" ] && ! printf '%s\n' "$TS_GOT" | grep -
   echo "three-setups    PASS (output equals $TS; every set-up bit-exact)"
 else
   printf '%s\n' "$TS_GOT"; echo "three-setups    FAIL (want the output in $TS; issue #473)"; fail=1
+fi
+
+echo "== [73] heat with walls: placement and physics, multilevel, all central (issue #486) =="
+WC=crates/dyne-native/examples/walls_comparison.txt
+WC_GOT=$(cargo run -q --release -p dyne-native --example walls_comparison 2>&1 | tr -d '\r' || true)
+if [ "$WC_GOT" = "$(tr -d '\r' < "$WC")" ] && printf '%s\n' "$WC_GOT" | grep -q 'bit for bit: yes$'; then
+  echo "walls-compare   PASS (output equals $WC; every run bit-exact)"
+else
+  printf '%s\n' "$WC_GOT"; echo "walls-compare   FAIL (want the output in $WC; issue #486)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

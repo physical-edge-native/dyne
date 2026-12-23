@@ -261,12 +261,18 @@ impl HeatK {
     /// The slow faces for `regions`: faces of coefficient `0 < r <= threshold` whose two cells lie in different
     /// regions.
     pub fn slow_faces(&self, regions: &[Rect], threshold: f64) -> Vec<bool> {
-        let owner = |x: usize, y: usize| regions.iter().position(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+        self.slow_faces_owned(&owners(self.n, regions), threshold)
+    }
+
+    /// [`Self::slow_faces`] for any assignment of cells to regions: `owner[x + nx·y]` is the region of cell (x, y)
+    /// (issue #486, for splits that are not rectangles).
+    pub fn slow_faces_owned(&self, owner: &[usize], threshold: f64) -> Vec<bool> {
+        let nx = self.n[0];
         let faces = (self.n[0] - 1) * self.n[1] + self.n[0] * (self.n[1] - 1);
         (0..faces)
             .map(|f| {
                 let (r, a, b) = self.face_cells(f);
-                r > 0.0 && r <= threshold && owner(a.0, a.1) != owner(b.0, b.1)
+                r > 0.0 && r <= threshold && owner[a.0 + nx * a.1] != owner[b.0 + nx * b.1]
             })
             .collect()
     }
@@ -346,8 +352,20 @@ impl HeatK {
         mode: SlowMode,
         steps: usize,
     ) -> Result<Vec<f64>, String> {
+        self.run_slow_single_owned(&owners(self.n, regions), threshold, interval, mode, steps)
+    }
+
+    /// [`Self::run_slow_single`] for any assignment of cells to regions (`owner[x + nx·y]`).
+    pub fn run_slow_single_owned(
+        &self,
+        owner: &[usize],
+        threshold: f64,
+        interval: Interval,
+        mode: SlowMode,
+        steps: usize,
+    ) -> Result<Vec<f64>, String> {
         let nx = self.n[0];
-        let slow = self.slow_faces(regions, threshold);
+        let slow = self.slow_faces_owned(owner, threshold);
         let ks = self.intervals(&slow, interval)?;
         let mut u = self.u0.clone();
         let mut held = vec![(0.0, 0.0); slow.len()];
@@ -381,19 +399,34 @@ impl HeatK {
         mode: SlowMode,
         steps: usize,
     ) -> Result<(Vec<f64>, f64), String> {
+        let run = self.run_slow_split_owned(&owners(self.n, regions), regions.len(), threshold, interval, mode, steps)?;
+        Ok((run.field, run.values_per_step))
+    }
+
+    /// [`Self::run_slow_split`] for any assignment of cells to `parts` regions (`owner[x + nx·y]`), with the values
+    /// each region received from each other region over the run (issue #486).
+    pub fn run_slow_split_owned(
+        &self,
+        owner: &[usize],
+        parts: usize,
+        threshold: f64,
+        interval: Interval,
+        mode: SlowMode,
+        steps: usize,
+    ) -> Result<SlowRun, String> {
         let [nx, ny] = self.n;
-        let slow = self.slow_faces(regions, threshold);
+        let slow = self.slow_faces_owned(owner, threshold);
         let ks = self.intervals(&slow, interval)?;
-        let owner = |x: usize, y: usize| regions.iter().position(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+        let own_of = |x: usize, y: usize| owner[x + nx * y];
         // per region: outside cells read every step, and the slow faces it touches
-        let mut fast: Vec<Vec<(usize, usize)>> = vec![Vec::new(); regions.len()];
-        let mut faces: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+        let mut fast: Vec<Vec<(usize, usize)>> = vec![Vec::new(); parts];
+        let mut faces: Vec<Vec<usize>> = vec![Vec::new(); parts];
         for (f, &is_slow) in slow.iter().enumerate() {
             let (r, a, b) = self.face_cells(f);
             if r == 0.0 {
                 continue;
             }
-            let (oa, ob) = (owner(a.0, a.1).expect("owner"), owner(b.0, b.1).expect("owner"));
+            let (oa, ob) = (own_of(a.0, a.1), own_of(b.0, b.1));
             if oa == ob {
                 continue;
             }
@@ -409,62 +442,84 @@ impl HeatK {
                 }
             }
         }
-        let mut own: Vec<Vec<f64>> = regions
-            .iter()
-            .map(|r| {
+        let mut own: Vec<Vec<f64>> = (0..parts)
+            .map(|kr| {
                 let mut v = vec![f64::NAN; nx * ny];
-                for y in r.y0..r.y1 {
-                    for x in r.x0..r.x1 {
-                        v[x + nx * y] = self.u0[x + nx * y];
+                for (c, &o) in owner.iter().enumerate() {
+                    if o == kr {
+                        v[c] = self.u0[c];
                     }
                 }
                 v
             })
             .collect();
-        let mut held: Vec<Vec<(f64, f64)>> = regions.iter().map(|_| vec![(f64::NAN, f64::NAN); slow.len()]).collect();
+        let mut held: Vec<Vec<(f64, f64)>> = (0..parts).map(|_| vec![(f64::NAN, f64::NAN); slow.len()]).collect();
+        let mut traffic = vec![vec![0u64; parts]; parts];
         let mut received = 0u64;
         for n in 0..steps {
-            for kr in 0..regions.len() {
+            for kr in 0..parts {
                 for &(x, y) in &fast[kr] {
-                    let o = owner(x, y).expect("owner");
+                    let o = own_of(x, y);
                     own[kr][x + nx * y] = own[o][x + nx * y];
+                    traffic[o][kr] += 1;
                     received += 1;
                 }
             }
-            for kr in 0..regions.len() {
+            for kr in 0..parts {
                 for &f in &faces[kr] {
                     if n % ks[f] != 0 {
                         continue;
                     }
                     let (_, a, b) = self.face_cells(f);
-                    let (oa, ob) = (owner(a.0, a.1).expect("owner"), owner(b.0, b.1).expect("owner"));
+                    let (oa, ob) = (own_of(a.0, a.1), own_of(b.0, b.1));
                     // own side from own values, the other side received
                     held[kr][f] = (own[oa][a.0 + nx * a.1], own[ob][b.0 + nx * b.1]);
+                    traffic[if oa == kr { ob } else { oa }][kr] += 1;
                     received += 1;
                 }
             }
-            for (kr, r) in regions.iter().enumerate() {
+            for kr in 0..parts {
                 let old = own[kr].clone();
                 let hs = &held[kr];
                 let cur = |x: usize, y: usize| old[x + nx * y];
                 let h = |f: usize| hs[f];
-                for y in r.y0..r.y1 {
-                    for x in r.x0..r.x1 {
-                        own[kr][x + nx * y] = old[x + nx * y] + self.inflow_slow(&cur, &h, &slow, mode, x, y);
+                for y in 0..ny {
+                    for x in 0..nx {
+                        if owner[x + nx * y] == kr {
+                            own[kr][x + nx * y] = old[x + nx * y] + self.inflow_slow(&cur, &h, &slow, mode, x, y);
+                        }
                     }
                 }
             }
         }
-        let mut out = vec![0.0; nx * ny];
-        for (kr, r) in regions.iter().enumerate() {
-            for y in r.y0..r.y1 {
-                for x in r.x0..r.x1 {
-                    out[x + nx * y] = own[kr][x + nx * y];
-                }
+        let field = (0..nx * ny).map(|c| own[owner[c]][c]).collect();
+        Ok(SlowRun { field, values_per_step: received as f64 / steps.max(1) as f64, traffic })
+    }
+}
+
+/// A split run with slow faces ([`HeatK::run_slow_split_owned`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlowRun {
+    /// The whole field after the run.
+    pub field: Vec<f64>,
+    /// Values received, summed over the regions and averaged per step.
+    pub values_per_step: f64,
+    /// `traffic[from][to]`: values region `to` received from region `from` over the whole run.
+    pub traffic: Vec<Vec<u64>>,
+}
+
+/// The region of each cell (`x + nx·y`) for `regions` that cover the grid.
+pub fn owners(n: [usize; 2], regions: &[Rect]) -> Vec<usize> {
+    let mut o = vec![usize::MAX; n[0] * n[1]];
+    for (k, r) in regions.iter().enumerate() {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                o[x + n[0] * y] = k;
             }
         }
-        Ok((out, received as f64 / steps.max(1) as f64))
     }
+    assert!(o.iter().all(|&v| v != usize::MAX), "the regions cover the grid");
+    o
 }
 
 /// One region's summary for the central device in #473's split set-up: its cells, its total heat summed in index
@@ -537,6 +592,24 @@ mod tests {
             for parts in [[2, 1], [1, 2], [3, 2], [4, 4], [24, 1]] {
                 let (split, _) = p.run_split(&rects(p.n, parts), 200);
                 assert_eq!(bits(&split), bits(&single), "wall {wall_r}, parts {parts:?}");
+            }
+        }
+    }
+
+    /// issue #486: a split that is not made of rectangles (cells dealt out in a checker of stripes) equals its
+    /// same-schedule single run bit for bit, and the traffic matrix adds up to the values received.
+    #[test]
+    fn any_owner_map_equals_its_single_run() {
+        let p = HeatK::room([16, 8], 0.2, 8, 0.01);
+        let owner: Vec<usize> = (0..16 * 8).map(|c| ((c % 16) / 3 + 2 * ((c / 16) % 2)) % 5).collect();
+        for (threshold, interval) in [(0.0, Interval::PerFace(1)), (0.2, Interval::PerFace(8))] {
+            for mode in [SlowMode::Naive, SlowMode::Conservative] {
+                let single = p.run_slow_single_owned(&owner, threshold, interval, mode, 40).unwrap();
+                let run = p.run_slow_split_owned(&owner, 5, threshold, interval, mode, 40).unwrap();
+                assert_eq!(bits(&run.field), bits(&single), "{threshold} {mode:?}");
+                let total: u64 = run.traffic.iter().flatten().sum();
+                assert_eq!(total as f64 / 40.0, run.values_per_step);
+                assert!((0..5).all(|k| run.traffic[k][k] == 0));
             }
         }
     }

@@ -85,6 +85,20 @@ free, and each names where dyne computes it.
   - the conservative exchange drifts below 1e-12 in every run;
   - a uniform interval with k·r > 1/2 is refused, naming the face.
 
+**The comparison on heat with walls** (2026-12-23, #486, example `walls_comparison`, CI step 73). Hypotheses PP-H1 to
+PP-H4 and the 25 % threshold were written on #486 before the run and agreed by the coordinator. The room has 32 × 16
+cells, an insulating wall and a weak wall (r = 0.01), and 16 devices with a 3 m reach (a placeholder).
+- **Placement and physics** (cells to the nearest device in their zone): 2048 B and 2048 byte-hops per step, at most
+  1 hop, M = 0, W = 0. Per-face intervals (k = 8) save 59.7 % of the values over all faces, counting what an
+  every-step exchange across the insulating wall would send, and 54.7 % without those faces.
+- **Multilevel** (at most 4 neighbours, on the grid graph with couplings): 3056 B and 4704 byte-hops per step, at
+  most 3 hops, M = 0.834, W = 0. It saves 41.2 % and 36.3 %.
+- **All central**: 128 B and 128 byte-hops per step. That is the least radio traffic of the three; this is a loss
+  for both splits, recorded with the same weight.
+- PP-H1 to PP-H4 held. In both splits k·r is at most 0.40, and every run equals its same-schedule single run bit for
+  bit. W = 0 holds for both splits because the solver drops faces of zero coupling (#508); the hypothesis does not
+  separate them.
+
 Not reported, with the reason: Q (equal by construction, a validity condition), T (no training), P (no agreed prices;
 pena-meta 2026-12-11 item 3), B (perception only).
 

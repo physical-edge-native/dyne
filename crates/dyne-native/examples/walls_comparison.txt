@@ -1,0 +1,18 @@
+#486 comparison on heat with walls (rehearsal of G1's three-way table); radio figures are placeholders
+room 32x16 cells of 0.25 m, r = 0.2, insulating wall at x = 3 m, weak wall (r = 0.01) at x = 5.5 m, 40 steps; 16 devices, reach 3 m; the grid graph drops 32 inputs across the insulating wall
+1 placement and physics:
+  every step: 256.0 values, 2048.0 B, 2048.0 byte-hops per step, at most 1 hop(s), at most 4 neighbours; radio energy 1.638e-3 J per step
+  per-face intervals (k = 8): 116.00 values, 928.0 byte-hops per step; largest k*r 0.40; largest error against every step 1.274e-3; total heat drift 3.553e-16
+  saving of the per-face intervals: 59.7 % over all faces (counting the insulating wall's 32 values), 54.7 % without the insulating wall's faces
+  regions moved from their place (M): 0.000; bytes across the insulating wall (W): 0; bit-exact: yes
+2 general (multilevel):
+  every step: 382.0 values, 3056.0 B, 4704.0 byte-hops per step, at most 3 hop(s), at most 4 neighbours; radio energy 3.763e-3 J per step
+  per-face intervals (k = 8): 243.25 values, 2940.0 byte-hops per step; largest k*r 0.40; largest error against every step 1.124e-3; total heat drift 8.882e-16
+  saving of the per-face intervals: 41.2 % over all faces (counting the insulating wall's 32 values), 36.3 % without the insulating wall's faces
+  regions moved from their place (M): 0.834; bytes across the insulating wall (W): 0; bit-exact: yes
+3 all central: 128.0 B and 128.0 byte-hops per step (one reading per device, one hop to the PC); radio energy 1.024e-4 J per step; the PC steps 512 cells; bit-exact: yes (the single run)
+PP-H1 set-up 1 sends 0 bytes across the insulating wall: held (0 B; set-up 2 0 B)
+PP-H2 set-up 1 needs at most 1 hop and its byte-hops are at most set-up 2's: held (1 hop(s), 2048.0 vs 4704.0)
+PP-H3 set-up 1's per-face intervals save at least 25 % of the values over all faces: held (59.7 %; set-up 2 saves 41.2 %)
+PP-H4 no slow face of either split exceeds its allowed delay (k*r <= 1/2): held
+all runs equal their same-schedule single runs bit for bit: yes
