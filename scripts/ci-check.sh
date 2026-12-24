@@ -301,9 +301,12 @@
 #      bracket observed in the simulator. The checker predicts r* = 0.540, so r = 0.55 being bounded is the
 #      refutation of G4-H1 for k = 3, kept as a regression check.
 #  76. is the learned step linear? (issue #522): the example learned_linearity (dyne-core) drives one heat1d-pinn-actor
-#      region against the checker's idealised step: homogeneity (LIN-H1 refuted), the interface response (LIN-H2) and
-#      the dependence on history (LIN-H3). The verdicts are checked; the digits differ between Windows and Linux
-#      builds of the learned actor (issue #524), and crates/dyne-core/examples/learned_linearity.txt is the Linux run.
+#      region against the checker's idealised step and prints exactly crates/dyne-core/examples/learned_linearity.txt:
+#      homogeneity (LIN-H1), the interface response (LIN-H2) and the dependence on history (LIN-H3). Its inputs use
+#      libm, not the host's sin, so that the output is the same on every OS (issue #524).
+#  77. the learned actor's runs are the same bits on every OS (issue #524): a mixed and a learned 40-step dyne-sim run
+#      with heat1d-pinn-actor give the pinned SHA-256 on Linux, macOS and Windows. It also prints the toolchain and the
+#      wasm's sections: their bytes differ between hosts in the name and data sections, the code is the same.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1611,16 +1614,36 @@ fi
 
 echo "== [76] is the learned step linear? (issue #522) =="
 (cd crates/heat1d-pinn-actor && cargo build -q --release --target wasm32-unknown-unknown)
+LL=crates/dyne-core/examples/learned_linearity.txt
 LL_GOT=$(cargo run -q --release -p dyne-core --example learned_linearity -- crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm 2>&1 | tr -d '\r' || true)
-printf '%s\n' "$LL_GOT"
-# the verdicts, not the digits: the learned actor's wasm and its results differ between Windows and Linux builds
-# (issue #524); crates/dyne-core/examples/learned_linearity.txt is the output recorded on Linux
-if printf '%s\n' "$LL_GOT" | grep -q '^LIN-H1 .*: refuted$' && printf '%s\n' "$LL_GOT" | grep -q '^LIN-H2 .*: yes$' \
-   && printf '%s\n' "$LL_GOT" | grep -q '^LIN-H3 .*: yes '; then
-  echo "learned-linear  PASS (LIN-H1 refuted, LIN-H2 yes, LIN-H3 yes)"
+if [ "$LL_GOT" = "$(tr -d '\r' < "$LL")" ]; then
+  echo "learned-linear  PASS (output equals $LL)"
 else
+  printf '%s\n' "$LL_GOT"
   cargo run -q --release -p dyne-core --example learned_linearity -- crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm --diag 2>&1 | grep '^diag:' || true
-  echo "learned-linear  FAIL (want LIN-H1 refuted, LIN-H2 yes, LIN-H3 yes; issue #522)"; fail=1
+  echo "learned-linear  FAIL (want the output in $LL; issue #522)"; fail=1
+fi
+
+echo "== [77] the learned actor's runs are the same bits on every OS (issue #524) =="
+WPL="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+XD="target/ci-524"; rm -rf "$XD"; mkdir -p "$XD"
+"$SIM1" --wasm "$W1" --wasm-node "1=$WPL" --wasm-node "2=$WPL" --nodes 4 --points 65 --steps 40 --dt 1e-05 --alpha 1.0 \
+  --ram-cap-kb 100000 --quiet --field-csv "$XD/mixed.csv" --field-every 1 > /dev/null 2>&1 || true
+"$SIM1" --wasm "$WPL" --nodes 4 --points 65 --steps 40 --dt 1e-05 --alpha 1.0 \
+  --ram-cap-kb 100000 --quiet --field-csv "$XD/learned.csv" --field-every 1 > /dev/null 2>&1 || true
+if [ -n "$PY" ]; then
+  XS=$("$PY" -c "import hashlib,sys; print(' '.join(hashlib.sha256(open(f,'rb').read().replace(b'\r\n',b'\n')).hexdigest() for f in sys.argv[1:]))" "$XD/mixed.csv" "$XD/learned.csv" 2>/dev/null || echo none)
+  # the build facts, printed for #524 (the wasm's bytes differ between hosts in its name and data sections; its code
+  # section is the same for the same compiler)
+  rustc -vV | grep -E '^(release|host)' | sed 's/^/  rustc /'
+  "$PY" scripts/wasm_functions.py "$WPL" | grep -E '^section (code|data|custom:name)|^functions' | sed 's/^/  /' || true
+  if [ "$XS" = "bb744099e3f9ff1cd9187429bb05f544c3f03b9857158363f24c908c4dea531c 1e4524606681d0cf23d5850d555258a2c7b3ca3743c693a37cf0616e8fec536c" ]; then
+    echo "learned-cross-os PASS (a mixed and a learned 40-step run: the pinned SHA-256 on this OS)"
+  else
+    echo "  got: $XS"; echo "learned-cross-os FAIL (the learned actor's runs differ from the pinned bits; issue #524)"; fail=1
+  fi
+else
+  echo "learned-cross-os SKIP (python not found)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

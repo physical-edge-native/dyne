@@ -90,7 +90,8 @@ fn main() {
         println!("diag: wasm {} bytes, fnv {:016x}", wasm.len(), fnv(wasm.iter().copied()));
     }
     // the sin profile of the whole chain on this block's points, and the next point as the ghost
-    let s = |i: u32| (std::f64::consts::PI * i as f64 * H).sin();
+    // libm, not std: the host's sin differs between operating systems (issue #524)
+    let s = |i: u32| libm::sin(std::f64::consts::PI * i as f64 * H);
     let u: Vec<f64> = (0..N).map(s).collect();
     let g = s(N);
     println!("learned step against the checker's idealised step (#522): 31 points, h = 1/64, r = {R}, fixed end left, interface right");

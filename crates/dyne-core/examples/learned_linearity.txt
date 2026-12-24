@@ -8,4 +8,4 @@ LIN-H1 the step is homogeneous to 1e-6: refuted
   eps = 1e-4: end point g = 0.5110 (ideal 0.5500); next point 0.3507 (ideal 0.1556)
   eps = 1e-6: end point g = 0.5181 (ideal 0.5500); next point 0.3307 (ideal 0.1556)
 LIN-H2 the learned end point responds less than the idealised step (g < 0.55): yes
-LIN-H3 the same state after two histories (fresh, and 20 steps warm) gives different next steps: yes (largest difference 7.780e-3)
+LIN-H3 the same state after two histories (fresh, and 20 steps warm) gives different next steps: yes (largest difference 1.269e-3)
