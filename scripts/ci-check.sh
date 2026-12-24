@@ -307,6 +307,10 @@
 #  77. the learned actor's runs are the same bits on every OS (issue #524): a mixed and a learned 40-step dyne-sim run
 #      with heat1d-pinn-actor give the pinned SHA-256 on Linux, macOS and Windows. It also prints the toolchain and the
 #      wasm's sections: their bytes differ between hosts in the name and data sections, the code is the same.
+#  78. does the learned step's measured interface response explain the gap in the stability limits? (issue #526):
+#      theory/guarantee/measured_interface.py reproduces the checker's r* with c = 1 (FIT-H0) and moves every r*
+#      toward the measured limit with the measured c (FIT-H1); the residuals and the best single c are printed.
+#      Needs numpy (required when REQUIRE_NUMPY=1, CI). About two minutes.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1644,6 +1648,21 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "learned-cross-os SKIP (python not found)"
+fi
+
+echo "== [78] the measured interface response against the stability limits (issue #526) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  MI_GOT=$("$PY" theory/guarantee/measured_interface.py 2>&1 | tr -d '\r' || true)
+  printf '%s\n' "$MI_GOT" | grep -E '^(FIT-H|  c = 0)'
+  if printf '%s\n' "$MI_GOT" | grep -q '^FIT-H0 .*: held$' && printf '%s\n' "$MI_GOT" | grep -q '^FIT-H1 .*: held$'; then
+    echo "measured-iface  PASS (FIT-H0 and FIT-H1 held)"
+  else
+    printf '%s\n' "$MI_GOT"; echo "measured-iface  FAIL (want FIT-H0 and FIT-H1 held; issue #526)"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "measured-iface  FAIL (numpy is required here)"; fail=1
+else
+  echo "measured-iface  SKIP (numpy not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
