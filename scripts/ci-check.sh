@@ -1642,6 +1642,8 @@ PYEOF
     if (cd crates/heat1d-pinn-actor && rustup run "$tc" cargo build -q --release --target wasm32-unknown-unknown --target-dir "../../$TD") 2>/dev/null; then
       "$PY" -c "import hashlib,sys; b=open(sys.argv[1],'rb').read(); print(f'  clean build ({sys.argv[2]}): {len(b)} bytes, sha256 {hashlib.sha256(b).hexdigest()[:16]}')" \
         "$TD/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm" "$tc"
+      # its sections and function bodies, to compare across operating systems from the logs
+      "$PY" scripts/wasm_functions.py "$TD/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm" --bodies | sed "s/^/    ($tc) /" || true
     else
       echo "  clean build ($tc): not built"
     fi
