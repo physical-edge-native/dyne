@@ -296,6 +296,10 @@
 #      crates/dyne-native/examples/mixed_solver_2d.txt: G7's trained stencil on some regions of a 2D heat run, the
 #      mixed run within the sum of its measured defects at every step (MX-H1), the split run equal to the one-machine
 #      run bit for bit (MX-H2), and the per-region test against the measured bound (MX-H3, reported).
+#  75. the stability limit of a mixed classical and learned chain in dyne-sim (issue #520, goal G4): L31 | F3 | L31
+#      (theory/guarantee/mixed_limit_sim.py bracket, 2000 steps) is bounded at r = 0.55 and unstable at r = 0.58, the
+#      bracket observed in the simulator. The checker predicts r* = 0.540, so r = 0.55 being bounded is the
+#      refutation of G4-H1 for k = 3, kept as a regression check.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1584,6 +1588,21 @@ if [ "$MX_GOT" = "$(tr -d '\r' < "$MX")" ] && printf '%s\n' "$MX_GOT" | grep -q 
   echo "mixed-2d        PASS (output equals $MX; bound holds and split is bit-exact)"
 else
   printf '%s\n' "$MX_GOT"; echo "mixed-2d        FAIL (want the output in $MX; issue #474)"; fail=1
+fi
+
+echo "== [75] stability limit of a mixed classical and learned chain in dyne-sim (issue #520) =="
+if [ -n "$PY" ]; then
+  (cd crates/heat1d-pinn-actor && cargo build -q --release --target wasm32-unknown-unknown)
+  WP="crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm"
+  ML_GOT=$("$PY" theory/guarantee/mixed_limit_sim.py bracket --sim "$SIM1" --fd "$W1" --learned "$WP" --weights 31,3,31 --steps 2000 --r 0.55 0.58 2>&1 | tr -d '\r' || true)
+  printf '%s\n' "$ML_GOT"
+  if printf '%s\n' "$ML_GOT" | grep -q 'r = 0.5500: .*: bounded$' && printf '%s\n' "$ML_GOT" | grep -q 'r = 0.5800: .*: unstable$'; then
+    echo "mixed-limit     PASS (L31 | F3 | L31: bounded at 0.55, unstable at 0.58)"
+  else
+    echo "mixed-limit     FAIL (want bounded at 0.55 and unstable at 0.58; issue #520)"; fail=1
+  fi
+else
+  echo "mixed-limit     SKIP (python not found)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

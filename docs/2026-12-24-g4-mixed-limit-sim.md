@@ -1,0 +1,107 @@
+# G4: the stability limit of mixed classical and learned chains, simulator against theory (2026-12-24)
+
+- **Issue:** #520 (goal G4 of #205). Hypotheses G4-H1 to G4-H3 were written on #520 before the runs. The coordinator corrected them (20 000 steps, bisection to 0.001) before coding.
+- Written by an AI assistant (Claude Code).
+
+## The run
+
+- dyne-sim, 65 points (h = 1/64), Dirichlet zero ends, α = 1, initial field sin(πx).
+- `heat1d-actor` (classical) on the middle node; `heat1d-pinn-actor` (learned) on nodes 0 and 2.
+- Point counts set exactly with `--weights`.
+- r = α·dt/h².
+- A run is **unstable** when max|u| at its last recorded step (step 18 000 of 20 000) exceeds 10× its initial maximum, or is not finite.
+- The script is `theory/guarantee/mixed_limit_sim.py bisect`. Each run takes about 12–16 minutes on 4 cores, and the four bisections took about 2.5 hours.
+
+## Result
+
+| configuration | predicted r* (checker) | measured limit (bounded / unstable) | r_obs | r_obs − r* |
+|---|---|---|---|---|
+| L31 \| F3 \| L31 | 0.5399 | 0.5568 / 0.5575 | 0.5572 | +0.0172 |
+| L30 \| F4 \| L31 | 0.5285 | 0.5421 / 0.5431 | 0.5426 | +0.0141 |
+| L30 \| F5 \| L30 | 0.5214 | 0.5293 / 0.5302 | 0.5297 | +0.0083 |
+| L28 \| F8 \| L29 | 0.5109 | 0.5127 / 0.5136 | 0.5132 | +0.0023 |
+
+- **G4-H1 (bounded at r* − 0.01, unstable at r* + 0.01): refuted for k = 3 and k = 4, held for k = 5 and k = 8.**
+  - Every lower end, r* − 0.01, was bounded; those runs were made directly.
+  - k = 3 was run directly at r* + 0.01 = 0.5499: bounded over 20 000 steps.
+  - For k = 4, 5 and 8 the upper end is read from the bisection, assuming one limit: k = 4's r* + 0.01 = 0.5385 lies below its bounded 0.5421, so it is bounded and H1 is refuted. k = 5's 0.5314 and k = 8's 0.5209 lie above their unstable points, so H1 holds.
+  - The hypothesis is recorded as written.
+- **G4-H2 (the predicted order k = 3 > 4 > 5 > 8): held.** Every pair is more than 0.001 apart.
+- **G4-H3 (r_obs − r*, reported):** the measured limit is above the prediction in every configuration, by +0.017, +0.014, +0.008 and +0.002. The shift shrinks as the classical block grows.
+
+## Is it the same problem? (checked before explaining the gap; #520, 2026-12-24)
+
+These match between the checker and the run:
+- the boundaries;
+- the source (none);
+- the definition of r;
+- the block sizes;
+- the interface exchange, which CI step 23 checks against the checker's map.
+
+The learned update does not match. The checker assumes exact backward Euler, a linear map. The actor refits a small network u(x) each step: 5 Levenberg–Marquardt iterations, width 16, with the interface value as a soft penalty (λ_b = 1).
+
+The update is not linear. Below the limit the field settles at a nonzero stationary state, a linear profile in each learned region with a jump at the classical points, instead of decaying to zero.
+
+None of these settings moved k = 3's limit toward the prediction (L31 | F3 | L31, r = 0.55 and 0.545, 2000 steps, all bounded):
+- 20 iterations;
+- λ_b = 100;
+- width 32 or 64;
+- width 64 together with 20 iterations.
+
+**The gap is not explained.** The leading candidate is that the learned step is not linear. A test of that, still to do, is the learned step's response to a small sharp perturbation at the interface, compared with backward Euler's.
+
+## What CI checks
+
+CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
+
+## Limits
+
+- One instability test (10× growth by step 18 000).
+- One initial field.
+- One learned-solver setting for the table.
+- 65 points.
+- The bisection assumes a single limit between its ends.
+
+## Raw output of the recorded run
+
+The k = 8 bisection was restarted once: the first attempt stopped when dyne-sim exited with a nonzero status on a diverged run, and the script now accepts that exit status.
+
+```
+L31 | F3 | L31, 20000 steps, predicted r* = 0.5399
+  r = 0.5299: bounded (0.999 -> 0.000305)
+  r = 0.5700: unstable (0.999 -> 3.86e+154)
+  r = 0.5500: bounded (0.999 -> 0.00136)
+  r = 0.5600: unstable (0.999 -> 3.38e+93)
+  r = 0.5550: bounded (0.999 -> 0.231)
+  r = 0.5575: unstable (0.999 -> 2.39e+83)
+  r = 0.5562: bounded (0.999 -> 0.466)
+  r = 0.5568: bounded (0.999 -> 0.545)
+  limit between 0.5568 (bounded) and 0.5575 (unstable); r_obs = 0.5572, r_obs - r* = +0.0172
+L30 | F4 | L31, 20000 steps, predicted r* = 0.5285
+  r = 0.5185: bounded (0.999 -> 0.000193)
+  r = 0.5500: unstable (0.999 -> 7.08e+154)
+  r = 0.5343: bounded (0.999 -> 0.00947)
+  r = 0.5421: bounded (0.999 -> 0.451)
+  r = 0.5461: unstable (0.999 -> 8.59e+45)
+  r = 0.5441: unstable (0.999 -> 1.14e+22)
+  r = 0.5431: unstable (0.999 -> 8.97e+17)
+  limit between 0.5421 (bounded) and 0.5431 (unstable); r_obs = 0.5426, r_obs - r* = +0.0141
+L30 | F5 | L30, 20000 steps, predicted r* = 0.5214
+  r = 0.5114: bounded (0.999 -> 0.000207)
+  r = 0.5400: unstable (0.999 -> 6.39e+199)
+  r = 0.5257: bounded (0.999 -> 0.00956)
+  r = 0.5329: unstable (0.999 -> 2.42e+85)
+  r = 0.5293: bounded (0.999 -> 0.485)
+  r = 0.5311: unstable (0.999 -> 1.96e+11)
+  r = 0.5302: unstable (0.999 -> 3.59e+88)
+  limit between 0.5293 (bounded) and 0.5302 (unstable); r_obs = 0.5297, r_obs - r* = +0.0083
+L28 | F8 | L29, 20000 steps, predicted r* = 0.5109
+  r = 0.5009: bounded (0.999 -> 1e-06)
+  r = 0.5300: unstable (0.999 -> inf)
+  r = 0.5154: unstable (0.999 -> 3.44e+40)
+  r = 0.5082: bounded (0.999 -> 3.42e-08)
+  r = 0.5118: bounded (0.999 -> 2.32e-07)
+  r = 0.5136: unstable (0.999 -> 3.6e+04)
+  r = 0.5127: bounded (0.999 -> 7.84e-05)
+  limit between 0.5127 (bounded) and 0.5136 (unstable); r_obs = 0.5132, r_obs - r* = +0.0023
+```
