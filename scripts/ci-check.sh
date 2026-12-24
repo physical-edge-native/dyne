@@ -304,6 +304,9 @@
 #      region against the checker's idealised step: homogeneity (LIN-H1 refuted), the interface response (LIN-H2) and
 #      the dependence on history (LIN-H3). The verdicts are checked; the digits differ between Windows and Linux
 #      builds of the learned actor (issue #524), and crates/dyne-core/examples/learned_linearity.txt is the Linux run.
+#  77. (informational, issue #524) why the learned actor's wasm differs between operating systems: the toolchains, a
+#      hash of its sources, and the size and hash of clean builds with stable and with the pinned toolchain. It prints
+#      and never fails; the cross-OS check that fails comes with the fix.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1621,6 +1624,34 @@ if printf '%s\n' "$LL_GOT" | grep -q '^LIN-H1 .*: refuted$' && printf '%s\n' "$L
 else
   cargo run -q --release -p dyne-core --example learned_linearity -- crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm --diag 2>&1 | grep '^diag:' || true
   echo "learned-linear  FAIL (want LIN-H1 refuted, LIN-H2 yes, LIN-H3 yes; issue #522)"; fail=1
+fi
+
+echo "== [77] (informational) the learned actor's wasm on this OS (issue #524) =="
+if [ -n "$PY" ]; then
+  rustc -vV | sed 's/^/  stable: /'
+  rustup run "$FUEL_TOOLCHAIN" rustc -vV 2>/dev/null | grep -E '^(release|LLVM)' | sed 's/^/  pinned: /' || true
+  "$PY" - <<'PYEOF' || true
+import hashlib, pathlib
+for f in sorted(pathlib.Path('crates/heat1d-pinn-actor').glob('**/*')):
+    if f.is_file() and 'target' not in f.parts and f.suffix in ('.rs', '.toml', '.lock'):
+        b = f.read_bytes()
+        print(f'  source {f.as_posix()}: {len(b)} bytes, crlf {b.count(bytes([13, 10]))}, sha256 {hashlib.sha256(b).hexdigest()[:16]}')
+PYEOF
+  for tc in stable "$FUEL_TOOLCHAIN"; do
+    TD="target/ci-524-$tc"; rm -rf "$TD"
+    if (cd crates/heat1d-pinn-actor && rustup run "$tc" cargo build -q --release --target wasm32-unknown-unknown --target-dir "../../$TD") 2>/dev/null; then
+      "$PY" -c "import hashlib,sys; b=open(sys.argv[1],'rb').read(); print(f'  clean build ({sys.argv[2]}): {len(b)} bytes, sha256 {hashlib.sha256(b).hexdigest()[:16]}')" \
+        "$TD/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm" "$tc"
+    else
+      echo "  clean build ($tc): not built"
+    fi
+  done
+  "$PY" -c "import hashlib,sys; b=open(sys.argv[1],'rb').read(); print(f'  the wasm the checks use: {len(b)} bytes, sha256 {hashlib.sha256(b).hexdigest()[:16]}')" \
+    crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm || true
+  cargo run -q --release -p dyne-core --example learned_linearity -- crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm --diag 2>&1 | grep -E '^diag: (wasm|first)' | sed 's/^/  /' || true
+  echo "cross-os-info    INFO (issue #524; not a pass condition)"
+else
+  echo "cross-os-info    SKIP (python not found)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
