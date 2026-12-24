@@ -78,6 +78,36 @@ to see whether it reproduces the measured limits, is not done.
 host's `sin`, which differs in the last bit between operating systems, so its output differed between Linux, macOS
 and Windows. It now uses `libm::sin`, and CI step 76 compares its exact output on all three.
 
+## Does the measured interface response explain the gap? (2026-12-25, #526)
+
+`theory/guarantee/measured_interface.py` builds the checker's one-step map with one change: the learned end point
+next to the classical block takes `u + c·(explicit target − u)`. c = 1 is the checker's map. #522 measured
+c = 0.5145 / 0.55 = 0.9355 (LIN-H2). CI step 78 runs it.
+
+| k | checker r* (c = 1) | r* with the measured c | measured r_obs | residual with the measured c (prediction) | residual with c = 0.706 (a fit to these four limits, not a prediction) |
+|---|---|---|---|---|---|
+| 3 | 0.5399 | 0.5448 | 0.5572 | −0.0124 | +0.0020 |
+| 4 | 0.5285 | 0.5314 | 0.5426 | −0.0112 | −0.0030 |
+| 5 | 0.5214 | 0.5233 | 0.5297 | −0.0064 | −0.0014 |
+| 8 | 0.5109 | 0.5116 | 0.5132 | −0.0016 | +0.0001 |
+
+- **FIT-H0 held:** with c = 1 the script reproduces the checker's r* to 1e-4.
+- **FIT-H1 held:** the measured c moves r* toward the measured limit for every k.
+- **FIT-H2 (reported):**
+  - **the predictive figure:** the measured c, 0.9355, closes about 28 % of the gap for k = 3, with an rms residual
+    of 0.0090;
+  - **a fit, not a prediction:** the single c that fits all four best is 0.706, with an rms residual of 0.0019. It
+    is fitted to the same four limits, so it only shows that one parameter has the right shape.
+
+**So the gap is explained partly.** A weaker interface response of the learned side has the right effect: one
+damping parameter, fitted to them, reproduces all four limits within 0.003. But the damping it needs (c ≈ 0.71) is stronger than the
+end point's measured response alone (0.94).
+
+The rest has to come from what this one-parameter model leaves out:
+- the inward spreading of the interface disturbance (LIN-H2's next point);
+- the step's dependence on its history (LIN-H3);
+- the response's dependence on r and on the field (#522 measured it at r = 0.55 on a zero field).
+
 ## What CI checks
 
 CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
