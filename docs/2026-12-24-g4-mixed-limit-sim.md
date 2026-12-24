@@ -50,6 +50,28 @@ None of these settings moved k = 3's limit toward the prediction (L31 | F3 | L31
 
 **The gap is not explained.** The leading candidate is that the learned step is not linear. A test of that, still to do, is the learned step's response to a small sharp perturbation at the interface, compared with backward Euler's.
 
+## Is the learned step linear? (2026-12-25, #522)
+
+The example `learned_linearity` (dyne-core, CI step 76) drives one learned region of the chain directly, L31 at
+r = 0.55 with a fixed zero end and an interface. It compares the region's step with the checker's idealised step:
+an explicit target at the interface end, exact backward Euler inside.
+
+- **LIN-H1 refuted: the step is not homogeneous.** Its deviation from the idealised step is about 3e-6 in absolute
+  size, whatever the field's amplitude: 4.9e-5, 7.4e-5, 3.0e-4 and 3.3e-3 relative, for amplitudes 1, 0.1, 0.01 and
+  0.001. A fixed-size error like this gives a nonzero stationary state, as seen below the limit.
+- **LIN-H2: the learned side smooths a sharp interface disturbance inward.** An interface value ε on a zero field:
+  - moves the end point by g = 0.511–0.518 ε, where the idealised step gives 0.55 ε;
+  - moves the next point by 0.33–0.41 ε, where the idealised step gives 0.156 ε.
+- **LIN-H3: the step depends on its history.** The same state after a fresh start and after 20 warm steps gives next
+  steps that differ by up to 7.8e-3. The checker's one-step map is a function of the field alone, so it cannot
+  describe this step exactly.
+
+**Does this explain the gap? Partly, as a mechanism; not shown in numbers.** The unstable mode near the limit lives
+on the classical points and their interfaces. A learned side that answers a sharp interface value with a smaller
+end-point change, spread inward, damps that mode more than the idealised map does. So the limit should rise, as
+measured, and more for a small classical block, also as measured. Putting the measured response into the checker,
+to see whether it reproduces the measured limits, is not done.
+
 ## What CI checks
 
 CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
