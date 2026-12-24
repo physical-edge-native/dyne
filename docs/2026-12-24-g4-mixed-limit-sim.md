@@ -72,6 +72,9 @@ end-point change, spread inward, damps that mode more than the idealised map doe
 measured, and more for a small classical block, also as measured. Putting the measured response into the checker,
 to see whether it reproduces the measured limits, is not done.
 
+**The digits are from Linux.** The learned actor's wasm and its results differ in the low bits between Windows and
+Linux builds (#524). The verdicts above are the same on both, and CI step 76 checks the verdicts.
+
 ## What CI checks
 
 CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
