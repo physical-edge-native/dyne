@@ -1,0 +1,11 @@
+learned step against the checker's idealised step (#522): 31 points, h = 1/64, r = 0.55, fixed end left, interface right
+  a = 1: |L(a u)/a - L(u)| / |L(u)| = 0.000e0; |L(a u) - ideal(a u)| / a = 4.876e-5
+  a = 0.1: |L(a u)/a - L(u)| / |L(u)| = 7.343e-5; |L(a u) - ideal(a u)| / a = 7.428e-5
+  a = 0.01: |L(a u)/a - L(u)| / |L(u)| = 3.003e-4; |L(a u) - ideal(a u)| / a = 3.010e-4
+  a = 0.001: |L(a u)/a - L(u)| / |L(u)| = 3.331e-3; |L(a u) - ideal(a u)| / a = 3.313e-3
+LIN-H1 the step is homogeneous to 1e-6: refuted
+  eps = 1e-2: end point g = 0.5144 (ideal 0.5500); next point 0.4085 (ideal 0.1556)
+  eps = 1e-4: end point g = 0.5110 (ideal 0.5500); next point 0.3507 (ideal 0.1556)
+  eps = 1e-6: end point g = 0.5181 (ideal 0.5500); next point 0.3307 (ideal 0.1556)
+LIN-H2 the learned end point responds less than the idealised step (g < 0.55): yes
+LIN-H3 the same state after two histories (fresh, and 20 steps warm) gives different next steps: yes (largest difference 7.780e-3)
