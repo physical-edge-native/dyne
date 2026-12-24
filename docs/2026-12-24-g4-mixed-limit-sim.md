@@ -84,7 +84,7 @@ and Windows. It now uses `libm::sin`, and CI step 76 compares its exact output o
 next to the classical block takes `u + c·(explicit target − u)`. c = 1 is the checker's map. #522 measured
 c = 0.5145 / 0.55 = 0.9355 (LIN-H2). CI step 78 runs it.
 
-| k | checker r* (c = 1) | r* with the measured c | measured r_obs | residual with the measured c | residual with c = 0.706 |
+| k | checker r* (c = 1) | r* with the measured c | measured r_obs | residual with the measured c (prediction) | residual with c = 0.706 (a fit to these four limits, not a prediction) |
 |---|---|---|---|---|---|
 | 3 | 0.5399 | 0.5448 | 0.5572 | −0.0124 | +0.0020 |
 | 4 | 0.5285 | 0.5314 | 0.5426 | −0.0112 | −0.0030 |
@@ -94,11 +94,13 @@ c = 0.5145 / 0.55 = 0.9355 (LIN-H2). CI step 78 runs it.
 - **FIT-H0 held:** with c = 1 the script reproduces the checker's r* to 1e-4.
 - **FIT-H1 held:** the measured c moves r* toward the measured limit for every k.
 - **FIT-H2 (reported):**
-  - the measured c closes about 28 % of the gap for k = 3, with an rms residual of 0.0090;
-  - the single c that fits all four best is 0.706, with an rms residual of 0.0019.
+  - **the predictive figure:** the measured c, 0.9355, closes about 28 % of the gap for k = 3, with an rms residual
+    of 0.0090;
+  - **a fit, not a prediction:** the single c that fits all four best is 0.706, with an rms residual of 0.0019. It
+    is fitted to the same four limits, so it only shows that one parameter has the right shape.
 
 **So the gap is explained partly.** A weaker interface response of the learned side has the right effect: one
-damping parameter reproduces all four limits within 0.003. But the damping it needs (c ≈ 0.71) is stronger than the
+damping parameter, fitted to them, reproduces all four limits within 0.003. But the damping it needs (c ≈ 0.71) is stronger than the
 end point's measured response alone (0.94).
 
 The rest has to come from what this one-parameter model leaves out:
