@@ -51,3 +51,11 @@ jobs:
           REQUIRE_NUMPY: "1"
           REQUIRE_ONNX: "1"
           REQUIRE_FUEL_TOOLCHAIN: "1"
+      # issue #524: the learned actor's clean builds from ci-check step 77, to compare them function by function
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: learned-wasm-${{ matrix.os }}
+          path: target/ci-524-*/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm
+          if-no-files-found: warn
+          retention-days: 14
