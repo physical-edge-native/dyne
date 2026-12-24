@@ -63,7 +63,9 @@ an explicit target at the interface end, exact backward Euler inside.
   - moves the end point by g = 0.511–0.518 ε, where the idealised step gives 0.55 ε;
   - moves the next point by 0.33–0.41 ε, where the idealised step gives 0.156 ε.
 - **LIN-H3: the step depends on its history.** The same state after a fresh start and after 20 warm steps gives next
-  steps that differ by up to 7.8e-3. The checker's one-step map is a function of the field alone, so it cannot
+  steps that differ by up to 1.3e-3. This figure is very sensitive to the last bits of the input field: with the
+  host's `sin` instead of `libm::sin` for the starting field, it was 7.8e-3 on Linux (#524).
+  The checker's one-step map is a function of the field alone, so it cannot
   describe this step exactly.
 
 **Does this explain the gap? Partly, as a mechanism; not shown in numbers.** The unstable mode near the limit lives
@@ -72,8 +74,9 @@ end-point change, spread inward, damps that mode more than the idealised map doe
 measured, and more for a small classical block, also as measured. Putting the measured response into the checker,
 to see whether it reproduces the measured limits, is not done.
 
-**The digits are from Linux.** The learned actor's wasm and its results differ in the low bits between Windows and
-Linux builds (#524). The verdicts above are the same on both, and CI step 76 checks the verdicts.
+**The same on every OS (2026-12-25, #524).** The first version of this harness built its starting field with the
+host's `sin`, which differs in the last bit between operating systems, so its output differed between Linux, macOS
+and Windows. It now uses `libm::sin`, and CI step 76 compares its exact output on all three.
 
 ## What CI checks
 
