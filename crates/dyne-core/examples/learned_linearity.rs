@@ -62,14 +62,33 @@ fn ideal(u: &[f64], ghost: f64) -> Vec<f64> {
     v
 }
 
+/// FNV-1a over the bits of `v` (for the `--diag` output only).
+fn fnv(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn bits_hash(v: &[f64]) -> u64 {
+    fnv(v.iter().flat_map(|x| x.to_bits().to_le_bytes()))
+}
+
 fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0f64, |m, x| m.max(x.abs()))
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: learned_linearity <heat1d_pinn_actor.wasm>");
+    let path = std::env::args().nth(1).expect("usage: learned_linearity <heat1d_pinn_actor.wasm> [--diag]");
+    let diag = std::env::args().any(|a| a == "--diag");
     let engine = wasmi::Engine::default();
-    let module = wasmi::Module::new(&engine, &std::fs::read(&path).expect("read wasm")[..]).expect("compile");
+    let wasm = std::fs::read(&path).expect("read wasm");
+    let module = wasmi::Module::new(&engine, &wasm[..]).expect("compile");
+    if diag {
+        // issue #522: where two platforms part (the wasm file, then each step of the warm history)
+        println!("diag: wasm {} bytes, fnv {:016x}", wasm.len(), fnv(wasm.iter().copied()));
+    }
     // the sin profile of the whole chain on this block's points, and the next point as the ghost
     let s = |i: u32| (std::f64::consts::PI * i as f64 * H).sin();
     let u: Vec<f64> = (0..N).map(s).collect();
@@ -78,6 +97,9 @@ fn main() {
 
     // LIN-H1: homogeneity
     let base = step(&mut fresh(&engine, &module), &u, g);
+    if diag {
+        println!("diag: first step from u: fnv {:016x}", bits_hash(&base));
+    }
     let mut h1 = true;
     for a in [1.0f64, 0.1, 0.01, 0.001] {
         let ua: Vec<f64> = u.iter().map(|x| a * x).collect();
@@ -111,8 +133,11 @@ fn main() {
     let first = step(&mut fresh(&engine, &module), &u, g);
     let mut warm = fresh(&engine, &module);
     let mut v = u.clone();
-    for _ in 0..20 {
+    for k in 0..20 {
         v = step(&mut warm, &v, 0.0);
+        if diag {
+            println!("diag: warm step {k}: fnv {:016x}", bits_hash(&v));
+        }
     }
     let second = step(&mut warm, &u, g);
     let d: Vec<f64> = first.iter().zip(&second).map(|(a, b)| a - b).collect();

@@ -1615,7 +1615,9 @@ LL_GOT=$(cargo run -q --release -p dyne-core --example learned_linearity -- crat
 if [ "$LL_GOT" = "$(tr -d '\r' < "$LL")" ]; then
   echo "learned-linear  PASS (output equals $LL)"
 else
-  printf '%s\n' "$LL_GOT"; echo "learned-linear  FAIL (want the output in $LL; issue #522)"; fail=1
+  printf '%s\n' "$LL_GOT"
+  cargo run -q --release -p dyne-core --example learned_linearity -- crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm --diag 2>&1 | grep '^diag:' || true
+  echo "learned-linear  FAIL (want the output in $LL; issue #522)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
