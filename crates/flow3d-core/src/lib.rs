@@ -27,6 +27,8 @@
 //! `no_std`, no allocation. Moved from `dyne_native::flow3d` unchanged. Written by an AI assistant (Claude Code), 2026-12-26.
 #![cfg_attr(not(test), no_std)]
 
+pub mod board;
+
 /// Number of lattice velocities.
 pub const Q: usize = 19;
 

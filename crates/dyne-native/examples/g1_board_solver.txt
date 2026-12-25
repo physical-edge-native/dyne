@@ -1,0 +1,10 @@
+G1 P4 step 2a: the airflow run region by region as the boards run it, native (issue #539)
+room 32x16x12 cells, 60 steps; one region (flow3d::run): SHA-256 5c8aaeee9bc84a63...
+split | boards | most links | messages/step (all, at most 170 values) | largest message | memory of the largest board: state + received + lists + one message = total | bit-exact
+2x2x1 | 4 | 2 | 36 | 170 | 466944 + 10784 + 10880 + 1360 = 489968 bytes | yes
+4x2x1 | 8 | 3 | 60 | 170 | 233472 + 10832 + 11024 + 1360 = 256688 bytes | yes
+4x4x1 | 16 | 4 | 120 | 170 | 116736 + 10432 + 10776 + 1360 = 139304 bytes | yes
+8x2x1 | 16 | 3 | 108 | 170 | 116736 + 9088 + 9280 + 1360 = 136464 bytes | yes
+2x2x2 | 8 | 3 | 72 | 170 | 233472 + 10400 + 10640 + 1360 = 255872 bytes | yes
+every split bit-exact against one region: yes
+memory counts the data only (two copies of 19 f64 per cell, received and passed-on values, the u32 lists, one message buffer), not the program or the firmware
