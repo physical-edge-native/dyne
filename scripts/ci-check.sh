@@ -332,6 +332,9 @@
 #      crates/dyne-native/examples/g1_board_exchange.txt: the coarse room (32x16x12) split 2x2, 4x2, 4x4 and 8x2, each
 #      region sending only the populations that stream into its neighbours, through face neighbours only (at most 4),
 #      in messages of at most 170 values; every split bit-exact against one region.
+#  84. G1 P4 step 2, part 1 (issue #539): flow3d-core, the airflow's collision arithmetic and room shared by
+#      dyne-native and the boards' solver, builds for wasm32-unknown-unknown without std (steps 65-67 and 83 check that
+#      dyne-native's bits did not change; the workspace tests check room_cell against the room painted box by box).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1745,6 +1748,13 @@ if [ "$BX_GOT" = "$(tr -d '\r' < "$BX")" ] && printf '%s\n' "$BX_GOT" | grep -q 
   echo "board-exchange  PASS (output equals $BX; every split bit-exact, at most 4 neighbours, messages within 170 values)"
 else
   printf '%s\n' "$BX_GOT"; echo "board-exchange  FAIL (want the output in $BX; issue #537)"; fail=1
+fi
+
+echo "== [84] G1 P4 step 2: flow3d-core builds for the boards without std (issue #539) =="
+if cargo build -q --release -p flow3d-core --target wasm32-unknown-unknown; then
+  echo "flow3d-core     PASS (no_std build for wasm32; dyne-native's airflow digests checked in steps 65-67 and 83)"
+else
+  echo "flow3d-core     FAIL (no_std build for wasm32; issue #539)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

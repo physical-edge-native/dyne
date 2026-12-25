@@ -1,0 +1,14 @@
+[package]
+name = "flow3d-core"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "no_std D3Q19 lattice Boltzmann arithmetic (collision, equilibrium, the room's cells) shared by dyne-native's airflow and the boards' solver"
+
+# One copy of the airflow's arithmetic for the PC and the boards (issue #539): the bits of a step come only from
+# these functions, so both give the same bits by construction.
+
+[dependencies]
+# round() for the room's geometry without std, the same bits on every target
+libm = "0.2"
