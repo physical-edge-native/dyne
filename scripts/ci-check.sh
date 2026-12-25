@@ -328,6 +328,10 @@
 #      crates/dyne-split/examples/baselines_today.txt: a network and a heat field, each with all to a cloud GPU, all on
 #      the robot's GPU, and two structure-aware splits; bytes, delay, energy, GPU share, readings leaving the owner's
 #      domain, and bit-exactness (8 runs bit-exact). Every device figure is a placeholder.
+#  83. G1 P4 step 1, the airflow's border exchange for boards (issue #537): the example g1_board_exchange prints exactly
+#      crates/dyne-native/examples/g1_board_exchange.txt: the coarse room (32x16x12) split 2x2, 4x2, 4x4 and 8x2, each
+#      region sending only the populations that stream into its neighbours, through face neighbours only (at most 4),
+#      in messages of at most 170 values; every split bit-exact against one region.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1732,6 +1736,15 @@ if [ "$BT_GOT" = "$(tr -d '\r' < "$BT")" ] && [ "$(printf '%s\n' "$BT_GOT" | gre
   echo "baselines       PASS (output equals $BT; 8 runs bit-exact)"
 else
   printf '%s\n' "$BT_GOT"; echo "baselines       FAIL (want the output in $BT; issue #475)"; fail=1
+fi
+
+echo "== [83] G1 P4 step 1: the airflow's border exchange for boards (issue #537) =="
+BX=crates/dyne-native/examples/g1_board_exchange.txt
+BX_GOT=$(cargo run -q --release -p dyne-native --example g1_board_exchange 2>&1 | tr -d '\r' || true)
+if [ "$BX_GOT" = "$(tr -d '\r' < "$BX")" ] && printf '%s\n' "$BX_GOT" | grep -q 'every split bit-exact against one region: yes$'; then
+  echo "board-exchange  PASS (output equals $BX; every split bit-exact, at most 4 neighbours, messages within 170 values)"
+else
+  printf '%s\n' "$BX_GOT"; echo "board-exchange  FAIL (want the output in $BX; issue #537)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

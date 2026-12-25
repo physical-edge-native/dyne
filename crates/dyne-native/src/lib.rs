@@ -47,6 +47,7 @@ pub mod decomp;
 pub mod exact_sum;
 pub mod flow3d;
 pub mod flow3d_parts;
+pub mod flow3d_push;
 pub mod flow3d_queue;
 pub mod halo;
 pub mod heat2d_k;
