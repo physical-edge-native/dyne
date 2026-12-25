@@ -1,0 +1,89 @@
+# G2: splitting a local learned model that exchanges only with its neighbours (2026-12-25)
+
+- **Issue:** #528. **Goal:** G2 of #205 (pena-meta `decisions/2026-12-18-dyne-structure-and-placement-goals.md`).
+- **Status:** proposed. The hypotheses are written before any measurement, as the decision requires.
+- **Changed 2026-12-25, before any code:** the model is stokes's A2, relayed by the coordinator. The first draft's
+  K-layer model stays only as extra cases.
+- Written by an AI assistant (Claude Code).
+
+## Question and dyne's part
+
+G2's research question is stokes's: on small computers spread through a space, do models that exchange values only
+with their physical neighbours fit better than a transformer that sees everything? stokes compares a graph neural
+network, a transformer and a classical solver.
+
+dyne's part is to split the local model and run it on CPUs, bit-exact with the single solution, with a small ESP32
+version if it fits. Which model fits better is not a pass condition here, and nothing here claims that a local model
+beats a transformer.
+
+## The model: stokes's A2
+
+From stokes main 8c8aa6e (`stokes/models.py`, `SwarmA2`; design record `docs/design/2026-12-11-first-comparison.md`,
+row A2), as relayed by the coordinator on 2026-12-25:
+
+- **One small dense network, the same weights at every grid point.** It runs on that point's 3×3 neighbourhood.
+- **Heat inputs, 10 per point:** the current field's 3×3, row by row (dj = −1..1 outer, di = −1..1 inner), then the
+  source density at the point. Waves have 19: the current 3×3, the previous 3×3, then the source.
+- **Scaling:** each input is divided by a fixed scale_in, and the output is multiplied by scale_out. Both are fitted
+  once and saved with the model.
+- **Layers [10, 39, 39, 1]:** tanh after each hidden layer, a linear output, float64, y = x·W + b with W shaped
+  (in, out). That is 2029 parameters, within the 2048 of mlp-core's device build.
+- **Output:** the change over one reference step, new = current + out × scale_out. Dirichlet faces are then reset.
+- **Edges:**
+  - neighbours are fixed-position inputs (no sum or learned messages);
+  - at the grid's edge, zero-gradient and absorbing faces mirror the adjacent interior value into the halo, and
+    Dirichlet faces put the face value there.
+
+dyne evaluates the network in mlp-core's operation order, with `libm::tanh`, so that every point's products run in a
+fixed order. stokes notes that its numpy evaluation can differ in the last bits (up to 9e-16) with BLAS block sizes.
+So **split against single is compared bit for bit inside dyne**. A comparison against stokes's numpy output uses a
+tolerance of 1e-12, and is reported, not a pass condition.
+
+## What the split needs: a halo of one point, corners included
+
+The 3×3 neighbourhood reads the diagonal neighbours, so a region needs its neighbouring regions' corner cells too.
+
+- **Direct (D):** each region exchanges with every region it touches, diagonals included. An inner region of a 4×4
+  split then has 8 neighbours, more than the boards' 4 (`dyne_split::board::MAX_LINKS`, node-esp32).
+- **Relayed (R):** two phases per step. First the x-neighbours exchange their edge columns. Then the y-neighbours
+  exchange their edge rows, extended by the cells just received, so the corner values arrive through the edge
+  neighbours. That makes at most 4 neighbours, two messages per pair per step, and the same values.
+
+## Hypotheses (before measuring)
+
+- **L-H1 (pass condition):** with the A2 form (heat, Dirichlet ends, weights from a fixed seed until stokes's
+  trained weights arrive), for 1×1, 2×1, 2×2 and 4×4 regions on that many threads, the split field after 1 and 20
+  steps equals the one-machine field bit for bit, with schedule D and with schedule R.
+- **L-H2 (pass condition):** schedule R never needs more than 4 neighbours per region, and gives the same bits as
+  D.
+- **L-H3 (reported):** values and messages per step, and the most neighbours, for D and R. Expected: R sends the
+  same values, in messages to at most 4 neighbours instead of 8, with one more exchange phase per step.
+- **L-H4 (reported):** memory per device (2029 weights, the region's field and halo) against the ESP32 device
+  build's limits. This decides whether the ESP32 version fits.
+- **Extra cases (reported):** the first draft's K-layer variant (K = 2, 3) with schedule R and a K-wide halo, for
+  L-H1's bit-identity only.
+- **Against stokes (reported, once its trained weights and a test field come through the coordinator):** dyne's
+  single run against stokes's numpy output, within 1e-12.
+
+## Measures
+
+The counted measures of `docs/design/2026-12-18-structure-aware-split-measures.md`:
+- values and messages per step;
+- the most neighbours;
+- memory per device;
+- operations per device.
+
+All are counted, not measured on hardware.
+
+## Not in scope
+
+- Training (G7 covers split training).
+- Accuracy against the heat equation, which is stokes's comparison.
+- stokes's per-region variant A2v, which is not the model going to dyne.
+- Waves (19 inputs), until heat holds.
+
+## Alternatives considered
+
+- **A message-passing network with K layers (the first draft).** Kept only as extra cases: stokes's A2 is a
+  pointwise network on a fixed 3×3 stencil.
+- **Diagonal exchange only (D).** Kept as the reference, because it needs 8 neighbours on the boards.
