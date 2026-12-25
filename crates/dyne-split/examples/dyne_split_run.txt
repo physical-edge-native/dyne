@@ -1,0 +1,5 @@
+network crates/split-actor/models/test-67-48-48-8.dynm: widths [67, 48, 48, 8], 6008 parameters; 3 devices of 16 KiB for weights (placeholder figures); per inference:
+  rows of every layer (structure-aware): 7824 B, 10.334 ms, 6.613e-3 J; 2 neighbours at most; breaks: Memory { device: 0, need: 16688, have: 16384 }; equal to the unsplit network bit for bit: yes
+  whole layers, a pipeline (structure-aware): 2304 B, 5.534 ms, 2.197e-3 J; 2 neighbours at most; breaks: Memory { device: 0, need: 26648, have: 16384 }; Memory { device: 1, need: 18816, have: 16384 }; equal to the unsplit network bit for bit: yes
+  greedy (baseline): 4944 B, 9.307 ms, 4.309e-3 J; 2 neighbours at most; within the limits; equal to the unsplit network bit for bit: yes
+  multilevel (baseline): 5112 B, 9.890 ms, 4.444e-3 J; 2 neighbours at most; within the limits; equal to the unsplit network bit for bit: yes

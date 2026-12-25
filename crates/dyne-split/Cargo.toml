@@ -35,3 +35,7 @@ required-features = ["std"]
 [[bin]]
 name = "dyne-split-compare"
 required-features = ["std"]
+
+[[bin]]
+name = "dyne-split-run"
+required-features = ["std"]

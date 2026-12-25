@@ -315,6 +315,11 @@
 #      example g2_a2_split prints exactly crates/dyne-native/examples/g2_a2_split.txt: split equals one machine bit for
 #      bit with the direct and the relayed halo schedules (L-H1), the relayed one within 4 neighbours (L-H2), the
 #      traffic and the memory per device (L-H3, L-H4). Fixed-seed weights until stokes's trained model arrives.
+#  80. from a trained network to a split run in one command (issue #531, G5): dyne-split-run on
+#      crates/split-actor/models/test-67-48-48-8.dynm over 3 devices prints exactly
+#      crates/dyne-split/examples/dyne_split_run.txt, every split bit-exact; and scripts/dyne_split_onnx.py runs an
+#      ONNX network built with onnx_check.py's helper through the same path, every split bit-exact (needs numpy and
+#      onnx; required when REQUIRE_ONNX=1, CI).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1676,6 +1681,31 @@ if [ "$A2_GOT" = "$(tr -d '\r' < "$A2T")" ] && printf '%s\n' "$A2_GOT" | grep -q
   echo "g2-a2-split     PASS (output equals $A2T; both schedules bit-exact, relayed within 4 neighbours)"
 else
   printf '%s\n' "$A2_GOT"; echo "g2-a2-split     FAIL (want the output in $A2T; issue #528)"; fail=1
+fi
+
+echo "== [80] from a trained network to a split run in one command (issue #531) =="
+cargo build -q --release -p dyne-split --bin dyne-split-run
+DSR="target/release/dyne-split-run${EXE}"
+DR=crates/dyne-split/examples/dyne_split_run.txt
+DR_GOT=$("$DSR" --dynm crates/split-actor/models/test-67-48-48-8.dynm --devices 3 2>&1 | tr -d '\r' || true)
+if [ "$DR_GOT" = "$(tr -d '\r' < "$DR")" ]; then
+  echo "split-run       PASS (output equals $DR; every split bit-exact)"
+else
+  printf '%s\n' "$DR_GOT"; echo "split-run       FAIL (want the output in $DR; issue #531)"; fail=1
+fi
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  OD="target/ci-531"; rm -rf "$OD"; mkdir -p "$OD"
+  "$PY" -c "import sys, numpy as np, onnx; sys.path.insert(0, 'scripts'); import onnx_check; from onnx import TensorProto; onnx.save(onnx_check.model_gemm_tanh(np.random.default_rng(531), [12, 32, 32, 4], np.float64, TensorProto.DOUBLE), sys.argv[1])" "$OD/net.onnx"
+  if OX=$("$PY" scripts/dyne_split_onnx.py "$OD/net.onnx" --devices 2 --bin "$DSR" 2>&1) \
+     && [ "$(printf '%s\n' "$OX" | grep -c 'bit for bit: yes$')" = "4" ]; then
+    echo "split-run-onnx  PASS (an ONNX network to a split run in one command, every split bit-exact)"
+  else
+    printf '%s\n' "$OX"; echo "split-run-onnx  FAIL (issue #531)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "split-run-onnx  SKIP (numpy or onnx not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
