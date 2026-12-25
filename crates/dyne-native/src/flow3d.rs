@@ -40,68 +40,7 @@
 //! computed within a step does not matter.
 
 use crate::decomp::split;
-
-/// Number of lattice velocities.
-pub const Q: usize = 19;
-
-/// The D3Q19 lattice velocities, in index order. `opp(i)` is `i` with its partner: 0 is the rest
-/// velocity, then pairs `(2k−1, 2k)` that point in opposite directions.
-pub const C: [[i32; 3]; Q] = [
-    [0, 0, 0],
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 1, 0],
-    [0, -1, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-    [1, 1, 0],
-    [-1, -1, 0],
-    [1, -1, 0],
-    [-1, 1, 0],
-    [1, 0, 1],
-    [-1, 0, -1],
-    [1, 0, -1],
-    [-1, 0, 1],
-    [0, 1, 1],
-    [0, -1, -1],
-    [0, 1, -1],
-    [0, -1, 1],
-];
-
-/// The lattice weights `w_i`: 1/3 at rest, 1/18 along faces, 1/36 along edges.
-pub fn weights() -> [f64; Q] {
-    let mut w = [1.0 / 36.0; Q];
-    w[0] = 1.0 / 3.0;
-    for wi in w.iter_mut().take(7).skip(1) {
-        *wi = 1.0 / 18.0;
-    }
-    w
-}
-
-/// The index of the opposite velocity.
-pub const fn opp(i: usize) -> usize {
-    if i == 0 {
-        0
-    } else if i % 2 == 1 {
-        i + 1
-    } else {
-        i - 1
-    }
-}
-
-/// What a cell is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Cell {
-    /// Air, computed by collision and streaming.
-    Fluid = 0,
-    /// A wall or an obstacle: populations stay zero, neighbours bounce back from it.
-    Solid = 1,
-    /// The inlet (a vent): held at the equilibrium of density 1 and [`Flow3dProblem::inlet_velocity`].
-    Inlet = 2,
-    /// An opening: the equilibrium of density 1 and the cell's own previous velocity.
-    Outlet = 3,
-}
+pub use flow3d_core::{equilibrium, moments, opp, post_collision, room_cell, velocity, weights, Cell, C, Q};
 
 /// A flow problem: the grid, the cell kinds, the relaxation time and the inlet velocity.
 #[derive(Debug, Clone)]
@@ -211,70 +150,14 @@ impl Flow3dProblem {
     /// fraction of the grid, so the same room exists at every resolution (G1's coarse and large runs).
     pub fn room(n: [usize; 3], tau: f64, inlet_speed: f64) -> Self {
         let [nx, ny, nz] = n;
-        let f = |len: usize, frac: f64| -> usize { ((len as f64) * frac).round() as usize };
-        let mut cells = vec![Cell::Fluid; nx * ny * nz];
-        let mut set =
-            |x0: usize, x1: usize, y0: usize, y1: usize, z0: usize, z1: usize, c: Cell| {
-                for z in z0..z1.min(nz) {
-                    for y in y0..y1.min(ny) {
-                        for x in x0..x1.min(nx) {
-                            cells[x + nx * (y + ny * z)] = c;
-                        }
-                    }
+        let mut cells = Vec::with_capacity(nx * ny * nz);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    cells.push(room_cell(n, [x, y, z]));
                 }
-            };
-        // Partition wall at 60 % of x, one cell thick at least, with a doorway (y 40-55 %, z below 80 %).
-        let wx = f(nx, 0.6);
-        let wt = f(nx, 0.02).max(1);
-        set(wx, wx + wt, 0, ny, 0, nz, Cell::Solid);
-        set(
-            wx,
-            wx + wt,
-            f(ny, 0.40),
-            f(ny, 0.55).max(f(ny, 0.40) + 1),
-            0,
-            f(nz, 0.8).max(1),
-            Cell::Fluid,
-        );
-        // Two boxes on the floor (furniture).
-        set(
-            f(nx, 0.15),
-            f(nx, 0.30),
-            f(ny, 0.10),
-            f(ny, 0.30),
-            0,
-            f(nz, 0.30),
-            Cell::Solid,
-        );
-        set(
-            f(nx, 0.30),
-            f(nx, 0.45),
-            f(ny, 0.65),
-            f(ny, 0.85),
-            0,
-            f(nz, 0.40),
-            Cell::Solid,
-        );
-        // Ceiling vent above the larger part: the top layer, x 20-35 %, y 40-60 %.
-        set(
-            f(nx, 0.20),
-            f(nx, 0.35).max(f(nx, 0.20) + 1),
-            f(ny, 0.40),
-            f(ny, 0.60).max(f(ny, 0.40) + 1),
-            nz - 1,
-            nz,
-            Cell::Inlet,
-        );
-        // Opening low in the far wall (x = nx − 1) of the smaller part: y 30-70 %, z 10-40 %.
-        set(
-            nx - 1,
-            nx,
-            f(ny, 0.30),
-            f(ny, 0.70).max(f(ny, 0.30) + 1),
-            f(nz, 0.10),
-            f(nz, 0.40).max(f(nz, 0.10) + 1),
-            Cell::Outlet,
-        );
+            }
+        }
         Flow3dProblem {
             n,
             cells,
@@ -282,96 +165,6 @@ impl Flow3dProblem {
             inlet_velocity: [0.0, 0.0, -inlet_speed],
             periodic: [false; 3],
             force: [0.0; 3],
-        }
-    }
-}
-
-/// The equilibrium populations for density `rho` and velocity `u`, in the fixed operation order.
-pub fn equilibrium(rho: f64, u: [f64; 3], out: &mut [f64]) {
-    let w = weights();
-    let usq = (u[0] * u[0] + u[1] * u[1]) + u[2] * u[2];
-    for i in 0..Q {
-        let c = C[i];
-        let cu = (c[0] as f64 * u[0] + c[1] as f64 * u[1]) + c[2] as f64 * u[2];
-        out[i] = (w[i] * rho) * (((1.0 + 3.0 * cu) + (4.5 * cu) * cu) - 1.5 * usq);
-    }
-}
-
-/// Density and velocity of one cell's populations, in the fixed operation order.
-pub fn moments(f: &[f64]) -> (f64, [f64; 3]) {
-    let mut rho = f[0];
-    for v in &f[1..Q] {
-        rho += *v;
-    }
-    let mut j = [
-        f[0] * C[0][0] as f64,
-        f[0] * C[0][1] as f64,
-        f[0] * C[0][2] as f64,
-    ];
-    for i in 1..Q {
-        for a in 0..3 {
-            j[a] += f[i] * C[i][a] as f64;
-        }
-    }
-    (rho, [j[0] / rho, j[1] / rho, j[2] / rho])
-}
-
-/// The velocity of a cell's populations under a body force `force` (Guo's scheme: half the force
-/// is added to the momentum before dividing by the density). With no force it is [`moments`]'s.
-pub fn velocity(f: &[f64], force: [f64; 3]) -> [f64; 3] {
-    if force == [0.0; 3] {
-        return moments(f).1;
-    }
-    let (rho, j) = sums(f);
-    [(j[0] + 0.5 * force[0]) / rho, (j[1] + 0.5 * force[1]) / rho, (j[2] + 0.5 * force[2]) / rho]
-}
-
-/// Density and momentum, in the order of [`moments`].
-fn sums(f: &[f64]) -> (f64, [f64; 3]) {
-    let mut rho = f[0];
-    for v in &f[1..Q] {
-        rho += *v;
-    }
-    let mut j = [f[0] * C[0][0] as f64, f[0] * C[0][1] as f64, f[0] * C[0][2] as f64];
-    for i in 1..Q {
-        for a in 0..3 {
-            j[a] += f[i] * C[i][a] as f64;
-        }
-    }
-    (rho, j)
-}
-
-/// The post-collision populations of one cell of kind `kind` with populations `f`. With a body force,
-/// Guo's scheme (Guo, Zheng and Shi, Phys. Rev. E 65, 046308, 2002): the velocity is
-/// `(j + F/2) / rho` and each population gains
-/// `S_i = (1 − omega/2) · w_i · (3 (c_i − u)·F + 9 (c_i·u)(c_i·F))`.
-pub(crate) fn post_collision(kind: Cell, f: &[f64], omega: f64, force: [f64; 3], out: &mut [f64]) {
-    match kind {
-        Cell::Solid => out[..Q].fill(0.0),
-        Cell::Inlet | Cell::Outlet => out[..Q].copy_from_slice(&f[..Q]),
-        Cell::Fluid if force != [0.0; 3] => {
-            let (rho, j) = sums(f);
-            let u = [(j[0] + 0.5 * force[0]) / rho, (j[1] + 0.5 * force[1]) / rho, (j[2] + 0.5 * force[2]) / rho];
-            let mut feq = [0.0; Q];
-            equilibrium(rho, u, &mut feq);
-            let w = weights();
-            let k = 1.0 - 0.5 * omega;
-            for i in 0..Q {
-                let c = [C[i][0] as f64, C[i][1] as f64, C[i][2] as f64];
-                let cu = (c[0] * u[0] + c[1] * u[1]) + c[2] * u[2];
-                let cf = (c[0] * force[0] + c[1] * force[1]) + c[2] * force[2];
-                let cmu_f = ((c[0] - u[0]) * force[0] + (c[1] - u[1]) * force[1]) + (c[2] - u[2]) * force[2];
-                let s_i = (k * w[i]) * (3.0 * cmu_f + (9.0 * cu) * cf);
-                out[i] = (f[i] - omega * (f[i] - feq[i])) + s_i;
-            }
-        }
-        Cell::Fluid => {
-            let (rho, u) = moments(f);
-            let mut feq = [0.0; Q];
-            equilibrium(rho, u, &mut feq);
-            for i in 0..Q {
-                out[i] = f[i] - omega * (f[i] - feq[i]);
-            }
         }
     }
 }
@@ -674,6 +467,84 @@ pub fn duct_error(n: usize, tau: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The room as `room` built it before issue #539 (boxes painted in order), the reference for `room_cell`.
+    fn room_cells_by_boxes(n: [usize; 3]) -> Vec<Cell> {
+            let [nx, ny, nz] = n;
+            let f = |len: usize, frac: f64| -> usize { ((len as f64) * frac).round() as usize };
+            let mut cells = vec![Cell::Fluid; nx * ny * nz];
+            let mut set =
+                |x0: usize, x1: usize, y0: usize, y1: usize, z0: usize, z1: usize, c: Cell| {
+                    for z in z0..z1.min(nz) {
+                        for y in y0..y1.min(ny) {
+                            for x in x0..x1.min(nx) {
+                                cells[x + nx * (y + ny * z)] = c;
+                            }
+                        }
+                    }
+                };
+            // Partition wall at 60 % of x, one cell thick at least, with a doorway (y 40-55 %, z below 80 %).
+            let wx = f(nx, 0.6);
+            let wt = f(nx, 0.02).max(1);
+            set(wx, wx + wt, 0, ny, 0, nz, Cell::Solid);
+            set(
+                wx,
+                wx + wt,
+                f(ny, 0.40),
+                f(ny, 0.55).max(f(ny, 0.40) + 1),
+                0,
+                f(nz, 0.8).max(1),
+                Cell::Fluid,
+            );
+            // Two boxes on the floor (furniture).
+            set(
+                f(nx, 0.15),
+                f(nx, 0.30),
+                f(ny, 0.10),
+                f(ny, 0.30),
+                0,
+                f(nz, 0.30),
+                Cell::Solid,
+            );
+            set(
+                f(nx, 0.30),
+                f(nx, 0.45),
+                f(ny, 0.65),
+                f(ny, 0.85),
+                0,
+                f(nz, 0.40),
+                Cell::Solid,
+            );
+            // Ceiling vent above the larger part: the top layer, x 20-35 %, y 40-60 %.
+            set(
+                f(nx, 0.20),
+                f(nx, 0.35).max(f(nx, 0.20) + 1),
+                f(ny, 0.40),
+                f(ny, 0.60).max(f(ny, 0.40) + 1),
+                nz - 1,
+                nz,
+                Cell::Inlet,
+            );
+            // Opening low in the far wall (x = nx − 1) of the smaller part: y 30-70 %, z 10-40 %.
+            set(
+                nx - 1,
+                nx,
+                f(ny, 0.30),
+                f(ny, 0.70).max(f(ny, 0.30) + 1),
+                f(nz, 0.10),
+                f(nz, 0.40).max(f(nz, 0.10) + 1),
+                Cell::Outlet,
+            );
+        cells
+    }
+
+    #[test]
+    fn room_cell_equals_the_painted_room() {
+        for n in [[32, 16, 12], [32, 24, 12], [64, 48, 32], [16, 8, 6], [12, 8, 4], [7, 5, 3], [100, 37, 23], [3, 3, 2]] {
+            let want = room_cells_by_boxes(n);
+            assert_eq!(Flow3dProblem::room(n, 0.8, 0.04).cells, want, "{n:?}");
+        }
+    }
     use super::*;
 
     fn bits(v: &[f64]) -> Vec<u64> {
