@@ -345,7 +345,7 @@ fn sums(f: &[f64]) -> (f64, [f64; 3]) {
 /// Guo's scheme (Guo, Zheng and Shi, Phys. Rev. E 65, 046308, 2002): the velocity is
 /// `(j + F/2) / rho` and each population gains
 /// `S_i = (1 − omega/2) · w_i · (3 (c_i − u)·F + 9 (c_i·u)(c_i·F))`.
-fn post_collision(kind: Cell, f: &[f64], omega: f64, force: [f64; 3], out: &mut [f64]) {
+pub(crate) fn post_collision(kind: Cell, f: &[f64], omega: f64, force: [f64; 3], out: &mut [f64]) {
     match kind {
         Cell::Solid => out[..Q].fill(0.0),
         Cell::Inlet | Cell::Outlet => out[..Q].copy_from_slice(&f[..Q]),
@@ -490,6 +490,25 @@ pub fn step_region(
             &mut post[o..o + Q],
         );
     }
+    stream(problem, r, own, &post, out);
+}
+
+/// The index in a region's padded buffer (the region plus a one-cell shell) of global cell `p`.
+pub(crate) fn padded_index(r: &Region, p: [isize; 3]) -> usize {
+    let pn = [r.n[0] + 2, r.n[1] + 2, r.n[2] + 2];
+    let q = [
+        (p[0] - r.lo[0] as isize + 1) as usize,
+        (p[1] - r.lo[1] as isize + 1) as usize,
+        (p[2] - r.lo[2] as isize + 1) as usize,
+    ];
+    (q[0] + pn[0] * (q[1] + pn[1] * q[2])) * Q
+}
+
+/// The streaming half of a region's step: `post` is the padded buffer of post-collision populations
+/// (see [`padded_index`]), filled for the region's cells and for every shell value they pull; `own`
+/// holds the region's populations at step n (for the outlet), `out` receives step n + 1.
+pub(crate) fn stream(problem: &Flow3dProblem, r: &Region, own: &[f64], post: &[f64], out: &mut [f64]) {
+    let pidx = |p: [isize; 3]| padded_index(r, p);
     let mut vent = [0.0; Q];
     equilibrium(1.0, problem.inlet_velocity, &mut vent);
     for z in 0..r.n[2] {
