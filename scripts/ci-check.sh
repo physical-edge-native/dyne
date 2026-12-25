@@ -335,6 +335,11 @@
 #  84. G1 P4 step 2, part 1 (issue #539): flow3d-core, the airflow's collision arithmetic and room shared by
 #      dyne-native and the boards' solver, builds for wasm32-unknown-unknown without std (steps 65-67 and 83 check that
 #      dyne-native's bits did not change; the workspace tests check room_cell against the room painted box by box).
+#  85. G1 P4 step 2a (issue #539): the example g1_board_solver prints exactly
+#      crates/dyne-native/examples/g1_board_solver.txt: the coarse room (32x16x12) run region by region the way a
+#      board runs it (flow3d_core::board: plan derived on the board, collision in place, pushed exchange in phases,
+#      streaming into a second array), split 2x2, 4x2, 4x4, 8x2 and 2x2x2, every split bit-exact against one region;
+#      with the memory of the largest board.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1755,6 +1760,15 @@ if cargo build -q --release -p flow3d-core --target wasm32-unknown-unknown; then
   echo "flow3d-core     PASS (no_std build for wasm32; dyne-native's airflow digests checked in steps 65-67 and 83)"
 else
   echo "flow3d-core     FAIL (no_std build for wasm32; issue #539)"; fail=1
+fi
+
+echo "== [85] G1 P4 step 2a: the airflow run as the boards run it (issue #539) =="
+BS=crates/dyne-native/examples/g1_board_solver.txt
+BS_GOT=$(cargo run -q --release -p dyne-native --example g1_board_solver 2>&1 | tr -d '\r' || true)
+if [ "$BS_GOT" = "$(tr -d '\r' < "$BS")" ] && printf '%s\n' "$BS_GOT" | grep -q 'every split bit-exact against one region: yes$'; then
+  echo "board-solver    PASS (output equals $BS; every split bit-exact)"
+else
+  printf '%s\n' "$BS_GOT"; echo "board-solver    FAIL (want the output in $BS; issue #539)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
