@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-wire",
  "libm",
@@ -75,11 +75,11 @@ dependencies = [
 
 [[package]]
 name = "dyne-export"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "dyne-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-proto",
  "wasmi",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-native"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-export",
@@ -101,11 +101,11 @@ dependencies = [
 
 [[package]]
 name = "dyne-proto"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "dyne-sim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-split",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-sim2d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-export",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-split"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-native",
@@ -139,11 +139,11 @@ dependencies = [
 
 [[package]]
 name = "dyne-swarm"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "dyne-swarm-sim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-wire",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-wire"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "equivalent"
@@ -162,7 +162,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "field-source"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]
@@ -234,7 +234,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mlp-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]
@@ -362,7 +362,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vib-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]

@@ -4,19 +4,27 @@ version = 4
 
 [[package]]
 name = "dyne-wire"
-version = "0.2.0"
+version = "0.3.0"
+
+[[package]]
+name = "field-source"
+version = "0.3.0"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "heat2d-actor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-wire",
+ "field-source",
  "libm",
 ]
 
 [[package]]
 name = "heat2d-mlp-actor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "heat2d-actor",
  "mlp-core",
@@ -30,7 +38,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "mlp-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]

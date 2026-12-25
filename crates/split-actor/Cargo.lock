@@ -22,7 +22,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "dyne-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-wire",
  "libm",
@@ -31,11 +31,11 @@ dependencies = [
 
 [[package]]
 name = "dyne-export"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "dyne-native"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-export",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-split"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-wire",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "dyne-wire"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "equivalent"
@@ -123,7 +123,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mlp-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]
@@ -208,7 +208,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "split-actor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dyne-native",
  "dyne-split",
