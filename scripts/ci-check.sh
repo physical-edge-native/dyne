@@ -324,6 +324,10 @@
 #      crates/dyne-native/examples/g2_a2_handoff.txt: the handoff files (crates/dyne-native/tests/data/a2-heat/, from
 #      stokes 52dd1e4) match their SHA-256, dyne's one step equals stokes's output.f64 within 1e-12, and the split run
 #      equals the one-machine run bit for bit with both halo schedules (L-H1, L-H2).
+#  82. Dyne's splits against today's set-ups (issue #475): the example baselines_today prints exactly
+#      crates/dyne-split/examples/baselines_today.txt: a network and a heat field, each with all to a cloud GPU, all on
+#      the robot's GPU, and two structure-aware splits; bytes, delay, energy, GPU share, readings leaving the owner's
+#      domain, and bit-exactness (8 runs bit-exact). Every device figure is a placeholder.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1719,6 +1723,15 @@ if [ "$HT_GOT" = "$(tr -d '\r' < "$HT")" ] && printf '%s\n' "$HT_GOT" | grep -q 
   echo "g2-a2-handoff   PASS (output equals $HT; within 1e-12 of stokes, split bit-exact)"
 else
   printf '%s\n' "$HT_GOT"; echo "g2-a2-handoff   FAIL (want the output in $HT; issue #528)"; fail=1
+fi
+
+echo "== [82] Dyne's splits against today's set-ups: cloud GPU, robot GPU (issue #475) =="
+BT=crates/dyne-split/examples/baselines_today.txt
+BT_GOT=$(cargo run -q --release -p dyne-split --example baselines_today 2>&1 | tr -d '\r' || true)
+if [ "$BT_GOT" = "$(tr -d '\r' < "$BT")" ] && [ "$(printf '%s\n' "$BT_GOT" | grep -c 'bit-exact: yes$')" -eq 8 ]; then
+  echo "baselines       PASS (output equals $BT; 8 runs bit-exact)"
+else
+  printf '%s\n' "$BT_GOT"; echo "baselines       FAIL (want the output in $BT; issue #475)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
