@@ -1,7 +1,9 @@
-# G2: splitting a local learned model with several layers of neighbour exchange (2026-12-25)
+# G2: splitting a local learned model that exchanges only with its neighbours (2026-12-25)
 
 - **Issue:** #528. **Goal:** G2 of #205 (pena-meta `decisions/2026-12-18-dyne-structure-and-placement-goals.md`).
 - **Status:** proposed. The hypotheses are written before any measurement, as the decision requires.
+- **Changed 2026-12-25, before any code:** the model is stokes's A2, relayed by the coordinator. The first draft's
+  K-layer model stays only as extra cases.
 - Written by an AI assistant (Claude Code).
 
 ## Question and dyne's part
@@ -14,70 +16,74 @@ dyne's part is to split the local model and run it on CPUs, bit-exact with the s
 version if it fits. Which model fits better is not a pass condition here, and nothing here claims that a local model
 beats a transformer.
 
-## The model
+## The model: stokes's A2
 
-A local model on a 2D grid of cells, with K layers. Cell features h⁽⁰⁾ are the cell's inputs (for heat: its
-temperature). Each layer computes
+From stokes main 8c8aa6e (`stokes/models.py`, `SwarmA2`; design record `docs/design/2026-12-11-first-comparison.md`,
+row A2), as relayed by the coordinator on 2026-12-25:
 
-  h⁽ˡ⁺¹⁾(x, y) = f_l( h⁽ˡ⁾(x, y), h⁽ˡ⁾(x−1, y), h⁽ˡ⁾(x+1, y), h⁽ˡ⁾(x, y−1), h⁽ˡ⁾(x, y+1) )
+- **One small dense network, the same weights at every grid point.** It runs on that point's 3×3 neighbourhood.
+- **Heat inputs, 10 per point:** the current field's 3×3, row by row (dj = −1..1 outer, di = −1..1 inner), then the
+  source density at the point. Waves have 19: the current 3×3, the previous 3×3, then the source.
+- **Scaling:** each input is divided by a fixed scale_in, and the output is multiplied by scale_out. Both are fitted
+  once and saved with the model.
+- **Layers [10, 39, 39, 1]:** tanh after each hidden layer, a linear output, float64, y = x·W + b with W shaped
+  (in, out). That is 2029 parameters, within the 2048 of mlp-core's device build.
+- **Output:** the change over one reference step, new = current + out × scale_out. Dirichlet faces are then reset.
+- **Edges:**
+  - neighbours are fixed-position inputs (no sum or learned messages);
+  - at the grid's edge, zero-gradient and absorbing faces mirror the adjacent interior value into the halo, and
+    Dirichlet faces put the face value there.
 
-- f_l is a small dense network with weights shared by every cell. Its inputs are concatenated in the fixed order
-  centre, west, east, south, north. The order of operations follows mlp-core's forward pass, with `libm::tanh`.
-- Missing neighbours at the grid's edge read a fixed value: 0, the Dirichlet border.
-- The output is read from h⁽ᴷ⁾.
+dyne evaluates the network in mlp-core's operation order, with `libm::tanh`, so that every point's products run in a
+fixed order. stokes notes that its numpy evaluation can differ in the last bits (up to 9e-16) with BLAS block sizes.
+So **split against single is compared bit for bit inside dyne**. A comparison against stokes's numpy output uses a
+tolerance of 1e-12, and is reported, not a pass condition.
 
-This is a message-passing graph network on the grid graph, with a fixed neighbour order instead of a sum over
-neighbours. With K = 1 and one feature it is G7's stencil (#506). The feature width, K and the inputs are to be
-matched with stokes's graph network through the coordinator; the defaults until then are width 4 and K = 1, 2, 3.
+## What the split needs: a halo of one point, corners included
 
-## Two ways to exchange in a split run
+The 3×3 neighbourhood reads the diagonal neighbours, so a region needs its neighbouring regions' corner cells too.
 
-A region needs, for layer l, its neighbours' h⁽ˡ⁾ at the cells next to its cut.
-
-- **Per layer (P):** before each layer, each region receives one cell-wide border of h⁽ˡ⁾ from each neighbouring
-  region. That makes K exchanges per step, each of width features × border cells.
-- **Wide border once (W):** before the step, each region receives a K-cell-wide border of the inputs h⁽⁰⁾. It then
-  computes the layers on a shrinking area that includes the border cells. That makes one exchange per step, of
-  width K × border cells × input features, plus redundant computation on the border cells.
-
-The two schedules compute the same values in the same order for every cell they own, so both should equal the
-one-machine run bit for bit. They differ in bytes, messages, delay and computation: W trades messages for
-computation.
+- **Direct (D):** each region exchanges with every region it touches, diagonals included. An inner region of a 4×4
+  split then has 8 neighbours, more than the boards' 4 (`dyne_split::board::MAX_LINKS`, node-esp32).
+- **Relayed (R):** two phases per step. First the x-neighbours exchange their edge columns. Then the y-neighbours
+  exchange their edge rows, extended by the cells just received, so the corner values arrive through the edge
+  neighbours. That makes at most 4 neighbours, two messages per pair per step, and the same values.
 
 ## Hypotheses (before measuring)
 
-- **L-H1 (pass condition):** for K = 1, 2, 3 and 1×1, 2×1, 2×2, 4×4 regions, run on that many threads, the split
-  output after one step and after 20 steps (output fed back as input) equals the one-machine output bit for bit,
-  with schedule P and with schedule W.
-- **L-H2 (pass condition):** P and W give the same bits as each other (this follows from L-H1, but it is checked on
-  its own).
-- **L-H3 (reported, with a direction):** per step, W sends fewer messages than P (1 against K per neighbour), and
-  more values when the input width is at least the feature width. W's extra computation on the border cells grows
-  with K² × the cut's length. The counts are reported, and the crossover is given in bytes and messages, using G3's
-  energy per bit once #247 has measured it.
-- **L-H4 (reported):** memory per device (weights, features, borders) for each schedule, against the ESP32 device
+- **L-H1 (pass condition):** with the A2 form (heat, Dirichlet ends, weights from a fixed seed until stokes's
+  trained weights arrive), for 1×1, 2×1, 2×2 and 4×4 regions on that many threads, the split field after 1 and 20
+  steps equals the one-machine field bit for bit, with schedule D and with schedule R.
+- **L-H2 (pass condition):** schedule R never needs more than 4 neighbours per region, and gives the same bits as
+  D.
+- **L-H3 (reported):** values and messages per step, and the most neighbours, for D and R. Expected: R sends the
+  same values, in messages to at most 4 neighbours instead of 8, with one more exchange phase per step.
+- **L-H4 (reported):** memory per device (2029 weights, the region's field and halo) against the ESP32 device
   build's limits. This decides whether the ESP32 version fits.
+- **Extra cases (reported):** the first draft's K-layer variant (K = 2, 3) with schedule R and a K-wide halo, for
+  L-H1's bit-identity only.
+- **Against stokes (reported, once its trained weights and a test field come through the coordinator):** dyne's
+  single run against stokes's numpy output, within 1e-12.
 
 ## Measures
 
 The counted measures of `docs/design/2026-12-18-structure-aware-split-measures.md`:
-- bytes and messages per step;
+- values and messages per step;
 - the most neighbours;
 - memory per device;
-- operations per device;
-- the delay in exchanges per step.
+- operations per device.
 
 All are counted, not measured on hardware.
 
 ## Not in scope
 
-- Training. G7 covers split training; here the weights are fixed, from a seed or from stokes.
-- Accuracy against the heat equation. That is stokes's comparison.
-- Graph networks on irregular graphs. Later, with #472's structure readers.
+- Training (G7 covers split training).
+- Accuracy against the heat equation, which is stokes's comparison.
+- stokes's per-region variant A2v, which is not the model going to dyne.
+- Waves (19 inputs), until heat holds.
 
 ## Alternatives considered
 
-- **A sum over neighbours (permutation-invariant message passing) instead of a fixed order.** Rejected for now: a
-  sum's floating-point grouping must then be fixed per cell, which the fixed order already does. It can be added
-  if stokes's network uses a sum.
-- **Exchanging only once per K steps.** Out of scope: it changes the computation, the slower exchange of #510/#511.
+- **A message-passing network with K layers (the first draft).** Kept only as extra cases: stokes's A2 is a
+  pointwise network on a fixed 3×3 stencil.
+- **Diagonal exchange only (D).** Kept as the reference, because it needs 8 neighbours on the boards.
