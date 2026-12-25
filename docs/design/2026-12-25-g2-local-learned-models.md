@@ -107,8 +107,25 @@ The grid is 34 × 34 points with a Dirichlet border.
 - **L-H4 (reported):** the 2029 weights fit mlp-core's device build (2048 parameters). Each region holds at most
   1024 points, within `split-actor`'s 2048. So the ESP32 version fits in memory; running it is a hardware day.
 
+### With stokes's trained model (2026-12-26; example `g2_a2_handoff`, CI step 81)
+
+The handoff files come from stokes merge commit 52dd1e4 (stokes#76), copied unchanged into
+`crates/dyne-native/tests/data/a2-heat/` by the coordinator: the trained A2 heat model (`.dynm`, 2029 parameters,
+seed 0 of the chosen trial), and test trajectory 0 at step 500 on 128 × 128 points. Their SHA-256 match the
+manifest's.
+
+- **Against stokes: within 1e-12.** dyne's one step (mlp-core's evaluation) differs from stokes's NumPy
+  `output.f64` by at most 6.4e-14; 905 of 16 384 points are bit-identical. The rest differ only by the order of the
+  sums in stokes's matrix products.
+- **Within dyne: bit for bit.** For 2×2, 4×4 and 8×8 regions, with both schedules, after 1 and 20 steps, the split
+  equals the one-machine run (L-H1). The relayed schedule keeps every region within 4 neighbours (8 directly), with
+  224 messages instead of 420 at 8×8 (L-H2).
+- **A reading found by the check:** the manifest's zero-gradient face ("copy the adjacent interior value") means a
+  mirror about the edge point: the halo takes the point one in from the edge (u₋₁ = u₁). Copying the edge point itself
+  gave differences up to 7.1e-2 on the three zero-gradient edges, with the interior exact. The mirror reproduces
+  stokes's output. `dyne_native::a2::Face::ZeroGrad` now mirrors.
+
 **Still to do:**
-- stokes's trained weights and a test field, through the coordinator: dyne's single run against stokes's numpy
-  output, within 1e-12;
 - the K-layer extra cases;
-- waves (19 inputs).
+- waves (19 inputs);
+- the ESP32 run, a hardware day.

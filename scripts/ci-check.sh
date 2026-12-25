@@ -320,6 +320,10 @@
 #      crates/dyne-split/examples/dyne_split_run.txt, every split bit-exact; and scripts/dyne_split_onnx.py runs an
 #      ONNX network built with onnx_check.py's helper through the same path, every split bit-exact (needs numpy and
 #      onnx; required when REQUIRE_ONNX=1, CI).
+#  81. G2 (issue #528) with stokes's trained A2 heat model: the example g2_a2_handoff prints exactly
+#      crates/dyne-native/examples/g2_a2_handoff.txt: the handoff files (crates/dyne-native/tests/data/a2-heat/, from
+#      stokes 52dd1e4) match their SHA-256, dyne's one step equals stokes's output.f64 within 1e-12, and the split run
+#      equals the one-machine run bit for bit with both halo schedules (L-H1, L-H2).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1706,6 +1710,15 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
 else
   echo "split-run-onnx  SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [81] G2: stokes's trained A2 model, against stokes and split (issue #528) =="
+HT=crates/dyne-native/examples/g2_a2_handoff.txt
+HT_GOT=$(cargo run -q --release -p dyne-native --example g2_a2_handoff 2>&1 | tr -d '\r' || true)
+if [ "$HT_GOT" = "$(tr -d '\r' < "$HT")" ] && printf '%s\n' "$HT_GOT" | grep -q 'within 1e-12: yes' && printf '%s\n' "$HT_GOT" | grep -q '^L-H2 .*: held$'; then
+  echo "g2-a2-handoff   PASS (output equals $HT; within 1e-12 of stokes, split bit-exact)"
+else
+  printf '%s\n' "$HT_GOT"; echo "g2-a2-handoff   FAIL (want the output in $HT; issue #528)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

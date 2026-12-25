@@ -94,6 +94,7 @@ dependencies = [
  "dyne-split",
  "dyne-wire",
  "libm",
+ "mlp-core",
  "sha2",
  "vib-core",
  "wasmi",

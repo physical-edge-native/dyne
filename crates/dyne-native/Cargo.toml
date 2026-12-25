@@ -19,6 +19,8 @@ libm = "0.2"
 # Runs Dyne's WebAssembly patch solvers next to the native ones.
 wasmi = "0.47"
 sha2 = "0.10"
+# stokes's trained A2 model, loaded from its .dynm file and evaluated in mlp-core's order (issue #528)
+mlp-core = { path = "../mlp-core" }
 
 [dev-dependencies]
 # Device-side parts of the vibration field (issue #202), driven by the simulated floor in tests/vibration_floor.rs
