@@ -1,0 +1,9 @@
+G1 P4 step 1: the boards' border exchange for the airflow, native (issue #537)
+room 32x16x12 cells, 60 steps; one region: SHA-256 5c8aaeee9bc84a63...; limits: 4 neighbours, 170 values per message
+split | regions | most neighbours, shell -> pushed | values received by a region, most, shell -> pushed | messages/step, all | messages/step, most from one region | largest message | state per region, largest | bit-exact
+2x2x1 | 4 | 3 -> 2 | 5700 -> 1336 | 36 | 9 | 170 | 466944 bytes | yes
+4x2x1 | 8 | 5 -> 3 | 5928 -> 1330 | 60 | 9 | 170 | 233472 bytes | yes
+4x4x1 | 16 | 8 -> 4 | 6384 -> 1261 | 120 | 10 | 170 | 116736 bytes | yes
+8x2x1 | 16 | 5 -> 3 | 5016 -> 1112 | 108 | 8 | 170 | 116736 bytes | yes
+every split bit-exact against one region: yes
+values received count each value once at its final receiver (values passed on to a diagonal neighbour are in the messages); state per region is two copies of 19 f64 per cell, without the received values and the program
