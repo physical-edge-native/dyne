@@ -1,0 +1,13 @@
+Every device figure is a placeholder; the GPU rows are estimates from the cost model (no GPU ran).
+
+network: erg's per-leg policy shape 67-48-48-8, inputs = the robot's sensor readings; boards hold 16 KiB of weights:
+  all to a cloud GPU: 1608 B, 94.608 ms, 1.299e-3 J per inference; 100% of the operations on a GPU; readings leaving the owner's domain: 67; within memory; bit-exact: yes
+  all on the robot's GPU: 1608 B, 4.610 ms, 1.313e-3 J per inference; 100% of the operations on a GPU; readings leaving the owner's domain: none; within memory; bit-exact: yes
+  Dyne, boards only (structure-aware): 7824 B, 10.334 ms, 6.613e-3 J per inference; 0% of the operations on a GPU; readings leaving the owner's domain: none; 1 devices over their memory; bit-exact: yes
+  Dyne, shared with the robot's GPU: 4368 B, 10.153 ms, 3.699e-3 J per inference; 46% of the operations on a GPU; readings leaving the owner's domain: none; within memory; bit-exact: yes
+
+field: heat on a 41x41 grid, five points are the owner's thermometers; 60 steps:
+  all to a cloud GPU: 200 B, 93.040 ms, 1.663e-4 J per step; 100% of the operations on a GPU; readings leaving the owner's domain: 5; within memory; bit-exact: yes
+  all on the robot's GPU: 200 B, 3.041 ms, 1.731e-4 J per step; 100% of the operations on a GPU; readings leaving the owner's domain: none; within memory; bit-exact: yes
+  Dyne, boards only (structure-aware): 1312 B, 3.230 ms, 1.218e-3 J per step; 0% of the operations on a GPU; readings leaving the owner's domain: none; within memory; bit-exact: yes
+  Dyne, shared with the robot's GPU: 2080 B, 3.961 ms, 1.699e-3 J per step; 85% of the operations on a GPU; readings leaving the owner's domain: none; within memory; bit-exact: yes

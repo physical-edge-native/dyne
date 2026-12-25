@@ -320,6 +320,10 @@
 #      crates/dyne-split/examples/dyne_split_run.txt, every split bit-exact; and scripts/dyne_split_onnx.py runs an
 #      ONNX network built with onnx_check.py's helper through the same path, every split bit-exact (needs numpy and
 #      onnx; required when REQUIRE_ONNX=1, CI).
+#  82. Dyne's splits against today's set-ups (issue #475): the example baselines_today prints exactly
+#      crates/dyne-split/examples/baselines_today.txt: a network and a heat field, each with all to a cloud GPU, all on
+#      the robot's GPU, and two structure-aware splits; bytes, delay, energy, GPU share, readings leaving the owner's
+#      domain, and bit-exactness (8 runs bit-exact). Every device figure is a placeholder. (81 is on issue #528's branch.)
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1706,6 +1710,15 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
 else
   echo "split-run-onnx  SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [82] Dyne's splits against today's set-ups: cloud GPU, robot GPU (issue #475) =="
+BT=crates/dyne-split/examples/baselines_today.txt
+BT_GOT=$(cargo run -q --release -p dyne-split --example baselines_today 2>&1 | tr -d '\r' || true)
+if [ "$BT_GOT" = "$(tr -d '\r' < "$BT")" ] && [ "$(printf '%s\n' "$BT_GOT" | grep -c 'bit-exact: yes$')" -eq 8 ]; then
+  echo "baselines       PASS (output equals $BT; 8 runs bit-exact)"
+else
+  printf '%s\n' "$BT_GOT"; echo "baselines       FAIL (want the output in $BT; issue #475)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
