@@ -1,0 +1,38 @@
+[package]
+name = "flow3d-actor"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "WebAssembly actor: one board's region of the room's 3D airflow, speaking Dyne's 2D solver interface, bit-exact with dyne-native's flow3d"
+
+# Design: issue #539 (comment of 2026-12-26): a board gets only the grid, the split and its index and derives its
+# lists itself (flow3d_core::board); one airflow step is several firmware steps, one per message of at most 170
+# values per link, x phase then y phase.
+
+[lib]
+# cdylib = the WebAssembly solver / rlib = native unit tests
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The airflow's arithmetic and a board's step, shared with dyne-native (issue #539)
+flow3d-core = { path = "../flow3d-core" }
+# Wire format v2 and the 2D solver interface constants (abi::field2d)
+dyne-wire = { path = "../dyne-wire" }
+
+[dev-dependencies]
+# Runs the built .wasm in the tests and routes its messages by link id
+wasmi = "0.47"
+# The reference: the PC's airflow on one region
+dyne-native = { path = "../dyne-native" }
+# The board's plan, to compute the firmware steps per phase the way a host would
+flow3d-core = { path = "../flow3d-core" }
+# Decodes the messages to route them by link id
+dyne-wire = { path = "../dyne-wire" }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]

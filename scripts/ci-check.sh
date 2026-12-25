@@ -336,6 +336,11 @@
 #      board runs it (flow3d_core::board: plan derived on the board, collision in place, pushed exchange in phases,
 #      streaming into a second array), split 2x2, 4x2, 4x4, 8x2 and 2x2x2, every split bit-exact against one region;
 #      with the memory of the largest board.
+#  86. G1 P4 step 2b (issue #539): crates/flow3d-actor, one board's region of the airflow as a WebAssembly solver on the
+#      2D solver interface (the plan derived on the board, one airflow step as several firmware steps of at most 170
+#      values per link): its tests run the built .wasm on simulated boards (4x4 and 8x2 of the coarse room 32x16x12,
+#      and a smaller room with shuffled, stale and duplicated messages) and compare with flow3d::run bit for bit; the
+#      device build (8 KiB stack) takes 3 pages of linear memory.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1756,6 +1761,28 @@ if [ "$BS_GOT" = "$(tr -d '\r' < "$BS")" ] && printf '%s\n' "$BS_GOT" | grep -q 
   echo "board-solver    PASS (output equals $BS; every split bit-exact)"
 else
   printf '%s\n' "$BS_GOT"; echo "board-solver    FAIL (want the output in $BS; issue #539)"; fail=1
+fi
+
+echo "== [86] G1 P4 step 2b: the airflow's board solver as .wasm on simulated boards (issue #539) =="
+if (cd crates/flow3d-actor && cargo build --release --quiet --target wasm32-unknown-unknown > ../../target/ci-flow3d-actor.log 2>&1 \
+    && cargo test --release --quiet >> ../../target/ci-flow3d-actor.log 2>&1); then
+  echo "flow3d-actor    PASS (built .wasm on simulated boards: 4x4 and 8x2 of 32x16x12, shuffled/stale/duplicated messages, bit-exact against flow3d::run)"
+else
+  cat target/ci-flow3d-actor.log; echo "flow3d-actor    FAIL (issue #539)"; fail=1
+fi
+if [ -n "$PY" ]; then
+  FA=target/flow3d-actor-small/wasm32-unknown-unknown/release/flow3d_actor.wasm
+  (cd crates/flow3d-actor && RUSTFLAGS="-C link-arg=-zstack-size=8192 -C link-arg=--export=__heap_base" cargo build \
+     --release --quiet --target wasm32-unknown-unknown --target-dir ../../target/flow3d-actor-small) > /dev/null 2>&1 || true
+  fa_pages=$("$PY" scripts/wasm_memory_pages.py "$FA" 2>/dev/null || echo "?")
+  fa_used=$("$PY" scripts/wasm_memory_pages.py --used "$FA" 2>/dev/null || echo "?")
+  if [ "$fa_pages" = "3" ]; then
+    echo "flow3d-actor-mem PASS (device build with an 8 KiB stack: 3 pages, $fa_used bytes used)"
+  else
+    echo "flow3d-actor-mem FAIL (pages: $fa_pages, want 3; issue #539)"; fail=1
+  fi
+else
+  echo "flow3d-actor-mem SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
