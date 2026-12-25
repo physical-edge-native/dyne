@@ -1,0 +1,12 @@
+G2 (#528): stokes's A2 heat model [10, 39, 39, 1] (2029 parameters, fixed-seed weights), 34x34 points with a Dirichlet border
+  1x1 regions: direct 0 values, 0 messages, at most 0 neighbours; relayed 0 values, 0 messages, at most 0 neighbours; equal to one machine after 1 and 20 steps: direct yes, relayed yes
+    memory per device: 2029 weights (16232 B) and at most 1024 points held (field and source, 16384 B): 32616 B; within the device build's 2048 parameters and 2048 points: yes
+  2x1 regions: direct 64 values, 2 messages, at most 1 neighbours; relayed 64 values, 2 messages, at most 1 neighbours; equal to one machine after 1 and 20 steps: direct yes, relayed yes
+    memory per device: 2029 weights (16232 B) and at most 544 points held (field and source, 8704 B): 24936 B; within the device build's 2048 parameters and 2048 points: yes
+  2x2 regions: direct 132 values, 12 messages, at most 3 neighbours; relayed 132 values, 8 messages, at most 2 neighbours; equal to one machine after 1 and 20 steps: direct yes, relayed yes
+    memory per device: 2029 weights (16232 B) and at most 289 points held (field and source, 4624 B): 20856 B; within the device build's 2048 parameters and 2048 points: yes
+  4x4 regions: direct 420 values, 84 messages, at most 8 neighbours; relayed 420 values, 48 messages, at most 4 neighbours; equal to one machine after 1 and 20 steps: direct yes, relayed yes
+    memory per device: 2029 weights (16232 B) and at most 100 points held (field and source, 1600 B): 17832 B; within the device build's 2048 parameters and 2048 points: yes
+one-machine field after 20 steps: sum 3.573644e1 (reported; the weights are not trained)
+L-H1 split equals one machine bit for bit, both schedules, 1 and 20 steps: held
+L-H2 the relayed schedule needs at most 4 neighbours and equals the direct one: held
