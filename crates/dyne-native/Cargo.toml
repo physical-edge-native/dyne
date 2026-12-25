@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 dyne-core = { path = "../dyne-core" }
 dyne-wire = { path = "../dyne-wire" }
+# The airflow's collision arithmetic and room, shared with the boards' solver (issue #539).
+flow3d-core = { path = "../flow3d-core" }
 # The splitting rule and the description of a split (issue #350).
 dyne-split = { path = "../dyne-split", default-features = false }
 # Writes the final field as a VTK ImageData file (`--vti`).
