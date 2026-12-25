@@ -87,3 +87,28 @@ All are counted, not measured on hardware.
 - **A message-passing network with K layers (the first draft).** Kept only as extra cases: stokes's A2 is a
   pointwise network on a fixed 3×3 stencil.
 - **Diagonal exchange only (D).** Kept as the reference, because it needs 8 neighbours on the boards.
+
+## Results (2026-12-25, fixed-seed weights; `dyne_native::a2`, example `g2_a2_split`, CI step 79)
+
+The grid is 34 × 34 points with a Dirichlet border.
+
+| regions | direct: values / messages / most neighbours | relayed: values / messages / most neighbours | memory per device |
+|---|---|---|---|
+| 1×1 | 0 / 0 / 0 | 0 / 0 / 0 | 32 616 B |
+| 2×1 | 64 / 2 / 1 | 64 / 2 / 1 | 24 936 B |
+| 2×2 | 132 / 12 / 3 | 132 / 8 / 2 | 20 856 B |
+| 4×4 | 420 / 84 / 8 | 420 / 48 / 4 | 17 832 B |
+
+- **L-H1 held:** split equals one machine bit for bit after 1 and 20 steps, with both schedules and every split.
+  Each region ran on its own thread.
+- **L-H2 held:** the relayed schedule needs at most 4 neighbours, and gives the same bits as the direct one.
+- **L-H3 (reported):** relaying sends the same values in fewer messages: 48 against 84 for 4 × 4. The cost is a
+  second exchange phase per step, so one more message delay.
+- **L-H4 (reported):** the 2029 weights fit mlp-core's device build (2048 parameters). Each region holds at most
+  1024 points, within `split-actor`'s 2048. So the ESP32 version fits in memory; running it is a hardware day.
+
+**Still to do:**
+- stokes's trained weights and a test field, through the coordinator: dyne's single run against stokes's numpy
+  output, within 1e-12;
+- the K-layer extra cases;
+- waves (19 inputs).

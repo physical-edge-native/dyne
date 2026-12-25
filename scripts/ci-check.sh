@@ -311,6 +311,10 @@
 #      theory/guarantee/measured_interface.py reproduces the checker's r* with c = 1 (FIT-H0) and moves every r*
 #      toward the measured limit with the measured c (FIT-H1); the residuals and the best single c are printed.
 #      Needs numpy (required when REQUIRE_NUMPY=1, CI). About two minutes.
+#  79. G2 (issue #528): stokes's A2 heat model split into regions that exchange only with their neighbours; the
+#      example g2_a2_split prints exactly crates/dyne-native/examples/g2_a2_split.txt: split equals one machine bit for
+#      bit with the direct and the relayed halo schedules (L-H1), the relayed one within 4 neighbours (L-H2), the
+#      traffic and the memory per device (L-H3, L-H4). Fixed-seed weights until stokes's trained model arrives.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1663,6 +1667,15 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "measured-iface  FAIL (numpy is required here)"; fail=1
 else
   echo "measured-iface  SKIP (numpy not installed)"
+fi
+
+echo "== [79] G2: stokes's A2 model split with neighbour exchange only (issue #528) =="
+A2T=crates/dyne-native/examples/g2_a2_split.txt
+A2_GOT=$(cargo run -q --release -p dyne-native --example g2_a2_split 2>&1 | tr -d '\r' || true)
+if [ "$A2_GOT" = "$(tr -d '\r' < "$A2T")" ] && printf '%s\n' "$A2_GOT" | grep -q '^L-H2 .*: held$'; then
+  echo "g2-a2-split     PASS (output equals $A2T; both schedules bit-exact, relayed within 4 neighbours)"
+else
+  printf '%s\n' "$A2_GOT"; echo "g2-a2-split     FAIL (want the output in $A2T; issue #528)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
