@@ -37,6 +37,18 @@ const CFG_INLET_SPEED: u32 = 7;
 const CFG_SUBSTEPS_X: u32 = 8;
 const CFG_SUBSTEPS_Y: u32 = 9;
 const CFG_LINK: u32 = 10;
+// Exact values (dyne_wire::abi::split, as split-actor; issue #549): [CFG_BITS_HI, hi] then [CFG_EXACT + key, lo].
+const CFG_BITS_HI: u32 = 1999;
+const CFG_EXACT: u32 = 4096;
+
+/// The pairs that give `key` the exact bits of `x` (issue #549): the firmware's decimal parsing cannot change them.
+fn exact(key: u32, x: f64) -> [(u32, f64); 2] {
+    let b = x.to_bits();
+    [
+        (CFG_BITS_HI, (b >> 32) as f64),
+        (CFG_EXACT + key, (b & 0xFFFF_FFFF) as f64),
+    ]
+}
 
 /// The firmware steps per phase: the most pieces of at most 170 values any link of the split needs.
 fn substeps(room: &Room) -> [usize; 2] {
@@ -53,8 +65,16 @@ fn substeps(room: &Room) -> [usize; 2] {
 }
 
 /// The boards' configurations for the airflow split `parts`, with each board's expected CRC-32 after `steps`
-/// airflow steps (from `single`, the whole grid after `steps` steps on one region).
-fn configs(room: &Room, k: [usize; 2], single: &[f64], fw_steps: u64) -> Vec<BoardConfig> {
+/// airflow steps (from `single`, the whole grid after `steps` steps on one region). `peers[j]` is board `j`'s
+/// name in the firmware's configuration (placeholders `board-<j>` when not given). `tau` and the speed are given as
+/// exact bits.
+fn configs(
+    room: &Room,
+    k: [usize; 2],
+    single: &[f64],
+    fw_steps: u64,
+    peers: &[String],
+) -> Vec<BoardConfig> {
     let m = room.regions();
     // one link id per pair of neighbours, numbered in pair order
     let mut ids = std::collections::BTreeMap::new();
@@ -77,11 +97,11 @@ fn configs(room: &Room, k: [usize; 2], single: &[f64], fw_steps: u64) -> Vec<Boa
                 (CFG_PX, room.parts[0] as f64),
                 (CFG_PY, room.parts[1] as f64),
                 (CFG_INDEX, j as f64),
-                (CFG_TAU, TAU),
-                (CFG_INLET_SPEED, SPEED),
                 (CFG_SUBSTEPS_X, k[0] as f64),
                 (CFG_SUBSTEPS_Y, k[1] as f64),
             ];
+            cfg.extend(exact(CFG_TAU, TAU));
+            cfg.extend(exact(CFG_INLET_SPEED, SPEED));
             // the links in face order (directions x-, x+, y-, y+ that have a neighbour), each direction's link id
             let mut links = Vec::new();
             for l in 0..4 {
@@ -99,8 +119,8 @@ fn configs(room: &Room, k: [usize; 2], single: &[f64], fw_steps: u64) -> Vec<Boa
                 })
                 .collect();
             let cfg_json: Vec<String> = cfg.iter().map(|(key, v)| format!("[{key},{v}]")).collect();
-            // peers are placeholders: the real boards' addresses come from the hardware day's setup
-            let ifaces: Vec<String> = links.iter().map(|(id, nb)| format!("{{\"id\":{id},\"peer\":\"board-{nb}\"}}")).collect();
+            let ifaces: Vec<String> =
+                links.iter().map(|(id, nb)| format!("{{\"id\":{id},\"peer\":\"{}\"}}", peers[*nb])).collect();
             let json = format!(
                 "{{\"gen\":1,\"cluster\":{{\"steps\":{fw_steps},\"alpha\":1.0,\"dt\":1.0,\"step_period_ms\":0}},\
                  \"node\":{{\"idx\":{j}}},\
@@ -121,16 +141,88 @@ fn configs(room: &Room, k: [usize; 2], single: &[f64], fw_steps: u64) -> Vec<Boa
         .collect()
 }
 
+/// `--write DIR [--peers FILE] [--split 4x4|8x2]` (issue #549): write each board's configuration JSON
+/// (`board-<j>.json`) and `expected.txt` (board, peer, expected CRC-32) for the hardware day, and stop.
+fn write_configs(args: &[String], problem: &Flow3dProblem, single: &[f64]) {
+    let opt = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let dir = std::path::PathBuf::from(opt("--write").expect("--write DIR"));
+    let parts = match opt("--split").as_deref() {
+        None | Some("4x4") => [4, 4],
+        Some("8x2") => [8, 2],
+        Some(other) => panic!("--split {other}: want 4x4 or 8x2"),
+    };
+    let room = Room {
+        n: N,
+        parts: [parts[0], parts[1], 1],
+        tau: TAU,
+        inlet: problem.inlet_velocity,
+        force: [0.0; 3],
+    };
+    let m = room.regions();
+    let peers: Vec<String> = match opt("--peers") {
+        Some(f) => std::fs::read_to_string(&f)
+            .expect("the peers file")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+        None => (0..m).map(|j| format!("board-{j}")).collect(),
+    };
+    assert_eq!(
+        peers.len(),
+        m,
+        "the peers file must give one name per board, in board order"
+    );
+    let k = substeps(&room);
+    let fw_steps = STEPS * (k[0] + k[1]) as u64;
+    let cfgs = configs(&room, k, single, fw_steps, &peers);
+    std::fs::create_dir_all(&dir).expect("the output directory");
+    let mut expected = String::from("# board, peer, expected CRC-32 after the run (issue #549)\n");
+    for c in &cfgs {
+        assert!(
+            c.json.len() <= MAX_CONFIG_BYTES,
+            "board {}: {} bytes",
+            c.idx,
+            c.json.len()
+        );
+        std::fs::write(dir.join(format!("board-{}.json", c.idx)), &c.json)
+            .expect("write a configuration");
+        expected.push_str(&format!(
+            "{} {} {:08x}\n",
+            c.idx, peers[c.idx], c.expected_crc32
+        ));
+    }
+    std::fs::write(dir.join("expected.txt"), expected).expect("write expected.txt");
+    let largest = cfgs.iter().map(|c| c.json.len()).max().unwrap_or(0);
+    println!(
+        "wrote {} configurations ({}x{}, {fw_steps} firmware steps, largest {largest} bytes) and expected.txt to {}",
+        cfgs.len(),
+        parts[0],
+        parts[1],
+        dir.display()
+    );
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../flow3d-actor/target/wasm32-unknown-unknown/release/flow3d_actor.wasm"
     );
-    let wasm =
-        std::fs::read(path).expect("build crates/flow3d-actor for wasm32 first (CI step 86)");
     let problem = Flow3dProblem::room(N, TAU, SPEED);
     let single = flow3d::run(&problem, &regions(N, [1, 1, 1]), STEPS, &|_| vec![0]);
-    println!("G1 P4 step 3: the airflow on simulated boards running flow3d-actor.wasm, with and without loss (issue #543)");
+    if args.iter().any(|a| a == "--write") {
+        return write_configs(&args, &problem, &single);
+    }
+    let wasm =
+        std::fs::read(path).expect("build crates/flow3d-actor for wasm32 first (CI step 86)");
+    println!("G1 P4 step 3: the airflow on simulated boards running flow3d-actor.wasm, with and without loss (issue #543); tau and the speed as exact bits (issue #549)");
     println!(
         "room {}x{}x{} cells, {STEPS} airflow steps; network: latency 2 ms, jitter 0.5 ms, lost attempts sent again (placeholders)",
         N[0], N[1], N[2]
@@ -149,7 +241,8 @@ fn main() {
         };
         let k = substeps(&room);
         let fw_steps = STEPS * (k[0] + k[1]) as u64;
-        let cfgs = configs(&room, k, &single, fw_steps);
+        let peers: Vec<String> = (0..room.regions()).map(|j| format!("board-{j}")).collect();
+        let cfgs = configs(&room, k, &single, fw_steps, &peers);
         let largest = cfgs.iter().map(|c| c.json.len()).max().unwrap_or(0);
         assert!(
             largest <= MAX_CONFIG_BYTES,

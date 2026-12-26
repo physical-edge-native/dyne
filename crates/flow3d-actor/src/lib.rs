@@ -10,6 +10,10 @@
 //! same on every board). The board derives everything else, including its send and receive lists, from these
 //! (`flow3d_core::board::build`); the lists are too long for a configuration message.
 //!
+//! Any of these values can be given exactly as the two 32-bit halves of its `f64` bits: [`CFG_BITS_HI`] with the high
+//! half, then [`CFG_EXACT`] `+ key` with the low half (as in `split-actor`; issue #549). So the firmware's decimal
+//! parsing cannot change `tau` or the speed.
+//!
 //! Each neighbouring board is one face, set with `dyne_set_face(face, BC_INTERFACE, link id)`. With the keys
 //! [`CFG_LINK`] `+ d` the solver finds each direction's face by its link id, so the faces can come in any order;
 //! without them face 0 (west) is the lower neighbour along x, 1 (east) the upper one, 2 (south) the lower neighbour
@@ -35,6 +39,7 @@
 
 use dyne_wire as wire;
 use dyne_wire::abi::field2d::*;
+pub use dyne_wire::abi::split::{CFG_BITS_HI, CFG_EXACT};
 use flow3d_core::board::{self, Room, Spans, CARRY};
 use flow3d_core::Q;
 
@@ -88,6 +93,8 @@ pub struct State {
     cfg: [f64; 14],
     /// Which configuration keys were set (bit per key).
     cfg_set: u32,
+    /// The high 32 bits of the next exact value ([`CFG_BITS_HI`]).
+    bits_hi: u64,
     room: Room,
     index: usize,
     cells: usize,
@@ -116,6 +123,7 @@ pub struct State {
 static mut STATE: State = State {
     cfg: [0.0; 14],
     cfg_set: 0,
+    bits_hi: 0,
     room: Room {
         n: [0; 3],
         parts: [0; 3],
@@ -430,6 +438,16 @@ impl State {
 #[no_mangle]
 pub extern "C" fn dyne_cfg(key: u32, value: f64) {
     let s = state();
+    // exact values (issue #549), as in split-actor: [CFG_BITS_HI, hi] then [CFG_EXACT + k, lo] set key k to
+    // f64::from_bits(hi << 32 | lo), so the firmware's decimal parsing cannot change a parameter's bits
+    if key == CFG_BITS_HI {
+        s.bits_hi = value as u64 & 0xFFFF_FFFF;
+        return;
+    }
+    if (CFG_EXACT..CFG_EXACT + s.cfg.len() as u32).contains(&key) {
+        let bits = (s.bits_hi << 32) | (value as u64 & 0xFFFF_FFFF);
+        return dyne_cfg(key - CFG_EXACT, f64::from_bits(bits));
+    }
     if (key as usize) < s.cfg.len() {
         s.cfg[key as usize] = value;
         s.cfg_set |= 1 << key;
