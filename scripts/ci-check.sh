@@ -322,7 +322,8 @@
 #      onnx; required when REQUIRE_ONNX=1, CI).
 #  81. G2 (issue #528) with stokes's trained A2 heat model: the example g2_a2_handoff prints exactly
 #      crates/dyne-native/examples/g2_a2_handoff.txt: the handoff files (crates/dyne-native/tests/data/a2-heat/, from
-#      stokes 52dd1e4) match their SHA-256, dyne's one step equals stokes's output.f64 within 1e-12, and the split run
+#      stokes 80b5c0f, the corrected handoff with the fitted scales, #545) match their SHA-256, dyne's one step equals
+#      stokes's output.f64 within 1e-12, and the split run
 #      equals the one-machine run bit for bit with both halo schedules (L-H1, L-H2).
 #  82. Dyne's splits against today's set-ups (issue #475): the example baselines_today prints exactly
 #      crates/dyne-split/examples/baselines_today.txt: a network and a heat field, each with all to a cloud GPU, all on

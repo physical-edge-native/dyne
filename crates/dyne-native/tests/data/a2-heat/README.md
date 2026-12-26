@@ -16,6 +16,14 @@ Written by `scripts/handoff_dyne.py` (stokes issue #73) from the full A2 heat ru
 - **Check**: `stokes.handoff.read_and_step` rebuilds the model from these files alone and reproduces `output.f64` bit
   for bit (`tests/test_handoff.py`).
 
+**Rewritten with the fitted scales (stokes issue #88).** The files first committed in 52dd1e4 (#76) carried unit input
+and output scales: the saved model had lost the fitted scales of the run (stokes issue #82, fixed in #83), so
+`a2-heat.dynm.json` held ones and `output.f64` was a step of the network with those scales, a change of the field up
+to about 0.97 where the true change is below 0.001. The weights were right. The files here were written again from the
+same seed-0 network with the run's fitted scales: `a2-heat.dynm`, `input.f64` and `source.f64` are byte-identical to
+those of 52dd1e4; `a2-heat.dynm.json`, `output.f64` and `manifest.json` changed. A check of a split run made with the
+earlier files checks the pipeline (the network, the halo, the split), not the trained model.
+
 These files are an interface for Dyne's check, not a result of the comparison. The comparison's results are reported
 separately.
 
