@@ -358,6 +358,11 @@
 #      crates/dyne-native/examples/g2_a2_klayers.txt: stokes's trained A2 on the handoff field (128x128), 2x2, 4x4 and
 #      8x8 regions, K = 1, 2, 3 (a K-wide halo exchanged once every K steps), the split equal to one machine bit for
 #      bit after 1, 20 and 21 steps, with the exchanges, values, messages, neighbours and extra points reported.
+#  89. G4 (issue #555): the learned step's measured linearisation (crates/dyne-core/examples/learned_jacobian.rs, its
+#      table pinned in theory/guarantee/learned_jacobian.txt; one line is recomputed here and must equal the pin) in
+#      theory/guarantee/measured_jacobian.py: the assembly with the idealised block gives the checker's r* (MJ-H0
+#      held), and the fresh-start linearisation does not predict the simulator's limits (MJ-H1 refuted: it is
+#      unstable at every r measured). The result is pinned: a change that flips either fails here.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1857,6 +1862,28 @@ if [ "$KL_GOT" = "$(tr -d '\r' < "$KL")" ] && printf '%s\n' "$KL_GOT" | grep -q 
   echo "a2-klayers      PASS (output equals $KL; K = 1, 2, 3 with 2x2, 4x4, 8x8 regions, bit-exact after 1, 20, 21 steps)"
 else
   printf '%s\n' "$KL_GOT"; echo "a2-klayers      FAIL (want the output in $KL; issue #553)"; fail=1
+fi
+
+echo "== [89] G4: the learned step's measured linearisation against the limits (issue #555) =="
+LJW=crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm
+LJ_ONE=$(cargo run -q --release -p dyne-core --example learned_jacobian -- "$LJW" --only left 0 31 0.55 2>&1 | tr -d '\r' || true)
+if [ -n "$LJ_ONE" ] && [ "$LJ_ONE" = "$(grep '^jac left 0 31 0.55 ' theory/guarantee/learned_jacobian.txt | tr -d '\r')" ]; then
+  echo "learned-jac     PASS (the recomputed line equals theory/guarantee/learned_jacobian.txt)"
+else
+  printf '%s\n' "$LJ_ONE" | cut -c1-200; echo "learned-jac     FAIL (want the pinned line of theory/guarantee/learned_jacobian.txt; issue #555)"; fail=1
+fi
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  MJ_GOT=$("$PY" theory/guarantee/measured_jacobian.py 2>&1 | tr -d '\r' || true)
+  printf '%s\n' "$MJ_GOT" | grep -E '^MJ-H' || true
+  if printf '%s\n' "$MJ_GOT" | grep -q '^MJ-H0 .*: held$' && printf '%s\n' "$MJ_GOT" | grep -q '^MJ-H1 .*: refuted$'; then
+    echo "measured-jac    PASS (MJ-H0 held; MJ-H1 refuted, as recorded in docs/2026-12-24-g4-mixed-limit-sim.md)"
+  else
+    printf '%s\n' "$MJ_GOT"; echo "measured-jac    FAIL (want MJ-H0 held and MJ-H1 refuted; issue #555)"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "measured-jac    FAIL (numpy is required here)"; fail=1
+else
+  echo "measured-jac    SKIP (numpy not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
