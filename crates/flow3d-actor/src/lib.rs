@@ -10,8 +10,10 @@
 //! same on every board). The board derives everything else, including its send and receive lists, from these
 //! (`flow3d_core::board::build`); the lists are too long for a configuration message.
 //!
-//! Each neighbouring board is one face, set with `dyne_set_face(face, BC_INTERFACE, link id)`: face 0 (west) is the
-//! lower neighbour along x, 1 (east) the upper one, 2 (south) the lower neighbour along y, 3 (north) the upper one.
+//! Each neighbouring board is one face, set with `dyne_set_face(face, BC_INTERFACE, link id)`. With the keys
+//! [`CFG_LINK`] `+ d` the solver finds each direction's face by its link id, so the faces can come in any order;
+//! without them face 0 (west) is the lower neighbour along x, 1 (east) the upper one, 2 (south) the lower neighbour
+//! along y, 3 (north) the upper one.
 //!
 //! # Steps
 //!
@@ -56,6 +58,11 @@ pub const CFG_INLET_SPEED: u32 = 7;
 pub const CFG_SUBSTEPS_X: u32 = 8;
 /// Configuration key: firmware steps of the y phase per airflow step.
 pub const CFG_SUBSTEPS_Y: u32 = 9;
+/// Configuration key: the link id of the lower neighbour along x; `+ 1` the upper one along x, `+ 2` and `+ 3` the
+/// lower and upper ones along y (issue #543). Optional: the firmware and `dyne_split::boards_sim` number faces in the
+/// order of a board's links, so these tell the solver which face is which direction. Without them, face `l` is
+/// direction `l` (0 = west, 1 = east, 2 = south, 3 = north).
+pub const CFG_LINK: u32 = 10;
 
 /// `dyne_init2d` result: the region has more cells than [`CELLS_MAX`] or a list does not fit.
 pub const INIT_TOO_LARGE: i32 = -1;
@@ -78,7 +85,7 @@ const F_LEN: usize = CELLS_MAX * Q;
 const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
 
 pub struct State {
-    cfg: [f64; 10],
+    cfg: [f64; 14],
     /// Which configuration keys were set (bit per key).
     cfg_set: u32,
     room: Room,
@@ -87,6 +94,8 @@ pub struct State {
     substeps: [usize; 2],
     kind: [u32; 4],
     param: [u64; 4],
+    /// The face of each direction (x−, x+, y−, y+) that has a neighbour, or 4 for none.
+    dir_face: [usize; 4],
     got: [bool; 4],
     ready: bool,
     collided: bool,
@@ -105,21 +114,33 @@ pub struct State {
 
 // All zero, so the state takes no space in the .wasm file (no data segment).
 static mut STATE: State = State {
-    cfg: [0.0; 10],
+    cfg: [0.0; 14],
     cfg_set: 0,
-    room: Room { n: [0; 3], parts: [0; 3], tau: 0.0, inlet: [0.0; 3], force: [0.0; 3] },
+    room: Room {
+        n: [0; 3],
+        parts: [0; 3],
+        tau: 0.0,
+        inlet: [0.0; 3],
+        force: [0.0; 3],
+    },
     index: 0,
     cells: 0,
     substeps: [0; 2],
     kind: [BC_DIRICHLET; 4],
     param: [0; 4],
+    dir_face: [0; 4],
     got: [false; 4],
     ready: false,
     collided: false,
     cur: 0,
     fw_step: 0,
     rejected: 0,
-    spans: Spans { send: [(0, 0); board::LINKS], recv: [(0, 0); board::LINKS], needs: 0, carry: 0 },
+    spans: Spans {
+        send: [(0, 0); board::LINKS],
+        recv: [(0, 0); board::LINKS],
+        needs: 0,
+        carry: 0,
+    },
     f: [[0.0; F_LEN]; 2],
     send: [0; LIST_MAX],
     recv: [0; LIST_MAX],
@@ -168,7 +189,7 @@ impl State {
 
     fn init(&mut self) -> i32 {
         self.ready = false;
-        if self.cfg_set != (1 << 10) - 1 {
+        if self.cfg_set & ((1 << 10) - 1) != (1 << 10) - 1 {
             return INIT_BAD_ROOM;
         }
         let c = self.cfg;
@@ -185,28 +206,61 @@ impl State {
             return INIT_BAD_ROOM;
         };
         let (tau, speed) = (c[CFG_TAU as usize], c[CFG_INLET_SPEED as usize]);
-        if nx < 2 || ny < 2 || nz < 2 || px == 0 || py == 0 || px > nx || py > ny || j >= px * py || !tau.is_finite() {
+        if nx < 2
+            || ny < 2
+            || nz < 2
+            || px == 0
+            || py == 0
+            || px > nx
+            || py > ny
+            || j >= px * py
+            || !tau.is_finite()
+        {
             return INIT_BAD_ROOM;
         }
         if !speed.is_finite() || kx + ky == 0 {
             return INIT_BAD_ROOM;
         }
-        self.room = Room { n: [nx, ny, nz], parts: [px, py, 1], tau, inlet: [0.0, 0.0, -speed], force: [0.0; 3] };
+        self.room = Room {
+            n: [nx, ny, nz],
+            parts: [px, py, 1],
+            tau,
+            inlet: [0.0, 0.0, -speed],
+            force: [0.0; 3],
+        };
         self.index = j;
         self.substeps = [kx, ky];
         self.cells = self.room.block(j).len();
         if self.cells > CELLS_MAX {
             return INIT_TOO_LARGE;
         }
-        match board::build(&self.room, j, &mut self.send, &mut self.recv, &mut self.carry_t) {
+        match board::build(
+            &self.room,
+            j,
+            &mut self.send,
+            &mut self.recv,
+            &mut self.carry_t,
+        ) {
             Ok(sp) if sp.needs <= LIST_MAX && sp.carry <= CARRY_MAX => self.spans = sp,
             _ => return INIT_TOO_LARGE,
         }
         for l in 0..4 {
             let n = self.spans.send[l].1.max(self.spans.recv[l].1);
-            let has = self.room.neighbour(j, l).is_some();
-            if has && self.kind[l] != BC_INTERFACE {
-                return INIT_BAD_LINKS;
+            self.dir_face[l] = 4;
+            if self.room.neighbour(j, l).is_none() {
+                continue;
+            }
+            let face = if self.cfg_set & (1 << (CFG_LINK as usize + l)) != 0 {
+                let Some(id) = int(self.cfg[CFG_LINK as usize + l]) else {
+                    return INIT_BAD_LINKS;
+                };
+                (0..4).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] == id as u64)
+            } else {
+                (self.kind[l] == BC_INTERFACE).then_some(l)
+            };
+            match face {
+                Some(f) => self.dir_face[l] = f,
+                None => return INIT_BAD_LINKS,
             }
             if n.div_ceil(LINK_MAX) > self.substeps[l / 2] {
                 return INIT_BAD_LINKS;
@@ -234,22 +288,30 @@ impl State {
         let mut used = 0usize;
         let mut band = [0u8; 8 * LINK_MAX];
         for l in 0..4 {
-            if self.kind[l] != BC_INTERFACE {
+            if self.dir_face[l] == 4 {
                 continue;
             }
             let (s, n) = self.piece(self.spans.send[l], l);
             for (k, &e) in self.send[s..s + n].iter().enumerate() {
-                let v = if e & CARRY != 0 { self.carry[(e & !CARRY) as usize] } else { self.f[self.cur][e as usize] };
+                let v = if e & CARRY != 0 {
+                    self.carry[(e & !CARRY) as usize]
+                } else {
+                    self.f[self.cur][e as usize]
+                };
                 band[8 * k..8 * k + 8].copy_from_slice(&v.to_bits().to_le_bytes());
             }
             let hdr = wire::Header {
                 kind: wire::KIND_IFACE_BAND,
                 quantity: wire::QTY_FLOW,
-                src: self.param[l] as u32,
+                src: self.param[self.dir_face[l]] as u32,
                 step: self.fw_step,
                 t_us: 0,
             };
-            let payload = wire::Payload::IfaceBand { data: &band[..8 * n], count: n as u32, per_point: 1 };
+            let payload = wire::Payload::IfaceBand {
+                data: &band[..8 * n],
+                count: n as u32,
+                per_point: 1,
+            };
             let mut w = wire::MailboxWriter::new(&mut self.scratch[used..cap]);
             let _ = w.push(&hdr, &payload);
             used += w.used();
@@ -280,9 +342,20 @@ impl State {
             let (a, b) = (pos + 4, pos + 4 + mlen);
             pos = b;
             let (hdr, data, count, per_point) = match wire::decode(&self.scratch[a..b]) {
-                Ok((h, wire::Payload::IfaceBand { data, count, per_point }, used)) if used == mlen => {
-                    (h, data.as_ptr() as usize - self.scratch.as_ptr() as usize, count as usize, per_point as usize)
-                }
+                Ok((
+                    h,
+                    wire::Payload::IfaceBand {
+                        data,
+                        count,
+                        per_point,
+                    },
+                    used,
+                )) if used == mlen => (
+                    h,
+                    data.as_ptr() as usize - self.scratch.as_ptr() as usize,
+                    count as usize,
+                    per_point as usize,
+                ),
                 Ok(_) => {
                     self.rejected += 1;
                     result = INBOX_REJECTED;
@@ -290,7 +363,8 @@ impl State {
                 }
                 Err(_) => return INBOX_MALFORMED,
             };
-            let face = (0..4).find(|&l| self.kind[l] == BC_INTERFACE && self.param[l] as u32 == hdr.src);
+            let face = (0..4)
+                .find(|&l| self.dir_face[l] < 4 && self.param[self.dir_face[l]] as u32 == hdr.src);
             let Some(l) = face else {
                 self.rejected += 1;
                 result = INBOX_REJECTED;
@@ -320,13 +394,23 @@ impl State {
         if !self.ready {
             return STEP_MISSING_GHOST;
         }
-        let missing = (0..4).any(|l| self.kind[l] == BC_INTERFACE && !self.got[l]);
+        let missing = (0..4).any(|l| self.dir_face[l] < 4 && !self.got[l]);
         let k = (self.substeps[0] + self.substeps[1]) as u64;
         if self.fw_step % k == k - 1 {
             let n_f = self.cells * Q;
             let (a, b) = self.f.split_at_mut(1);
-            let (post, out) = if self.cur == 0 { (&a[0], &mut b[0]) } else { (&b[0], &mut a[0]) };
-            board::stream(&self.room, self.index, &post[..n_f], &self.recv_v[..self.spans.needs], &mut out[..n_f]);
+            let (post, out) = if self.cur == 0 {
+                (&a[0], &mut b[0])
+            } else {
+                (&b[0], &mut a[0])
+            };
+            board::stream(
+                &self.room,
+                self.index,
+                &post[..n_f],
+                &self.recv_v[..self.spans.needs],
+                &mut out[..n_f],
+            );
             self.cur ^= 1;
             self.collided = false;
         }
@@ -367,7 +451,15 @@ pub extern "C" fn dyne_set_face(face: u32, kind: u32, param: u64) {
 /// Derives the plan and sets the initial populations. The block arguments of the 2D interface are not used.
 /// 0 = ready, or [`INIT_TOO_LARGE`], [`INIT_BAD_ROOM`], [`INIT_BAD_LINKS`].
 #[no_mangle]
-pub extern "C" fn dyne_init2d(_nx: u32, _ny: u32, _ix0: u32, _iy0: u32, _h: f64, _alpha: f64, _dt: f64) -> i32 {
+pub extern "C" fn dyne_init2d(
+    _nx: u32,
+    _ny: u32,
+    _ix0: u32,
+    _iy0: u32,
+    _h: f64,
+    _alpha: f64,
+    _dt: f64,
+) -> i32 {
     state().init()
 }
 
@@ -381,7 +473,7 @@ pub extern "C" fn dyne_msg_cap() -> u32 {
     SCRATCH_CAP as u32
 }
 
-/// One `KIND_IFACE_BAND` message per face with this firmware step's piece of its send list.
+/// One `KIND_IFACE_BAND` message per neighbouring board with this firmware step's piece of its send list.
 #[no_mangle]
 pub extern "C" fn dyne_outbox_read(ptr: u32, cap: u32) -> u32 {
     let s = state();

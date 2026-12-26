@@ -25,5 +25,7 @@ sha2 = "0.10"
 mlp-core = { path = "../mlp-core" }
 
 [dev-dependencies]
+# The simulated boards (boards_sim) and the boards' configurations for the airflow on boards (example g1_boards_loss, issue #543)
+dyne-split = { path = "../dyne-split" }
 # Device-side parts of the vibration field (issue #202), driven by the simulated floor in tests/vibration_floor.rs
 vib-core = { path = "../vib-core" }

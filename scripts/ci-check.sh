@@ -345,6 +345,10 @@
 #      values per link): its tests run the built .wasm on simulated boards (4x4 and 8x2 of the coarse room 32x16x12,
 #      and a smaller room with shuffled, stale and duplicated messages) and compare with flow3d::run bit for bit; the
 #      device build (8 KiB stack) takes 3 pages of linear memory.
+#  87. G1 P4 step 3 (issue #543): the example g1_boards_loss prints exactly
+#      crates/dyne-native/examples/g1_boards_loss.txt: the coarse room (32x16x12) split 4x4 and 8x2 on 16 simulated
+#      boards running flow3d-actor.wasm (built in step 86) over dyne_split::boards_sim's virtual network, without loss
+#      and with 10 % of the attempts lost and sent again; every board's CRC-32 equals the one from flow3d::run.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1796,6 +1800,15 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "flow3d-actor-mem SKIP (no Python)"
+fi
+
+echo "== [87] G1 P4 step 3: the airflow on 16 simulated boards, with 10 % loss (issue #543) =="
+BL=crates/dyne-native/examples/g1_boards_loss.txt
+BL_GOT=$(cargo run -q --release -p dyne-native --example g1_boards_loss 2>&1 | tr -d '\r' || true)
+if [ "$BL_GOT" = "$(tr -d '\r' < "$BL")" ] && printf '%s\n' "$BL_GOT" | grep -q 'CRC-32 of every board): yes$'; then
+  echo "boards-loss     PASS (output equals $BL; every board's CRC-32 as expected, 4x4 and 8x2, 0 % and 10 % loss)"
+else
+  printf '%s\n' "$BL_GOT"; echo "boards-loss     FAIL (want the output in $BL; issue #543)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

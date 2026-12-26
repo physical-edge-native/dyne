@@ -1,0 +1,8 @@
+G1 P4 step 3: the airflow on simulated boards running flow3d-actor.wasm, with and without loss (issue #543)
+room 32x16x12 cells, 20 airflow steps; network: latency 2 ms, jitter 0.5 ms, lost attempts sent again (placeholders)
+split | boards | firmware steps per airflow step | largest configuration | loss | messages delivered | attempts lost and sent again | virtual finish | every board's CRC-32 as expected
+4x4 | 16 | 5 (2 x, 3 y) | 591 bytes | 0 % | 4800 | 0 | 284.5 ms | yes
+4x4 | 16 | 5 (2 x, 3 y) | 591 bytes | 10 % | 4800 | 514 | 683.9 ms | yes
+8x2 | 16 | 5 (3 x, 2 y) | 545 bytes | 0 % | 4400 | 0 | 284.6 ms | yes
+8x2 | 16 | 5 (3 x, 2 y) | 545 bytes | 10 % | 4400 | 463 | 694.6 ms | yes
+every run bit-exact against one region (CRC-32 of every board): yes
