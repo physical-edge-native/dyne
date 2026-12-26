@@ -107,12 +107,23 @@ The grid is 34 × 34 points with a Dirichlet border.
 - **L-H4 (reported):** the 2029 weights fit mlp-core's device build (2048 parameters). Each region holds at most
   1024 points, within `split-actor`'s 2048. So the ESP32 version fits in memory; running it is a hardware day.
 
-### With stokes's trained model (2026-12-26; example `g2_a2_handoff`, CI step 81)
+### With stokes's handoff files (2026-12-26; example `g2_a2_handoff`, CI step 81)
 
 The handoff files come from stokes merge commit 52dd1e4 (stokes#76), copied unchanged into
-`crates/dyne-native/tests/data/a2-heat/` by the coordinator: the trained A2 heat model (`.dynm`, 2029 parameters,
-seed 0 of the chosen trial), and test trajectory 0 at step 500 on 128 × 128 points. Their SHA-256 match the
+`crates/dyne-native/tests/data/a2-heat/` by the coordinator. They hold the A2 heat model (`.dynm`, 2029 parameters,
+seed 0 of the chosen trial) and test trajectory 0 at step 500 on 128 × 128 points. Their SHA-256 match the
 manifest's.
+
+> **Known problem (stokes#82, recorded 2026-12-26 in #545).** This handoff carries unit input and output scales in
+> `a2-heat.dynm.json` instead of the fitted ones. So these files are **not the trained predictor**: with them, one
+> step predicts changes of up to 0.97 where the true change is at most 6.6e-4, and stokes's `output.f64` is the
+> same wrong step. The checks below are therefore checks of the pipeline:
+> - dyne reads stokes's files and evaluates them as stokes does;
+> - the split equals one machine bit for bit.
+>
+> They do not show anything about the trained model's predictions. When stokes's corrected files arrive, they
+> replace these, CI step 81 is re-pinned, and the figures below are updated (#545). The example still prints
+> "trained" until then.
 
 - **Against stokes: within 1e-12.** dyne's one step (mlp-core's evaluation) differs from stokes's NumPy
   `output.f64` by at most 6.4e-14; 905 of 16 384 points are bit-identical. The rest differ only by the order of the
