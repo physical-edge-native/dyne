@@ -354,6 +354,10 @@
 #      boards' configurations and expected.txt for the hardware day (#548): 16 files of at most 4096 bytes, in
 #      dyne-split-plan's format, read back by wave2d_cluster.py, and scripts/hwday_airflow.py --dry-run prints the
 #      day's three steps (issue #551).
+#  88. G2's extra case, K layers per exchange (issue #553): the example g2_a2_klayers prints exactly
+#      crates/dyne-native/examples/g2_a2_klayers.txt: stokes's trained A2 on the handoff field (128x128), 2x2, 4x4 and
+#      8x8 regions, K = 1, 2, 3 (a K-wide halo exchanged once every K steps), the split equal to one machine bit for
+#      bit after 1, 20 and 21 steps, with the exchanges, values, messages, neighbours and extra points reported.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1844,6 +1848,15 @@ c = w.plan_payload(sys.argv[1], 5, ['n%d' % k for k in range(16)], {}, 1); asser
   fi
 else
   echo "hwday-airflow   SKIP (no Python)"
+fi
+
+echo "== [88] G2 extra case: K layers per exchange, split bit-exact (issue #553) =="
+KL=crates/dyne-native/examples/g2_a2_klayers.txt
+KL_GOT=$(cargo run -q --release -p dyne-native --example g2_a2_klayers 2>&1 | tr -d '\r' || true)
+if [ "$KL_GOT" = "$(tr -d '\r' < "$KL")" ] && printf '%s\n' "$KL_GOT" | grep -q 'every case bit-exact against one machine: yes$'; then
+  echo "a2-klayers      PASS (output equals $KL; K = 1, 2, 3 with 2x2, 4x4, 8x8 regions, bit-exact after 1, 20, 21 steps)"
+else
+  printf '%s\n' "$KL_GOT"; echo "a2-klayers      FAIL (want the output in $KL; issue #553)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
