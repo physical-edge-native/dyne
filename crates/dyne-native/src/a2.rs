@@ -464,6 +464,173 @@ pub fn run_split(
     (field, stats)
 }
 
+/// The split run with `k` layers per exchange (#553, the design record's K-layer extra case): every `k` steps each
+/// region receives a `k`-wide halo once (relayed: along x over its own rows, then along y, `k` points wider, from the
+/// region straight above or below, which holds the corners from the first phase), then computes `k` steps locally on
+/// an area that shrinks by one point per step (the points within distance `k - t` of the region at step `t`). The
+/// ring is refreshed in each step as on one machine. Each region's copy holds NaN where it was not sent a value, so
+/// a missing value would show. `k = 1` is [`run_split`] with [`Schedule::Relayed`]. `SplitStats` counts one exchange
+/// (made every `k` steps), and `most_held` the points one region holds then: its own and its `k`-wide halo.
+#[allow(clippy::too_many_arguments)]
+pub fn run_split_k(
+    net: &dyn PointNet,
+    n: [usize; 2],
+    u0: &[f64],
+    src: &[f64],
+    regions: &[Rect],
+    edge: Edge,
+    steps: usize,
+    k: usize,
+) -> (Vec<f64>, SplitStats) {
+    assert!(k >= 1, "at least one layer per exchange");
+    let [nx, ny] = n;
+    let cells = nx * ny;
+    let ring = |c: usize| {
+        let (x, y) = (c % nx, c / nx);
+        x == 0 || y == 0 || x == nx - 1 || y == ny - 1
+    };
+    let mut owner = vec![usize::MAX; cells];
+    for (j, r) in regions.iter().enumerate() {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                owner[x + nx * y] = j;
+            }
+        }
+    }
+    assert!((0..cells).all(|c| ring(c) || owner[c] != usize::MAX), "the regions cover the grid");
+    // Chebyshev distance of point (x, y) from region r (0 inside)
+    let dist = |r: &Rect, x: usize, y: usize| {
+        let dx = if x < r.x0 { r.x0 - x } else if x >= r.x1 { x + 1 - r.x1 } else { 0 };
+        let dy = if y < r.y0 { r.y0 - y } else if y >= r.y1 { y + 1 - r.y1 } else { 0 };
+        dx.max(dy)
+    };
+    // the area within distance d of r, clipped to the whole grid (ring included)
+    let area = |r: &Rect, d: usize| {
+        (r.x0.saturating_sub(d)..(r.x1 + d).min(nx), r.y0.saturating_sub(d)..(r.y1 + d).min(ny))
+    };
+    // the transfers of one exchange, in order: (phase, from, to, cell)
+    let mut transfers: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (j, r) in regions.iter().enumerate() {
+        let (xs, _) = area(r, k);
+        for x in xs.filter(|&x| x < r.x0 || x >= r.x1) {
+            for y in r.y0..r.y1 {
+                let c = x + nx * y;
+                if !ring(c) {
+                    transfers.push((0, owner[c], j, c));
+                }
+            }
+        }
+    }
+    for (j, r) in regions.iter().enumerate() {
+        let (xs, ys) = area(r, k);
+        for y in ys.filter(|&y| y < r.y0 || y >= r.y1) {
+            for x in xs.clone() {
+                let c = x + nx * y;
+                if ring(c) {
+                    continue;
+                }
+                let col = x.clamp(r.x0, r.x1 - 1);
+                transfers.push((1, owner[col + nx * y], j, c));
+            }
+        }
+    }
+    let mut pairs: Vec<(usize, usize, usize)> = transfers.iter().map(|&(p, f, t, _)| (p, f, t)).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut senders: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+    for &(_, f, t) in &pairs {
+        if !senders[t].contains(&f) {
+            senders[t].push(f);
+        }
+    }
+    let received: Vec<usize> = (0..regions.len()).map(|j| transfers.iter().filter(|t| t.2 == j).count()).collect();
+    let stats = SplitStats {
+        values: transfers.len(),
+        messages: pairs.len(),
+        most_neighbours: senders.iter().map(|s| s.len()).max().unwrap_or(0),
+        most_held: regions.iter().zip(&received).map(|(r, h)| (r.x1 - r.x0) * (r.y1 - r.y0) + h).max().unwrap_or(0),
+    };
+    let mut own: Vec<Vec<f64>> = (0..regions.len())
+        .map(|j| (0..cells).map(|c| if ring(c) || owner[c] == j { u0[c] } else { f64::NAN }).collect())
+        .collect();
+    let mut done = 0;
+    while done < steps {
+        let layers = k.min(steps - done);
+        for phase in 0..2 {
+            for &(p, f, t, c) in &transfers {
+                if p == phase {
+                    own[t][c] = own[f][c];
+                }
+            }
+        }
+        std::thread::scope(|sc| {
+            for (copy, r) in own.iter_mut().zip(regions) {
+                sc.spawn(move || {
+                    let mut eval = net.evaluator();
+                    for t in 1..=layers {
+                        // this step computes the points within distance k - t of the region (the last step: the
+                        // region itself); it reads the ring and the points one further out
+                        let reach = layers - t;
+                        let (xs, ys) = area(r, reach + 1);
+                        if let Edge::Faces(f) = edge {
+                            let before = copy.clone();
+                            for y in ys.clone() {
+                                for x in xs.clone() {
+                                    let c = x + nx * y;
+                                    if ring(c) {
+                                        copy[c] = ring_value(&f, n, &before, c).expect("a ring point");
+                                    }
+                                }
+                            }
+                        }
+                        let old = copy.clone();
+                        for y in ys.clone() {
+                            for x in xs.clone() {
+                                let c = x + nx * y;
+                                if ring(c) || dist(r, x, y) > reach {
+                                    continue;
+                                }
+                                copy[c] = point(&mut *eval, &old, src, nx, x, y);
+                                if let Edge::Faces(f) = edge {
+                                    if let Some(v) = dirichlet_point(&f, n, c) {
+                                        copy[c] = v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        done += layers;
+    }
+    // the ring as a region next to it last filled it (as in run_split)
+    let mut ring_from = vec![usize::MAX; cells];
+    for (j, r) in regions.iter().enumerate() {
+        let (xs, ys) = area(r, 1);
+        for y in ys {
+            for x in xs.clone() {
+                let c = x + nx * y;
+                if ring(c) && ring_from[c] == usize::MAX {
+                    ring_from[c] = j;
+                }
+            }
+        }
+    }
+    let field = (0..cells)
+        .map(|c| {
+            if !ring(c) {
+                own[owner[c]][c]
+            } else if ring_from[c] != usize::MAX {
+                own[ring_from[c]][c]
+            } else {
+                u0[c]
+            }
+        })
+        .collect();
+    (field, stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +657,30 @@ mod tests {
                     if s == Schedule::Relayed {
                         assert!(st.most_neighbours <= 4);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn k_layers_per_exchange_equal_one_machine() {
+        let n = [14, 12];
+        let m = A2::seeded(5, 0.05);
+        let u0: Vec<f64> = (0..n[0] * n[1]).map(|c| if (c % 7) == 3 { 1.0 } else { 0.0 }).collect();
+        let src: Vec<f64> = (0..n[0] * n[1]).map(|c| (c % 5) as f64 * 0.1).collect();
+        let faces = Edge::Faces([Face::Dirichlet(0.0), Face::ZeroGrad, Face::ZeroGrad, Face::ZeroGrad]);
+        for edge in [Edge::Fixed, faces] {
+            for steps in [1, 5, 6] {
+                let one = run_single(&m, n, &u0, &src, edge, steps);
+                for parts in [[2, 2], [3, 2]] {
+                    let rs = regions(n, parts);
+                    let (r1, _) = run_split(&m, n, &u0, &src, &rs, edge, steps, Schedule::Relayed);
+                    for k in [1, 2, 3] {
+                        let (f, st) = run_split_k(&m, n, &u0, &src, &rs, edge, steps, k);
+                        assert_eq!(bits(&f), bits(&one), "{edge:?} {parts:?} k={k} steps={steps}");
+                        assert!(st.most_neighbours <= 4, "k={k}");
+                    }
+                    assert_eq!(bits(&r1), bits(&one));
                 }
             }
         }

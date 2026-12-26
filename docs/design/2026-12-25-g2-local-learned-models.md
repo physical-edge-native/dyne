@@ -131,7 +131,30 @@ step 500 on 128 × 128 points. Their SHA-256 match the manifest's.
   gave differences up to 7.1e-2 on the three zero-gradient edges, with the interior exact. The mirror reproduces
   stokes's output. `dyne_native::a2::Face::ZeroGrad` now mirrors.
 
+### Extra case: K layers per exchange (2026-12-27; #553, example `g2_a2_klayers`, CI step 88)
+
+Every K steps each region receives a K-wide halo once (relayed: along x over its own rows, then along y, K points
+wider, from the region straight above or below). It then computes K steps locally on an area that shrinks by one
+point per step. The ring is refreshed in each step as on one machine (`dyne_native::a2::run_split_k`). With
+stokes's trained A2 on the handoff field (128 × 128, the handoff's faces):
+
+| regions | K | exchanges per 21 steps | values | messages | most neighbours | extra points computed | bit-exact after 1, 20, 21 steps |
+|---|---|---|---|---|---|---|---|
+| 2×2 | 1 | 21 | 10 836 | 168 | 2 | 0 % | yes |
+| 2×2 | 3 | 7 | 11 004 | 56 | 2 | 3.2 % | yes |
+| 4×4 | 1 | 21 | 33 012 | 1 008 | 4 | 0 % | yes |
+| 4×4 | 3 | 7 | 34 524 | 336 | 4 | 9.7 % | yes |
+| 8×8 | 1 | 21 | 79 380 | 4 704 | 4 | 0 % | yes |
+| 8×8 | 2 | 11 | 87 472 | 2 464 | 4 | 11.5 % | yes |
+| 8×8 | 3 | 7 | 87 612 | 1 568 | 4 | 23.9 % | yes |
+
+- **L-H1 holds for the extra case.** Every case equals the one machine bit for bit, including 21 steps, which is
+  not a multiple of 2 or 3.
+- **Fewer messages for more work.** K = 3 sends a third of the messages, with a few percent more values. The price
+  is the overlap each region recomputes, 3 % to 24 % more points, growing as regions get smaller.
+- **Not compared:** time and energy on real links. Which K pays depends on the boards' cost of a message against a
+  point's compute, which the hardware day measures (#247, #548).
+
 **Still to do:**
-- the K-layer extra cases;
 - waves (19 inputs);
 - the ESP32 run, a hardware day.

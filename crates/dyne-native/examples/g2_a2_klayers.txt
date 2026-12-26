@@ -1,0 +1,12 @@
+G2 extra case (#553): K layers per exchange; stokes's trained A2 heat model (2029 parameters) on stokes's test field, 128 x 128, the handoff's faces
+regions | K | exchanges per 21 steps | values per 21 steps | messages per 21 steps | most neighbours | extra points computed | equal to one machine after 1, 20, 21 steps
+2x2 | 1 | 21 | 10836 | 168 | 2 | 0.0 % | yes, yes, yes
+2x2 | 2 | 11 | 11440 | 88 | 2 | 1.6 % | yes, yes, yes
+2x2 | 3 | 7 | 11004 | 56 | 2 | 3.2 % | yes, yes, yes
+4x4 | 1 | 21 | 33012 | 1008 | 4 | 0.0 % | yes, yes, yes
+4x4 | 2 | 11 | 35376 | 528 | 4 | 4.8 % | yes, yes, yes
+4x4 | 3 | 7 | 34524 | 336 | 4 | 9.7 % | yes, yes, yes
+8x8 | 1 | 21 | 79380 | 4704 | 4 | 0.0 % | yes, yes, yes
+8x8 | 2 | 11 | 87472 | 2464 | 4 | 11.5 % | yes, yes, yes
+8x8 | 3 | 7 | 87612 | 1568 | 4 | 23.9 % | yes, yes, yes
+every case bit-exact against one machine: yes
