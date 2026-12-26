@@ -108,6 +108,35 @@ The rest has to come from what this one-parameter model leaves out:
 - the step's dependence on its history (LIN-H3);
 - the response's dependence on r and on the field (#522 measured it at r = 0.55 on a zero field).
 
+## Does the learned step's measured linearisation predict the limits? (2026-12-27, #555)
+
+The question was whether measuring the learned step's whole response, rather than one end-point coefficient, predicts
+the limits with no fitted parameter.
+
+**The measurement.** The example `learned_jacobian` (dyne-core) drives `heat1d-pinn-actor` the way dyne-sim does for
+the learned blocks of the four chains. For each block and each r = 0.50, 0.51, …, 0.58 it takes a fresh actor and
+finite-differences one step around the zero field (central differences, ε = 1e-3). It records the change of every
+point when one point of the block, the interface value or the interface gradient moves. The table takes about 12
+minutes and is pinned in `theory/guarantee/learned_jacobian.txt`; CI step 89 recomputes one line and compares.
+
+**The prediction.** `theory/guarantee/measured_jacobian.py` assembles each chain's one-step map from the measured
+blocks, the classical block's exact explicit update and dyne-sim's interface coupling (the neighbour's edge value
+and its one-sided gradient). Between the grid points it interpolates the blocks linearly in r and finds r* by
+bisection.
+
+- **MJ-H0 held: the assembly is right.** With the idealised learned block in place of the measured one, it gives
+  the checker's r* to 1e-4 for every chain, from the r grid as well as at the exact r.
+- **MJ-H1 refuted: the fresh-start linearisation predicts no limit.** Its chain map has a spectral radius above 1 at
+  every r measured, 1.008 to 1.05 at r = 0.50, while the simulator is stable there. For k = 3 the left learned block
+  alone has 1.02. The gradient columns are zero: this actor does not use the interface gradient.
+- **MJ-H2: no residuals to report.**
+
+**What this shows.** A learned step taken from a fresh start is not the operator of the running chain. The
+simulator's learned actor carries its fitted network from one step to the next. That is the history dependence
+LIN-H3 found (#522). It is also why the stationary state is nonzero and a fixed-size error appears (LIN-H1). A
+prediction from measurements would have to linearise the warm actor along the chain's own trajectory, a time-varying
+map, rather than one fresh step around zero. That is the next candidate, not done.
+
 ## What CI checks
 
 CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
