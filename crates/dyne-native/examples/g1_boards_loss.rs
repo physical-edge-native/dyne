@@ -141,8 +141,11 @@ fn configs(
         .collect()
 }
 
-/// `--write DIR [--peers FILE] [--split 4x4|8x2]` (issue #549): write each board's configuration JSON
-/// (`board-<j>.json`) and `expected.txt` (board, peer, expected CRC-32) for the hardware day, and stop.
+/// `--write DIR [--peers FILE] [--split 4x4|8x2]` (issues #549, #551): write the boards' configurations for the
+/// hardware day in `dyne-split-plan`'s format, and stop: `cfg_idx<i>.json` and `expected.txt` (one line
+/// `idx <i> crc32 0x........ vertices <n> links <id>->idx<j>,... config <bytes> bytes` per board). The peers are the
+/// placeholders `<idx i>` unless `--peers` gives a file of names, one per line in board order;
+/// `scripts/wave2d_cluster.py run --configs DIR` replaces them with the real boards' addresses.
 fn write_configs(args: &[String], problem: &Flow3dProblem, single: &[f64]) {
     let opt = |name: &str| {
         args.iter()
@@ -172,7 +175,7 @@ fn write_configs(args: &[String], problem: &Flow3dProblem, single: &[f64]) {
             .filter(|l| !l.is_empty())
             .map(String::from)
             .collect(),
-        None => (0..m).map(|j| format!("board-{j}")).collect(),
+        None => (0..m).map(|j| format!("<idx {j}>")).collect(),
     };
     assert_eq!(
         peers.len(),
@@ -183,7 +186,8 @@ fn write_configs(args: &[String], problem: &Flow3dProblem, single: &[f64]) {
     let fw_steps = STEPS * (k[0] + k[1]) as u64;
     let cfgs = configs(&room, k, single, fw_steps, &peers);
     std::fs::create_dir_all(&dir).expect("the output directory");
-    let mut expected = String::from("# board, peer, expected CRC-32 after the run (issue #549)\n");
+    // dyne-split-plan's format (issue #551), so scripts/wave2d_cluster.py run --configs DIR sends these unchanged
+    let mut expected = String::new();
     for c in &cfgs {
         assert!(
             c.json.len() <= MAX_CONFIG_BYTES,
@@ -191,11 +195,24 @@ fn write_configs(args: &[String], problem: &Flow3dProblem, single: &[f64]) {
             c.idx,
             c.json.len()
         );
-        std::fs::write(dir.join(format!("board-{}.json", c.idx)), &c.json)
+        std::fs::write(dir.join(format!("cfg_idx{}.json", c.idx)), &c.json)
             .expect("write a configuration");
+        let ids: Vec<String> = c
+            .links
+            .iter()
+            .map(|(id, e)| format!("{id}->idx{e}"))
+            .collect();
         expected.push_str(&format!(
-            "{} {} {:08x}\n",
-            c.idx, peers[c.idx], c.expected_crc32
+            "idx {} crc32 0x{:08X} vertices {} links {} config {} bytes\n",
+            c.idx,
+            c.expected_crc32,
+            c.own.len(),
+            if ids.is_empty() {
+                "-".to_string()
+            } else {
+                ids.join(",")
+            },
+            c.json.len()
         ));
     }
     std::fs::write(dir.join("expected.txt"), expected).expect("write expected.txt");
