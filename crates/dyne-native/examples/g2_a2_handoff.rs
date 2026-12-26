@@ -1,6 +1,8 @@
 //! G2 (#528): stokes's trained A2 heat model on stokes's test field, in dyne. The files are stokes's handoff, copied
-//! unchanged into `crates/dyne-native/tests/data/a2-heat/` (stokes merge commit 52dd1e4600a56e09babe860786b82e5dcadb0108,
-//! stokes#76; written at stokes commit acdd8fd683b312a7ea4660fab33ce7fbae59a6f1, see `manifest.json`). Checks:
+//! unchanged into `crates/dyne-native/tests/data/a2-heat/` (stokes merge commit 80b5c0f3d8a2bf3b45d2f16933b0b022658b3353,
+//! stokes#89; written at stokes commit 854fa91168b2d4a3827742947da2dfd9d3525f56, see `manifest.json`). These carry the
+//! run's fitted scales; the first handoff (stokes 52dd1e4, stokes#76) carried unit scales (stokes#82; dyne #545).
+//! Checks:
 //! - the files' SHA-256 equal the manifest's;
 //! - **against stokes**: dyne's one-machine step from `input.f64` and `source.f64` equals stokes's NumPy `output.f64`
 //!   within 1e-12 (stokes's BLAS blocking may change the last bits; reported, as the design record says);
@@ -17,7 +19,7 @@ use dyne_native::a2::{run_single, run_split, DynmNet, Edge, Face, Schedule};
 use dyne_native::split_train::regions;
 use sha2::{Digest, Sha256};
 
-const STOKES_COMMIT: &str = "52dd1e4600a56e09babe860786b82e5dcadb0108";
+const STOKES_COMMIT: &str = "80b5c0f3d8a2bf3b45d2f16933b0b022658b3353";
 const G: usize = 128;
 
 fn read(dir: &std::path::Path, name: &str) -> Vec<u8> {
@@ -78,6 +80,15 @@ fn main() {
         }
     }
     let close = worst <= 1e-12;
+    // the size of the step itself, to see the fitted scales at work (#545: with unit scales it was about 0.97)
+    let mut change = 0.0f64;
+    for j in 0..G {
+        for i in 0..G {
+            let k = (i + 1) + n[0] * (j + 1);
+            change = change.max((one[k] - u0[k]).abs());
+        }
+    }
+    println!("largest change of the field in one step: {change:.3e}");
     println!(
         "one step against stokes's output.f64: largest difference {worst:.3e} (within 1e-12: {}); {same} of {} points bit-identical",
         if close { "yes" } else { "NO" },

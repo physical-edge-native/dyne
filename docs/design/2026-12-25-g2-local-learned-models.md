@@ -109,14 +109,20 @@ The grid is 34 × 34 points with a Dirichlet border.
 
 ### With stokes's trained model (2026-12-26; example `g2_a2_handoff`, CI step 81)
 
-The handoff files come from stokes merge commit 52dd1e4 (stokes#76), copied unchanged into
-`crates/dyne-native/tests/data/a2-heat/` by the coordinator: the trained A2 heat model (`.dynm`, 2029 parameters,
-seed 0 of the chosen trial), and test trajectory 0 at step 500 on 128 × 128 points. Their SHA-256 match the
-manifest's.
+The handoff files come from stokes merge commit 80b5c0f (stokes#89, written at stokes 854fa91), copied unchanged into
+`crates/dyne-native/tests/data/a2-heat/` by the coordinator. They hold the trained A2 heat model (`.dynm`, 2029
+parameters, seed 0 of the chosen trial) with the run's fitted input and output scales, and test trajectory 0 at
+step 500 on 128 × 128 points. Their SHA-256 match the manifest's.
+
+> **Corrected handoff (#545, 2026-12-26).** The first handoff (stokes 52dd1e4, stokes#76), merged with #535, carried
+> unit scales instead of the fitted ones (stokes#82). With those, one step changed the field by up to 0.97, and the
+> checks were checks of the pipeline only. The files here are the corrected ones. `a2-heat.dynm`, `input.f64` and
+> `source.f64` are byte-identical to the first handoff's; the scales, `output.f64` and the manifest changed. With
+> them the largest change in one step is 6.107e-4, which matches stokes's figure of about 6.1e-4.
 
 - **Against stokes: within 1e-12.** dyne's one step (mlp-core's evaluation) differs from stokes's NumPy
-  `output.f64` by at most 6.4e-14; 905 of 16 384 points are bit-identical. The rest differ only by the order of the
-  sums in stokes's matrix products.
+  `output.f64` by at most 1.1e-16, and 14 231 of 16 384 points are bit-identical. The rest differ only by the order of
+  the sums in stokes's matrix products. With the first handoff's unit scales the figures were 6.4e-14 and 905.
 - **Within dyne: bit for bit.** For 2×2, 4×4 and 8×8 regions, with both schedules, after 1 and 20 steps, the split
   equals the one-machine run (L-H1). The relayed schedule keeps every region within 4 neighbours (8 directly), with
   224 messages instead of 420 at 8×8 (L-H2).
