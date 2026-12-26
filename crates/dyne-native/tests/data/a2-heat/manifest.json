@@ -1,0 +1,58 @@
+{
+ "written_by": "stokes, scripts/handoff_dyne.py (AI assistant, Claude Code)",
+ "stokes_commit": "acdd8fd683b312a7ea4660fab33ce7fbae59a6f1",
+ "stokes_tree": "bb6e887292ddcb0699a83836269e148bf87a4deb",
+ "stokes_worktree_clean": true,
+ "arm": "A2",
+ "field": "heat",
+ "config": "full",
+ "seed": 0,
+ "widths": [
+  10,
+  39,
+  39,
+  1
+ ],
+ "parameters": 2029,
+ "levels": 1,
+ "faces": [
+  {
+   "kind": "dirichlet",
+   "value": 0.0
+  },
+  {
+   "kind": "zero_grad",
+   "value": 0.0
+  },
+  {
+   "kind": "zero_grad",
+   "value": 0.0
+  },
+  {
+   "kind": "zero_grad",
+   "value": 0.0
+  }
+ ],
+ "test_field": {
+  "split": "test",
+  "trajectory": 0,
+  "step": 500,
+  "meaning": "input = field at `step` (truth of the scenario), source = source density at `step`, output = stokes's NumPy A2 step from them"
+ },
+ "arrays": {
+  "dtype": "float64 little-endian",
+  "order": "row-major [j][i]",
+  "shape": [
+   128,
+   128
+  ]
+ },
+ "form": "A2: one dense network [9*levels + 1, w, w, 1] shared by every grid point, tanh after each hidden layer, linear output, float64. Inputs at a point: the 3 x 3 neighbourhood of each of the last `levels` fields, newest first, row by row (row offset -1..1 outer, column offset -1..1 inner), then the source density; divided by scale_in. Output times scale_out is the change of the field over one step; new = current + change, then Dirichlet faces are set back to their value. Halo at the grid edge: zero-gradient and absorbing faces copy the adjacent interior value, Dirichlet faces the face value; the four corner points of the halo stay 0 (they enter the 3 x 3 of the four corner points of the grid). Faces in order west, east, south, north (west = column 0, south = row 0).",
+ "sha256": {
+  "a2-heat.dynm": "9a2f44f70447c9c0217adac55f7d78f35194980c7866ca4f7db149d10da18965",
+  "a2-heat.dynm.json": "a31e8a048f20475df0a7d36c681574c3efa4a80a807f238aabc27c6dffe297ac",
+  "input.f64": "ae04c6c68f5022976475a7574af7eb01cd52f2a2cbfa4b014e950d45b219fa3c",
+  "output.f64": "b47fbf100d00606f2a1a3d930f18d5d7303dcea194a3e17113e2a8696ebc473f",
+  "source.f64": "19550249c8d48ab3c1a706aa2ce36410ef2e00e9db9704c77917b805a54c2c5d"
+ }
+}

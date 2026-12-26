@@ -95,6 +95,7 @@ dependencies = [
  "dyne-wire",
  "flow3d-core",
  "libm",
+ "mlp-core",
  "sha2",
  "vib-core",
  "wasmi",

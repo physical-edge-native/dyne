@@ -12,7 +12,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-25.
 
-use dyne_native::a2::{run_single, run_split, Schedule, A2};
+use dyne_native::a2::{run_single, run_split, Edge, Schedule, A2};
 use dyne_native::split_train::{regions, HeatData};
 
 /// Points one region of the device build may hold (`split-actor`, `dyne_split::board::MAX_OWN`).
@@ -35,9 +35,9 @@ fn main() {
     for parts in [[1usize, 1], [2, 1], [2, 2], [4, 4]] {
         let rs = regions(n, parts);
         for steps in [1usize, 20] {
-            let one = run_single(&m, n, &u0, &src, steps);
-            let (d, sd) = run_split(&m, n, &u0, &src, &rs, steps, Schedule::Direct);
-            let (r, sr) = run_split(&m, n, &u0, &src, &rs, steps, Schedule::Relayed);
+            let one = run_single(&m, n, &u0, &src, Edge::Fixed, steps);
+            let (d, sd) = run_split(&m, n, &u0, &src, &rs, Edge::Fixed, steps, Schedule::Direct);
+            let (r, sr) = run_split(&m, n, &u0, &src, &rs, Edge::Fixed, steps, Schedule::Relayed);
             let (ed, er) = (bits(&d) == bits(&one), bits(&r) == bits(&one));
             h1 &= ed && er;
             h2 &= sr.most_neighbours <= 4 && bits(&r) == bits(&d);
@@ -58,7 +58,7 @@ fn main() {
             }
         }
         // L-H4: memory per device
-        let (_, st) = run_split(&m, n, &u0, &src, &rs, 1, Schedule::Relayed);
+        let (_, st) = run_split(&m, n, &u0, &src, &rs, Edge::Fixed, 1, Schedule::Relayed);
         let bytes = m.parameters() * 8 + st.most_held * 8 * 2;
         println!(
             "    memory per device: {} weights ({} B) and at most {} points held (field and source, {} B): {} B; within the device build's {} parameters and {} points: {}",
@@ -72,7 +72,7 @@ fn main() {
             if m.parameters() <= DEVICE_PARAMS && st.most_held <= MAX_OWN { "yes" } else { "no" }
         );
     }
-    let field = run_single(&m, n, &u0, &src, 20);
+    let field = run_single(&m, n, &u0, &src, Edge::Fixed, 20);
     let total: f64 = field.iter().sum();
     println!("one-machine field after 20 steps: sum {total:.6e} (reported; the weights are not trained)");
     println!("L-H1 split equals one machine bit for bit, both schedules, 1 and 20 steps: {}", if h1 { "held" } else { "refuted" });

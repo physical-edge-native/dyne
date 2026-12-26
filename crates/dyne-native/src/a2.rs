@@ -7,22 +7,36 @@
 //! neighbourhood of the current field, row by row (`dj = −1..1` outer, `di = −1..1` inner), then the source density at
 //! the point, each divided by its `scale_in`. Each neuron computes `(0.0 + x0·w0 + x1·w1 + …) + b` in input order
 //! (mlp-core's forward pass), with `libm::tanh` after each hidden layer and a linear output. The new value is
-//! `current + out · scale_out`. The border of the grid is a Dirichlet face: it keeps its value (0 here), and a
-//! neighbourhood that reaches it reads that value. (stokes main 8c8aa6e, `stokes/models.py`, `SwarmA2`, as relayed
-//! by the coordinator on 2026-12-25.)
+//! `current + out · scale_out`. (stokes main 8c8aa6e, `stokes/models.py`, `SwarmA2`, as relayed by the coordinator on
+//! 2026-12-25.)
+//!
+//! The network is a [`PointNet`]: [`A2`] with fixed-seed weights, or [`DynmNet`], stokes's trained model loaded from
+//! its `.dynm` file and evaluated by mlp-core itself.
+//!
+//! # The grid's edge
+//!
+//! The field is held with a ring of one point around the grid. Two ways to treat that ring ([`Edge`]):
+//! - [`Edge::Fixed`]: the ring keeps its values (a Dirichlet border at the ring);
+//! - [`Edge::Faces`]: stokes's handoff (`crates/dyne-native/tests/data/a2-heat/manifest.json`). Before each step the
+//!   ring is a halo: a zero-gradient face mirrors the grid about its edge point (the halo takes the point one in from
+//!   the edge, u₋₁ = u₁), a Dirichlet face puts its value there, and the four corner points of the ring stay 0. (The
+//!   manifest's "copy the adjacent interior value" reads this way: copying the edge point itself does not reproduce
+//!   stokes's output, the mirror does, bit for bit.) After the step, the grid points on a Dirichlet face are set back to its
+//!   value. Faces are in the order west, east, south, north (west = column 0, south = row 0).
 //!
 //! # The split
 //!
-//! The interior points are split into rectangles ([`crate::split_train::regions`]). Each step, every region
-//! computes its own points from its own copy of the field, on its own thread, and needs a one-point halo of its
-//! neighbours' current values, corners included. Two schedules ([`Schedule`]):
+//! The grid points are split into rectangles ([`crate::split_train::regions`] on the grid with its ring). Each step,
+//! every region computes its own points from its own copy of the field, on its own thread, and needs a one-point halo of
+//! its neighbours' current values, corners included. Two schedules ([`Schedule`]):
 //! - **Direct**: each region receives its halo from every region it touches, the diagonal ones included (an inner
 //!   region of a 4×4 split has 8 neighbours);
 //! - **Relayed**: two phases. First the regions side by side along x exchange their edge columns; then the regions
 //!   one above the other exchange their edge rows extended by one point at each end, which carry the corner values
 //!   received in the first phase. At most 4 neighbours, the boards' limit.
 //!
-//! Both must equal [`run_single`] bit for bit (L-H1, L-H2).
+//! With [`Edge::Faces`], each region fills the ring points next to it from its own copy after the exchange. Both
+//! schedules must equal [`run_single`] bit for bit (L-H1, L-H2).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-25.
 
@@ -31,7 +45,16 @@ use crate::split_train::Rect;
 /// Layer widths of A2 for heat.
 pub const LAYERS: [usize; 4] = [10, 39, 39, 1];
 
-/// The model: weights `W` shaped (in, out) row-major, biases, and the input and output scales.
+/// One thread's evaluator: the 3×3 neighbourhood and the source in, the change of the field out.
+pub type Evaluator<'a> = Box<dyn FnMut(&[f64; 10]) -> f64 + Send + 'a>;
+
+/// A network evaluated at one point.
+pub trait PointNet: Sync {
+    /// An evaluator for one thread (it may hold scratch state).
+    fn evaluator(&self) -> Evaluator<'_>;
+}
+
+/// The model with weights held here: weights `W` shaped (in, out) row-major, biases, and the input and output scales.
 #[derive(Clone, Debug, PartialEq)]
 pub struct A2 {
     /// Per layer: weights `w[i * out + j]` and biases `b[j]`.
@@ -48,8 +71,8 @@ impl A2 {
         self.layers.iter().map(|(w, b)| w.len() + b.len()).sum()
     }
 
-    /// Fixed-seed weights, until stokes's trained model arrives: uniform in ±√3/√fan_in (the variance of
-    /// N(0, 1/fan_in)) from splitmix64, biases 0, all scales 1 except `scale_out`.
+    /// Fixed-seed weights: uniform in ±√3/√fan_in (the variance of N(0, 1/fan_in)) from splitmix64, biases 0, all
+    /// scales 1 except `scale_out`.
     pub fn seeded(seed: u64, scale_out: f64) -> Self {
         let mut s = seed;
         let mut next = || {
@@ -71,7 +94,7 @@ impl A2 {
         A2 { layers, scale_in: [1.0; 10], scale_out }
     }
 
-    /// The network's output for raw inputs `x` (scaled here), in mlp-core's operation order.
+    /// The change of the field for raw inputs `x` (scaled here), in mlp-core's operation order.
     pub fn forward(&self, x: &[f64; 10]) -> f64 {
         let mut h: Vec<f64> = x.iter().zip(&self.scale_in).map(|(v, s)| v / s).collect();
         let last = self.layers.len() - 1;
@@ -90,33 +113,152 @@ impl A2 {
         }
         h[0]
     }
+}
 
-    /// The new value of interior point (x, y) of `u` (row-major, `nx` columns), with source `src`.
-    fn point(&self, u: &[f64], src: &[f64], nx: usize, x: usize, y: usize) -> f64 {
-        let mut inp = [0.0; 10];
-        let mut k = 0;
-        for dj in [-1isize, 0, 1] {
-            for di in [-1isize, 0, 1] {
-                let c = (x as isize + di) as usize + nx * (y as isize + dj) as usize;
-                inp[k] = u[c];
-                k += 1;
-            }
-        }
-        let c = x + nx * y;
-        inp[9] = src[c];
-        u[c] + self.forward(&inp) * self.scale_out
+impl PointNet for A2 {
+    fn evaluator(&self) -> Evaluator<'_> {
+        Box::new(move |x| self.forward(x) * self.scale_out)
     }
 }
 
-/// One machine: `steps` steps of every interior point; the border keeps its values.
-pub fn run_single(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], steps: usize) -> Vec<f64> {
+/// stokes's trained model: its `.dynm` file, evaluated by mlp-core, with the scales of its `.dynm.json`.
+#[derive(Clone, Debug)]
+pub struct DynmNet {
+    /// The `.dynm` file.
+    pub bytes: Vec<u8>,
+    /// One scale per input.
+    pub scale_in: [f64; 10],
+    /// The output's scale.
+    pub scale_out: f64,
+}
+
+impl DynmNet {
+    fn load(&self) -> Box<mlp_core::Mlp> {
+        let mut m = Box::new(mlp_core::new_mlp());
+        m.load_buf_mut()[..self.bytes.len()].copy_from_slice(&self.bytes);
+        assert_eq!(m.model_load(self.bytes.len()), mlp_core::LOAD_OK, "mlp-core loads the .dynm");
+        assert_eq!((m.n_in(), m.n_out()), (10, 1), "an A2 heat model: 10 inputs, 1 output");
+        m
+    }
+
+    /// Number of parameters.
+    pub fn parameters(&self) -> usize {
+        self.load().n_params()
+    }
+}
+
+impl PointNet for DynmNet {
+    fn evaluator(&self) -> Evaluator<'_> {
+        let mut m = self.load();
+        Box::new(move |x| {
+            let mut xs = [0.0; 10];
+            for (k, v) in xs.iter_mut().enumerate() {
+                *v = x[k] / self.scale_in[k];
+            }
+            let mut y = [0.0];
+            assert_eq!(m.eval_point(&xs, &mut y), 1);
+            y[0] * self.scale_out
+        })
+    }
+}
+
+/// One face of the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Face {
+    /// The halo and the face's grid points hold this value.
+    Dirichlet(f64),
+    /// The halo mirrors the grid about the edge point: it takes the point one in from the edge.
+    ZeroGrad,
+}
+
+/// How the ring around the grid is treated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    /// The ring keeps its values.
+    Fixed,
+    /// stokes's faces, in the order west, east, south, north.
+    Faces([Face; 4]),
+}
+
+/// The new value of grid point (x, y) of `u` (with its ring, `nx` columns), with source `src`.
+fn point(eval: &mut dyn FnMut(&[f64; 10]) -> f64, u: &[f64], src: &[f64], nx: usize, x: usize, y: usize) -> f64 {
+    let mut inp = [0.0; 10];
+    let mut k = 0;
+    for dj in [-1isize, 0, 1] {
+        for di in [-1isize, 0, 1] {
+            let c = (x as isize + di) as usize + nx * (y as isize + dj) as usize;
+            inp[k] = u[c];
+            k += 1;
+        }
+    }
+    let c = x + nx * y;
+    inp[9] = src[c];
+    u[c] + eval(&inp)
+}
+
+/// The ring point at `c`'s value from the copy `u`, for `Edge::Faces` (None for a grid point).
+fn ring_value(faces: &[Face; 4], n: [usize; 2], u: &[f64], c: usize) -> Option<f64> {
     let [nx, ny] = n;
+    let (x, y) = (c % nx, c / nx);
+    let (w, e, s, no) = (x == 0, x == nx - 1, y == 0, y == ny - 1);
+    if !(w || e || s || no) {
+        return None;
+    }
+    if (w || e) && (s || no) {
+        return Some(0.0); // the four corner points stay 0
+    }
+    // a zero-gradient face mirrors the grid about its edge point: the halo takes the point one in from the edge
+    // (u₋₁ = u₁), which reproduces stokes's output.f64 bit for bit (#528)
+    let (face, mirror) = if w {
+        (faces[0], c + 2)
+    } else if e {
+        (faces[1], c - 2)
+    } else if s {
+        (faces[2], c + 2 * nx)
+    } else {
+        (faces[3], c - 2 * nx)
+    };
+    Some(match face {
+        Face::Dirichlet(v) => v,
+        Face::ZeroGrad => u[mirror],
+    })
+}
+
+/// Whether grid point `c` lies on a Dirichlet face, and its value.
+fn dirichlet_point(faces: &[Face; 4], n: [usize; 2], c: usize) -> Option<f64> {
+    let [nx, ny] = n;
+    let (x, y) = (c % nx, c / nx);
+    let on = [x == 1, x == nx - 2, y == 1, y == ny - 2];
+    on.iter().zip(faces).find_map(|(&o, f)| match (o, f) {
+        (true, Face::Dirichlet(v)) => Some(*v),
+        _ => None,
+    })
+}
+
+/// One machine: `steps` steps of every grid point. `n` counts the ring too.
+pub fn run_single(net: &dyn PointNet, n: [usize; 2], u0: &[f64], src: &[f64], edge: Edge, steps: usize) -> Vec<f64> {
+    let [nx, ny] = n;
+    let mut eval = net.evaluator();
     let mut u = u0.to_vec();
     for _ in 0..steps {
+        if let Edge::Faces(f) = edge {
+            let before = u.clone();
+            for (c, v) in u.iter_mut().enumerate() {
+                if let Some(r) = ring_value(&f, n, &before, c) {
+                    *v = r;
+                }
+            }
+        }
         let old = u.clone();
         for y in 1..ny - 1 {
             for x in 1..nx - 1 {
-                u[x + nx * y] = m.point(&old, src, nx, x, y);
+                let c = x + nx * y;
+                u[c] = point(&mut *eval, &old, src, nx, x, y);
+                if let Edge::Faces(f) = edge {
+                    if let Some(v) = dirichlet_point(&f, n, c) {
+                        u[c] = v;
+                    }
+                }
             }
         }
     }
@@ -145,12 +287,22 @@ pub struct SplitStats {
     pub most_held: usize,
 }
 
-/// The split run: `regions` cover the interior; each region steps on its own thread. Returns the field and the
-/// exchange counts.
-pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect], steps: usize, schedule: Schedule) -> (Vec<f64>, SplitStats) {
+/// The split run: `regions` cover the grid points (inside the ring); each region steps on its own thread. Returns the
+/// field and the exchange counts.
+#[allow(clippy::too_many_arguments)]
+pub fn run_split(
+    net: &dyn PointNet,
+    n: [usize; 2],
+    u0: &[f64],
+    src: &[f64],
+    regions: &[Rect],
+    edge: Edge,
+    steps: usize,
+    schedule: Schedule,
+) -> (Vec<f64>, SplitStats) {
     let [nx, ny] = n;
     let cells = nx * ny;
-    let border = |c: usize| {
+    let ring = |c: usize| {
         let (x, y) = (c % nx, c / nx);
         x == 0 || y == 0 || x == nx - 1 || y == ny - 1
     };
@@ -162,8 +314,8 @@ pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect
             }
         }
     }
-    assert!((0..cells).all(|c| border(c) || owner[c] != usize::MAX), "the regions cover the interior");
-    // each region's halo: the interior points next to it (8-neighbourhood) that it does not own
+    assert!((0..cells).all(|c| ring(c) || owner[c] != usize::MAX), "the regions cover the grid");
+    // each region's halo: the grid points next to it (8-neighbourhood) that it does not own
     let halo: Vec<Vec<usize>> = regions
         .iter()
         .enumerate()
@@ -172,7 +324,23 @@ pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect
             for y in r.y0 - 1..r.y1 + 1 {
                 for x in r.x0 - 1..r.x1 + 1 {
                     let c = x + nx * y;
-                    if !border(c) && owner[c] != k {
+                    if !ring(c) && owner[c] != k {
+                        v.push(c);
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+    // the ring points next to each region, which it fills itself with Edge::Faces
+    let ring_near: Vec<Vec<usize>> = regions
+        .iter()
+        .map(|r| {
+            let mut v = Vec::new();
+            for y in r.y0 - 1..r.y1 + 1 {
+                for x in r.x0 - 1..r.x1 + 1 {
+                    let c = x + nx * y;
+                    if ring(c) {
                         v.push(c);
                     }
                 }
@@ -196,7 +364,7 @@ pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect
                 for x in [r.x0 - 1, r.x1] {
                     for y in r.y0..r.y1 {
                         let c = x + nx * y;
-                        if !border(c) {
+                        if !ring(c) {
                             transfers.push((0, owner[c], k, c));
                         }
                     }
@@ -208,7 +376,7 @@ pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect
                 for y in [r.y0 - 1, r.y1] {
                     for x in r.x0 - 1..r.x1 + 1 {
                         let c = x + nx * y;
-                        if border(c) {
+                        if ring(c) {
                             continue;
                         }
                         let col = x.clamp(r.x0, r.x1 - 1);
@@ -234,9 +402,9 @@ pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect
         most_neighbours: senders.iter().map(|s| s.len()).max().unwrap_or(0),
         most_held: regions.iter().zip(&halo).map(|(r, h)| (r.x1 - r.x0) * (r.y1 - r.y0) + h.len()).max().unwrap_or(0),
     };
-    // each region's copy: its own points and the border; everything else NaN, so a value it was not sent poisons it
+    // each region's copy: its own points and the ring; everything else NaN, so a value it was not sent poisons it
     let mut own: Vec<Vec<f64>> = (0..regions.len())
-        .map(|k| (0..cells).map(|c| if border(c) || owner[c] == k { u0[c] } else { f64::NAN }).collect())
+        .map(|k| (0..cells).map(|c| if ring(c) || owner[c] == k { u0[c] } else { f64::NAN }).collect())
         .collect();
     for _ in 0..steps {
         for phase in 0..2 {
@@ -247,19 +415,52 @@ pub fn run_split(m: &A2, n: [usize; 2], u0: &[f64], src: &[f64], regions: &[Rect
             }
         }
         std::thread::scope(|sc| {
-            for (copy, r) in own.iter_mut().zip(regions) {
+            for ((copy, r), near) in own.iter_mut().zip(regions).zip(&ring_near) {
                 sc.spawn(move || {
+                    if let Edge::Faces(f) = edge {
+                        let before = copy.clone();
+                        for &c in near {
+                            copy[c] = ring_value(&f, n, &before, c).expect("a ring point");
+                        }
+                    }
+                    let mut eval = net.evaluator();
                     let old = copy.clone();
                     for y in r.y0..r.y1 {
                         for x in r.x0..r.x1 {
-                            copy[x + nx * y] = m.point(&old, src, nx, x, y);
+                            let c = x + nx * y;
+                            copy[c] = point(&mut *eval, &old, src, nx, x, y);
+                            if let Edge::Faces(f) = edge {
+                                if let Some(v) = dirichlet_point(&f, n, c) {
+                                    copy[c] = v;
+                                }
+                            }
                         }
                     }
                 });
             }
         });
     }
-    let field = (0..cells).map(|c| if border(c) { u0[c] } else { own[owner[c]][c] }).collect();
+    // the ring as a region next to it last filled it, which is what the one-machine run holds; points no region
+    // touches (none, for regions covering the grid) keep their first values
+    let mut ring_from = vec![usize::MAX; cells];
+    for (k, near) in ring_near.iter().enumerate() {
+        for &c in near {
+            if ring_from[c] == usize::MAX {
+                ring_from[c] = k;
+            }
+        }
+    }
+    let field = (0..cells)
+        .map(|c| {
+            if !ring(c) {
+                own[owner[c]][c]
+            } else if ring_from[c] != usize::MAX {
+                own[ring_from[c]][c]
+            } else {
+                u0[c]
+            }
+        })
+        .collect();
     (field, stats)
 }
 
@@ -268,6 +469,10 @@ mod tests {
     use super::*;
     use crate::split_train::regions;
 
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
     #[test]
     fn both_schedules_equal_one_machine() {
         let n = [12, 10];
@@ -275,13 +480,16 @@ mod tests {
         assert_eq!(m.parameters(), 2029);
         let u0: Vec<f64> = (0..n[0] * n[1]).map(|c| if (c % 7) == 3 { 1.0 } else { 0.0 }).collect();
         let src: Vec<f64> = (0..n[0] * n[1]).map(|c| (c % 5) as f64 * 0.1).collect();
-        let one = run_single(&m, n, &u0, &src, 5);
-        for parts in [[2, 2], [3, 2]] {
-            for s in [Schedule::Direct, Schedule::Relayed] {
-                let (f, st) = run_split(&m, n, &u0, &src, &regions(n, parts), 5, s);
-                assert_eq!(f.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{parts:?} {s:?}");
-                if s == Schedule::Relayed {
-                    assert!(st.most_neighbours <= 4);
+        let faces = Edge::Faces([Face::Dirichlet(0.0), Face::ZeroGrad, Face::ZeroGrad, Face::ZeroGrad]);
+        for edge in [Edge::Fixed, faces] {
+            let one = run_single(&m, n, &u0, &src, edge, 5);
+            for parts in [[2, 2], [3, 2]] {
+                for s in [Schedule::Direct, Schedule::Relayed] {
+                    let (f, st) = run_split(&m, n, &u0, &src, &regions(n, parts), edge, 5, s);
+                    assert_eq!(bits(&f), bits(&one), "{edge:?} {parts:?} {s:?}");
+                    if s == Schedule::Relayed {
+                        assert!(st.most_neighbours <= 4);
+                    }
                 }
             }
         }

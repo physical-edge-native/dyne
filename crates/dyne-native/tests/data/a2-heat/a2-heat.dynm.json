@@ -1,0 +1,1 @@
+{"scale_in": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "scale_out": 1.0, "inputs": "x / scale_in", "outputs": "y * scale_out", "written_by": "stokes (AI assistant)"}

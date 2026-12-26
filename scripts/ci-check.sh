@@ -320,10 +320,14 @@
 #      crates/dyne-split/examples/dyne_split_run.txt, every split bit-exact; and scripts/dyne_split_onnx.py runs an
 #      ONNX network built with onnx_check.py's helper through the same path, every split bit-exact (needs numpy and
 #      onnx; required when REQUIRE_ONNX=1, CI).
+#  81. G2 (issue #528) with stokes's trained A2 heat model: the example g2_a2_handoff prints exactly
+#      crates/dyne-native/examples/g2_a2_handoff.txt: the handoff files (crates/dyne-native/tests/data/a2-heat/, from
+#      stokes 52dd1e4) match their SHA-256, dyne's one step equals stokes's output.f64 within 1e-12, and the split run
+#      equals the one-machine run bit for bit with both halo schedules (L-H1, L-H2).
 #  82. Dyne's splits against today's set-ups (issue #475): the example baselines_today prints exactly
 #      crates/dyne-split/examples/baselines_today.txt: a network and a heat field, each with all to a cloud GPU, all on
 #      the robot's GPU, and two structure-aware splits; bytes, delay, energy, GPU share, readings leaving the owner's
-#      domain, and bit-exactness (8 runs bit-exact). Every device figure is a placeholder. (81 is on issue #528's branch.)
+#      domain, and bit-exactness (8 runs bit-exact). Every device figure is a placeholder.
 #  83. G1 P4 step 1, the airflow's border exchange for boards (issue #537): the example g1_board_exchange prints exactly
 #      crates/dyne-native/examples/g1_board_exchange.txt: the coarse room (32x16x12) split 2x2, 4x2, 4x4 and 8x2, each
 #      region sending only the populations that stream into its neighbours, through face neighbours only (at most 4),
@@ -1727,6 +1731,15 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
 else
   echo "split-run-onnx  SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [81] G2: stokes's trained A2 model, against stokes and split (issue #528) =="
+HT=crates/dyne-native/examples/g2_a2_handoff.txt
+HT_GOT=$(cargo run -q --release -p dyne-native --example g2_a2_handoff 2>&1 | tr -d '\r' || true)
+if [ "$HT_GOT" = "$(tr -d '\r' < "$HT")" ] && printf '%s\n' "$HT_GOT" | grep -q 'within 1e-12: yes' && printf '%s\n' "$HT_GOT" | grep -q '^L-H2 .*: held$'; then
+  echo "g2-a2-handoff   PASS (output equals $HT; within 1e-12 of stokes, split bit-exact)"
+else
+  printf '%s\n' "$HT_GOT"; echo "g2-a2-handoff   FAIL (want the output in $HT; issue #528)"; fail=1
 fi
 
 echo "== [82] Dyne's splits against today's set-ups: cloud GPU, robot GPU (issue #475) =="
