@@ -350,6 +350,8 @@
 #      crates/dyne-native/examples/g1_boards_loss.txt: the coarse room (32x16x12) split 4x4 and 8x2 on 16 simulated
 #      boards running flow3d-actor.wasm (built in step 86) over dyne_split::boards_sim's virtual network, without loss
 #      and with 10 % of the attempts lost and sent again; every board's CRC-32 equals the one from flow3d::run.
+#      Since issue #549 tau and the speed go as exact bits (CFG_BITS_HI, CFG_EXACT + key), and --write writes the 16
+#      boards' configurations and expected.txt for the hardware day (#548): 16 files of at most 4096 bytes.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1810,6 +1812,21 @@ if [ "$BL_GOT" = "$(tr -d '\r' < "$BL")" ] && printf '%s\n' "$BL_GOT" | grep -q 
   echo "boards-loss     PASS (output equals $BL; every board's CRC-32 as expected, 4x4 and 8x2, 0 % and 10 % loss)"
 else
   printf '%s\n' "$BL_GOT"; echo "boards-loss     FAIL (want the output in $BL; issue #543)"; fail=1
+fi
+BW="target/ci-549"; rm -rf "$BW"
+cargo run -q --release -p dyne-native --example g1_boards_loss -- --write "$BW" > /dev/null 2>&1 || true
+# (each count tolerates no match: under set -euo pipefail a failing test inside a pipeline would end the script)
+bw_n=0; bw_big=0
+for f in "$BW"/board-*.json; do
+  [ -f "$f" ] || continue
+  bw_n=$((bw_n + 1))
+  if [ "$(wc -c < "$f")" -gt 4096 ]; then bw_big=$((bw_big + 1)); fi
+done
+bw_e=$(grep -c '^[0-9]' "$BW/expected.txt" 2>/dev/null || true)
+if [ "$bw_n" = "16" ] && [ "$bw_e" = "16" ] && [ "$bw_big" = "0" ]; then
+  echo "boards-configs  PASS (16 configurations of at most 4096 bytes and expected.txt written for the hardware day; issue #549)"
+else
+  echo "boards-configs  FAIL (files: $bw_n, expected lines: $bw_e, over 4096 bytes: $bw_big; issue #549)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
