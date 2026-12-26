@@ -351,7 +351,9 @@
 #      boards running flow3d-actor.wasm (built in step 86) over dyne_split::boards_sim's virtual network, without loss
 #      and with 10 % of the attempts lost and sent again; every board's CRC-32 equals the one from flow3d::run.
 #      Since issue #549 tau and the speed go as exact bits (CFG_BITS_HI, CFG_EXACT + key), and --write writes the 16
-#      boards' configurations and expected.txt for the hardware day (#548): 16 files of at most 4096 bytes.
+#      boards' configurations and expected.txt for the hardware day (#548): 16 files of at most 4096 bytes, in
+#      dyne-split-plan's format, read back by wave2d_cluster.py, and scripts/hwday_airflow.py --dry-run prints the
+#      day's three steps (issue #551).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1817,16 +1819,31 @@ BW="target/ci-549"; rm -rf "$BW"
 cargo run -q --release -p dyne-native --example g1_boards_loss -- --write "$BW" > /dev/null 2>&1 || true
 # (each count tolerates no match: under set -euo pipefail a failing test inside a pipeline would end the script)
 bw_n=0; bw_big=0
-for f in "$BW"/board-*.json; do
+for f in "$BW"/cfg_idx*.json; do
   [ -f "$f" ] || continue
   bw_n=$((bw_n + 1))
   if [ "$(wc -c < "$f")" -gt 4096 ]; then bw_big=$((bw_big + 1)); fi
 done
-bw_e=$(grep -c '^[0-9]' "$BW/expected.txt" 2>/dev/null || true)
+bw_e=$(grep -c '^idx ' "$BW/expected.txt" 2>/dev/null || true)
 if [ "$bw_n" = "16" ] && [ "$bw_e" = "16" ] && [ "$bw_big" = "0" ]; then
   echo "boards-configs  PASS (16 configurations of at most 4096 bytes and expected.txt written for the hardware day; issue #549)"
 else
   echo "boards-configs  FAIL (files: $bw_n, expected lines: $bw_e, over 4096 bytes: $bw_big; issue #549)"; fail=1
+fi
+# issue #551: the files are in dyne-split-plan's format, so wave2d_cluster.py reads them as the hardware day will;
+# and the day's command prints its steps (configurations, solver, boards) without running them
+if [ -n "$PY" ]; then
+  if "$PY" -c "import sys; sys.path.insert(0, 'scripts'); import wave2d_cluster as w; e, s = w.read_plan(sys.argv[1]); \
+assert len(e['nodes']) == 16 and all(s.get((o, i)) == j for (j, i), o in s.items()); \
+c = w.plan_payload(sys.argv[1], 5, ['n%d' % k for k in range(16)], {}, 1); assert all(p['peer'].startswith('n') for p in c['ifaces'])" "$BW" \
+     && "$PY" scripts/hwday_airflow.py run --nodes 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 --broker 127.0.0.1 \
+          --test-drop 0.1 --out target/ci-551 --dry-run | grep -c '^configurations: \|^solver: \|^boards: .*--test-drop 0.1' | grep -q '^3$'; then
+    echo "hwday-airflow   PASS (the configurations read back with wave2d_cluster.py: 16 boards, both ends of every link, peers filled; the day's command prints its 3 steps)"
+  else
+    echo "hwday-airflow   FAIL (issue #551)"; fail=1
+  fi
+else
+  echo "hwday-airflow   SKIP (no Python)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
