@@ -1815,9 +1815,14 @@ else
 fi
 BW="target/ci-549"; rm -rf "$BW"
 cargo run -q --release -p dyne-native --example g1_boards_loss -- --write "$BW" > /dev/null 2>&1 || true
-bw_n=$(ls "$BW"/board-*.json 2>/dev/null | wc -l | tr -d ' ')
-bw_e=$(grep -c '^[0-9]' "$BW/expected.txt" 2>/dev/null || echo 0)
-bw_big=$(for f in "$BW"/board-*.json; do [ -f "$f" ] && [ "$(wc -c < "$f")" -gt 4096 ] && echo "$f"; done | wc -l | tr -d ' ')
+# (each count tolerates no match: under set -euo pipefail a failing test inside a pipeline would end the script)
+bw_n=0; bw_big=0
+for f in "$BW"/board-*.json; do
+  [ -f "$f" ] || continue
+  bw_n=$((bw_n + 1))
+  if [ "$(wc -c < "$f")" -gt 4096 ]; then bw_big=$((bw_big + 1)); fi
+done
+bw_e=$(grep -c '^[0-9]' "$BW/expected.txt" 2>/dev/null || true)
 if [ "$bw_n" = "16" ] && [ "$bw_e" = "16" ] && [ "$bw_big" = "0" ]; then
   echo "boards-configs  PASS (16 configurations of at most 4096 bytes and expected.txt written for the hardware day; issue #549)"
 else
