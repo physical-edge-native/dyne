@@ -1,0 +1,307 @@
+//! The data a conversion is trained and measured on, and the measure (issue #561).
+//!
+//! The data are inputs of the original model: either read from a file, or generated from a seed. Generation
+//! uses whole-number arithmetic for the random bits and additions, multiplications, divisions and square roots of
+//! IEEE 754 for the rest, in a fixed order, so the same seed gives the same bits on every platform. A part of the
+//! data is set aside: training never reads it, and the measure is computed on it.
+//!
+//! **The measure**, on the data set aside: `1 − ‖converted − original‖₂ / ‖original‖₂` over all outputs of all
+//! samples (`one_minus_relative_l2`). When the data come with the right answers:
+//! `(1 − ‖converted − answer‖₂ / ‖answer‖₂) / (1 − ‖original − answer‖₂ / ‖answer‖₂)` (`score_ratio`).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::prelude::v1::*;
+use std::format;
+
+use crate::error::{SplitError, SplitResult};
+use crate::sha256::Sha256;
+
+/// The distribution of generated inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Distribution {
+    /// Independent standard normal values.
+    Normal,
+    /// Independent values uniform in `[-1, 1)`.
+    Uniform,
+}
+
+impl Distribution {
+    pub fn name(self) -> &'static str {
+        match self {
+            Distribution::Normal => "normal",
+            Distribution::Uniform => "uniform",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Distribution> {
+        match s {
+            "normal" => Some(Distribution::Normal),
+            "uniform" => Some(Distribution::Uniform),
+            _ => None,
+        }
+    }
+}
+
+/// Where the data come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Data {
+    /// `count` inputs for training and `held_out` more for the measure, generated from `seed`.
+    Generated { seed: u64, count: usize, held_out: usize, distribution: Distribution },
+    /// Inputs given by the caller (a data file): `held_out` of them, the last ones, are set aside for the
+    /// measure. `answers`, if given, holds the right output for every input. `sha256` is the hash of the file.
+    Given { inputs: Vec<Vec<f64>>, answers: Option<Vec<Vec<f64>>>, held_out: usize, sha256: String },
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Data::Generated { seed: 0, count: 1024, held_out: 128, distribution: Distribution::Normal }
+    }
+}
+
+impl Data {
+    /// Generated data with one eighth as many inputs again set aside for the measure (at least one).
+    pub fn generated(seed: u64, count: usize, distribution: Distribution) -> Data {
+        Data::Generated { seed, count, held_out: (count / 8).max(1), distribution }
+    }
+
+    /// Reads the text of a data file: one sample per line, numbers separated by spaces or commas; `n` numbers
+    /// (the input) or `2 n` numbers (the input, then the right output), the same on every line. Empty lines and
+    /// lines starting with `#` are skipped. One eighth of the samples, the last ones, are set aside (at least
+    /// one). `E_BAD_INPUT` with the line otherwise.
+    pub fn from_text(text: &str, n: usize) -> SplitResult<Data> {
+        let mut inputs = Vec::new();
+        let mut answers = Vec::new();
+        for (k, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let bad = |reason: String| SplitError::bad_input(format!("data: line {}", k + 1), reason);
+            let mut row = Vec::new();
+            for word in line.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+                row.push(word.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| bad(format!("{word:?} is not a finite number")))?);
+            }
+            if row.len() == 2 * n {
+                answers.push(row.split_off(n));
+            } else if row.len() != n {
+                return Err(bad(format!("{} numbers; the model has {n} inputs (a line holds {n} numbers, or {} with the right outputs)", row.len(), 2 * n)));
+            }
+            inputs.push(row);
+        }
+        if !answers.is_empty() && answers.len() != inputs.len() {
+            return Err(SplitError::bad_input("data", "some lines hold the right outputs and some do not"));
+        }
+        if inputs.len() < 2 {
+            return Err(SplitError::bad_input("data", "at least two samples are needed: one to train on and one to measure on"));
+        }
+        let held_out = (inputs.len() / 8).max(1);
+        Ok(Data::Given { inputs, answers: (!answers.is_empty()).then_some(answers), held_out, sha256: crate::sha256::sha256_hex(text.as_bytes()) })
+    }
+}
+
+/// The data ready for use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Samples {
+    pub train: Vec<Vec<f64>>,
+    pub held_out: Vec<Vec<f64>>,
+    /// The right outputs of the held-out inputs, if the data came with them.
+    pub held_out_answers: Option<Vec<Vec<f64>>>,
+    /// SHA-256 of the data: of the file, or of the generated values (64-bit, little-endian, training inputs
+    /// first).
+    pub sha256: String,
+}
+
+/// A generator of random bits with a 64-bit state (SplitMix64): whole-number arithmetic only.
+#[derive(Clone, Debug)]
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `(0, 1)`: 53 random bits plus one half, over `2^53`.
+    pub fn unit(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0)
+    }
+
+    /// Uniform in `[-1, 1)`.
+    pub fn symmetric(&mut self) -> f64 {
+        2.0 * self.unit() - 1.0
+    }
+
+    /// Standard normal: the inverse of the normal distribution function at a uniform value.
+    pub fn normal(&mut self) -> f64 {
+        inverse_normal(self.unit())
+    }
+}
+
+/// The natural logarithm of a positive, normal number, from additions, multiplications and divisions in a fixed
+/// order: `x = m * 2^k` with `m` in `[1/√2, √2)`, `ln m = 2 atanh((m − 1) / (m + 1))` by its series.
+fn ln(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let mut k = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut m = f64::from_bits((bits & ((1u64 << 52) - 1)) | (1023u64 << 52));
+    if m > core::f64::consts::SQRT_2 {
+        m *= 0.5;
+        k += 1;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    // |z| < 0.1716, so 20 terms leave less than 1e-30
+    let mut sum = 0.0f64;
+    let mut n = 39.0f64;
+    while n >= 1.0 {
+        sum = sum * z2 + 1.0 / n;
+        n -= 2.0;
+    }
+    2.0 * z * sum + k as f64 * core::f64::consts::LN_2
+}
+
+/// The inverse of the standard normal distribution function for `0 < p < 1` (P. J. Acklam's rational
+/// approximation, relative error below 1.2e-9).
+fn inverse_normal(p: f64) -> f64 {
+    const A: [f64; 6] = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00];
+    const B: [f64; 5] = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01];
+    const C: [f64; 6] = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00];
+    const D: [f64; 4] = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00];
+    const LOW: f64 = 0.02425;
+    let tail = |q: f64| (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5]) / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0);
+    if p < LOW {
+        tail(libm::sqrt(-2.0 * ln(p)))
+    } else if p <= 1.0 - LOW {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        -tail(libm::sqrt(-2.0 * ln(1.0 - p)))
+    }
+}
+
+/// Makes the samples for a model of `n` inputs. `E_BAD_INPUT` for data of another width, for no training sample
+/// or for none set aside.
+pub fn samples(data: &Data, n: usize) -> SplitResult<Samples> {
+    match data {
+        Data::Generated { seed, count, held_out, distribution } => {
+            if *count == 0 || *held_out == 0 {
+                return Err(SplitError::bad_input("data-gen", "at least one sample to train on and one set aside are needed"));
+            }
+            let mut rng = Rng(*seed);
+            let mut hash = Sha256::new();
+            let mut draw = |many: usize| -> Vec<Vec<f64>> {
+                (0..many)
+                    .map(|_| {
+                        (0..n)
+                            .map(|_| {
+                                let v = match distribution {
+                                    Distribution::Normal => rng.normal(),
+                                    Distribution::Uniform => rng.symmetric(),
+                                };
+                                hash.update(&v.to_le_bytes());
+                                v
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            let train = draw(*count);
+            let held = draw(*held_out);
+            Ok(Samples { train, held_out: held, held_out_answers: None, sha256: hash.finish_hex() })
+        }
+        Data::Given { inputs, answers, held_out, sha256 } => {
+            if let Some(k) = inputs.iter().position(|x| x.len() != n) {
+                return Err(SplitError::bad_input(format!("data[{k}]"), format!("{} values; the model has {n} inputs", inputs[k].len())));
+            }
+            if let Some(a) = answers {
+                if a.len() != inputs.len() || a.iter().any(|y| y.len() != n) {
+                    return Err(SplitError::bad_input("data", "every input needs its right output, as many values as the model has outputs"));
+                }
+            }
+            if *held_out == 0 || *held_out >= inputs.len() {
+                return Err(SplitError::bad_input("data", "at least one sample to train on and one set aside are needed"));
+            }
+            let cut = inputs.len() - held_out;
+            Ok(Samples {
+                train: inputs[..cut].to_vec(),
+                held_out: inputs[cut..].to_vec(),
+                held_out_answers: answers.as_ref().map(|a| a[cut..].to_vec()),
+                sha256: sha256.clone(),
+            })
+        }
+    }
+}
+
+/// `1 − ‖got − want‖₂ / ‖want‖₂` over all values of all samples, summed in order. When `want` is all zero: 1 if
+/// `got` is too, else 0.
+pub fn one_minus_relative_l2(got: &[Vec<f64>], want: &[Vec<f64>]) -> f64 {
+    let mut diff = 0.0f64;
+    let mut norm = 0.0f64;
+    for (g, w) in got.iter().zip(want) {
+        for (a, b) in g.iter().zip(w) {
+            diff += (a - b) * (a - b);
+            norm += b * b;
+        }
+    }
+    if norm == 0.0 {
+        return if diff == 0.0 { 1.0 } else { 0.0 };
+    }
+    1.0 - libm::sqrt(diff / norm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_logarithm_and_the_normal_values_are_close_to_the_library() {
+        for &x in &[1e-300, 1e-9, 0.02, 0.5, 0.9, 1.0, 1.5, 7.0, 1e12] {
+            assert!((ln(x) - libm::log(x)).abs() <= 1e-14 * libm::log(x).abs().max(1.0), "{x}");
+        }
+        // the distribution function of the inverse is the argument
+        for &p in &[1e-9, 0.001, 0.02425, 0.3, 0.5, 0.7, 0.99, 1.0 - 1e-7] {
+            let x = inverse_normal(p);
+            let back = 0.5 * (1.0 + libm::erf(x / core::f64::consts::SQRT_2));
+            assert!((back - p).abs() <= 1e-7 * p.min(1.0 - p), "{p} {x} {back}");
+        }
+    }
+
+    #[test]
+    fn generated_data_are_the_same_for_the_same_seed_and_normal() {
+        let d = Data::generated(7, 4000, Distribution::Normal);
+        let a = samples(&d, 3).unwrap();
+        let b = samples(&d, 3).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.held_out.len(), 500);
+        assert_ne!(a.sha256, samples(&Data::generated(8, 4000, Distribution::Normal), 3).unwrap().sha256);
+        let all: Vec<f64> = a.train.iter().flatten().copied().collect();
+        let mean = all.iter().sum::<f64>() / all.len() as f64;
+        let var = all.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / all.len() as f64;
+        assert!(mean.abs() < 0.03 && (var - 1.0).abs() < 0.05, "{mean} {var}");
+    }
+
+    #[test]
+    fn a_data_file_is_read_line_by_line() {
+        let d = Data::from_text("# two inputs\n1 2\n3, 4\n\n5 6\n", 2).unwrap();
+        let s = samples(&d, 2).unwrap();
+        assert_eq!((s.train.len(), s.held_out.len()), (2, 1));
+        assert_eq!(s.held_out[0], vec![5.0, 6.0]);
+        let with = Data::from_text("1 2 3 4\n5 6 7 8\n", 2).unwrap();
+        assert_eq!(samples(&with, 2).unwrap().held_out_answers, Some(vec![vec![7.0, 8.0]]));
+        let e = Data::from_text("1 2\n3\n", 2).unwrap_err();
+        assert_eq!(e.code.as_str(), "E_BAD_INPUT");
+        assert!(e.to_json().contains("line 2"));
+    }
+
+    #[test]
+    fn the_measure_is_one_for_equal_outputs() {
+        let w = vec![vec![3.0, 4.0]];
+        assert_eq!(one_minus_relative_l2(&w, &w), 1.0);
+        assert_eq!(one_minus_relative_l2(&[vec![0.0, 0.0]], &w), 0.0);
+        assert!((one_minus_relative_l2(&[vec![3.0, 4.5]], &w) - 0.9).abs() < 1e-15);
+    }
+}
