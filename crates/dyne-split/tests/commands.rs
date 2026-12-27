@@ -421,3 +421,29 @@ fn a_mode_that_is_not_implemented_and_a_wrong_command_line_stop_with_the_structu
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_other_commands_fail_with_the_structured_error_too() {
+    let dir = scratch("errors");
+    let out = dir.join("out");
+    let one_json_line = |o: &Output, code: &str, status: i32| {
+        assert_eq!(o.status.code(), Some(status));
+        let err = text(&o.stderr);
+        assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+        assert!(err.starts_with(&format!("{{\"code\":\"{code}\",\"message\":\"")) && err.trim_end().ends_with("}}"), "{err}");
+        assert!(!out.exists());
+    };
+    let plan = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_dyne-split-plan")).args(["--out", out.to_str().unwrap()]).args(args).output().unwrap();
+    one_json_line(&plan(&["--mode", "realtime"]), "E_MODE_UNSUPPORTED", 1);
+    one_json_line(&plan(&["--mode", "sometimes"]), "E_BAD_INPUT", 1);
+    one_json_line(&plan(&["--colour", "red"]), "E_BAD_INPUT", 1);
+    one_json_line(&plan(&["--split", "spiral:3"]), "E_BAD_INPUT", 1);
+    // a plan the firmware cannot carry keeps its exit status 2: 30 strips of a 200-point-wide grid send more values
+    // over a link than a board's message holds
+    one_json_line(&plan(&["--grid", "200x90", "--split", "rect:1x30", "--steps", "2"]), "E_MODE_UNSUPPORTED", 2);
+    let compare = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_dyne-split-compare")).args(args).output().unwrap();
+    one_json_line(&compare(&["--predict", "--grid", "many", "--devices", "4", "--us-per-point", "67", "--rtt-ms", "4"]), "E_BAD_INPUT", 1);
+    one_json_line(&compare(&["--predict", "--devices", "4"]), "E_BAD_INPUT", 1);
+    one_json_line(&compare(&["--ops-per-point", "lots"]), "E_BAD_INPUT", 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -174,12 +174,10 @@ fn predict(args: &[String]) {
     let get = |name: &str, default: Option<f64>| -> f64 {
         match args.iter().position(|a| a == name) {
             Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
-                eprintln!("dyne-split-compare: {name} needs a number");
-                std::process::exit(1)
+                dyne_split::error::SplitError::bad_input("command line", format!("{name} needs a number")).exit()
             }),
             None => default.unwrap_or_else(|| {
-                eprintln!("dyne-split-compare --predict: {name} is required");
-                std::process::exit(1)
+                dyne_split::error::SplitError::bad_input("command line", format!("--predict: {name} is required")).exit()
             }),
         }
     };
@@ -249,8 +247,7 @@ fn main() {
         Some(Some("heat2d")) => HEAT2D.per_point,
         Some(Some("wave2d")) => WAVE2D.per_point,
         Some(v) => v.and_then(|v| v.parse().ok()).unwrap_or_else(|| {
-            eprintln!("dyne-split-compare: --ops-per-point needs heat2d, wave2d or a number");
-            std::process::exit(1)
+            dyne_split::error::SplitError::bad_input("command line", "--ops-per-point needs heat2d, wave2d or a number").exit()
         }),
     };
     let point = Vertex { ops, memory: 16, out_bytes: 8, raw_owner: None };
