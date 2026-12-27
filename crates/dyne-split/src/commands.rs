@@ -157,6 +157,23 @@ fn load_network(bytes: &[u8], place: &str) -> Result<std::boxed::Box<mlp_core::M
     Ok(m)
 }
 
+fn dense_of(bytes: &[u8], place: &str) -> Result<crate::dense::Network, SplitError> {
+    crate::dense::Network::from_mlp(&*load_network(bytes, place)?)
+}
+
+/// `graph` with its blocks written out as single couplings, with the weights of the network `model` (the bytes
+/// of a `.dynm` file). The matcher and the run work on this; the plan records the hash of `graph` as given.
+fn expanded(graph: &CouplingGraph, model: Option<&[u8]>) -> Result<CouplingGraph, SplitError> {
+    if graph.blocks().is_empty() {
+        return Ok(graph.clone());
+    }
+    let Some(bytes) = model else {
+        return Err(SplitError::bad_input("graph.dcg", "its couplings are blocks of weights, and there is no model.dynm to read the weights from"));
+    };
+    let net = dense_of(bytes, "model.dynm")?;
+    crate::blocks::expand(graph, &|block, row, col| net.weight(block, row as usize, col as usize))
+}
+
 impl Input {
     /// Reads an input file; its kind is its extension (see the module's description).
     pub fn read(path: &Path) -> Result<Input, SplitError> {
@@ -187,7 +204,8 @@ impl Input {
     pub fn graph(&self) -> Result<CouplingGraph, SplitError> {
         match self {
             Input::Problem { file, .. } => Ok(file.graph().map_err(SplitError::from)?.graph),
-            Input::Network { bytes } => crate::entries::mlp(&*load_network(bytes, "model")?, Rational::ONE).map_err(SplitError::from),
+            // couplings as blocks, one per layer, the weights by their SHA-256 (the form of large models)
+            Input::Network { bytes } => crate::blocks::dense_graph(&dense_of(bytes, "model")?, Rational::ONE),
             Input::Body { xml } => crate::entries::mjcf(xml, &BodyCosts::default()).map_err(SplitError::from),
             Input::Graph { graph } => Ok(graph.clone()),
         }
@@ -365,9 +383,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         // the template's fields say the form their run exchanges in (flux for heat, wave and vibration), and the plan
         // is counted in it; `run` checks the plan's form before it runs
         Input::Problem { file, .. } => partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &with("classical")),
-        Input::Network { .. } => {
+        Input::Network { bytes } => {
             let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
-            partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
+            let net = dense_of(bytes, "model")?;
+            let weight = |block: usize, row: u64, col: u64| net.weight(block, row as usize, col as usize);
+            crate::plan::partition_graph_with_weights(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"), &weight)
         }
         Input::Body { .. } => {
             let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
@@ -436,7 +456,10 @@ struct Output {
 fn read_output(dir: &Path) -> Result<Output, SplitError> {
     let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
-    let demand = Demand::from_graph(&graph);
+    // a network's graph holds blocks; the demand is counted on the single couplings
+    let model_path = dir.join("model.dynm");
+    let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
+    let demand = Demand::from_graph(&expanded(&graph, model.as_deref())?);
     Ok(Output { plan, graph, demand })
 }
 
@@ -627,7 +650,8 @@ fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
 }
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, fixed: &[(String, Q)], settings: &RunSettings) -> Result<RunReport, SplitError> {
-    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(graph) };
+    let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
+    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?) };
     let table = out.plan.exchange_table(&out.demand)?;
     let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect::<Vec<_>>();
     let mut text = String::new();

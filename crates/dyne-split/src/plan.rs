@@ -1640,11 +1640,7 @@ pub fn partition_graph_with_weights(
     if graph.blocks().is_empty() {
         return partition_graph(graph, devices, settings, provenance, options);
     }
-    let mut couplings = graph.couplings().to_vec();
-    for (k, block) in graph.blocks().iter().enumerate() {
-        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
-    }
-    let plain = crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?;
+    let plain = crate::blocks::expand(graph, weight)?;
     let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
     p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
     Ok(p)
