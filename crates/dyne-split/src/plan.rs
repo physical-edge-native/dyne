@@ -1469,6 +1469,20 @@ impl PartitionPlan {
         J::Obj(keys)
     }
 
+    /// Whether `other` splits the model the same way: the same parts and the same interfaces, apart from what
+    /// only describes the networks on the way (an interface's latency and transfer time). A plan made again
+    /// after a network's strength changed is the same split when only those differ, and need not be switched to.
+    pub fn same_split(&self, other: &PartitionPlan) -> bool {
+        self.parts == other.parts
+            && self.interfaces.len() == other.interfaces.len()
+            && self.interfaces.iter().zip(&other.interfaces).all(|(a, b)| {
+                let mut b = b.clone();
+                b.latency_s = a.latency_s;
+                b.transfer_s = a.transfer_s;
+                *a == b
+            })
+    }
+
     /// The canonical bytes of `plan.json`: one line, a line end at the end.
     pub fn to_json(&self) -> String {
         let mut out = self.json().text();
