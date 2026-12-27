@@ -165,3 +165,42 @@ fn what_cannot_be_run_says_so() {
     table.flows.retain(|f| f.from < f.to);
     assert_eq!(code(run_builtin("heat", &inst, &start(64), Some(&table), 1).unwrap_err()), "E_PLAN_INVALID");
 }
+
+#[test]
+fn a_run_continued_from_a_state_gives_the_uninterrupted_runs_bits() {
+    use dyne_split::builtin_run::{run_builtin_from, BuiltinState};
+    let cases: Vec<(&str, ProblemInstance, usize)> = vec![
+        ("heat", heat(&[12, 10]), 120),
+        ("wave", ProblemInstance::new(&[12, 10], r(1, 20), r(1, 1000)).with("c", r(10, 1)), 120),
+        ("vibration", ProblemInstance::new(&[12, 10], r(1, 20), r(1, 1000)).with("k", r(40000, 1)).with("m", r(1, 1)), 120),
+        ("lbm", ProblemInstance::new(&[6, 6, 4], r(1, 1), r(1, 1)).with("tau", r(3, 5)), 144),
+    ];
+    for (kind, inst, units) in cases {
+        let initial = start(units);
+        let four = split(kind, &inst, 4);
+        let two = split(kind, &inst, 2);
+        let t4 = four.plan.exchange_table(&four.demand).unwrap();
+        let t2 = two.plan.exchange_table(&two.demand).unwrap();
+        let whole = run_builtin(kind, &inst, &initial, Some(&t4), 30).unwrap();
+        // 1 step, 10 steps, 0 steps, then the rest under another split, then on one device
+        let mut state = BuiltinState::initial(kind, &initial);
+        let mut states = Vec::new();
+        let mut flux_steps = Vec::new();
+        for (table, steps) in [(Some(&t4), 1u64), (Some(&t4), 10), (Some(&t4), 0), (Some(&t2), 12), (None, 7)] {
+            let (run, next) = run_builtin_from(kind, &inst, &state, table, steps).unwrap();
+            assert_eq!(next.step, state.step + steps);
+            flux_steps.extend(run.flux.iter().map(|f| f.step));
+            states.extend(run.states);
+            state = next;
+        }
+        assert_eq!(states.len(), 30);
+        for (s, (a, b)) in states.iter().zip(&whole.states).enumerate() {
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{kind}: step {} differs after continuing", s + 1);
+        }
+        assert_eq!(state.values, whole.states[29]);
+        if kind != "lbm" {
+            // the flux records carry the run's step numbers on
+            assert_eq!((flux_steps.iter().min(), flux_steps.iter().max()), (Some(&0), Some(&22)));
+        }
+    }
+}
