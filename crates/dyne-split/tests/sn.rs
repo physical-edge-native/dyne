@@ -359,3 +359,38 @@ fn training_that_does_not_reach_the_threshold_in_its_steps_stops_with_the_measur
     let direct = sn::convert(&original, &places, &devices, &Settings { direct_conversion: true, ..s }).unwrap();
     assert_eq!(direct.equivalence.steps, 0);
 }
+
+#[test]
+fn a_model_fed_its_own_output_needs_a_gain_shown_to_be_below_one() {
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let places = Places::sequence(6).unwrap();
+    // every place keeps half of its value and takes a fifth of each neighbour's: every row and column sums to
+    // at most 9/10
+    let damped = |own: f64| {
+        let n = 6;
+        let mut a = vec![0.0; n * n];
+        for i in 0..n {
+            a[i * n + i] = own;
+            if i > 0 {
+                a[i * n + i - 1] = 0.2;
+            }
+            if i + 1 < n {
+                a[i * n + i + 1] = 0.2;
+            }
+        }
+        Original::Linear(LinearModel::from_dense(Format::F64, n, &a, &vec![0.0; n]))
+    };
+    let s = Settings { recurrent: true, ..settings() };
+    let c = sn::convert(&damped(0.5), &places, &devices, &s).unwrap();
+    let st = &c.plan.guarantees.stability;
+    assert_eq!((st.status.as_str(), st.method.as_str()), ("verified", "small_gain"));
+    let product = Rational::parse(&st.evidence.iter().find(|(k, _)| k == "gain_product").unwrap().1).unwrap();
+    assert!(product >= Rational::parse("0.9").unwrap() && product < Rational::parse("0.900001").unwrap(), "{}", product.text());
+    // the heat step keeps the total: its gain is 1, which the bound cannot show to be below 1
+    let heat = Original::Linear(heat_step(6, 1, 0.2, Format::F64));
+    let e = sn::convert(&heat, &places, &devices, &s).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_STABILITY_UNVERIFIED");
+    let c = sn::convert(&heat, &places, &devices, &Settings { allow_unverified: true, ..s }).unwrap();
+    assert_eq!(c.plan.guarantees.stability.status, "unverified");
+    assert!(c.plan_json().contains("\"status\":\"unverified\""));
+}
