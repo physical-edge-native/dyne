@@ -149,3 +149,39 @@ fn a_layer_of_four_mebibytes_is_split_inside_the_layer_and_runs_with_the_same_bi
     let e = partition_graph(&wide, &devices, &settings, &Provenance::default(), &PlanOptions::default()).unwrap_err();
     assert_eq!(e.code, ErrorCode::InfeasibleMemory);
 }
+
+/// The same network given to the split with its couplings as blocks: the same assignment as edge by edge, and
+/// the plan records the hash of the graph with blocks.
+#[test]
+fn a_graph_with_blocks_is_split_like_the_same_graph_edge_by_edge() {
+    use dyne_split::blocks::dense_blocks;
+    use dyne_split::coupling::CouplingGraph;
+    use dyne_split::plan::partition_graph_with_weights;
+    let (n_in, n_out) = (24usize, 16usize);
+    let onnx = one_layer_onnx(n_in, n_out, &numbers(3, n_in * n_out), &numbers(4, n_out));
+    let net = Network::from_onnx(&onnx).unwrap();
+    let rate = Rational::new(10, 1).unwrap();
+    let by_edge = dense_network_sized(&net.widths(), &|l, i, j| net.weight(l, i, j), rate, net.bytes_per_weight()).unwrap();
+    let blocks = dense_blocks(&net).unwrap();
+    let with_blocks = CouplingGraph::with_blocks(by_edge.fields().to_vec(), by_edge.units().to_vec(), vec![], blocks).unwrap();
+    let settings = Settings { explain: false, ..Settings::default() };
+    let devices = two_devices(64 * MIB);
+    let weight = |block: usize, row: u64, col: u64| net.weight(block, row as usize, col as usize);
+    let p = partition_graph_with_weights(&with_blocks, &devices, &settings, &Provenance::default(), &PlanOptions::default(), &weight).unwrap();
+    // the block's couplings carry one value of the format (4 bytes here); edge by edge the entry counts 8: compare the assignment with an edge-by-edge graph of the same bytes
+    let mut same_bytes = by_edge.couplings().to_vec();
+    same_bytes.iter_mut().for_each(|c| c.bytes = 4);
+    let plain = CouplingGraph::new(by_edge.fields().to_vec(), by_edge.units().to_vec(), same_bytes).unwrap();
+    let q = partition_graph(&plain, &devices, &settings, &Provenance::default(), &PlanOptions::default()).unwrap();
+    assert_eq!(p.matching.device, q.matching.device);
+    assert_eq!(p.plan.interfaces.len(), q.plan.interfaces.len());
+    assert_eq!(p.plan.input.graph_sha256, dyne_split::dcg::sha256_hex(&with_blocks));
+    assert_ne!(p.plan.input.graph_sha256, q.plan.input.graph_sha256);
+    // other weights than the block's are refused
+    let wrong = |_: usize, _: u64, _: u64| 1.0;
+    let e = partition_graph_with_weights(&with_blocks, &devices, &settings, &Provenance::default(), &PlanOptions::default(), &wrong).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadInput);
+    // a graph without blocks goes through unchanged
+    let r = partition_graph_with_weights(&plain, &devices, &settings, &Provenance::default(), &PlanOptions::default(), &wrong).unwrap();
+    assert_eq!(r.plan.input.graph_sha256, q.plan.input.graph_sha256);
+}

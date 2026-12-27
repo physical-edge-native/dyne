@@ -250,6 +250,23 @@ pub fn dense_blocks(net: &Network) -> SplitResult<Vec<Block>> {
     Ok(out)
 }
 
+/// The coupling graph of a dense network with its couplings as blocks: the fields and units of
+/// [`crate::entries::dense_network_with`] (a row's memory counted in the model's weight type) and one block per
+/// layer from [`dense_blocks`], no single coupling. Split it with
+/// [`crate::plan::partition_graph_with_weights`] and `&|block, row, col| net.weight(block, row as usize, col as
+/// usize)`. Its hash contains the weights' SHA-256 and differs from the hash of the same network's graph
+/// written edge by edge.
+#[cfg(feature = "std")]
+pub fn dense_graph(net: &Network, rate_hz: Rational) -> SplitResult<crate::coupling::CouplingGraph> {
+    let blocks = dense_blocks(net)?;
+    // the entry's fields and units, without its couplings
+    let mut options = crate::entries::DenseOptions::new(rate_hz);
+    options.weight_bytes = net.bytes_per_weight();
+    options.prune_zero_weights = true;
+    let units_only = crate::entries::dense_network_with(&net.widths(), &|_, _, _| 0.0, &options)?;
+    Ok(crate::coupling::CouplingGraph::with_blocks(units_only.fields().to_vec(), units_only.units().to_vec(), Vec::new(), blocks)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +408,24 @@ mod tests {
         let plain = crate::entries::dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), Rational::new(10, 1).unwrap()).unwrap();
         assert!(plain.blocks().is_empty() && !crate::dcg::to_text(&plain).contains("blocks"));
         assert_ne!(crate::dcg::sha256_hex(&plain), crate::dcg::sha256_hex(&g));
+    }
+
+    #[test]
+    fn the_dense_graph_with_blocks_has_the_units_of_the_edge_graph() {
+        let net = network(&[3, 4, 2], 1);
+        let rate = Rational::new(10, 1).unwrap();
+        let g = dense_graph(&net, rate).unwrap();
+        let by_edge = crate::entries::dense_network_sized(&net.widths(), &|l, i, j| net.weight(l, i, j), rate, 4).unwrap();
+        assert_eq!((g.units(), g.fields()), (by_edge.units(), by_edge.fields()));
+        assert!(g.couplings().is_empty());
+        assert_eq!(g.blocks().iter().map(|b| b.edges()).sum::<u128>(), by_edge.couplings().len() as u128);
+        // the same pairs, written out
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        for (k, b) in g.blocks().iter().enumerate() {
+            pairs.extend(b.couplings(&|r, c| net.weight(k, r as usize, c as usize)).unwrap().iter().map(|c| (c.src, c.dst)));
+        }
+        pairs.sort_unstable();
+        assert_eq!(pairs, by_edge.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>());
     }
 
     #[test]
