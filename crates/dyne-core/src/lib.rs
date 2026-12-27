@@ -7,7 +7,8 @@
 //!   per-device seeds;
 //! - [`event`]: event queue in virtual time (discrete-event simulation);
 //! - [`net`]: virtual network with loss, delay jitter and partitions;
-//! - [`actor`]: loading and calling a 1D WebAssembly solver ("actor") with wasmi;
+//! - [`actor`]: loading and calling a 1D WebAssembly solver ("actor") with wasmi (needs the
+//!   `std` feature, on by default);
 //! - [`transparent`]: coefficients for a boundary that lets heat flow out as if the
 //!   material continued without end;
 //! - [`wire`]: the message format (re-export of `dyne-wire`).
@@ -18,8 +19,18 @@
 //! which random numbers are drawn or events are delivered changes results, and the
 //! regression suite would report it.
 
+//!
+//! Without the `std` feature the crate is `no_std` with `alloc` and builds for a
+//! microcontroller; only [`actor`] is left out.
+
+#![no_std]
 #![warn(missing_docs)]
 
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+#[cfg(feature = "std")]
 pub mod actor;
 pub mod event;
 pub mod net;

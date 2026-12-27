@@ -3,8 +3,9 @@
 //! Ordering rule (needed for determinism): events at the same time are delivered in the
 //! order in which they were scheduled. No wall clock is used.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use alloc::collections::BinaryHeap;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 /// A queue of events of type `E` ordered by virtual time, then by scheduling order.
 pub struct EventQueue<E> {
