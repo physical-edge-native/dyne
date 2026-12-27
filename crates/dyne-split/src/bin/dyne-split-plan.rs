@@ -45,7 +45,11 @@
 //! for the cost model from a written device map; with the shorthand, and without `--devices` (4 devices, as before
 //! the device map existed), it keeps its placeholder figures. The device map the plan was made for is written to
 //! `DIR/device.yaml` (the text given, or the generated one) with its canonical `DIR/resource.yaml`. Errors of the
-//! device map are one line of JSON on the standard error output (exit status 1). The splits themselves are the
+//! device map are one line of JSON on the standard error output (exit status 1). `--mode exact` is the default and
+//! the only mode; `--mode realtime` stops with `E_MODE_UNSUPPORTED`. Every failure is that one line of JSON: a wrong
+//! command line is `E_BAD_INPUT` (exit status 1); a plan the firmware cannot carry is `E_MODE_UNSUPPORTED` with
+//! exit status 2 and simulated boards that differ are `E_PLAN_INVALID` with exit status 3 (the two statuses are
+//! the ones this tool always had, and the regression check tests them). The splits themselves are the
 //! fixed forms above, or **`--split match`**: the model's graph (a grid point exchanges a flux of strength `r` or
 //! `(c·dt/h)²` with its neighbours; a network's rows read values) is matched against the device map
 //! (`dyne_split::plan::partition_graph`), the boards' files are written for that split (device `i` is the device
@@ -89,6 +93,7 @@ fn main() {
     let (mut model, mut dynm, mut seed) =
         ("heat".to_string(), "crates/split-actor/models/test-67-48-48-8.dynm".to_string(), 1u64);
     let mut floats = Floats::Exact;
+    let mut mode = "exact".to_string();
     let (mut devices_arg, mut check_wasm, mut net_opt) = (None::<String>, None::<String>, "0.1,2000,2000".to_string());
     let (mut nu2, mut h_wave, mut gauss) = (0.25f64, 0.025f64, "0.3,0.6,0.08,1.0".to_string());
     while let Some(k) = a.next() {
@@ -109,6 +114,7 @@ fn main() {
             "--h" => h_wave = v.parse().unwrap_or_else(|_| die("bad --h")),
             "--gauss" => gauss = v,
             "--devices" => devices_arg = Some(v),
+            "--mode" => mode = v,
             "--check-wasm" => check_wasm = Some(v),
             "--net" => net_opt = v,
             "--input-seed" => seed = v.parse().unwrap_or_else(|_| die("bad --input-seed")),
@@ -123,6 +129,12 @@ fn main() {
         }
     }
     let out = out.unwrap_or_else(|| die("--out DIR is required"));
+    // the mode (issue #561): the boards advance in step (`exact`); `realtime` is not implemented and stops
+    match mode.as_str() {
+        "exact" => {}
+        "realtime" => SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every board advances in step, and the result equals one device bit for bit").exit(),
+        other => die(&format!("--mode: exact or realtime (not {other})")),
+    }
     // the device map (issue #561): a device.yaml, or a whole number as the shorthand that generates one
     let given = devices_arg.as_deref().map(|v| DeviceMapInput::from_arg(Some(v)).unwrap_or_else(|e| e.exit()));
     let given_resource = given.as_ref().map(|m| m.resource().unwrap_or_else(|e| e.exit()));
@@ -310,7 +322,7 @@ fn main() {
     let boards = match made {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("dyne-split-plan: the firmware cannot carry this plan: {e}");
+            SplitError::mode_unsupported("exact", format!("the firmware cannot carry this plan: {e}")).report();
             exit(2)
         }
     };
@@ -329,17 +341,23 @@ fn main() {
         let r = match run_boards(&wasm, &boards, run_steps, &net_o) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("dyne-split-plan: the simulated boards could not run the plan: {e:?}");
+                SplitError::plan_invalid("simulated boards", path.clone(), format!("the simulated boards could not run the plan: {e:?}")).report();
                 exit(3)
             }
         };
         if !r.all_expected {
-            for (b, crc) in boards.iter().zip(&r.crc32) {
-                if *crc != b.expected_crc32 {
-                    eprintln!("dyne-split-plan: simulated board idx {} reports 0x{crc:08X}, expected 0x{:08X}", b.idx, b.expected_crc32);
-                }
-            }
-            eprintln!("dyne-split-plan: the simulated boards differ from the plan; nothing written");
+            let differing: Vec<String> = boards
+                .iter()
+                .zip(&r.crc32)
+                .filter(|(b, crc)| **crc != b.expected_crc32)
+                .map(|(b, crc)| format!("idx {} reports 0x{crc:08X}, expected 0x{:08X}", b.idx, b.expected_crc32))
+                .collect();
+            SplitError::plan_invalid(
+                "simulated boards",
+                path.clone(),
+                format!("the simulated boards differ from the plan ({}); nothing written", differing.join("; ")),
+            )
+            .report();
             exit(3)
         }
         let line = format!(
