@@ -68,9 +68,10 @@ fn the_exchange_settings_follow_the_equation() {
     // upwind: values go one way only
     let one = plan(&chain(16, true, false), &s).plan.interfaces[0].exchange;
     assert_eq!((one.halo_width, one.direction, one.bytes_a_to_b, one.bytes_b_to_a), (1, Flow::AToB, 4, 0));
-    // a stencil that reads the second neighbour: a halo two deep, two values each way
+    // a stencil that reads the second neighbour: a halo two deep. Three faces are cut (the neighbours and the two
+    // pairs one apart), so the owner sends three fluxes; the other side sends its two values
     let wide = plan(&chain(16, false, true), &s).plan.interfaces[0].exchange;
-    assert_eq!((wide.halo_width, wide.direction, wide.bytes_a_to_b, wide.bytes_b_to_a), (2, Flow::Both, 8, 8));
+    assert_eq!((wide.halo_width, wide.direction, wide.bytes_a_to_b, wide.bytes_b_to_a), (2, Flow::Both, 12, 8));
 }
 
 #[test]
