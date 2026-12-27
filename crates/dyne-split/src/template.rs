@@ -205,6 +205,9 @@ pub struct FieldLink {
 pub struct Template {
     pub fields: Vec<FieldTemplate>,
     pub links: Vec<FieldLink>,
+    /// Sets of fields whose units at the same grid point form a constraint group (they stay on one device): a
+    /// carried quantity's unit with the flow's unit of the same cell.
+    pub groups: Vec<Vec<usize>>,
 }
 
 fn canonical_entry(o: &mut String, e: &StencilEntry) {
@@ -236,7 +239,7 @@ fn reach_text(r: Reach) -> String {
 impl Template {
     /// A template of one field.
     pub fn single(field: FieldTemplate) -> Template {
-        Template { fields: vec![field], links: Vec::new() }
+        Template { fields: vec![field], links: Vec::new(), groups: Vec::new() }
     }
 
     /// The template's canonical bytes: everything but the fields' display names, with stencil entries and links
@@ -314,7 +317,22 @@ impl Template {
             .collect();
         links.sort();
         o.push_str(&links.join(","));
-        o.push_str("]}\n");
+        o.push(']');
+        // (a template without groups keeps the text it had before groups existed)
+        if !self.groups.is_empty() {
+            let mut groups: Vec<String> = self
+                .groups
+                .iter()
+                .map(|g| {
+                    let mut g = g.clone();
+                    g.sort_unstable();
+                    format!("[{}]", g.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","))
+                })
+                .collect();
+            groups.sort();
+            let _ = write!(o, ",\"groups\":[{}]", groups.join(","));
+        }
+        o.push_str("}\n");
         o
     }
 
@@ -392,6 +410,23 @@ pub struct ProblemInstance {
     pub flow_negative: [bool; 3],
     /// The position of grid point (0, 0, 0), in metres.
     pub origin: [f64; 3],
+    /// What single grid points carry besides the equation: a sensor, a zone, a device to stay on.
+    pub marks: Vec<PointMark>,
+    /// A time scale for every coupling the template's stencils make, in place of the template's formula (for a
+    /// problem whose couplings act on another time scale than the equation's own).
+    pub timescale_s: Option<Timescale>,
+}
+
+/// A grid point's unit that uses a sensor, lies in a zone, or must stay on a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointMark {
+    /// Index of the field in the template.
+    pub field: usize,
+    /// The grid point (x fastest).
+    pub point: usize,
+    pub sensor: Option<String>,
+    pub zone: Option<String>,
+    pub pin: Option<String>,
 }
 
 impl ProblemInstance {
@@ -406,6 +441,8 @@ impl ProblemInstance {
             boundary: Boundary::Insulated,
             flow_negative: [false; 3],
             origin: [0.0; 3],
+            marks: Vec::new(),
+            timescale_s: None,
         }
     }
 
@@ -458,6 +495,36 @@ impl ProblemInstance {
                 o.push('"');
                 o.extend(s.iter().map(|&b| if b { '1' } else { '0' }));
                 o.push('"');
+            }
+        }
+        // (a problem without marks and without a time scale of its own keeps the text it had before these existed)
+        if !self.marks.is_empty() || self.timescale_s.is_some() {
+            o.push_str(",\n\"marks\":[");
+            let mut marks: Vec<String> = self
+                .marks
+                .iter()
+                .map(|m| {
+                    let mut t = format!("{{\"field\":{},\"point\":{}", m.field, m.point);
+                    for (key, v) in [("sensor", &m.sensor), ("zone", &m.zone), ("pin", &m.pin)] {
+                        let _ = write!(t, ",\"{key}\":");
+                        match v {
+                            Some(x) => json::write_str(&mut t, x),
+                            None => t.push_str("null"),
+                        }
+                    }
+                    t.push('}');
+                    t
+                })
+                .collect();
+            marks.sort();
+            o.push_str(&marks.join(","));
+            o.push_str("],\"timescale_s\":");
+            match self.timescale_s {
+                None => o.push_str("null"),
+                Some(Timescale::Inf) => o.push_str("\"inf\""),
+                Some(Timescale::Seconds(t)) => {
+                    let _ = write!(o, "\"{t}\"");
+                }
             }
         }
         o.push_str("}\n");
@@ -600,6 +667,14 @@ fn check_instance(t: &Template, inst: &ProblemInstance) -> Result<(), GraphError
             return bad(format!("coefficients.{name}"), format!("a coefficient field needs one value per grid point ({n})"));
         }
     }
+    for (i, m) in inst.marks.iter().enumerate() {
+        if m.field >= t.fields.len() || m.point >= n {
+            return bad(format!("marks[{i}]"), "the mark names a field or a grid point the problem does not have");
+        }
+    }
+    if inst.timescale_s == Some(Timescale::Seconds(Rational::ZERO)) {
+        return bad("timescale_s", "the time scale must be positive");
+    }
     if !inst.origin.iter().all(|x| x.is_finite()) {
         return bad("origin", "the origin must be finite");
     }
@@ -609,6 +684,11 @@ fn check_instance(t: &Template, inst: &ProblemInstance) -> Result<(), GraphError
         }
         if f.stencil.iter().any(|e| e.offset == [0, 0, 0]) {
             return bad(format!("fields[{i}].stencil"), "a stencil entry must point away from the unit itself");
+        }
+    }
+    for (i, g) in t.groups.iter().enumerate() {
+        if g.len() < 2 || g.iter().any(|&f| f >= t.fields.len()) {
+            return bad(format!("groups[{i}]"), "a group names two or more fields of the template");
         }
     }
     for (i, l) in t.links.iter().enumerate() {
@@ -758,6 +838,7 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                         }
                     };
                     let time = match (&e.timescale, local_time) {
+                        _ if instance.timescale_s.is_some() => instance.timescale_s.expect("checked"),
                         (None, _) => Timescale::Inf,
                         (Some(t), true) => match local(t) {
                             Ok(v) => Timescale::Seconds(v),
@@ -818,7 +899,35 @@ fn finish(
                 }
             }
         }
-        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form });
+        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form, role: crate::coupling::FieldRole::Local });
+    }
+    // the units of grouped fields at one grid point share a group, numbered by the first field's unit
+    for g in &template.groups {
+        for p in 0..instance.points() {
+            let members: Vec<u64> = g.iter().filter_map(|&f| unit_of[f][p]).collect();
+            if members.len() > 1 {
+                let number = *members.iter().min().expect("not empty");
+                for u in members {
+                    units[u as usize].group = Some(number);
+                }
+            }
+        }
+    }
+    for (i, m) in instance.marks.iter().enumerate() {
+        let Some(u) = unit_of[m.field][m.point] else {
+            return bad(format!("marks[{i}]"), "the grid point is inside a solid and has no unit");
+        };
+        // units were pushed field after field in increasing number
+        let unit = &mut units[u as usize];
+        if m.sensor.is_some() {
+            unit.sensor = m.sensor.clone();
+        }
+        if m.zone.is_some() {
+            unit.zone = m.zone.clone();
+        }
+        if m.pin.is_some() {
+            unit.pin = m.pin.clone();
+        }
     }
     let graph = CouplingGraph::new(fields, units, couplings)?;
     Ok(Instantiated {
@@ -880,6 +989,8 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         && old_instance.boundary == new_instance.boundary
         && old_instance.flow_negative == new_instance.flow_negative
         && old_instance.origin == new_instance.origin
+        && old_instance.marks == new_instance.marks
+        && old_instance.timescale_s == new_instance.timescale_s
         && old_instance.coefficients.len() == new_instance.coefficients.len()
         && old_instance.coefficients.iter().zip(&new_instance.coefficients).all(|((an, a), (bn, b))| an == bn && a.reference == b.reference)
         && old.template_sha256 == template.sha256_hex()
@@ -1217,6 +1328,54 @@ pub mod equations {
         Template::single(f)
     }
 
+    /// The lattice Boltzmann method on a 2D grid (nine directions): as [`lbm`], with what a 2D solver keeps and
+    /// sends: nine populations per cell (72 bytes).
+    pub fn lbm2d() -> Template {
+        let mut t = lbm();
+        let f = &mut t.fields[0];
+        f.name = "lattice Boltzmann (2D)".to_string();
+        f.memory = 9 * 8;
+        for e in f.stencil.iter_mut() {
+            e.bytes = 72;
+        }
+        t
+    }
+
+    /// The airflow with a quantity it carries (a gas concentration, a temperature): field 0 is the lattice
+    /// Boltzmann airflow (2D: [`lbm2d`]; on a 3D grid give `three_d = true` for [`lbm`]), field 1 the carried scalar,
+    /// moved by the upwind scheme with the airflow's velocity. A cell's two units share a group. The scalar reads
+    /// its neighbours along the axes either way (the flow can turn), with strength `u_ref dt / dx` for the
+    /// coefficient `u_ref`, the largest speed expected (the real speeds are the airflow's result), and it reads the
+    /// airflow's populations of its own cell and of those neighbours (the face velocities). Coefficients: `tau`,
+    /// `u_ref`. Run by `transport_run`.
+    pub fn lbm_with_scalar(three_d: bool) -> Template {
+        let mut t = if three_d { lbm() } else { lbm2d() };
+        let air_bytes = t.fields[0].stencil[0].bytes;
+        let s = Formula::of(&[("u_ref", 1), ("dt", 1), ("dx", -1)]);
+        let mut scalar = field("carried scalar", both_ways(|_| s.clone(), |_| Some(Formula::of(&[("dx", 1), ("u_ref", -1)])), 1, 8));
+        scalar.conserved = Some("concentration".to_string());
+        scalar.stability = vec![Stability {
+            quantity: "u_ref dt / dx".to_string(),
+            value: s.clone(),
+            limit: Formula::of(&[("ndim", -1)]),
+            above: false,
+            necessary_only: false,
+            axis: None,
+        }];
+        let one = Formula::constant(Rational::ONE);
+        let dt = Some(Formula::of(&[("dt", 1)]));
+        let mut links = vec![FieldLink { from: 0, to: 1, entry: StencilEntry::new([0, 0, 0], one.clone(), dt.clone(), air_bytes), kind: Kind::Info }];
+        for e in AXES {
+            for sign in [-1, 1] {
+                links.push(FieldLink { from: 0, to: 1, entry: StencilEntry::new([e[0] * sign, e[1] * sign, e[2] * sign], one.clone(), dt.clone(), air_bytes), kind: Kind::Info });
+            }
+        }
+        t.fields.push(scalar);
+        t.links = links;
+        t.groups = vec![vec![0, 1]];
+        t
+    }
+
     /// Diffusion that passes more easily along some axes. Coefficients `alpha_x`, `alpha_y`, `alpha_z` (m²/s).
     /// As [`heat`], with each axis' own coefficient; stable when every `alpha_a dt / dx² <= 1 / (2 d)`.
     pub fn anisotropic_diffusion() -> Template {
@@ -1348,7 +1507,7 @@ pub mod equations {
             entry: StencilEntry::new([0, 0, 0], Formula::of(&[("gamma", 1), ("dt", 1)]), Some(Formula::of(&[("gamma", -1)])), 8),
             kind: Kind::Info,
         };
-        Template { fields: vec![source, driven], links: vec![link] }
+        Template { fields: vec![source, driven], links: vec![link], groups: Vec::new() }
     }
 }
 
@@ -1655,6 +1814,40 @@ mod tests {
         let inst = box2d().with("alpha", r(1, 2));
         assert_eq!(check_stability(&bare, &inst, false).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
         assert!(!check_stability(&bare, &inst, true).unwrap().verified);
+    }
+
+    #[test]
+    fn marks_and_a_time_scale_of_the_problem() {
+        let plain = box2d().with("alpha", r(1, 2));
+        let mut inst = plain.clone();
+        inst.marks = vec![
+            PointMark { field: 0, point: 9, sensor: Some("temperature".into()), zone: Some("room-a".into()), pin: None },
+            PointMark { field: 0, point: 0, sensor: None, zone: None, pin: Some("mcu-0".into()) },
+        ];
+        inst.timescale_s = Some(Timescale::Seconds(r(3, 1)));
+        let out = instantiate(&heat(), &inst).unwrap();
+        assert_eq!(out.graph.sensors(), [(9, "temperature")]);
+        assert_eq!(out.graph.zones(), [(9, "room-a")]);
+        assert_eq!(out.graph.pins(), [(0, "mcu-0")]);
+        assert!(out.graph.couplings().iter().all(|c| c.timescale_s == Timescale::Seconds(r(3, 1)) && c.strength() == r(1, 5)));
+        // they are part of the problem, not of the equation
+        let base = instantiate(&heat(), &plain).unwrap();
+        assert_eq!(out.template_sha256, base.template_sha256);
+        assert_ne!(out.instance_sha256, base.instance_sha256);
+        assert_ne!(dcg::sha256_hex(&out.graph), dcg::sha256_hex(&base.graph));
+        // the order of the marks does not matter
+        let mut swapped = inst.clone();
+        swapped.marks.reverse();
+        assert_eq!(swapped.sha256_hex(), inst.sha256_hex());
+        // a mark on a point that has no unit
+        let mut walled = inst.clone();
+        let mut solid = vec![false; 48];
+        solid[9] = true;
+        walled.solid = Some(solid);
+        assert!(instantiate(&heat(), &walled).is_err());
+        let mut off = plain.clone();
+        off.marks = vec![PointMark { field: 0, point: 48, sensor: None, zone: None, pin: None }];
+        assert!(instantiate(&heat(), &off).is_err());
     }
 
     #[test]

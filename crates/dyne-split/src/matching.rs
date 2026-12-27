@@ -304,22 +304,70 @@ pub struct Settings {
     pub explain: bool,
     /// With `parts = all`: how far a device's compute may be from its share by speed, as a fraction of that share
     /// (`(numerator, denominator)`; one tenth by default).
-    pub balance_margin: (u64, u64),
+    pub balance_tolerance: (u64, u64),
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_margin: (1, 10) }
+        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
     }
 }
 
+/// A setting's value as an exact fraction: `"1/10"`, `"0.10"` or `"3"`.
+fn fraction(key: &str, value: &str) -> Result<(u64, u64), SplitError> {
+    let bad = || bad_input(&format!("settings.{key}"), format!("\"{value}\" is not a number such as 0.10 or 1/10"));
+    let v = value.trim();
+    if let Some((n, d)) = v.split_once('/') {
+        let (n, d) = (n.trim().parse::<u64>().map_err(|_| bad())?, d.trim().parse::<u64>().map_err(|_| bad())?);
+        if d == 0 {
+            return Err(bad());
+        }
+        return Ok((n, d));
+    }
+    let (whole, frac) = v.split_once('.').unwrap_or((v, ""));
+    if whole.is_empty() && frac.is_empty() || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) || frac.len() > 18 {
+        return Err(bad());
+    }
+    let den = 10u64.pow(frac.len() as u32);
+    let w: u64 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| bad())? };
+    let f: u64 = if frac.is_empty() { 0 } else { frac.parse().map_err(|_| bad())? };
+    let num = w.checked_mul(den).and_then(|x| x.checked_add(f)).ok_or_else(bad)?;
+    let g = {
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.max(1)
+    };
+    Ok((num / g, den / g))
+}
+
 impl Settings {
+    /// Sets one setting from text, as a command line or a configuration file gives it: `parts` (`all` or `auto`),
+    /// `balance_tolerance` and `memory_share` (a number such as `0.10` or `1/10`, kept exactly). An unknown key or
+    /// a value that cannot be read is `E_BAD_INPUT`.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), SplitError> {
+        match key {
+            "parts" => {
+                self.parts = match value.trim() {
+                    "all" => Parts::All,
+                    "auto" => Parts::Auto,
+                    _ => return Err(bad_input("settings.parts", format!("\"{value}\" is neither all nor auto"))),
+                }
+            }
+            "balance_tolerance" => self.balance_tolerance = fraction(key, value)?,
+            "memory_share" => self.memory_share = fraction(key, value)?,
+            _ => return Err(bad_input(&format!("settings.{key}"), "no such setting".to_string())),
+        }
+        Ok(())
+    }
+
     /// The settings as canonical text, for the plan's `config_sha256`.
     pub fn canonical(&self) -> String {
         format!(
-            "{{\"balance_margin\":\"{}/{}\",\"exhaustive_limit\":{},\"memory_share\":\"{}/{}\",\"mode\":\"exact\",\"parts\":\"{}\",\"refine_limit\":{}}}",
-            self.balance_margin.0,
-            self.balance_margin.1,
+            "{{\"balance_tolerance\":\"{}/{}\",\"exhaustive_limit\":{},\"memory_share\":\"{}/{}\",\"mode\":\"exact\",\"parts\":\"{}\",\"refine_limit\":{}}}",
+            self.balance_tolerance.0,
+            self.balance_tolerance.1,
             self.exhaustive_limit,
             self.memory_share.0,
             self.memory_share.1,
@@ -340,12 +388,16 @@ fn bad_input(place: &str, reason: String) -> SplitError {
 }
 
 /// The objective of an assignment, smaller is better, compared field by field in this order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Objective {
-    /// With `parts = all`: 0 when every device's compute is within the balance margin of its share by speed;
+    /// With `parts = all`: 0 when every device's compute is within the balance tolerance of its share by speed;
     /// otherwise the largest relative deviation, in parts per 10^9 (rounded down). Always 0 with `parts = auto`.
-    /// A split within the margin comes before any split outside it.
+    /// A split within the tolerance comes before any split outside it.
     pub excess: u128,
+    /// Empty when `excess` is 0. Otherwise every used device's relative deviation from its share (parts per
+    /// 10^9), largest first: when no split is within the tolerance, whatever the reason, the split whose list is
+    /// smallest, compared entry by entry, is taken (the largest deviation first, then the second largest, ...).
+    pub deviations: Vec<u128>,
     /// The estimated step time `T`, exactly: the numerator (high and low half of 256 bits) over a denominator
     /// that is the same for every split of the same graph and device map.
     pub t_exact: (u128, u128),
@@ -500,9 +552,9 @@ pub struct Matching {
     pub global_fields: Vec<usize>,
     /// The denominator of [`Objective::t_exact`].
     pub t_denominator: u128,
-    /// The balance margin that was in force (`parts = all`), as (numerator, denominator); `None` with
+    /// The balance tolerance that was in force (`parts = all`), as (numerator, denominator); `None` with
     /// `parts = auto`.
-    pub balance_margin: Option<(u64, u64)>,
+    pub balance_tolerance: Option<(u64, u64)>,
     /// The step rate: the fastest update rate of any unit.
     pub step_rate_hz: Ratio,
     /// One-way couplings between fields, as `(first, then)` pairs of field indices (REQ-SP-9).
@@ -538,7 +590,7 @@ struct Ctx<'a> {
     /// a block's compute per `interval_lcm` steps: every unit's compute times how often it is updated in them
     block_compute: Vec<u128>,
     block_memory: Vec<u64>,
-    /// the balance margin in force (`parts = all`), as (numerator, denominator)
+    /// the balance tolerance in force (`parts = all`), as (numerator, denominator)
     balance: Option<(u128, u128)>,
     /// the common denominator of `T`, and what one unit of each term is worth over it: one unit of a device's
     /// compute per `interval_lcm` steps, one byte per `interval_lcm` steps on a network, one nanosecond
@@ -569,6 +621,8 @@ struct Ctx<'a> {
     /// the step rate: the fastest update rate of any unit
     step_rate: Ratio,
     evals: core::cell::Cell<u64>,
+    /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
+    furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
 }
 
 struct Eval {
@@ -626,7 +680,18 @@ impl<'a> Ctx<'a> {
 
     /// The objective of the assignment `dev_of_block`, or `None` if it breaks a hard rule.
     fn eval(&self, dev_of_block: &[usize]) -> Option<Eval> {
-        self.eval_why(dev_of_block).ok()
+        match self.eval_why(dev_of_block) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                // keep the failure of the assignment that got furthest through the rules, the first such
+                let rank = rule_rank(e.code);
+                let mut far = self.furthest.borrow_mut();
+                if far.as_ref().is_none_or(|(r, _)| rank > *r) {
+                    *far = Some((rank, e));
+                }
+                None
+            }
+        }
     }
 
     fn eval_why(&self, dev_of_block: &[usize]) -> Result<Eval, MatchError> {
@@ -773,21 +838,29 @@ impl<'a> Ctx<'a> {
         let speed: u128 = self.used.iter().map(|&d| s.devices[d].flops.max(1) as u128).sum();
         let total: u128 = self.used.iter().map(|&d| comp[d]).sum();
         let (mut deviation, mut excess) = (0u128, 0u128);
+        let mut rels: Vec<u128> = Vec::with_capacity(self.used.len());
         for &d in &self.used {
             let share = s.devices[d].flops.max(1) as u128 * total;
             let dev = comp[d].saturating_mul(speed).abs_diff(share);
             let rel = dev.saturating_mul(1_000_000_000) / share.max(1);
             deviation = deviation.max(rel);
+            rels.push(rel);
             if let Some((num, den)) = self.balance {
-                // outside the margin: dev / share > num / den
+                // outside the tolerance: dev / share > num / den
                 if mul_wide(dev, den) > mul_wide(share, num) {
                     excess = excess.max(rel.max(1));
                 }
             }
         }
         let _ = &net_bytes;
+        let deviations = if excess > 0 {
+            rels.sort_unstable_by(|a, b| b.cmp(a));
+            rels
+        } else {
+            Vec::new()
+        };
         Ok(Eval {
-            objective: Objective { excess, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
+            objective: Objective { excess, deviations, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -798,6 +871,24 @@ impl<'a> Ctx<'a> {
 
     fn key(&self, dev_of_block: &[usize]) -> Option<Objective> {
         self.eval(dev_of_block).map(|e| e.objective)
+    }
+}
+
+/// The place of a mandatory rule in the order in which the rules are looked at when no assignment keeps them
+/// all: the error reported is that of the first rule which no assignment keeps together with all rules before it.
+fn rule_rank(code: crate::error::ErrorCode) -> u8 {
+    use crate::error::ErrorCode as E;
+    match code {
+        E::PinnedConflict => 1,
+        E::NoSensorDevice => 2,
+        E::ConstraintTooLarge => 3,
+        E::InfeasibleMemory => 4,
+        E::InfeasibleCompute => 5,
+        E::TopologyDisconnected => 6,
+        E::InfeasibleLatency => 7,
+        E::InfeasibleBandwidth => 8,
+        E::InfeasiblePower => 9,
+        _ => 0,
     }
 }
 
@@ -1315,7 +1406,7 @@ fn refine(ctx: &Ctx, assign: &mut [usize], objective: &mut Objective, budget: &m
                 *budget -= 1;
                 assign[b] = to;
                 if let Some(o) = ctx.key(assign) {
-                    if o < *objective && best.is_none_or(|(_, bo)| o < bo) {
+                    if o < *objective && best.as_ref().is_none_or(|(_, bo)| o < *bo) {
                         best = Some((to, o));
                     }
                 }
@@ -1428,13 +1519,27 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
             if let Some(s) = &x.sensor {
                 if !block_sensors[b].contains(s) {
-                    if !used.iter().any(|&d| supply.devices[d].sensors.contains(s)) {
-                        return Err(SplitError::no_sensor_device(u as u64, s.clone()));
-                    }
                     block_sensors[b].push(s.clone());
                 }
             }
         }
+    }
+    // the rules are looked at in the order in which their errors are reported: units fixed to different devices
+    // (above), then sensors, then groups too large for any device
+    for (b, us) in blocks.iter().enumerate() {
+        for &u in us {
+            let Some(s) = &demand.units[u].sensor else { continue };
+            let has = |d: usize| supply.devices[d].sensors.contains(s);
+            let ok = match block_pin[b] {
+                Some(d) => has(d),
+                None => used.iter().any(|&d| has(d)),
+            };
+            if !ok {
+                return Err(SplitError::no_sensor_device(u as u64, s.clone()));
+            }
+        }
+    }
+    for (b, us) in blocks.iter().enumerate() {
         // a block of more than one unit must fit some device (REQ-SP-1)
         let largest = used.iter().map(|&d| mem_limit[d]).max().unwrap_or(0);
         if us.len() > 1 && block_memory[b] > largest {
@@ -1516,7 +1621,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     let den_comp: Vec<u128> = supply.devices.iter().map(|d| t_den / (lcm128 * d.flops.max(1) as u128)).collect();
     let den_net: Vec<u128> = supply.networks.iter().map(|n| t_den / (lcm128 * n.capacity_bps.max(1) as u128)).collect();
     let den_ns = t_den / 1_000_000_000;
-    let balance = (settings.parts == Parts::All).then(|| (settings.balance_margin.0 as u128, settings.balance_margin.1.max(1) as u128));
+    let balance = (settings.parts == Parts::All).then(|| (settings.balance_tolerance.0 as u128, settings.balance_tolerance.1.max(1) as u128));
     let edge_face: Vec<u8> = demand
         .edges
         .iter()
@@ -1560,6 +1665,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         interval_lcm,
         step_rate,
         evals: core::cell::Cell::new(0),
+        furthest: core::cell::RefCell::new(None),
     })
 }
 
@@ -1706,7 +1812,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         let mut improved: Vec<Candidate> = Vec::new();
         for c in cands.iter().take(top) {
             let mut a = c.assign.clone();
-            let mut o = c.objective;
+            let mut o = c.objective.clone();
             let mut budget = total / top as u64;
             refine(ctx, &mut a, &mut o, &mut budget);
             if a != c.assign {
@@ -1719,15 +1825,34 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         sort(&mut cands);
     }
     if cands.is_empty() {
-        // say why: the first reason found for the simplest candidate
-        let flat = vec![1u128; ctx.supply.devices.len()];
-        let a = match bisect(ctx, &orders, &chain, &flat, None, false) {
-            Some(a) => a,
-            None => vec![ctx.used[0]; nb],
-        };
-        return Err(match ctx.eval_why(&a) {
-            Err(e) => e,
-            Ok(_) => bad_input("graph.units.pin", "the units fixed to devices and the sensors leave no assignment".to_string()),
+        // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
+        // look only at the memory (largest groups first, each on the allowed device with the most room left, or
+        // on the first that still has room), so that a later rule is named when the memory can be kept.
+        let mut by_memory: Vec<usize> = (0..nb).collect();
+        by_memory.sort_by(|&x, &y| ctx.block_memory[y].cmp(&ctx.block_memory[x]).then(x.cmp(&y)));
+        for most_room in [true, false] {
+            let mut room: Vec<u64> = ctx.mem_limit.clone();
+            let mut a = vec![ctx.used[0]; nb];
+            for &b in &by_memory {
+                let allowed = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d));
+                let pick = if most_room {
+                    allowed.max_by(|&x, &y| room[x].cmp(&room[y]).then(y.cmp(&x)))
+                } else {
+                    let all: Vec<usize> = allowed.collect();
+                    all.iter().copied().find(|&d| room[d] >= ctx.block_memory[b]).or(all.first().copied())
+                };
+                if let Some(d) = pick {
+                    a[b] = d;
+                    room[d] = room[d].saturating_sub(ctx.block_memory[b]);
+                }
+            }
+            if let Some(e) = ctx.eval(&a) {
+                return Ok(vec![Candidate { label: "groups placed by memory, largest first".to_string(), assign: a, objective: e.objective }]);
+            }
+        }
+        return Err(match ctx.furthest.borrow_mut().take() {
+            Some((_, e)) => e,
+            None => bad_input("graph.units.pin", "the units fixed to devices and the sensors leave no assignment".to_string()),
         });
     }
     Ok(cands)
@@ -1841,7 +1966,7 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
                 }
                 tried.push(used.clone());
                 let r = context(demand, supply, &auto, used).and_then(|mut c| {
-                    // the fastest split: no balance margin
+                    // the fastest split: no balance tolerance
                     c.balance = None;
                     search(&c, &auto).map(|s| (c, s))
                 });
@@ -2155,7 +2280,9 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             let o = &c.objective;
             let w = &chosen.objective;
             let reason = if o.excess > w.excess {
-                format!("a device's compute is {} parts per 10^9 from its share by speed, outside the balance margin", o.excess)
+                format!("a device's compute is {} parts per 10^9 from its share by speed, outside the balance tolerance", o.excess)
+            } else if o.deviations > w.deviations {
+                "the same largest deviation from the shares by speed, but a larger one among the next largest".to_string()
             } else if o.t_exact == w.t_exact && o.cut_strength_bytes == w.cut_strength_bytes && o.bytes == w.bytes && o.deviation > w.deviation {
                 "the same step time, cut strength and bytes, but further from the shares by speed".to_string()
             } else if o.t_exact > w.t_exact && o.t_as == w.t_as {
@@ -2169,7 +2296,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             } else {
                 "the same objective; the chosen one puts the lower-numbered units on the lower-numbered devices".to_string()
             };
-            Alternative { label: c.label.clone(), objective: *o, reason }
+            Alternative { label: c.label.clone(), objective: o.clone(), reason }
         })
         .collect();
     Ok(Matching {
@@ -2178,13 +2305,13 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         parts,
         interfaces,
         networks,
-        objective: chosen.objective,
+        objective: chosen.objective.clone(),
         label: chosen.label.clone(),
         alternatives,
         unused_devices,
         global_fields,
         t_denominator: ctx.t_den,
-        balance_margin: ctx.balance.map(|(n, d)| (n as u64, d as u64)),
+        balance_tolerance: ctx.balance.map(|(n, d)| (n as u64, d as u64)),
         step_rate_hz: step_rate,
         order,
         device_dependent: None,

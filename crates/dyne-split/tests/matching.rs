@@ -202,12 +202,12 @@ fn all_parts_keeps_each_device_near_its_share_and_auto_takes_the_fastest_split()
     let s = wired(2);
     let all = match_split(&d, &s, &Settings::default()).unwrap();
     assert_eq!(sizes(&all), [128, 128]);
-    assert_eq!((all.objective.excess, all.balance_margin), (0, Some((1, 10))));
+    assert_eq!((all.objective.excess, all.balance_tolerance), (0, Some((1, 10))));
     let auto = match_split(&d, &s, &Settings { parts: Parts::Auto, ..Settings::default() }).unwrap();
     assert!(auto.objective.t_exact < all.objective.t_exact);
-    assert_eq!(auto.balance_margin, None);
+    assert_eq!(auto.balance_tolerance, None);
     // a wider margin allows a faster, less even split
-    let wide = match_split(&d, &s, &Settings { balance_margin: (1, 2), ..Settings::default() }).unwrap();
+    let wide = match_split(&d, &s, &Settings { balance_tolerance: (1, 2), ..Settings::default() }).unwrap();
     assert!(wide.objective.t_exact <= all.objective.t_exact);
     assert_eq!(wide.objective.excess, 0);
     // fixed units can make the margin impossible: the smallest deviation is taken and reported
@@ -274,4 +274,84 @@ fn a_slow_device_that_units_are_fixed_to_or_whose_sensor_they_need_stays_in_use(
         assert_eq!(m.device, vec![2, 2, 0]);
         assert_eq!(m.unused_devices, vec![1]);
     }
+}
+
+/// When no split is within the tolerance, the deviations from the shares are compared largest first, then the
+/// second largest, and so on; the tolerance is a setting that can be given as text.
+#[test]
+fn outside_the_tolerance_the_deviations_are_compared_largest_first() {
+    // one unit takes half of the compute: a third each is out of reach for three equal devices
+    let mut d = Demand { units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    for (u, c) in d.units.iter_mut().zip([50, 12, 12, 12, 7, 7]) {
+        u.compute = c;
+    }
+    let s = wired(3);
+    let settings = Settings::default();
+    // the rest as 24 + 26, or as 31 + 19: the same largest deviation, the same step time
+    let even = evaluate_assignment(&d, &s, &settings, &[0, 1, 1, 2, 2, 2]).unwrap();
+    let uneven = evaluate_assignment(&d, &s, &settings, &[0, 1, 1, 2, 1, 2]).unwrap();
+    assert_eq!((even.excess, even.t_exact), (uneven.excess, uneven.t_exact));
+    assert!(even.excess > 0 && even.deviations.len() == 3);
+    assert!(even.deviations[1] < uneven.deviations[1] && even < uneven);
+    let m = match_split(&d, &s, &settings).unwrap();
+    assert_eq!(m.objective, even);
+    let mut per_device = [0u64; 3];
+    for (u, &dev) in d.units.iter().zip(&m.device) {
+        per_device[dev] += u.compute;
+    }
+    per_device.sort_unstable();
+    assert_eq!(per_device, [24, 26, 50]);
+
+    let mut wide = Settings::default();
+    wide.set("balance_tolerance", "0.50").unwrap();
+    assert_eq!(wide.balance_tolerance, (1, 2));
+    assert_eq!(match_split(&d, &s, &wide).unwrap().objective.excess, 0);
+    wide.set("balance_tolerance", "1/4").unwrap();
+    assert_eq!(wide.balance_tolerance, (1, 4));
+    assert!(wide.set("balance_tolerance", "a lot").is_err() && wide.set("no_such", "1").is_err());
+}
+
+/// When several mandatory rules cannot be kept, the error is that of the first rule, in the fixed order of the
+/// rules, which no assignment keeps together with the rules before it.
+#[test]
+fn of_several_broken_rules_the_first_in_their_order_is_reported() {
+    use dyne_split::error::ErrorCode;
+    let code = |d: &Demand, s: &Supply| match_split(d, s, &Settings::default()).err().expect("must stop").code;
+    // units 0 and 1 share a device and are too large for any; units 2 and 3 share a device and are fixed to two
+    let mut d = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    d.units[0].group = Some(7);
+    d.units[1].group = Some(7);
+    d.units[0].memory = 1 << 30;
+    d.units[2].group = Some(8);
+    d.units[3].group = Some(8);
+    d.units[2].pin = Some("node0".to_string());
+    d.units[3].pin = Some("node1".to_string());
+    assert_eq!(code(&d, &wired(2)), ErrorCode::PinnedConflict);
+    // without the two pins: a sensor no device has comes before the size of the group
+    d.units[3].pin = None;
+    d.units[3].sensor = Some("thermo".to_string());
+    assert_eq!(code(&d, &wired(2)), ErrorCode::NoSensorDevice);
+    // a unit fixed to a device that lacks the sensor it needs has no device either
+    let mut s = wired(2);
+    s.devices[1].sensors = vec!["thermo".to_string()];
+    assert_eq!(code(&d, &s), ErrorCode::NoSensorDevice);
+    d.units[2].pin = None;
+    assert_eq!(code(&d, &s), ErrorCode::ConstraintTooLarge);
+
+    // two devices that no network joins, one with little memory; a chain of four units, its ends fixed to the two
+    let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], pos: None, alive: true };
+    let mut chain = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    for i in 0..3 {
+        chain.edges.push(edge(i, i + 1, Kind::Flux, (1, 1)));
+        chain.edges.push(edge(i + 1, i, Kind::Flux, (1, 1)));
+    }
+    chain.edges.sort_by_key(|e| (e.src, e.dst));
+    chain.units[0].pin = Some("d0".to_string());
+    chain.units[3].pin = Some("d1".to_string());
+    // halves do not fit the small device, three units and one do: the memory can be kept, the missing network not
+    let apart = Supply::from_networks(vec![dev(0, 1 << 20), dev(1, 30)], vec![], &[]);
+    assert_eq!(code(&chain, &apart), ErrorCode::TopologyDisconnected);
+    // no assignment fits the memory at all: that rule comes first
+    let tiny = Supply::from_networks(vec![dev(0, 30), dev(1, 30)], vec![], &[]);
+    assert_eq!(code(&chain, &tiny), ErrorCode::InfeasibleMemory);
 }

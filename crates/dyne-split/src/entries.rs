@@ -39,8 +39,20 @@ pub fn builtin_template(kind: &str) -> Option<Template> {
 }
 
 /// The names [`equation_template`] knows.
-pub const EQUATIONS: [&str; 9] =
-    ["heat", "wave", "vibration", "lbm", "anisotropic_diffusion", "advection_upwind", "poisson", "fourth_order", "one_way_pair"];
+pub const EQUATIONS: [&str; 12] = [
+    "heat",
+    "wave",
+    "vibration",
+    "lbm",
+    "anisotropic_diffusion",
+    "advection_upwind",
+    "poisson",
+    "fourth_order",
+    "one_way_pair",
+    "lbm2d",
+    "lbm_with_scalar",
+    "lbm_with_scalar_3d",
+];
 
 /// The template of an equation by its name in a problem file: the built-in solvers of [`builtin_template`] and the
 /// other templates of [`equations`] (`anisotropic_diffusion`, `advection_upwind`, `poisson`, `fourth_order`,
@@ -52,6 +64,9 @@ pub fn equation_template(kind: &str, source_every: u32) -> Option<Template> {
         "poisson" => Some(equations::poisson()),
         "fourth_order" => Some(equations::fourth_order()),
         "one_way_pair" => Some(equations::one_way_pair(source_every.max(1))),
+        "lbm2d" => Some(equations::lbm2d()),
+        "lbm_with_scalar" => Some(equations::lbm_with_scalar(false)),
+        "lbm_with_scalar_3d" => Some(equations::lbm_with_scalar(true)),
         _ => builtin_template(kind),
     }
 }
@@ -282,7 +297,9 @@ pub struct BodyCosts {
     /// The strength of a parent-child coupling. The joint tree alone does not give a Jacobian, so this is a
     /// declared value (1 by default), the same for every pair.
     pub strength: Rational,
-    pub timescale_s: Timescale,
+    /// The time scale of a parent-child coupling. `None` (the default): ten times the model's time step (the
+    /// `timestep` of the file's `<option>`, 0.002 s when the file has none, which is MuJoCo's default).
+    pub timescale_s: Option<Timescale>,
 }
 
 impl Default for BodyCosts {
@@ -295,15 +312,18 @@ impl Default for BodyCosts {
             bytes: 8,
             rate_hz: Rational::from_int(1000),
             strength: Rational::ONE,
-            timescale_s: Timescale::Inf,
+            timescale_s: None,
         }
     }
 }
 
 /// Entry 4: the coupling graph of a body in MuJoCo's MJCF format.
 ///
-/// Unit 0 is the trunk (the root body); unit `1 + j` is joint `j` in file order, as [`crate::structure::Body`]
-/// numbers them. A joint and the joint above it (or the trunk) are coupled both ways with kind `Flux`. An
+/// A unit is a joint; a body without a joint makes no unit. When the root body has a `<freejoint>` (it moves
+/// freely), unit 0 is the trunk and unit `1 + j` is joint `j` in file order, as [`crate::structure::Body`] numbers
+/// them; when it has none (a fixed base), there is no trunk unit and unit `j` is joint `j`. A joint and the joint
+/// above it (or the trunk, if there is one) are coupled both ways with kind `Flux`, strength 1 and a time scale of
+/// ten times the model's time step unless [`BodyCosts`] declares others. An
 /// `<equality>` element ties units into one constraint group: `<joint joint1=".." joint2="..">` ties the two
 /// joints; `<connect>` and `<weld>` with `body1` and `body2` tie the units that move those bodies (a body's first
 /// own joint, else the one moving its parent, else the trunk; a missing `body2` is the world and ties nothing).
@@ -318,15 +338,25 @@ pub fn mjcf(xml: &str, costs: &BodyCosts) -> Result<CouplingGraph, GraphError> {
     for j in 0..body.joints.len() {
         units.push(Unit::new(1 + j as u64, 0, costs.joint_compute, costs.joint_memory, costs.rate_hz));
     }
+    let all = tags(xml).map_err(bad)?;
+    // the model's time step: <option timestep="...">, MuJoCo's default otherwise
+    let timestep = match all.iter().find(|t| t.name == "option" && !t.close).and_then(|t| attr(t.text, "timestep")) {
+        Some(text) => Rational::parse(text).filter(|r| !r.is_zero()).ok_or_else(|| bad(format!("<option timestep=\"{text}\"> is not a positive number")))?,
+        None => Rational::new(1, 500).expect("a constant"),
+    };
+    let timescale = match costs.timescale_s {
+        Some(t) => t,
+        None => Timescale::Seconds(timestep.checked_mul(Rational::from_int(10)).ok_or_else(|| bad("the time step is too large".to_string()))?),
+    };
     let mut couplings = Vec::new();
     for (j, &par) in body.parent.iter().enumerate() {
         let (a, b) = (par.map_or(0, |q| 1 + q as u64), 1 + j as u64);
-        couplings.push(Coupling::new(a, b, costs.strength, costs.timescale_s, Kind::Flux, costs.bytes));
-        couplings.push(Coupling::new(b, a, costs.strength, costs.timescale_s, Kind::Flux, costs.bytes));
+        couplings.push(Coupling::new(a, b, costs.strength, timescale, Kind::Flux, costs.bytes));
+        couplings.push(Coupling::new(b, a, costs.strength, timescale, Kind::Flux, costs.bytes));
     }
 
     // which unit moves each body: the same walk as Body::from_mjcf, keeping the bodies' names
-    let all = tags(xml).map_err(bad)?;
+    let mut trunk_moves = false;
     let mut mover: Vec<(String, u64)> = Vec::new();
     // open bodies: (index into `mover`, whether the body has a joint of its own yet, the unit moving its parent)
     let mut stack: Vec<(usize, bool)> = Vec::new();
@@ -354,6 +384,7 @@ pub fn mjcf(xml: &str, costs: &BodyCosts) -> Result<CouplingGraph, GraphError> {
             ("body", true) if in_world => {
                 stack.pop();
             }
+            ("freejoint", false) if in_world && stack.len() == 1 => trunk_moves = true,
             ("joint", false) if in_world => {
                 joint += 1;
                 if let Some(top) = stack.last_mut() {
@@ -411,6 +442,31 @@ pub fn mjcf(xml: &str, costs: &BodyCosts) -> Result<CouplingGraph, GraphError> {
     for u in 0..n {
         if roots.iter().filter(|&&r| r == roots[u]).count() > 1 {
             units[u].group = Some(roots[u] as u64);
+        }
+    }
+    // a root body without a joint of its own (a fixed base) makes no unit: take the trunk out and count again
+    if !trunk_moves {
+        units.remove(0);
+        for u in units.iter_mut() {
+            u.id -= 1;
+        }
+        couplings.retain(|c| c.src != 0 && c.dst != 0);
+        for c in couplings.iter_mut() {
+            c.src -= 1;
+            c.dst -= 1;
+        }
+        // groups are numbered by their smallest unit
+        let mut members: alloc::collections::BTreeMap<u64, Vec<usize>> = alloc::collections::BTreeMap::new();
+        for (i, u) in units.iter().enumerate() {
+            if let Some(g) = u.group {
+                members.entry(g).or_default().push(i);
+            }
+        }
+        for (_, m) in members {
+            let number = if m.len() > 1 { Some(m[0] as u64) } else { None };
+            for i in m {
+                units[i].group = number;
+            }
         }
     }
     let mut field = Field::new(0, Reach::Finite { hops: 1 });
@@ -506,6 +562,19 @@ mod tests {
         let g = mjcf(BODY, &BodyCosts::default()).unwrap();
         // trunk, left_hip, left_knee, right_hip, right_knee
         assert_eq!(g.len(), 5);
+        // strength 1 and ten time steps (no <option>: 0.002 s) unless declared
+        let c = g.coupling(0, 1).unwrap();
+        assert_eq!((c.strength(), c.timescale_s), (Rational::ONE, Timescale::Seconds(r(1, 50))));
+        let stepped = mjcf(&BODY.replace("<worldbody>", "<option timestep=\"0.005\"/><worldbody>"), &BodyCosts::default()).unwrap();
+        assert_eq!(stepped.coupling(0, 1).unwrap().timescale_s, Timescale::Seconds(r(1, 20)));
+        let declared = BodyCosts { timescale_s: Some(Timescale::Inf), strength: r(1, 3), ..BodyCosts::default() };
+        let d = mjcf(BODY, &declared).unwrap();
+        assert_eq!((d.coupling(0, 1).unwrap().strength(), d.coupling(0, 1).unwrap().timescale_s), (r(1, 3), Timescale::Inf));
+        // a fixed base (no free joint on the root): a body without a joint makes no unit
+        let fixed = mjcf(&BODY.replace("<freejoint/>", ""), &BodyCosts::default()).unwrap();
+        assert_eq!(fixed.len(), 4);
+        assert_eq!(fixed.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>(), [(0, 1), (1, 0), (2, 3), (3, 2)]);
+        assert_eq!(fixed.groups().get(&0).unwrap(), &[0, 1, 3]);
         assert_eq!(g.couplings().len(), 8);
         assert!(g.couplings().iter().all(|c| c.kind == Kind::Flux));
         assert!(g.coupling(0, 1).is_some() && g.coupling(1, 2).is_some() && g.coupling(2, 1).is_some() && g.coupling(0, 3).is_some());

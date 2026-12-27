@@ -840,7 +840,7 @@ fn decisions(
         ),
     });
     if m.objective.excess > 0 {
-        let (n, d) = m.balance_margin.unwrap_or((1, 10));
+        let (n, d) = m.balance_tolerance.unwrap_or((1, 10));
         // which rule stands in the way: memory, units that must share a device, fixed units or sensors; with none
         // of them, the units themselves are too coarse for the shares
         let bound = demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some() || u.group.is_some());
@@ -865,7 +865,7 @@ fn decisions(
             rule: "W_IMBALANCE".to_string(),
             source,
             evidence: vec![
-                ("balance_margin".to_string(), format!("{n}/{d}")),
+                ("balance_tolerance".to_string(), format!("{n}/{d}")),
                 ("largest_relative_deviation_per_1e9".to_string(), m.objective.excess.to_string()),
             ],
             alternatives: Vec::new(),
@@ -1406,7 +1406,8 @@ pub fn partition_graph(
     provenance: &Provenance,
     options: &PlanOptions,
 ) -> Result<Partitioned, SplitError> {
-    let resource = crate::resource::Resource::from_device_map(&devices.map)?;
+    // the observed state if the split is made again while running, else the map with its blanks filled
+    let resource = devices.resource()?;
     let resource_yaml = resource.to_yaml();
     let supply = Supply::from_device_graph(&resource.graph());
     let mut demand = Demand::from_graph(graph);
@@ -1440,6 +1441,33 @@ pub fn partition_graph(
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
+}
+
+/// [`partition_graph`] for a graph that holds couplings as blocks ([`crate::blocks::Block`]): every block is
+/// written out as single couplings with `weight(block, row, column)` (the weight from the block's sending unit
+/// `column` to its receiving unit `row`; checked against the block's SHA-256), the resulting graph is split, and
+/// the plan records the hash of the graph as given, with its blocks. A graph without blocks goes to
+/// [`partition_graph`] unchanged. The matcher still works edge by edge here, so this is for models whose
+/// couplings fit in memory.
+pub fn partition_graph_with_weights(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+    weight: &dyn Fn(usize, u64, u64) -> f64,
+) -> Result<Partitioned, SplitError> {
+    if graph.blocks().is_empty() {
+        return partition_graph(graph, devices, settings, provenance, options);
+    }
+    let mut couplings = graph.couplings().to_vec();
+    for (k, block) in graph.blocks().iter().enumerate() {
+        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
+    }
+    let plain = crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?;
+    let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
+    p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
+    Ok(p)
 }
 
 /// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the

@@ -11,7 +11,7 @@ use dyne_split::exec::ExchangeTable;
 use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_instance, PlanOptions};
 use dyne_split::rational::Rational;
-use dyne_split::realtime_run::{run_builtin_realtime, run_builtin_resending, RealtimeOptions, TOLERANCE, TOLERANCE_FIXED_POINT};
+use dyne_split::realtime_run::{arrival_after, missed_by_interface, resent_by_interface, run_builtin_realtime, run_builtin_resending, Drops, RealtimeOptions, StrengthObserver, TOLERANCE, TOLERANCE_FIXED_POINT};
 use dyne_split::template::ProblemInstance;
 
 fn r(n: u128, d: u128) -> Rational {
@@ -118,4 +118,50 @@ fn the_exact_mode_sends_again_and_keeps_the_bits() {
         let dead = |_: usize, step: u64, _: u64| step == 5;
         assert_eq!(run_builtin_resending(kind, &inst, &initial, &t, 20, &dead, 10).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
     }
+}
+
+#[test]
+fn drops_by_rate_and_seed_and_the_observed_strength() {
+    let (kind, inst, initial) = problems().remove(0);
+    let t = table(kind, &inst, 4);
+    let drops = Drops { rate: r(1, 5), seed: 7 };
+    // real time: a dropped message is missed; a delay of a tenth of a step makes every message one step late
+    let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(arrival_after(r(1, 10), s)) };
+    let run = run_builtin_realtime(kind, &inst, &initial, &t, 200, &RealtimeOptions { tolerance: 1e-2, arrival: &arrival }).unwrap();
+    assert!(run.within && run.final_error > 0.0, "final error {}", run.final_error);
+    let sent: u64 = run.deliveries.iter().map(|d| d.sent).sum();
+    let lost: u64 = run.deliveries.iter().map(|d| d.lost).sum();
+    // about a fifth of the messages
+    assert!(lost * 100 > sent * 14 && lost * 100 < sent * 26, "{lost} of {sent}");
+    assert!(run.deliveries.iter().filter(|d| d.sent > 0).all(|d| d.late + d.lost == d.sent));
+    assert_eq!(missed_by_interface(&run.deliveries).iter().map(|s| s.missed).sum::<u64>(), lost);
+    // the same seed gives the same run; another seed another one
+    let again = run_builtin_realtime(kind, &inst, &initial, &t, 200, &RealtimeOptions { tolerance: 1e-2, arrival: &arrival }).unwrap();
+    assert_eq!(again.states, run.states);
+    let other = Drops { rate: r(1, 5), seed: 8 };
+    assert!((0..200).any(|s| other.lost(0, s, 0) != drops.lost(0, s, 0)));
+    assert_eq!(arrival_after(Rational::ZERO, 5), 5);
+    assert_eq!(arrival_after(r(5, 2), 5), 8);
+    // exact: the same drops are sent again; the bits stay
+    let exact = run_builtin(kind, &inst, &initial, Some(&t), 50).unwrap();
+    let (resent_run, resends) = run_builtin_resending(kind, &inst, &initial, &t, 50, &|i, s, a| drops.lost(i, s, a), 64).unwrap();
+    assert_eq!(resent_run, exact);
+    let total: u64 = resent_by_interface(&resends).iter().map(|s| s.resent).sum();
+    assert!(total > 0 && total == resends.iter().map(|x| x.resent).sum::<u64>());
+    assert!(!Drops { rate: Rational::ZERO, seed: 1 }.lost(0, 0, 0) && Drops { rate: Rational::ONE, seed: 1 }.lost(0, 0, 0));
+
+    // ten misses in a row halve the observed strength, down to 1/20; a hundred arrivals restore it
+    let mut o = StrengthObserver::new(r(4, 5));
+    for _ in 0..9 {
+        assert_eq!(o.record(false), None);
+    }
+    assert_eq!(o.record(false), Some(r(2, 5)));
+    for _ in 0..40 {
+        o.record(false);
+    }
+    assert_eq!(o.observed, r(1, 20));
+    for _ in 0..99 {
+        assert_eq!(o.record(true), None);
+    }
+    assert_eq!(o.record(true), Some(r(4, 5)));
 }

@@ -1,0 +1,12 @@
+# Level 3: eight microcontrollers of 4096 bytes each on one radio network.
+networks:
+  - {id: net, kind: wireless, devices: [mcu0, mcu1, mcu2, mcu3, mcu4, mcu5, mcu6, mcu7]}
+devices:
+  - {id: mcu0, class: mcu, memory_bytes: 4096}
+  - {id: mcu1, class: mcu, memory_bytes: 4096}
+  - {id: mcu2, class: mcu, memory_bytes: 4096}
+  - {id: mcu3, class: mcu, memory_bytes: 4096}
+  - {id: mcu4, class: mcu, memory_bytes: 4096}
+  - {id: mcu5, class: mcu, memory_bytes: 4096}
+  - {id: mcu6, class: mcu, memory_bytes: 4096}
+  - {id: mcu7, class: mcu, memory_bytes: 4096}

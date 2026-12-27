@@ -60,9 +60,47 @@ pub struct ValueInfo {
     pub shape: Option<Vec<Option<u64>>>,
 }
 
+/// The one table of operators: `(name, inference, training)`, sorted by name, default domain. `inference`: a
+/// model using the operator can be read, split and run. `training`: its backward computation exists too, so a
+/// model using it can be trained. An operator that is not in the table is unsupported. A new operator is added
+/// here (and, while it exists, to [`SUPPORTED_OPS`], which lists the names with `inference`).
+///
+/// `Clip` has no gradient outside its limits and is accepted at a network's output only: inference only.
+pub const OPERATORS: &[(&str, bool, bool)] = &[
+    ("Add", true, true),
+    ("Clip", true, false),
+    ("Constant", true, true),
+    ("Div", true, true),
+    ("Elu", true, true),
+    ("Flatten", true, true),
+    ("Gemm", true, true),
+    ("Identity", true, true),
+    ("LeakyRelu", true, true),
+    ("MatMul", true, true),
+    ("Mul", true, true),
+    ("Relu", true, true),
+    ("Reshape", true, true),
+    ("Sigmoid", true, true),
+    ("Sub", true, true),
+    ("Tanh", true, true),
+];
+
+fn entry(domain: &str, op: &str) -> Option<&'static (&'static str, bool, bool)> {
+    if !(domain.is_empty() || domain == "ai.onnx") {
+        return None;
+    }
+    OPERATORS.binary_search_by(|e| e.0.cmp(op)).ok().map(|k| &OPERATORS[k])
+}
+
+/// Whether a model using `op` of `domain` can be trained: the operator is supported and has a backward
+/// computation.
+pub fn is_trainable(domain: &str, op: &str) -> bool {
+    entry(domain, op).is_some_and(|e| e.1 && e.2)
+}
+
 /// Whether `op` of `domain` is supported. The default domain is written `""` or `ai.onnx`.
 pub fn is_supported(domain: &str, op: &str) -> bool {
-    (domain.is_empty() || domain == "ai.onnx") && SUPPORTED_OPS.binary_search(&op).is_ok()
+    entry(domain, op).is_some_and(|e| e.1)
 }
 
 /// One operator of a model.
@@ -76,8 +114,10 @@ pub struct OpUse {
     pub first_node: String,
     /// The position of that node: the count of nodes before it, sub-graphs included, in the order they are read.
     pub first_node_index: u64,
-    /// Whether Dyne supports it.
+    /// Whether Dyne supports it: a model using it can be read, split and run (inference).
     pub supported: bool,
+    /// Whether a model using it can also be trained (its backward computation exists).
+    pub training: bool,
 }
 
 /// The operators of a model, sorted by name.
@@ -161,6 +201,20 @@ impl Coverage {
             }
         }
         Ok(())
+    }
+
+    /// One line per operator, sorted by name: `<op>\t<count>\tinference:<yes|no>\ttraining:<yes|no>`, then a line
+    /// `supported for inference: S of K kinds; for training: T of K kinds`.
+    pub fn to_text_by_task(&self) -> String {
+        let mut out = String::new();
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+        for o in &self.ops {
+            out.push_str(&std::format!("{}\t{}\tinference:{}\ttraining:{}\n", o.op, o.count, yes_no(o.supported), yes_no(o.training)));
+        }
+        let (s, k) = self.supported_kinds();
+        let t = self.ops.iter().filter(|o| o.training).count();
+        out.push_str(&std::format!("supported for inference: {s} of {k} kinds; for training: {t} of {k} kinds\n"));
+        out
     }
 
     /// One line per operator: `<op>\t<count>\t<supported|unsupported>`, sorted by name.
@@ -439,18 +493,19 @@ fn node<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan
         return Err(bad(end, "a node has no operator"));
     }
     let supported = is_supported(&domain, &op);
+    let training = is_trainable(&domain, &op);
     let shown = if domain.is_empty() || domain == "ai.onnx" { op } else { std::format!("{domain}::{op}") };
-    record(scan, shown, 1, name, index, supported);
+    record(scan, shown, 1, name, index, supported, training);
     for run in inner_runs {
         for (_, o) in run.ops {
-            record(scan, o.op, o.count, o.first_node, scan.nodes + o.first_node_index, o.supported);
+            record(scan, o.op, o.count, o.first_node, scan.nodes + o.first_node_index, o.supported, o.training);
         }
         scan.nodes += run.nodes;
     }
     Ok(())
 }
 
-fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_node_index: u64, supported: bool) {
+fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_node_index: u64, supported: bool, training: bool) {
     match scan.ops.get_mut(&op) {
         Some(o) => {
             o.count += count;
@@ -460,7 +515,7 @@ fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_nod
             }
         }
         None => {
-            scan.ops.insert(op.clone(), OpUse { op, count, first_node, first_node_index, supported });
+            scan.ops.insert(op.clone(), OpUse { op, count, first_node, first_node_index, supported, training });
         }
     }
 }
@@ -647,6 +702,22 @@ mod tests {
         let r = scan_bytes(&model_of(&graph_of(&reversed))).unwrap();
         let names = |c: &Coverage| c.ops.iter().map(|o| (o.op.clone(), o.count, o.supported)).collect::<Vec<_>>();
         assert_eq!(names(&r), names(&scan_bytes(&model_of(&graph_of(&nodes))).unwrap()));
+    }
+
+    #[test]
+    fn coverage_is_given_for_inference_and_for_training() {
+        let m = model_of(&graph_of(&[node("Gemm", "l0"), node("Clip", "c0"), node("Conv", "v0"), node("Gemm", "l1")]));
+        let c = scan_bytes(&m).unwrap();
+        assert_eq!(
+            c.to_text_by_task(),
+            "Clip\t1\tinference:yes\ttraining:no\nConv\t1\tinference:no\ttraining:no\nGemm\t2\tinference:yes\ttraining:yes\n\
+             supported for inference: 2 of 3 kinds; for training: 1 of 3 kinds\n"
+        );
+        assert!(is_trainable("", "Gemm") && !is_trainable("", "Clip") && !is_trainable("", "Conv") && !is_trainable("com.example", "Gemm"));
+        // the table is sorted, and the list of supported names is its inference column
+        assert!(OPERATORS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(OPERATORS.iter().filter(|e| e.1).map(|e| e.0).collect::<Vec<_>>(), SUPPORTED_OPS);
+        assert!(OPERATORS.iter().all(|e| e.1 || !e.2), "training without inference");
     }
 
     #[test]

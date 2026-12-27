@@ -51,12 +51,15 @@ pub struct Unit {
     pub group: Option<GroupId>,
     /// The kind of sensor whose readings this unit's computation uses directly.
     pub sensor: Option<String>,
+    /// The zone the unit is in (a room's name, as in the device map's `zone`): a unit with a sensor and a zone
+    /// goes to a device of that zone.
+    pub zone: Option<String>,
 }
 
 impl Unit {
     /// A unit with the required attributes and none of the optional ones.
     pub fn new(id: UnitId, field: FieldId, compute: u64, memory: u64, rate_hz: Rational) -> Unit {
-        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None }
+        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None, zone: None }
     }
 }
 
@@ -220,6 +223,33 @@ impl ExchangeForm {
     }
 }
 
+/// What a field is in a split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FieldRole {
+    /// Its units are split over the devices.
+    #[default]
+    Local,
+    /// Its units are the global component: they go to one device together and are not part of the balance.
+    Global,
+}
+
+impl FieldRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            FieldRole::Local => "local",
+            FieldRole::Global => "global",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<FieldRole> {
+        match s {
+            "local" => Some(FieldRole::Local),
+            "global" => Some(FieldRole::Global),
+            _ => None,
+        }
+    }
+}
+
 /// Units of one kind of quantity: a temperature field, a pressure field, a layer's outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -236,11 +266,14 @@ pub struct Field {
     /// `exchange.form`, so it is part of the graph's content (canonical bytes and hash): the same graph always
     /// gives the same plan. A graph given without it means `Values`.
     pub form: ExchangeForm,
+    /// Whether the field's units are split (`Local`) or are the global component (`Global`). Part of the graph's
+    /// content.
+    pub role: FieldRole,
 }
 
 impl Field {
     pub fn new(id: FieldId, reach: Reach) -> Field {
-        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new(), form: ExchangeForm::Values }
+        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new(), form: ExchangeForm::Values, role: FieldRole::Local }
     }
 }
 
@@ -277,12 +310,15 @@ pub struct CouplingGraph {
     /// Coupling indices sorted by `(dst, src)`, and `in_start[u]..in_start[u + 1]` into it.
     in_order: Vec<usize>,
     in_start: Vec<usize>,
+    /// Couplings held as blocks ([`crate::blocks::Block`]), sorted by `(dst_first, src_first)`. Empty unless the
+    /// graph was made with [`CouplingGraph::with_blocks`].
+    blocks: Vec<crate::blocks::Block>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks
     }
 }
 
@@ -362,7 +398,53 @@ impl CouplingGraph {
         }
         let mut in_order: Vec<usize> = (0..couplings.len()).collect();
         in_order.sort_by_key(|&i| (couplings[i].dst, couplings[i].src));
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new() })
+    }
+
+    /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
+    /// coupling from its range of sending units to its range of receiving units ([`crate::blocks::Block`]).
+    /// Checks that every block's ranges are units of the graph, that it has one sum per receiving unit, that no
+    /// two blocks share a pair of units and that no single coupling repeats a pair a block covers.
+    ///
+    /// [`CouplingGraph::couplings`], [`CouplingGraph::out_edges`], [`CouplingGraph::in_edges`] and the methods
+    /// built on them see the single couplings only; [`CouplingGraph::blocks`] gives the blocks. Code that works
+    /// edge by edge writes a block out with [`crate::blocks::Block::couplings`] first.
+    pub fn with_blocks(fields: Vec<Field>, units: Vec<Unit>, couplings: Vec<Coupling>, mut blocks: Vec<crate::blocks::Block>) -> Result<CouplingGraph, GraphError> {
+        let mut g = CouplingGraph::new(fields, units, couplings)?;
+        let n = g.units.len() as u64;
+        blocks.sort_by_key(|b| (b.dst_first, b.src_first));
+        for (i, b) in blocks.iter().enumerate() {
+            let place = || format!("blocks[{i}]");
+            let inside = |first: u64, count: u64| count > 0 && first.checked_add(count).is_some_and(|end| end <= n);
+            if !inside(b.src_first, b.src_count) || !inside(b.dst_first, b.dst_count) {
+                return Err(GraphError::new(place(), "a range of the block is empty or names a unit that does not exist"));
+            }
+            if b.src_first < b.dst_first + b.dst_count && b.dst_first < b.src_first + b.src_count {
+                return Err(GraphError::new(place(), "the sending and the receiving range overlap"));
+            }
+            if b.row_abs_sum.len() as u64 != b.dst_count || b.weights.shape != [b.dst_count, b.src_count] {
+                return Err(GraphError::new(place(), "the block needs one sum per receiving unit and weights of shape [receiving, sending]"));
+            }
+            if b.timescale_s == Timescale::Seconds(Rational::ZERO) {
+                return Err(GraphError::new(place(), "timescale_s must be positive"));
+            }
+            for (j, o) in blocks.iter().enumerate().take(i) {
+                let ranges_meet = |a1: u64, c1: u64, a2: u64, c2: u64| a1 < a2 + c2 && a2 < a1 + c1;
+                if ranges_meet(b.src_first, b.src_count, o.src_first, o.src_count) && ranges_meet(b.dst_first, b.dst_count, o.dst_first, o.dst_count) {
+                    return Err(GraphError::new(place(), format!("the block shares a pair of units with blocks[{j}]")));
+                }
+            }
+        }
+        if let Some(c) = g.couplings.iter().find(|c| blocks.iter().any(|b| b.covers(c.src, c.dst))) {
+            return Err(GraphError::new(format!("couplings[({},{})]", c.src, c.dst), "the pair is already one of a block's couplings"));
+        }
+        g.blocks = blocks;
+        Ok(g)
+    }
+
+    /// The couplings held as blocks, sorted by `(dst_first, src_first)`.
+    pub fn blocks(&self) -> &[crate::blocks::Block] {
+        &self.blocks
     }
 
     /// The fields, by `id`.
@@ -436,6 +518,16 @@ impl CouplingGraph {
     /// The pinned units with their devices, in increasing order of unit.
     pub fn pins(&self) -> Vec<(UnitId, &str)> {
         self.units.iter().filter_map(|u| u.pin.as_deref().map(|p| (u.id, p))).collect()
+    }
+
+    /// The units that have a zone, with the zone, in increasing order of unit.
+    pub fn zones(&self) -> Vec<(UnitId, &str)> {
+        self.units.iter().filter_map(|u| u.zone.as_deref().map(|z| (u.id, z))).collect()
+    }
+
+    /// The fields whose units are the global component, in increasing order.
+    pub fn global_fields(&self) -> Vec<FieldId> {
+        self.fields.iter().filter(|f| f.role == FieldRole::Global).map(|f| f.id).collect()
     }
 
     /// The units that use a sensor directly, with the sensor's kind, in increasing order of unit.

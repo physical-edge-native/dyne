@@ -1,0 +1,184 @@
+//! Self-healing, what is prepared at the split (issue #561): a fallback plan for the loss of every device, single
+//! points of failure, and where states are saved.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::commands::{partition, Input, PartitionSettings};
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::error::ErrorCode;
+use dyne_split::heal::{fallback_path, partition_with_fallbacks, HealSettings, Recovery};
+
+const HEAT: &str = "\
+[problem]
+kind = \"heat\"
+grid = [18, 12]
+spacing = 0.05
+dt = 0.001
+steps = 40
+
+[coefficients]
+alpha = 0.5
+";
+
+/// Three computers on one cable.
+const THREE: &str = "\
+networks:
+  - {id: cable, kind: wired, devices: [a, b, c]}
+devices:
+  - {id: a, class: cpu}
+  - {id: b, class: cpu}
+  - {id: c, class: cpu}
+";
+
+/// `mid` joins two cables; without it `left` and the two on the right cannot reach each other.
+const BRIDGE: &str = "\
+networks:
+  - {id: west, kind: wired, devices: [left, mid]}
+  - {id: east, kind: wired, devices: [mid, right1, right2]}
+devices:
+  - {id: left, class: cpu}
+  - {id: mid, class: cpu}
+  - {id: right1, class: cpu, flops: 4000000000}
+  - {id: right2, class: cpu, flops: 4000000000}
+";
+
+fn heat() -> Input {
+    Input::Problem { file: dyne_split::problem_file::parse(HEAT).unwrap(), text: HEAT.to_string() }
+}
+
+fn devices(yaml: &str) -> DeviceMapInput {
+    DeviceMapInput::from_yaml(yaml).unwrap()
+}
+
+#[test]
+fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
+    let settings = PartitionSettings::default();
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &HealSettings::default()).unwrap();
+    // the plan itself is the ordinary one, with the fallback plans named
+    let plain = partition(&heat(), &devices(THREE), &settings).unwrap();
+    assert_eq!(prepared.partitioned.plan.parts, plain.plan.parts);
+    assert_eq!(prepared.partitioned.plan.interfaces, plain.plan.interfaces);
+    let named: Vec<(String, String)> = ["a", "b", "c"].iter().map(|d| (d.to_string(), format!("fallback/without-{d}.json"))).collect();
+    assert_eq!(prepared.partitioned.plan.fallbacks, named);
+    assert!(prepared.single_points.is_empty());
+    assert_eq!(prepared.recovery, Recovery::Rollback);
+    for f in &prepared.fallbacks {
+        let plan = &f.partitioned.plan;
+        // an ordinary plan over the two that remain
+        assert_eq!(plan.parts.len(), 2);
+        assert!(plan.parts.iter().all(|p| p.device != f.failed_device));
+        assert!(f.unreachable.is_empty());
+        plan.verify(&f.partitioned.demand).unwrap();
+        // the lost device stays in resource.yaml, as not alive
+        assert!(f.partitioned.resource_yaml.contains("alive: false"));
+        // the same parts and interfaces as a split of a device map that never had the device
+        let rest: Vec<&str> = ["a", "b", "c"].into_iter().filter(|d| *d != f.failed_device).collect();
+        let yaml = format!(
+            "networks:\n  - {{id: cable, kind: wired, devices: [{}]}}\ndevices:\n  - {{id: {}, class: cpu}}\n  - {{id: {}, class: cpu}}\n",
+            rest.join(", "),
+            rest[0],
+            rest[1]
+        );
+        let fresh = partition(&heat(), &devices(&yaml), &settings).unwrap();
+        assert_eq!(plan.parts, fresh.plan.parts, "without {}", f.failed_device);
+        assert_eq!(plan.interfaces, fresh.plan.interfaces, "without {}", f.failed_device);
+    }
+    // the same input gives the same bytes
+    let again = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &HealSettings::default()).unwrap();
+    assert_eq!(prepared.fallback_files(), again.fallback_files());
+    assert_eq!(prepared.partitioned.plan.to_json(), again.partitioned.plan.to_json());
+}
+
+#[test]
+fn states_are_saved_on_the_nearest_devices_by_cost_then_id() {
+    let settings = PartitionSettings::default();
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &HealSettings::default()).unwrap();
+    let on: Vec<(String, Vec<String>)> = prepared.partitioned.plan.parts.iter().map(|p| p.device.clone()).zip(prepared.checkpoint_on.iter().cloned()).collect();
+    // all three reach each other at the same cost: the smallest other id
+    for (device, saved_on) in &on {
+        let expect = if device == "a" { "b" } else { "a" };
+        assert_eq!(saved_on, &vec![expect.to_string()], "part on {device}");
+    }
+    let two = HealSettings { replicas: 2, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &two).unwrap();
+    assert!(prepared.checkpoint_on.iter().all(|c| c.len() == 2));
+    // nothing is saved when nothing is restored
+    let none = HealSettings { recovery: Some(Recovery::None), ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &none).unwrap();
+    assert!(prepared.checkpoint_on.iter().all(|c| c.is_empty()));
+    assert_eq!(prepared.fallbacks.len(), 3);
+}
+
+#[test]
+fn a_device_without_a_fallback_plan_stops_the_split_or_is_recorded() {
+    let settings = PartitionSettings::default();
+    let one = devices("networks:\n  - {id: cable, kind: wired, devices: [only]}\ndevices:\n  - {id: only, class: cpu}\n");
+    let e = partition_with_fallbacks(&heat(), &one, &settings, &HealSettings::default()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NoFallback);
+    assert!(e.to_json().contains("\"device\":\"only\""), "{}", e.to_json());
+    let allow = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &one, &settings, &allow).unwrap();
+    assert!(prepared.fallbacks.is_empty() && prepared.partitioned.plan.fallbacks.is_empty());
+    assert_eq!(prepared.single_points.len(), 1);
+    assert_eq!(prepared.single_points[0].device, "only");
+    let d = prepared.partitioned.plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1").unwrap();
+    assert!(d.evidence.contains(&("single_point_of_failure".to_string(), "only".to_string())));
+}
+
+#[test]
+fn when_the_rest_falls_apart_the_fastest_group_goes_on() {
+    let settings = PartitionSettings::default();
+    // without the bridge, `left` alone (1e10 operations per second) is faster than the two on the right together
+    // (8e9), so `left` goes on
+    let none = HealSettings { recovery: Some(Recovery::None), ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(BRIDGE), &settings, &none).unwrap();
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "mid").unwrap();
+    let used: Vec<&str> = f.partitioned.plan.parts.iter().map(|p| p.device.as_str()).collect();
+    assert_eq!(used, ["left"]);
+    assert_eq!(f.unreachable, ["right1", "right2"]);
+    let d = f.partitioned.plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1").unwrap();
+    assert!(d.evidence.contains(&("unused_devices".to_string(), "right1,right2".to_string())));
+    // the devices left out are alive in the fallback plan's resource.yaml: only the lost one is not
+    assert_eq!(f.partitioned.resource_yaml.matches("alive: false").count(), 1);
+    // losing an end leaves one group: nothing is left out
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "left").unwrap();
+    assert!(f.unreachable.is_empty());
+    assert_eq!(f.partitioned.plan.parts.len(), 3);
+}
+
+#[test]
+fn going_back_needs_a_save_inside_the_group_that_goes_on() {
+    let settings = PartitionSettings::default();
+    let rollback = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(BRIDGE), &settings, &rollback).unwrap();
+    // mid's state is saved on one device it reaches directly; the plan without mid runs on `left` alone, so it
+    // is valid exactly when that device is `left`
+    let p = prepared.partitioned.plan.parts.iter().position(|p| p.device == "mid").unwrap();
+    let saved_on_left = prepared.checkpoint_on[p] == ["left"];
+    assert_eq!(prepared.fallbacks.iter().any(|f| f.failed_device == "mid"), saved_on_left);
+    assert_eq!(prepared.single_points.iter().any(|s| s.device == "mid"), !saved_on_left);
+    // with a save on every neighbour there is always one inside
+    let three = HealSettings { replicas: 3, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(BRIDGE), &settings, &three).unwrap();
+    assert_eq!(prepared.fallbacks.len(), 4);
+}
+
+#[test]
+fn the_fallback_plans_are_written_with_the_plan() {
+    let dir = std::env::temp_dir().join(format!("dyne-heal-{}-write", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = dir.join("out");
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &PartitionSettings::default(), &HealSettings::default()).unwrap();
+    prepared.write(&out, &heat(), &devices(THREE)).unwrap();
+    let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    assert!(plan.contains("\"fallbacks\":[{\"failed_device\":\"a\",\"plan\":\"fallback/without-a.json\"}"), "{plan}");
+    for f in &prepared.fallbacks {
+        let text = std::fs::read_to_string(out.join(&f.path)).unwrap();
+        let read = dyne_split::plan::PartitionPlan::from_json(&text).unwrap();
+        assert_eq!(read, f.partitioned.plan);
+        let resource = std::fs::read_to_string(out.join(f.path.replace(".json", ".resource.yaml"))).unwrap();
+        assert_eq!(dyne_split::sha256::sha256_hex(resource.as_bytes()), read.input.devices_sha256);
+    }
+    assert_eq!(fallback_path("room a/1"), "fallback/without-room%20a%2f1.json");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

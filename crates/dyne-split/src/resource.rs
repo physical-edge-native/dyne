@@ -155,6 +155,10 @@ pub struct Resource {
     pub networks: Vec<ResourceNetwork>,
     /// In increasing order of id ([`crate::device_map::id_order`]); a device's position here is its index in the [`DeviceGraph`].
     pub devices: Vec<ResourceDevice>,
+    /// Whether the file also records, per pair of devices, the path of least power (`power_paths`); set when a
+    /// power budget or a weight on energy is in force ([`Resource::with_power_paths`]). Not a fact about the
+    /// devices: it is left out when two resources are compared for a change ([`Resource::refresh`]).
+    pub power_paths: bool,
 }
 
 const NETWORK_ITEMS: [&str; 4] = ["bandwidth_bps", "strength", "latency_s", "energy_j_per_bit"];
@@ -224,7 +228,7 @@ impl Resource {
             })
             .collect();
         devices.sort_by(|a, b| id_order(&a.id, &b.id));
-        let r = Resource { version: FORMAT_VERSION, revision: 1, networks, devices };
+        let r = Resource { version: FORMAT_VERSION, revision: 1, networks, devices, power_paths: false };
         r.validate()?;
         Ok(r)
     }
@@ -352,7 +356,59 @@ impl Resource {
                 _ => s.push_str(&format!("  - {{device: {}, cloud: null, hops: null, devices: [], networks: []}}\n", dev(a))),
             }
         }
+        if self.power_paths {
+            s.push_str(if n < 2 { "power_paths: []\n" } else { "power_paths:\n" });
+            for a in 0..n {
+                for b in a + 1..n {
+                    match g.power_route(a, b) {
+                        Some(r) => s.push_str(&format!("  - {{a: {}, b: {}, {}}}\n", dev(a), dev(b), route(r))),
+                        None => s.push_str(&format!("  - {{a: {}, b: {}, hops: null, devices: [], networks: []}}\n", dev(a), dev(b))),
+                    }
+                }
+            }
+        }
         s
+    }
+
+    /// The same resource with (or without) the paths of least power in its file. Asked for when a power budget or
+    /// a positive weight on energy is set; the revision is not raised.
+    pub fn with_power_paths(mut self, on: bool) -> Resource {
+        self.power_paths = on;
+        self
+    }
+
+    /// Takes a new `device.yaml` into a running system's resource. What the file declares is replaced; what Dyne
+    /// observed (alive or not, last heartbeat, observed position and zone, a network's observed strength) is
+    /// carried over for every device and network that is still listed, and a newly listed one starts as observed
+    /// from nothing. If anything changed, the revision goes up by one (the numbering continues, it does not start
+    /// again at 1) and `true` comes back; a file that declares the same as before changes nothing and returns
+    /// `false`. On an error the resource is as it was.
+    pub fn refresh(&mut self, map: &DeviceMap) -> Result<bool, SplitError> {
+        let mut next = Resource::from_device_map(map)?;
+        next.revision = self.revision;
+        next.power_paths = self.power_paths;
+        for d in &mut next.devices {
+            if let Some(old) = self.devices.iter().find(|o| o.id == d.id) {
+                d.observed = old.observed.clone();
+            }
+        }
+        for n in &mut next.networks {
+            if let Some(old) = self.networks.iter().find(|o| o.id == n.id) {
+                n.observed_strength = old.observed_strength;
+            }
+        }
+        if next == *self {
+            return Ok(false);
+        }
+        next.validate()?;
+        next.revision += 1;
+        *self = next;
+        Ok(true)
+    }
+
+    /// [`Resource::refresh`] from the text of a `device.yaml`.
+    pub fn refresh_from_yaml(&mut self, device_yaml: &str) -> Result<bool, SplitError> {
+        self.refresh(&DeviceMap::parse(device_yaml)?)
     }
 
     /// SHA-256 of [`Resource::to_yaml`], in hexadecimal: the partition plan's `input.devices_sha256`.
@@ -437,8 +493,9 @@ impl Resource {
         for derived in ["direct", "bridges", "paths", "cloud_paths"] {
             top.get(derived);
         }
+        let power_paths = top.get("power_paths").is_some();
         top.finish()?;
-        let r = Resource { version: FORMAT_VERSION, revision, networks, devices };
+        let r = Resource { version: FORMAT_VERSION, revision, networks, devices, power_paths };
         r.validate()?;
         if r.to_yaml() != text {
             return Err(bad_input("", None, "the text is not the canonical resource.yaml of its content (a derived fact or the layout differs)"));
@@ -517,4 +574,46 @@ pub fn write_resource_file(device_yaml: &std::path::Path, out: &std::path::Path)
     let resource = Resource::from_device_map(&DeviceMap::parse(&text)?)?;
     crate::error::write_file_atomic(out, resource.to_yaml().as_bytes())?;
     Ok(resource)
+}
+
+/// A `device.yaml` that a running system reads again from time to time (the caller's clock says when).
+/// [`DeviceFile::poll`] reads the file and, if its content changed since the last look, takes it into the resource
+/// ([`Resource::refresh`]) and writes the new `resource.yaml`.
+#[cfg(feature = "std")]
+#[derive(Clone, Debug)]
+pub struct DeviceFile {
+    pub path: std::path::PathBuf,
+    /// SHA-256 of the content last taken in; `None` before the first look.
+    seen: Option<String>,
+}
+
+#[cfg(feature = "std")]
+impl DeviceFile {
+    /// `path` is the `device.yaml`; `current` its text as the running resource was made from it, if known (a first
+    /// poll of the same text then changes nothing without parsing it).
+    pub fn new(path: &std::path::Path, current: Option<&str>) -> DeviceFile {
+        DeviceFile { path: path.to_path_buf(), seen: current.map(|t| sha256_hex(t.as_bytes())) }
+    }
+
+    /// Looks at the file once. `Ok(true)`: the file declares something new, the resource has it with the next
+    /// revision, and `resource_out` (if given) holds the new `resource.yaml`. `Ok(false)`: nothing changed (also
+    /// when only the file's layout or comments changed). An unreadable or invalid file is the usual error, the
+    /// resource and `resource_out` stay as they were, and the next poll looks at the file again.
+    pub fn poll(&mut self, resource: &mut Resource, resource_out: Option<&std::path::Path>) -> Result<bool, SplitError> {
+        let text = std::fs::read_to_string(&self.path).map_err(|e| SplitError::io(&self.path, &e))?;
+        let sha = sha256_hex(text.as_bytes());
+        if self.seen.as_deref() == Some(&sha) {
+            return Ok(false);
+        }
+        let mut next = resource.clone();
+        let changed = next.refresh_from_yaml(&text)?;
+        if changed {
+            if let Some(out) = resource_out {
+                crate::error::write_file_atomic(out, next.to_yaml().as_bytes())?;
+            }
+            *resource = next;
+        }
+        self.seen = Some(sha);
+        Ok(changed)
+    }
 }
