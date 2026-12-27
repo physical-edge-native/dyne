@@ -65,6 +65,8 @@ pub mod global;
 #[cfg(feature = "std")]
 pub mod heal;
 #[cfg(feature = "std")]
+pub mod heal_cmd;
+#[cfg(feature = "std")]
 pub mod heal_run;
 pub mod instructions;
 pub mod json;

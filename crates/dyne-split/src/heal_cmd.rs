@@ -1,0 +1,652 @@
+//! The commands of self-healing and operation (issue #561): what `dyne` does with the options below. The command
+//! line itself is read in [`crate::commands`]; this file holds the functions it calls.
+//!
+//! | Command | What it does |
+//! |---|---|
+//! | `dyne partition … --recovery rollback\|reconstruct\|none`, `--checkpoint-interval N`, `--replicas N`, `--allow-no-fallback` | Any of these makes the split prepare for the loss of every device ([`crate::heal::partition_with_fallbacks`]): the fallback plans are written under `fallback/`, and `healing.yaml` keeps the settings for `dyne run` |
+//! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` written beside it, and that it uses no device that is not alive there |
+//! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
+//! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
+//! | `dyne replace out/ --part N --artifact FILE` | Puts another description in place of part N's, if it exchanges in the same form; only that part's hash changes |
+//!
+//! # `runtime.yaml`
+//!
+//! ```yaml
+//! version: 1
+//! clock: mock                 # mock (default: time moves by step_s per round) or system
+//! step_s: 0.01                # mock time per round
+//! heartbeat_interval_s: 0.1   # and heartbeat_timeout_s, poll_interval_s, switch_margin_steps, summary_interval
+//! drop_rate: 0.1              # interface messages lost at the first try: with seed, or
+//! seed: 7
+//! drop_pattern: every_nth     # every n-th message of each interface,
+//! n: 10
+//! drop_network: radio         # on this network only
+//! inputs:                     # external inputs added before every step
+//!   - {unit: 0, add: 0.125}
+//! events:
+//!   - {step: 20, stop_device: b}            # after step 20 has finished
+//!   - {step: 30, start_device: b}
+//!   - {at_s: 1.0, hold_heartbeat: b, for_s: 0.6}
+//!   - {step: 300, flip_bit: 0, unit: 17}    # or part: 2 (the part's first unit): the state after step 300
+//!   - {step: 40, device_yaml: other.yaml}   # from then on device.yaml is read from this file
+//!   - {step: 100, lose_messages: 20, network: radio}
+//! ```
+//!
+//! A path in it is relative to the file. A run with the mock clock is deterministic.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use crate::clock::{Clock, MockClock, SystemClock, NS_PER_S};
+use crate::commands::{Input, PartitionSettings};
+use crate::device_map::DeviceMapInput;
+use crate::error::{Json, SplitError};
+use crate::exec::ExchangeTable;
+use crate::heal::{partition_with_fallbacks, HealSettings, Recovery, RunStats};
+use crate::heal_run::{BuiltinStepper, CountingStepper, Drops, Fault, HealRun, Progress, Stepper};
+use crate::matching::Demand;
+use crate::plan::{PartitionPlan, Partitioned};
+use crate::record::{first_difference, replay as replay_record, Record};
+use crate::yaml::{Node, Value};
+
+impl Stepper for std::boxed::Box<dyn Stepper> {
+    fn units(&self) -> usize {
+        (**self).units()
+    }
+    fn width(&self) -> usize {
+        (**self).width()
+    }
+    fn initial(&self) -> Vec<f64> {
+        (**self).initial()
+    }
+    fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        (**self).accepts(plan)
+    }
+    fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        (**self).step(step, state, table)
+    }
+    fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
+        (**self).fixed_boundary(unit)
+    }
+}
+
+/// The clock of a command: the mock one or the machine's.
+#[derive(Clone)]
+enum AnyClock {
+    Mock(MockClock),
+    System(SystemClock),
+}
+
+impl Clock for AnyClock {
+    fn now_ns(&self) -> u64 {
+        match self {
+            AnyClock::Mock(c) => c.now_ns(),
+            AnyClock::System(c) => c.now_ns(),
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<String, SplitError> {
+    std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))
+}
+
+fn bad(place: &str, why: impl Into<String>) -> SplitError {
+    SplitError::bad_input(place.to_string(), why.into())
+}
+
+// ---- small readers of YAML -------------------------------------------------------------------------------------
+
+fn yaml(path: &Path) -> Result<Node, SplitError> {
+    crate::yaml::parse(&read(path)?).map_err(|e| bad(&std::format!("{} line {}", path.display(), e.line), e.reason))
+}
+
+fn key<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+    match &node.value {
+        Value::Map(m) => m.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn text(node: &Node) -> Option<&str> {
+    match &node.value {
+        Value::Scalar { text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+fn items(node: &Node) -> &[Node] {
+    match &node.value {
+        Value::Seq(s) => s,
+        _ => &[],
+    }
+}
+
+fn number<T: std::str::FromStr>(node: &Node, name: &str, place: &str) -> Result<Option<T>, SplitError> {
+    match key(node, name) {
+        None => Ok(None),
+        Some(v) => text(v).and_then(|t| t.parse::<T>().ok()).map(Some).ok_or_else(|| bad(&std::format!("{place}: {name} (line {})", v.line), "a number is expected")),
+    }
+}
+
+fn seconds_ns(node: &Node, name: &str, place: &str) -> Result<Option<u64>, SplitError> {
+    Ok(number::<f64>(node, name, place)?.filter(|s| *s >= 0.0).map(|s| (s * NS_PER_S as f64).round() as u64))
+}
+
+// ---- dyne partition ---------------------------------------------------------------------------------------------
+
+/// The self-healing settings of a `dyne partition` command line; `None` if it names none of them (then the split
+/// is the ordinary one, without fallback plans).
+pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replicas: Option<u64>, allow_no_fallback: bool) -> Result<Option<HealSettings>, SplitError> {
+    if recovery.is_none() && checkpoint_interval.is_none() && replicas.is_none() && !allow_no_fallback {
+        return Ok(None);
+    }
+    let mut heal = HealSettings { allow_no_fallback, ..HealSettings::default() };
+    if let Some(r) = recovery {
+        heal.recovery = Some(Recovery::from_name(r).ok_or_else(|| bad("--recovery", std::format!("rollback, reconstruct or none, not {r:?}")))?);
+    }
+    if let Some(c) = checkpoint_interval {
+        if c == 0 {
+            return Err(bad("--checkpoint-interval", "at least 1"));
+        }
+        heal.checkpoint_interval = c;
+    }
+    if let Some(r) = replicas {
+        heal.replicas = r as usize;
+    }
+    Ok(Some(heal))
+}
+
+/// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again.
+fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
+    let q = |s: &str| std::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut s = String::from("version: 1\n");
+    s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
+    s += &std::format!("checkpoint_interval: {}\nreplicas: {}\nallow_no_fallback: {}\n", heal.checkpoint_interval, heal.replicas, heal.allow_no_fallback);
+    s += if options.is_empty() { "partition_options: []\n" } else { "partition_options:\n" };
+    for (k, v) in options {
+        s += &std::format!("  - [{}, {}]\n", q(k), q(v));
+    }
+    s += &std::format!("partition_flags: [{}]\n", flags.iter().map(|f| q(f)).collect::<Vec<_>>().join(", "));
+    s
+}
+
+/// `dyne partition` with self-healing: splits, prepares the fallback plans and writes the output directory with
+/// them and with `healing.yaml`. `options` and `flags` are the command's own (the ones
+/// [`crate::commands::partition_settings`] reads), kept for `dyne run`.
+pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> Result<Partitioned, SplitError> {
+    let prepared = partition_with_fallbacks(input, devices, settings, heal)?;
+    let mut more = prepared.fallback_files();
+    more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags)));
+    crate::commands::write_output_with(out, input, devices, &prepared.partitioned, &more)?;
+    Ok(prepared.partitioned)
+}
+
+// ---- dyne verify --plan -----------------------------------------------------------------------------------------
+
+/// `dyne verify out/ --plan <file>`: checks a fallback plan of an output directory. `E_PLAN_INVALID` naming what
+/// is wrong.
+pub fn verify_plan(dir: &Path, relative: &str) -> Result<String, SplitError> {
+    let invalid = |place: &str, why: String| SplitError::plan_invalid("REQ-HEAL-1", place.to_string(), why);
+    let main = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
+    let Some((device, _)) = main.fallbacks.iter().find(|(_, p)| p == relative) else {
+        return Err(invalid("fallbacks", std::format!("the plan of the output directory names no fallback plan {relative:?}")));
+    };
+    let plan = PartitionPlan::from_json(&read(&dir.join(relative))?)?;
+    let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
+    plan.verify(&Demand::from_graph(&graph))?;
+    let stem = relative.strip_suffix(".json").unwrap_or(relative);
+    let resource_text = read(&dir.join(std::format!("{stem}.resource.yaml")))?;
+    if crate::sha256::sha256_hex(resource_text.as_bytes()) != plan.input.devices_sha256 {
+        return Err(invalid("input.devices_sha256", "it is not the hash of the resource.yaml written beside the fallback plan".to_string()));
+    }
+    let resource = crate::resource::Resource::parse(&resource_text)?;
+    if resource.devices.iter().any(|d| &d.id == device && d.observed.alive) {
+        return Err(invalid("fallbacks", std::format!("device {device} is alive in the fallback plan's resource.yaml")));
+    }
+    for p in &plan.parts {
+        match resource.devices.iter().find(|d| d.id == p.device) {
+            Some(d) if d.observed.alive => {}
+            _ => return Err(invalid(&std::format!("parts[{}].device", p.id), std::format!("device {} is not alive in the fallback plan's resource.yaml", p.device))),
+        }
+    }
+    Ok(std::format!("{relative}: the plan without {device} is valid: {} parts, {} interfaces\n", plan.parts.len(), plan.interfaces.len()))
+}
+
+// ---- dyne run --runtime -----------------------------------------------------------------------------------------
+
+/// What `dyne run` was given for a run under self-healing.
+#[derive(Clone, Debug, Default)]
+pub struct RunArgs {
+    pub steps: Option<u64>,
+    pub runtime: Option<PathBuf>,
+    pub stats: Option<PathBuf>,
+    pub record: Option<PathBuf>,
+    pub verify_single: bool,
+}
+
+enum Action {
+    Stop(String),
+    Start(String),
+    Hold(String, u64),
+    DeviceYaml(PathBuf),
+    LoseMessages(String, u64),
+}
+
+struct Event {
+    /// Fires once step `step` has finished, or once the clock shows `at_ns`.
+    step: Option<u64>,
+    at_ns: Option<u64>,
+    action: Action,
+    done: bool,
+}
+
+struct Runtime {
+    mock: bool,
+    step_ns: u64,
+    drops: Drops,
+    inputs: Vec<(usize, f64)>,
+    events: Vec<Event>,
+    /// `(step, unit or part, is part, fault)`.
+    faults: Vec<(u64, usize, bool, Fault)>,
+}
+
+fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, SplitError> {
+    let mut rt = Runtime { mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new() };
+    let Some(path) = path else { return Ok(rt) };
+    let place = path.display().to_string();
+    let root = yaml(path)?;
+    let Value::Map(map) = &root.value else { return Err(bad(&place, "a mapping of settings is expected")) };
+    const KNOWN: [&str; 16] = ["version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
+    if let Some((k, v)) = map.iter().find(|(k, _)| !KNOWN.contains(&k.as_str())) {
+        return Err(bad(&std::format!("{place} line {}", v.line), std::format!("unknown setting {k:?}")));
+    }
+    match key(&root, "clock").and_then(text) {
+        None | Some("mock") => {}
+        Some("system") => rt.mock = false,
+        Some(other) => return Err(bad(&place, std::format!("clock: mock or system, not {other:?}"))),
+    }
+    if let Some(ns) = seconds_ns(&root, "step_s", &place)? {
+        rt.step_ns = ns.max(1);
+    }
+    if let Some(ns) = seconds_ns(&root, "heartbeat_interval_s", &place)? {
+        heal.heartbeat_interval_ns = ns.max(1);
+    }
+    heal.heartbeat_timeout_ns = seconds_ns(&root, "heartbeat_timeout_s", &place)?.or(heal.heartbeat_timeout_ns);
+    if let Some(ns) = seconds_ns(&root, "poll_interval_s", &place)? {
+        heal.poll_interval_ns = ns.max(1);
+    }
+    heal.switch_margin_steps = number(&root, "switch_margin_steps", &place)?.unwrap_or(heal.switch_margin_steps);
+    heal.summary_interval = number(&root, "summary_interval", &place)?.unwrap_or(heal.summary_interval);
+    heal.undelivered_limit = number(&root, "undelivered_limit", &place)?.unwrap_or(heal.undelivered_limit);
+    rt.drops.rate = number(&root, "drop_rate", &place)?.unwrap_or(0.0);
+    rt.drops.seed = number(&root, "seed", &place)?.unwrap_or(0);
+    match key(&root, "drop_pattern").and_then(text) {
+        None => {}
+        Some("every_nth") => rt.drops.every_nth = Some(number::<u64>(&root, "n", &place)?.filter(|n| *n > 0).ok_or_else(|| bad(&place, "drop_pattern: every_nth needs n, at least 1"))?),
+        Some(other) => return Err(bad(&place, std::format!("drop_pattern: every_nth, not {other:?}"))),
+    }
+    rt.drops.network = key(&root, "drop_network").and_then(text).map(str::to_string);
+    for i in key(&root, "inputs").map(items).unwrap_or(&[]) {
+        let unit = number::<usize>(i, "unit", &place)?.ok_or_else(|| bad(&place, "an input needs unit"))?;
+        rt.inputs.push((unit, number::<f64>(i, "add", &place)?.ok_or_else(|| bad(&place, "an input needs add"))?));
+    }
+    for e in key(&root, "events").map(items).unwrap_or(&[]) {
+        let at = std::format!("{place} line {}", e.line);
+        let name = |k: &str| key(e, k).and_then(text).map(str::to_string);
+        let step = number::<u64>(e, "step", &at)?;
+        let at_ns = seconds_ns(e, "at_s", &at)?;
+        if step.is_none() && at_ns.is_none() {
+            return Err(bad(&at, "an event needs step or at_s"));
+        }
+        if let Some(bit) = number::<u32>(e, "flip_bit", &at)? {
+            let step = step.ok_or_else(|| bad(&at, "flip_bit needs step"))?;
+            match (number::<usize>(e, "unit", &at)?, number::<usize>(e, "part", &at)?) {
+                (Some(u), None) => rt.faults.push((step, u, false, Fault::FlipBit(bit))),
+                (None, Some(p)) => rt.faults.push((step, p, true, Fault::FlipBit(bit))),
+                _ => return Err(bad(&at, "flip_bit needs unit or part")),
+            }
+            continue;
+        }
+        let action = if let Some(d) = name("stop_device") {
+            Action::Stop(d)
+        } else if let Some(d) = name("start_device") {
+            Action::Start(d)
+        } else if let Some(d) = name("hold_heartbeat") {
+            Action::Hold(d, seconds_ns(e, "for_s", &at)?.ok_or_else(|| bad(&at, "hold_heartbeat needs for_s"))?)
+        } else if let Some(f) = name("device_yaml") {
+            Action::DeviceYaml(path.parent().unwrap_or(Path::new(".")).join(f))
+        } else if let Some(n) = number::<u64>(e, "lose_messages", &at)? {
+            Action::LoseMessages(name("network").ok_or_else(|| bad(&at, "lose_messages needs network"))?, n)
+        } else {
+            return Err(bad(&at, "an event is one of stop_device, start_device, hold_heartbeat, flip_bit, device_yaml, lose_messages"));
+        };
+        rt.events.push(Event { step, at_ns, action, done: false });
+    }
+    Ok(rt)
+}
+
+/// What `healing.yaml` of an output directory says; the defaults (nothing saved, no error for a device without a
+/// fallback plan) for a directory made without self-healing.
+fn healing_of(dir: &Path, mode: &str) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
+    let path = dir.join("healing.yaml");
+    if !path.exists() {
+        let mut settings = PartitionSettings::default();
+        settings.mode = mode.to_string();
+        return Ok((HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }, settings, false));
+    }
+    let place = path.display().to_string();
+    let root = yaml(&path)?;
+    let mut heal = HealSettings::default();
+    heal.recovery = match key(&root, "recovery").and_then(text) {
+        None | Some("default") => None,
+        Some(r) => Some(Recovery::from_name(r).ok_or_else(|| bad(&place, "recovery"))?),
+    };
+    heal.checkpoint_interval = number(&root, "checkpoint_interval", &place)?.unwrap_or(heal.checkpoint_interval);
+    heal.replicas = number(&root, "replicas", &place)?.unwrap_or(heal.replicas);
+    heal.allow_no_fallback = key(&root, "allow_no_fallback").and_then(text) == Some("true");
+    let mut options: Vec<(String, String)> = Vec::new();
+    for pair in key(&root, "partition_options").map(items).unwrap_or(&[]) {
+        match items(pair) {
+            [k, v] => options.push((text(k).unwrap_or("").to_string(), text(v).unwrap_or("").to_string())),
+            _ => return Err(bad(&place, "partition_options holds pairs")),
+        }
+    }
+    let flags: Vec<String> = key(&root, "partition_flags").map(items).unwrap_or(&[]).iter().filter_map(|f| text(f).map(str::to_string)).collect();
+    let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    Ok((heal, crate::commands::partition_settings(&options, &flags)?, true))
+}
+
+fn number_json(x: f64) -> String {
+    if x.is_finite() {
+        std::format!("{x:?}")
+    } else {
+        "null".to_string()
+    }
+}
+
+/// The statistics of a run as JSON, on one line.
+///
+/// Keys: `steps`, `steps_computed`, `final_sha256`, `final_values`, `step_sha256` (one per step: the hash of the
+/// state after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, plan}` (`plan`:
+/// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
+/// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
+/// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
+/// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `status[] = {code, step, at_s, message}`.
+pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
+    let s = |x: &str| Json::Str(x.to_string()).to_json();
+    let secs = |ns: u64| number_json(ns as f64 / NS_PER_S as f64);
+    let list = |v: Vec<String>| std::format!("[{}]", v.join(","));
+    let mut out = String::from("{");
+    out += &std::format!("\"steps\":{},\"steps_computed\":{},", stats.steps, stats.steps_computed);
+    out += &std::format!("\"final_sha256\":{},", s(&crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
+    out += &std::format!("\"final_values\":{},", list(state.iter().map(|x| number_json(*x)).collect()));
+    out += &std::format!("\"step_sha256\":{},", list(record.steps.iter().map(|st| s(&st.state_sha256)).collect()));
+    let switches = stats.switches.iter().enumerate().map(|(k, w)| {
+        let plan = plans.iter().find(|p| p.0 == k).map_or("null".to_string(), |p| s(&p.1));
+        std::format!(
+            "{{\"step\":{},\"at_s\":{},\"cause\":{},\"device\":{},\"to\":{},\"revision\":{},\"changed\":{},\"moved_units\":{},\"plan\":{plan}}}",
+            w.step,
+            secs(w.at_ns),
+            s(w.cause.name()),
+            w.cause.subject().map_or("null".to_string(), s),
+            s(if w.to == crate::heal::SwitchTo::Fallback { "fallback" } else { "rebuilt" }),
+            w.revision,
+            w.changed,
+            w.moved_units
+        )
+    });
+    out += &std::format!("\"switches\":{},", list(switches.collect()));
+    let rewrites = stats.rewrites.iter().map(|r| std::format!("{{\"revision\":{},\"at_s\":{},\"cause\":{},\"subject\":{}}}", r.revision, secs(r.at_ns), s(r.cause.name()), r.cause.subject().map_or("null".to_string(), s)));
+    out += &std::format!("\"rewrites\":{},", list(rewrites.collect()));
+    out += &std::format!("\"rollbacks\":{},", list(stats.rollbacks.iter().map(|r| std::format!("{{\"noticed_at_step\":{},\"to_step\":{}}}", r.noticed_at_step, r.to_step)).collect()));
+    out += &std::format!("\"reconstructed\":{},", list(stats.reconstructed.iter().map(|r| std::format!("{{\"part\":{},\"step\":{}}}", r.part, r.step)).collect()));
+    let degraded = stats.degraded.iter().map(|d| {
+        std::format!("{{\"from_step\":{},\"until_step\":{},\"reason\":{},\"units\":{}}}", d.from_step, d.until_step.map_or("null".to_string(), |u| u.to_string()), s(&d.reason), list(d.units.iter().map(|u| u.to_string()).collect()))
+    });
+    out += &std::format!("\"degraded\":{},", list(degraded.collect()));
+    out += &std::format!("\"checkpoints\":{},", list(stats.checkpoints.iter().map(|c| c.to_string()).collect()));
+    out += &std::format!("\"interfaces\":{},", list(stats.interfaces.iter().map(|i| std::format!("{{\"id\":{},\"resent\":{},\"missed\":{}}}", i.0, i.1, i.2)).collect()));
+    out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
+    let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
+    out += &std::format!("\"status\":{}}}\n", list(status.collect()));
+    out
+}
+
+/// The input and the stepper of an output directory, with the text that lets a record be replayed alone.
+fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, Option<u64>), SplitError> {
+    let problem = dir.join("problem.toml");
+    if problem.exists() {
+        let text = read(&problem)?;
+        let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+        let stepper = BuiltinStepper::from_problem(&file)?;
+        let steps = file.steps;
+        return Ok((Input::Problem { file, text: text.clone() }, std::boxed::Box::new(stepper), std::format!("{}\n{text}", "problem"), Some(steps)));
+    }
+    if dir.join("model.dynm").exists() || dir.join("body.xml").exists() {
+        return Err(SplitError::mode_unsupported("self-healing run", "a network or a joint tree cannot yet be run under self-healing; a heat problem and a coupling graph can"));
+    }
+    let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph))?;
+    let model = std::format!("counting\n{}", stepper.interval.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    Ok((Input::Graph { graph }, std::boxed::Box::new(stepper), model, None))
+}
+
+/// `dyne run out/ --runtime …`: the plan of an output directory under self-healing. See the module's description.
+pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
+    let plan_text = read(&dir.join("plan.json"))?;
+    let plan = PartitionPlan::from_json(&plan_text)?;
+    let (input, stepper, model, file_steps) = model_of(dir)?;
+    let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
+    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let steps = args.steps.or(file_steps).ok_or_else(|| bad("--steps", "the number of steps is required for an input without one"))?;
+    let device_yaml = dir.join("device.yaml");
+    let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
+    // the plans made while running must continue the plan of the directory
+    let same = if prepared_with_healing { prepared.partitioned.plan.parts == plan.parts && prepared.partitioned.plan.interfaces == plan.interfaces && prepared.partitioned.plan.fallbacks == plan.fallbacks } else { prepared.partitioned.plan.parts == plan.parts && prepared.partitioned.plan.interfaces == plan.interfaces };
+    if !same {
+        return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's input again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
+    }
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let expect = stepper.initial();
+    let single = if args.verify_single && dir.join("problem.toml").exists() { Some(()) } else { None };
+    let (input_ref, settings_ref) = (&input, &settings);
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    let source = Rc::new(RefCell::new(device_yaml));
+    let reads = source.clone();
+    run.keeper().set_source(std::boxed::Box::new(move || {
+        let path = reads.borrow().clone();
+        std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
+    }));
+    run.keeper().set_output(dir.join("resource.yaml"))?;
+    if !rt.inputs.is_empty() {
+        let inputs = rt.inputs.clone();
+        run = run.with_inputs(std::boxed::Box::new(move |_| inputs.clone()));
+    }
+    run.set_drops(rt.drops.clone());
+    let n = expect.len();
+    let first_part = run.plan().part_of_units(n / run.record().width.max(1))?;
+    for &(step, x, is_part, fault) in &rt.faults {
+        let unit = if is_part { first_part.iter().position(|&p| p == x).ok_or_else(|| bad("runtime: flip_bit", std::format!("there is no part {x}")))? } else { x };
+        if unit >= first_part.len() {
+            return Err(bad("runtime: flip_bit", std::format!("there is no unit {unit}")));
+        }
+        run.inject(step, unit, fault);
+    }
+    let mut events = rt.events;
+    let mut idle = 0u64;
+    while run.next_step() < steps {
+        let now = clock.now_ns();
+        let finished = run.next_step();
+        for e in events.iter_mut().filter(|e| !e.done) {
+            let due = e.step.is_some_and(|s| finished > s) || e.at_ns.is_some_and(|t| now >= t);
+            if !due {
+                continue;
+            }
+            e.done = true;
+            match &e.action {
+                Action::Stop(d) => run.lose(d),
+                Action::Start(d) => run.bring_back(d),
+                Action::Hold(d, for_ns) => run.hold_heartbeats(d, now + for_ns),
+                Action::DeviceYaml(p) => *source.borrow_mut() = p.clone(),
+                Action::LoseMessages(net, count) => run.lose_messages(net, *count)?,
+            }
+        }
+        match run.step()? {
+            Progress::Computed(_) => idle = 0,
+            _ => idle += 1,
+        }
+        if idle > 1_000_000 {
+            return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
+        }
+        if rt.mock {
+            mock.advance_ns(rt.step_ns);
+        } else if idle > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    // the plans made while running, readable after the run
+    let mut plans: Vec<(usize, String)> = Vec::new();
+    for (k, p) in run.installed() {
+        let name = std::format!("replans/{:04}-step-{}.json", plans.len() + 1, run.stats().switches[*k].step);
+        let path = dir.join(&name);
+        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
+        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
+        plans.push((*k, name));
+    }
+    let parts = run.plan().parts.len();
+    let (stats, mut record, state) = run.finish();
+    record.model = model;
+    if let Some(folder) = &args.record {
+        std::fs::create_dir_all(folder).map_err(|e| SplitError::io(folder, &e))?;
+        crate::error::write_file_atomic(folder.join("record.txt"), record.to_text().as_bytes())?;
+    }
+    if let Some(path) = &args.stats {
+        crate::error::write_file_atomic(path, stats_json(&stats, &record, &state, &plans).as_bytes())?;
+    }
+    let sha = crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    let mut text = std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n");
+    text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    if single.is_some() {
+        let Input::Problem { file, .. } = &input else { unreachable!("checked above") };
+        let b = BuiltinStepper::from_problem(file)?;
+        let mut reference = b.initial.clone();
+        let alone = ExchangeTable { part: std::vec![0; n], parts: 1, flows: Vec::new(), interval: std::vec![1; n] };
+        for s in 0..steps {
+            for &(u, v) in &rt.inputs {
+                reference[u] += v;
+            }
+            reference = b.step(s, &reference, &alone)?;
+        }
+        let equal = reference.iter().zip(&state).all(|(a, b)| a.to_bits() == b.to_bits());
+        text += &std::format!("equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
+    }
+    Ok(text)
+}
+
+// ---- dyne replay ------------------------------------------------------------------------------------------------
+
+fn record_of(path: &Path) -> Result<Record, SplitError> {
+    let file = if path.is_dir() { path.join("record.txt") } else { path.to_path_buf() };
+    Record::from_text(&read(&file)?)
+}
+
+fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
+    match record.model.split_once('\n') {
+        Some(("problem", text)) => Ok(std::boxed::Box::new(BuiltinStepper::from_problem(&crate::problem_file::parse(text).map_err(SplitError::from)?)?)),
+        Some(("counting", list)) => {
+            let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();
+            Ok(std::boxed::Box::new(CountingStepper { interval: interval.ok_or_else(|| bad("record", "the model's intervals are whole numbers"))? }))
+        }
+        _ => Err(bad("record", "the record does not say what computes its steps (a record written by `dyne run --record` does)")),
+    }
+}
+
+/// `dyne replay <record> [--compare <record>] [--stats stats.json]`: computes the recorded run again on one
+/// computer and compares its states with the record's own, or with those of the record given to compare with.
+/// The last line printed is JSON: `{"first_difference":null,"steps":N}` or
+/// `{"first_difference":{"step":S,"part":P},"steps":N}`: the smallest step, and at it the smallest part, whose
+/// hash differs. A record is a file, or a folder that holds `record.txt`.
+pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Result<String, SplitError> {
+    let field = record_of(record)?;
+    let stepper = stepper_of(&field)?;
+    let (replayed, state) = replay_record(&field, &stepper)?;
+    let other = match compare {
+        Some(p) => record_of(p)?,
+        None => field.clone(),
+    };
+    let difference = first_difference(&other, &replayed);
+    if let Some(path) = stats {
+        let st = RunStats { steps: replayed.steps.len() as u64, steps_computed: replayed.steps.len() as u64, ..RunStats::default() };
+        crate::error::write_file_atomic(path, stats_json(&st, &replayed, &state, &[]).as_bytes())?;
+    }
+    let against = if compare.is_some() { "the record compared with" } else { "the record" };
+    let mut text = std::format!("replayed {} steps on one computer\n", replayed.steps.len());
+    match &difference {
+        None => {
+            text += &std::format!("every step's state equals {against} bit for bit\n");
+            text += &std::format!("{{\"first_difference\":null,\"steps\":{}}}\n", replayed.steps.len());
+        }
+        Some(d) => {
+            text += &std::format!("the first difference from {against}: step {}, part {}\n", d.step, d.part);
+            text += &std::format!("{{\"first_difference\":{{\"step\":{},\"part\":{}}},\"steps\":{}}}\n", d.step, d.part, replayed.steps.len());
+        }
+    }
+    Ok(text)
+}
+
+// ---- dyne replace -----------------------------------------------------------------------------------------------
+
+/// The form a part's description exchanges in: its interfaces without the lists of units' values that may differ
+/// in nothing: all of `interfaces` and `global`, as canonical text.
+fn form_of(description: &crate::json::Value) -> Option<Json> {
+    fn convert(v: &crate::json::Value) -> Json {
+        use crate::json::Value as V;
+        match v {
+            V::Null => Json::Null,
+            V::Bool(b) => Json::Bool(*b),
+            V::Num(n) => n.parse::<u64>().map(Json::UInt).unwrap_or_else(|_| Json::Str(n.clone())),
+            V::Str(s) => Json::Str(s.clone()),
+            V::Arr(a) => Json::Array(a.iter().map(convert).collect()),
+            V::Obj(o) => Json::object(o.iter().map(|(k, v)| (k.clone(), convert(v)))),
+        }
+    }
+    Some(Json::object([("interfaces", convert(description.get("interfaces")?)), ("global", convert(description.get("global")?))]))
+}
+
+/// `dyne replace out/ --part N --artifact FILE`: puts the description in `FILE` in place of part `N`'s. The new
+/// description must exchange in the same form (the same `interfaces` and `global` as the one in place):
+/// `E_INTERFACE_MISMATCH` with the expected and the actual form otherwise, and nothing is changed. The plan's
+/// hash of that part is updated; no other file and no other hash changes.
+pub fn replace(dir: &Path, part: usize, artifact: &Path) -> Result<String, SplitError> {
+    let plan_path = dir.join("plan.json");
+    let mut plan = PartitionPlan::from_json(&read(&plan_path)?)?;
+    let Some(p) = plan.parts.get(part) else { return Err(bad("--part", std::format!("the plan has {} parts", plan.parts.len()))) };
+    let Some(relative) = p.artifact.clone() else { return Err(bad("--part", "the plan has no descriptions of parts (a graph given directly)")) };
+    let parse = |text: &str, place: &str| crate::json::parse(text).map_err(|_| bad(place, "not JSON")).and_then(|v| form_of(&v).ok_or_else(|| bad(place, "a part's description has `interfaces` and `global`")));
+    let old_text = read(&dir.join(&relative))?;
+    let new_text = read(artifact)?;
+    let expected = parse(&old_text, &relative)?;
+    let actual = parse(&new_text, &artifact.display().to_string())?;
+    if expected != actual {
+        return Err(SplitError::interface_mismatch(expected, actual));
+    }
+    let before = p.artifact_sha256.clone().unwrap_or_default();
+    let after = crate::sha256::sha256_hex(new_text.as_bytes());
+    plan.parts[part].artifact_sha256 = Some(after.clone());
+    // the description first: if the plan cannot be written, the old hash names a file that is gone, which
+    // `dyne verify` reports
+    crate::error::write_file_atomic(dir.join(&relative), new_text.as_bytes())?;
+    crate::error::write_file_atomic(&plan_path, plan.to_json().as_bytes())?;
+    Ok(std::format!("part {part}: {relative} replaced; sha256 {before} -> {after}\n"))
+}

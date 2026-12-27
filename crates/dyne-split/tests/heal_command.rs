@@ -1,0 +1,182 @@
+//! The commands of self-healing and operation (issue #561), through the program `dyne`: fallback plans at the
+//! split, a run with a lost device, its statistics and record, the replay, and replacing a part's description.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const HEAT: &str = "\
+[problem]
+kind = \"heat\"
+grid = [18, 12]
+spacing = 0.05
+dt = 0.001
+steps = 40
+
+[coefficients]
+alpha = 0.5
+";
+
+const MAP: &str = "\
+networks:
+  - {id: cable, kind: wired, devices: [a, b, c]}
+devices:
+  - {id: a, class: cpu}
+  - {id: b, class: cpu}
+  - {id: c, class: cpu}
+";
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-heal-command-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn dyne(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+fn ok(args: &[&str]) -> String {
+    let o = dyne(args);
+    assert!(o.status.success(), "dyne {args:?}: {}", text(&o.stderr));
+    text(&o.stdout)
+}
+
+fn fails(args: &[&str], code: &str) -> String {
+    let o = dyne(args);
+    assert_eq!(o.status.code(), Some(1), "dyne {args:?}: {}", text(&o.stdout));
+    let e = text(&o.stderr);
+    assert!(e.contains(&format!("{{\"code\":\"{code}\"")), "{e}");
+    e
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+/// The directory with the problem, the device map and the output of `dyne partition` with fallback plans.
+fn prepared(name: &str, more: &[&str]) -> (PathBuf, PathBuf) {
+    let dir = scratch(name);
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    let out = dir.join("out");
+    let mut args = vec!["partition", "heat.toml", "--devices", "device.yaml", "-o", "out"];
+    args.extend_from_slice(more);
+    let o = Command::new(env!("CARGO_BIN_EXE_dyne")).current_dir(&dir).args(&args).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    (dir, out)
+}
+
+#[test]
+fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
+    let (dir, out) = prepared("run", &["--checkpoint-interval", "8"]);
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains("{\"failed_device\":\"b\",\"plan\":\"fallback/without-b.json\"}"), "{plan}");
+    assert!(plan.contains("\"checkpoint_on\":[\"a\"]"));
+    // the ordinary check, and the check of one fallback plan
+    ok(&["verify", s(&out)]);
+    let v = ok(&["verify", s(&out), "--plan", "fallback/without-b.json"]);
+    assert!(v.contains("the plan without b is valid: 2 parts"), "{v}");
+    fails(&["verify", s(&out), "--plan", "fallback/without-z.json"], "E_PLAN_INVALID");
+    // the run without events equals one device
+    let plain = ok(&["run", s(&out), "--stats", s(&dir.join("plain.json")), "--verify-single"]);
+    assert!(plain.contains("equal to one device bit for bit: yes"), "{plain}");
+    // b stops after step 20 has finished
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\nevents:\n  - {step: 20, stop_device: b}\n").unwrap();
+    let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&dir.join("stats.json")), "--record", s(&dir.join("rec")), "--verify-single"]);
+    assert!(ran.contains("2 parts ran 40 steps") && ran.contains("equal to one device bit for bit: yes"), "{ran}");
+    assert_eq!(ran.lines().next().unwrap().rsplit(' ').next(), plain.lines().next().unwrap().rsplit(' ').next());
+    let stats = read(&dir.join("stats.json"));
+    assert!(stats.contains("\"rollbacks\":[{\"noticed_at_step\":21,\"to_step\":16}]"), "{stats}");
+    assert!(stats.contains("\"switches\":[{\"step\":16,") && stats.contains("\"cause\":\"device_lost\",\"device\":\"b\",\"to\":\"fallback\",\"revision\":2,\"changed\":true"), "{stats}");
+    assert!(stats.contains("\"plan\":\"replans/0001-step-16.json\"") && stats.contains("\"changed\":false"), "{stats}");
+    // the plan that was put in place is the fallback plan, and resource.yaml says what was observed
+    let installed = read(&out.join("replans/0001-step-16.json"));
+    assert_eq!(installed, read(&out.join("fallback/without-b.json")));
+    let resource = read(&out.join("resource.yaml"));
+    assert!(resource.starts_with("version: 1\nrevision: 2\n") && resource.contains("alive: false"), "{resource}");
+    assert_eq!(read(&out.join("device.yaml")), MAP);
+    // the record replays to the same states; with a flipped bit the replay names the step and the part
+    let replayed = ok(&["replay", s(&dir.join("rec"))]);
+    assert!(replayed.ends_with("{\"first_difference\":null,\"steps\":40}\n"), "{replayed}");
+    let (_, out2) = prepared("run2", &[]);
+    let dir2 = out2.parent().unwrap().to_path_buf();
+    std::fs::write(dir2.join("runtime.yaml"), "events:\n  - {step: 13, flip_bit: 0, part: 1}\n").unwrap();
+    ok(&["run", s(&out2), "--runtime", s(&dir2.join("runtime.yaml")), "--record", s(&dir2.join("rec"))]);
+    let found = ok(&["replay", s(&dir2.join("rec/record.txt"))]);
+    assert!(found.contains("step 13, part 1") && found.ends_with("{\"first_difference\":{\"step\":13,\"part\":1},\"steps\":40}\n"), "{found}");
+    // against a clean record of the same run
+    ok(&["run", s(&out2), "--record", s(&dir2.join("clean"))]);
+    let compared = ok(&["replay", s(&dir2.join("clean")), "--compare", s(&dir2.join("rec"))]);
+    assert!(compared.contains("\"first_difference\":{\"step\":13,\"part\":1}"), "{compared}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&dir2).unwrap();
+}
+
+#[test]
+fn a_device_without_a_fallback_plan_and_the_settings_of_the_split() {
+    let dir = scratch("spof");
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    std::fs::write(dir.join("one.yaml"), "networks:\n  - {id: cable, kind: wired, devices: [only]}\ndevices:\n  - {id: only, class: cpu}\n").unwrap();
+    let out = dir.join("out");
+    let e = fails(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("one.yaml")), "-o", s(&out), "--recovery", "rollback"], "E_NO_FALLBACK");
+    assert!(e.contains("\"device\":\"only\""), "{e}");
+    assert!(!out.exists());
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("one.yaml")), "-o", s(&out), "--allow-no-fallback"]);
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains("\"fallbacks\":[{\"failed_device\":\"only\",\"plan\":null,\"reason\":"), "{plan}");
+    fails(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("one.yaml")), "-o", s(&dir.join("x")), "--recovery", "sometimes"], "E_BAD_INPUT");
+    // made-up state is recorded as approximate in the plan
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    let out3 = dir.join("out3");
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out3), "--recovery", "reconstruct"]);
+    assert!(read(&out3.join("plan.json")).contains("\"recovery\":\"approximate\""));
+    std::fs::write(dir.join("runtime.yaml"), "events:\n  - {step: 20, stop_device: c}\n").unwrap();
+    ok(&["run", s(&out3), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&dir.join("stats.json"))]);
+    let stats = read(&dir.join("stats.json"));
+    assert!(stats.contains("\"reconstructed\":[{\"part\":") && stats.contains("\"step\":21}]") && stats.contains("\"code\":\"W_DEGRADED\""), "{stats}");
+    assert!(stats.contains("\"rollbacks\":[]"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn replacing_one_parts_description_changes_one_hash_or_nothing() {
+    let (dir, out) = prepared("replace", &["--allow-no-fallback"]);
+    let before = read(&out.join("plan.json"));
+    let part1 = read(&out.join("parts/part-0001.json"));
+    let part0 = read(&out.join("parts/part-0000.json"));
+    // the same form with another solver inside
+    let new = part1.replace("\"solver\":\"classical\"", "\"solver\":\"neural\"");
+    assert_ne!(new, part1);
+    std::fs::write(dir.join("new.json"), &new).unwrap();
+    let said = ok(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("new.json"))]);
+    assert!(said.starts_with("part 1: parts/part-0001.json replaced"), "{said}");
+    assert_eq!(read(&out.join("parts/part-0001.json")), new);
+    assert_eq!(read(&out.join("parts/part-0000.json")), part0);
+    let after = read(&out.join("plan.json"));
+    let hashes = |t: &str| -> Vec<String> { t.match_indices("\"artifact_sha256\":\"").map(|(i, m)| t[i + m.len()..i + m.len() + 64].to_string()).collect() };
+    let (hb, ha) = (hashes(&before), hashes(&after));
+    assert_eq!(hb.len(), 3);
+    assert_eq!((&hb[0], &hb[2]), (&ha[0], &ha[2]));
+    assert_ne!(hb[1], ha[1]);
+    ok(&["verify", s(&out)]);
+    // another form: refused with both forms, and nothing changes
+    let other = part1.replace("\"halo_width\":1", "\"halo_width\":2");
+    assert_ne!(other, part1);
+    std::fs::write(dir.join("other.json"), &other).unwrap();
+    let e = fails(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("other.json"))], "E_INTERFACE_MISMATCH");
+    assert!(e.contains("\"expected\":") && e.contains("\"actual\":"), "{e}");
+    assert_eq!(read(&out.join("plan.json")), after);
+    assert_eq!(read(&out.join("parts/part-0001.json")), new);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
