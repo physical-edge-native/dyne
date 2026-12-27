@@ -89,7 +89,7 @@ pub struct BuiltinRun {
 
 /// What is at a relative position of a grid point.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Nb {
+pub(crate) enum Nb {
     Unit(usize),
     /// Outside the grid, or a solid cell.
     None,
@@ -97,15 +97,15 @@ enum Nb {
     Itself,
 }
 
-struct Grid<'a> {
-    inst: &'a ProblemInstance,
-    dims: [usize; 3],
-    unit_of: &'a [Option<u64>],
-    point_of: Vec<usize>,
+pub(crate) struct Grid<'a> {
+    pub(crate) inst: &'a ProblemInstance,
+    pub(crate) dims: [usize; 3],
+    pub(crate) unit_of: &'a [Option<u64>],
+    pub(crate) point_of: Vec<usize>,
 }
 
 impl Grid<'_> {
-    fn nb(&self, v: usize, off: [i32; 3]) -> Nb {
+    pub(crate) fn nb(&self, v: usize, off: [i32; 3]) -> Nb {
         let p = self.point_of[v];
         let c = [p % self.dims[0], p / self.dims[0] % self.dims[1], p / (self.dims[0] * self.dims[1])];
         let mut q = [0usize; 3];
@@ -128,7 +128,7 @@ impl Grid<'_> {
     }
 }
 
-fn unsupported(why: &str) -> SplitError {
+pub(crate) fn unsupported(why: &str) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the built-in run has no arithmetic for this problem ({why})"))
 }
 
@@ -137,7 +137,7 @@ fn invalid(place: impl Into<String>, reason: impl Into<String>) -> SplitError {
 }
 
 /// The step's coefficient `k` of a flux-form solver, exactly, then as the nearest `f64`.
-fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, SplitError> {
+pub(crate) fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, SplitError> {
     let coef = |name: &str| -> Result<Rational, SplitError> {
         let c = inst.coefficients.get(name).ok_or_else(|| SplitError::bad_input(format!("coefficients.{name}"), "this coefficient is required"))?;
         if c.values.is_some() {

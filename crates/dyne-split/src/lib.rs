@@ -45,6 +45,7 @@ pub mod blocks;
 pub mod build;
 pub mod builtin_run;
 pub mod central;
+pub mod clock;
 #[cfg(feature = "std")]
 pub mod commands;
 pub mod device_graph;
@@ -61,6 +62,8 @@ pub mod fixed;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
+#[cfg(feature = "std")]
+pub mod heal;
 pub mod instructions;
 pub mod json;
 pub mod lbm_digest;
@@ -74,6 +77,7 @@ pub mod plan;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;
+pub mod realtime_run;
 pub mod resource;
 pub mod sha256;
 pub mod solver_choice;
@@ -83,6 +87,7 @@ pub mod structure;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
+pub mod transport_run;
 #[cfg(feature = "std")]
 pub mod train;
 #[cfg(feature = "std")]
