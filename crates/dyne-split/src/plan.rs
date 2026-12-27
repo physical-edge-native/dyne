@@ -1113,3 +1113,115 @@ impl PartitionPlan {
             .collect()
     }
 }
+
+/// Everything one partitioning produces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Partitioned {
+    pub plan: PartitionPlan,
+    /// `(relative path, content)` of every part's description.
+    pub artifacts: Vec<(String, String)>,
+    /// The canonical `resource.yaml` the split was made against.
+    pub resource_yaml: String,
+    pub matching: Matching,
+    /// The matcher's view of the graph and of the devices, for running the plan.
+    pub demand: Demand,
+    pub supply: Supply,
+}
+
+/// What comes with a graph besides the graph: where it came from and what is known about its stability.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    pub template_sha256: Option<String>,
+    pub instance_sha256: Option<String>,
+    pub notes: Vec<String>,
+    pub stability: Stability,
+}
+
+/// Splits a coupling graph over a device map: the device map is filled in and turned into `resource.yaml`, the
+/// graph is matched against it ([`crate::matching::match_split`]) and the plan is written. The device map is
+/// required (`devices` exists only when one was given or generated from `--nodes`); the result depends on both
+/// inputs.
+pub fn partition_graph(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+) -> Result<Partitioned, SplitError> {
+    let resource = crate::resource::Resource::from_device_map(&devices.map)?;
+    let resource_yaml = resource.to_yaml();
+    let supply = Supply::from_device_graph(&resource.graph());
+    let demand = Demand::from_graph(graph);
+    let matching = crate::matching::match_split(&demand, &supply, settings)?;
+    let mut options = options.clone();
+    options.input = PlanInput {
+        graph_sha256: crate::dcg::sha256_hex(graph),
+        template_sha256: provenance.template_sha256.clone(),
+        instance_sha256: provenance.instance_sha256.clone(),
+        device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),
+        devices_sha256: resource.sha256(),
+        config_sha256: sha256_hex(settings.canonical().as_bytes()),
+    };
+    options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
+    options.stability = provenance.stability.clone();
+    options.analysis.notes.extend(provenance.notes.iter().cloned());
+    if let Some(n) = devices.generated_from_nodes {
+        // REQ-MAP-1: the generated device map is recorded
+        options.analysis.notes.push(format!("the device map was generated from --nodes {n}: {}", devices.yaml.replace('\n', "\\n")));
+    }
+    let files = build_plan(&demand, &supply, settings, &matching, &options)?;
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
+}
+
+/// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
+/// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
+/// are recorded, not enforced, at this stage).
+pub fn partition_instance(
+    template: &crate::template::Template,
+    instance: &crate::template::ProblemInstance,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    options: &PlanOptions,
+) -> Result<Partitioned, SplitError> {
+    let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
+    let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
+    let evidence = crate::template::stability(template, instance).map_err(graph_error)?;
+    let mut stability = Stability::default();
+    if !evidence.is_empty() {
+        let all = evidence.iter().all(|e| e.holds);
+        let sufficient = evidence.iter().all(|e| !e.necessary_only);
+        stability.status = if all && sufficient { "verified" } else { "unverified" }.to_string();
+        stability.method = "explicit_step_limit".to_string();
+        for e in &evidence {
+            stability.evidence.push((format!("field {}: {}", e.field, e.quantity), e.value.text()));
+            stability.evidence.push((format!("field {}: limit ({})", e.field, if e.above { "must be above" } else { "must not exceed" }), e.limit.text()));
+            if !e.holds {
+                stability.evidence.push((format!("field {}: condition", e.field), "not met".to_string()));
+            } else if e.necessary_only {
+                stability.evidence.push((format!("field {}: condition", e.field), "met; necessary, not sufficient".to_string()));
+            }
+        }
+    }
+    let provenance = Provenance {
+        template_sha256: Some(made.template_sha256.clone()),
+        instance_sha256: Some(made.instance_sha256.clone()),
+        notes: made.notes.clone(),
+        stability,
+    };
+    partition_graph(&made.graph, devices, settings, &provenance, options)
+}
+
+impl Partitioned {
+    /// Writes `plan.json`, the parts' descriptions and `resource.yaml` under `dir`. Everything is written to a
+    /// staging directory first and moved into place at the end, so a failure leaves nothing behind (REQ-ERR-2).
+    #[cfg(feature = "std")]
+    pub fn write(&self, dir: impl AsRef<std::path::Path>) -> Result<(), SplitError> {
+        let staged = crate::error::StagedDir::begin(dir)?;
+        staged.write("plan.json", self.plan.to_json().as_bytes())?;
+        for (path, text) in &self.artifacts {
+            staged.write(path, text.as_bytes())?;
+        }
+        staged.write("resource.yaml", self.resource_yaml.as_bytes())?;
+        staged.commit()
+    }
+}
