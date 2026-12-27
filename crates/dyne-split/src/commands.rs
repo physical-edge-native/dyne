@@ -1008,7 +1008,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
                 Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
                 None => {
-                    let part = partition(&input, &devices, &settings)?;
+                    let part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
                     write_output_of(&out, &input, &devices, &part, &[], &graph_for(&input, &settings)?)?;
                     part
                 }

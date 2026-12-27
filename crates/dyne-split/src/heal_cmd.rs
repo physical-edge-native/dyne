@@ -188,6 +188,19 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     Ok(prepared.partitioned)
 }
 
+/// `dyne partition` without fallback plans: the ordinary split, except that with `--allow-suspended` a graph
+/// given directly leaves out the units no device can take ([`crate::suspend`]) in place of the usual error.
+pub fn partition_plain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
+    match input {
+        Input::Graph { graph } if settings.allow_suspended => {
+            let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings);
+            let suspend = crate::heal::Suspend { graph, split: &split_graph };
+            Ok(crate::heal::partition_observed(devices, &devices.resource()?, &|d| crate::commands::partition(input, d, settings), Some(&suspend))?.0)
+        }
+        _ => crate::commands::partition(input, devices, settings),
+    }
+}
+
 // ---- dyne verify --plan -----------------------------------------------------------------------------------------
 
 /// `dyne verify out/ --plan <file>`: checks a fallback plan of an output directory. `E_PLAN_INVALID` naming what
@@ -478,6 +491,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let single = if args.verify_single && dir.join("problem.toml").exists() { Some(()) } else { None };
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    // a graph given directly can leave units out while running
+    if let Input::Graph { graph } = &input {
+        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
+    }
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
     run.keeper().set_source(std::boxed::Box::new(move || {

@@ -97,6 +97,8 @@ pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;
 pub mod structure;
+#[cfg(feature = "std")]
+pub mod suspend;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
