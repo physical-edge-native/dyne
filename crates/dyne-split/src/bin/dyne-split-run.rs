@@ -37,23 +37,21 @@
 //! `all` runs those four. With the shorthand `--devices N` the default is still `all`, because the regression check
 //! compares that output byte for byte (`crates/dyne-split/examples/dyne_split_run.txt`).
 //!
-//! **`--problem FILE.toml`** takes an equation's problem (`dyne_split::problem_file`: kind, grid, spacing, time
-//! step, steps, coefficients, boundary, initial pattern). Its coupling graph is built from the equation's template
-//! and the file's values, matched against the device map and planned (`dyne_split::plan::partition_instance`).
-//! Then, for the kinds `dyne_split::solvers::GridSolver` has arithmetic for (heat, wave, vibration, anisotropic
-//! diffusion, upwind advection, the fourth-order equation, the one-way pair; uniform coefficients, no solid cells),
-//! the split is run for the file's steps, one thread per device, and compared bit for bit with a run on one
-//! device. A `poisson` problem (boundary `fixed`) is solved by iteration (`dyne_split::global`): the iteration over
-//! the parts without the global component's correction must equal the one-device iteration bit for bit, and with
-//! the correction it must reach the plan's residual tolerance; the largest difference between the two solutions
-//! is printed. The exit status is 1 if a check fails, and then nothing is written. What has no arithmetic here
-//! (`lbm`, coefficients per place, solid cells) stops with `E_MODE_UNSUPPORTED` unless `--plan-only yes` is given,
-//! which writes the plan without running.
+//! **`--problem FILE.toml`** takes an equation's problem (`dyne_split::problem_file`). It is `dyne partition`
+//! followed by `dyne run --verify-single` in one call, through the same library functions
+//! (`dyne_split::commands`): the problem is matched against the device map and planned, the plan is run for the
+//! file's steps and compared with one device, and `--out DIR` is the output directory of `dyne partition`. Heat,
+//! the wave equation, vibration and the lattice Boltzmann method run in the flux form of
+//! `dyne_split::builtin_run`, which is the one-device reference; the other equations through
+//! `dyne_split::solvers::GridSolver`; a `poisson` problem (boundary `fixed`) by iteration. The exit status is 1 if
+//! the comparison fails, and then nothing is written. What has no arithmetic stops with `E_MODE_UNSUPPORTED`
+//! unless `--plan-only yes` is given, which writes the plan without running.
 //!
 //! **`--from-graph FILE.dcg`** takes a coupling graph from a file (`dyne_split::dcg`) in place of a network. A device
 //! map is still required. The graph is matched against the device map and the parts are printed; nothing is run,
 //! because a graph file says what depends on what, not how a unit is computed. For the same reason `--out` gets
-//! the plan without per-device descriptions, and the plan records stability as `not_applicable`.
+//! the plan without per-device descriptions, and the plan records stability as `not_applicable`. It is
+//! `dyne partition` on the graph file, through the same library function.
 //!
 //! **`--out DIR`** writes `device.yaml` (the text given, or the generated one), the canonical `resource.yaml`, and
 //! for a matched split (`--split match`, `--from-graph`) the partition plan `plan.json` and its parts' descriptions. The directory appears only if
@@ -67,10 +65,8 @@ use dyne_split::board::{most_neighbours, MAX_LINKS};
 use dyne_split::build::{mlp, mlp_rows};
 use dyne_split::coupling::CouplingGraph;
 use dyne_split::device_map::DeviceMapInput;
-use dyne_split::plan::{partition_graph, partition_instance, Partitioned, Provenance};
-use dyne_split::solvers::GridSolver;
+use dyne_split::plan::{partition_graph, Partitioned, Provenance};
 use dyne_split::rational::Rational;
-use dyne_split::template::Boundary;
 use dyne_split::error::{SplitError, StagedDir};
 use dyne_split::matching::Settings;
 use dyne_split::mlp_model::MlpVertices;
@@ -78,7 +74,6 @@ use dyne_split::partition::{GreedyOptions, MultilevelOptions};
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::structure::mlp_layers;
 use dyne_split::plan::PlanOptions;
-use dyne_split::sha256::sha256_hex;
 use dyne_split::{Device, Devices, Link, Split};
 use mlp_core::{new_mlp, LOAD_CAP, LOAD_OK};
 
@@ -109,89 +104,43 @@ fn matched_plan(cg: &CouplingGraph, map: &DeviceMapInput, solver: &str, notes: V
     Ok(part)
 }
 
-/// `--problem`: the problem file matched against the device map, planned, run and checked against one device.
+/// `--problem`: the problem file matched against the device map, planned, run and checked against one device,
+/// through the functions of `dyne partition` and `dyne run` (`dyne_split::commands`), so that a problem gives the
+/// same plan and the same bits here as there.
 fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_only: bool) -> Result<bool, SplitError> {
-    let pf = dyne_split::problem_file::read_file(std::path::Path::new(file)).map_err(SplitError::from)?;
-    let poisson = pf.kind == "poisson";
-    // what cannot be run is refused before anything is planned or written
-    let model = if plan_only || poisson { None } else { Some(GridSolver::new(&pf)?) };
-    if poisson && !plan_only && pf.instance.boundary != Boundary::Fixed {
-        return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0); --plan-only yes writes the plan without solving"));
-    }
-    let options = PlanOptions { solver: "classical".to_string(), ..PlanOptions::default() };
-    let part = partition_instance(&pf.template(), &pf.instance, map, &Settings::default(), &options)?;
-    let resource = map.resource()?;
-    let graph = resource.graph();
+    use dyne_split::commands::{self, Input, PartitionSettings, RunSettings};
+    let input = Input::read(std::path::Path::new(file))?;
+    let Input::Problem { file: pf, .. } = &input else {
+        return Err(SplitError::bad_input(file, "--problem takes a problem file (.toml)"));
+    };
+    let part = commands::partition(&input, map, &PartitionSettings::default())?;
     let grid: Vec<String> = pf.instance.grid.iter().map(|g| g.to_string()).collect();
     println!(
         "problem {file}: {}, grid {}, {} steps; {} devices of the device map; matched ({}):",
         pf.kind,
         grid.join("x"),
         pf.steps,
-        graph.len(),
+        map.map.devices.len(),
         part.matching.label
     );
-    for (i, info) in part.matching.parts.iter().enumerate() {
-        let units = part.matching.part.iter().filter(|&&p| p == i).count();
-        println!("  part {i} on {}: {units} units", graph.devices[info.device].id);
+    for p in &part.plan.parts {
+        let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
+        println!("  part {} on {}: {units} units", p.id, p.device);
     }
-    println!("  {} interfaces; global component: {}", part.matching.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
-    let digest = |values: &[f64]| sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    println!("  {} interfaces; global component: {}", part.plan.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
     let mut ok = true;
     if plan_only {
         println!("  not run (--plan-only)");
-    } else if poisson {
-        // Solved by iteration (dyne_split::global). The iteration over the parts without the global component's
-        // correction is the one-device Jacobi iteration and must equal it bit for bit; with the correction it is
-        // another iteration, which must reach the plan's residual tolerance.
-        let rhs = dyne_split::solvers::poisson_rhs(&pf);
-        let tolerance = options.tolerance.to_f64();
-        let (reference, sweeps, reference_ok) = dyne_split::global::solve_single(&part.demand, &rhs, tolerance, 100_000);
-        let plain = dyne_split::global::solve_plan(&part.demand, &part.plan, &rhs, false)?;
-        let exact = reference_ok && plain.values.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits());
-        println!("  right-hand side: the pattern \"{}\" (the problem file's [initial])", pf.initial.name());
-        println!(
-            "  iteration over the parts without the global component: {} sweeps ({} on one device); sha256 of the values {}; equal to one device bit for bit: {}",
-            plain.iterations,
-            sweeps,
-            digest(&plain.values),
-            if exact { "yes" } else { "NO" }
-        );
-        ok = exact;
-        if part.plan.global.is_some() {
-            let run = dyne_split::global::solve_plan(&part.demand, &part.plan, &rhs, true)?;
-            let worst = run.values.iter().zip(&reference).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
-            let scale = reference.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-            println!(
-                "  with the global component: {} sweeps, residual within the plan's tolerance ({tolerance:e} of the largest right-hand side): {}; largest difference from one device {worst:e} (values up to {scale:e}); sha256 of the values {}",
-                run.iterations,
-                if run.converged { "yes" } else { "NO" },
-                digest(&run.values)
-            );
-            ok &= run.converged;
+    } else {
+        let report = commands::run_partitioned(&input, &part, &RunSettings { verify_single: true, ..RunSettings::default() })?;
+        for line in report.text.lines() {
+            println!("  {line}");
         }
-    } else if let Some(model) = &model {
-        let problem = pf.graph().map_err(SplitError::from)?.graph.to_problem();
-        // the matcher has checked the device map's limits; the older cost model's checks are not applied again
-        let mut o = Options::new(Choice::Given(Split { device: part.matching.device.clone() }));
-        o.allow_violations = true;
-        let out = split_and_run(&problem, &graph.to_devices(), model, pf.steps, &o)
-            .map_err(|e| SplitError::mode_unsupported("exact", format!("the split could not be run: {e:?}")))?;
-        ok = out.bit_exact;
-        println!("  initial values: the pattern \"{}\" (the problem file's [initial], or its default)", pf.initial.name());
-        println!(
-            "  run for {} steps, one thread per device; sha256 of the final values {}; equal to one device bit for bit: {}",
-            pf.steps,
-            digest(&out.split_run.values),
-            if ok { "yes" } else { "NO" }
-        );
+        ok = report.equal_to_single == Some(true);
     }
     if ok {
         if let Some(dir) = out_dir {
-            let staged = StagedDir::begin(dir)?;
-            map.record(&staged, &resource)?;
-            write_plan(&part, Some(&staged))?;
-            staged.commit()?;
+            commands::write_output(std::path::Path::new(dir), &input, map, &part)?;
         }
     }
     Ok(ok)
@@ -254,32 +203,21 @@ fn main() {
         }
         // a coupling graph from a file: matched and planned, not run
         let planned = || -> Result<(), SplitError> {
-            let cg = dyne_split::dcg::read_file(std::path::Path::new(&file)).map_err(SplitError::from)?;
-            let staged = match &out_dir {
-                Some(dir) => Some(StagedDir::begin(dir)?),
-                None => None,
+            use dyne_split::commands::{self, Input, PartitionSettings};
+            let input = Input::read(std::path::Path::new(&file))?;
+            let Input::Graph { graph: cg } = &input else {
+                return Err(SplitError::bad_input(file.clone(), "--from-graph takes a coupling graph file (.dcg)"));
             };
-            if let Some(staged) = &staged {
-                map.record(staged, &resource)?;
-            }
-            let notes = vec![format!("coupling graph read from a file; its attributes are as the file declares them")];
-            // A graph given directly has no update rule: the output is the plan alone, without per-device
-            // descriptions, and stability does not apply to it.
-            let stability = dyne_split::plan::Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
-            let provenance = Provenance { notes, stability, given_directly: true, ..Provenance::default() };
-            let part = partition_graph(&cg, &map, &Settings::default(), &provenance, &PlanOptions::default())?;
-            if let Some(staged) = &staged {
-                staged.write("plan.json", part.plan.to_json().as_bytes())?;
-            }
-            let m = part.matching;
+            let part = commands::partition(&input, &map, &PartitionSettings::default())?;
+            let m = &part.matching;
             println!("graph {file}: {} units, {} couplings; {n} devices of the device map; matched ({}):", cg.len(), cg.couplings().len(), m.label);
-            for (i, part) in m.parts.iter().enumerate() {
+            for (i, info) in m.parts.iter().enumerate() {
                 let units = m.part.iter().filter(|&&p| p == i).count();
-                println!("  part {i} on {}: {units} units", graph.devices[part.device].id);
+                println!("  part {i} on {}: {units} units", graph.devices[info.device].id);
             }
             println!("  {} interfaces; not run (a graph file carries no arithmetic)", m.interfaces.len());
-            match staged {
-                Some(staged) => staged.commit(),
+            match &out_dir {
+                Some(dir) => commands::write_output(std::path::Path::new(dir), &input, &map, &part),
                 None => Ok(()),
             }
         };

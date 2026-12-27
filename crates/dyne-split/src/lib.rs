@@ -43,6 +43,8 @@ pub mod boards_sim;
 pub mod build;
 pub mod builtin_run;
 pub mod central;
+#[cfg(feature = "std")]
+pub mod commands;
 pub mod device_graph;
 pub mod device_map;
 pub mod coupling;

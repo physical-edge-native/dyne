@@ -1,0 +1,95 @@
+"""The Python package against the `dyne` command (issue #561): the same bytes, and errors as DyneError.
+
+    python3 -m unittest python/tests/test_dyne.py        (after: cargo build --release -p dyne-split --bin dyne)
+
+Written by an AI assistant (Claude Code), 2026-12-27.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import dyne  # noqa: E402
+
+HEAT = """[problem]
+kind = "heat"
+grid = [16, 10]
+spacing = 0.05
+dt = 0.001
+steps = 30
+
+[coefficients]
+alpha = 0.5
+"""
+
+MAP = """networks:
+  - {id: cable, kind: wired, devices: [big, small]}
+devices:
+  - {id: big, class: cpu}
+  - {id: small, class: cpu, flops: 2500000000}
+"""
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class DyneFromPython(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.heat = os.path.join(self.dir, "heat.toml")
+        self.map = os.path.join(self.dir, "device.yaml")
+        with open(self.heat, "w", newline="") as f:
+            f.write(HEAT)
+        with open(self.map, "w", newline="") as f:
+            f.write(MAP)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_same_bytes_as_the_command(self):
+        by_python = dyne.partition(self.heat, self.map, os.path.join(self.dir, "py"))
+        by_command = os.path.join(self.dir, "cli")
+        subprocess.run([dyne.binary(), "partition", self.heat, "--devices", self.map, "-o", by_command], check=True, stdout=subprocess.DEVNULL)
+        for name in ("plan.json", "resource.yaml", "graph.dcg", "device.yaml"):
+            self.assertEqual(read(by_python.path(name)), read(os.path.join(by_command, name)), name)
+        self.assertEqual(by_python.plan_json, read(os.path.join(by_command, "plan.json")))
+        plan = by_python.plan
+        self.assertEqual(plan["mode"], "exact")
+        self.assertEqual(sorted(p["device"] for p in plan["parts"]), ["big", "small"])
+        # resource.yaml alone is the same text
+        self.assertEqual(dyne.resource(self.map, os.path.join(self.dir, "resource.yaml")), by_python.resource_yaml)
+        # analyze writes the graph the plan was made from
+        dyne.analyze(self.heat, os.path.join(self.dir, "graph.dcg"))
+        self.assertEqual(read(os.path.join(self.dir, "graph.dcg")), read(by_python.path("graph.dcg")))
+
+    def test_run_and_verify(self):
+        out = dyne.partition(self.heat, 3, os.path.join(self.dir, "out"))
+        self.assertEqual(len(out.plan["parts"]), 3)
+        self.assertIn("3 parts", dyne.verify(out.directory))
+        text = dyne.run(out.directory, verify_single=True)
+        self.assertIn("ran 30 steps", text)
+        self.assertTrue(text.rstrip().endswith("equal to one device bit for bit: yes"), text)
+        self.assertIn("ran 5 steps", dyne.run(out.directory, steps=5))
+
+    def test_errors_carry_the_code(self):
+        missing = os.path.join(self.dir, "nothing")
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.partition(self.heat, None, missing)
+        self.assertEqual((e.exception.code, e.exception.details), ("E_NO_DEVICE_MAP", {}))
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.partition(self.heat, self.map, missing, mode="realtime")
+        self.assertEqual((e.exception.code, e.exception.details["mode"]), ("E_MODE_UNSUPPORTED", "realtime"))
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.partition(os.path.join(self.dir, "no-such.toml"), 2, missing)
+        self.assertEqual(e.exception.code, "E_BAD_INPUT")
+        self.assertFalse(os.path.exists(missing))
+
+
+if __name__ == "__main__":
+    unittest.main()
