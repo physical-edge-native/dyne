@@ -6,8 +6,15 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/physical-edge-native/dyne"
 description = "Shared simulator parts: deterministic RNG, discrete-event virtual time, virtual network, WebAssembly actor loading"
 
+[features]
+# `std` (on by default) adds `actor`, the loading of WebAssembly solvers with wasmi. Without it the crate is
+# `no_std` with `alloc` (random numbers, event queue, virtual network, boundary coefficients) and builds for a
+# microcontroller: `cargo build -p dyne-core --no-default-features --target thumbv7em-none-eabihf`.
+default = ["std"]
+std = ["dep:wasmi"]
+
 [dependencies]
-wasmi = "0.47"
+wasmi = { version = "0.47", optional = true }
 dyne-wire = { path = "../dyne-wire" }
 # 純Rustの数学関数 (exp/log/sqrt)。透過境界の係数計算をプラットフォーム非依存
 # (OS間ビット一致) に保つため、std の libm 依存関数は使わない

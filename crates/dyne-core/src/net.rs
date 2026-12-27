@@ -4,6 +4,8 @@
 //! random number), then loss (one `uniform`, only if `loss > 0`), then delay jitter (one
 //! `range_u64`). Changing this order changes every regression result.
 
+use alloc::vec::Vec;
+
 use crate::rng::Rng;
 
 /// The virtual network between simulated devices.
@@ -56,6 +58,7 @@ impl VirtNet {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use super::*;
 
     #[test]
