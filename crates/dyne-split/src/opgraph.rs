@@ -177,8 +177,6 @@ pub struct Window {
     pub strides: Vec<usize>,
     /// The padding before the first element of each dimension.
     pub pads: Vec<usize>,
-    /// The padding after the last element of each dimension.
-    pub pads_end: Vec<usize>,
     pub dilations: Vec<usize>,
     pub in_spatial: Vec<usize>,
     pub out_spatial: Vec<usize>,
@@ -194,22 +192,6 @@ impl Window {
     }
     pub fn out_len(&self) -> usize {
         self.out_spatial.iter().product()
-    }
-
-    /// The number of kernel positions of output position `out` that lie inside the input or its padding: what an
-    /// average that counts the padding divides by (a last window can reach beyond the padding when the output
-    /// size was rounded up).
-    pub fn cells(&self, out: usize) -> usize {
-        let rank = self.kernel.len();
-        let mut rest = out;
-        let mut cells = 1;
-        for k in (0..rank).rev() {
-            let start = rest % self.out_spatial[k] * self.strides[k];
-            rest /= self.out_spatial[k];
-            let padded = self.pads[k] + self.in_spatial[k] + self.pads_end[k];
-            cells *= (0..self.kernel[k]).filter(|&c| start + c * self.dilations[k] < padded).count();
-        }
-        cells
     }
 
     /// Calls `f(kernel position, input position)` for every position of the kernel that lies inside the input,
@@ -278,7 +260,8 @@ pub enum Op {
     /// `a` and `bb[t]` of `b`. Then `* alpha` (if not 1) and `+ beta * c[ci[i]]` (`Gemm`).
     MatMul { a: ValueId, b: ValueId, rows: usize, inner: usize, cols: usize, ba: Vec<u32>, bb: Vec<u32>, c: Option<(ValueId, Vec<u32>)>, alpha: f64, beta: f64 },
     /// `MaxPool` (`max`) or `AveragePool`/`GlobalAveragePool`; `include_pad`: an average divides by the size of
-    /// the kernel, not by the number of positions inside the input.
+    /// the kernel, not by the number of positions inside the input (also for a last window that reaches beyond
+    /// the padding because the output size was rounded up: what ONNX's own node cases expect).
     Pool { x: ValueId, max: bool, include_pad: bool, win: Window },
     /// `ReduceSum`, or `ReduceMean` (`mean`): output element `i` reads the elements `base[i] + offs[..]` of `x`.
     Reduce { x: ValueId, base: Vec<u32>, offs: Vec<u32>, mean: bool },
@@ -824,7 +807,7 @@ impl Builder {
             }
             out_spatial.push(out);
         }
-        Ok(Window { kernel, strides, pads: begin, pads_end: end, dilations, in_spatial: in_spatial.to_vec(), out_spatial })
+        Ok(Window { kernel, strides, pads: begin, dilations, in_spatial: in_spatial.to_vec(), out_spatial })
     }
 
     fn binary(&mut self, n: &Node, f: Binary) -> SplitResult<()> {
@@ -1337,7 +1320,7 @@ impl Builder {
                     if rank > 3 {
                         return Err(bad(&at, "more than three spatial dimensions"));
                     }
-                    Window { kernel: xd[2..].to_vec(), strides: vec![1; rank], pads: vec![0; rank], pads_end: vec![0; rank], dilations: vec![1; rank], in_spatial: xd[2..].to_vec(), out_spatial: vec![1; rank] }
+                    Window { kernel: xd[2..].to_vec(), strides: vec![1; rank], pads: vec![0; rank], dilations: vec![1; rank], in_spatial: xd[2..].to_vec(), out_spatial: vec![1; rank] }
                 } else {
                     let kernel = sizes(&at, "kernel size", ints_attr(n, "kernel_shape")?.ok_or_else(|| bad(&at, "pooling needs kernel_shape"))?, 1)?;
                     self.window(n, &xd[2..], kernel, true)?

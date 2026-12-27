@@ -352,10 +352,11 @@ fn an_average_over_a_last_window_that_reaches_beyond_the_padding() {
     let base = [ints_attr("kernel_shape", &[3]), ints_attr("strides", &[2]), ints_attr("pads", &[1, 1]), int_attr("ceil_mode", 1)];
     // dividing by the elements inside the input
     assert_eq!(pool(&base).data, [(1.0 + 2.0) / 2.0, (2.0 + 3.0 + 4.0) / 3.0, 4.0 / 1.0]);
-    // counting the padding: by the kernel's positions inside the input and its padding (3, 3 and 2)
+    // counting the padding: always by the kernel's size (3), also for the last window, as ONNX's own cases
+    // for single nodes expect
     let mut counted = base.to_vec();
     counted.push(int_attr("count_include_pad", 1));
-    assert_eq!(pool(&counted).data, [(1.0 + 2.0) / 3.0, (2.0 + 3.0 + 4.0) / 3.0, 4.0 / 2.0]);
+    assert_eq!(pool(&counted).data, [(1.0 + 2.0) / 3.0, (2.0 + 3.0 + 4.0) / 3.0, 4.0 / 3.0]);
     // a window that would start beyond the input and its left padding is no window: 3 elements, kernel 1,
     // stride 2, padding (0, 2), rounded up, would give 3 windows by the formula and has 2
     let x3 = Tensor::new(Dtype::F64, vec![1, 1, 3], vec![1.0, 2.0, 3.0]).unwrap();
