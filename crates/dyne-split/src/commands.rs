@@ -43,6 +43,7 @@
 //! | input | split run | `--verify-single` compares with |
 //! |---|---|---|
 //! | `heat`, `wave`, `vibration`, `lbm` | [`crate::builtin_run::run_builtin`] (the flux form) | [`crate::builtin_run::run_builtin_single`], every step, bit for bit |
+//! | `advection_upwind` with `[flow] velocity_schedule` | [`crate::flow_run::run_advection`] (interfaces switch to both ways when the flow reverses) | [`crate::flow_run::run_advection_single`], every step, bit for bit |
 //! | the other equations of [`GridSolver`] | one thread per device ([`crate::threads::run_threads_table`]) | the same model on one device, bit for bit |
 //! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: the run must reach the plan's residual tolerance |
 //! | a network | one thread per device, one inference of a seeded input | the same on one device and mlp-core's own inference, bit for bit |
@@ -53,7 +54,9 @@
 //! **Not implemented, and stopping with `E_MODE_UNSUPPORTED`:** `--mode realtime`, `--ai-mode structure-native`,
 //! `replay`.
 //!
-//! Every failure is a [`SplitError`]; the binary prints it as one line of JSON and exits with status 1.
+//! Every failure is a [`SplitError`]; the binary prints it as one line of JSON and exits with status 1. A plan's
+//! warnings (`W_IMBALANCE` and the others; [`plan_warnings`]) are in its `decisions` and are printed by
+//! `dyne partition` on the standard error output in the same JSON form; they do not change the exit status.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -66,7 +69,7 @@ use std::vec::Vec;
 use crate::coupling::CouplingGraph;
 use crate::device_map::DeviceMapInput;
 use crate::entries::BodyCosts;
-use crate::error::{SplitError, StagedDir};
+use crate::error::{Json, SplitError, StagedDir, Warning, WarningCode};
 use crate::matching::{Demand, Settings};
 use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance};
 use crate::problem_file::ProblemFile;
@@ -188,7 +191,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     }
     let with = |solver: &str| PlanOptions { solver: solver.to_string(), ..PlanOptions::default() };
     match input {
-        Input::Problem { file, .. } => partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &with("classical")),
+        Input::Problem { file, .. } => {
+            // `run` advances heat, wave and vibration in the flux form (builtin_run), so the plan states that form
+            let flux_form = matches!(file.kind.as_str(), "heat" | "wave" | "vibration");
+            partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &PlanOptions { flux_form, ..with("classical") })
+        }
         Input::Network { .. } => {
             let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
             partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
@@ -432,6 +439,21 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings
                 measured = as_measured(&solved.measured);
                 values = solved.values;
             }
+            "advection_upwind" if !pf.velocity_schedule.entries.is_empty() => {
+                // a flow that changes during the run: the interfaces switch to both ways when it reverses
+                let split = crate::flow_run::run_advection(&pf.instance, &pf.velocity_schedule, &pattern, &table, steps)?;
+                for sw in &split.switches {
+                    text += &format!("step {}: parts {} and {} exchange both ways from here on (the flow reversed)\n", sw.step, sw.a, sw.b);
+                }
+                equal = if settings.verify_single {
+                    let single = crate::flow_run::run_advection_single(&pf.instance, &pf.velocity_schedule, &pattern, steps)?;
+                    Some(single.len() == split.states.len() && single.iter().zip(&split.states).all(|(a, b)| same_bits(a, b)))
+                } else {
+                    None
+                };
+                measured = split.measured.iter().map(|m| (m.interface.unwrap_or(usize::MAX), m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
+                values = split.states.last().cloned().unwrap_or(pattern);
+            }
             _ => {
                 let model = GridSolver::new(pf)?;
                 let problem = out.demand.problem();
@@ -496,6 +518,30 @@ pub fn onnx_coverage(path: &Path) -> Result<String, SplitError> {
     let coverage = crate::onnx_ops::scan_file(path)?;
     let supported = coverage.ops.iter().filter(|o| o.supported).count();
     Ok(format!("{}supported kinds: {supported}/{}\n", coverage.to_text(), coverage.ops.len()))
+}
+
+/// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
+/// commands print on the standard error output: `{"code":"W_…","message":…,"details":{…}}`.
+pub fn plan_warnings(plan: &PartitionPlan) -> Vec<Warning> {
+    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance];
+    plan.decisions
+        .iter()
+        .filter_map(|d| {
+            let code = codes.into_iter().find(|c| c.as_str() == d.rule)?;
+            let mut details: Vec<(String, Json)> = d.evidence.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect();
+            if let Some(i) = d.interface {
+                details.push(("interface".to_string(), Json::UInt(i as u64)));
+            }
+            Some(Warning::new(code, d.text.clone(), Json::object(details)))
+        })
+        .collect()
+}
+
+/// Prints a plan's warnings, one line of JSON each, on the standard error output.
+pub fn report_warnings(plan: &PartitionPlan) {
+    for w in plan_warnings(plan) {
+        std::eprintln!("{}", w.to_json());
+    }
 }
 
 /// The device map of a command line: `--devices VALUE` (a file, or a whole number) or `--nodes N`.
@@ -573,6 +619,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let input = Input::read(&path)?;
             let part = partition(&input, &devices, &settings)?;
             write_output(&out, &input, &devices, &part)?;
+            // warnings are in the plan's decisions and, as chapter 16 of the instructions says, on standard error
+            report_warnings(&part.plan);
             let mut text = format!("{}: {} parts, {} interfaces, global component: {}\n", out.display(), part.plan.parts.len(), part.plan.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
             for p in &part.plan.parts {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();

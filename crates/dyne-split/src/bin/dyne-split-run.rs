@@ -98,6 +98,7 @@ fn matched_plan(cg: &CouplingGraph, map: &DeviceMapInput, solver: &str, notes: V
     let provenance = Provenance { notes, ..Provenance::default() };
     let options = PlanOptions { solver: solver.to_string(), ..PlanOptions::default() };
     let part = partition_graph(cg, map, &Settings::default(), &provenance, &options)?;
+    dyne_split::commands::report_warnings(&part.plan);
     write_plan(&part, staged)?;
     Ok(part)
 }
@@ -112,6 +113,7 @@ fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_onl
         return Err(SplitError::bad_input(file, "--problem takes a problem file (.toml)"));
     };
     let part = commands::partition(&input, map, &PartitionSettings::default())?;
+    commands::report_warnings(&part.plan);
     let grid: Vec<String> = pf.instance.grid.iter().map(|g| g.to_string()).collect();
     println!(
         "problem {file}: {}, grid {}, {} steps; {} devices of the device map; matched ({}):",
@@ -207,6 +209,7 @@ fn main() {
                 return Err(SplitError::bad_input(file.clone(), "--from-graph takes a coupling graph file (.dcg)"));
             };
             let part = commands::partition(&input, &map, &PartitionSettings::default())?;
+            commands::report_warnings(&part.plan);
             let m = &part.matching;
             println!("graph {file}: {} units, {} couplings; {n} devices of the device map; matched ({}):", cg.len(), cg.couplings().len(), m.label);
             for (i, info) in m.parts.iter().enumerate() {

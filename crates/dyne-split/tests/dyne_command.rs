@@ -230,3 +230,50 @@ fn failures_are_structured_and_leave_nothing() {
     assert_eq!(read(&res), dyne_split::resource::device_yaml_to_resource_yaml(MAP).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn warnings_the_flux_form_and_a_flow_that_reverses() {
+    let dir = scratch("stage1");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    // the plan states the form the run exchanges in: heat runs in the flux form
+    let out = dir.join("heat");
+    let o = dyne(&["partition", s(&heat), "--devices", "2", "-o", s(&out)]);
+    assert!(o.status.success() && o.stderr.is_empty(), "{}", text(&o.stderr));
+    assert!(read(&out.join("plan.json")).contains("\"form\":\"flux\""));
+    // what the run measured on every interface and direction is what the plan says
+    let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+    let report = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
+    assert_eq!(report.equal_to_single, Some(true));
+    for (interface, from, _, bytes, exchanges) in &report.measured {
+        let i = &plan.interfaces[*interface];
+        let planned = if *from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
+        assert_eq!((*bytes, *exchanges), (planned, 40), "interface {interface} from part {from}");
+    }
+
+    // a device too small for its share: the split is still made, and the warning is on standard error as JSON
+    let small = dir.join("small.yaml");
+    std::fs::write(&small, "networks:\n  - {id: c, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu, memory_bytes: 600}\n").unwrap();
+    let warned = dir.join("warned");
+    let o = dyne(&["partition", s(&heat), "--devices", s(&small), "-o", s(&warned)]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+    assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_margin\":\"1/10\""), "{err}");
+    let plan = dyne_split::plan::PartitionPlan::from_json(&read(&warned.join("plan.json"))).unwrap();
+    assert_eq!(commands::plan_warnings(&plan).len(), 1);
+    assert!(read(&warned.join("plan.json")).contains("W_IMBALANCE"));
+
+    // upwind advection whose flow reverses half way: every step equals one device
+    let flow = dir.join("flow.toml");
+    std::fs::write(&flow, "[problem]\nkind = \"advection_upwind\"\ngrid = [24, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 30\n\n[flow]\nvelocity = [10, 0]\nvelocity_schedule = [[15, -10, 0]]\n\n[boundary]\nkind = \"periodic\"\n").unwrap();
+    let advected = dir.join("flow");
+    ok(&["partition", s(&flow), "--devices", "3", "-o", s(&advected)]);
+    let ran = ok(&["run", s(&advected), "--verify-single"]);
+    // an interface that carried values one way (down the flow) switches at the step the flow reverses; a cut along
+    // the flow has no exchange to switch
+    let one_way = read(&advected.join("plan.json")).matches("\"direction\":\"a_to_b\"").count() + read(&advected.join("plan.json")).matches("\"direction\":\"b_to_a\"").count();
+    assert_eq!(ran.matches("step 15: parts").count(), one_way, "{ran}");
+    assert!(ran.trim_end().ends_with("equal to one device bit for bit: yes"), "{ran}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

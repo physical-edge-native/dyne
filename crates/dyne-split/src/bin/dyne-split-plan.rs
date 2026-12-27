@@ -214,6 +214,7 @@ fn main() {
             dyne_split::plan::partition_graph(&cg, map, &dyne_split::matching::Settings::default(), &provenance, &options)
         })()
         .unwrap_or_else(|e: SplitError| e.exit());
+        dyne_split::commands::report_warnings(&part.plan);
         println!("split match: {}", part.matching.label);
         let s = Split { device: part.matching.device.clone() };
         matched = Some(part);
