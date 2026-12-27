@@ -81,9 +81,9 @@ pub struct NetRun {
 
 enum Event {
     /// An attempt to send the message of `from` for `step` to `to`.
-    Send { from: usize, to: usize, step: u64 },
+    Send { from: usize, to: usize, step: u64, flow: usize },
     /// The message of `from` for `step` arrives at `to`.
-    Arrive { from: usize, to: usize, step: u64 },
+    Arrive { from: usize, to: usize, step: u64, flow: usize },
 }
 
 /// Runs `model` on `problem` split by `split` for `steps` steps, every message between devices going through a
@@ -176,11 +176,11 @@ pub fn run_virtnet_table<M: VertexModel>(
                     }
                     let to = table.flows[k].to;
                     let values: Vec<(usize, f64)> = table.flows[k].units.iter().map(|&v| (v, model.value(v, &state[d][&v]))).collect();
-                    outbox.insert((d, to, s), values);
+                    outbox.insert((k, d, s), values);
                     measured[k].exchanges += 1;
                     measured[k].bytes += measured[k].bytes_per_exchange;
                     bytes_per_step[s as usize] += measured[k].bytes_per_exchange;
-                    push(&mut queue, &mut events, t, Event::Send { from: d, to, step: s });
+                    push(&mut queue, &mut events, t, Event::Send { from: d, to, step: s, flow: k });
                 }
             }
         }};
@@ -248,20 +248,20 @@ pub fn run_virtnet_table<M: VertexModel>(
     }
     while let Some(Reverse((t, id))) = queue.pop() {
         match events.remove(&id).expect("an event for every queue entry") {
-            Event::Send { from, to, step } => match vnet.transit(from, to, t) {
+            Event::Send { from, to, step, flow } => match vnet.transit(from, to, t) {
                 Some(arrival) => {
-                    let values = outbox.remove(&(from, to, step)).expect("the values of a message being sent");
-                    in_flight.insert((from, to, step), values);
-                    push(&mut queue, &mut events, arrival, Event::Arrive { from, to, step });
+                    let values = outbox.remove(&(flow, from, step)).expect("the values of a message being sent");
+                    in_flight.insert((flow, from, step), values);
+                    push(&mut queue, &mut events, arrival, Event::Arrive { from, to, step, flow });
                 }
                 None => {
                     stats.lost += 1;
                     stats.resent += 1;
-                    push(&mut queue, &mut events, t + net.resend_us.max(1), Event::Send { from, to, step });
+                    push(&mut queue, &mut events, t + net.resend_us.max(1), Event::Send { from, to, step, flow });
                 }
             },
-            Event::Arrive { from, to, step } => {
-                let values = in_flight.remove(&(from, to, step)).expect("the values of a message in flight");
+            Event::Arrive { from, to, step, flow } => {
+                let values = in_flight.remove(&(flow, from, step)).expect("the values of a message in flight");
                 stats.delivered += 1;
                 let newest = newest_arrived.entry((from, to)).or_insert(0);
                 if step < *newest {

@@ -230,6 +230,10 @@ pub struct PlanInterface {
     pub link: Vec<String>,
     pub networks: Vec<String>,
     pub exchange: Exchange,
+    /// Steps between exchanges for every pair of fields that crosses the interface (REQ-EXC-1): `(field of the
+    /// sending units, field of the receiving units, period)`, field numbers. `exchange.period_steps` is the
+    /// shortest of them. In `plan.json` it is `exchange.field_periods`.
+    pub field_periods: Vec<(u64, u64, u64)>,
     /// The power of the communication in watts (REQ-MAP-6).
     pub power_w: Ratio,
 }
@@ -536,6 +540,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
                 bytes_b_to_a: i.b_to_a.bytes,
                 form: if i.kind == Kind::Flux && i.fields.iter().any(|&f| demand.fields[f].flux_form) { Form::Flux } else { Form::Values },
             },
+            field_periods: i.field_periods.iter().map(|&(a, b, p)| (field_id(a), field_id(b), p)).collect(),
             power_w,
         });
     }
@@ -1025,6 +1030,15 @@ impl PartitionPlan {
                             ("bytes_a_to_b", J::Num(i.exchange.bytes_a_to_b as u128)),
                             ("bytes_b_to_a", J::Num(i.exchange.bytes_b_to_a as u128)),
                             ("form", J::s(i.exchange.form.name())),
+                            (
+                                "field_periods",
+                                J::Arr(
+                                    i.field_periods
+                                        .iter()
+                                        .map(|&(a, b, p)| J::Obj(vec![("from_field", J::Num(a as u128)), ("to_field", J::Num(b as u128)), ("period_steps", J::Num(p as u128))]))
+                                        .collect(),
+                                ),
+                            ),
                         ]),
                     ),
                     ("power_w", J::s(i.power_w.text())),
@@ -1161,6 +1175,17 @@ impl PartitionPlan {
                 return Err(invalid("REQ-EXC-1", format!("interfaces[{k}].exchange.period_steps"), "the period is at least one step".to_string()));
             }
         }
+        // the interface's period is the shortest that suits all its pairs of fields
+        for (k, i) in self.interfaces.iter().enumerate() {
+            let shortest = i.field_periods.iter().fold(0u64, |g, &(_, _, p)| gcd(g, p));
+            if shortest != 0 && shortest != i.exchange.period_steps {
+                return Err(invalid(
+                    "REQ-EXC-1",
+                    format!("interfaces[{k}].exchange.period_steps"),
+                    format!("the period {} is not the one its pairs of fields give ({shortest})", i.exchange.period_steps),
+                ));
+            }
+        }
         // units of one group share a part (REQ-SP-1)
         let mut part_of_group: alloc::collections::BTreeMap<u64, (usize, usize)> = Default::default();
         for (u, x) in demand.units.iter().enumerate() {
@@ -1176,21 +1201,13 @@ impl PartitionPlan {
                 }
             }
         }
-        // per (interface, direction): unit -> smallest span of its cut edges; and the kinds of edges
-        struct Dir {
-            units: alloc::collections::BTreeMap<usize, u32>,
-            fast_to_slow: bool,
-            slow_to_fast: bool,
-        }
-        let mut dirs: Vec<[Dir; 2]> = (0..self.interfaces.len())
-            .map(|_| [0, 1].map(|_| Dir { units: Default::default(), fast_to_slow: false, slow_to_fast: false }))
-            .collect();
+        // per (interface, direction, field of the sending units, period, phase): unit -> smallest span of its cut
+        // edges. A pair of fields has its own period (the plan's `field_periods`); pairs that share the sending
+        // field, the period and the phase travel in one exchange.
+        let mut groups: alloc::collections::BTreeMap<(usize, usize, usize, u64, u64), alloc::collections::BTreeMap<usize, u32>> = Default::default();
         for e in &demand.edges {
             let (ps, pd) = (part[e.src], part[e.dst]);
             if ps == pd {
-                if e.kind == Kind::Constraint || e.raw {
-                    continue;
-                }
                 continue;
             }
             let place = format!("edge ({}, {})", e.src, e.dst);
@@ -1210,54 +1227,34 @@ impl PartitionPlan {
                     format!("the setting is one way ({}) but edge ({}, {}) goes the other way", i.exchange.direction.name(), e.src, e.dst),
                 ));
             }
+            if e.span.max(1) > i.exchange.halo_width {
+                return Err(invalid(
+                    "REQ-EXC-1",
+                    format!("interfaces[{k}].exchange.halo_width"),
+                    format!("a halo of {} is narrower than the reach of the edge from unit {} to unit {}, which spans {}", i.exchange.halo_width, e.src, e.dst, e.span.max(1)),
+                ));
+            }
+            let (fs, fd) = (demand.units[e.src].field, demand.units[e.dst].field);
+            let (ids, idd) = (demand.fields[fs].id, demand.fields[fd].id);
+            let period = i.field_periods.iter().find(|&&(a, b, _)| (a, b) == (ids, idd)).map_or(i.exchange.period_steps, |&(_, _, p)| p);
             let (is, id) = (interval[e.src], interval[e.dst]);
-            let need = is.max(id);
-            if need % i.exchange.period_steps != 0 {
+            if period == 0 || is.max(id) % period != 0 {
                 return Err(invalid(
                     "REQ-EXC-1",
                     format!("interfaces[{k}].exchange.period_steps"),
-                    format!("a period of {} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", i.exchange.period_steps, e.src, e.dst),
+                    format!("a period of {period} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", e.src, e.dst),
                 ));
             }
-            let d = &mut dirs[k][dir];
-            let span = d.units.entry(e.src).or_insert(u32::MAX);
+            // a faster unit feeding a slower one is read in the last step of the period, anything else in the first
+            let phase = if is < id { period - 1 } else { 0 };
+            let span = groups.entry((k, dir, fs, period, phase)).or_default().entry(e.src).or_insert(u32::MAX);
             *span = (*span).min(e.span.max(1));
-            d.fast_to_slow |= is < id;
-            d.slow_to_fast |= is > id;
         }
         let mut flows: Vec<TableFlow> = Vec::new();
-        for (k, i) in self.interfaces.iter().enumerate() {
-            for (dir, d) in dirs[k].iter().enumerate() {
-                let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
-                if !allowed || d.units.is_empty() {
-                    continue;
-                }
-                // the halo the plan gives decides what is sent: only units within it
-                if let Some((&u, &span)) = d.units.iter().find(|&(_, &span)| span > i.exchange.halo_width) {
-                    return Err(invalid(
-                        "REQ-EXC-1",
-                        format!("interfaces[{k}].exchange.halo_width"),
-                        format!("a halo of {} is narrower than the reach of an edge from unit {u}, which lies {span} behind the border", i.exchange.halo_width),
-                    ));
-                }
-                let period = i.exchange.period_steps;
-                if period > 1 && d.fast_to_slow && d.slow_to_fast {
-                    return Err(invalid(
-                        "REQ-EXC-1",
-                        format!("interfaces[{k}].exchange.period_steps"),
-                        "edges from faster to slower units and from slower to faster ones share a direction: the period must be 1".to_string(),
-                    ));
-                }
-                let (from, to) = if dir == 0 { (i.a, i.b) } else { (i.b, i.a) };
-                flows.push(TableFlow {
-                    interface: i.id,
-                    from,
-                    to,
-                    units: d.units.keys().copied().collect(),
-                    period_steps: period,
-                    phase_steps: if d.fast_to_slow { period - 1 } else { 0 },
-                });
-            }
+        for ((k, dir, _, period, phase), units) in groups {
+            let i = &self.interfaces[k];
+            let (from, to) = if dir == 0 { (i.a, i.b) } else { (i.b, i.a) };
+            flows.push(TableFlow { interface: i.id, from, to, units: units.keys().copied().collect(), period_steps: period, phase_steps: phase });
         }
         flows.sort_by_key(|f| (f.from, f.to));
         Ok(ExchangeTable { part, parts: self.parts.len(), flows, interval })
@@ -1272,16 +1269,29 @@ impl PartitionPlan {
         self.exchange_table(demand).map(|_| ())
     }
 
-    /// What the plan says a run of `steps` steps exchanges on every interface and direction: `(interface, from
-    /// part, to part, bytes of one exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The
-    /// runtime's measurement must equal this (REQ-EXC-2).
-    pub fn expected_exchange(&self, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
+    /// What the plan says a run of `steps` steps exchanges: `(interface, from part, to part, bytes of one
+    /// exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The runtime's measurement must equal
+    /// this (REQ-EXC-2). Where one direction of an interface is one exchange, its bytes are the plan's bytes of
+    /// that direction; where pairs of fields with different periods make it several exchanges, each one's bytes
+    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges).
+    pub fn expected_exchange(&self, demand: &Demand, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
+        let mut value_bytes = vec![0u64; demand.units.len()];
+        for e in &demand.edges {
+            value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
+        }
         table
             .flows
             .iter()
             .map(|f| {
                 let i = &self.interfaces[f.interface];
-                let bytes = if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
+                let alone = table.flows.iter().filter(|g| (g.interface, g.from) == (f.interface, f.from)).count() == 1;
+                let bytes = if !alone {
+                    f.units.iter().map(|&u| value_bytes[u]).sum()
+                } else if f.from == i.a {
+                    i.exchange.bytes_a_to_b
+                } else {
+                    i.exchange.bytes_b_to_a
+                };
                 // the steps s < steps with s % period == phase
                 let exchanges = if steps > f.phase_steps { (steps - f.phase_steps).div_ceil(f.period_steps) } else { 0 };
                 (f.interface, f.from, f.to, bytes, exchanges)
@@ -1536,6 +1546,10 @@ impl PartitionPlan {
                     _ => return Err(bad("interfaces[].exchange.form", "values or flux")),
                 },
             };
+            let mut field_periods = Vec::new();
+            for fp in list(x, place, "field_periods")? {
+                field_periods.push((num(fp, "interfaces[].exchange.field_periods[]", "from_field")?, num(fp, "interfaces[].exchange.field_periods[]", "to_field")?, num(fp, "interfaces[].exchange.field_periods[]", "period_steps")?));
+            }
             let owner = get(i, "interfaces[]", "owner")?;
             interfaces.push(PlanInterface {
                 id: num(i, "interfaces[]", "id")? as usize,
@@ -1549,6 +1563,7 @@ impl PartitionPlan {
                 link: strings(i, "interfaces[]", "link")?,
                 networks: strings(i, "interfaces[]", "networks")?,
                 exchange,
+                field_periods,
                 power_w: rational(i, "interfaces[]", "power_w")?,
             });
         }

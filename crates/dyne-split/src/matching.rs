@@ -132,6 +132,8 @@ pub struct DemandEdge {
 /// One field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DemandField {
+    /// The field's number in the graph it came from (what the plan writes for it).
+    pub id: u64,
     pub name: String,
     pub reach: Reach,
     /// Solved by iterating exchanges until converged within one step (otherwise one exchange per step).
@@ -433,6 +435,9 @@ pub struct InterfaceInfo {
     pub networks: Vec<usize>,
     /// The fields whose units exchange here (indices into [`Demand::fields`]), increasing.
     pub fields: Vec<usize>,
+    /// Steps between exchanges for every pair of fields that crosses here: `(field of the sending unit, field
+    /// of the receiving unit, period)`, field indices, both directions together, in increasing order.
+    pub field_periods: Vec<(usize, usize, u64)>,
     /// Whether a field on this interface is solved iteratively.
     pub iterative: bool,
     /// The cut edges: count, sum of `strength * bytes` (64.64 fixed point), smallest and largest strength.
@@ -1875,6 +1880,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         // bytes of the fluxes sent each way, and of the values: unit -> bytes
         flux_bytes: [u64; 2],
         values: [BTreeMap<usize, u64>; 2],
+        pair_period: BTreeMap<(usize, usize), u64>,
         // a face read from both sides, and faces read from one side only, by the direction of the reading
         two_way_face: bool,
         one_way_face: [bool; 2],
@@ -1915,6 +1921,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             dirs: [BTreeMap::new(), BTreeMap::new()],
             flux_bytes: [0, 0],
             values: [BTreeMap::new(), BTreeMap::new()],
+            pair_period: BTreeMap::new(),
             two_way_face: false,
             one_way_face: [false, false],
             period: [None, None],
@@ -1947,6 +1954,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let (is, id) = (ctx.interval[e.src], ctx.interval[e.dst]);
         let p = is.max(id);
         a.period[dir] = Some(a.period[dir].map_or(p, |q| gcd(q as u128, p as u128) as u64));
+        let pp = a.pair_period.entry((demand.units[e.src].field, demand.units[e.dst].field)).or_insert(p);
+        *pp = gcd(*pp as u128, p as u128) as u64;
         a.fast_to_slow[dir] |= is < id;
         a.slow_to_fast[dir] |= is > id;
         if e.kind == Kind::Flux {
@@ -2024,6 +2033,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             rate_hz: x.rate,
             link: path.devices.clone(),
             networks: path.networks.clone(),
+            field_periods: x.pair_period.iter().map(|(&(fs, fd), &p)| (fs, fd, p)).collect(),
             iterative: x.fields.iter().any(|&f| demand.fields[f].iterative),
             fields: x.fields.into_iter().collect(),
             cut_edges: x.cut_edges,
@@ -2146,6 +2156,7 @@ impl Demand {
             fields: fields
                 .iter()
                 .map(|f| DemandField {
+                    id: f.id as u64,
                     name: format!("field {}", f.id),
                     reach: f.reach,
                     iterative: f.solve == crate::coupling::Solve::Iterative,

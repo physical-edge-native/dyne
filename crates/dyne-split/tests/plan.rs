@@ -11,7 +11,7 @@ fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
     let mut d = Demand {
         units: vec![unit; n],
         edges: Vec::new(),
-        fields: vec![DemandField { name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()), flux_form: false }],
+        fields: vec![DemandField { id: 0, name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()), flux_form: false }],
     };
     let e = |src, dst, span| DemandEdge { src, dst, kind: Kind::Flux, bytes: 4, strength: ratio(1, 4), base: Some(ratio(1, 4)), factor: Some(ratio(1, 1)), raw: false, span };
     for i in 0..n {
