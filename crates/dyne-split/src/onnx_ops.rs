@@ -60,19 +60,47 @@ pub struct ValueInfo {
     pub shape: Option<Vec<Option<u64>>>,
 }
 
-/// The supported operators that cannot be trained through: a model that uses one can be run, and a training step
-/// on it stops. `Clip` has no gradient outside its limits and is accepted at a network's output only.
-pub const INFERENCE_ONLY_OPS: &[&str] = &["Clip"];
+/// The one table of operators: `(name, inference, training)`, sorted by name, default domain. `inference`: a
+/// model using the operator can be read, split and run. `training`: its backward computation exists too, so a
+/// model using it can be trained. An operator that is not in the table is unsupported. A new operator is added
+/// here (and, while it exists, to [`SUPPORTED_OPS`], which lists the names with `inference`).
+///
+/// `Clip` has no gradient outside its limits and is accepted at a network's output only: inference only.
+pub const OPERATORS: &[(&str, bool, bool)] = &[
+    ("Add", true, true),
+    ("Clip", true, false),
+    ("Constant", true, true),
+    ("Div", true, true),
+    ("Elu", true, true),
+    ("Flatten", true, true),
+    ("Gemm", true, true),
+    ("Identity", true, true),
+    ("LeakyRelu", true, true),
+    ("MatMul", true, true),
+    ("Mul", true, true),
+    ("Relu", true, true),
+    ("Reshape", true, true),
+    ("Sigmoid", true, true),
+    ("Sub", true, true),
+    ("Tanh", true, true),
+];
+
+fn entry(domain: &str, op: &str) -> Option<&'static (&'static str, bool, bool)> {
+    if !(domain.is_empty() || domain == "ai.onnx") {
+        return None;
+    }
+    OPERATORS.binary_search_by(|e| e.0.cmp(op)).ok().map(|k| &OPERATORS[k])
+}
 
 /// Whether a model using `op` of `domain` can be trained: the operator is supported and has a backward
 /// computation.
 pub fn is_trainable(domain: &str, op: &str) -> bool {
-    is_supported(domain, op) && !INFERENCE_ONLY_OPS.contains(&op)
+    entry(domain, op).is_some_and(|e| e.1 && e.2)
 }
 
 /// Whether `op` of `domain` is supported. The default domain is written `""` or `ai.onnx`.
 pub fn is_supported(domain: &str, op: &str) -> bool {
-    (domain.is_empty() || domain == "ai.onnx") && SUPPORTED_OPS.binary_search(&op).is_ok()
+    entry(domain, op).is_some_and(|e| e.1)
 }
 
 /// One operator of a model.
@@ -686,8 +714,10 @@ mod tests {
              supported for inference: 2 of 3 kinds; for training: 1 of 3 kinds\n"
         );
         assert!(is_trainable("", "Gemm") && !is_trainable("", "Clip") && !is_trainable("", "Conv") && !is_trainable("com.example", "Gemm"));
-        // every operator that is not trainable here is still a supported one
-        assert!(INFERENCE_ONLY_OPS.iter().all(|op| is_supported("", op)));
+        // the table is sorted, and the list of supported names is its inference column
+        assert!(OPERATORS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(OPERATORS.iter().filter(|e| e.1).map(|e| e.0).collect::<Vec<_>>(), SUPPORTED_OPS);
+        assert!(OPERATORS.iter().all(|e| e.1 || !e.2), "training without inference");
     }
 
     #[test]
