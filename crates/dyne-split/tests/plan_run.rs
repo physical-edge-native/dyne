@@ -108,6 +108,8 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     // four parts
     let d = chain(64, false, true);
     let plan = make(&d, &wired(4));
+    // this plan's exchange is the one the boards' solver has fixed, so its parts can go to the boards as a split
+    assert_eq!(plan.board_split(&d).unwrap().device, plan.part_of_units(64).unwrap());
     assert_eq!(plan.interfaces.len(), 3);
     assert_eq!(run_and_check(&d, &plan, 40).len(), 6);
 }
@@ -143,6 +145,8 @@ fn a_slow_field_feeding_a_fast_one_is_exchanged_at_the_slow_fields_interval_one_
     assert_eq!((x.period_steps, x.direction, x.halo_width, x.per_step), (4, Flow::AToB, 1, PerStep::Times(1)));
     // 8 values every fourth step, one way: 10 exchanges in 40 steps
     assert_eq!(run_and_check(&d, &plan, 40), [(0, 1, 8, 64, 10)]);
+    // ... which the boards' solver cannot follow: it says so
+    assert_eq!(plan.board_split(&d).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
     // the same model unpinned: both fields are cut the same way, the slow field's own interface rides along
     let d = one_way_pair(8, false);
     let plan = make(&d, &wired(2));

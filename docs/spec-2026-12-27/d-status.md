@@ -63,7 +63,9 @@ One call for everything: `plan::partition_instance(template, instance, device ma
   code had fixed (`ExchangeTable::from_split`) and run through the table path, so every existing bit-exact test
   exercises it. `pipeline::run_partitioned` runs a plan. `boards_sim` (the simulated boards running `split-actor`) and
   `pipeline::split_and_run_on_boards` are unchanged: a board's configuration (`board::BoardConfig`) is still made from
-  the problem graph and the split, with one exchange per step. Next: make the board configuration from the plan.
+  the problem graph and the split, with one exchange per step. `PartitionPlan::board_split` hands a plan's parts to
+  the boards when the plan's exchange is exactly that, and stops with `E_MODE_UNSUPPORTED` otherwise (another period,
+  an iterative field, a global component). Next: make the board configuration from the plan's settings.
 - **Flux form for the built-in solvers (REQ-SP-3).** `exec::run_flux` runs a solver given as fluxes through faces,
   with the shared flux computed once by the lower part, bit-exact against one device. The built-in solvers (heat,
   wave, the actors on the boards) are in value form: both sides read the two values of a face. They are not

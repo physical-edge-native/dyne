@@ -1454,3 +1454,31 @@ impl PartitionPlan {
         })
     }
 }
+
+impl PartitionPlan {
+    /// The plan's parts as a [`crate::Split`] for the boards' solver (`split-actor`, [`crate::board`],
+    /// [`crate::boards_sim`]), whose exchange is fixed: every value a neighbouring board reads, once per step. The
+    /// plan's exchange must be exactly that (the table read from the plan equals
+    /// [`crate::exec::ExchangeTable::from_split`]); a plan with another period, a field solved by iteration or a
+    /// global component stops with `E_MODE_UNSUPPORTED`, because the boards' solver cannot follow it yet.
+    pub fn board_split(&self, demand: &Demand) -> Result<crate::Split, SplitError> {
+        let table = self.exchange_table(demand)?;
+        let split = crate::Split { device: table.part.clone() };
+        let unsupported = |reason: &str| SplitError::mode_unsupported(self.mode.clone(), format!("the boards' solver cannot follow this plan: {reason}"));
+        if self.global.is_some() {
+            return Err(unsupported("it has a global component"));
+        }
+        if self.interfaces.iter().any(|i| i.exchange.per_step != PerStep::Times(1)) {
+            return Err(unsupported("an interface exchanges until converged"));
+        }
+        if table.interval.iter().any(|&k| k != 1) {
+            return Err(unsupported("a field is updated less often than every step"));
+        }
+        let fixed = crate::exec::ExchangeTable::from_split(&demand.problem(), &split)
+            .map_err(|_| SplitError::plan_invalid("REQ-PLAN-1", "parts", "the plan does not give every unit a part"))?;
+        if fixed != table {
+            return Err(unsupported("its exchange is not one value per reading neighbour per step"));
+        }
+        Ok(split)
+    }
+}
