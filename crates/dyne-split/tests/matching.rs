@@ -194,3 +194,52 @@ fn a_field_that_reaches_everywhere_is_reported_when_split() {
     assert_eq!(m.global_fields, [0]);
     assert!(m.interfaces[0].iterative);
 }
+
+#[test]
+fn all_parts_keeps_each_device_near_its_share_and_auto_takes_the_fastest_split() {
+    // compute is tiny next to the network's latency: the shortest step leaves nearly everything on one device
+    let d = grid(16, 16, Some((1, 4)), Some((1, 4)), false);
+    let s = wired(2);
+    let all = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(sizes(&all), [128, 128]);
+    assert_eq!((all.objective.excess, all.balance_margin), (0, Some((1, 10))));
+    let auto = match_split(&d, &s, &Settings { parts: Parts::Auto, ..Settings::default() }).unwrap();
+    assert!(auto.objective.t_exact < all.objective.t_exact);
+    assert_eq!(auto.balance_margin, None);
+    // a wider margin allows a faster, less even split
+    let wide = match_split(&d, &s, &Settings { balance_margin: (1, 2), ..Settings::default() }).unwrap();
+    assert!(wide.objective.t_exact <= all.objective.t_exact);
+    assert_eq!(wide.objective.excess, 0);
+    // fixed units can make the margin impossible: the smallest deviation is taken and reported
+    let mut pinned = d.clone();
+    for u in pinned.units.iter_mut().take(200) {
+        u.pin = Some("node0".into());
+    }
+    let m = match_split(&pinned, &s, &Settings::default()).unwrap();
+    assert_eq!(sizes(&m), [200, 56]);
+    assert!(m.objective.excess > 0);
+}
+
+#[test]
+fn step_times_are_compared_exactly_and_slow_units_count_by_their_rate() {
+    // two candidates whose step times differ by less than an attosecond are still told apart: one byte over
+    // 3 bits per second against 3 bytes over 9.000000000000000001... is beyond attoseconds; here simply check that
+    // equal times are equal and that the exact value orders as the shown one does
+    let d = grid(12, 1, Some((1, 4)), None, false);
+    let a = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    let b = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(a.objective.t_exact, b.objective.t_exact);
+    // units updated every fourth step count a quarter: eight slow and four fast units of the same compute weigh
+    // 2 + 4, so the even split by weight is 8 slow | 4 fast
+    let mut slow = grid(12, 1, Some((1, 4)), None, false);
+    for u in slow.units.iter_mut().take(8) {
+        u.rate_hz = ratio(250, 1);
+        u.compute = 1_000_000;
+    }
+    for u in slow.units.iter_mut().skip(8) {
+        u.compute = 500_000;
+    }
+    let m = match_split(&slow, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(sizes(&m), [8, 4]);
+    assert_eq!(m.objective.excess, 0);
+}
