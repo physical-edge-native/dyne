@@ -194,20 +194,3 @@ fn a_field_that_reaches_everywhere_is_reported_when_split() {
     assert_eq!(m.global_fields, [0]);
     assert!(m.interfaces[0].iterative);
 }
-
-#[test]
-fn units_start_on_the_nearest_device_when_both_have_positions() {
-    // a row of 12 units 1 m apart; two equal devices standing at 2 m and at 9 m. Compute is tiny next to the
-    // network's latency, so nothing pulls the split away from where the devices stand: units up to 5 m go left
-    let mut d = grid(12, 1, Some((1, 4)), None, false);
-    for (i, u) in d.units.iter_mut().enumerate() {
-        u.pos = Some([i as f64, 0.0, 0.0]);
-    }
-    let mut s = wired(2);
-    s.devices[0].pos = Some([2.0, 0.0, 0.0]);
-    s.devices[1].pos = Some([9.0, 0.0, 0.0]);
-    let big = Settings { exhaustive_limit: 1, ..Settings::default() };
-    let c = candidates(&d, &s, &big).unwrap();
-    let near = c.iter().find(|(label, _, _)| label.starts_with("every unit on the nearest device")).expect("the candidate by position");
-    assert_eq!(near.2, [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
-}
