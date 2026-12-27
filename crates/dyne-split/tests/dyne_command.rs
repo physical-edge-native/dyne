@@ -202,7 +202,8 @@ fn failures_are_structured_and_leave_nothing() {
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
     // modes that are not implemented
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    // the conversion is made for the exact mode only
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
     fails(&["replay", "record.bin"], "E_MODE_UNSUPPORTED");
     // wrong command lines and inputs
     for args in [

@@ -84,6 +84,12 @@
 //! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
 //! out units no device can take; `--input-shape` fixes the free dimensions of an ONNX model's input.
 //!
+//! **`--ai-mode structure-native`** converts the input into small models that read their neighbours only, plus
+//! one global model, instead of splitting it as it is: [`crate::sn::command`] lists its options (`--places`,
+//! `--data`, `--data-gen`, `--metric-threshold`, `--summary-dim`, `--halo`, `--rounds`, `--max-steps`,
+//! `--global`, `--direct-conversion` and others) and what it writes. [`partition`] itself does not convert; the
+//! library entry is [`crate::sn::command::partition`].
+//!
 //! **The task** (`--task infer|train`, `infer` by default) says what the split is counted for. For `train` the
 //! input is a network and the graph that is split is [`crate::train::training_graph`]: per unit the memory of
 //! weights, gradients, the optimizer's state (`--optimizer sgd|momentum|adam`) and the activations kept for the
@@ -94,7 +100,7 @@
 //! The settings are the matcher's ([`crate::matching::Settings::set`], which also has `memory_share`).
 //!
 //! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `--mode realtime`,
-//! `--ai-mode structure-native`, the settings `sharing` (other than the default), `deadline_s`,
+//! the settings `sharing` (other than the default), `deadline_s`,
 //! `power_budget_w` and a positive `energy_weight`, and `replay`. `--allow-suspended` and `--input-shape` are
 //! read and checked; a split that would need them stops with the error it stops with without them.
 //!
@@ -125,7 +131,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -144,7 +150,7 @@ fn read_text(path: &Path) -> Result<String, SplitError> {
     std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))
 }
 
-fn load_network(bytes: &[u8], place: &str) -> Result<std::boxed::Box<mlp_core::Mlp>, SplitError> {
+pub(crate) fn load_network(bytes: &[u8], place: &str) -> Result<std::boxed::Box<mlp_core::Mlp>, SplitError> {
     if bytes.len() > mlp_core::LOAD_CAP {
         return Err(SplitError::bad_input(place, format!("{} bytes, more than mlp-core loads ({})", bytes.len(), mlp_core::LOAD_CAP)));
     }
@@ -206,7 +212,7 @@ pub fn analyze(input: &Path, out: &Path) -> Result<CouplingGraph, SplitError> {
 pub struct PartitionSettings {
     /// `exact` (the only mode implemented) or `realtime`.
     pub mode: String,
-    /// `exact` (the only one implemented) or `structure-native`.
+    /// `exact` or `structure-native` (the latter is carried out by [`crate::sn::command`]).
     pub ai_mode: String,
     pub matcher: Settings,
     /// `infer` or `train` (`--task`).
@@ -333,7 +339,8 @@ impl PartitionSettings {
 
 /// `dyne partition`, without writing anything: the input matched against the device map, and its plan.
 ///
-/// `E_MODE_UNSUPPORTED` for `realtime` and `structure-native`, `E_BAD_INPUT` for another word.
+/// `E_MODE_UNSUPPORTED` for `realtime`, and for `structure-native` (a conversion gives another kind of result:
+/// [`crate::sn::command::partition`]); `E_BAD_INPUT` for another word.
 pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
     match settings.mode.as_str() {
         "exact" => {}
@@ -345,7 +352,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     match settings.ai_mode.as_str() {
         "exact" => {}
         "structure-native" => {
-            return Err(SplitError::mode_unsupported("structure-native", "only the exact split of a model is implemented: the trained model's computation as it is, over the devices"))
+            return Err(SplitError::mode_unsupported("structure-native", "this function splits a model as it is; the conversion is sn::command::partition (the command line calls it for --ai-mode structure-native)"))
         }
         other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
     }
@@ -922,6 +929,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     // positional arguments, options with a value, and flags
     let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended"];
+    // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
+    let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
+    let flags: Vec<&str> = flags.iter().copied().chain(crate::sn::command::FLAGS).collect();
     let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
     while i < rest.len() {
@@ -965,7 +975,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
         }
         "partition" => {
-            allowed(&["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--allow-unverified", "--allow-suspended"])?;
+            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--allow-unverified", "--allow-suspended"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
+            allowed(&own)?;
             // the device map first: without one nothing is read or split
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             let (path, out) = (one("input")?, output()?);
@@ -997,6 +1008,24 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 settings.set(key, value)?;
             }
             let input = Input::read(&path)?;
+            let converting = settings.ai_mode == "structure-native";
+            if let Some(k) = options.iter().map(|(k, _)| *k).chain(set.iter().copied()).find(|k| !converting && (crate::sn::command::OPTIONS.contains(k) || crate::sn::command::FLAGS.contains(k))) {
+                return Err(SplitError::bad_input(k, "an option of --ai-mode structure-native"));
+            }
+            if converting {
+                // the conversion into small models and a global model: its own module, its own output
+                if settings.mode != "exact" || settings.task != "infer" {
+                    return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
+                }
+                settings.refuse_unimplemented()?;
+                let arguments = crate::sn::command::arguments(&|name| option(name).map(str::to_string), &|name| set.contains(&name))?;
+                let converted = crate::sn::command::partition(&input, &devices, &arguments, &settings.matcher)?;
+                crate::sn::command::write_output(&out, &input, &devices, &converted)?;
+                for w in plan_warnings(&converted.plan).iter().chain(&converted.warnings) {
+                    std::eprintln!("{}", w.to_json());
+                }
+                return Ok(crate::sn::command::summary(&out, &converted));
+            }
             let part = partition(&input, &devices, &settings)?;
             write_output_of(&out, &input, &devices, &part, &[], &graph_for(&input, &settings)?)?;
             // warnings are in the plan's decisions and, as chapter 16 of the instructions says, on standard error

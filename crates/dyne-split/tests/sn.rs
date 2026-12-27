@@ -107,6 +107,8 @@ fn a_local_linear_model_is_converted_without_training_and_meets_the_four_conditi
     assert!(c.sharing.shared);
     assert_eq!(c.sharing.reason, "same_stencil");
     assert!(c.sharing.weights_sha256.windows(2).all(|w| w[0] == w[1]));
+    // the plan reads back as it was written
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
     // the plan says all of it
     let json = c.plan_json();
     assert!(json.contains("\"kind\":\"structure_native\""));
