@@ -41,6 +41,7 @@ pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;
 pub mod build;
+pub mod builtin_run;
 pub mod central;
 pub mod device_graph;
 pub mod device_map;
