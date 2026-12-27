@@ -313,3 +313,31 @@ fn an_open_dimension_is_fixed_by_the_caller() {
     // a shape that contradicts a declared dimension is refused
     assert_eq!(OpGraph::from_onnx(&bytes, &[("x", &[4, 2, 5, 5])]).unwrap_err().code, ErrorCode::BadInput);
 }
+
+#[test]
+fn weights_kept_in_a_separate_file_are_read() {
+    // the same convolution twice: the weights inside the file, and in a file next to it, at an offset
+    let weights = numbers(1, 2 * 3 * 3 * 3);
+    let inside = model(&[node("Conv", &["x", "w"], "y", &[])], &[tensor("w", &[2, 3, 3, 3], &weights, false)], &[1, 3, 5, 5], false);
+    let dir = std::env::temp_dir().join(format!("dyne-operators-external-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut data = vec![0xAAu8; 16];
+    data.extend(weights.iter().flat_map(|v| (*v as f32).to_le_bytes()));
+    data.extend([0x55u8; 8]);
+    std::fs::write(dir.join("weights.bin"), &data).unwrap();
+    let outside = model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[2, 3, 3, 3], "weights.bin", 16, 54 * 4)], &[1, 3, 5, 5], false);
+    std::fs::write(dir.join("model.onnx"), &outside).unwrap();
+    let x = input(&[1, 3, 5, 5], 2, false);
+    let want = infer(&OpGraph::from_onnx(&inside, &[]).unwrap(), &[x.clone()]).unwrap();
+    let g = OpGraph::from_onnx_file(dir.join("model.onnx"), &[]).unwrap();
+    assert!(same_bits(&infer(&g, &[x.clone()]).unwrap(), &want));
+    assert!(same_bits(&dyne_split::onnx_run::Model::from_file(dir.join("model.onnx")).unwrap().run(&[x]).unwrap(), &want));
+    // without the directory the weights cannot be found; a file outside the directory, or too short, is refused
+    assert_eq!(OpGraph::from_onnx(&outside, &[]).unwrap_err().code, ErrorCode::BadInput);
+    for (location, offset) in [("../weights.bin", 16), ("weights.bin", 32)] {
+        let bad = model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[2, 3, 3, 3], location, offset, 54 * 4)], &[1, 3, 5, 5], false);
+        std::fs::write(dir.join("bad.onnx"), &bad).unwrap();
+        assert_eq!(OpGraph::from_onnx_file(dir.join("bad.onnx"), &[]).unwrap_err().code, ErrorCode::BadInput, "{location} at {offset}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

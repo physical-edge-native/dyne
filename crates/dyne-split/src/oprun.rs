@@ -970,6 +970,19 @@ pub struct NodeOperator<'g> {
 }
 
 impl NodeOperator<'_> {
+    /// Calls `visit(input, element)` for everything output element `out` reads, in the order it reads, an
+    /// element as often as it is read (for a `Conv` and a `MatMul`: the two factors of each product in turn).
+    pub fn reads_in_order(&self, out: usize, visit: &mut dyn FnMut(usize, usize)) {
+        let lookup = matches!(self.graph.nodes[self.node].op, Op::Lookup { .. });
+        let mut all = |k: usize, e: usize| {
+            if !(lookup && k == 0) {
+                visit(k, e);
+            }
+        };
+        let mut st = self.state(self.graph.format, &Zeros, Some(&mut all), None);
+        st.forward(self.node, out, 0);
+    }
+
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
         State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), row: None, err: None }
