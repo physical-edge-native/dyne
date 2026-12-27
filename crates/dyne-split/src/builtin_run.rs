@@ -170,6 +170,79 @@ pub(crate) fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, Spl
 /// another solver, a coefficient per place, `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
 /// with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver.
 pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
+    run_started(kind, instance, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
+}
+
+/// What a built-in run needs to go on: the state after some step. A run continued from it gives the bits of the
+/// run that was never interrupted (for a roll-back, or a change of plan in the middle of a run).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltinState {
+    /// The number of the next step.
+    pub step: u64,
+    /// One value per unit (`lbm`: the 19 populations of every unit).
+    pub values: Vec<f64>,
+    /// `wave` and `vibration`: the values one step earlier (at step 0: the initial values, at rest). Empty for
+    /// `heat` and `lbm`.
+    pub previous: Vec<f64>,
+}
+
+impl BuiltinState {
+    /// The state before the first step, from the initial values (`lbm`: the density per unit, at rest).
+    pub fn initial(kind: &str, initial: &[f64]) -> BuiltinState {
+        match kind {
+            "lbm" => {
+                let mut values = Vec::with_capacity(initial.len() * Q);
+                for &rho in initial {
+                    let mut e = [0.0; Q];
+                    equilibrium(rho, [0.0; 3], &mut e);
+                    values.extend_from_slice(&e);
+                }
+                BuiltinState { step: 0, values, previous: Vec::new() }
+            }
+            "heat" => BuiltinState { step: 0, values: initial.to_vec(), previous: Vec::new() },
+            _ => BuiltinState { step: 0, values: initial.to_vec(), previous: initial.to_vec() },
+        }
+    }
+}
+
+/// [`run_builtin`] continued: runs the steps `state.step .. state.step + steps` from `state`, under `table` (which
+/// may be another table than the one the earlier steps ran under), and returns the run and the state after it.
+/// The steps' numbers in the flux records go on from `state.step`.
+pub fn run_builtin_from(kind: &str, instance: &ProblemInstance, state: &BuiltinState, table: Option<&ExchangeTable>, steps: u64) -> Result<(BuiltinRun, BuiltinState), SplitError> {
+    let leapfrog = kind == "wave" || kind == "vibration";
+    if leapfrog && state.previous.len() != state.values.len() {
+        return Err(SplitError::bad_input("state.previous", "wave and vibration need the values one step earlier"));
+    }
+    let start = Start { values: &state.values, previous: if leapfrog { Some(&state.previous) } else { None }, first_step: state.step, populations: kind == "lbm" };
+    let run = run_started(kind, instance, &start, table, steps)?;
+    let n = run.states.len();
+    let next = BuiltinState {
+        step: state.step + steps,
+        values: if n == 0 { state.values.clone() } else { run.states[n - 1].clone() },
+        previous: if !leapfrog {
+            Vec::new()
+        } else if n == 0 {
+            state.previous.clone()
+        } else if n == 1 {
+            state.values.clone()
+        } else {
+            run.states[n - 2].clone()
+        },
+    };
+    Ok((run, next))
+}
+
+/// Where a run starts.
+struct Start<'a> {
+    values: &'a [f64],
+    previous: Option<&'a [f64]>,
+    first_step: u64,
+    /// `lbm`: `values` are populations (19 per unit), not densities.
+    populations: bool,
+}
+
+fn run_started(kind: &str, instance: &ProblemInstance, start: &Start<'_>, table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
+    let initial = start.values;
     if !["heat", "wave", "vibration", "lbm"].contains(&kind) {
         return Err(unsupported(&format!("the solver \"{kind}\"")));
     }
@@ -177,7 +250,7 @@ pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], tabl
     // an unstable problem is not run (REQ-ST-2)
     crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
     let n = made.graph.len();
-    if initial.len() != n {
+    if initial.len() != if start.populations { n * Q } else { n } {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
     }
     let single;
@@ -203,9 +276,9 @@ pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], tabl
     }
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
     if kind == "lbm" {
-        run_lbm(instance, &grid, initial, table, steps)
+        run_lbm(instance, &grid, start, table, steps)
     } else {
-        run_flux(kind, instance, &grid, initial, table, steps)
+        run_flux(kind, instance, &grid, start, table, steps)
     }
 }
 
@@ -360,7 +433,8 @@ fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
         .collect()
 }
 
-fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64], table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+    let initial = start.values;
     let n = initial.len();
     let ndim = inst.grid.len();
     let k = coefficient(kind, inst)?;
@@ -418,10 +492,10 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
         measured[i].bytes_per_exchange = 8 * values;
     }
     let mut cur: Vec<f64> = initial.to_vec();
-    let mut prev: Vec<f64> = initial.to_vec();
+    let mut prev: Vec<f64> = start.previous.unwrap_or(initial).to_vec();
     let mut states = Vec::with_capacity(steps as usize);
     let mut flux_log = Vec::new();
-    for step in 0..steps {
+    for step in start.first_step..start.first_step + steps {
         let ks = if leapfrog && step == 0 { 0.5 * k } else { k };
         // 1. the values the owners need arrive: halo[part][unit]
         let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
@@ -518,7 +592,8 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
     Ok(BuiltinRun { states, flux: flux_log, measured })
 }
 
-fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64], table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+    let initial = start.values;
     if inst.grid.len() != 3 {
         return Err(unsupported("the lattice Boltzmann arithmetic is the 3D one (nineteen directions)"));
     }
@@ -530,7 +605,7 @@ fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64], table: &Exc
         return Err(unsupported("a coefficient given per place"));
     }
     let omega = 1.0 / tau.reference.to_f64();
-    let n = initial.len();
+    let n = if start.populations { initial.len() / Q } else { initial.len() };
     let part = &table.part;
     // the source of every population: the unit at -c_i
     let mut source = vec![[Nb::None; Q]; n];
@@ -539,14 +614,25 @@ fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64], table: &Exc
             *s = if i == 0 { Nb::Itself } else { grid.nb(v, [-C[i][0], -C[i][1], -C[i][2]]) };
         }
     }
-    let mut f: Vec<[f64; Q]> = initial
-        .iter()
-        .map(|&rho| {
-            let mut e = [0.0; Q];
-            equilibrium(rho, [0.0; 3], &mut e);
-            e
-        })
-        .collect();
+    let mut f: Vec<[f64; Q]> = if start.populations {
+        initial
+            .chunks_exact(Q)
+            .map(|c| {
+                let mut e = [0.0; Q];
+                e.copy_from_slice(c);
+                e
+            })
+            .collect()
+    } else {
+        initial
+            .iter()
+            .map(|&rho| {
+                let mut e = [0.0; Q];
+                equilibrium(rho, [0.0; 3], &mut e);
+                e
+            })
+            .collect()
+    };
     let mut measured = empty_measured(table);
     for (i, fl) in table.flows.iter().enumerate() {
         measured[i].values_per_exchange = (fl.units.len() * Q) as u64;
