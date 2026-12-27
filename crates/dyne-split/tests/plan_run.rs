@@ -90,7 +90,14 @@ fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, us
     assert!(lossy.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "virtual network not bit-exact");
     assert_eq!(sent, split.measured);
     assert_eq!(lossy.run.bytes_per_step, split.run.bytes_per_step);
-    let expected = plan.expected_exchange(&table, steps);
+    // this model exchanges values; on a flux interface the plan's bytes are the flux form's (a flux per cut face
+    // from the owner), so there the values the plan's halo and direction select are what is compared
+    let mut expected = plan.expected_exchange(&table, steps);
+    for (e, f) in expected.iter_mut().zip(&table.flows) {
+        if plan.interfaces[f.interface].kind == Kind::Flux {
+            e.3 = table.flow_bytes(&problem, f);
+        }
+    }
     let got: Vec<_> = split.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
     assert_eq!(got, expected, "measured exchange differs from the plan");
     split.measured.iter().map(|m| (m.from, m.to, m.values_per_exchange, m.bytes_per_exchange, m.exchanges)).collect()

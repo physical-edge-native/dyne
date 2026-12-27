@@ -558,7 +558,15 @@ where
     let single_run = crate::exec::run_table_single(&problem, &table, model, steps).map_err(exec)?;
     let bit_exact = split_run.run.values.len() == single_run.values.len()
         && split_run.run.values.iter().zip(&single_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
-    let expected_exchange = plan.expected_exchange(&table, steps);
+    // This run exchanges values (the model is given vertex by vertex). On a flux interface the plan's bytes are
+    // those of the flux form (one flux per cut face from the owner), which a flux-form run measures; here the
+    // bytes compared are those of the values the plan's halo and direction select, and the exchanges are the plan's.
+    let mut expected_exchange = plan.expected_exchange(&table, steps);
+    for (e, f) in expected_exchange.iter_mut().zip(&table.flows) {
+        if plan.interfaces[f.interface].kind == crate::coupling::Kind::Flux {
+            e.3 = table.flow_bytes(&problem, f);
+        }
+    }
     let got: Vec<_> = split_run.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
     let exchange_matches_plan = got == expected_exchange;
     Ok(PlanOutcome { split_run, single_run, bit_exact, exchange_matches_plan, expected_exchange, network: stats })

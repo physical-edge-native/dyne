@@ -699,6 +699,9 @@ fn decisions(
     let mut evidence = vec![
         ("objective".to_string(), "T = max over devices of compute / flops + sum of interface bytes * 8 / bandwidth + largest interface latency".to_string()),
         ("T_s".to_string(), seconds(m.objective.t_as)),
+        ("T_exact_numerator_high_low".to_string(), format!("{}:{}", m.objective.t_exact.0, m.objective.t_exact.1)),
+        ("T_exact_denominator".to_string(), m.t_denominator.to_string()),
+        ("largest_relative_deviation_from_share_per_1e9".to_string(), m.objective.deviation.to_string()),
         ("cut_strength_times_bytes".to_string(), fixed_text(m.objective.cut_strength_bytes)),
         ("bytes_per_step".to_string(), m.objective.bytes.to_string()),
         ("parts".to_string(), match settings.parts {
@@ -738,6 +741,23 @@ fn decisions(
             seconds(m.objective.t_as)
         ),
     });
+    if m.objective.excess > 0 {
+        let (n, d) = m.balance_margin.unwrap_or((1, 10));
+        out.push(Decision {
+            interface: None,
+            rule: "W_IMBALANCE".to_string(),
+            source: vec!["capacity".to_string()],
+            evidence: vec![
+                ("balance_margin".to_string(), format!("{n}/{d}")),
+                ("largest_relative_deviation_per_1e9".to_string(), m.objective.excess.to_string()),
+            ],
+            alternatives: Vec::new(),
+            text: format!(
+                "No split that keeps the mandatory rules (memory, units that must share a device, fixed units, sensors) leaves every device within {n}/{d} of its share of the compute by speed; the split with the smallest largest deviation ({} parts per 10^9) was taken.",
+                m.objective.excess
+            ),
+        });
+    }
     if !m.unused_devices.is_empty() {
         let ids: Vec<String> = m.unused_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
         out.push(Decision {
