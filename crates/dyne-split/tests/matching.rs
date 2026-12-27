@@ -9,7 +9,7 @@ fn unit(field: usize) -> DemandUnit {
 }
 
 fn field(name: &str) -> DemandField {
-    DemandField { name: name.to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".to_string()) }
+    DemandField { name: name.to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".to_string()), flux_form: false }
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, strength: (u128, u128)) -> DemandEdge {

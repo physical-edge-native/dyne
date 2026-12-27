@@ -36,7 +36,7 @@ fn unit(field: usize, rate: u128) -> DemandUnit {
 }
 
 fn field(name: &str) -> DemandField {
-    DemandField { name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None }
+    DemandField { name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false }
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
@@ -94,7 +94,7 @@ fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, us
     // from the owner), so there the values the plan's halo and direction select are what is compared
     let mut expected = plan.expected_exchange(&table, steps);
     for (e, f) in expected.iter_mut().zip(&table.flows) {
-        if plan.interfaces[f.interface].kind == Kind::Flux {
+        if plan.interfaces[f.interface].exchange.form == Form::Flux {
             e.3 = table.flow_bytes(&problem, f);
         }
     }

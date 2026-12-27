@@ -11,7 +11,7 @@ fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
     let mut d = Demand {
         units: vec![unit; n],
         edges: Vec::new(),
-        fields: vec![DemandField { name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()) }],
+        fields: vec![DemandField { name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()), flux_form: false }],
     };
     let e = |src, dst, span| DemandEdge { src, dst, kind: Kind::Flux, bytes: 4, strength: ratio(1, 4), base: Some(ratio(1, 4)), factor: Some(ratio(1, 1)), raw: false, span };
     for i in 0..n {
@@ -68,10 +68,15 @@ fn the_exchange_settings_follow_the_equation() {
     // upwind: values go one way only
     let one = plan(&chain(16, true, false), &s).plan.interfaces[0].exchange;
     assert_eq!((one.halo_width, one.direction, one.bytes_a_to_b, one.bytes_b_to_a), (1, Flow::AToB, 4, 0));
-    // a stencil that reads the second neighbour: a halo two deep. Three faces are cut (the neighbours and the two
-    // pairs one apart), so the owner sends three fluxes; the other side sends its two values
+    // a stencil that reads the second neighbour: a halo two deep, two values each way
     let wide = plan(&chain(16, false, true), &s).plan.interfaces[0].exchange;
-    assert_eq!((wide.halo_width, wide.direction, wide.bytes_a_to_b, wide.bytes_b_to_a), (2, Flow::Both, 12, 8));
+    assert_eq!((wide.halo_width, wide.direction, wide.bytes_a_to_b, wide.bytes_b_to_a, wide.form), (2, Flow::Both, 8, 8, Form::Values));
+    // the same field when its run is in flux form: the owner sends one flux per cut pair of units (three), the other
+    // side its two values
+    let mut fluxed = chain(16, false, true);
+    fluxed.fields[0].flux_form = true;
+    let wide = plan(&fluxed, &s).plan.interfaces[0].exchange;
+    assert_eq!((wide.bytes_a_to_b, wide.bytes_b_to_a, wide.form), (12, 8, Form::Flux));
 }
 
 #[test]
