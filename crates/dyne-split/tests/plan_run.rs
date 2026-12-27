@@ -36,7 +36,7 @@ fn unit(field: usize, rate: u128) -> DemandUnit {
 }
 
 fn field(name: &str) -> DemandField {
-    DemandField { name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false }
+    DemandField { id: 0, name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false }
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
@@ -92,7 +92,7 @@ fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, us
     assert_eq!(lossy.run.bytes_per_step, split.run.bytes_per_step);
     // this model exchanges values; on a flux interface the plan's bytes are the flux form's (a flux per cut face
     // from the owner), so there the values the plan's halo and direction select are what is compared
-    let mut expected = plan.expected_exchange(&table, steps);
+    let mut expected = plan.expected_exchange(d, &table, steps);
     for (e, f) in expected.iter_mut().zip(&table.flows) {
         if plan.interfaces[f.interface].exchange.form == Form::Flux {
             e.3 = table.flow_bytes(&problem, f);
@@ -109,7 +109,18 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     let d = chain(32, false, false);
     assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 1, 8, 50), (1, 0, 1, 8, 50)]);
     let d = chain(32, true, false);
-    assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 1, 8, 50)]);
+    let up = make(&d, &s);
+    assert_eq!(up.part_order, [(0, 1)]);
+    assert!(up.to_json().contains(r#""order":[{"kind":"parts","first":0,"then":1}]"#));
+    assert_eq!(PartitionPlan::from_json(&up.to_json()).unwrap(), up);
+    assert_eq!(run_and_check(&d, &up, 50), [(0, 1, 1, 8, 50)]);
+    // a ring whose values go round one way: the one-way interfaces form a cycle, so no order of parts
+    let mut ring = chain(12, true, false);
+    ring.edges.push(edge(11, 0, Kind::Flux, 1));
+    ring.edges.sort_by_key(|e| (e.src, e.dst));
+    let round = make(&ring, &wired(3));
+    assert!(round.interfaces.len() == 3 && round.interfaces.iter().all(|i| i.exchange.direction != Flow::Both));
+    assert!(round.part_order.is_empty());
     let d = chain(32, false, true);
     assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 2, 16, 50), (1, 0, 2, 16, 50)]);
     // four parts
@@ -129,7 +140,7 @@ fn one_way_pair(n: usize, pinned: bool) -> Demand {
         units[..n].iter_mut().for_each(|u| u.pin = Some("node0".into()));
         units[n..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
     }
-    let mut d = Demand { units, edges: Vec::new(), fields: vec![field("field 0"), field("field 1")] };
+    let mut d = Demand { units, edges: Vec::new(), fields: vec![field("field 0"), DemandField { id: 1, ..field("field 1") }] };
     for i in 0..n {
         d.edges.push(edge(i, n + i, Kind::Info, 1));
         if i + 1 < n {
@@ -157,7 +168,15 @@ fn a_slow_field_feeding_a_fast_one_is_exchanged_at_the_slow_fields_interval_one_
     // the same model unpinned: both fields are cut the same way, the slow field's own interface rides along
     let d = one_way_pair(8, false);
     let plan = make(&d, &wired(2));
-    run_and_check(&d, &plan, 40);
+    let sent = run_and_check(&d, &plan, 40);
+    // the slow field's values and the fast field's cross in exchanges of their own: every fourth step and every step
+    let table = plan.exchange_table(&d).unwrap();
+    assert!(table.flows.iter().all(|f| f.units.iter().all(|&u| (u < 8) == (f.units[0] < 8))), "one field per exchange");
+    assert!(table.flows.iter().any(|f| f.units[0] < 8 && f.period_steps == 4));
+    assert!(table.flows.iter().any(|f| f.units[0] >= 8 && f.period_steps == 1));
+    assert!(sent.iter().any(|m| m.4 == 10) && sent.iter().any(|m| m.4 == 40));
+    assert!(plan.to_json().contains(r#""field_periods":[{"from_field":0,"to_field":0,"period_steps":4}"#), "{}", plan.to_json());
+    assert_eq!(PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
 }
 
 #[test]

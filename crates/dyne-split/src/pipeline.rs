@@ -561,7 +561,7 @@ where
     // This run exchanges values (the model is given vertex by vertex). On a flux interface the plan's bytes are
     // those of the flux form (one flux per cut face from the owner), which a flux-form run measures; here the
     // bytes compared are those of the values the plan's halo and direction select, and the exchanges are the plan's.
-    let mut expected_exchange = plan.expected_exchange(&table, steps);
+    let mut expected_exchange = plan.expected_exchange(&partitioned.demand, &table, steps);
     for (e, f) in expected_exchange.iter_mut().zip(&table.flows) {
         if plan.interfaces[f.interface].exchange.form == crate::plan::Form::Flux {
             e.3 = table.flow_bytes(&problem, f);

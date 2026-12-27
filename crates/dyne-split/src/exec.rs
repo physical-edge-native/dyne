@@ -84,7 +84,8 @@ pub struct ExchangeTable {
     pub part: Vec<usize>,
     /// The number of parts.
     pub parts: usize,
-    /// Sorted by `(from, to)`, at most one flow per pair.
+    /// Sorted by `(from, to)`. One flow per pair of parts unless pairs of fields with different periods cross
+    /// between them: then one flow per sending field, period and phase.
     pub flows: Vec<Flow>,
     /// `interval[v]`: vertex `v` is updated once every `interval[v]` steps, in the last step of each such period
     /// (the steps `s` with `(s + 1) % interval[v] == 0`; 1: every step). So a new value is there for the others
