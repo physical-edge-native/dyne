@@ -44,6 +44,8 @@ pub mod build;
 pub mod central;
 pub mod exec;
 pub mod instructions;
+#[cfg(feature = "std")]
+pub mod matching;
 pub mod measures;
 pub mod partition;
 pub mod placement;

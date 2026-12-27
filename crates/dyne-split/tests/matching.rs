@@ -1,0 +1,196 @@
+//! The matcher (issue #561): the split depends on both the model's structure and the device map.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::matching::*;
+
+fn unit(field: usize) -> DemandUnit {
+    DemandUnit { field, compute: 10, memory: 16, rate_hz: Ratio::new(1000, 1), pin: None, group: None, sensor: None, pos: None }
+}
+
+fn field(name: &str) -> DemandField {
+    DemandField { name: name.to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".to_string()) }
+}
+
+fn edge(src: usize, dst: usize, kind: Kind, strength: (u128, u128)) -> DemandEdge {
+    DemandEdge { src, dst, kind, bytes: 4, strength: Ratio::new(strength.0, strength.1), base: None, factor: None, raw: false, span: 1 }
+}
+
+/// An `nx` by `ny` grid, unit `j * nx + i`; `sx`, `sy` are the strengths of the edges along x and y (`None`: no
+/// edges that way); `upwind`: only the edges from lower to higher x and y.
+fn grid(nx: usize, ny: usize, sx: Option<(u128, u128)>, sy: Option<(u128, u128)>, upwind: bool) -> Demand {
+    let mut d = Demand { units: vec![unit(0); nx * ny], edges: Vec::new(), fields: vec![field("u")] };
+    for j in 0..ny {
+        for i in 0..nx {
+            let k = j * nx + i;
+            if let Some(s) = sx {
+                if i + 1 < nx {
+                    d.edges.push(edge(k, k + 1, Kind::Flux, s));
+                    if !upwind {
+                        d.edges.push(edge(k + 1, k, Kind::Flux, s));
+                    }
+                }
+            }
+            if let Some(s) = sy {
+                if j + 1 < ny {
+                    d.edges.push(edge(k, k + nx, Kind::Flux, s));
+                    if !upwind {
+                        d.edges.push(edge(k + nx, k, Kind::Flux, s));
+                    }
+                }
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d
+}
+
+fn wired(n: usize) -> Supply {
+    Supply::uniform(n, 20_000_000, 1 << 20, 100_000_000, 1_000_000)
+}
+
+fn sizes(m: &Matching) -> Vec<usize> {
+    m.parts.iter().map(|p| p.units.iter().map(|r| r.1 - r.0 + 1).sum()).collect()
+}
+
+#[test]
+fn a_chain_on_two_equal_devices_is_halved_with_one_shared_flux() {
+    let d = grid(12, 1, Some((1, 4)), None, false);
+    let m = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(sizes(&m), [6, 6]);
+    assert_eq!(m.parts[0].units, [(0, 5)]);
+    assert_eq!(m.interfaces.len(), 1);
+    let i = &m.interfaces[0];
+    assert_eq!((i.a, i.b, i.kind, i.owner, i.variables), (0, 1, Kind::Flux, Some(0), 1));
+    assert_eq!((i.a_to_b.units.clone(), i.b_to_a.units.clone()), (vec![5], vec![6]));
+    assert_eq!((i.a_to_b.halo_width, i.a_to_b.period_steps, i.a_to_b.bytes), (1, 1, 4));
+    // 4 bytes each way at 1000 steps per second
+    assert_eq!(m.networks[0].load_bps.reduced(), Ratio::new(64_000, 1));
+}
+
+#[test]
+fn the_same_model_on_another_device_map_is_split_differently() {
+    let d = grid(12, 1, Some((1, 4)), None, false);
+    let equal = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    let mut s = wired(2);
+    s.devices[1].flops *= 3;
+    let uneven = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(sizes(&uneven), [3, 9]);
+    assert_ne!(equal.device, uneven.device);
+    assert_eq!(uneven.device_dependent, Some(true));
+    assert_eq!(equal.device_dependent, Some(false));
+}
+
+#[test]
+fn a_grid_on_four_equal_devices_gets_blocks_not_strips() {
+    let d = grid(8, 8, Some((1, 4)), Some((1, 4)), false);
+    let m = match_split(&d, &wired(4), &Settings::default()).unwrap();
+    assert_eq!(sizes(&m), [16, 16, 16, 16]);
+    // blocks: every part exchanges 4 values each way with two neighbours (strips would exchange 8)
+    assert_eq!(m.interfaces.len(), 4);
+    assert!(m.interfaces.iter().all(|i| i.a_to_b.bytes == 16 && i.b_to_a.bytes == 16), "{:?}", m.label);
+}
+
+#[test]
+fn equal_step_time_is_decided_by_the_weaker_edges() {
+    // strong along x, weak along y: both halvings cost the same time, the cut goes through the weak edges
+    let weak_y = grid(6, 6, Some((1, 4)), Some((1, 100)), false);
+    let m = match_split(&weak_y, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(m.parts[0].units, [(0, 17)], "rows 0..3 together: the cut crosses y edges");
+    let weak_x = grid(6, 6, Some((1, 100)), Some((1, 4)), false);
+    let m = match_split(&weak_x, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(m.parts[0].units.len(), 6, "columns 0..3 together: the cut crosses x edges");
+    assert!(m.alternatives.iter().any(|a| a.reason.contains("stronger")));
+}
+
+#[test]
+fn edges_one_way_give_an_interface_one_way_and_no_edges_give_none() {
+    // transport along x only, upwind: rows are independent, so the cut between rows exchanges nothing
+    let rows = grid(6, 4, Some((1, 2)), None, true);
+    let m = match_split(&rows, &wired(2), &Settings::default()).unwrap();
+    assert!(m.interfaces.is_empty());
+    assert_eq!(m.objective.bytes, 0);
+    // one row: the cut must cross the flow, and values go downstream only
+    let row = grid(12, 1, Some((1, 2)), None, true);
+    let m = match_split(&row, &wired(2), &Settings::default()).unwrap();
+    let i = &m.interfaces[0];
+    assert_eq!((i.a_to_b.units.clone(), i.b_to_a.units.is_empty()), (vec![5], true));
+}
+
+#[test]
+fn constraint_edges_and_groups_are_never_cut() {
+    let mut d = grid(8, 1, Some((1, 4)), None, false);
+    // units 3 and 4 are tied by a constraint, units 0 and 7 share a group
+    d.edges.iter_mut().filter(|e| (e.src, e.dst) == (3, 4) || (e.src, e.dst) == (4, 3)).for_each(|e| e.kind = Kind::Constraint);
+    d.units[0].group = Some(7);
+    d.units[7].group = Some(7);
+    let m = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(m.device[3], m.device[4]);
+    assert_eq!(m.device[0], m.device[7]);
+    // a group that fits no device stops with the structured error
+    let mut small = wired(2);
+    small.devices.iter_mut().for_each(|x| x.memory_bytes = 30);
+    let e = match_split(&d, &small, &Settings::default()).unwrap_err();
+    assert_eq!(e.code, "E_CONSTRAINT_TOO_LARGE");
+    assert_eq!(e.details[1], ("needed_bytes".to_string(), "32".to_string()));
+}
+
+/// Two pairs of devices, each pair on its own wired network, joined by a thin wireless network through devices 1
+/// and 2.
+fn two_groups() -> Supply {
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], pos: None };
+    let net = |id: &str, wireless: bool, bps: u64| SupplyNetwork {
+        id: id.to_string(),
+        wireless,
+        capacity_bps: bps,
+        latency_ns: if wireless { 5_000_000 } else { 1_000_000 },
+        energy_j_per_bit: Ratio::new(1, 1_000_000_000),
+    };
+    Supply::from_networks(
+        (0..4).map(dev).collect(),
+        vec![net("left", false, 100_000_000), net("right", false, 100_000_000), net("thin", true, 1_000_000)],
+        &[vec![0, 1], vec![2, 3], vec![1, 2]],
+    )
+}
+
+#[test]
+fn the_thin_network_carries_the_smallest_interface() {
+    // 16 by 4: cutting across x costs 4 values, across y 16
+    let d = grid(16, 4, Some((1, 4)), Some((1, 4)), false);
+    let s = two_groups();
+    assert_eq!(s.paths[0][3].as_ref().unwrap().devices, [0, 1, 2, 3]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    let thin = &m.networks[2];
+    // only one interface of 4 values each way passes the thin network
+    assert_eq!(thin.load_bps.reduced(), Ratio::new(4 * 4 * 2 * 8 * 1000, 1), "{} {:?}", m.label, m.interfaces);
+    for i in &m.interfaces {
+        assert_eq!(i.link.len(), i.networks.len() + 1);
+    }
+    // the same model on four devices of one wired network is split differently
+    let flat = match_split(&d, &wired(4), &Settings::default()).unwrap();
+    assert_eq!(m.device_dependent, Some(flat.device != m.device));
+}
+
+#[test]
+fn the_same_inputs_give_the_same_result_and_auto_may_leave_devices_out() {
+    let d = grid(10, 3, Some((1, 4)), Some((1, 4)), false);
+    let s = two_groups();
+    let a = match_split(&d, &s, &Settings::default()).unwrap();
+    let b = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(a, b);
+    // a slow network: one device alone is faster than paying 5 ms of latency
+    let auto = Settings { parts: Parts::Auto, ..Settings::default() };
+    let m = match_split(&d, &s, &auto).unwrap();
+    assert_eq!(m.parts.len(), 1);
+    assert_eq!(m.unused_devices.len(), 3);
+}
+
+#[test]
+fn a_field_that_reaches_everywhere_is_reported_when_split() {
+    let mut d = grid(8, 1, Some((1, 4)), None, false);
+    d.fields[0].reach = Reach::Global;
+    d.fields[0].iterative = true;
+    let m = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    assert_eq!(m.global_fields, [0]);
+    assert!(m.interfaces[0].iterative);
+}
