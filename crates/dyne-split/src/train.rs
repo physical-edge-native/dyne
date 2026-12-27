@@ -678,6 +678,166 @@ pub fn sgd_step_on_plan_with(
     Ok(step)
 }
 
+/// The constants of [`Optimizer::Momentum`] and [`Optimizer::Adam`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hyper {
+    /// Momentum's factor on the kept velocity.
+    pub momentum: f64,
+    /// Adam's decay of the mean of the gradients.
+    pub beta1: f64,
+    /// Adam's decay of the mean of the squared gradients.
+    pub beta2: f64,
+    /// Adam's term added to the root.
+    pub epsilon: f64,
+}
+
+impl Default for Hyper {
+    /// The usual values: 0.9; 0.9, 0.999, 1e-8.
+    fn default() -> Hyper {
+        Hyper { momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8 }
+    }
+}
+
+/// What an optimizer keeps between steps: values per weight and bias, in the shape of the network. A weight's
+/// state lives where the weight lives (with its row's device), so keeping it sends nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimizerState {
+    pub optimizer: Optimizer,
+    /// Steps taken so far.
+    pub steps: u64,
+    /// Momentum's velocity, or Adam's mean of the gradients; empty for stochastic gradient descent.
+    pub first: Option<Network>,
+    /// Adam's mean of the squared gradients.
+    pub second: Option<Network>,
+    /// Adam's `beta1^steps` and `beta2^steps`, by repeated multiplication in the network's number format.
+    pub powers: (f64, f64),
+}
+
+impl OptimizerState {
+    /// The state before the first step: zeros.
+    pub fn new(optimizer: Optimizer, net: &Network) -> OptimizerState {
+        let zeros = || Some(net.zeros_like());
+        let (first, second) = match optimizer {
+            Optimizer::Sgd => (None, None),
+            Optimizer::Momentum => (zeros(), None),
+            Optimizer::Adam => (zeros(), zeros()),
+        };
+        OptimizerState { optimizer, steps: 0, first, second, powers: (1.0, 1.0) }
+    }
+}
+
+fn same_shape(a: &Network, b: &Network) -> bool {
+    a.layers.len() == b.layers.len() && a.layers.iter().zip(&b.layers).all(|(x, y)| x.n_in == y.n_in && x.n_out == y.n_out)
+}
+
+/// The optimizer's update of every weight and bias from its gradient: the network after the step and the state
+/// after it. Every value is updated by itself, from its own gradient and its own state, with single operations
+/// of the network's number format in this order (`g` the gradient, `r` the rate):
+///
+/// - stochastic gradient descent: `w = w - r * g`;
+/// - momentum: `v = momentum * v + g`, then `w = w - r * v`;
+/// - Adam: `m = beta1 * m + (1 - beta1) * g`; `s = beta2 * s + ((1 - beta2) * g) * g`; with `p1 = p1 * beta1` and
+///   `p2 = p2 * beta2` once per step, `w = w - (r * (m / (1 - p1))) / (sqrt(s / (1 - p2)) + epsilon)`.
+///
+/// The update reads nothing of another weight, so on a split network each device applies it to its own rows and
+/// the result has the bits of one device whenever the gradients have them.
+pub fn apply_update(net: &Network, gradients: &Network, rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Network, OptimizerState)> {
+    let kept = |s: &Option<Network>| s.as_ref().is_some_and(|k| same_shape(k, net));
+    let fits = match state.optimizer {
+        Optimizer::Sgd => true,
+        Optimizer::Momentum => kept(&state.first),
+        Optimizer::Adam => kept(&state.first) && kept(&state.second),
+    };
+    if !same_shape(gradients, net) || !fits {
+        return Err(SplitError::bad_input("optimizer state", "the gradients and the optimizer's state must have the shape of the network"));
+    }
+    for (name, v, open_low) in [("momentum", hyper.momentum, false), ("beta1", hyper.beta1, false), ("beta2", hyper.beta2, false), ("epsilon", hyper.epsilon, true)] {
+        if !v.is_finite() || v < 0.0 || (!open_low && v >= 1.0) || (open_low && v == 0.0) {
+            return Err(SplitError::bad_input(name, "momentum, beta1 and beta2 are in [0, 1), epsilon is above 0"));
+        }
+    }
+    if !rate.is_finite() {
+        return Err(SplitError::bad_input("rate", "the learning rate must be a finite number"));
+    }
+    let n = net.arithmetic.format;
+    let r = n.round(rate);
+    let mut next = state.clone();
+    next.steps += 1;
+    let mut out = net.clone();
+    match state.optimizer {
+        Optimizer::Sgd => out = update(net, gradients, rate),
+        Optimizer::Momentum => {
+            let mu = n.round(hyper.momentum);
+            let velocity = next.first.as_mut().expect("checked above");
+            let mut each = |w: &mut f64, g: f64, v: &mut f64| {
+                *v = n.add(n.mul(mu, *v), g);
+                *w = n.sub(*w, n.mul(r, *v));
+            };
+            for ((ly, g), v) in out.layers.iter_mut().zip(&gradients.layers).zip(velocity.layers.iter_mut()) {
+                for k in 0..ly.w.len() {
+                    each(&mut ly.w[k], g.w[k], &mut v.w[k]);
+                }
+                for k in 0..ly.bias.len() {
+                    each(&mut ly.bias[k], g.bias[k], &mut v.bias[k]);
+                }
+            }
+        }
+        Optimizer::Adam => {
+            let (b1, b2, eps) = (n.round(hyper.beta1), n.round(hyper.beta2), n.round(hyper.epsilon));
+            let (c1, c2) = (n.sub(1.0, b1), n.sub(1.0, b2));
+            next.powers = (n.mul(state.powers.0, b1), n.mul(state.powers.1, b2));
+            let (d1, d2) = (n.sub(1.0, next.powers.0), n.sub(1.0, next.powers.1));
+            let (mean, square) = (next.first.as_mut().expect("checked above"), next.second.as_mut().expect("checked above"));
+            let each = |w: &mut f64, g: f64, m: &mut f64, s: &mut f64| {
+                *m = n.add(n.mul(b1, *m), n.mul(c1, g));
+                *s = n.add(n.mul(b2, *s), n.mul(n.mul(c2, g), g));
+                let step = n.div(n.mul(r, n.div(*m, d1)), n.add(n.sqrt(n.div(*s, d2)), eps));
+                *w = n.sub(*w, step);
+            };
+            for (((ly, g), m), s) in out.layers.iter_mut().zip(&gradients.layers).zip(mean.layers.iter_mut()).zip(square.layers.iter_mut()) {
+                for k in 0..ly.w.len() {
+                    each(&mut ly.w[k], g.w[k], &mut m.w[k], &mut s.w[k]);
+                }
+                for k in 0..ly.bias.len() {
+                    each(&mut ly.bias[k], g.bias[k], &mut m.bias[k], &mut s.bias[k]);
+                }
+            }
+        }
+    }
+    Ok((out, next))
+}
+
+/// One training step on one device with the optimizer of `state`: the gradients of [`sgd_step`], then
+/// [`apply_update`]. Returns the step and the optimizer's state after it.
+pub fn train_step(net: &Network, inputs: &[Vec<f64>], targets: &[Vec<f64>], rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Step, OptimizerState)> {
+    let mut step = sgd_step(net, inputs, targets, rate)?;
+    let (updated, next) = apply_update(net, &step.gradients, rate, hyper, state)?;
+    step.updated = updated;
+    Ok((step, next))
+}
+
+/// [`train_step`] with the units spread over devices ([`sgd_step_split_with`] for the gradients and what the
+/// devices send; the update is applied by each device to its own rows and sends nothing). With
+/// [`TrainGuarantee::BitExact`] the updated weights and the state have the bits of [`train_step`] for every
+/// assignment and every optimizer.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_split(
+    net: &Network,
+    device_of_unit: &[usize],
+    inputs: &[Vec<f64>],
+    targets: &[Vec<f64>],
+    rate: f64,
+    hyper: &Hyper,
+    state: &OptimizerState,
+    guarantee: TrainGuarantee,
+) -> SplitResult<(SplitStep, OptimizerState)> {
+    let mut split = sgd_step_split_with(net, device_of_unit, inputs, targets, rate, guarantee)?;
+    let (updated, next) = apply_update(net, &split.step.gradients, rate, hyper, state)?;
+    split.step.updated = updated;
+    Ok((split, next))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,5 +1033,82 @@ mod tests {
         let step = sgd_step(&net, &[x.to_vec()], &[vec![target]], 0.0).unwrap();
         // loss = (y - target)^2 / 1 = 1 exactly only if the forward value has the model's bits
         assert_eq!(step.loss.to_bits(), ((y[0] - target) * (y[0] - target)).to_bits());
+    }
+    /// Every weight and bias of a network, as bits.
+    fn bits(net: &Network) -> Vec<u64> {
+        net.layers.iter().flat_map(|l| l.w.iter().chain(&l.bias)).map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn momentum_and_adam_steps_are_the_same_bits_on_every_split() {
+        for format in [Format::F64, Format::F32] {
+            let mut net0 = network(&[5, 7, 6, 3], &[ACT_TANH, ACT_RELU, ACT_NONE], 11);
+            net0.arithmetic = Arithmetic::of(format);
+            let inputs: Vec<Vec<f64>> = (0..4).map(|s| numbers(100 + s, 5)).collect();
+            let targets: Vec<Vec<f64>> = (0..4).map(|s| numbers(200 + s, 3)).collect();
+            let units = net0.units();
+            let assignments: Vec<Vec<usize>> = vec![(0..units).map(|u| u % 3).collect(), (0..units).map(|u| (u * 7 + 1) % 4).collect(), (0..units).map(|u| usize::from(u >= units / 2)).collect()];
+            for optimizer in [Optimizer::Sgd, Optimizer::Momentum, Optimizer::Adam] {
+                let hyper = Hyper::default();
+                // five steps on one device
+                let (mut net, mut state) = (net0.clone(), OptimizerState::new(optimizer, &net0));
+                let mut losses = Vec::new();
+                for _ in 0..5 {
+                    let (step, next) = train_step(&net, &inputs, &targets, 0.01, &hyper, &state).unwrap();
+                    losses.push(step.loss);
+                    (net, state) = (step.updated, next);
+                }
+                assert_eq!(state.steps, 5);
+                assert!(losses[4] < losses[0], "{optimizer:?} {losses:?}");
+                // the same five steps on every split: the same weights and the same state, bit for bit
+                for assignment in &assignments {
+                    let (mut split_net, mut split_state) = (net0.clone(), OptimizerState::new(optimizer, &net0));
+                    for _ in 0..5 {
+                        let (step, next) = train_step_split(&split_net, assignment, &inputs, &targets, 0.01, &hyper, &split_state, TrainGuarantee::BitExact).unwrap();
+                        (split_net, split_state) = (step.step.updated, next);
+                    }
+                    assert_eq!(bits(&split_net), bits(&net), "{optimizer:?}");
+                    for (a, b) in [(&split_state.first, &state.first), (&split_state.second, &state.second)] {
+                        assert_eq!(a.as_ref().map(bits), b.as_ref().map(bits));
+                    }
+                    assert_eq!((split_state.powers.0.to_bits(), split_state.powers.1.to_bits()), (state.powers.0.to_bits(), state.powers.1.to_bits()));
+                }
+                // every value stays a value of the format
+                assert!(bits(&net).iter().all(|&b| format.round(f64::from_bits(b)).to_bits() == b));
+            }
+        }
+    }
+
+    #[test]
+    fn the_optimizers_do_what_their_formulas_say() {
+        // one weight, one sample, no activation: y = w x, loss = (y - t)^2, gradient 2 (w x - t) x
+        let mut net = network(&[1, 1], &[ACT_NONE], 3);
+        net.layers[0].w[0] = 0.5;
+        net.layers[0].bias[0] = 0.0;
+        let (x, t, rate) = (2.0, 3.0, 0.125);
+        let g = 2.0 * (0.5 * x - t) * x; // -8
+        let hyper = Hyper::default();
+        // stochastic gradient descent through this entry is sgd_step
+        let (s, _) = train_step(&net, &[vec![x]], &[vec![t]], rate, &hyper, &OptimizerState::new(Optimizer::Sgd, &net)).unwrap();
+        assert_eq!(bits(&s.updated), bits(&sgd_step(&net, &[vec![x]], &[vec![t]], rate).unwrap().updated));
+        assert_eq!(s.gradients.layers[0].w[0], g);
+        // momentum: the first step is the plain step, the second carries 0.9 of the first velocity
+        let (m1, st1) = train_step(&net, &[vec![x]], &[vec![t]], rate, &hyper, &OptimizerState::new(Optimizer::Momentum, &net)).unwrap();
+        assert_eq!(m1.updated.layers[0].w[0], 0.5 - rate * g);
+        let (m2, st2) = train_step(&m1.updated, &[vec![x]], &[vec![t]], rate, &hyper, &st1).unwrap();
+        let v2 = 0.9 * g + m2.gradients.layers[0].w[0];
+        assert_eq!(st2.first.as_ref().unwrap().layers[0].w[0], v2);
+        assert_eq!(m2.updated.layers[0].w[0], m1.updated.layers[0].w[0] - rate * v2);
+        // Adam: the first step moves every value by about the rate, against the gradient's sign
+        let (a1, sa) = train_step(&net, &[vec![x]], &[vec![t]], rate, &hyper, &OptimizerState::new(Optimizer::Adam, &net)).unwrap();
+        let moved = a1.updated.layers[0].w[0] - 0.5;
+        assert!((moved - rate).abs() < 1e-7, "{moved}");
+        assert_eq!(sa.powers, (0.9, 0.999));
+        // a state of another shape, or constants out of range, stop
+        let other = network(&[2, 1], &[ACT_NONE], 3);
+        let bad = apply_update(&net, &s.gradients, rate, &hyper, &OptimizerState::new(Optimizer::Adam, &other)).unwrap_err();
+        assert_eq!(bad.code, ErrorCode::BadInput);
+        let wild = Hyper { beta1: 1.0, ..hyper };
+        assert_eq!(apply_update(&net, &s.gradients, rate, &wild, &OptimizerState::new(Optimizer::Adam, &net)).unwrap_err().code, ErrorCode::BadInput);
     }
 }
