@@ -164,13 +164,18 @@ impl Rational {
         Rational::new(a.checked_sub(b)?, den)
     }
 
-    /// The square root rounded **down** to a multiple of `2^-frac_bits` (a deterministic, integer computation; the
-    /// error is below `2^-frac_bits`). `None` if the scaled value does not fit. Used for the time scale of a mass on
+    /// The square root: exact when numerator and denominator are both squares, else rounded **down** to a multiple
+    /// of `2^-frac_bits` (a deterministic, integer computation; the error is below `2^-frac_bits`). `None` if the scaled value does not fit. Used for the time scale of a mass on
     /// a spring, `sqrt(m / k)`, which is not rational in general.
     pub fn sqrt_floor(self, frac_bits: u32) -> Option<Rational> {
         // floor(sqrt(num / den) * 2^f) = floor(sqrt(floor(num * 4^f / den)))
         if frac_bits > 60 {
             return None;
+        }
+        // exact when both parts are squares
+        let (rn, rd) = (isqrt(self.num), isqrt(self.den));
+        if rn * rn == self.num && rd * rd == self.den {
+            return Rational::new(rn, rd);
         }
         let scaled = self.num.checked_mul(1u128 << (2 * frac_bits))? / self.den;
         Rational::new(isqrt(scaled), 1u128 << frac_bits)
