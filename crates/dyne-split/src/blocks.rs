@@ -464,3 +464,18 @@ mod tests {
         assert_eq!(Block::new(0, 3, 3, 4, Kind::Info, 8, Timescale::Inf, Format::F64, &|_, _| f64::NAN).unwrap_err().code, ErrorCode::BadInput);
     }
 }
+
+/// The graph with every block written out as single couplings, `weight(block, row, column)` being the weight
+/// from the block's sending unit `column` to its receiving unit `row` (checked against the block's SHA-256).
+/// A graph without blocks comes back as it is. The result has another hash than the graph with blocks: it is
+/// for the matcher and the run, not for the record.
+pub fn expand(graph: &crate::coupling::CouplingGraph, weight: &dyn Fn(usize, u64, u64) -> f64) -> SplitResult<crate::coupling::CouplingGraph> {
+    if graph.blocks().is_empty() {
+        return Ok(graph.clone());
+    }
+    let mut couplings = graph.couplings().to_vec();
+    for (k, block) in graph.blocks().iter().enumerate() {
+        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
+    }
+    Ok(crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?)
+}
