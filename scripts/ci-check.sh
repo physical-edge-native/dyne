@@ -1925,7 +1925,7 @@ echo "== [92] supported ONNX operators against the ONNX project's node test data
 cargo build -q --release -p dyne-split --bin dyne-onnx-run
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
   NC="target/ci-561-node"; rm -rf "$NC"; mkdir -p "$NC"
-  if NC_GOT=$("$PY" scripts/onnx_node_check.py --out "$NC" --run-bin "target/release/dyne-onnx-run${EXE}" 2>&1); then
+  if NC_GOT=$("$PY" scripts/onnx_node_check.py --out "$NC" ${REQUIRE_ONNX:+--require-ort} --run-bin "target/release/dyne-onnx-run${EXE}" 2>&1); then
     echo "onnx-node-cases  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
   else
     printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1

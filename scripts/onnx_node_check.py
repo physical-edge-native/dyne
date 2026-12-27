@@ -15,6 +15,14 @@ The exit status is 0 if no case fails and every case in REQUIRED passes. --list 
 The tolerance: |got - expected| <= 1e-7 + 1e-5 * |expected|. The absolute part matters only next to zero, where
 the expected value itself is a 32-bit rounding of a tiny number.
 
+With the onnxruntime package installed it also compares dyne-onnx-run with ONNX Runtime: two dense networks
+(Gemm and Tanh, 32-bit and 64-bit weights, from scripts/onnx_check.py's helper) on a batch of 100 random inputs
+each, with |got - expected| <= 1e-5 * (1 + |expected|). The absolute part is larger here on purpose: ONNX Runtime
+computes a 32-bit network in 32-bit arithmetic, so each of its outputs carries an error of about 1e-7 of the
+largest intermediate value (about 1 in these networks), whatever the size of the output itself; an output near
+zero then differs by more than 1e-5 of its own size from the exactly rounded result (measured: 1.1e-4 at an output
+of 1e-3). scripts/onnx_check.py uses the same kind of measure, max|difference| / max(1, max|expected|). Without onnxruntime that part is reported as skipped (--require-ort makes it fail).
+
 Needs numpy and onnx. Written by an AI assistant (Claude Code), 2026-12-27.
 """
 import argparse
@@ -49,6 +57,7 @@ def main():
     ap.add_argument('--run-bin', default=os.path.join(os.path.dirname(HERE), 'target', 'release',
                                                       'dyne-onnx-run' + ('.exe' if os.name == 'nt' else '')))
     ap.add_argument('--list', action='store_true')
+    ap.add_argument('--require-ort', action='store_true')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     with warnings.catch_warnings():
@@ -109,7 +118,42 @@ def main():
     print(f'onnx {onnx.__version__}: {len(results)} node cases of supported operators: {len(passed)} pass, '
           f'{len(refused)} refused with a stated reason, {len(failed)} fail; '
           f'{len(REQUIRED) - len(missing)} of {len(REQUIRED)} required cases pass')
-    sys.exit(0 if not failed and not missing else 1)
+    ort_ok = compare_with_onnxruntime(a, np, onnx, numpy_helper)
+    sys.exit(0 if not failed and not missing and ort_ok else 1)
+
+
+def compare_with_onnxruntime(a, np, onnx, numpy_helper):
+    """dyne-onnx-run against ONNX Runtime on two dense networks, 100 inputs each. True if both are within the
+    tolerance, or if onnxruntime is missing and not required."""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        print('onnxruntime comparison: ' + ('FAIL (onnxruntime is not installed)' if a.require_ort else 'skipped (onnxruntime is not installed)'))
+        return not a.require_ort
+    from onnx import TensorProto
+
+    import onnx_check
+
+    ok = True
+    for label, np_dtype, tp_dtype in (('f32', np.float32, TensorProto.FLOAT), ('f64', np.float64, TensorProto.DOUBLE)):
+        rng = np.random.default_rng(561)
+        model = onnx_check.model_gemm_tanh(rng, [8, 16, 16, 3], np_dtype, tp_dtype)
+        x = rng.normal(0, 1, (100, 8)).astype(np_dtype)
+        d = os.path.join(a.out, 'ort_' + label)
+        os.makedirs(d, exist_ok=True)
+        model_path = os.path.join(d, 'model.onnx')
+        onnx.save(model, model_path)
+        y = ort.InferenceSession(model_path, providers=['CPUExecutionProvider']).run(None, {'x': x})[0]
+        for name, arr in (('input', x), ('expect', y)):
+            with open(os.path.join(d, name + '.pb'), 'wb') as f:
+                f.write(numpy_helper.from_array(arr).SerializeToString())
+        r = subprocess.run([a.run_bin, model_path, '--input', os.path.join(d, 'input.pb'),
+                            '--expect', os.path.join(d, 'expect.pb'), '--rtol', '1e-5', '--atol', '1e-5'],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        text = (r.stdout + r.stderr).decode('utf-8', 'replace').strip()
+        print(f"onnxruntime {ort.__version__} comparison, {label}, 100 inputs: {'PASS' if r.returncode == 0 else 'FAIL'} ({text})")
+        ok &= r.returncode == 0
+    return ok
 
 
 if __name__ == '__main__':
