@@ -168,6 +168,11 @@ pub struct SupplyDevice {
     pub cloud: bool,
     /// The kinds of sensors it can read.
     pub sensors: Vec<String>,
+    /// Its kind and its number format, for the plan's `parts[].target`.
+    pub class: crate::device_map::DeviceClass,
+    pub numeric: crate::device_map::Numeric,
+    /// The zone it is in (a room's name), if stated.
+    pub zone: Option<String>,
     /// Its position in metres, if known.
     pub pos: Option<[f64; 3]>,
     /// `false`: observed as not answering; it gets no part.
@@ -207,7 +212,7 @@ impl Supply {
     /// The device map `--nodes N` stands for: `n` identical devices on one wired network.
     pub fn uniform(n: usize, flops: u64, memory_bytes: u64, capacity_bps: u64, latency_ns: u64) -> Supply {
         let devices = (0..n)
-            .map(|i| SupplyDevice { id: format!("node{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), pos: None, alive: true })
+            .map(|i| SupplyDevice { id: format!("node{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), class: crate::device_map::DeviceClass::Cpu, numeric: crate::device_map::Numeric::F64, zone: None, pos: None, alive: true })
             .collect();
         let networks = vec![SupplyNetwork {
             id: "lan".to_string(),
@@ -316,6 +321,9 @@ pub struct Settings {
     /// Realtime mode: the deadline of one step of every device, in seconds; `None`: one over the fastest update
     /// rate of the units on the device (REQ-SP-5).
     pub deadline_s: Option<Ratio>,
+    /// How the devices of a network share its bandwidth (REQ-MAP-7): per pair on a wired network and shared on
+    /// a wireless one by default. The partition entries build the device graph with it.
+    pub sharing: crate::device_graph::Sharing,
     /// The share of a device's memory a part may use, as `(numerator, denominator)`; 9/10 by default (REQ-SP-5).
     pub memory_share: (u64, u64),
     /// The most assignments, or choices of run ends per order, that are tried one by one.
@@ -332,7 +340,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
+        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, sharing: crate::device_graph::Sharing { wired: crate::device_graph::Share::PerPair, wireless: crate::device_graph::Share::Shared }, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
     }
 }
 
@@ -368,7 +376,8 @@ fn fraction(key: &str, value: &str) -> Result<(u64, u64), SplitError> {
 impl Settings {
     /// Sets one setting from text, as a command line or a configuration file gives it: `parts` (`all` or `auto`),
     /// `mode` (`exact` or `realtime`), `balance_tolerance`, `memory_share` and `deadline_s` (a number such as
-    /// `0.10` or `1/10`, kept exactly; `deadline_s` also `none`), `latency_factor` (a whole number). An unknown
+    /// `0.10` or `1/10`, kept exactly; `deadline_s` also `none`), `latency_factor` (a whole number), `sharing`
+    /// (`wired=pair|shared,wireless=pair|shared`). An unknown
     /// key or a value that cannot be read is `E_BAD_INPUT`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), SplitError> {
         match key {
@@ -397,6 +406,7 @@ impl Settings {
                     Some(ratio(n as u128, d as u128))
                 }
             }
+            "sharing" => self.sharing = crate::device_graph::Sharing::parse(value)?,
             "latency_factor" => self.latency_factor = value.trim().parse().map_err(|_| bad_input("settings.latency_factor", format!("\"{value}\" is not a whole number")))?,
             "balance_tolerance" => self.balance_tolerance = fraction(key, value)?,
             "memory_share" => self.memory_share = fraction(key, value)?,
@@ -412,6 +422,9 @@ impl Settings {
         let mut realtime = String::new();
         if self.mode == Mode::Realtime || self.deadline_s.is_some() || self.latency_factor != 10 {
             realtime = format!(",\"deadline_s\":{},\"latency_factor\":{}", self.deadline_s.map_or("null".to_string(), |d| format!("\"{}\"", d.text())), self.latency_factor);
+        }
+        if self.sharing != crate::device_graph::Sharing::default() {
+            realtime.push_str(&format!(",\"sharing\":\"{}\"", self.sharing.canonical()));
         }
         format!(
             "{{\"balance_tolerance\":\"{}/{}\",\"exhaustive_limit\":{},\"memory_share\":\"{}/{}\",\"mode\":\"{}\",\"parts\":\"{}\",\"refine_limit\":{}{}}}",
@@ -2642,6 +2655,9 @@ impl Supply {
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
                 sensors: d.sensors.clone(),
+                class: d.class,
+                numeric: d.numeric,
+                zone: d.zone.clone(),
                 pos: None,
                 alive: d.alive,
             })
