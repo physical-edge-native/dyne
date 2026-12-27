@@ -42,7 +42,7 @@ pub struct ClassDefaults {
 /// |---|---|---|---|---|
 /// | `gpu` | 1e12 | 8 GiB | true | `f32` |
 /// | `cpu` | 1e10 | 4 GiB | true | `f64` |
-/// | `mcu` | 2e7 | 256 KiB | false | `q15.16` |
+/// | `mcu` | 2e7 | 256 KiB | false | `f64` |
 pub fn class_defaults(class: DeviceClass) -> ClassDefaults {
     match class {
         DeviceClass::Gpu => ClassDefaults {
@@ -56,7 +56,7 @@ pub fn class_defaults(class: DeviceClass) -> ClassDefaults {
             flops: Rational::from_int(20_000_000),
             memory_bytes: 256 << 10,
             fpu: false,
-            numeric: Numeric::Fixed { int_bits: 15, frac_bits: 16 },
+            numeric: Numeric::F64,
         },
     }
 }

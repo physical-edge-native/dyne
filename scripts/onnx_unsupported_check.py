@@ -7,6 +7,9 @@ Builds three ONNX files with the onnx package and runs scripts/onnx_import.py on
   2. a network with three unsupported operators, one of them used twice and one in a node without a name:
      exit status 1, exactly one line on standard error, which is JSON with the code E_UNSUPPORTED_OP and lists
      every unsupported operator with its count and its first node, and no output file (not even a temporary one);
+     also: a version of the operator set outside the supported range (E_UNSUPPORTED_OPSET), half-precision
+     weights (E_UNSUPPORTED_DTYPE) and an input whose width is not fixed (E_DYNAMIC_SHAPE) stop the same way,
+     while an open batch dimension converts;
   3. the same nodes in another order: the same operators and counts.
 It also checks that the importer's own list of operators equals the list of dyne-onnx-ops (Rust), which is the
 one that decides. Prints PASS or FAIL lines; the exit status is 0 only if all pass.
@@ -26,7 +29,7 @@ sys.path.insert(0, HERE)
 def main():
     import numpy as np
     import onnx
-    from onnx import TensorProto, helper
+    from onnx import TensorProto, helper, numpy_helper
 
     import onnx_check
     import onnx_import
@@ -112,6 +115,34 @@ def main():
            r3.returncode == 1 and list(err3) == ['code', 'message', 'details'] and err3.get('code') == 'E_BAD_INPUT'
            and sorted(err3.get('details', {})) == ['location', 'reason'] and not os.path.exists(out3),
            f'exit {r3.returncode}, {len(lines3)} lines')
+
+    # what a model declares: the operator set's version, half-precision weights, a shape that is not fixed
+    def declared(opset=17, np_dtype=np.float32, tp=TensorProto.FLOAT, shape=('N', 4)):
+        rng = np.random.default_rng(1)
+        w = numpy_helper.from_array(rng.normal(0, 1, (2, 4)).astype(np_dtype), 'w')
+        node = helper.make_node('Gemm', ['x', 'w'], ['y'], transB=1)
+        g = helper.make_graph([node], 'g', [helper.make_tensor_value_info('x', tp, list(shape))],
+                              [helper.make_tensor_value_info('y', tp, [shape[0], 2])], [w])
+        return helper.make_model(g, opset_imports=[helper.make_opsetid('', opset)], ir_version=8)
+
+    def stops_with(name, model, code, keys):
+        r, out = run_import(model, name)
+        lines = r.stderr.decode('utf-8').splitlines()
+        try:
+            err = json.loads(lines[0]) if len(lines) == 1 else {}
+        except ValueError:
+            err = {}
+        report(f'{name}: exit status 1, one JSON line with code {code} and details {keys}, no file',
+               r.returncode == 1 and err.get('code') == code and sorted(err.get('details', {})) == keys
+               and not os.path.exists(out), f'exit {r.returncode}, code {err.get("code")}, details {err.get("details")}')
+
+    r, out = run_import(declared(), 'declared-open-batch')
+    report('an open batch dimension converts', r.returncode == 0 and os.path.exists(out), f'exit {r.returncode}')
+    stops_with('opset-too-old', declared(opset=6), 'E_UNSUPPORTED_OPSET', ['supported', 'version'])
+    stops_with('opset-too-new', declared(opset=99), 'E_UNSUPPORTED_OPSET', ['supported', 'version'])
+    stops_with('half-precision', declared(np_dtype=np.float16, tp=TensorProto.FLOAT16), 'E_UNSUPPORTED_DTYPE',
+               ['dtype', 'location'])
+    stops_with('open-width', declared(shape=(1, 'W')), 'E_DYNAMIC_SHAPE', ['input'])
 
     # the two lists of supported operators
     exe = a.ops_bin or os.path.join(os.path.dirname(HERE), 'target', 'release',

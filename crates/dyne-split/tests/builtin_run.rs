@@ -26,7 +26,7 @@ fn devices(n: usize) -> String {
 
 fn split(kind: &str, inst: &ProblemInstance, n: usize) -> Partitioned {
     let map = DeviceMapInput::from_yaml(&devices(n)).unwrap();
-    partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()))
+    partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions { flux_form: true, ..PlanOptions::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()))
 }
 
 /// A ramp with a step in it: no symmetry that could hide a wrong neighbour.

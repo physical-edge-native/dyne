@@ -161,6 +161,24 @@ pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f
     dense_network_with(widths, weight, &DenseOptions::new(rate_hz))
 }
 
+/// [`dense_network`] with the bytes a device needs to keep one weight or bias given (8 for 64-bit weights, 4 for
+/// a model whose weights are 32-bit values, [`crate::dense::Network::bytes_per_weight`]): the same as
+/// [`dense_network_with`] with `weight_bytes` set. An activation that is exchanged stays 8 bytes, since the runs
+/// compute and send 64-bit values.
+pub fn dense_network_sized(
+    widths: &[usize],
+    weight: &dyn Fn(usize, usize, usize) -> f64,
+    rate_hz: Rational,
+    bytes_per_weight: u64,
+) -> Result<CouplingGraph, GraphError> {
+    if bytes_per_weight == 0 {
+        return Err(GraphError::new("bytes_per_weight", "a weight needs at least one byte"));
+    }
+    let mut options = DenseOptions::new(rate_hz);
+    options.weight_bytes = bytes_per_weight;
+    dense_network_with(widths, weight, &options)
+}
+
 /// [`dense_network`] with its settings.
 ///
 /// Units are numbered as [`crate::build::mlp`] numbers its vertices: the inputs, then each layer's rows. Layer `l`

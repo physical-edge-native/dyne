@@ -36,7 +36,7 @@ fn unit(field: usize, rate: u128) -> DemandUnit {
 }
 
 fn field(name: &str) -> DemandField {
-    DemandField { name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None }
+    DemandField { name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false }
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
@@ -94,7 +94,7 @@ fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, us
     // from the owner), so there the values the plan's halo and direction select are what is compared
     let mut expected = plan.expected_exchange(&table, steps);
     for (e, f) in expected.iter_mut().zip(&table.flows) {
-        if plan.interfaces[f.interface].kind == Kind::Flux {
+        if plan.interfaces[f.interface].exchange.form == Form::Flux {
             e.3 = table.flow_bytes(&problem, f);
         }
     }
@@ -172,6 +172,19 @@ fn a_plan_that_contradicts_the_graph_is_refused_and_the_runtime_sends_nothing_th
     let e = bad.verify(&d).unwrap_err();
     assert_eq!(e.code.as_str(), "E_PLAN_INVALID");
     assert!(e.message.contains("halo") || e.to_json().contains("halo_width"), "{}", e.to_json());
+    assert!(e.details.to_json().contains("REQ-EXC-1") && e.details.to_json().contains("interfaces[0]"), "{}", e.to_json());
+    // units of one group in two parts
+    let mut grouped = chain(32, false, false);
+    grouped.units[15].group = Some(9);
+    grouped.units[16].group = Some(9);
+    let kept = make(&grouped, &s);
+    kept.verify(&grouped).unwrap();
+    let mut cut = kept.clone();
+    cut.parts[0].units = vec![(0, 15)];
+    cut.parts[1].units = vec![(16, 31)];
+    let e2 = cut.verify(&grouped).unwrap_err();
+    assert_eq!(e2.code.as_str(), "E_PLAN_INVALID");
+    assert!(e2.details.to_json().contains("REQ-SP-1"), "{}", e2.to_json());
     // one way although edges go both ways
     let mut bad = good.clone();
     bad.interfaces[0].exchange.direction = Flow::AToB;

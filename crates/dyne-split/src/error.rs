@@ -248,6 +248,9 @@ pub enum WarningCode {
     Degraded,
     /// The latency margin is small.
     LatencyMargin,
+    /// No split keeps every device's compute within the balance margin of its share by speed; the split with
+    /// the smallest largest deviation was taken.
+    Imbalance,
 }
 
 impl WarningCode {
@@ -257,6 +260,7 @@ impl WarningCode {
             WarningCode::StrongCut => "W_STRONG_CUT",
             WarningCode::Degraded => "W_DEGRADED",
             WarningCode::LatencyMargin => "W_LATENCY_MARGIN",
+            WarningCode::Imbalance => "W_IMBALANCE",
         }
     }
 }
