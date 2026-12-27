@@ -42,11 +42,13 @@ pub mod board;
 pub mod boards_sim;
 pub mod build;
 pub mod central;
+pub mod coupling;
 pub mod exec;
 pub mod instructions;
 pub mod measures;
 pub mod partition;
 pub mod placement;
+pub mod rational;
 pub mod solver_choice;
 pub mod structure;
 #[cfg(feature = "std")]
