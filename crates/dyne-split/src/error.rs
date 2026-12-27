@@ -230,6 +230,8 @@ codes! {
     PlanInvalid = "E_PLAN_INVALID",
     /// The communication power exceeds the budget.
     InfeasiblePower = "E_INFEASIBLE_POWER",
+    /// A converted model did not reach the threshold of its measure within the training steps allowed.
+    TaskMetric = "E_TASK_METRIC",
 }
 
 impl fmt::Display for ErrorCode {
@@ -823,7 +825,7 @@ mod tests {
 
     #[test]
     fn every_code_has_its_text_and_parses_back() {
-        assert_eq!(ErrorCode::ALL.len(), 24);
+        assert_eq!(ErrorCode::ALL.len(), 25);
         for &code in ErrorCode::ALL {
             assert!(code.as_str().starts_with("E_"));
             assert_eq!(ErrorCode::parse(code.as_str()), Some(code));
