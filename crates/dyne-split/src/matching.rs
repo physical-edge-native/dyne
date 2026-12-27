@@ -54,6 +54,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub use crate::coupling::{Kind, Reach};
+use crate::coupling::Timescale;
 use crate::error::SplitError;
 /// The crate's exact rational number, under the name this module uses for it.
 pub use crate::rational::Rational as Ratio;
@@ -124,6 +125,8 @@ pub struct DemandEdge {
     pub factor: Option<Ratio>,
     /// Raw sensor data: never cut.
     pub raw: bool,
+    /// How fast the coupling acts, in seconds (REQ-SP-2); used in realtime mode only.
+    pub timescale_s: Timescale,
     /// How many units away `src` is from `dst` in the equation's stencil (1 for a direct neighbour, 2 for the second
     /// neighbour of a wide stencil). Decides the halo width.
     pub span: u32,
@@ -289,10 +292,30 @@ pub enum Parts {
     Auto,
 }
 
+/// How the split will run (chapter 10 of the instructions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Every device advances in step; the result equals one device bit for bit. The split with the shortest
+    /// step is taken.
+    #[default]
+    Exact,
+    /// Every device advances by its own deadline and uses the newest values that arrived. A cut edge must be
+    /// slow against the network's latency, a part must finish within its deadline, the traffic must fit the
+    /// networks; among such splits the one with the smallest estimated error of cutting is taken.
+    Realtime,
+}
+
 /// The matcher's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub parts: Parts,
+    pub mode: Mode,
+    /// Realtime mode: a cut edge needs `timescale_s >= latency_factor * the latency between the two devices`
+    /// (REQ-SP-2); 10 by default.
+    pub latency_factor: u64,
+    /// Realtime mode: the deadline of one step of every device, in seconds; `None`: one over the fastest update
+    /// rate of the units on the device (REQ-SP-5).
+    pub deadline_s: Option<Ratio>,
     /// The share of a device's memory a part may use, as `(numerator, denominator)`; 9/10 by default (REQ-SP-5).
     pub memory_share: (u64, u64),
     /// The most assignments, or choices of run ends per order, that are tried one by one.
@@ -309,7 +332,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
+        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
     }
 }
 
@@ -344,8 +367,9 @@ fn fraction(key: &str, value: &str) -> Result<(u64, u64), SplitError> {
 
 impl Settings {
     /// Sets one setting from text, as a command line or a configuration file gives it: `parts` (`all` or `auto`),
-    /// `balance_tolerance` and `memory_share` (a number such as `0.10` or `1/10`, kept exactly). An unknown key or
-    /// a value that cannot be read is `E_BAD_INPUT`.
+    /// `mode` (`exact` or `realtime`), `balance_tolerance`, `memory_share` and `deadline_s` (a number such as
+    /// `0.10` or `1/10`, kept exactly; `deadline_s` also `none`), `latency_factor` (a whole number). An unknown
+    /// key or a value that cannot be read is `E_BAD_INPUT`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), SplitError> {
         match key {
             "parts" => {
@@ -355,6 +379,25 @@ impl Settings {
                     _ => return Err(bad_input("settings.parts", format!("\"{value}\" is neither all nor auto"))),
                 }
             }
+            "mode" => {
+                self.mode = match value.trim() {
+                    "exact" => Mode::Exact,
+                    "realtime" => Mode::Realtime,
+                    _ => return Err(bad_input("settings.mode", format!("\"{value}\" is neither exact nor realtime"))),
+                }
+            }
+            "deadline_s" => {
+                self.deadline_s = if value.trim() == "none" {
+                    None
+                } else {
+                    let (n, d) = fraction(key, value)?;
+                    if n == 0 {
+                        return Err(bad_input("settings.deadline_s", "the deadline must be positive".to_string()));
+                    }
+                    Some(ratio(n as u128, d as u128))
+                }
+            }
+            "latency_factor" => self.latency_factor = value.trim().parse().map_err(|_| bad_input("settings.latency_factor", format!("\"{value}\" is not a whole number")))?,
             "balance_tolerance" => self.balance_tolerance = fraction(key, value)?,
             "memory_share" => self.memory_share = fraction(key, value)?,
             _ => return Err(bad_input(&format!("settings.{key}"), "no such setting".to_string())),
@@ -364,18 +407,29 @@ impl Settings {
 
     /// The settings as canonical text, for the plan's `config_sha256`.
     pub fn canonical(&self) -> String {
+        // the realtime settings appear only when they are not the defaults of exact mode, so that the text of
+        // an exact split stays what it was
+        let mut realtime = String::new();
+        if self.mode == Mode::Realtime || self.deadline_s.is_some() || self.latency_factor != 10 {
+            realtime = format!(",\"deadline_s\":{},\"latency_factor\":{}", self.deadline_s.map_or("null".to_string(), |d| format!("\"{}\"", d.text())), self.latency_factor);
+        }
         format!(
-            "{{\"balance_tolerance\":\"{}/{}\",\"exhaustive_limit\":{},\"memory_share\":\"{}/{}\",\"mode\":\"exact\",\"parts\":\"{}\",\"refine_limit\":{}}}",
+            "{{\"balance_tolerance\":\"{}/{}\",\"exhaustive_limit\":{},\"memory_share\":\"{}/{}\",\"mode\":\"{}\",\"parts\":\"{}\",\"refine_limit\":{}{}}}",
             self.balance_tolerance.0,
             self.balance_tolerance.1,
             self.exhaustive_limit,
             self.memory_share.0,
             self.memory_share.1,
+            match self.mode {
+                Mode::Exact => "exact",
+                Mode::Realtime => "realtime",
+            },
             match self.parts {
                 Parts::All => "all",
                 Parts::Auto => "auto",
             },
-            self.refine_limit
+            self.refine_limit,
+            realtime
         )
     }
 }
@@ -398,6 +452,9 @@ pub struct Objective {
     /// 10^9), largest first: when no split is within the tolerance, whatever the reason, the split whose list is
     /// smallest, compared entry by entry, is taken (the largest deviation first, then the second largest, ...).
     pub deviations: Vec<u128>,
+    /// Realtime mode: the estimated error of cutting, the sum over the cut edges of `strength * latency /
+    /// timescale_s` with the latency between the two devices in nanoseconds; 64.64 fixed point. 0 in exact mode.
+    pub e_cut: u128,
     /// The estimated step time `T`, exactly: the numerator (high and low half of 256 bits) over a denominator
     /// that is the same for every split of the same graph and device map.
     pub t_exact: (u128, u128),
@@ -548,6 +605,8 @@ pub struct Matching {
     pub alternatives: Vec<Alternative>,
     /// Devices without a part (`parts = auto`).
     pub unused_devices: Vec<usize>,
+    /// Those of `unused_devices` that no network joins to the devices in use.
+    pub unreachable_devices: Vec<usize>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
     /// The denominator of [`Objective::t_exact`].
@@ -620,6 +679,14 @@ struct Ctx<'a> {
     interval_lcm: u64,
     /// the step rate: the fastest update rate of any unit
     step_rate: Ratio,
+    /// realtime mode, its deadline setting, and for every edge: the weight of the error estimate (strength over
+    /// time scale, 64.64 fixed point) and the longest latency in nanoseconds over which it may be cut
+    realtime: bool,
+    deadline: Option<Ratio>,
+    edge_e: Vec<u128>,
+    edge_max_lat: Vec<u128>,
+    /// the latency of the path between two devices in nanoseconds, row-major (0 without a path)
+    pair_lat: Vec<u128>,
     evals: core::cell::Cell<u64>,
     /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
     furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
@@ -714,6 +781,9 @@ impl<'a> Ctx<'a> {
         // values sent: each unit once to every other device that reads it
         let mut pair = vec![0u64; nd * nd];
         let mut cut_sb: u128 = 0;
+        // realtime mode: the error estimate, and the first cut edge that is too fast for its latency
+        let mut e_cut: u128 = 0;
+        let mut late: Option<usize> = None;
         let edges = &self.demand.edges;
         // (receiving device, bytes, steps between exchanges)
         let mut seen: Vec<(usize, u64, u64)> = Vec::new();
@@ -729,6 +799,13 @@ impl<'a> Ctx<'a> {
                 let dd = dev_of_block[self.block_of[e.dst]];
                 if dd != ds {
                     cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
+                    if self.realtime {
+                        let lat = self.pair_lat[ds * nd + dd];
+                        if lat > self.edge_max_lat[i] && late.is_none() {
+                            late = Some(i);
+                        }
+                        e_cut = e_cut.saturating_add(self.edge_e[i].saturating_mul(lat));
+                    }
                     let period = self.interval[src].max(self.interval[e.dst]);
                     // a cut face carries one flux, sent by its owner: the lower-numbered side when both sides
                     // read the face, the reading side's source otherwise. The owner's own value is not sent for
@@ -761,6 +838,43 @@ impl<'a> Ctx<'a> {
                 return Err(SplitError::infeasible_memory(mem[d], self.mem_limit[d]));
             }
         }
+        if self.realtime {
+            // every device finishes its step within its deadline (REQ-SP-5): the compute of its units, each
+            // weighted by its rate over the fastest rate on the device, over the device's speed
+            let step = self.step_rate;
+            for &d in &self.used {
+                if count[d] == 0 {
+                    continue;
+                }
+                let f = s.devices[d].flops.max(1) as u128;
+                let per_second = mul_wide(comp[d], step.num());
+                let ok = match self.deadline {
+                    None => per_second <= mul_wide(f * self.interval_lcm as u128, step.den()),
+                    Some(_) => false,
+                };
+                if ok {
+                    continue;
+                }
+                // the fastest rate on the device, the time needed and the deadline, exactly
+                let mut fastest = Ratio::ZERO;
+                for (b, &db) in dev_of_block.iter().enumerate() {
+                    if db == d {
+                        for &u in &self.blocks[b] {
+                            let r = self.demand.units[u].rate_hz;
+                            if r > fastest {
+                                fastest = r;
+                            }
+                        }
+                    }
+                }
+                let required = Ratio::new(comp[d].saturating_mul(step.num()), (self.interval_lcm as u128 * f).saturating_mul(step.den()))
+                    .and_then(|x| x.checked_mul(ratio(fastest.den(), fastest.num().max(1))));
+                let deadline = self.deadline.unwrap_or(ratio(fastest.den(), fastest.num().max(1)));
+                if required.is_none_or(|r| r > deadline) {
+                    return Err(SplitError::infeasible_compute(s.devices[d].id.clone(), required.map_or("more than can be written".to_string(), |r| r.text()), deadline.text()));
+                }
+            }
+        }
         // per network: bytes of all interfaces through it
         let mut net_bytes = vec![0u64; s.networks.len()];
         let mut net_rated = vec![0u128; s.networks.len()];
@@ -778,6 +892,40 @@ impl<'a> Ctx<'a> {
                 for &n in &path.networks {
                     net_bytes[n] += w;
                     net_rated[n] += rated[a * nd + b] + rated[b * nd + a];
+                }
+            }
+        }
+        if self.realtime {
+            // a cut edge is slow against the latency between its devices (REQ-SP-2)
+            if let Some(i) = late {
+                let e = &edges[i];
+                let (a, b) = (dev_of_block[self.block_of[e.src]], dev_of_block[self.block_of[e.dst]]);
+                let timescale = match e.timescale_s {
+                    Timescale::Seconds(t) => t.text(),
+                    Timescale::Inf => "inf".to_string(),
+                };
+                return Err(SplitError::infeasible_latency(e.src as u64, e.dst as u64, timescale, ratio(self.pair_lat[a * nd + b], 1_000_000_000).text()));
+            }
+            // the traffic fits: on a wired network the two devices' exchange, both directions together; on a
+            // wireless one everything that passes it (REQ-MAP-7)
+            let step = self.step_rate;
+            let bps = |r: u128| -> u128 { r.saturating_mul(8).saturating_mul(step.num()) / (self.interval_lcm as u128 * step.den()).max(1) };
+            let over = |r: u128, cap: u64| -> bool { mul_wide(r.saturating_mul(8), step.num()) > mul_wide(cap as u128 * self.interval_lcm as u128, step.den()) };
+            let mut interface = 0u64;
+            for a in 0..nd {
+                for b in a + 1..nd {
+                    if pair[a * nd + b] + pair[b * nd + a] == 0 {
+                        continue;
+                    }
+                    let r = rated[a * nd + b] + rated[b * nd + a];
+                    for &n in &s.paths[a][b].as_ref().unwrap().networks {
+                        let net = &s.networks[n];
+                        let load = if net.wireless { net_rated[n] } else { r };
+                        if over(load, net.capacity_bps) {
+                            return Err(SplitError::infeasible_bandwidth(interface, net.id.clone(), bps(load).min(u64::MAX as u128) as u64, net.capacity_bps));
+                        }
+                    }
+                    interface += 1;
                 }
             }
         }
@@ -860,7 +1008,7 @@ impl<'a> Ctx<'a> {
             Vec::new()
         };
         Ok(Eval {
-            objective: Objective { excess, deviations, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
+            objective: Objective { excess, deviations, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -1296,11 +1444,13 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
                 let mut cost = 0u128;
                 for &b in &set {
                     for &u in &ctx.blocks[b] {
-                        for e in &ctx.demand.edges[ctx.edge_start[u]..ctx.edge_start[u + 1]] {
+                        for (i, e) in ctx.demand.edges[ctx.edge_start[u]..ctx.edge_start[u + 1]].iter().enumerate() {
                             let ob = ctx.block_of[e.dst];
                             if ob == b {
                                 continue;
                             }
+                            // realtime mode: what cutting the edge adds to the error estimate counts, not its bytes
+                            let amount = if ctx.realtime { 1 + (ctx.edge_e[ctx.edge_start[u] + i] >> 32) } else { e.bytes as u128 };
                             let per_byte = match side[ob] {
                                 0 => {
                                     let g = group_of[ob];
@@ -1310,7 +1460,7 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
                                 _ => 0,
                             };
                             // counted from both ends when the edges go both ways, which is the same for every choice
-                            cost = cost.saturating_add((e.bytes as u128).saturating_mul(per_byte));
+                            cost = cost.saturating_add(amount.saturating_mul(per_byte));
                         }
                     }
                 }
@@ -1427,7 +1577,7 @@ fn refine(ctx: &Ctx, assign: &mut [usize], objective: &mut Objective, budget: &m
 }
 
 /// Builds the blocks that may not be separated and checks what can be checked before any search.
-fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used: Vec<usize>) -> Result<Ctx<'a>, MatchError> {
+fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used: Vec<usize>, merge_uncuttable: bool) -> Result<Ctx<'a>, MatchError> {
     let n = demand.units.len();
     let nd = supply.devices.len();
     let bad = |place: &str, reason: String| bad_input(place, reason);
@@ -1467,8 +1617,43 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             p[hi] = lo;
         }
     };
-    for e in &demand.edges {
-        if e.kind == Kind::Constraint || e.raw {
+    // realtime mode: latencies between devices, and what every edge tolerates
+    let realtime = settings.mode == Mode::Realtime;
+    let nd_all = supply.devices.len();
+    let mut pair_lat = vec![0u128; nd_all * nd_all];
+    let mut least_lat: Option<u128> = None;
+    for a in 0..nd_all {
+        for b in 0..nd_all {
+            if let (true, Some(path)) = (a != b, &supply.paths[a][b]) {
+                let lat: u128 = path.networks.iter().map(|&n| supply.networks[n].latency_ns as u128).sum();
+                pair_lat[a * nd_all + b] = lat;
+                if used.contains(&a) && used.contains(&b) {
+                    least_lat = Some(least_lat.map_or(lat, |l| l.min(lat)));
+                }
+            }
+        }
+    }
+    let k = settings.latency_factor.max(1) as u128;
+    let (edge_e, edge_max_lat): (Vec<u128>, Vec<u128>) = if realtime {
+        demand
+            .edges
+            .iter()
+            .map(|e| match e.timescale_s {
+                Timescale::Inf => (0, u128::MAX),
+                Timescale::Seconds(t) => {
+                    // strength / timescale, and floor(timescale * 10^9 / k) nanoseconds
+                    let w = ratio(e.strength.num().saturating_mul(t.den()), e.strength.den().saturating_mul(t.num()).max(1));
+                    (fixed(w), t.num().saturating_mul(1_000_000_000) / (t.den().saturating_mul(k)).max(1))
+                }
+            })
+            .unzip()
+    } else {
+        (vec![0; demand.edges.len()], vec![u128::MAX; demand.edges.len()])
+    };
+    for (i, e) in demand.edges.iter().enumerate() {
+        // an edge that is too fast for the shortest latency between any two of the devices cannot be cut at all
+        let uncuttable = merge_uncuttable && realtime && least_lat.is_some_and(|l| l > edge_max_lat[i]);
+        if e.kind == Kind::Constraint || e.raw || uncuttable {
             union(&mut parent, e.src, e.dst);
         }
     }
@@ -1515,6 +1700,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 if block_pin[b].is_some_and(|p| p != d) {
                     return Err(SplitError::pinned_conflict(us.iter().filter(|&&v| demand.units[v].pin.is_some()).map(|&v| v as u64), [supply.devices[block_pin[b].unwrap()].id.clone(), pin.clone()]));
                 }
+                if !used.contains(&d) {
+                    return Err(bad(&format!("graph.units[{u}].pin"), format!("device {pin} is not among the devices in use")));
+                }
                 block_pin[b] = Some(d);
             }
             if let Some(s) = &x.sensor {
@@ -1542,7 +1730,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     for (b, us) in blocks.iter().enumerate() {
         // a block of more than one unit must fit some device (REQ-SP-1)
         let largest = used.iter().map(|&d| mem_limit[d]).max().unwrap_or(0);
-        if us.len() > 1 && block_memory[b] > largest {
+        if !merge_uncuttable && us.len() > 1 && block_memory[b] > largest {
             let group = us.iter().find_map(|&u| demand.units[u].group);
             return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
         }
@@ -1664,6 +1852,11 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         interval,
         interval_lcm,
         step_rate,
+        realtime,
+        deadline: settings.deadline_s,
+        edge_e,
+        edge_max_lat,
+        pair_lat,
         evals: core::cell::Cell::new(0),
         furthest: core::cell::RefCell::new(None),
     })
@@ -1861,10 +2054,63 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
-    let all: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    // Devices that no network joins fall into groups. The group with the largest sum of speeds is used (the one
+    // with the lowest device number among equals); the devices outside it get no part and are recorded, without
+    // an error. Only when that group alone cannot keep the rules is the whole map tried, whose failure then names
+    // the rule that stands in the way (the missing network, if the memory of all devices together would do).
+    let mut group: Vec<usize> = vec![usize::MAX; supply.devices.len()];
+    let mut groups: Vec<(u128, Vec<usize>)> = Vec::new();
+    for &d in &alive {
+        if group[d] != usize::MAX {
+            continue;
+        }
+        let members: Vec<usize> = alive.iter().copied().filter(|&o| o == d || supply.paths[d][o].is_some()).collect();
+        for &o in &members {
+            group[o] = groups.len();
+        }
+        groups.push((members.iter().map(|&o| supply.devices[o].flops as u128).sum(), members));
+    }
+    if groups.len() > 1 {
+        let mut best = 0;
+        for (g, x) in groups.iter().enumerate() {
+            if x.0 > groups[best].0 {
+                best = g;
+            }
+        }
+        let inside = groups.swap_remove(best).1;
+        match match_within(demand, supply, settings, inside.clone()) {
+            Ok(mut m) => {
+                m.unreachable_devices = alive.iter().copied().filter(|d| !inside.contains(d)).collect();
+                return Ok(m);
+            }
+            Err(first) => {
+                return match match_within(demand, supply, settings, alive) {
+                    Ok(m) => Ok(m),
+                    Err(e) if rule_rank(e.code) > 0 => Err(e),
+                    Err(_) => Err(first),
+                }
+            }
+        }
+    }
+    match_within(demand, supply, settings, alive)
+}
+
+/// [`match_split`] with the devices `all` only.
+fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
     let nd = all.len();
+    let realtime = settings.mode == Mode::Realtime;
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
-        let ctx = context(demand, supply, settings, used)?;
+        if realtime {
+            // first with the edges that no pair of these devices can cut held together, which finds the splits
+            // that exist; if that finds none, without, so that the error names the rule that stands in the way
+            if let Ok(ctx) = context(demand, supply, settings, used.clone(), true) {
+                if let Ok(cands) = search(&ctx, settings) {
+                    return Ok((ctx, cands));
+                }
+            }
+        }
+        let ctx = context(demand, supply, settings, used, false)?;
         let cands = search(&ctx, settings)?;
         Ok((ctx, cands))
     };
@@ -1872,7 +2118,7 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
     // with parts = all (REQ-SP-7). Kept are, first, the devices the hard rules name (REQ-SP-6: a device units are
     // fixed to; for units that need sensors and are fixed nowhere, the fastest device that has them), then the
     // fastest of the others, lower number first among equals.
-    let whole = context(demand, supply, settings, all.clone())?;
+    let whole = context(demand, supply, settings, all.clone(), false)?;
     let mut by_speed = all.clone();
     by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
     let mut needed: Vec<usize> = Vec::new();
@@ -1965,11 +2211,17 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
                     continue;
                 }
                 tried.push(used.clone());
-                let r = context(demand, supply, &auto, used).and_then(|mut c| {
-                    // the fastest split: no balance tolerance
-                    c.balance = None;
-                    search(&c, &auto).map(|s| (c, s))
-                });
+                let attempt = |merge: bool| {
+                    context(demand, supply, &auto, used.clone(), merge).and_then(|mut c| {
+                        // the fastest split (in realtime mode: the smallest error): no balance tolerance
+                        c.balance = None;
+                        search(&c, &auto).map(|s| (c, s))
+                    })
+                };
+                let r = match realtime.then(|| attempt(true)) {
+                    Some(Ok(x)) => Ok(x),
+                    _ => attempt(false),
+                };
                 match r {
                     Ok((c, s)) => {
                         if best.as_ref().is_none_or(|(_, bs)| s[0].objective < bs[0].objective) {
@@ -2283,6 +2535,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
                 format!("a device's compute is {} parts per 10^9 from its share by speed, outside the balance tolerance", o.excess)
             } else if o.deviations > w.deviations {
                 "the same largest deviation from the shares by speed, but a larger one among the next largest".to_string()
+            } else if o.e_cut > w.e_cut {
+                "a larger estimated error of cutting (strength times latency over time scale, summed over the cut edges)".to_string()
             } else if o.t_exact == w.t_exact && o.cut_strength_bytes == w.cut_strength_bytes && o.bytes == w.bytes && o.deviation > w.deviation {
                 "the same step time, cut strength and bytes, but further from the shares by speed".to_string()
             } else if o.t_exact > w.t_exact && o.t_as == w.t_as {
@@ -2309,6 +2563,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         label: chosen.label.clone(),
         alternatives,
         unused_devices,
+        unreachable_devices: Vec::new(),
         global_fields,
         t_denominator: ctx.t_den,
         balance_tolerance: ctx.balance.map(|(n, d)| (n as u64, d as u64)),
@@ -2352,6 +2607,7 @@ impl Demand {
                     base: Some(c.base),
                     factor: Some(c.factor),
                     raw: c.raw,
+                    timescale_s: c.timescale_s,
                     span: c.span,
                 })
                 .collect(),
@@ -2462,7 +2718,7 @@ pub fn evaluate_assignment(demand: &Demand, supply: &Supply, settings: &Settings
     let mut used: Vec<usize> = device.to_vec();
     used.sort_unstable();
     used.dedup();
-    let ctx = context(demand, supply, settings, used)?;
+    let ctx = context(demand, supply, settings, used, false)?;
     let mut of_block = vec![usize::MAX; ctx.blocks.len()];
     for (u, &d) in device.iter().enumerate() {
         let b = ctx.block_of[u];
@@ -2478,7 +2734,7 @@ pub fn evaluate_assignment(demand: &Demand, supply: &Supply, settings: &Settings
 /// its assignment (device per unit). For looking at what the matcher weighed.
 pub fn candidates(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Vec<(String, Objective, Vec<usize>)>, SplitError> {
     let all: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
-    let ctx = context(demand, supply, settings, all)?;
+    let ctx = context(demand, supply, settings, all, false)?;
     let cands = search(&ctx, settings)?;
     Ok(cands.into_iter().map(|c| (c.label, c.objective, ctx.block_of.iter().map(|&b| c.assign[b]).collect())).collect())
 }
