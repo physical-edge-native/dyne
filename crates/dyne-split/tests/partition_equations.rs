@@ -177,3 +177,23 @@ fn a_name_changes_nothing_and_another_device_map_changes_the_split() {
     let p = partition_instance(&equations::heat(), &instance(&grid), &nodes, &Settings::default(), &PlanOptions::default()).unwrap();
     assert!(p.plan.analysis.notes.iter().any(|n| n.contains("--nodes 4")));
 }
+
+/// Prints the decisions of one plan, for the status report (`-- --nocapture print_example`).
+#[test]
+fn print_example() {
+    let p = split(&equations::heat(), &[16, 8], TWO_GROUPS);
+    for d in &p.plan.decisions {
+        println!("- interface {:?}, rule {}, source {:?}: {}", d.interface, d.rule, d.source, d.text);
+        for (k, v) in &d.evidence {
+            println!("    {k} = {v}");
+        }
+        for (c, r) in &d.alternatives {
+            println!("    not chosen: {c}: {r}");
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("dyne-plan-example-{}", std::process::id()));
+    p.write(&dir).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("plan.json")).unwrap(), p.plan.to_json());
+    assert!(dir.join("resource.yaml").exists() && dir.join("parts/part-0003.json").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

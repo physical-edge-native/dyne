@@ -361,14 +361,22 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// Seconds as a rational from attoseconds.
+/// Attoseconds as seconds in decimal, exactly (trailing zeros dropped).
 fn seconds(attoseconds: u128) -> String {
-    ratio(attoseconds, 1_000_000_000_000_000_000).text()
+    let (whole, frac) = (attoseconds / 1_000_000_000_000_000_000, attoseconds % 1_000_000_000_000_000_000);
+    let digits = format!("{frac:018}");
+    let digits = digits.trim_end_matches('0');
+    if digits.is_empty() {
+        format!("{whole}")
+    } else {
+        format!("{whole}.{digits}")
+    }
 }
 
-/// A 64.64 fixed-point value as an exact rational.
+/// A 64.64 fixed-point value in decimal with nine digits after the point, rounded down.
 fn fixed_text(x: u128) -> String {
-    ratio(x, 1u128 << 64).text()
+    let (whole, frac) = (x >> 64, x & ((1u128 << 64) - 1));
+    format!("{whole}.{:09}", (frac * 1_000_000_000) >> 64)
 }
 
 /// The description of one part for its device: what it computes and what it exchanges. Its hash changes only when
@@ -773,14 +781,17 @@ fn decisions(
             Flow::BToA => "from the higher to the lower part only",
         };
         let text = format!(
-            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}), {} values {}, over {}.{}",
+            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}); {} values go from part {} to part {} and {} back ({}), over {}.{}",
             pi.a,
             pi.b,
             info.cut_edges,
             info.strength_min.text(),
             info.strength_max.text(),
             fixed_text(mean_strength),
-            pi.variables,
+            info.a_to_b.units.len(),
+            pi.a,
+            pi.b,
+            info.b_to_a.units.len(),
             way,
             pi.networks.join(" > "),
             coefficient_note

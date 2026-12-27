@@ -1722,7 +1722,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             let o = &c.objective;
             let w = &chosen.objective;
             let reason = if o.t_as > w.t_as {
-                format!("its step time is longer by {} attoseconds", o.t_as - w.t_as)
+                format!("its step time is longer by {} ns", (o.t_as - w.t_as).div_ceil(1_000_000_000))
             } else if o.cut_strength_bytes > w.cut_strength_bytes {
                 "the same step time, but it cuts stronger edges (a larger sum of strength times bytes)".to_string()
             } else if o.bytes > w.bytes {
