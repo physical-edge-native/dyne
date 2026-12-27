@@ -1,10 +1,39 @@
 # Status report: the split rework (issue #561)
 
-Written by an AI assistant (Claude Code), 2026-12-27. Assembled by the agent for errors and ONNX from the files
-`docs/spec-2026-12-27/<area>-status.md` of the four areas. The requirement numbers (`REQ-…`, `INV-…`) are those of
-the maintainer's instructions of 2026-12-27 (dyne-private `docs/2026-12-27-dyne-split-instructions.md`).
+Written by an AI assistant (Claude Code), 2026-12-27. Assembled by `docs/spec-2026-12-27/assemble.py` from
+`status-head.md` and the files `<area>-status.md` in `docs/spec-2026-12-27/`; edit those, not this file. The
+requirement numbers (`REQ-…`, `INV-…`) are those of the maintainer's instructions of 2026-12-27 (dyne-private
+`docs/2026-12-27-dyne-split-instructions.md`). The areas: A the device map, B the coupling graph and templates,
+C errors and ONNX, D the matcher, the partition plan and the global component.
 
-## A. The state before the work (section 0.3 of the instructions)
+## 1. Tests that pass
+
+The maintainer's test cases have not arrived yet. The repository's own check (`scripts/ci-check.sh`) on the
+integration branch `spec-2026-12-27`: see "Checks on the integration branch" below.
+
+## 2. Tests that do not pass
+
+None recorded yet.
+
+## 3. Points that differ from the instructions
+
+See `docs/SPEC_MAPPING.md`; each area lists its own.
+
+## 4. Open questions
+
+See `docs/OPEN_QUESTIONS.md`.
+
+## 5. An example of a partition plan
+
+Not available yet.
+
+## Checks on the integration branch
+
+| Commit | `scripts/ci-check.sh` | Notes |
+|---|---|---|
+| 79dc9d7 | one failure | `cargo doc`: `coupling.rs` linked to a module (`dcg`) that landed in a later commit; fixed by that commit. Steps 49 and 50 skipped (they need rustc 1.97.0, not installed where this ran) |
+
+## Area C: the state before the work (section 0.3 of the instructions)
 
 Facts about `main` at commit 5371ce5, read from the source. Paths are from the repository root. "Not present" means
 that no code for it was found.
@@ -149,26 +178,93 @@ Two separate things exist.
 
 A record of the interface messages of a split run, and its replay on one computer, are not present in dyne-split.
 
-## B. Report in the form of section 20
+### What is in now (area C)
 
-To be filled in as the areas report (`docs/spec-2026-12-27/<area>-status.md`).
+| Requirement | State | Where |
+|---|---|---|
+| REQ-ERR-1: every failure is a code, a message and details, as JSON on standard error | Done for the new paths: `SplitError`, 24 codes, canonical JSON. The existing commands' own plain-text errors are unchanged (open question C-4) | `crates/dyne-split/src/error.rs` |
+| REQ-ERR-2: no partial output | Done as helpers: `StagedDir`, `write_file_atomic`; used by the new commands | `error.rs` |
+| REQ-IN-5, today's part: unsupported ONNX operators | Done: `E_UNSUPPORTED_OP` with every operator, its count and its first node; checked in Rust; the Python importer calls it first and writes nothing on failure. CI step 90 | `crates/dyne-split/src/onnx_ops.rs`, `bin/dyne-onnx-ops.rs`, `scripts/onnx_import.py`, `scripts/onnx_unsupported_check.py` |
 
-### 1. Tests that pass
+Not done (not in today's scope): the opset, data-type and dynamic-shape checks of REQ-IN-5; large models with
+external weights (REQ-IN-6); the importer itself is still Python.
 
-The maintainer's test cases have not arrived yet.
+## Area A (the device map): status
 
-### 2. Tests that do not pass
+Written by an AI assistant (Claude Code), 2026-12-27. Part of #561; agent C assembles `docs/STATUS_REPORT.md`
+from this file.
 
-None recorded yet.
+### What was there before (question 4 of section 0.3 of the instructions)
 
-### 3. Points that differ from the instructions
+"Is there a way to enter the devices' configuration (speed, memory, network)? What is there besides `--parts`?"
 
-See `docs/SPEC_MAPPING.md`.
+- **In the library, yes; from a file, no.** `dyne_split::Devices` (a list of `Device`: operations per second,
+  memory, energy per operation, power budget, owner, central or not; and a list of `Link`: bytes per second,
+  latency, loss, energy per bit) is the input of the cost model (`evaluate`, `check`). It is built in Rust code.
+  `dyne_split::placement::Placement` holds positions, zones and one radio reach for all devices.
+- **On the command line, only numbers.** `dyne-split-run --devices N` and `dyne-split-plan --devices N` take a
+  count of equal devices with placeholder figures written in the code (`--device-kib` sets one memory size for
+  all). `dyne-split-compare` takes `--devices N`, `--us-per-point`, `--rtt-ms`, `--bytes-per-s`: one speed and one
+  link for all. `dyne-split-plan --split rect:PXxPY` and `dyne-native`'s `--parts` take a grid of equal regions.
+- There was no file format for devices, no networks as such (only pairwise links), no defaults per class of
+  device, and nothing that records what was observed while running.
 
-### 4. Open questions
+### What is in now
 
-See `docs/OPEN_QUESTIONS.md`.
+| Requirement | State | Where |
+|---|---|---|
+| REQ-MAP-1: the device map is required | Library: done. `DeviceMapInput::resolve(device_yaml, nodes)` stops with `E_NO_DEVICE_MAP` when neither is given; a number of devices only generates a device map (`DeviceMap::identical`), whose text is kept for the plan (`DeviceMapInput::yaml`, `generated_from_nodes`). **Not done:** the existing commands (`dyne-split-run --devices N` and the others) do not call it yet | `device_map.rs` |
+| Section 7.2: the format of `device.yaml` and its defaults | Done. Unknown keys, wrong values, repeated ids and undeclared devices are `E_BAD_INPUT` with the place, the line and the reason | `device_map.rs`, `yaml.rs` |
+| REQ-MAP-8: `resource.yaml` | Done: blanks filled and marked (`defaulted: […]`), canonical text, the same bytes from the same content, SHA-256, revision, observed state per device (alive, last heartbeat, position, zone) and per network (strength). Derived: effective bandwidth, direct pairs, bridging devices, hop count and path for every pair, path to the cloud | `resource.rs` |
+| REQ-MAP-7, today's part: paths and two groups joined by a thin network | Done: every pair has its list of devices and of networks; pairs that cannot talk directly are never treated as direct; wireless networks share their bandwidth, wired ones give it to each pair (`DeviceGraph::loads`, `require_bandwidth` → `E_INFEASIBLE_BANDWIDTH`); unreachable devices → `E_TOPOLOGY_DISCONNECTED` | `device_graph.rs` |
+| `dyne resource device.yaml -o resource.yaml` | Done as the library function `resource::write_resource_file` and the thin binary `dyne-resource`. A failure leaves no output file and prints one line of JSON | `resource.rs`, `bin/dyne-resource.rs` |
 
-### 5. An example of a partition plan
+Tests: `crates/dyne-split/tests/device_map.rs` (11 tests), and unit tests in `yaml.rs` and `sha256.rs`.
 
-Not available yet.
+### Not done, and why
+
+- **The observed state is only kept, not produced.** Nothing sends heartbeats or polls `device.yaml` (stage 4 of
+  the instructions; not in today's scope). `Resource::set_alive`, `heartbeat`, `set_observed_strength` and
+  `set_observed_position` are the places such code will call.
+- **"The default sharing model can be changed by a setting" (REQ-MAP-7, last line) is not there.** Wireless
+  shared and wired per pair are fixed in `DeviceGraph::loads`.
+- **Positions are not used here.** `pos` and `zone` are read, kept and passed on; the initial placement by
+  position (REQ-MAP-4) is stage 2.
+- **Measured against the maintainer's test cases: not yet.** They had not arrived when this was written.
+
+## Area D status: the matcher, the partition plan, the exchange settings, the global component (dyne#561)
+
+Written by an AI assistant (Claude Code), 2026-12-27. Agent C assembles `docs/STATUS_REPORT.md` from this file.
+
+### 0. What decides a cut today (main 5371ce5, before this work)
+
+All references are to `crates/dyne-split/src/`.
+
+| Where | What decides the cut | Uses the model's structure? | Uses the devices? |
+|---|---|---|---|
+| `build.rs` `runs`, `rectangles` | The number of blocks per axis given by the caller (`--parts`, `--nodes`). `n` points in `p` runs: `n / p` each, the first `n % p` one more. | Grid shape only | Count only |
+| `partition.rs:24` `weighted_runs` | Consecutive runs sized in proportion to the devices' speeds (largest remainder). | Order of the chain only | Speeds only (compute balance) |
+| `partition.rs:58` `best_rectangles` | Among the factorisations of the device count, the one with the fewest border values, for a 5- or 7-point stencil assumed in the code. | Grid size; the stencil is fixed in code | Count only |
+| `partition.rs:128` `best_grid_split` | Among equal rectangles and speed-weighted strips, the shortest step by `evaluate` (lib.rs), then fewest bytes. | Through the problem graph's edges and `out_bytes` | Speeds, and the link of each pair (latency, bandwidth) |
+| `partition.rs:222` `greedy`, `:384` `multilevel` | Regions grown to each device's share of operations (speed-proportional), refined to lower the cut weighted by `out_bytes`. | Connectivity and value sizes | Speeds, memory, raw-data domain, optional neighbour limit |
+| `central.rs` `CentralEdge` | Three fixed candidates (all central, all edge, shared), ranked by `pipeline::Choice::Best`. | Marked vertices | Central flag, raw-data domain |
+| `structure.rs:189` `per_limb`, `:203` `mlp_layers` | One device per limb of a body; whole layers in even groups. | Kinematic tree; layers | Count only |
+| `pipeline.rs:260` `choose` | `Given`, `Best` (no violation, then step time, then bytes, then first), `Greedy`, `Multilevel`, `Auto`. | As above | As above |
+
+So today a cut is decided by one of: the caller's block counts, compute balance by speed, or the cut size of the
+grid's connectivity; `best_grid_split` and `Choice::Best` rank a handful of given shapes by the cost model. Nothing
+reads a device map with networks (devices are a flat list with pairwise `Link`s), no edge has a kind
+(flux, constraint, information), a time scale or a direction that the partitioner respects (the graph is used
+undirected in `neighbours`), no field has a reach, groups cannot be kept together except through raw-data domains,
+and the split does not move when only the network between the devices changes unless the caller offers both shapes
+as candidates.
+
+What the runtime fixes in code today (`exec.rs`, `threads.rs`, `netrun.rs`, `boards_sim.rs`): the values a device
+sends are derived from the problem graph and the split at start (`sends`: each vertex once per other device that
+reads it), every step, both ways where edges exist. There is no setting for a halo width, an exchange period, a
+direction or a global component; a width or a period other than one is expressed by changing the problem graph or the
+model (for example the K-layer halo of `dyne-native`).
+
+### 1. Progress
+
+(updated below as the items of the brief land)
