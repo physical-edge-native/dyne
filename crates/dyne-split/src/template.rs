@@ -30,7 +30,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::coupling::{Coupling, CouplingGraph, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
+use crate::coupling::{Coupling, CouplingGraph, ExchangeForm, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
 use crate::json;
 use crate::rational::Rational;
 
@@ -184,6 +184,9 @@ pub struct FieldTemplate {
     pub compute_per_input: u64,
     /// Bytes of state per unit.
     pub memory: u64,
+    /// What the field's run sends over an interface: the one place that says it. The built-in heat, wave and
+    /// vibration solvers run in flux form (`builtin_run`); everything else exchanges values.
+    pub form: ExchangeForm,
 }
 
 /// A coupling from one field of a template to another, at a relative position (usually the same point).
@@ -284,7 +287,7 @@ impl Template {
             o.push_str(&st.join(","));
             let _ = write!(
                 o,
-                "],\"unconditional\":{},\"solve\":\"{}\",\"in_solid\":\"{}\",\"every\":{},\"compute_base\":{},\"compute_per_input\":{},\"memory\":{}}}",
+                "],\"unconditional\":{},\"solve\":\"{}\",\"in_solid\":\"{}\",\"every\":{},\"compute_base\":{},\"compute_per_input\":{},\"memory\":{},\"form\":\"{}\"}}",
                 f.unconditional,
                 f.solve.name(),
                 match f.in_solid {
@@ -294,7 +297,8 @@ impl Template {
                 f.every,
                 f.compute_base,
                 f.compute_per_input,
-                f.memory
+                f.memory,
+                f.form.name()
             );
         }
         o.push_str("\n],\"links\":[");
@@ -806,7 +810,7 @@ fn finish(
                 }
             }
         }
-        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone() });
+        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form });
     }
     let graph = CouplingGraph::new(fields, units, couplings)?;
     Ok(Instantiated {
@@ -1087,6 +1091,7 @@ pub mod equations {
             compute_base: 2,
             compute_per_input: 2,
             memory: 8,
+            form: ExchangeForm::Values,
         }
     }
 
@@ -1107,6 +1112,7 @@ pub mod equations {
     pub fn heat() -> Template {
         let s = Formula::of(&[("alpha", 1), ("dt", 1), ("dx", -2)]);
         let mut f = field("heat", both_ways(|_| s.clone(), |_| Some(Formula::of(&[("dx", 2), ("alpha", -1)])), 1, 8));
+        f.form = ExchangeForm::Flux;
         f.conserved = Some("heat".to_string());
         f.stability = vec![Stability {
             quantity: "alpha dt / dx^2".to_string(),
@@ -1125,6 +1131,7 @@ pub mod equations {
     pub fn wave() -> Template {
         let s = Formula::of(&[("c", 2), ("dt", 2), ("dx", -2)]);
         let mut f = field("wave", both_ways(|_| s.clone(), |_| Some(Formula::of(&[("dx", 1), ("c", -1)])), 1, 8));
+        f.form = ExchangeForm::Flux;
         f.memory = 16;
         f.stability = vec![Stability {
             quantity: "(c dt / dx)^2".to_string(),
@@ -1143,6 +1150,7 @@ pub mod equations {
     pub fn vibration() -> Template {
         let s = Formula::of(&[("k", 1), ("dt", 2), ("m", -1)]);
         let mut f = field("vibration", both_ways(|_| s.clone(), |_| Some(Formula::of(&[("m", 1), ("k", -1)]).sqrt()), 1, 8));
+        f.form = ExchangeForm::Flux;
         f.memory = 16;
         f.conserved = Some("momentum".to_string());
         f.stability = vec![Stability {

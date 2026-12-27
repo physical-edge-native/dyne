@@ -1278,7 +1278,8 @@ pub fn partition_graph(
     let supply = Supply::from_device_graph(&resource.graph());
     let mut demand = Demand::from_graph(graph);
     for f in demand.fields.iter_mut() {
-        f.flux_form = options.flux_form;
+        // the graph's field says the form of its run; the option can only add to it (an older way to state it)
+        f.flux_form = f.flux_form || options.flux_form;
     }
     let direct = provenance.given_directly;
     if direct {
