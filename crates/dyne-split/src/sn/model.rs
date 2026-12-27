@@ -1,0 +1,340 @@
+//! The form of the converted model: small models that read their neighbours only, and one global model
+//! (issue #561).
+//!
+//! **A small model** computes the places of one part on one device. For every place `i` of its own it
+//!
+//! 1. computes one shared function `phi(own value, neighbour's value, where the neighbour is as seen from i)` for
+//!    every neighbour `j` of the place,
+//! 2. adds the results in increasing order of the neighbours' numbers, from zero, one at a time,
+//! 3. and computes the output with `psi(own value, that sum, the boundary's mark, the value from outside the
+//!    domain, the correction g of its part)`.
+//!
+//! Nothing in this form has a seat for a particular neighbour: when the number or the identity of the
+//! neighbours changes, the same weights keep working. On a grid the neighbours are the grid's neighbours and the
+//! form is the same.
+//!
+//! **The summary** of a part is the mean over its places of a linear projection of the place's value. **The
+//! global model** receives every part's summary, and nothing else, and returns one correction per part. Its
+//! form does not depend on the number of parts: the correction of part `p` is a function of `p`'s summary and of
+//! the mean of all summaries, with the same weights for every part.
+//!
+//! Two kinds of weights: **linear** ([`LinearWeights`]: `phi` multiplies the two values by coefficients, `psi`
+//! adds; what a conversion without training gives) and **networks** ([`NetWeights`]: `phi` and `psi` are small
+//! dense networks; what training gives). Every sum is computed in the model's number format, one term at a time
+//! in a fixed order ([`crate::num::Format`]), so two runs give the same bits.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::prelude::v1::*;
+use std::{format, vec};
+
+use crate::dense::{Arithmetic, DenseLayer, Network};
+use crate::error::{SplitError, SplitResult};
+use crate::num::Format;
+use crate::sn::places::Places;
+
+/// One term of a linear `phi`: for a neighbour at the relative position `rel`, `own * (own value) + neighbor *
+/// (neighbour's value)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Term {
+    pub rel: [f64; 3],
+    pub own: f64,
+    pub neighbor: f64,
+}
+
+/// Linear weights: the output of a place is `own * (own value) + Σ phi + (value from outside) + g`, where a
+/// neighbour whose relative position is in no term adds nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearWeights {
+    pub own: f64,
+    pub terms: Vec<Term>,
+}
+
+impl LinearWeights {
+    fn term(&self, rel: [f64; 3]) -> Option<&Term> {
+        let same = |t: &&Term| t.rel.iter().zip(&rel).all(|(a, b)| a.to_bits() == b.to_bits() || (*a == 0.0 && *b == 0.0));
+        self.terms.iter().find(same)
+    }
+}
+
+/// Network weights. `phi` takes `(own value, neighbour's value, relative position: 3 numbers)` and gives a
+/// message; `psi` takes `(own value, the sum of the messages, the boundary's mark, the value from outside, the
+/// correction)` and gives the output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetWeights {
+    pub phi: Network,
+    pub psi: Network,
+}
+
+/// The inputs of `phi`.
+pub const PHI_INPUTS: usize = 5;
+/// The inputs of `psi` besides the summed message.
+pub const PSI_EXTRA_INPUTS: usize = 4;
+
+/// The weights of a place.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Weights {
+    Linear(LinearWeights),
+    Net(NetWeights),
+}
+
+/// Whether every place uses the same weights.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Local {
+    /// One set of weights for every place of every small model.
+    Shared(Weights),
+    /// One set of weights per place.
+    PerPlace(Vec<Weights>),
+}
+
+impl Local {
+    pub fn of(&self, place: usize) -> &Weights {
+        match self {
+            Local::Shared(w) => w,
+            Local::PerPlace(list) => &list[place],
+        }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Local::Shared(_))
+    }
+}
+
+/// The summary of a part: component `k` is the mean over the part's places of `projection[k] * value`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub projection: Vec<f64>,
+}
+
+impl Summary {
+    /// The summary's dimension.
+    pub fn dim(&self) -> usize {
+        self.projection.len()
+    }
+}
+
+/// The global model: the correction of part `p` is `Σ_h out[h] * tanh(Σ_k own[h][k] * s_p[k] + Σ_k mean[h][k] *
+/// m[k] + bias[h])`, where `s_p` is the part's summary and `m` the mean of all parts' summaries. The same weights
+/// serve any number of parts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalModel {
+    /// The summary's dimension and the width of the hidden layer.
+    pub dim: usize,
+    pub hidden: usize,
+    /// `own[h * dim + k]`, `mean[h * dim + k]`.
+    pub own: Vec<f64>,
+    pub mean: Vec<f64>,
+    pub bias: Vec<f64>,
+    /// The output layer; all zero until training changes it, so the correction starts at zero.
+    pub out: Vec<f64>,
+}
+
+impl GlobalModel {
+    /// The corrections of all parts from all parts' summaries, and nothing else.
+    pub fn corrections(&self, format: Format, summaries: &[Vec<f64>]) -> Vec<f64> {
+        let n = format;
+        let parts = summaries.len();
+        let mean: Vec<f64> = (0..self.dim).map(|k| n.div(n.sum(summaries.iter().map(|s| s[k])), n.round(parts as f64))).collect();
+        summaries
+            .iter()
+            .map(|s| {
+                let mut g = 0.0f64;
+                for h in 0..self.hidden {
+                    let mut z = 0.0f64;
+                    for k in 0..self.dim {
+                        z = n.add(z, n.mul(self.own[h * self.dim + k], s[k]));
+                    }
+                    for k in 0..self.dim {
+                        z = n.add(z, n.mul(self.mean[h * self.dim + k], mean[k]));
+                    }
+                    z = n.add(z, self.bias[h]);
+                    g = n.add(g, n.mul(self.out[h], n.tanh(z)));
+                }
+                g
+            })
+            .collect()
+    }
+}
+
+/// The converted model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    /// The number format of every device and of the single-device run.
+    pub format: Format,
+    pub places: Places,
+    /// The small model (part) that computes each place, and the number of small models.
+    pub part_of_place: Vec<usize>,
+    pub parts: usize,
+    /// For every place its neighbours, in increasing order ([`crate::sn::Decided::place`]). The only part of the
+    /// model that changes when neighbours are decided again.
+    pub neighbors: Vec<Vec<usize>>,
+    /// The value that reaches each place from outside the domain (the boundary's value times its coefficient,
+    /// the original model's constant term). An input of the place, not a weight.
+    pub outside: Vec<f64>,
+    pub local: Local,
+    /// How many times the small models exchange values and compute: the output of one round is the input of the
+    /// next.
+    pub rounds: u32,
+    pub summary: Summary,
+    /// `None` only when the global model was forbidden; such a result is not a structure-native model.
+    pub global: Option<GlobalModel>,
+}
+
+/// One run of the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub outputs: Vec<f64>,
+    /// Every part's summary and correction (the correction is zero without a global model).
+    pub summaries: Vec<Vec<f64>>,
+    pub corrections: Vec<f64>,
+    /// The values that went from one small model to another: `(from part, to part, number of values)` summed over
+    /// the rounds, in increasing order. Only neighbours appear.
+    pub exchanged: Vec<(usize, usize, u64)>,
+}
+
+/// `net` applied to `x` in its arithmetic, sums one product at a time in the order of the inputs.
+pub(crate) fn forward(net: &Network, x: &[f64]) -> Vec<f64> {
+    let n = net.arithmetic.format;
+    let mut a: Vec<f64> = x.to_vec();
+    for ly in &net.layers {
+        let mut next = Vec::with_capacity(ly.n_out);
+        for i in 0..ly.n_out {
+            let mut acc = 0.0f64;
+            for (w, v) in ly.w[i * ly.n_in..(i + 1) * ly.n_in].iter().zip(&a) {
+                acc = n.add(acc, n.mul(*w, *v));
+            }
+            acc = n.add(acc, ly.bias[i]);
+            next.push(net.arithmetic.activate(ly.act, acc));
+        }
+        a = next;
+    }
+    a
+}
+
+/// A dense layer of zeros.
+#[allow(dead_code)]
+pub(crate) fn layer(n_in: usize, n_out: usize, act: u32) -> DenseLayer {
+    DenseLayer { n_in, n_out, act, w: vec![0.0; n_in * n_out], bias: vec![0.0; n_out] }
+}
+
+/// A network in the format `format` with Dyne's own functions.
+#[allow(dead_code)]
+pub(crate) fn network(format: Format, layers: Vec<DenseLayer>) -> Network {
+    Network { layers, weights_f32: format == Format::F32, clip: None, arithmetic: Arithmetic::of(format) }
+}
+
+impl Model {
+    /// The number of places.
+    pub fn len(&self) -> usize {
+        self.part_of_place.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.part_of_place.is_empty()
+    }
+
+    /// The places of part `p`, in increasing order.
+    pub fn places_of(&self, p: usize) -> Vec<usize> {
+        (0..self.len()).filter(|&i| self.part_of_place[i] == p).collect()
+    }
+
+    /// The output of place `i` from the values `u` of the places and the correction `g` of its part. Reads
+    /// `u[i]` and `u[j]` for the neighbours `j` of `i` only.
+    pub fn place_output(&self, i: usize, u: &[f64], g: f64) -> f64 {
+        let n = self.format;
+        match self.local.of(i) {
+            Weights::Linear(w) => {
+                let mut sum = 0.0f64;
+                for &j in &self.neighbors[i] {
+                    if let Some(t) = w.term(self.places.relative(i, j)) {
+                        sum = n.add(sum, n.add(n.mul(t.own, u[i]), n.mul(t.neighbor, u[j])));
+                    }
+                }
+                n.add(n.add(n.add(n.mul(w.own, u[i]), sum), self.outside[i]), g)
+            }
+            Weights::Net(w) => {
+                let m = w.phi.layers.last().map_or(0, |l| l.n_out);
+                let mut sum = vec![0.0f64; m];
+                for &j in &self.neighbors[i] {
+                    let rel = self.places.relative(i, j);
+                    let message = forward(&w.phi, &[u[i], u[j], n.round(rel[0]), n.round(rel[1]), n.round(rel[2])]);
+                    for (s, v) in sum.iter_mut().zip(&message) {
+                        *s = n.add(*s, *v);
+                    }
+                }
+                let mut q = Vec::with_capacity(m + PSI_EXTRA_INPUTS);
+                q.push(u[i]);
+                q.extend_from_slice(&sum);
+                q.push(if self.places.boundary[i] { 1.0 } else { 0.0 });
+                q.push(self.outside[i]);
+                q.push(g);
+                forward(&w.psi, &q)[0]
+            }
+        }
+    }
+
+    /// Every part's summary of the values `u`: it reads the part's own places only.
+    pub fn summaries(&self, u: &[f64]) -> Vec<Vec<f64>> {
+        let n = self.format;
+        (0..self.parts)
+            .map(|p| {
+                let own = self.places_of(p);
+                let count = n.round(own.len().max(1) as f64);
+                self.summary.projection.iter().map(|&w| n.div(n.sum(own.iter().map(|&i| n.mul(w, u[i]))), count)).collect()
+            })
+            .collect()
+    }
+
+    fn check_input(&self, x: &[f64]) -> SplitResult<()> {
+        if x.len() != self.len() {
+            return Err(SplitError::bad_input("input", format!("{} values for {} places", x.len(), self.len())));
+        }
+        Ok(())
+    }
+
+    /// Runs the model: the parts send their summaries of the input to the global model, which returns the
+    /// corrections (zero without a global model); then the small models exchange their neighbours' values and
+    /// compute, `rounds` times.
+    pub fn run(&self, x: &[f64]) -> SplitResult<Run> {
+        self.check_input(x)?;
+        let u: Vec<f64> = x.iter().map(|&v| self.format.round(v)).collect();
+        let summaries = self.summaries(&u);
+        let corrections = match &self.global {
+            Some(g) => g.corrections(self.format, &summaries),
+            None => vec![0.0; self.parts],
+        };
+        self.run_with(x, &corrections)
+    }
+
+    /// [`Model::run`] with the corrections given instead of computed by the global model.
+    pub fn run_with(&self, x: &[f64], corrections: &[f64]) -> SplitResult<Run> {
+        self.check_input(x)?;
+        if corrections.len() != self.parts {
+            return Err(SplitError::bad_input("corrections", format!("{} corrections for {} parts", corrections.len(), self.parts)));
+        }
+        let mut u: Vec<f64> = x.iter().map(|&v| self.format.round(v)).collect();
+        let summaries = self.summaries(&u);
+        // what one round sends: every place read across two parts, once per reading part
+        let mut sent: Vec<(usize, usize, usize)> = Vec::new();
+        for i in 0..self.len() {
+            for &j in &self.neighbors[i] {
+                if self.part_of_place[j] != self.part_of_place[i] {
+                    sent.push((self.part_of_place[j], self.part_of_place[i], j));
+                }
+            }
+        }
+        sent.sort_unstable();
+        sent.dedup();
+        let mut exchanged: Vec<(usize, usize, u64)> = Vec::new();
+        for &(from, to, _) in &sent {
+            match exchanged.last_mut() {
+                Some(e) if e.0 == from && e.1 == to => e.2 += u64::from(self.rounds),
+                _ => exchanged.push((from, to, u64::from(self.rounds))),
+            }
+        }
+        for _ in 0..self.rounds {
+            u = (0..self.len()).map(|i| self.place_output(i, &u, corrections[self.part_of_place[i]])).collect();
+        }
+        Ok(Run { outputs: u, summaries, corrections: corrections.to_vec(), exchanged })
+    }
+}

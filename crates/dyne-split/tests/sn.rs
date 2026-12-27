@@ -1,0 +1,307 @@
+//! Conversion of a model into small models that read their neighbours only, plus one global model
+//! (`dyne_split::sn`, issue #561).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::num::Format;
+use dyne_split::rational::Rational;
+use dyne_split::sn::{self, Conditions, Data, Distribution, GlobalSetting, LinearModel, Neighbors, Original, Places, PlanKind, Settings, Target};
+
+/// One explicit step of heat on an `nx × ny` grid with insulated walls: `u_i + r Σ_j (u_j − u_i)`, as a matrix.
+fn heat_step(nx: usize, ny: usize, r: f64, format: Format) -> LinearModel {
+    let n = nx * ny;
+    let mut a = vec![0.0f64; n * n];
+    for y in 0..ny {
+        for x in 0..nx {
+            let i = x + nx * y;
+            let mut near = Vec::new();
+            if x > 0 {
+                near.push(i - 1);
+            }
+            if x + 1 < nx {
+                near.push(i + 1);
+            }
+            if y > 0 {
+                near.push(i - nx);
+            }
+            if y + 1 < ny {
+                near.push(i + nx);
+            }
+            a[i * n + i] = format.round(1.0 - r * near.len() as f64);
+            for j in near {
+                a[i * n + j] = format.round(r);
+            }
+        }
+    }
+    LinearModel::from_dense(format, n, &a, &vec![0.0; n])
+}
+
+/// Four devices in a row: each wired to the next, and to no other.
+const ROW: &str = "\
+version: 1
+
+networks:
+  - id: wire-01
+    kind: wired
+    devices: [dev-0, dev-1]
+  - id: wire-12
+    kind: wired
+    devices: [dev-1, dev-2]
+  - id: wire-23
+    kind: wired
+    devices: [dev-2, dev-3]
+
+devices:
+  - id: dev-0
+    class: cpu
+  - id: dev-1
+    class: cpu
+  - id: dev-2
+    class: cpu
+  - id: dev-3
+    class: cpu
+";
+
+fn settings() -> Settings {
+    Settings { data: Data::generated(11, 64, Distribution::Normal), ..Settings::default() }
+}
+
+fn heat_on_four() -> (Original, Places, DeviceMapInput) {
+    (Original::Linear(heat_step(8, 4, 0.2, Format::F64)), Places::grid([8, 4, 1], 1.0).unwrap(), DeviceMapInput::from_nodes(4).unwrap())
+}
+
+#[test]
+fn a_local_linear_model_is_converted_without_training_and_meets_the_four_conditions() {
+    let (original, places, devices) = heat_on_four();
+    let c = sn::convert(&original, &places, &devices, &settings()).unwrap();
+    assert!(c.direct);
+    assert_eq!(c.equivalence.steps, 0);
+    assert_eq!(c.equivalence.kind, "task_metric");
+    assert_eq!(c.equivalence.metric, "one_minus_relative_l2");
+    assert!(c.equivalence.value >= 0.99, "{}", c.equivalence.value);
+    assert_eq!(c.equivalence.data_sha256.len(), 64);
+    assert_eq!(c.kind, PlanKind::StructureNative);
+    assert_eq!(c.conditions, Conditions { device_mapping: true, matching: true, neighbor_only: true, global_model: true });
+    // one small model per device, and a global model that reads summaries no larger than the limit
+    assert_eq!(c.plan.parts.len(), 4);
+    let g = c.plan.global.as_ref().expect("a converted model always has a global model");
+    assert!(g.summary_dimension >= 1 && g.summary_dimension <= 8);
+    assert_eq!(g.links.len(), 4);
+    assert!(c.plan.parts.iter().any(|p| p.device == g.device));
+    // the plan's interfaces are the neighbouring small models
+    let pairs: Vec<(usize, usize)> = c.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+    assert_eq!(pairs, c.decided.parts.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>());
+    assert!(!pairs.is_empty());
+    // the conversion without training starts with a correction of zero and reproduces the original
+    let x: Vec<f64> = (0..32).map(|i| (i as f64 * 0.37).sin()).collect();
+    let run = c.model.run(&x).unwrap();
+    assert!(run.corrections.iter().all(|&g| g == 0.0));
+    let want = original.eval(&x).unwrap();
+    for (a, b) in run.outputs.iter().zip(&want) {
+        assert!((a - b).abs() <= 1e-14, "{a} {b}");
+    }
+    // only neighbours exchanged values
+    assert!(run.exchanged.iter().all(|&(a, b, _)| c.decided.are_neighbors(a, b)));
+    // the same weights at every place: the walls are missing neighbours, not other weights
+    assert!(c.sharing.shared);
+    assert_eq!(c.sharing.reason, "same_stencil");
+    assert!(c.sharing.weights_sha256.windows(2).all(|w| w[0] == w[1]));
+    // the plan says all of it
+    let json = c.plan_json();
+    assert!(json.contains("\"kind\":\"structure_native\""));
+    assert!(json.contains("\"structure_native\":{\"device_mapping\":true,\"matching\":true,\"neighbor_only\":true,\"global_model\":true}"));
+    assert!(json.contains("\"equivalence\":{\"kind\":\"task_metric\",\"metric\":\"one_minus_relative_l2\""));
+    for key in ["\"threshold\":\"99/100\"", "\"data_sha256\":", "\"seed\":0", "\"steps\":0", "\"artifact\":\"global.json\""] {
+        assert!(json.contains(key), "{key}");
+    }
+}
+
+#[test]
+fn two_conversions_give_the_same_bytes() {
+    let (original, places, devices) = heat_on_four();
+    let a = sn::convert(&original, &places, &devices, &settings()).unwrap();
+    let b = sn::convert(&original, &places, &devices, &settings()).unwrap();
+    assert_eq!(a.plan_json(), b.plan_json());
+    assert_eq!(a.artifacts, b.artifacts);
+    // every part's description is the file the plan names
+    for p in &a.plan.parts {
+        let path = p.artifact.as_ref().unwrap();
+        let text = &a.artifacts.iter().find(|(name, _)| name == path).unwrap().1;
+        assert_eq!(p.artifact_sha256.as_deref(), Some(dyne_split::sha256::sha256_hex(text.as_bytes()).as_str()));
+    }
+}
+
+#[test]
+fn a_result_that_misses_a_condition_is_not_called_structure_native() {
+    let (original, places, devices) = heat_on_four();
+    // no global model
+    let c = sn::convert(&original, &places, &devices, &Settings { global: GlobalSetting::Forbid, ..settings() }).unwrap();
+    assert_eq!(c.kind, PlanKind::Distributed);
+    assert!(!c.conditions.global_model);
+    assert!(c.plan.global.is_none());
+    assert!(c.plan_json().contains("\"kind\":\"distributed\""));
+    assert!(c.plan_json().contains("\"global_model\":false"));
+    // parts given by hand, not found by matching
+    let by_hand: Vec<usize> = (0..32).map(|i| (i % 8) / 2).collect();
+    let c = sn::convert(&original, &places, &devices, &Settings { assignment: Some(by_hand), ..settings() }).unwrap();
+    assert_eq!(c.kind, PlanKind::Distributed);
+    assert_eq!(c.conditions, Conditions { device_mapping: true, matching: false, neighbor_only: true, global_model: true });
+    // the kind follows the conditions and nothing else
+    let all = Conditions { device_mapping: true, matching: true, neighbor_only: true, global_model: true };
+    assert_eq!(PlanKind::of(&all, true, true), PlanKind::StructureNative);
+    for k in 0..4 {
+        let mut one_missing = all;
+        match k {
+            0 => one_missing.device_mapping = false,
+            1 => one_missing.matching = false,
+            2 => one_missing.neighbor_only = false,
+            _ => one_missing.global_model = false,
+        }
+        assert_ne!(PlanKind::of(&one_missing, true, true), PlanKind::StructureNative);
+    }
+    assert_eq!(PlanKind::of(&Conditions { global_model: false, ..all }, false, false), PlanKind::ExactPartition);
+}
+
+#[test]
+fn the_structural_check_follows_what_each_computation_reads() {
+    let (original, places, devices) = heat_on_four();
+    let c = sn::convert(&original, &places, &devices, &Settings { matcher: Default::default(), ..settings() }).unwrap();
+    let pairs: Vec<(usize, usize)> = c.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+    let good = sn::check::check(&c.model, &pairs, 8);
+    assert!(good.neighbor_only(true), "{:?}", good.violations);
+    // a place that reads a place of a part that is not a neighbour breaks the first two properties
+    let far = (0..4).flat_map(|a| (0..4).map(move |b| (a, b))).find(|&(a, b)| a != b && !c.decided.are_neighbors(a, b));
+    if let Some((a, b)) = far {
+        let mut model = c.model.clone();
+        let (i, j) = (model.places_of(a)[0], model.places_of(b)[0]);
+        model.neighbors[i].push(j);
+        let bad = sn::check::check(&model, &pairs, 8);
+        assert!(!bad.own_and_interfaces_only && !bad.reach_within_rounds);
+        assert!(!bad.neighbor_only(true));
+        assert!(!bad.violations.is_empty());
+    }
+    // a summary larger than the limit is not accepted
+    assert!(!sn::check::check(&c.model, &pairs, 0).global_reads_summaries_only);
+}
+
+#[test]
+fn neighbours_need_connected_places_and_devices_that_talk_directly() {
+    // 8 places in a ring, 4 devices in a row: the ring's closing edge joins the two ends of the row, which do not
+    // talk directly
+    let n = 8;
+    let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
+    let places = Places::from_edges(n, &edges).unwrap();
+    let mut a = vec![0.0; n * n];
+    for i in 0..n {
+        a[i * n + i] = 0.5;
+        a[i * n + (i + 1) % n] = 0.25;
+        a[i * n + (i + n - 1) % n] = 0.25;
+    }
+    let original = Original::Linear(LinearModel::from_dense(Format::F64, n, &a, &vec![0.0; n]));
+    let devices = DeviceMapInput::from_yaml(ROW).unwrap();
+    let assignment: Vec<usize> = (0..n).map(|i| i / 2).collect();
+    let s = Settings { assignment: Some(assignment), metric_threshold: Rational::ZERO, direct_conversion: true, ..settings() };
+    // the closing edge carries a coefficient, so the Jacobian cannot be cut out whole: training would be needed
+    let e = sn::convert(&original, &places, &devices, &s).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED");
+    // the rule itself: places 7 and 0 are connected, parts 3 and 0 are not neighbours
+    let graph = places.graph(&Neighbors::Coupling).unwrap();
+    let ids: Vec<String> = (0..4).map(|k| format!("dev-{k}")).collect();
+    let resource = devices.resource().unwrap();
+    let d = sn::neighbors::decide(&graph, &(0..n).map(|i| i / 2).collect::<Vec<_>>(), &ids, &resource).unwrap();
+    assert_eq!(d.parts.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(), vec![(0, 1), (1, 2), (2, 3)]);
+    assert_eq!(d.dropped, vec![(0, 7)]);
+    assert_eq!(d.place[0], vec![1]);
+    assert_eq!(d.place[7], vec![6]);
+    assert_eq!(d.parts[0].network.as_deref(), Some("wire-01"));
+    assert_eq!((d.parts[0].a_to_b.clone(), d.parts[0].b_to_a.clone()), (vec![1], vec![2]));
+}
+
+#[test]
+fn neighbours_are_decided_again_only_when_the_revision_goes_up_and_the_weights_stay() {
+    let original = Original::Linear(heat_step(8, 1, 0.2, Format::F64));
+    let places = Places::sequence(8).unwrap();
+    let devices = DeviceMapInput::from_yaml(ROW).unwrap();
+    let mut c = sn::convert(&original, &places, &devices, &settings()).unwrap();
+    assert_eq!(c.kind, PlanKind::StructureNative);
+    let before = (c.plan.interfaces.clone(), c.sharing.weights_sha256.clone(), c.model.local.clone());
+    let weights_files = |c: &sn::Converted| -> Vec<(String, String)> { c.artifacts.iter().filter(|(p, _)| p.ends_with(".weights.json")).cloned().collect() };
+    let files = weights_files(&c);
+    let mut resource = devices.resource().unwrap();
+    // nothing observed: the same revision, nothing decided
+    assert!(!c.redecide(&resource).unwrap());
+    assert_eq!(c.plan.interfaces, before.0);
+    // the wire between the second and the third device stops carrying anything
+    assert!(resource.set_observed_strength("wire-12", Rational::ZERO).unwrap());
+    assert!(c.redecide(&resource).unwrap());
+    assert_eq!(c.decided.revision, resource.revision);
+    assert_ne!(c.plan.interfaces, before.0);
+    assert_eq!(c.plan.interfaces.len(), before.0.len() - 1);
+    assert!(!c.decided.dropped.is_empty());
+    // every interface left joins devices that talk directly
+    let graph = resource.graph();
+    for i in &c.plan.interfaces {
+        let (a, b) = (graph.device(&i.link[0]).unwrap(), graph.device(&i.link[1]).unwrap());
+        assert!(graph.direct(a, b).is_some());
+    }
+    // the small models were not rebuilt: same weights, same files, and they still give outputs
+    assert_eq!(c.sharing.weights_sha256, before.1);
+    assert_eq!(c.model.local, before.2);
+    assert_eq!(weights_files(&c), files);
+    let run = c.run(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]).unwrap();
+    assert!(run.outputs.iter().all(|v| v.is_finite()));
+    // the row is cut in two, so the global model no longer reaches every part: a passing state, reported, and
+    // not a change of what the model is
+    assert_eq!(c.degraded.len(), 2);
+    assert_eq!(c.warnings.len(), 1);
+    assert_eq!(c.warnings[0].code.as_str(), "W_DEGRADED");
+    assert_eq!(c.kind, PlanKind::StructureNative);
+    assert!(c.degraded.iter().all(|&p| run.corrections[p] == 0.0));
+    assert!(run.exchanged.iter().all(|&(a, b, _)| c.decided.are_neighbors(a, b)));
+    // again without a change: nothing happens
+    let again = c.plan.interfaces.clone();
+    assert!(!c.redecide(&resource).unwrap());
+    assert_eq!(c.plan.interfaces, again);
+}
+
+#[test]
+fn a_model_that_reads_less_far_than_its_target_travels_is_refused() {
+    let (original, places, devices) = heat_on_four();
+    let target = |c: u64| Target { kind: "wave".to_string(), c: Rational::from_int(c), dt: Rational::ONE, spacing: Rational::ONE };
+    let e = sn::convert(&original, &places, &devices, &Settings { target: Some(target(2)), ..settings() }).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_RECEPTIVE_FIELD");
+    let json = e.to_json();
+    assert!(json.contains('1') && json.contains('2'), "{json}");
+    // c × dt ÷ spacing is rounded up
+    let t = Target { kind: "wave".to_string(), c: Rational::new(3, 2).unwrap(), dt: Rational::ONE, spacing: Rational::ONE };
+    assert_eq!(t.required_reach().unwrap(), 2);
+    assert!(sn::convert(&original, &places, &devices, &Settings { target: Some(target(1)), ..settings() }).is_ok());
+}
+
+#[test]
+fn places_are_connected_by_couplings_by_nearest_places_or_by_radius() {
+    let grid = Places::grid([3, 3, 1], 0.5).unwrap();
+    let by_coupling = grid.graph(&Neighbors::Coupling).unwrap();
+    assert_eq!(by_coupling.adj[4], vec![1, 3, 5, 7]);
+    assert_eq!(by_coupling.adj[0], vec![1, 3]);
+    assert_eq!(by_coupling.within(2).adj[0], vec![1, 2, 3, 4, 6]);
+    let by_radius = grid.graph(&Neighbors::Radius { radius: Rational::parse("0.5").unwrap() }).unwrap();
+    assert_eq!(by_radius, by_coupling);
+    let wide = grid.graph(&Neighbors::Radius { radius: Rational::parse("0.75").unwrap() }).unwrap();
+    assert_eq!(wide.adj[4].len(), 8);
+    // the nearest two of a corner are its two grid neighbours; the relation is made symmetric
+    let knn = grid.graph(&Neighbors::Knn { k: 2 }).unwrap();
+    assert!(knn.adj[0].contains(&1) && knn.adj[0].contains(&3));
+    for (a, list) in knn.adj.iter().enumerate() {
+        assert!(list.iter().all(|&b| knn.adj[b].contains(&a)));
+    }
+    // positions alone have no couplings
+    let loose = Places::from_positions(vec![[0.0; 3], [1.0, 0.0, 0.0]]).unwrap();
+    assert_eq!(loose.graph(&Neighbors::Coupling).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    assert_eq!(loose.graph(&Neighbors::Knn { k: 1 }).unwrap().adj, vec![vec![1], vec![0]]);
+    assert_eq!(Places::from_edges(2, &[(0, 5)]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    assert_eq!(Neighbors::parse("knn:4").unwrap(), Neighbors::Knn { k: 4 });
+    assert_eq!(Neighbors::parse("radius:0.5").unwrap().text(), "radius:1/2");
+    assert_eq!(Neighbors::parse("nearest").unwrap_err().code.as_str(), "E_BAD_INPUT");
+}

@@ -83,6 +83,8 @@ pub mod rational;
 pub mod realtime_run;
 pub mod resource;
 pub mod sha256;
+#[cfg(feature = "std")]
+pub mod sn;
 pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;
