@@ -43,6 +43,7 @@ pub mod boards_sim;
 pub mod build;
 pub mod builtin_run;
 pub mod central;
+pub mod clock;
 #[cfg(feature = "std")]
 pub mod commands;
 pub mod device_graph;
@@ -57,6 +58,8 @@ pub mod exec;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
+#[cfg(feature = "std")]
+pub mod heal;
 pub mod instructions;
 pub mod json;
 pub mod lbm_digest;
