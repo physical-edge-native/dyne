@@ -19,6 +19,19 @@
 //! ]}
 //! ```
 //!
+//! A graph that holds couplings as blocks ([`crate::blocks::Block`]) has a fourth list after `"couplings"`, one
+//! block per line, sorted by the first receiving and then the first sending unit:
+//!
+//! ```json
+//! "blocks":[
+//! {"src":[0,3],"dst":[3,4],"kind":"info","bytes":4,"timescale_s":"inf","weights":{"file":"model.onnx","offset":128,"shape":[4,3],"dtype":"f32","sha256":"…"},"row_abs_sum":["3/2","1/4","7/8","1/1"]}
+//! ]}
+//! ```
+//!
+//! The key is written only when there are blocks, so a graph without blocks has the bytes and the hash it always
+//! had. In the canonical form the weights' `file` and `offset` are left out: where a model's weights are stored
+//! is not part of the model, their SHA-256 is.
+//!
 //! `reach` is `{"kind":"finite","hops":N}`, `{"kind":"decaying","length":"n/d"}` or `{"kind":"global"}`;
 //! `timescale_s` is `"n/d"` or `"inf"`; `kind` is `flux`, `constraint` or `info`.
 //!
@@ -127,6 +140,15 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
             Timescale::Inf => o.push_str("\"inf\""),
         }
         let _ = write!(o, ",\"kind\":\"{}\",\"bytes\":{},\"raw\":{},\"span\":{}}}", c.kind.name(), c.bytes, c.raw, c.span);
+    }
+    // the blocks, only when there are any: a graph without blocks keeps the bytes it always had. The file form
+    // says where the weights are; the canonical form (the hash) does not: a path is not part of a model
+    if !g.blocks().is_empty() {
+        o.push_str("\n],\n\"blocks\":[");
+        for (i, b) in g.blocks().iter().enumerate() {
+            o.push_str(if i == 0 { "\n" } else { ",\n" });
+            o.push_str(&b.text(labels));
+        }
     }
     o.push_str("\n]}\n");
     o
@@ -319,13 +341,60 @@ fn coupling_of(v: &Value, i: usize) -> Result<Coupling, GraphError> {
     Ok(Coupling { src: int(v, &place, "src")?, dst: int(v, &place, "dst")?, base, factor, timescale_s, kind, bytes: int(v, &place, "bytes")?, raw, span })
 }
 
+fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
+    use crate::blocks::{Block, WeightRef};
+    let place = format!("blocks[{i}]");
+    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum"])?;
+    let pair = |key: &str| -> Result<(u64, u64), GraphError> {
+        match need(v, &place, key)?.as_arr() {
+            Some([a, b]) => match (a.as_u64(), b.as_u64()) {
+                (Some(a), Some(b)) => Ok((a, b)),
+                _ => bad(&place, format!("\"{key}\" must be [first unit, count]")),
+            },
+            _ => bad(&place, format!("\"{key}\" must be [first unit, count]")),
+        }
+    };
+    let ((src_first, src_count), (dst_first, dst_count)) = (pair("src")?, pair("dst")?);
+    let Some(kind) = need(v, &place, "kind")?.as_str().and_then(Kind::from_name) else {
+        return bad(&place, "\"kind\" must be \"flux\", \"constraint\" or \"info\"");
+    };
+    let tv = need(v, &place, "timescale_s")?;
+    let timescale_s = if tv.as_str() == Some("inf") { Timescale::Inf } else { Timescale::Seconds(rational_of(tv, &place, "timescale_s")?) };
+    let w = need(v, &place, "weights")?;
+    let wplace = format!("{place}.weights");
+    members(w, &wplace, &["file", "offset", "shape", "dtype", "sha256"])?;
+    let shape = match need(w, &wplace, "shape")?.as_arr() {
+        Some([a, b]) => match (a.as_u64(), b.as_u64()) {
+            (Some(a), Some(b)) => [a, b],
+            _ => return bad(&wplace, "\"shape\" must be [receiving units, sending units]"),
+        },
+        _ => return bad(&wplace, "\"shape\" must be [receiving units, sending units]"),
+    };
+    let dtype = match need(w, &wplace, "dtype")?.as_str() {
+        Some("f32") => crate::num::Format::F32,
+        Some("f64") => crate::num::Format::F64,
+        _ => return bad(&wplace, "\"dtype\" must be \"f32\" or \"f64\""),
+    };
+    let sha256 = match need(w, &wplace, "sha256")?.as_str() {
+        Some(s) if s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) => s.into(),
+        _ => return bad(&wplace, "\"sha256\" must be 64 hexadecimal digits in lower case"),
+    };
+    let file = opt_str(w, &wplace, "file")?.unwrap_or_default();
+    let offset = if w.get("offset").is_some() { int(w, &wplace, "offset")? } else { 0 };
+    let Some(sums) = need(v, &place, "row_abs_sum")?.as_arr() else {
+        return bad(&place, "\"row_abs_sum\" must be a list");
+    };
+    let row_abs_sum = sums.iter().map(|x| rational_of(x, &place, "row_abs_sum")).collect::<Result<Vec<_>, _>>()?;
+    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum })
+}
+
 /// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
 pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     let v = match json::parse(text) {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -337,7 +406,11 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     let fields = list("fields")?.iter().enumerate().map(|(i, x)| field_of(x, i)).collect::<Result<Vec<_>, _>>()?;
     let units = list("units")?.iter().enumerate().map(|(i, x)| unit_of(x, i)).collect::<Result<Vec<_>, _>>()?;
     let couplings = list("couplings")?.iter().enumerate().map(|(i, x)| coupling_of(x, i)).collect::<Result<Vec<_>, _>>()?;
-    CouplingGraph::new(fields, units, couplings)
+    if v.get("blocks").is_none() {
+        return CouplingGraph::new(fields, units, couplings);
+    }
+    let blocks = list("blocks")?.iter().enumerate().map(|(i, x)| block_of(x, i)).collect::<Result<Vec<_>, _>>()?;
+    CouplingGraph::with_blocks(fields, units, couplings, blocks)
 }
 
 /// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too.

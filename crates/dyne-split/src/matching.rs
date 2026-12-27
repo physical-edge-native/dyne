@@ -621,6 +621,8 @@ struct Ctx<'a> {
     /// the step rate: the fastest update rate of any unit
     step_rate: Ratio,
     evals: core::cell::Cell<u64>,
+    /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
+    furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
 }
 
 struct Eval {
@@ -678,7 +680,18 @@ impl<'a> Ctx<'a> {
 
     /// The objective of the assignment `dev_of_block`, or `None` if it breaks a hard rule.
     fn eval(&self, dev_of_block: &[usize]) -> Option<Eval> {
-        self.eval_why(dev_of_block).ok()
+        match self.eval_why(dev_of_block) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                // keep the failure of the assignment that got furthest through the rules, the first such
+                let rank = rule_rank(e.code);
+                let mut far = self.furthest.borrow_mut();
+                if far.as_ref().is_none_or(|(r, _)| rank > *r) {
+                    *far = Some((rank, e));
+                }
+                None
+            }
+        }
     }
 
     fn eval_why(&self, dev_of_block: &[usize]) -> Result<Eval, MatchError> {
@@ -858,6 +871,24 @@ impl<'a> Ctx<'a> {
 
     fn key(&self, dev_of_block: &[usize]) -> Option<Objective> {
         self.eval(dev_of_block).map(|e| e.objective)
+    }
+}
+
+/// The place of a mandatory rule in the order in which the rules are looked at when no assignment keeps them
+/// all: the error reported is that of the first rule which no assignment keeps together with all rules before it.
+fn rule_rank(code: crate::error::ErrorCode) -> u8 {
+    use crate::error::ErrorCode as E;
+    match code {
+        E::PinnedConflict => 1,
+        E::NoSensorDevice => 2,
+        E::ConstraintTooLarge => 3,
+        E::InfeasibleMemory => 4,
+        E::InfeasibleCompute => 5,
+        E::TopologyDisconnected => 6,
+        E::InfeasibleLatency => 7,
+        E::InfeasibleBandwidth => 8,
+        E::InfeasiblePower => 9,
+        _ => 0,
     }
 }
 
@@ -1488,13 +1519,27 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
             if let Some(s) = &x.sensor {
                 if !block_sensors[b].contains(s) {
-                    if !used.iter().any(|&d| supply.devices[d].sensors.contains(s)) {
-                        return Err(SplitError::no_sensor_device(u as u64, s.clone()));
-                    }
                     block_sensors[b].push(s.clone());
                 }
             }
         }
+    }
+    // the rules are looked at in the order in which their errors are reported: units fixed to different devices
+    // (above), then sensors, then groups too large for any device
+    for (b, us) in blocks.iter().enumerate() {
+        for &u in us {
+            let Some(s) = &demand.units[u].sensor else { continue };
+            let has = |d: usize| supply.devices[d].sensors.contains(s);
+            let ok = match block_pin[b] {
+                Some(d) => has(d),
+                None => used.iter().any(|&d| has(d)),
+            };
+            if !ok {
+                return Err(SplitError::no_sensor_device(u as u64, s.clone()));
+            }
+        }
+    }
+    for (b, us) in blocks.iter().enumerate() {
         // a block of more than one unit must fit some device (REQ-SP-1)
         let largest = used.iter().map(|&d| mem_limit[d]).max().unwrap_or(0);
         if us.len() > 1 && block_memory[b] > largest {
@@ -1620,6 +1665,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         interval_lcm,
         step_rate,
         evals: core::cell::Cell::new(0),
+        furthest: core::cell::RefCell::new(None),
     })
 }
 
@@ -1779,15 +1825,34 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         sort(&mut cands);
     }
     if cands.is_empty() {
-        // say why: the first reason found for the simplest candidate
-        let flat = vec![1u128; ctx.supply.devices.len()];
-        let a = match bisect(ctx, &orders, &chain, &flat, None, false) {
-            Some(a) => a,
-            None => vec![ctx.used[0]; nb],
-        };
-        return Err(match ctx.eval_why(&a) {
-            Err(e) => e,
-            Ok(_) => bad_input("graph.units.pin", "the units fixed to devices and the sensors leave no assignment".to_string()),
+        // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
+        // look only at the memory (largest groups first, each on the allowed device with the most room left, or
+        // on the first that still has room), so that a later rule is named when the memory can be kept.
+        let mut by_memory: Vec<usize> = (0..nb).collect();
+        by_memory.sort_by(|&x, &y| ctx.block_memory[y].cmp(&ctx.block_memory[x]).then(x.cmp(&y)));
+        for most_room in [true, false] {
+            let mut room: Vec<u64> = ctx.mem_limit.clone();
+            let mut a = vec![ctx.used[0]; nb];
+            for &b in &by_memory {
+                let allowed = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d));
+                let pick = if most_room {
+                    allowed.max_by(|&x, &y| room[x].cmp(&room[y]).then(y.cmp(&x)))
+                } else {
+                    let all: Vec<usize> = allowed.collect();
+                    all.iter().copied().find(|&d| room[d] >= ctx.block_memory[b]).or(all.first().copied())
+                };
+                if let Some(d) = pick {
+                    a[b] = d;
+                    room[d] = room[d].saturating_sub(ctx.block_memory[b]);
+                }
+            }
+            if let Some(e) = ctx.eval(&a) {
+                return Ok(vec![Candidate { label: "groups placed by memory, largest first".to_string(), assign: a, objective: e.objective }]);
+            }
+        }
+        return Err(match ctx.furthest.borrow_mut().take() {
+            Some((_, e)) => e,
+            None => bad_input("graph.units.pin", "the units fixed to devices and the sensors leave no assignment".to_string()),
         });
     }
     Ok(cands)

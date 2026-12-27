@@ -76,6 +76,16 @@ class DyneFromPython(unittest.TestCase):
         self.assertIn("ran 30 steps", text)
         self.assertTrue(text.rstrip().endswith("equal to one device bit for bit: yes"), text)
         self.assertIn("ran 5 steps", dyne.run(out.directory, steps=5))
+        stats_path = os.path.join(self.dir, "stats.json")
+        dyne.run(out.directory, steps=5, stats=stats_path)
+        import json
+        import struct
+        with open(stats_path, "r", encoding="utf-8") as f:
+            stats = json.load(f)
+        self.assertEqual((stats["steps"], stats["equal_to_single"], len(stats["values"])), (5, None, 16 * 10))
+        # the decimal numbers read back to the bits the file states
+        self.assertEqual([struct.pack(">d", v).hex() for v in stats["values"]], stats["values_bits"])
+        self.assertEqual(sum(i["exchanges"] for i in stats["interfaces"]) % 5, 0)
 
     def test_errors_carry_the_code(self):
         missing = os.path.join(self.dir, "nothing")
