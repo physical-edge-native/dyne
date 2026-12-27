@@ -7,7 +7,8 @@
 Converts the ONNX file with scripts/onnx_import.py (dense layers and the activations it lists) into a temporary
 .dynm file, then runs dyne-split-run on it: the network is split over N devices, each split is run on the PC with one
 thread per device and checked bit for bit against mlp-core's unsplit inference. The exit status is dyne-split-run's
-(1 if any split is not bit-exact), or 2 if the ONNX file cannot be converted. A model with unsupported operators
+(1 if any split is not bit-exact). An ONNX file that cannot be converted gives one line of JSON with the code
+E_BAD_INPUT on standard error and exit status 1. A model with unsupported operators
 stops first: dyne-onnx-ops (Rust, issue #561) writes one line of JSON with the code E_UNSUPPORTED_OP on standard
 error, listing every unsupported operator, and the exit status is 1.
 
@@ -17,6 +18,7 @@ Needs numpy and onnx (pip install numpy onnx).
 Written by an AI assistant (Claude Code), 2026-12-26.
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -48,9 +50,12 @@ def main():
         sys.exit(r.returncode)
     try:
         data, n_in, layers, n_params, f32w = onnx_import.convert(a.onnx, a.dtype)
-    except Exception as e:  # unsupported operations, shapes or a missing onnx package
-        print(f'dyne_split_onnx: cannot convert {a.onnx}: {e}', file=sys.stderr)
-        sys.exit(2)
+    except Exception as e:  # a form that cannot be converted, or a missing onnx package
+        err = {'code': 'E_BAD_INPUT', 'message': f'bad input at {a.onnx}: {e}',
+               'details': {'location': a.onnx, 'reason': str(e)}}
+        sys.stderr.buffer.write((json.dumps(err, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8'))
+        sys.stderr.flush()
+        sys.exit(1)
     for m in onnx_import.check_limits(n_in, layers, n_params):
         print('note: ' + m)
     if not os.path.exists(a.bin):

@@ -101,6 +101,18 @@ def main():
     report('reordered nodes: the same operators and counts',
            [(o['op'], o['count']) for o in ops2] == [(w[0], w[1]) for w in want])
 
+    # a supported operator in a form the importer cannot convert: the same JSON form, code E_BAD_INPUT
+    r3, out3 = run_import(onnx_check.model_reject('sub_after_layer'), 'unconvertible')
+    lines3 = r3.stderr.decode('utf-8').splitlines()
+    try:
+        err3 = json.loads(lines3[0]) if len(lines3) == 1 else {}
+    except ValueError:
+        err3 = {}
+    report('unconvertible form: exit status 1, one JSON line with code E_BAD_INPUT, location and reason, no file',
+           r3.returncode == 1 and list(err3) == ['code', 'message', 'details'] and err3.get('code') == 'E_BAD_INPUT'
+           and sorted(err3.get('details', {})) == ['location', 'reason'] and not os.path.exists(out3),
+           f'exit {r3.returncode}, {len(lines3)} lines')
+
     # the two lists of supported operators
     exe = a.ops_bin or os.path.join(os.path.dirname(HERE), 'target', 'release',
                                     'dyne-onnx-ops' + ('.exe' if os.name == 'nt' else ''))
