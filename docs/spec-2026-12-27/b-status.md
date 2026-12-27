@@ -24,6 +24,7 @@ Written by an AI assistant (Claude Code), 2026-12-27. Branch `561-coupling-graph
 | REQ-TPL-4, first two rules | `instantiate` | `template::tests::solids_part_the_room_and_openings_join_it` |
 | REQ-TPL-4, third rule | `template::rebuild`: computes again only the couplings within one stencil of a changed place; the result equals `instantiate` | `opening_a_door_rebuilds_only_around_it`, `a_changed_coefficient_rebuilds_only_around_it_and_a_changed_grid_everything` |
 | REQ-AN-3 | `template::equations::{heat, wave, vibration, lbm}` | `heat_has_the_analytic_attributes`, `wave_vibration_and_lbm`, `coefficients_that_vary_give_a_factor_per_coupling` |
+| REQ-AN-2, REQ-AN-1 (the representative point is recorded) | `entries::vertex_model_analysed`: central differences with the fixed step 1/1024 at the model's initial state | `entries::tests::strengths_measured_on_the_model` |
 | REQ-AN-4 | `entries::dense_network` | `dense_network_follows_the_weights` |
 | REQ-AN-5 | `entries::mjcf` | `mjcf_gives_joints_tree_and_groups` |
 | Section 21, the seven equations | `template::equations` | `the_seven_equations_differ_in_structure` |
@@ -37,11 +38,9 @@ and `entries::mlp`, which need `std`.
 ## Not in
 
 - REQ-IR-6, the command-line flag `--from-graph`: the reader is here; the flag belongs to the commands.
-- REQ-AN-2, the automatic Jacobian of a `VertexModel` (dual numbers or fixed differences): not done. Without a
-  declared strength the entry uses the problem's own couplings if it has them, else 1.
+- REQ-AN-2 by dual numbers: not done; the fixed-step central difference is (`entries::vertex_model_analysed`).
 - REQ-IN-4 with a coefficient per place from a file, and REQ-IN-7 (shape from a voxel file): refused with
   `E_BAD_INPUT`, not ignored; such a `ProblemInstance` is built in code.
-- REQ-AN-1 for nonlinear models (a representative point): not done.
 
 ## Deviations
 
