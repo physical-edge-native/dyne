@@ -626,8 +626,31 @@ fn the_realtime_mode_goes_to_the_matcher() {
     let err = fails(&["partition", s(&fast), "--devices", "3", "--mode", "realtime", "-o", s(&none)], "E_INFEASIBLE_LATENCY");
     assert!(err.contains("\"timescale_s\""), "{err}");
     assert!(!none.exists());
-    // running a realtime plan is not in this command yet, and it says so instead of running it as an exact one
-    assert!(fails(&["run", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
+    // the run: messages arrive after the network's latency, and the final state is compared by a tolerance.
+    // This problem changes too fast for it: one step late at every interface is outside the tolerance, and
+    // the command says so
+    let err = fails(&["run", s(&out), "--verify-single"], "E_MODE_UNSUPPORTED");
+    assert!(err.contains("\"mode\":\"realtime\"") && err.contains("within the tolerance 1e-5: NO"), "{err}");
+    let unchecked = ok(&["run", s(&out)]);
+    assert!(unchecked.contains("within the tolerance 1e-5: NO"), "{unchecked}");
+    // a problem that changes a thousand times more slowly stays within it
+    let slower = dir.join("slower.toml");
+    std::fs::write(&slower, HEAT.replace("alpha = 0.5", "alpha = 0.00001")).unwrap();
+    let out_slower = dir.join("out-slower");
+    ok(&["partition", s(&slower), "--devices", "3", "--mode", "realtime", "-o", s(&out_slower)]);
+    let report = ok(&["run", s(&out_slower), "--verify-single"]);
+    assert!(report.contains("mode realtime: "), "{report}");
+    assert!(report.contains(" late, 0 lost, "), "{report}");
+    assert!(report.trim_end().ends_with(": yes"), "{report}");
+    let difference: f64 = report.split("from one device: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(difference > 0.0 && difference <= 1e-5, "{report}");
+    // late values make it another result than the exact plan's run, and the same one every time
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    let exact_slower = dir.join("exact-slower");
+    ok(&["partition", s(&slower), "--devices", "3", "-o", s(&exact_slower)]);
+    assert_ne!(sha(&report), sha(&ok(&["run", s(&exact_slower)])));
+    assert_eq!(ok(&["run", s(&out_slower), "--verify-single"]), report);
+    // another kind of input has no realtime run here
     fails(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--task", "train", "-o", s(&none)], "E_MODE_UNSUPPORTED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
