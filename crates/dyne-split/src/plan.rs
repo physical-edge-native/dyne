@@ -347,6 +347,15 @@ impl Default for PlanOptions {
     }
 }
 
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
 /// Seconds as a rational from attoseconds.
 fn seconds(attoseconds: u128) -> String {
     ratio(attoseconds, 1_000_000_000_000_000_000).text()
@@ -436,14 +445,16 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             (false, true) => Flow::BToA,
             _ => Flow::Both,
         };
-        let mut period = u64::MAX;
+        // one period for the interface: one that suits both directions
+        let mut period = 0u64;
         let mut halo = 0;
         for d in [&i.a_to_b, &i.b_to_a] {
             if d.bytes > 0 {
-                period = period.min(d.period_steps);
+                period = gcd(period, d.period_steps);
                 halo = halo.max(d.halo_width);
             }
         }
+        let period = period.max(1);
         let per_step = if i.iterative {
             PerStep::UntilConverged { tolerance: options.tolerance, max_exchanges: options.max_exchanges }
         } else {
@@ -962,5 +973,143 @@ impl PartitionPlan {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part")));
         }
         Ok(part)
+    }
+}
+
+impl PartitionPlan {
+    /// The exchange table the runtime follows, read from this plan's interfaces: for every interface and every
+    /// direction its `direction` allows, the units of the sending part that the other part reads and that lie
+    /// within `halo_width` of the border, sent every `period_steps` steps.
+    ///
+    /// The plan is checked against the graph on the way (REQ-EXC-2, `E_PLAN_INVALID`): every edge between two
+    /// parts must be served by an interface whose direction allows it, whose halo is wide enough for it, and whose
+    /// period delivers the value before it is read.
+    pub fn exchange_table(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
+        use crate::exec::{ExchangeTable, Flow as TableFlow};
+        let n = demand.units.len();
+        let part = self.part_of_units(n)?;
+        let interval = demand.intervals()?;
+        let invalid = |rule: &str, place: String, reason: String| SplitError::plan_invalid(rule, place, reason);
+        // interface of every pair of parts
+        let mut of_pair: alloc::collections::BTreeMap<(usize, usize), usize> = Default::default();
+        for (k, i) in self.interfaces.iter().enumerate() {
+            if i.a >= i.b || i.b >= self.parts.len() || of_pair.insert((i.a, i.b), k).is_some() {
+                return Err(invalid("REQ-PLAN-1", format!("interfaces[{k}]"), "an interface joins two different parts, lower first, once".to_string()));
+            }
+            if i.exchange.period_steps == 0 {
+                return Err(invalid("REQ-EXC-1", format!("interfaces[{k}].exchange.period_steps"), "the period is at least one step".to_string()));
+            }
+        }
+        // per (interface, direction): unit -> smallest span of its cut edges; and the kinds of edges
+        struct Dir {
+            units: alloc::collections::BTreeMap<usize, u32>,
+            fast_to_slow: bool,
+            slow_to_fast: bool,
+        }
+        let mut dirs: Vec<[Dir; 2]> = (0..self.interfaces.len())
+            .map(|_| [0, 1].map(|_| Dir { units: Default::default(), fast_to_slow: false, slow_to_fast: false }))
+            .collect();
+        for e in &demand.edges {
+            let (ps, pd) = (part[e.src], part[e.dst]);
+            if ps == pd {
+                if e.kind == Kind::Constraint || e.raw {
+                    continue;
+                }
+                continue;
+            }
+            let place = format!("edge ({}, {})", e.src, e.dst);
+            if e.kind == Kind::Constraint || e.raw {
+                return Err(invalid("REQ-SP-1", place, "a constraint or raw-data edge is cut".to_string()));
+            }
+            let Some(&k) = of_pair.get(&(ps.min(pd), ps.max(pd))) else {
+                return Err(invalid("REQ-EXC-2", place, format!("parts {ps} and {pd} have an edge between them and no interface")));
+            };
+            let i = &self.interfaces[k];
+            let dir = usize::from(ps > pd);
+            let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
+            if !allowed {
+                return Err(invalid(
+                    "REQ-EXC-2",
+                    format!("interfaces[{k}].exchange.direction"),
+                    format!("the setting is one way ({}) but edge ({}, {}) goes the other way", i.exchange.direction.name(), e.src, e.dst),
+                ));
+            }
+            let (is, id) = (interval[e.src], interval[e.dst]);
+            let need = is.max(id);
+            if need % i.exchange.period_steps != 0 {
+                return Err(invalid(
+                    "REQ-EXC-2",
+                    format!("interfaces[{k}].exchange.period_steps"),
+                    format!("a period of {} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", i.exchange.period_steps, e.src, e.dst),
+                ));
+            }
+            let d = &mut dirs[k][dir];
+            let span = d.units.entry(e.src).or_insert(u32::MAX);
+            *span = (*span).min(e.span.max(1));
+            d.fast_to_slow |= is < id;
+            d.slow_to_fast |= is > id;
+        }
+        let mut flows: Vec<TableFlow> = Vec::new();
+        for (k, i) in self.interfaces.iter().enumerate() {
+            for (dir, d) in dirs[k].iter().enumerate() {
+                let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
+                if !allowed || d.units.is_empty() {
+                    continue;
+                }
+                // the halo the plan gives decides what is sent: only units within it
+                if let Some((&u, &span)) = d.units.iter().find(|&(_, &span)| span > i.exchange.halo_width) {
+                    return Err(invalid(
+                        "REQ-EXC-2",
+                        format!("interfaces[{k}].exchange.halo_width"),
+                        format!("a halo of {} is narrower than the reach of an edge from unit {u}, which lies {span} behind the border", i.exchange.halo_width),
+                    ));
+                }
+                let period = i.exchange.period_steps;
+                if period > 1 && d.fast_to_slow && d.slow_to_fast {
+                    return Err(invalid(
+                        "REQ-EXC-2",
+                        format!("interfaces[{k}].exchange.period_steps"),
+                        "edges from faster to slower units and from slower to faster ones share a direction: the period must be 1".to_string(),
+                    ));
+                }
+                let (from, to) = if dir == 0 { (i.a, i.b) } else { (i.b, i.a) };
+                flows.push(TableFlow {
+                    interface: i.id,
+                    from,
+                    to,
+                    units: d.units.keys().copied().collect(),
+                    period_steps: period,
+                    phase_steps: if d.fast_to_slow { period - 1 } else { 0 },
+                });
+            }
+        }
+        flows.sort_by_key(|f| (f.from, f.to));
+        Ok(ExchangeTable { part, parts: self.parts.len(), flows, interval })
+    }
+
+    /// Checks the plan against the graph (the part of `dyne verify` that concerns the exchange settings):
+    /// `E_PLAN_INVALID` with the rule broken and the place.
+    pub fn verify(&self, demand: &Demand) -> Result<(), SplitError> {
+        if self.version != PLAN_VERSION {
+            return Err(SplitError::plan_version(self.version));
+        }
+        self.exchange_table(demand).map(|_| ())
+    }
+
+    /// What the plan says a run of `steps` steps exchanges on every interface and direction: `(interface, from
+    /// part, to part, bytes of one exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The
+    /// runtime's measurement must equal this (REQ-EXC-2).
+    pub fn expected_exchange(&self, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
+        table
+            .flows
+            .iter()
+            .map(|f| {
+                let i = &self.interfaces[f.interface];
+                let bytes = if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
+                // the steps s < steps with s % period == phase
+                let exchanges = if steps > f.phase_steps { (steps - f.phase_steps).div_ceil(f.period_steps) } else { 0 };
+                (f.interface, f.from, f.to, bytes, exchanges)
+            })
+            .collect()
     }
 }
