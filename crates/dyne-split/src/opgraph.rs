@@ -23,7 +23,7 @@
 //! `a = scale / sqrt(var + epsilon)` per channel, the weights become `W * a` and the bias `(b - mean) * a + B`,
 //! computed in the model's number format in this order. Otherwise it stays an element-by-element node.
 //!
-//! **Numbers.** One [`Format`] for the whole model: every single operation's result is rounded to it. A model
+//! **Numbers.** One [`Format`] ([`crate::num`]) for the whole model: every single operation is done in it. A model
 //! that mixes 32-bit and 64-bit floating point stops with `E_MODE_UNSUPPORTED`.
 //!
 //! Needs the `std` feature (on by default).
@@ -43,46 +43,37 @@ use crate::onnx_run::{Attr, Dtype, Model, Node};
 /// The index of a value in [`OpGraph::values`].
 pub type ValueId = usize;
 
-/// The number format every device computes in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    /// 32-bit floating point: the result of every operation is rounded to 32 bits.
-    F32,
-    /// 64-bit floating point.
-    F64,
+pub use crate::num::Format;
+
+/// Short names for the operations of the format, each one rounded to it ([`crate::num`]).
+pub(crate) trait Arith: Copy {
+    fn r(self, v: f64) -> f64;
+    fn a(self, x: f64, y: f64) -> f64;
+    fn s(self, x: f64, y: f64) -> f64;
+    fn m(self, x: f64, y: f64) -> f64;
+    fn d(self, x: f64, y: f64) -> f64;
 }
 
-impl Format {
-    /// `v` rounded to the format.
+impl Arith for Format {
     #[inline]
-    pub fn r(self, v: f64) -> f64 {
-        match self {
-            Format::F32 => f64::from(v as f32),
-            Format::F64 => v,
-        }
-    }
-    /// The bytes of one number.
-    pub fn bytes(self) -> u64 {
-        match self {
-            Format::F32 => 4,
-            Format::F64 => 8,
-        }
+    fn r(self, v: f64) -> f64 {
+        self.round(v)
     }
     #[inline]
-    pub(crate) fn a(self, x: f64, y: f64) -> f64 {
-        self.r(x + y)
+    fn a(self, x: f64, y: f64) -> f64 {
+        self.add(x, y)
     }
     #[inline]
-    pub(crate) fn s(self, x: f64, y: f64) -> f64 {
-        self.r(x - y)
+    fn s(self, x: f64, y: f64) -> f64 {
+        self.sub(x, y)
     }
     #[inline]
-    pub(crate) fn m(self, x: f64, y: f64) -> f64 {
-        self.r(x * y)
+    fn m(self, x: f64, y: f64) -> f64 {
+        self.mul(x, y)
     }
     #[inline]
-    pub(crate) fn d(self, x: f64, y: f64) -> f64 {
-        self.r(x / y)
+    fn d(self, x: f64, y: f64) -> f64 {
+        self.div(x, y)
     }
 }
 
@@ -98,14 +89,15 @@ const fn both(op: &'static str) -> OpSupport {
     OpSupport { op, infer: true, train: true }
 }
 
-/// The ONNX operators (default domain) that [`OpGraph::from_onnx`] reads, sorted by name. Every one has its
-/// forward and its backward computation in [`crate::oprun`].
+/// The ONNX operators (default domain) that [`OpGraph::from_onnx`] reads, sorted by name. `infer`: a model
+/// using it runs split; `train`: a training step of such a model runs split too ([`crate::oprun`]).
 pub const OPERATORS: &[OpSupport] = &[
     both("Add"),
     both("AveragePool"),
     both("BatchNormalization"),
     both("Cast"),
-    both("Clip"),
+    // run only: as in `crate::train`, a model with a Clip is not trained
+    OpSupport { op: "Clip", infer: true, train: false },
     both("Concat"),
     both("Constant"),
     both("Conv"),
@@ -1446,7 +1438,7 @@ impl Builder {
             _ => None,
         };
         if let (Some(k), (Some(sc), Some(bi), Some(me), Some(va))) = (layer, &stored) {
-            let a: Vec<f64> = (0..xd[1]).map(|c| f.d(sc[c], f.r(libm::sqrt(f.a(va[c], eps))))).collect();
+            let a: Vec<f64> = (0..xd[1]).map(|c| f.d(sc[c], f.sqrt(f.a(va[c], eps)))).collect();
             let new_bias = |old: Option<&[f64]>| -> Vec<f64> { (0..xd[1]).map(|c| f.a(f.m(f.s(old.map_or(0.0, |b| b[c]), me[c]), a[c]), bi[c])).collect() };
             let folded_bias_name = format!("{}.folded_bias", self.g.values[x].name);
             match self.g.nodes[k].op.clone() {

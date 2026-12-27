@@ -13,7 +13,8 @@ use common::*;
 use dyne_split::error::ErrorCode;
 use dyne_split::onnx_run::{Dtype, Tensor};
 use dyne_split::opgraph::{Format, OpGraph};
-use dyne_split::oprun::{infer, math, sgd_step};
+use dyne_split::num as math;
+use dyne_split::oprun::{infer, sgd_step};
 
 fn graph(nodes: &[Vec<u8>], constants: &[Vec<u8>], x_dims: &[usize]) -> OpGraph {
     OpGraph::from_onnx(&model(nodes, constants, x_dims, true), &[]).unwrap()
