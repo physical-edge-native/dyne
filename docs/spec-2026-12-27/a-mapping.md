@@ -138,6 +138,12 @@ Decided by the coordinating agent for today; question A-7 stays open for the mai
   written device map. The boards' files and checksums of every existing invocation are unchanged.
 - **Where the generated device map is recorded:** as the file `device.yaml` in the output directory, whose SHA-256
   is the plan's `input.device_yaml_sha256` (the plan itself has no field for the text).
+- **`dyne-sim`** (`--nodes N`, default 16) and **`dyne-native-flow3d`** (`--parts NxMxK`): the number is the
+  shorthand. Both take `--devices device.yaml` (or the whole number), which must give the same number of devices
+  (`DeviceMapInput::for_count`), and `--device-map-out FILE`, which writes the device map of the run, given or
+  generated. Both use only the number of devices: `dyne-sim` simulates its own network from its options, and
+  `dyne-native-flow3d` runs the regions on the PC's threads. Their printed results are unchanged.
+  `dyne-native-wave2d` and `dyne-native-wave3d` take no number of devices (they study fixed lists of splits).
 - **`dyne-split-compare` without `--predict`** takes no device map: it is a fixed study of built-in cases on
   built-in device sets, and its table is compared byte for byte in the regression check.
 
@@ -145,6 +151,6 @@ Decided by the coordinating agent for today; question A-7 stays open for the mai
 
 - `crates/dyne-split/src/lib.rs`: the `pub mod` lines of `device_graph`, `device_map`, `resource`, `sha256`, `yaml`.
 - `crates/dyne-split/Cargo.toml`: the `[[bin]]` entry of `dyne-resource`.
-- `crates/dyne-split/src/bin/dyne-split-run.rs`, `dyne-split-plan.rs`, `dyne-split-compare.rs`: the device map (assigned to area A by the coordinating agent).
+- `crates/dyne-split/src/bin/dyne-split-run.rs`, `dyne-split-plan.rs`, `dyne-split-compare.rs`, `crates/dyne-sim/src/main.rs`, `crates/dyne-native/src/bin/dyne-native-flow3d.rs`: the device map (assigned to area A by the coordinating agent).
 - Nothing was added to `rational.rs` or `error.rs`.
 - `crates/dyne-split/src/sha256.rs` and `yaml.rs` are new and shared (the coupling graph's hash uses `sha256`).

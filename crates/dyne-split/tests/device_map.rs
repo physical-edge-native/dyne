@@ -659,3 +659,20 @@ fn a_large_site_is_handled_and_stays_canonical() {
     assert_eq!(Resource::from_device_map(&DeviceMap::parse(&text).unwrap()).unwrap().to_yaml(), yaml);
     assert_eq!(Resource::parse(&yaml).unwrap(), res);
 }
+
+#[test]
+fn a_tool_with_its_own_number_of_devices_checks_it_against_the_map() {
+    // --nodes 3 alone: the shorthand
+    let generated = DeviceMapInput::for_count(None, None, Some(3)).unwrap();
+    assert_eq!(generated.generated_from_nodes, Some(3));
+    // --devices 3 alone, and --devices 3 with --nodes 3: the same map
+    assert_eq!(DeviceMapInput::for_count(Some(3), None, None).unwrap(), generated);
+    assert_eq!(DeviceMapInput::for_count(Some(3), None, Some(3)).unwrap(), generated);
+    assert_eq!(DeviceMapInput::for_count(Some(3), None, Some(4)).unwrap_err().code, ErrorCode::BadInput);
+    // a written device map: its number of devices must be the tool's
+    assert_eq!(DeviceMapInput::for_count(None, Some(HALL), None).unwrap().map.devices.len(), 5);
+    assert_eq!(DeviceMapInput::for_count(None, Some(HALL), Some(5)).unwrap().generated_from_nodes, None);
+    assert_eq!(DeviceMapInput::for_count(None, Some(HALL), Some(4)).unwrap_err().code, ErrorCode::BadInput);
+    // nothing at all
+    assert_eq!(DeviceMapInput::for_count(None, None, None).unwrap_err().code, ErrorCode::NoDeviceMap);
+}

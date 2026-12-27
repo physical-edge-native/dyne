@@ -660,6 +660,22 @@ impl DeviceMapInput {
         }
     }
 
+    /// For a tool whose own option gives the number of devices (`--nodes N`, `--parts NxMxK`): `devices` is the
+    /// value of its `--devices` option if given, where a whole number is the shorthand and anything else is the
+    /// text the caller read from that `device.yaml`, passed as `device_yaml`. The device map's number of devices
+    /// must equal `count` when the tool's own option was given (`E_BAD_INPUT` otherwise); with no `--devices`,
+    /// `count` generates the map.
+    pub fn for_count(devices_number: Option<usize>, device_yaml: Option<&str>, count: Option<usize>) -> Result<DeviceMapInput, SplitError> {
+        match (device_yaml, devices_number) {
+            (Some(text), _) => DeviceMapInput::resolve(Some(text), count),
+            (None, Some(n)) => match count {
+                Some(c) if c != n => Err(bad_input("devices", None, format!("--devices {n} does not agree with the {c} devices the other options give"))),
+                _ => DeviceMapInput::from_nodes(n),
+            },
+            (None, None) => DeviceMapInput::resolve(None, count),
+        }
+    }
+
     /// The device map of this input with its blanks filled ([`Resource::from_device_map`]).
     pub fn resource(&self) -> Result<Resource, SplitError> {
         Resource::from_device_map(&self.map)
