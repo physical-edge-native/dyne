@@ -43,7 +43,7 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     // without the correction the split iteration is the single-device Jacobi iteration, bit for bit
     let plain = solve_plan(&p.demand, &p.plan, &c, false).unwrap();
     assert!(plain.converged);
-    assert_eq!(plain.iterations, sweeps);
+    assert_eq!((plain.sweeps, plain.iterations), (sweeps, sweeps + 1));
     assert!(plain.values.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
     assert_eq!((plain.summaries, plain.corrections), (0, 0));
 
@@ -57,7 +57,8 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
 
     // what was exchanged is what the plan says: every interface once per residual check, both ways, the halo of
     // the plan; every part one summary of two numbers per check and the coarse correction per sweep
-    let checks = two.iterations + 1;
+    let checks = two.iterations;
+    assert_eq!(two.sweeps + 1, checks);
     let table = p.plan.exchange_table(&p.demand).unwrap();
     assert_eq!(two.measured.len(), table.flows.len());
     for (m, f) in two.measured.iter().zip(&table.flows) {
@@ -67,8 +68,8 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     }
     assert_eq!(two.summaries, checks * 4);
     assert_eq!(two.summary_bytes, checks * 4 * g.summary_per_part * g.bytes_per_part);
-    assert_eq!(two.corrections, two.iterations * 4);
-    assert_eq!(two.correction_bytes, two.iterations * 4 * g.correction_per_part * g.bytes_per_part);
+    assert_eq!(two.corrections, two.sweeps * 4);
+    assert_eq!(two.correction_bytes, two.sweeps * 4 * g.correction_per_part * g.bytes_per_part);
 
     // the same plan gives the same bits again
     assert_eq!(solve_plan(&p.demand, &p.plan, &c, true).unwrap(), two);

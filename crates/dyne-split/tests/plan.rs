@@ -50,8 +50,8 @@ fn the_plan_has_the_keys_of_the_instructions_in_order_and_is_the_same_bytes_ever
         let i = text[at..].find(k).unwrap_or_else(|| panic!("{k} missing or out of order in {text}"));
         at += i;
     }
-    assert!(text.contains(r#"{"id":0,"device":"node-0","units":[[0,31]],"memory_bytes":516,"compute":3200000,"solver":"classical","artifact":"parts/part-0000.json","#), "{text}");
-    assert!(text.contains(r#""kind":"flux","owner":0,"variables":1,"bytes":4,"rate_hz":"1000/1","link":["node-0","node-1"],"networks":["wired-0"],"exchange":{"halo_width":1,"period_steps":1,"per_step":1,"direction":"both","#), "{text}");
+    assert!(text.contains(r#"{"id":0,"device":"node0","units":[[0,31]],"memory_bytes":516,"compute":3200000,"solver":"classical","artifact":"parts/part-0000.json","#), "{text}");
+    assert!(text.contains(r#""kind":"flux","owner":0,"variables":1,"bytes":4,"rate_hz":"1000/1","link":["node0","node1"],"networks":["lan"],"exchange":{"halo_width":1,"period_steps":1,"per_step":1,"direction":"both","#), "{text}");
     assert!(text.contains(r#""conservation":[{"quantity":"heat","method":"shared_flux"}]"#));
     assert!(text.ends_with("}\n") && !text.contains(' ') || text.contains("\"text\""));
     // 4 bytes each way, 1000 times a second
@@ -86,7 +86,7 @@ fn a_split_field_that_reaches_everywhere_gets_a_global_component_or_stops() {
     assert_eq!((g.summary_dimension, g.summary_per_part, g.correction_per_part, g.period_steps), (3, 2, 3, 1));
     assert_eq!(p.guarantees.equivalence, "tolerance");
     assert!(matches!(p.interfaces[0].exchange.per_step, PerStep::UntilConverged { .. }));
-    assert!(p.to_json().contains(r#""global":{"kind":"coarse_space","device":"node-0""#));
+    assert!(p.to_json().contains(r#""global":{"kind":"coarse_space","device":"node0""#));
     let no = PlanOptions { allow_global: false, ..PlanOptions::default() };
     let e = build_plan(&d, &s, &settings, &m, &no).unwrap_err();
     assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");

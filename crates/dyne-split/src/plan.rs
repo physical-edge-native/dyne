@@ -101,6 +101,8 @@ pub struct PlanInput {
     /// The hash of `resource.yaml`.
     pub devices_sha256: String,
     pub config_sha256: String,
+    /// The text of the device map when it was generated from `--nodes` (REQ-MAP-1); `None` for a written one.
+    pub generated_device_yaml: Option<String>,
 }
 
 /// How the edge attributes were obtained.
@@ -130,8 +132,9 @@ pub struct PlanPart {
     /// `classical`, `neural` or `hybrid`.
     pub solver: String,
     /// The part's description for its device, relative to the plan (`parts/part-0000.json`), and its hash.
-    pub artifact: String,
-    pub artifact_sha256: String,
+    /// `None` for a graph given directly: it has no update rule, so only the plan is written (REQ-IR-6).
+    pub artifact: Option<String>,
+    pub artifact_sha256: Option<String>,
 }
 
 /// Which way values go on an interface.
@@ -331,6 +334,8 @@ pub struct PlanOptions {
     pub max_exchanges: u64,
     /// Bytes of one number of a summary or a correction.
     pub summary_value_bytes: u64,
+    /// Write a description per part ([`PlanFiles::artifacts`]). Off for a graph given directly (REQ-IR-6).
+    pub artifacts: bool,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
 }
@@ -347,6 +352,7 @@ impl Default for PlanOptions {
             tolerance: ratio(1, 1_000_000),
             max_exchanges: 10_000,
             summary_value_bytes: 8,
+            artifacts: true,
             notable_ratio: 2,
         }
     }
@@ -586,15 +592,17 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             memory_bytes: p.memory_bytes,
             compute: p.compute,
             solver: options.solver.clone(),
-            artifact: format!("parts/part-{:04}.json", p.id),
-            artifact_sha256: String::new(),
+            artifact: options.artifacts.then(|| format!("parts/part-{:04}.json", p.id)),
+            artifact_sha256: None,
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
     for p in parts.iter_mut() {
-        let text = part_artifact(p, &interfaces, &sent, global.as_ref());
-        p.artifact_sha256 = sha256_hex(text.as_bytes());
-        artifacts.push((p.artifact.clone(), text));
+        if let Some(path) = p.artifact.clone() {
+            let text = part_artifact(p, &interfaces, &sent, global.as_ref());
+            p.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
+            artifacts.push((path, text));
+        }
     }
     // guarantees
     let mut conservation: Vec<Conservation> = Vec::new();
@@ -862,6 +870,7 @@ impl PartitionPlan {
             ("device_yaml_sha256", J::opt(&self.input.device_yaml_sha256)),
             ("devices_sha256", J::s(self.input.devices_sha256.clone())),
             ("config_sha256", J::s(self.input.config_sha256.clone())),
+            ("generated_device_yaml", J::opt(&self.input.generated_device_yaml)),
         ]);
         let parts = self
             .parts
@@ -874,8 +883,8 @@ impl PartitionPlan {
                     ("memory_bytes", J::Num(p.memory_bytes as u128)),
                     ("compute", J::Num(p.compute as u128)),
                     ("solver", J::s(p.solver.clone())),
-                    ("artifact", J::s(p.artifact.clone())),
-                    ("artifact_sha256", J::s(p.artifact_sha256.clone())),
+                    ("artifact", J::opt(&p.artifact)),
+                    ("artifact_sha256", J::opt(&p.artifact_sha256)),
                 ])
             })
             .collect();
@@ -1164,6 +1173,17 @@ pub struct Provenance {
     pub instance_sha256: Option<String>,
     pub notes: Vec<String>,
     pub stability: Stability,
+    /// The graph was given directly (a graph file), without the model it describes: there is no update rule, so
+    /// only the plan is written, no description per part; stability is recorded as not applicable; and distances
+    /// are counted on the graph, where every edge is one step, so every halo is one wide (REQ-IR-6, REQ-EXC-1).
+    pub given_directly: bool,
+}
+
+impl Provenance {
+    /// The provenance of a graph given directly (see [`Provenance::given_directly`]).
+    pub fn direct() -> Provenance {
+        Provenance { given_directly: true, ..Provenance::default() }
+    }
 }
 
 /// Splits a coupling graph over a device map: the device map is filled in and turned into `resource.yaml`, the
@@ -1180,7 +1200,13 @@ pub fn partition_graph(
     let resource = crate::resource::Resource::from_device_map(&devices.map)?;
     let resource_yaml = resource.to_yaml();
     let supply = Supply::from_device_graph(&resource.graph());
-    let demand = Demand::from_graph(graph);
+    let mut demand = Demand::from_graph(graph);
+    let direct = provenance.given_directly;
+    if direct {
+        for e in demand.edges.iter_mut() {
+            e.span = 1;
+        }
+    }
     let matching = crate::matching::match_split(&demand, &supply, settings)?;
     let mut options = options.clone();
     options.input = PlanInput {
@@ -1190,14 +1216,15 @@ pub fn partition_graph(
         device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),
         devices_sha256: resource.sha256(),
         config_sha256: sha256_hex(settings.canonical().as_bytes()),
+        generated_device_yaml: devices.generated_from_nodes.map(|_| devices.yaml.clone()),
     };
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
     options.stability = provenance.stability.clone();
-    options.analysis.notes.extend(provenance.notes.iter().cloned());
-    if let Some(n) = devices.generated_from_nodes {
-        // REQ-MAP-1: the generated device map is recorded
-        options.analysis.notes.push(format!("the device map was generated from --nodes {n}: {}", devices.yaml.replace('\n', "\\n")));
+    if direct {
+        options.artifacts = false;
+        options.stability = Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
     }
+    options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
 }
@@ -1236,6 +1263,7 @@ pub fn partition_instance(
         instance_sha256: Some(made.instance_sha256.clone()),
         notes: made.notes.clone(),
         stability,
+        given_directly: false,
     };
     partition_graph(&made.graph, devices, settings, &provenance, options)
 }
@@ -1307,6 +1335,7 @@ impl PartitionPlan {
             device_yaml_sha256: opt_text(input, "input", "device_yaml_sha256")?,
             devices_sha256: text_of(input, "input", "devices_sha256")?,
             config_sha256: text_of(input, "input", "config_sha256")?,
+            generated_device_yaml: opt_text(input, "input", "generated_device_yaml")?,
         };
         let analysis = get(&root, "", "analysis")?;
         let analysis = Analysis { method: text_of(analysis, "analysis", "method")?, notes: strings(analysis, "analysis", "notes")? };
@@ -1329,8 +1358,8 @@ impl PartitionPlan {
                 memory_bytes: num(p, "parts[]", "memory_bytes")?,
                 compute: num(p, "parts[]", "compute")?,
                 solver: text_of(p, "parts[]", "solver")?,
-                artifact: text_of(p, "parts[]", "artifact")?,
-                artifact_sha256: text_of(p, "parts[]", "artifact_sha256")?,
+                artifact: opt_text(p, "parts[]", "artifact")?,
+                artifact_sha256: opt_text(p, "parts[]", "artifact_sha256")?,
             });
         }
         if parts.iter().enumerate().any(|(k, p)| p.id != k) {

@@ -55,8 +55,11 @@ use crate::plan::{PartitionPlan, PerStep};
 pub struct GlobalRun {
     /// The value of every unit.
     pub values: Vec<f64>,
-    /// Jacobi sweeps done.
+    /// Iterations: rounds of exchange and residual check. Every round but the one that finds the residual within
+    /// the tolerance also corrects and sweeps, so a converged run did `iterations - 1` sweeps.
     pub iterations: u64,
+    /// Jacobi sweeps done.
+    pub sweeps: u64,
     pub converged: bool,
     /// The largest residual magnitude at the last check.
     pub residual_max: f64,
@@ -192,6 +195,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
     let mut run = GlobalRun {
         values: Vec::new(),
         iterations: 0,
+        sweeps: 0,
         converged: false,
         residual_max: f64::INFINITY,
         measured: Vec::new(),
@@ -202,6 +206,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
     };
     let mut missing: Option<(usize, usize)> = None;
     loop {
+        run.iterations += 1;
         // 1. the interfaces' exchange
         for (f, m) in table.flows.iter().zip(measured.iter_mut()) {
             for &v in &f.units {
@@ -254,7 +259,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
             run.converged = true;
             break;
         }
-        if run.iterations + 1 >= max_exchanges {
+        if run.iterations >= max_exchanges {
             break;
         }
         let correction = match global {
@@ -289,7 +294,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
             }
             own[p] = next;
         }
-        run.iterations += 1;
+        run.sweeps += 1;
     }
     let mut values = vec![0.0f64; n];
     for p in own {
