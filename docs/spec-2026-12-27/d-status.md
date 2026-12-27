@@ -31,6 +31,55 @@ reads it), every step, both ways where edges exist. There is no setting for a ha
 direction or a global component; a width or a period other than one is expressed by changing the problem graph or the
 model (for example the K-layer halo of `dyne-native`).
 
-## 1. Progress
+## 1. What is in (branch `561-matching-plan`, pull request #565)
 
-(updated below as the items of the brief land)
+| Requirement | State | Where | Checked by |
+|---|---|---|---|
+| REQ-MATCH-1 (what the model asks for) | Done | `matching::Demand`, `Demand::from_graph` | `tests/matching.rs` |
+| REQ-MATCH-2 (what the devices offer) | Done | `matching::Supply`, `Supply::from_device_graph` | `tests/matching.rs`, `tests/partition_equations.rs` |
+| REQ-MATCH-3 (laying one on the other) | Done for exact mode | `matching::match_split` | `tests/matching.rs` |
+| REQ-MATCH-4 (not by connectivity, balance or devices alone) | Done: the same model on another map, and another equation on the same map, change the split or the exchange settings | `tests/matching.rs`, `tests/partition_equations.rs` | |
+| REQ-SP-1 (constraints, groups, raw-data edges never cut; `E_CONSTRAINT_TOO_LARGE`) | Done | `matching::context` | `tests/matching.rs` |
+| REQ-SP-3 (one shared flux per face, owned by the lower part) | Recorded in the plan (`kind`, `owner`, `variables`, `guarantees.conservation`, a decision per flux interface). The runtime exchanges values, not fluxes: see "Not done" | `plan::build_plan` | `tests/plan.rs` |
+| REQ-SP-4 (global component, `E_GLOBAL_WITHOUT_COARSE`) | Done | `plan::build_plan`, `global::solve_plan` | `tests/plan.rs`, `tests/global_poisson.rs` |
+| REQ-SP-7, exact mode (`T`, ties, `parts = all` and `auto`) | Done; exact for small inputs, a deterministic heuristic for large ones | `matching::match_split` | `tests/matching.rs` |
+| REQ-SP-8 (reasons) | Done except `geometry` as a source (the share of edges a shape removed is known per field, not per interface) | `plan::decisions` | `tests/partition_equations.rs` |
+| REQ-SP-9 (order of one-way coupled fields) | Done | `Matching::order`, `plan.order` | `tests/plan_run.rs`, `tests/partition_equations.rs` |
+| REQ-SP-5 (memory at 90 %), REQ-SP-6 (pins), REQ-MAP-9 (sensor devices), REQ-MAP-7 (shared wireless bandwidth) | Checked by the matcher although they are later stages: `E_INFEASIBLE_MEMORY`, `E_PINNED_CONFLICT`, `E_NO_SENSOR_DEVICE`, `E_INFEASIBLE_BANDWIDTH`, `E_TOPOLOGY_DISCONNECTED` | `matching` | `tests/matching.rs` (memory, bandwidth, constraint) |
+| REQ-PLAN-1 (`plan.json`) | Done; see the open questions for the keys the instructions leave open | `plan::PartitionPlan::to_json` | `tests/plan.rs` |
+| REQ-EXC-1 (exchange settings) | Done | `plan::build_plan` from `matching::Direction` | `tests/plan.rs`, `tests/partition_equations.rs` |
+| REQ-EXC-2 (the runtime follows the plan; measured equals planned; `E_PLAN_INVALID`) | Done for the sequential executor and the one with a thread per device. Not for the virtual network and the simulated boards | `exec::run_table`, `threads::run_threads_table`, `plan::PartitionPlan::exchange_table`, `verify`, `expected_exchange` | `tests/plan_run.rs` |
+| REQ-GL-1 (summary up, coarse problem, correction down, one device) | Done on the Poisson equation | `global::solve_plan` | `tests/global_poisson.rs` |
+| REQ-DET-1 | Integers, rationals and fixed point in every decision; ordered containers; the same bytes on repeated runs | | `tests/plan.rs`, `tests/matching.rs` |
+| REQ-MAP-1 (the generated map of `--nodes` is recorded) | Done: `analysis.notes` | `plan::partition_graph` | `tests/partition_equations.rs` |
+| REQ-ERR-2 (no partial output) | `plan::Partitioned::write` stages `plan.json`, the parts and `resource.yaml` with agent C's `StagedDir` | | not yet tested here |
+
+One call for everything: `plan::partition_instance(template, instance, device map, settings, options)` and
+`plan::partition_graph(graph, device map, settings, provenance, options)`.
+
+## 2. Not done, and what is next
+
+- **The existing runtimes.** `exec::run` and `threads::run_threads` now build the table their code had fixed
+  (`ExchangeTable::from_split`) and run through the table path, so every existing bit-exact test exercises it.
+  `netrun::run_virtnet`, `boards_sim` and `pipeline::split_and_run` are unchanged: they still derive the exchange from
+  the problem graph and the split. Next: give them the table too.
+- **Flux form at run time (REQ-SP-3).** The plan records the shared flux; the executors exchange the values on both
+  sides of a face, as Dyne's solvers do today, which keeps the existing bit-exact results. An executor that computes
+  one flux per face on the owner and sends it needs a solver written in flux form; it is not written.
+- **Real-time mode, the cloud rule (REQ-MAP-10), positions as the first placement (REQ-MAP-4), power budget
+  (REQ-MAP-6 beyond recording `power_w`), fallback plans** — later stages; `fallbacks` is empty.
+- **REQ-GL-2** (iteration count nearly constant in the number of parts) and the estimate of the iteration count:
+  not for today. The coarse space is one constant per part and the smoother is Jacobi.
+- **Reading `plan.json` back** (`dyne run out/`): the runtime takes the `PartitionPlan` value; a reader of the file
+  and the `E_PLAN_VERSION` check on a file are not written (`PartitionPlan::verify` checks the version of a value).
+- **Large graphs.** Every candidate is evaluated in full (`O(edges)`), so the improvement step is bounded by a number
+  of evaluations (`Settings::refine_limit`). A graph of 10^5 units is matched, but with fewer improvement moves.
+
+## 3. A plan's decisions (example for the status report, section 20 item 5)
+
+Heat on a 16 by 8 grid, two pairs of computers joined by a thin wireless network
+(`tests/partition_equations.rs`, `TWO_GROUPS`). Print it with:
+
+```
+cargo test -p dyne-split --test partition_equations -- --nocapture print_example
+```

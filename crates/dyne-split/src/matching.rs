@@ -368,6 +368,10 @@ pub struct Direction {
     pub halo_width: u32,
     /// Steps between exchanges this way.
     pub period_steps: u64,
+    /// The exchange happens at the steps `s` with `s % period_steps == phase_steps`: 0 when the sending units are
+    /// updated no more often than the receiving ones, `period_steps - 1` when a faster unit feeds a slower one
+    /// (the slower one reads in the last step of its period).
+    pub phase_steps: u64,
 }
 
 /// One interface: two parts that exchange values, `a < b`.
@@ -562,7 +566,7 @@ impl<'a> Ctx<'a> {
                     match seen.iter_mut().find(|(d, _, _)| *d == dd) {
                         Some((_, b, p)) => {
                             *b = (*b).max(e.bytes);
-                            *p = (*p).min(period);
+                            *p = gcd(*p as u128, period as u128) as u64;
                         }
                         None => seen.push((dd, e.bytes, period)),
                     }
@@ -1550,6 +1554,9 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
     struct Acc {
         dirs: [BTreeMap<usize, (u64, u32)>; 2], // unit -> (bytes, smallest span of its cut edges)
         period: [Option<u64>; 2],
+        // an edge from a faster to a slower unit, and one from a slower to a faster
+        fast_to_slow: [bool; 2],
+        slow_to_fast: [bool; 2],
         faces: alloc::collections::BTreeSet<(usize, usize)>,
         flux: bool,
         fields: alloc::collections::BTreeSet<usize>,
@@ -1582,6 +1589,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let a = acc.entry(key).or_insert_with(|| Acc {
             dirs: [BTreeMap::new(), BTreeMap::new()],
             period: [None, None],
+            fast_to_slow: [false, false],
+            slow_to_fast: [false, false],
             faces: Default::default(),
             flux: false,
             fields: Default::default(),
@@ -1595,8 +1604,11 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let entry = a.dirs[dir].entry(e.src).or_insert((0, u32::MAX));
         entry.0 = entry.0.max(e.bytes);
         entry.1 = entry.1.min(e.span.max(1));
-        let p = ctx.interval[e.src].max(ctx.interval[e.dst]);
-        a.period[dir] = Some(a.period[dir].map_or(p, |q| q.min(p)));
+        let (is, id) = (ctx.interval[e.src], ctx.interval[e.dst]);
+        let p = is.max(id);
+        a.period[dir] = Some(a.period[dir].map_or(p, |q| gcd(q as u128, p as u128) as u64));
+        a.fast_to_slow[dir] |= is < id;
+        a.slow_to_fast[dir] |= is > id;
         if e.kind == Kind::Flux {
             a.flux = true;
             a.faces.insert((e.src.min(e.dst), e.src.max(e.dst)));
@@ -1625,11 +1637,15 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let path = supply.paths[da][db].as_ref().expect("checked by the evaluation");
         let direction = |k: usize| -> Direction {
             let m = &x.dirs[k];
+            // both kinds of edges in one direction need the exchange at two different moments: every step then
+            let mixed = x.fast_to_slow[k] && x.slow_to_fast[k];
+            let period_steps = if mixed { 1 } else { x.period[k].unwrap_or(1) };
             Direction {
                 units: m.keys().copied().collect(),
                 bytes: m.values().map(|v| v.0).sum(),
                 halo_width: m.values().map(|v| v.1).max().unwrap_or(0),
-                period_steps: x.period[k].unwrap_or(1),
+                period_steps,
+                phase_steps: if x.fast_to_slow[k] { period_steps - 1 } else { 0 },
             }
         };
         let (a_to_b, b_to_a) = (direction(0), direction(1));
@@ -1706,7 +1722,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             let o = &c.objective;
             let w = &chosen.objective;
             let reason = if o.t_as > w.t_as {
-                format!("its step time is longer by {} attoseconds", o.t_as - w.t_as)
+                format!("its step time is longer by {} ns", (o.t_as - w.t_as).div_ceil(1_000_000_000))
             } else if o.cut_strength_bytes > w.cut_strength_bytes {
                 "the same step time, but it cuts stronger edges (a larger sum of strength times bytes)".to_string()
             } else if o.bytes > w.bytes {
@@ -1828,5 +1844,40 @@ impl Supply {
             })
             .collect();
         Supply { devices, networks, paths }
+    }
+}
+
+impl Demand {
+    /// The same graph in the crate's first form, for the executors: `inputs[v]` are the sources of `v`'s edges in
+    /// increasing order, and a vertex's `out_bytes` is the largest `bytes` among its outgoing edges.
+    pub fn problem(&self) -> crate::Problem {
+        let mut p = crate::Problem::default();
+        let mut out = vec![0u64; self.units.len()];
+        for e in &self.edges {
+            out[e.src] = out[e.src].max(e.bytes);
+        }
+        for (u, x) in self.units.iter().enumerate() {
+            p.add(crate::Vertex { ops: x.compute as f64, memory: x.memory, out_bytes: out[u], raw_owner: None });
+        }
+        let mut by_dst: Vec<(usize, usize)> = self.edges.iter().map(|e| (e.dst, e.src)).collect();
+        by_dst.sort_unstable();
+        for (dst, src) in by_dst {
+            p.inputs[dst].push(src);
+        }
+        p
+    }
+
+    /// Every unit's update interval in steps: the step rate (the fastest unit's rate) over its own rate.
+    pub fn intervals(&self) -> Result<Vec<u64>, SplitError> {
+        let step = self.units.iter().map(|u| u.rate_hz).fold(Ratio::ZERO, |m, r| if r > m { r } else { m });
+        let mut out = Vec::with_capacity(self.units.len());
+        for (u, x) in self.units.iter().enumerate() {
+            let (num, den) = (step.num() * x.rate_hz.den(), step.den() * x.rate_hz.num());
+            if den == 0 || num % den != 0 || num / den > 1_000_000 {
+                return Err(bad_input(&format!("graph.units[{u}].rate_hz"), format!("unit {u}'s update rate {} does not divide the step rate {}", x.rate_hz.text(), step.text())));
+            }
+            out.push((num / den) as u64);
+        }
+        Ok(out)
     }
 }

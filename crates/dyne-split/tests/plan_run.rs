@@ -1,0 +1,172 @@
+//! The runtime follows the exchange settings of the partition plan (issue #561, REQ-EXC-2): the halo width, the
+//! period and the direction are read from the plan, the result equals the single-device run bit for bit, and the
+//! bytes and exchanges measured per interface and direction equal what the plan says.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::coupling::{Kind, Reach};
+use dyne_split::exec::{run_table, run_table_single, ExecError, VertexModel};
+use dyne_split::matching::*;
+use dyne_split::plan::*;
+
+/// Every unit relaxes towards each of its inputs: `u += c * (input - u)`, in input order.
+struct Relax<'a> {
+    problem: &'a dyne_split::Problem,
+}
+
+impl VertexModel for Relax<'_> {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        ((v * 37 + 11) % 101) as f64 * 0.37
+    }
+    fn value(&self, _v: usize, s: &f64) -> f64 {
+        *s
+    }
+    fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+        let mut x = *own;
+        for &u in &self.problem.inputs[v] {
+            x += 0.07 * (input(u) - *own);
+        }
+        x
+    }
+}
+
+fn unit(field: usize, rate: u128) -> DemandUnit {
+    DemandUnit { field, compute: 100_000, memory: 16, rate_hz: ratio(rate, 1), pin: None, group: None, sensor: None, pos: None }
+}
+
+fn field(name: &str) -> DemandField {
+    DemandField { name: name.into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None }
+}
+
+fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
+    DemandEdge { src, dst, kind, bytes: 8, strength: ratio(7, 100), base: None, factor: None, raw: false, span }
+}
+
+fn chain(n: usize, upwind: bool, wide: bool) -> Demand {
+    let mut d = Demand { units: vec![unit(0, 1000); n], edges: Vec::new(), fields: vec![field("field 0")] };
+    for i in 0..n {
+        for (off, span) in [(1usize, 1u32), (2, 2)] {
+            if (span == 2 && !wide) || i + off >= n {
+                continue;
+            }
+            d.edges.push(edge(i, i + off, Kind::Flux, span));
+            if !upwind {
+                d.edges.push(edge(i + off, i, Kind::Flux, span));
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d
+}
+
+fn wired(n: usize) -> Supply {
+    Supply::uniform(n, 20_000_000, 1 << 20, 100_000_000, 1_000_000)
+}
+
+fn make(d: &Demand, s: &Supply) -> PartitionPlan {
+    let settings = Settings::default();
+    let m = match_split(d, s, &settings).unwrap();
+    build_plan(d, s, &settings, &m, &PlanOptions::default()).unwrap().plan
+}
+
+/// Runs the plan, checks bit-exactness against one device and the measured exchange against the plan; returns the
+/// measurement as `(from, to, values per exchange, bytes per exchange, exchanges)`.
+fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, usize, u64, u64, u64)> {
+    let problem = d.problem();
+    let model = Relax { problem: &problem };
+    let table = plan.exchange_table(d).unwrap();
+    let split = run_table(&problem, &table, &model, steps).unwrap();
+    let single = run_table_single(&problem, &table, &model, steps).unwrap();
+    assert!(split.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "not bit-exact");
+    // one thread per device gives the same values and the same measurement
+    let threads = dyne_split::threads::run_threads_table(&problem, &table, &model, steps).unwrap();
+    assert!(threads.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "threads not bit-exact");
+    assert_eq!(threads.measured, split.measured);
+    assert_eq!(threads.run.bytes_per_step, split.run.bytes_per_step);
+    let expected = plan.expected_exchange(&table, steps);
+    let got: Vec<_> = split.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
+    assert_eq!(got, expected, "measured exchange differs from the plan");
+    split.measured.iter().map(|m| (m.from, m.to, m.values_per_exchange, m.bytes_per_exchange, m.exchanges)).collect()
+}
+
+#[test]
+fn neighbours_both_ways_one_way_and_a_wide_stencil() {
+    let s = wired(2);
+    let d = chain(32, false, false);
+    assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 1, 8, 50), (1, 0, 1, 8, 50)]);
+    let d = chain(32, true, false);
+    assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 1, 8, 50)]);
+    let d = chain(32, false, true);
+    assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 2, 16, 50), (1, 0, 2, 16, 50)]);
+    // four parts
+    let d = chain(64, false, true);
+    let plan = make(&d, &wired(4));
+    assert_eq!(plan.interfaces.len(), 3);
+    assert_eq!(run_and_check(&d, &plan, 40).len(), 6);
+}
+
+/// A slow field (updated every fourth step) feeds a fast one, unit by unit, and nothing comes back.
+fn one_way_pair(n: usize, pinned: bool) -> Demand {
+    let mut units = vec![unit(0, 250); n];
+    units.extend(vec![unit(1, 1000); n]);
+    if pinned {
+        units[..n].iter_mut().for_each(|u| u.pin = Some("node-0".into()));
+        units[n..].iter_mut().for_each(|u| u.pin = Some("node-1".into()));
+    }
+    let mut d = Demand { units, edges: Vec::new(), fields: vec![field("field 0"), field("field 1")] };
+    for i in 0..n {
+        d.edges.push(edge(i, n + i, Kind::Info, 1));
+        if i + 1 < n {
+            for base in [0, n] {
+                d.edges.push(edge(base + i, base + i + 1, Kind::Flux, 1));
+                d.edges.push(edge(base + i + 1, base + i, Kind::Flux, 1));
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d
+}
+
+#[test]
+fn a_slow_field_feeding_a_fast_one_is_exchanged_at_the_slow_fields_interval_one_way() {
+    let d = one_way_pair(8, true);
+    let plan = make(&d, &wired(2));
+    assert_eq!(plan.order, [(0, 1)]);
+    let x = plan.interfaces[0].exchange;
+    assert_eq!((x.period_steps, x.direction, x.halo_width, x.per_step), (4, Flow::AToB, 1, PerStep::Times(1)));
+    // 8 values every fourth step, one way: 10 exchanges in 40 steps
+    assert_eq!(run_and_check(&d, &plan, 40), [(0, 1, 8, 64, 10)]);
+    // the same model unpinned: both fields are cut the same way, the slow field's own interface rides along
+    let d = one_way_pair(8, false);
+    let plan = make(&d, &wired(2));
+    run_and_check(&d, &plan, 40);
+}
+
+#[test]
+fn a_plan_that_contradicts_the_graph_is_refused_and_the_runtime_sends_nothing_the_table_omits() {
+    let s = wired(2);
+    let d = chain(32, false, true);
+    let good = make(&d, &s);
+    good.verify(&d).unwrap();
+    // a halo narrower than the stencil
+    let mut bad = good.clone();
+    bad.interfaces[0].exchange.halo_width = 1;
+    let e = bad.verify(&d).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_PLAN_INVALID");
+    assert!(e.message.contains("halo") || e.to_json().contains("halo_width"), "{}", e.to_json());
+    // one way although edges go both ways
+    let mut bad = good.clone();
+    bad.interfaces[0].exchange.direction = Flow::AToB;
+    assert_eq!(bad.verify(&d).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    // a period that delivers too late
+    let mut bad = good.clone();
+    bad.interfaces[0].exchange.period_steps = 2;
+    assert_eq!(bad.verify(&d).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    // the runtime itself: a table without the second layer of the halo stops at the first read of a missing value
+    let problem = d.problem();
+    let mut table = good.exchange_table(&d).unwrap();
+    table.flows[0].units.remove(0);
+    let r = run_table(&problem, &table, &Relax { problem: &problem }, 3);
+    assert!(matches!(r, Err(ExecError::MissingValue { .. })), "{r:?}");
+}

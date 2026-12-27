@@ -25,6 +25,10 @@
 //!     --loss 0.10 --lat-ms 5 --lat-jitter-ms 3 --step-ms 79.5 --seed 42 \
 //!     --pause 7@20000:40000 --partition 8@60000:90000
 //!   (pause: ノード7を仮想20〜40秒停止。partition: ノード7|8間を仮想60〜90秒分断)
+//!   --devices device.yaml … 機器のマップ(issue #561)。機器の数がノード数になる。--nodes N(既定は 16)は
+//!                          「同じ機器 N 台が有線ネットワーク 1 つにつながる」機器のマップを生成する省略記法。
+//!                          --devices に整数を渡しても同じ。--device-map-out FILE で、この実行の機器のマップ
+//!                          (渡したもの、または生成したもの)を書き出す。このシミュレータが使うのは機器の数だけ
 //!   --wasm-node 3=heat1d_pinn_actor.wasm … ノード3だけ別のアクターで動かす (繰り返し可。差分法と
 //!                          学習型を混ぜる。2026-11-27、issue #197。指定なしなら従来とビット同一)
 //!
@@ -142,6 +146,12 @@ struct Config {
     /// ノード別の温度配列バイト列のCRC32を表示する (実機 status:done の crc32 と
     /// 同一の定義 = f64リトルエンディアン連結のIEEE CRC32。実機照合用)
     crc: bool,
+    /// `--devices`: a device.yaml, or a whole number (the same shorthand as `--nodes`); issue #561
+    devices: Option<String>,
+    /// whether `--nodes` or `--weights` gave the number of nodes
+    nodes_given: bool,
+    /// `--device-map-out FILE`: write the device map of this run (given, or generated from the number of nodes)
+    device_map_out: Option<String>,
     // ---- 発注11 (実験1準備、2026-09-21) ----
     /// 全域外縁 (x=0, x=L) の境界条件 (設定情報化)。既定 dirichlet:0 = 従来と
     /// ビット同一。実験1 (摂氏運転) では zero_grad を指定する。
@@ -317,6 +327,9 @@ fn parse_args() -> Config {
         obs_sigma: 0.0,
         innovation_csv: None,
         crc: false,
+        devices: None,
+        nodes_given: false,
+        device_map_out: None,
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -330,7 +343,12 @@ fn parse_args() -> Config {
                 let (n, p) = v.split_once('=').expect("--wasm-node node=path");
                 c.wasm_node.push((n.parse().expect("--wasm-node node=path"), p.to_string()));
             }
-            "--nodes" => c.nodes = val().parse().unwrap(),
+            "--nodes" => {
+                c.nodes = val().parse().unwrap();
+                c.nodes_given = true;
+            }
+            "--devices" => c.devices = Some(val()),
+            "--device-map-out" => c.device_map_out = Some(val()),
             "--weights" => {
                 let w: Vec<f64> = val().split(',').map(|x| x.parse().expect("--weights w1,w2,... (positive numbers)")).collect();
                 assert!(!w.is_empty() && w.iter().all(|&x| x > 0.0 && x.is_finite()), "--weights: the weights must be positive");
@@ -456,6 +474,27 @@ fn parse_args() -> Config {
     }
     if let Some(w) = &c.weights {
         c.nodes = w.len(); // the number of weights is the number of nodes
+        c.nodes_given = true;
+    }
+    // The device map (issue #561). `--nodes N` (and the default of 16) is the shorthand that generates the map of
+    // N identical devices on one wired network; `--devices` takes a device.yaml (its devices are the nodes, in
+    // increasing order of id) or the same whole number. This simulator uses the number of devices only.
+    {
+        let fail = |e: dyne_split::error::SplitError| -> ! {
+            eprintln!("{}", e.to_json());
+            std::process::exit(1)
+        };
+        let number = c.devices.as_deref().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).map(|v| v.parse::<usize>().expect("--devices: a whole number"));
+        let text = match (&c.devices, number) {
+            (Some(path), None) => Some(std::fs::read_to_string(path).unwrap_or_else(|e| fail(dyne_split::error::SplitError::bad_input(path.clone(), e.to_string())))),
+            _ => None,
+        };
+        let count = if c.nodes_given || c.devices.is_none() { Some(c.nodes) } else { None };
+        let map = dyne_split::device_map::DeviceMapInput::for_count(number, text.as_deref(), count).unwrap_or_else(|e| fail(e));
+        c.nodes = map.map.devices.len();
+        if let Some(path) = &c.device_map_out {
+            std::fs::write(path, &map.yaml).expect("write the device map");
+        }
     }
     assert!(!c.wasm.is_empty(), "--wasm is required");
     assert!(c.nodes >= 1);

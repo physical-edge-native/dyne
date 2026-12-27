@@ -229,9 +229,11 @@ pub struct PlanGlobal {
     pub device: String,
     /// The fields it serves (field numbers).
     pub fields: Vec<u64>,
-    /// Numbers each part sends, and all of them together (the size of the coarse problem).
+    /// Numbers each part sends each time (the sum of its residuals and their largest magnitude), the size of the
+    /// coarse problem (one unknown per part), and the numbers each part gets back (the whole coarse correction).
     pub summary_per_part: u64,
     pub summary_dimension: u64,
+    pub correction_per_part: u64,
     pub period_steps: u64,
     /// `each_iteration`: one summary up and one correction down per iteration of the field's solve.
     pub per_step: String,
@@ -267,8 +269,11 @@ impl Default for Stability {
 /// The plan's guarantees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
-    /// `bit_exact` in exact mode.
+    /// `bit_exact` in exact mode; `tolerance` when a global component is placed: the iteration with its correction
+    /// reaches the single-device solution within the tolerance, not bit for bit (see [`crate::global`]).
     pub equivalence: String,
+    /// The tolerance of a `tolerance` equivalence.
+    pub equivalence_tolerance: Option<Ratio>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
 }
@@ -347,14 +352,31 @@ impl Default for PlanOptions {
     }
 }
 
-/// Seconds as a rational from attoseconds.
-fn seconds(attoseconds: u128) -> String {
-    ratio(attoseconds, 1_000_000_000_000_000_000).text()
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
 }
 
-/// A 64.64 fixed-point value as an exact rational.
+/// Attoseconds as seconds in decimal, exactly (trailing zeros dropped).
+fn seconds(attoseconds: u128) -> String {
+    let (whole, frac) = (attoseconds / 1_000_000_000_000_000_000, attoseconds % 1_000_000_000_000_000_000);
+    let digits = format!("{frac:018}");
+    let digits = digits.trim_end_matches('0');
+    if digits.is_empty() {
+        format!("{whole}")
+    } else {
+        format!("{whole}.{digits}")
+    }
+}
+
+/// A 64.64 fixed-point value in decimal with nine digits after the point, rounded down.
 fn fixed_text(x: u128) -> String {
-    ratio(x, 1u128 << 64).text()
+    let (whole, frac) = (x >> 64, x & ((1u128 << 64) - 1));
+    format!("{whole}.{:09}", (frac * 1_000_000_000) >> 64)
 }
 
 /// The description of one part for its device: what it computes and what it exchanges. Its hash changes only when
@@ -436,14 +458,16 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             (false, true) => Flow::BToA,
             _ => Flow::Both,
         };
-        let mut period = u64::MAX;
+        // one period for the interface: one that suits both directions
+        let mut period = 0u64;
         let mut halo = 0;
         for d in [&i.a_to_b, &i.b_to_a] {
             if d.bytes > 0 {
-                period = period.min(d.period_steps);
+                period = gcd(period, d.period_steps);
                 halo = halo.max(d.halo_width);
             }
         }
+        let period = period.max(1);
         let per_step = if i.iterative {
             PerStep::UntilConverged { tolerance: options.tolerance, max_exchanges: options.max_exchanges }
         } else {
@@ -526,7 +550,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             let path = supply.paths[p.device][d].as_ref().unwrap();
             links.push(path.devices.iter().map(|&x| dev_id(x)).collect());
             // one summary up and one correction down per step at least
-            let add = ratio(2 * bytes as u128 * 8 * step.num(), step.den());
+            let add = ratio((2 + m.parts.len() as u128) * bytes as u128 * 8 * step.num(), step.den());
             for &n in &path.networks {
                 net_bits[n] = net_bits[n].checked_add(add).unwrap_or(net_bits[n]);
             }
@@ -535,8 +559,9 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             kind: "coarse_space".to_string(),
             device: dev_id(d),
             fields: m.global_fields.iter().map(|&f| field_id(f)).collect(),
-            summary_per_part: 1,
+            summary_per_part: 2,
             summary_dimension: m.parts.len() as u64,
+            correction_per_part: m.parts.len() as u64,
             period_steps: 1,
             per_step: "each_iteration".to_string(),
             bytes_per_part: bytes,
@@ -586,7 +611,12 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
-    let guarantees = Guarantees { equivalence: "bit_exact".to_string(), conservation, stability: options.stability.clone() };
+    let guarantees = Guarantees {
+        equivalence: if global.is_some() { "tolerance" } else { "bit_exact" }.to_string(),
+        equivalence_tolerance: global.as_ref().map(|_| options.tolerance),
+        conservation,
+        stability: options.stability.clone(),
+    };
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
@@ -751,14 +781,17 @@ fn decisions(
             Flow::BToA => "from the higher to the lower part only",
         };
         let text = format!(
-            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}), {} values {}, over {}.{}",
+            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}); {} values go from part {} to part {} and {} back ({}), over {}.{}",
             pi.a,
             pi.b,
             info.cut_edges,
             info.strength_min.text(),
             info.strength_max.text(),
             fixed_text(mean_strength),
-            pi.variables,
+            info.a_to_b.units.len(),
+            pi.a,
+            pi.b,
+            info.b_to_a.units.len(),
             way,
             pi.networks.join(" > "),
             coefficient_note
@@ -808,8 +841,8 @@ fn decisions(
             ],
             alternatives: Vec::new(),
             text: format!(
-                "A field that reaches everywhere in one step is split over {} parts, so a global component runs on {}: every part sends {} number(s) and gets a correction back.",
-                g.summary_dimension / g.summary_per_part.max(1),
+                "A field that reaches everywhere in one step is split over {} parts, so a global component runs on {}: every part sends {} numbers each iteration and gets the coarse correction back.",
+                g.summary_dimension,
                 g.device,
                 g.summary_per_part
             ),
@@ -890,6 +923,7 @@ impl PartitionPlan {
                 ("fields", J::Arr(g.fields.iter().map(|&f| J::Num(f as u128)).collect())),
                 ("summary_per_part", J::Num(g.summary_per_part as u128)),
                 ("summary_dimension", J::Num(g.summary_dimension as u128)),
+                ("correction_per_part", J::Num(g.correction_per_part as u128)),
                 ("period_steps", J::Num(g.period_steps as u128)),
                 ("per_step", J::s(g.per_step.clone())),
                 ("bytes_per_part", J::Num(g.bytes_per_part as u128)),
@@ -898,7 +932,13 @@ impl PartitionPlan {
         };
         let st = &self.guarantees.stability;
         let guarantees = J::Obj(vec![
-            ("equivalence", J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))])),
+            (
+                "equivalence",
+                match self.guarantees.equivalence_tolerance {
+                    None => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
+                    Some(t) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("value", J::s(t.text()))]),
+                },
+            ),
             (
                 "conservation",
                 J::Arr(self.guarantees.conservation.iter().map(|c| J::Obj(vec![("quantity", J::s(c.quantity.clone())), ("method", J::s(c.method.clone()))])).collect()),
@@ -962,5 +1002,255 @@ impl PartitionPlan {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part")));
         }
         Ok(part)
+    }
+}
+
+impl PartitionPlan {
+    /// The exchange table the runtime follows, read from this plan's interfaces: for every interface and every
+    /// direction its `direction` allows, the units of the sending part that the other part reads and that lie
+    /// within `halo_width` of the border, sent every `period_steps` steps.
+    ///
+    /// The plan is checked against the graph on the way (REQ-EXC-2, `E_PLAN_INVALID`): every edge between two
+    /// parts must be served by an interface whose direction allows it, whose halo is wide enough for it, and whose
+    /// period delivers the value before it is read.
+    pub fn exchange_table(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
+        use crate::exec::{ExchangeTable, Flow as TableFlow};
+        let n = demand.units.len();
+        let part = self.part_of_units(n)?;
+        let interval = demand.intervals()?;
+        let invalid = |rule: &str, place: String, reason: String| SplitError::plan_invalid(rule, place, reason);
+        // interface of every pair of parts
+        let mut of_pair: alloc::collections::BTreeMap<(usize, usize), usize> = Default::default();
+        for (k, i) in self.interfaces.iter().enumerate() {
+            if i.a >= i.b || i.b >= self.parts.len() || of_pair.insert((i.a, i.b), k).is_some() {
+                return Err(invalid("REQ-PLAN-1", format!("interfaces[{k}]"), "an interface joins two different parts, lower first, once".to_string()));
+            }
+            if i.exchange.period_steps == 0 {
+                return Err(invalid("REQ-EXC-1", format!("interfaces[{k}].exchange.period_steps"), "the period is at least one step".to_string()));
+            }
+        }
+        // per (interface, direction): unit -> smallest span of its cut edges; and the kinds of edges
+        struct Dir {
+            units: alloc::collections::BTreeMap<usize, u32>,
+            fast_to_slow: bool,
+            slow_to_fast: bool,
+        }
+        let mut dirs: Vec<[Dir; 2]> = (0..self.interfaces.len())
+            .map(|_| [0, 1].map(|_| Dir { units: Default::default(), fast_to_slow: false, slow_to_fast: false }))
+            .collect();
+        for e in &demand.edges {
+            let (ps, pd) = (part[e.src], part[e.dst]);
+            if ps == pd {
+                if e.kind == Kind::Constraint || e.raw {
+                    continue;
+                }
+                continue;
+            }
+            let place = format!("edge ({}, {})", e.src, e.dst);
+            if e.kind == Kind::Constraint || e.raw {
+                return Err(invalid("REQ-SP-1", place, "a constraint or raw-data edge is cut".to_string()));
+            }
+            let Some(&k) = of_pair.get(&(ps.min(pd), ps.max(pd))) else {
+                return Err(invalid("REQ-EXC-2", place, format!("parts {ps} and {pd} have an edge between them and no interface")));
+            };
+            let i = &self.interfaces[k];
+            let dir = usize::from(ps > pd);
+            let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
+            if !allowed {
+                return Err(invalid(
+                    "REQ-EXC-2",
+                    format!("interfaces[{k}].exchange.direction"),
+                    format!("the setting is one way ({}) but edge ({}, {}) goes the other way", i.exchange.direction.name(), e.src, e.dst),
+                ));
+            }
+            let (is, id) = (interval[e.src], interval[e.dst]);
+            let need = is.max(id);
+            if need % i.exchange.period_steps != 0 {
+                return Err(invalid(
+                    "REQ-EXC-2",
+                    format!("interfaces[{k}].exchange.period_steps"),
+                    format!("a period of {} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", i.exchange.period_steps, e.src, e.dst),
+                ));
+            }
+            let d = &mut dirs[k][dir];
+            let span = d.units.entry(e.src).or_insert(u32::MAX);
+            *span = (*span).min(e.span.max(1));
+            d.fast_to_slow |= is < id;
+            d.slow_to_fast |= is > id;
+        }
+        let mut flows: Vec<TableFlow> = Vec::new();
+        for (k, i) in self.interfaces.iter().enumerate() {
+            for (dir, d) in dirs[k].iter().enumerate() {
+                let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
+                if !allowed || d.units.is_empty() {
+                    continue;
+                }
+                // the halo the plan gives decides what is sent: only units within it
+                if let Some((&u, &span)) = d.units.iter().find(|&(_, &span)| span > i.exchange.halo_width) {
+                    return Err(invalid(
+                        "REQ-EXC-2",
+                        format!("interfaces[{k}].exchange.halo_width"),
+                        format!("a halo of {} is narrower than the reach of an edge from unit {u}, which lies {span} behind the border", i.exchange.halo_width),
+                    ));
+                }
+                let period = i.exchange.period_steps;
+                if period > 1 && d.fast_to_slow && d.slow_to_fast {
+                    return Err(invalid(
+                        "REQ-EXC-2",
+                        format!("interfaces[{k}].exchange.period_steps"),
+                        "edges from faster to slower units and from slower to faster ones share a direction: the period must be 1".to_string(),
+                    ));
+                }
+                let (from, to) = if dir == 0 { (i.a, i.b) } else { (i.b, i.a) };
+                flows.push(TableFlow {
+                    interface: i.id,
+                    from,
+                    to,
+                    units: d.units.keys().copied().collect(),
+                    period_steps: period,
+                    phase_steps: if d.fast_to_slow { period - 1 } else { 0 },
+                });
+            }
+        }
+        flows.sort_by_key(|f| (f.from, f.to));
+        Ok(ExchangeTable { part, parts: self.parts.len(), flows, interval })
+    }
+
+    /// Checks the plan against the graph (the part of `dyne verify` that concerns the exchange settings):
+    /// `E_PLAN_INVALID` with the rule broken and the place.
+    pub fn verify(&self, demand: &Demand) -> Result<(), SplitError> {
+        if self.version != PLAN_VERSION {
+            return Err(SplitError::plan_version(self.version));
+        }
+        self.exchange_table(demand).map(|_| ())
+    }
+
+    /// What the plan says a run of `steps` steps exchanges on every interface and direction: `(interface, from
+    /// part, to part, bytes of one exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The
+    /// runtime's measurement must equal this (REQ-EXC-2).
+    pub fn expected_exchange(&self, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
+        table
+            .flows
+            .iter()
+            .map(|f| {
+                let i = &self.interfaces[f.interface];
+                let bytes = if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
+                // the steps s < steps with s % period == phase
+                let exchanges = if steps > f.phase_steps { (steps - f.phase_steps).div_ceil(f.period_steps) } else { 0 };
+                (f.interface, f.from, f.to, bytes, exchanges)
+            })
+            .collect()
+    }
+}
+
+/// Everything one partitioning produces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Partitioned {
+    pub plan: PartitionPlan,
+    /// `(relative path, content)` of every part's description.
+    pub artifacts: Vec<(String, String)>,
+    /// The canonical `resource.yaml` the split was made against.
+    pub resource_yaml: String,
+    pub matching: Matching,
+    /// The matcher's view of the graph and of the devices, for running the plan.
+    pub demand: Demand,
+    pub supply: Supply,
+}
+
+/// What comes with a graph besides the graph: where it came from and what is known about its stability.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    pub template_sha256: Option<String>,
+    pub instance_sha256: Option<String>,
+    pub notes: Vec<String>,
+    pub stability: Stability,
+}
+
+/// Splits a coupling graph over a device map: the device map is filled in and turned into `resource.yaml`, the
+/// graph is matched against it ([`crate::matching::match_split`]) and the plan is written. The device map is
+/// required (`devices` exists only when one was given or generated from `--nodes`); the result depends on both
+/// inputs.
+pub fn partition_graph(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+) -> Result<Partitioned, SplitError> {
+    let resource = crate::resource::Resource::from_device_map(&devices.map)?;
+    let resource_yaml = resource.to_yaml();
+    let supply = Supply::from_device_graph(&resource.graph());
+    let demand = Demand::from_graph(graph);
+    let matching = crate::matching::match_split(&demand, &supply, settings)?;
+    let mut options = options.clone();
+    options.input = PlanInput {
+        graph_sha256: crate::dcg::sha256_hex(graph),
+        template_sha256: provenance.template_sha256.clone(),
+        instance_sha256: provenance.instance_sha256.clone(),
+        device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),
+        devices_sha256: resource.sha256(),
+        config_sha256: sha256_hex(settings.canonical().as_bytes()),
+    };
+    options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
+    options.stability = provenance.stability.clone();
+    options.analysis.notes.extend(provenance.notes.iter().cloned());
+    if let Some(n) = devices.generated_from_nodes {
+        // REQ-MAP-1: the generated device map is recorded
+        options.analysis.notes.push(format!("the device map was generated from --nodes {n}: {}", devices.yaml.replace('\n', "\\n")));
+    }
+    let files = build_plan(&demand, &supply, settings, &matching, &options)?;
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
+}
+
+/// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
+/// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
+/// are recorded, not enforced, at this stage).
+pub fn partition_instance(
+    template: &crate::template::Template,
+    instance: &crate::template::ProblemInstance,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    options: &PlanOptions,
+) -> Result<Partitioned, SplitError> {
+    let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
+    let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
+    let evidence = crate::template::stability(template, instance).map_err(graph_error)?;
+    let mut stability = Stability::default();
+    if !evidence.is_empty() {
+        let all = evidence.iter().all(|e| e.holds);
+        let sufficient = evidence.iter().all(|e| !e.necessary_only);
+        stability.status = if all && sufficient { "verified" } else { "unverified" }.to_string();
+        stability.method = "explicit_step_limit".to_string();
+        for e in &evidence {
+            stability.evidence.push((format!("field {}: {}", e.field, e.quantity), e.value.text()));
+            stability.evidence.push((format!("field {}: limit ({})", e.field, if e.above { "must be above" } else { "must not exceed" }), e.limit.text()));
+            if !e.holds {
+                stability.evidence.push((format!("field {}: condition", e.field), "not met".to_string()));
+            } else if e.necessary_only {
+                stability.evidence.push((format!("field {}: condition", e.field), "met; necessary, not sufficient".to_string()));
+            }
+        }
+    }
+    let provenance = Provenance {
+        template_sha256: Some(made.template_sha256.clone()),
+        instance_sha256: Some(made.instance_sha256.clone()),
+        notes: made.notes.clone(),
+        stability,
+    };
+    partition_graph(&made.graph, devices, settings, &provenance, options)
+}
+
+impl Partitioned {
+    /// Writes `plan.json`, the parts' descriptions and `resource.yaml` under `dir`. Everything is written to a
+    /// staging directory first and moved into place at the end, so a failure leaves nothing behind (REQ-ERR-2).
+    #[cfg(feature = "std")]
+    pub fn write(&self, dir: impl AsRef<std::path::Path>) -> Result<(), SplitError> {
+        let staged = crate::error::StagedDir::begin(dir)?;
+        staged.write("plan.json", self.plan.to_json().as_bytes())?;
+        for (path, text) in &self.artifacts {
+            staged.write(path, text.as_bytes())?;
+        }
+        staged.write("resource.yaml", self.resource_yaml.as_bytes())?;
+        staged.commit()
     }
 }

@@ -22,13 +22,13 @@ from this file.
 
 | Requirement | State | Where |
 |---|---|---|
-| REQ-MAP-1: the device map is required | Library: done. `DeviceMapInput::resolve(device_yaml, nodes)` stops with `E_NO_DEVICE_MAP` when neither is given; a number of devices only generates a device map (`DeviceMap::identical`), whose text is kept for the plan (`DeviceMapInput::yaml`, `generated_from_nodes`). **Not done:** the existing commands (`dyne-split-run --devices N` and the others) do not call it yet | `device_map.rs` |
+| REQ-MAP-1: the device map is required | Library: done. `DeviceMapInput::resolve(device_yaml, nodes)` stops with `E_NO_DEVICE_MAP` when neither is given; a number of devices only generates a device map (`DeviceMap::identical`), whose text is kept for the plan (`DeviceMapInput::yaml`, `generated_from_nodes`). The commands `dyne-split-run`, `dyne-split-plan` and `dyne-split-compare --predict` take `--devices device.yaml` or the number as shorthand (see a-mapping.md). **Not done:** `dyne-split-plan --split best` without `--devices` still assumes 4 devices (question A-10); `dyne-sim --nodes` and `dyne-native-flow3d --parts` generate and can write the device map but use only its number of devices | `device_map.rs` |
 | Section 7.2: the format of `device.yaml` and its defaults | Done. Unknown keys, wrong values, repeated ids and undeclared devices are `E_BAD_INPUT` with the place, the line and the reason | `device_map.rs`, `yaml.rs` |
 | REQ-MAP-8: `resource.yaml` | Done: blanks filled and marked (`defaulted: […]`), canonical text, the same bytes from the same content, SHA-256, revision, observed state per device (alive, last heartbeat, position, zone) and per network (strength). Derived: effective bandwidth, direct pairs, bridging devices, hop count and path for every pair, path to the cloud | `resource.rs` |
 | REQ-MAP-7, today's part: paths and two groups joined by a thin network | Done: every pair has its list of devices and of networks; pairs that cannot talk directly are never treated as direct; wireless networks share their bandwidth, wired ones give it to each pair (`DeviceGraph::loads`, `require_bandwidth` → `E_INFEASIBLE_BANDWIDTH`); unreachable devices → `E_TOPOLOGY_DISCONNECTED` | `device_graph.rs` |
 | `dyne resource device.yaml -o resource.yaml` | Done as the library function `resource::write_resource_file` and the thin binary `dyne-resource`. A failure leaves no output file and prints one line of JSON | `resource.rs`, `bin/dyne-resource.rs` |
 
-Tests: `crates/dyne-split/tests/device_map.rs` (11 tests), and unit tests in `yaml.rs` and `sha256.rs`.
+Tests: `crates/dyne-split/tests/device_map.rs` (11 tests), `tests/commands.rs` (5 tests of the commands), and unit tests in `yaml.rs` and `sha256.rs`.
 
 ## Not done, and why
 

@@ -1,0 +1,343 @@
+//! The global component of a classical solver, on the Poisson equation (issue #561; the maintainer's instructions of
+//! 2026-12-27, REQ-SP-4 and REQ-GL-1).
+//!
+//! A field that reaches everywhere in one step cannot be advanced by one exchange between neighbours: every point
+//! depends on every other. Split over parts, it is solved by iteration, and the partition plan then carries a
+//! **global component** (`plan.global`): one device that sees the whole domain coarsely.
+//!
+//! The system solved is the one the coupling graph states: for every unit `i`
+//!
+//! ```text
+//! u_i - sum over its inputs j of w_ij * u_j = c_i        (w_ij: the strength of the edge j -> i)
+//! ```
+//!
+//! which for the Poisson template (`w = 1 / (2 d)` to each neighbour, nothing beyond the box) is the usual
+//! second-order discrete Poisson equation with the value zero outside the box, `c = h² f / (2 d)`.
+//!
+//! One iteration, as the plan's settings say (`per_step = until_converged` on the interfaces, `per_step =
+//! each_iteration` on the global component):
+//!
+//! 1. neighbouring parts exchange their border values (the interfaces' exchange, halo width from the plan);
+//! 2. every part computes its residual `r_i = c_i + sum_j w_ij u_j - u_i` and sends the global component a
+//!    **summary** of two numbers: the sum of its residuals and their largest magnitude;
+//! 3. the global component stops the iteration if the largest magnitude is within the tolerance; otherwise it
+//!    solves the **coarse problem** (one unknown per part: the system restricted to functions that are constant on
+//!    each part) and returns the **correction**: one number per part;
+//! 4. every part adds its part's correction to its values (and its neighbours' corrections to its copies of their
+//!    border values), then does one Jacobi sweep.
+//!
+//! Without step 3's correction this is the Jacobi iteration, and the split run then equals the single-device
+//! Jacobi iteration bit for bit ([`solve_plan`] with `use_global = false`, [`solve_single`]). With the correction
+//! the iteration is another one: it converges to the same solution within the tolerance in fewer iterations, but
+//! not to the same bits, so the plan states its equivalence as a tolerance when a global component is placed.
+//! All sums run in increasing unit order and the coarse solve is Gaussian elimination in a fixed order, so the
+//! same plan gives the same bits on every platform.
+//!
+//! What is not here yet: the estimate of the iteration count and the requirement that it stays nearly constant as
+//! parts are added (REQ-GL-2; one constant per part is the smallest coarse space, and Jacobi is the simplest
+//! smoother), a run with one thread per device, and a global model for a learned solver.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::error::SplitError;
+use crate::exec::Measured;
+use crate::matching::Demand;
+use crate::plan::{PartitionPlan, PerStep};
+
+/// The result of [`solve_plan`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalRun {
+    /// The value of every unit.
+    pub values: Vec<f64>,
+    /// Jacobi sweeps done.
+    pub iterations: u64,
+    pub converged: bool,
+    /// The largest residual magnitude at the last check.
+    pub residual_max: f64,
+    /// What went over every interface and direction: one exchange per residual check.
+    pub measured: Vec<Measured>,
+    /// Messages to and from the global component, and their bytes (parts on the global component's own device
+    /// send nothing over a network but are counted here all the same).
+    pub summaries: u64,
+    pub summary_bytes: u64,
+    pub corrections: u64,
+    pub correction_bytes: u64,
+}
+
+/// The weights of the system, per unit: `(input, w)` in increasing input order.
+fn weights(demand: &Demand) -> Vec<Vec<(usize, f64)>> {
+    let mut w: Vec<Vec<(usize, f64)>> = vec![Vec::new(); demand.units.len()];
+    for e in &demand.edges {
+        w[e.dst].push((e.src, e.strength.num() as f64 / e.strength.den() as f64));
+    }
+    for v in w.iter_mut() {
+        v.sort_by_key(|x| x.0);
+    }
+    w
+}
+
+fn scale_of(rhs: &[f64]) -> f64 {
+    rhs.iter().fold(0.0f64, |m, c| m.max(c.abs())).max(f64::MIN_POSITIVE)
+}
+
+/// The Jacobi iteration on one device: sweeps until the largest residual magnitude is at most `tolerance` times the
+/// largest right-hand side magnitude, or `max_sweeps` sweeps. Returns the values, the sweeps and whether it
+/// converged.
+pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u64) -> (Vec<f64>, u64, bool) {
+    let n = demand.units.len();
+    assert_eq!(rhs.len(), n, "one right-hand side value per unit");
+    let w = weights(demand);
+    let limit = tolerance * scale_of(rhs);
+    let mut u = vec![0.0f64; n];
+    let mut sweeps = 0;
+    loop {
+        let mut next = vec![0.0f64; n];
+        let mut rmax = 0.0f64;
+        for i in 0..n {
+            let mut x = rhs[i];
+            for &(j, wij) in &w[i] {
+                x += wij * u[j];
+            }
+            rmax = rmax.max((x - u[i]).abs());
+            next[i] = x;
+        }
+        if rmax <= limit {
+            return (u, sweeps, true);
+        }
+        if sweeps == max_sweeps {
+            return (u, sweeps, false);
+        }
+        u = next;
+        sweeps += 1;
+    }
+}
+
+/// Solves the plan's globally reaching field for the right-hand side `rhs` (one value per unit), following the
+/// plan: the interfaces' halo and direction, exchanges until converged, and the global component's summary and
+/// correction each iteration. With `use_global = false` the correction is left out (the plain Jacobi iteration over
+/// the parts), which is only for comparison: a plan that splits such a field always has a global component.
+///
+/// Errors: `E_PLAN_INVALID` when the plan and the graph disagree or the plan has no global component although
+/// `use_global` asks for one; `E_GLOBAL_WITHOUT_COARSE` when the coarse problem cannot be solved (the system does
+/// not fix the level of the solution, for example a periodic box).
+pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global: bool) -> Result<GlobalRun, SplitError> {
+    let n = demand.units.len();
+    if rhs.len() != n {
+        return Err(SplitError::bad_input("rhs", format!("{} values for {} units", rhs.len(), n)));
+    }
+    let table = plan.exchange_table(demand)?;
+    let part = &table.part;
+    let np = table.parts;
+    let global = match (&plan.global, use_global) {
+        (Some(g), true) => Some(g),
+        (None, true) => return Err(SplitError::plan_invalid("REQ-SP-4", "global", "the plan has no global component")),
+        (_, false) => None,
+    };
+    // the convergence settings are the interfaces' (they are the same on all of them); one part: the defaults
+    let mut tolerance = 1e-6;
+    let mut max_exchanges = 10_000u64;
+    for i in &plan.interfaces {
+        match i.exchange.per_step {
+            PerStep::UntilConverged { tolerance: t, max_exchanges: m } => {
+                tolerance = t.num() as f64 / t.den() as f64;
+                max_exchanges = m;
+            }
+            PerStep::Times(_) => {
+                return Err(SplitError::plan_invalid(
+                    "REQ-EXC-1",
+                    format!("interfaces[{}].exchange.per_step", i.id),
+                    "a field solved by iteration exchanges until converged",
+                ));
+            }
+        }
+    }
+    let w = weights(demand);
+    let limit = tolerance * scale_of(rhs);
+    let mut mine: Vec<Vec<usize>> = vec![Vec::new(); np];
+    for (u, &p) in part.iter().enumerate() {
+        mine[p].push(u);
+    }
+    // the coarse matrix: a_c[p][q] = sum over i in p, j in q of A_ij, with A = I - W
+    let mut coarse = vec![vec![0.0f64; np]; np];
+    for i in 0..n {
+        coarse[part[i]][part[i]] += 1.0;
+        for &(j, wij) in &w[i] {
+            coarse[part[i]][part[j]] -= wij;
+        }
+    }
+    let value_bytes: u64 = 8;
+    let mut measured: Vec<Measured> = table
+        .flows
+        .iter()
+        .map(|f| Measured {
+            interface: f.interface,
+            from: f.from,
+            to: f.to,
+            bytes_per_exchange: f.units.iter().map(|&v| demand.edges.iter().filter(|e| e.src == v).map(|e| e.bytes).max().unwrap_or(0)).sum(),
+            values_per_exchange: f.units.len() as u64,
+            exchanges: 0,
+            period_steps: f.period_steps,
+            bytes: 0,
+        })
+        .collect();
+    // every part's own values and its copies of other parts' border values
+    let mut own: Vec<BTreeMap<usize, f64>> = mine.iter().map(|us| us.iter().map(|&u| (u, 0.0)).collect()).collect();
+    let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); np];
+    let mut run = GlobalRun {
+        values: Vec::new(),
+        iterations: 0,
+        converged: false,
+        residual_max: f64::INFINITY,
+        measured: Vec::new(),
+        summaries: 0,
+        summary_bytes: 0,
+        corrections: 0,
+        correction_bytes: 0,
+    };
+    let mut missing: Option<(usize, usize)> = None;
+    loop {
+        // 1. the interfaces' exchange
+        for (f, m) in table.flows.iter().zip(measured.iter_mut()) {
+            for &v in &f.units {
+                let x = own[f.from][&v];
+                halo[f.to].insert(v, x);
+            }
+            m.exchanges += 1;
+            m.bytes += m.bytes_per_exchange;
+        }
+        // 2. residuals and summaries, part by part
+        let mut sums = vec![0.0f64; np];
+        let mut rmax = 0.0f64;
+        for p in 0..np {
+            let mut local_max = 0.0f64;
+            for &i in &mine[p] {
+                let mut x = rhs[i];
+                for &(j, wij) in &w[i] {
+                    let uj = match own[p].get(&j) {
+                        Some(&x) => x,
+                        None => match halo[p].get(&j) {
+                            Some(&x) => x,
+                            None => {
+                                missing.get_or_insert((i, j));
+                                0.0
+                            }
+                        },
+                    };
+                    x += wij * uj;
+                }
+                let ri = x - own[p][&i];
+                sums[p] += ri;
+                local_max = local_max.max(ri.abs());
+            }
+            rmax = rmax.max(local_max);
+            if global.is_some() {
+                run.summaries += 1;
+                run.summary_bytes += 2 * value_bytes;
+            }
+        }
+        if let Some((i, j)) = missing {
+            return Err(SplitError::plan_invalid(
+                "REQ-EXC-2",
+                "interfaces",
+                format!("unit {i} reads unit {j} of another part, which the plan's exchange does not deliver"),
+            ));
+        }
+        run.residual_max = rmax;
+        // 3. the global component: stop, or solve the coarse problem
+        if rmax <= limit {
+            run.converged = true;
+            break;
+        }
+        if run.iterations + 1 >= max_exchanges {
+            break;
+        }
+        let correction = match global {
+            None => vec![0.0f64; np],
+            Some(_) => {
+                let e = solve_dense(&coarse, &sums).ok_or_else(|| {
+                    SplitError::global_without_coarse(plan.global.as_ref().map_or("?".to_string(), |g| g.fields.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")))
+                })?;
+                run.corrections += np as u64;
+                run.correction_bytes += np as u64 * np as u64 * value_bytes;
+                e
+            }
+        };
+        // 4. correct, then one Jacobi sweep on the corrected values
+        for p in 0..np {
+            if global.is_some() {
+                for (_, x) in own[p].iter_mut() {
+                    *x += correction[p];
+                }
+                for (&j, x) in halo[p].iter_mut() {
+                    *x += correction[part[j]];
+                }
+            }
+            // the sweep, computed as on one device: c + sum w u, inputs in increasing order
+            let mut next = BTreeMap::new();
+            for &i in &mine[p] {
+                let mut x = rhs[i];
+                for &(j, wij) in &w[i] {
+                    x += wij * own[p].get(&j).or_else(|| halo[p].get(&j)).copied().unwrap_or(0.0);
+                }
+                next.insert(i, x);
+            }
+            own[p] = next;
+        }
+        run.iterations += 1;
+    }
+    let mut values = vec![0.0f64; n];
+    for p in own {
+        for (u, x) in p {
+            values[u] = x;
+        }
+    }
+    run.values = values;
+    run.measured = measured;
+    Ok(run)
+}
+
+/// Solves `a x = b` by Gaussian elimination without pivoting choices that depend on anything but the matrix (the
+/// largest magnitude in the column, the lowest row on ties). `None` if the matrix is singular to working precision.
+fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    let mut m: Vec<Vec<f64>> = a.iter().map(|r| r.to_vec()).collect();
+    let mut x: Vec<f64> = b.to_vec();
+    let scale = m.iter().flat_map(|r| r.iter()).fold(0.0f64, |s, v| s.max(v.abs()));
+    for col in 0..n {
+        let mut pivot = col;
+        for row in col + 1..n {
+            if m[row][col].abs() > m[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if m[pivot][col].abs() <= scale * 1e-13 {
+            return None;
+        }
+        m.swap(col, pivot);
+        x.swap(col, pivot);
+        for row in col + 1..n {
+            let f = m[row][col] / m[col][col];
+            if f != 0.0 {
+                for k in col..n {
+                    let t = m[col][k];
+                    m[row][k] -= f * t;
+                }
+                x[row] -= f * x[col];
+            }
+        }
+    }
+    for col in (0..n).rev() {
+        for k in col + 1..n {
+            let t = x[k];
+            x[col] -= m[col][k] * t;
+        }
+        x[col] /= m[col][col];
+    }
+    Some(x)
+}

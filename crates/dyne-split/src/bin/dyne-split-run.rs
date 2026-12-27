@@ -1,7 +1,8 @@
 //! From a trained network to a split run, in one command (issue #531, goal G5 of #205).
 //!
-//!     dyne-split-run --dynm FILE --devices N [--split rows|layers|greedy|multilevel|all] [--device-kib 16]
-//!                    [--input-seed 1]
+//!     dyne-split-run --dynm FILE --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all]
+//!                    [--device-kib 16] [--input-seed 1] [--out DIR]
+//!     dyne-split-run --from-graph FILE.dcg --devices N|device.yaml [--out DIR]
 //!
 //! Loads a dense network from its `.dynm` file (written by `scripts/onnx_import.py` from ONNX, or by mlp-core's
 //! tools) and builds its computation graph from the layer widths. It splits the network over N devices:
@@ -15,50 +16,153 @@
 //! device and neighbours). It also prints whether its output equals mlp-core's unsplit inference bit for bit. The
 //! exit status is 1 if any split is not bit-exact.
 //!
-//! The devices are placeholders: `--device-kib` KiB for weights each (16 KiB, mlp-core's device build, by default),
-//! 1e7 operations per second, 1e-8 J per operation, every pair linked at 1 MB/s with 1 ms latency and 1e-7 J per bit.
+//! **The devices** come from a device map (issue #561). `--devices device.yaml` reads one: its devices' speeds and
+//! memories and its networks' bandwidths, latencies and energies feed the cost model (the map does not state an
+//! energy per operation, so compute energy counts as 0). `--devices N` is a shorthand that generates the device
+//! map of N identical devices on one wired network; for it the cost model keeps the placeholder figures this tool
+//! always printed: `--device-kib` KiB for weights each (16 KiB, mlp-core's device build, by default), 1e7 operations
+//! per second, 1e-8 J per operation, every pair linked at 1 MB/s with 1 ms latency and 1e-7 J per bit. Without
+//! `--devices` the tool stops with the structured error `E_NO_DEVICE_MAP`.
+//!
+//! **`--split match`** lets the matcher of `dyne_split::matching` place the network's units on the devices of the
+//! map (exact mode; the network's graph is `dyne_split::entries::mlp`, an edge's strength the absolute value of its
+//! weight), runs that split like the others and checks it bit for bit. It is the default when `--devices` is a
+//! `device.yaml`. The other names are the fixed forms and general partitioners, kept as baselines to compare with;
+//! `all` runs those four. With the shorthand `--devices N` the default is still `all`, because the regression check
+//! compares that output byte for byte (`crates/dyne-split/examples/dyne_split_run.txt`).
+//!
+//! **`--from-graph FILE.dcg`** takes a coupling graph from a file (`dyne_split::dcg`) in place of a network. A device
+//! map is still required. The graph is matched against the device map and the parts are printed; nothing is run,
+//! because a graph file says what depends on what, not how a unit is computed.
+//!
+//! **`--out DIR`** writes `device.yaml` (the text given, or the generated one), the canonical `resource.yaml`, and
+//! for a matched split (`--split match`, `--from-graph`) the partition plan `plan.json` and its parts' descriptions. The directory appears only if
+//! everything succeeded.
+//!
 //! The input is deterministic from `--input-seed`. `scripts/dyne_split_onnx.py` runs this from an ONNX file.
 //!
-//! Written by an AI assistant (Claude Code), 2026-12-26.
+//! Written by an AI assistant (Claude Code), 2026-12-26; the device map on 2026-12-27.
 
 use dyne_split::board::{most_neighbours, MAX_LINKS};
 use dyne_split::build::{mlp, mlp_rows};
+use dyne_split::coupling::CouplingGraph;
+use dyne_split::device_graph::DeviceGraph;
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::matching::Matching;
+use dyne_split::rational::Rational;
+use dyne_split::resource::Resource;
+use dyne_split::error::{SplitError, StagedDir};
+use dyne_split::matching::{match_split, Demand, Settings, Supply};
 use dyne_split::mlp_model::MlpVertices;
 use dyne_split::partition::{GreedyOptions, MultilevelOptions};
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::structure::mlp_layers;
-use dyne_split::{Device, Devices, Link};
+use dyne_split::plan::{build_plan, Analysis, PlanInput, PlanOptions};
+use dyne_split::sha256::sha256_hex;
+use dyne_split::{Device, Devices, Link, Split};
 use mlp_core::{new_mlp, LOAD_CAP, LOAD_OK};
 
 fn die(msg: &str) -> ! {
     eprintln!("dyne-split-run: {msg}");
-    eprintln!("usage: dyne-split-run --dynm FILE --devices N [--split rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1]");
+    eprintln!("usage: dyne-split-run (--dynm FILE | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR]");
     std::process::exit(2);
+}
+
+/// Matches a coupling graph against the device map and builds the partition plan; with `staged`, writes
+/// `plan.json` and the parts' descriptions there.
+fn matched_plan(
+    cg: &CouplingGraph,
+    (map, resource, graph): (&DeviceMapInput, &Resource, &DeviceGraph),
+    solver: &str,
+    notes: Vec<String>,
+    staged: Option<&StagedDir>,
+) -> Result<Matching, SplitError> {
+    let (demand, supply, settings) = (Demand::from_graph(cg), Supply::from_device_graph(graph), Settings::default());
+    let matching = match_split(&demand, &supply, &settings)?;
+    let options = PlanOptions {
+        input: PlanInput {
+            graph_sha256: dyne_split::dcg::sha256_hex(cg),
+            template_sha256: None,
+            instance_sha256: None,
+            device_yaml_sha256: Some(map.device_yaml_sha256.clone()),
+            devices_sha256: resource.sha256(),
+            config_sha256: sha256_hex(settings.canonical().as_bytes()),
+        },
+        analysis: Analysis { method: "analytic".to_string(), notes },
+        solver: solver.to_string(),
+        ..PlanOptions::default()
+    };
+    let files = build_plan(&demand, &supply, &settings, &matching, &options)?;
+    if let Some(staged) = staged {
+        staged.write("plan.json", files.plan.to_json().as_bytes())?;
+        for (name, text) in &files.artifacts {
+            staged.write(name, text.as_bytes())?;
+        }
+    }
+    Ok(matching)
 }
 
 fn main() {
     let mut a = std::env::args().skip(1);
-    let (mut dynm, mut devices, mut split, mut kib, mut seed) = (None, None, "all".to_string(), 16u64, 1u64);
+    let (mut dynm, mut devices, mut split, mut kib, mut seed) = (None, None::<String>, None::<String>, 16u64, 1u64);
+    let (mut out_dir, mut from_graph) = (None::<String>, None::<String>);
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
-            println!("dyne-split-run --dynm FILE --devices N [--split rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1]");
+            println!("dyne-split-run (--dynm FILE | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR]");
             return;
         }
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
         match k.as_str() {
             "--dynm" => dynm = Some(v),
-            "--devices" => devices = Some(v.parse::<usize>().unwrap_or_else(|_| die("--devices: a whole number"))),
-            "--split" => split = v,
+            "--devices" => devices = Some(v),
+            "--out" => out_dir = Some(v),
+            "--from-graph" => from_graph = Some(v),
+            "--split" => split = Some(v),
             "--device-kib" => kib = v.parse().unwrap_or_else(|_| die("--device-kib: a whole number")),
             "--input-seed" => seed = v.parse().unwrap_or_else(|_| die("--input-seed: a whole number")),
             _ => die(&format!("unknown option {k}")),
         }
     }
-    let path = dynm.unwrap_or_else(|| die("--dynm FILE is required"));
-    let n = devices.unwrap_or_else(|| die("--devices N is required"));
-    if n == 0 {
-        die("--devices: at least 1");
+    if dynm.is_some() && from_graph.is_some() {
+        die("--dynm and --from-graph: give one of the two");
     }
+    // the device map: a file, or the one a bare number stands for; without either nothing is split
+    let map = DeviceMapInput::from_arg(devices.as_deref()).unwrap_or_else(|e| e.exit());
+    let resource = map.resource().unwrap_or_else(|e| e.exit());
+    let graph = resource.graph();
+    let n = graph.len();
+    if let Some(file) = from_graph {
+        if split.as_deref().is_some_and(|s| s != "match") {
+            die("--from-graph: the graph is matched against the device map; the other --split forms need a network");
+        }
+        // a coupling graph from a file: matched and planned, not run
+        let planned = || -> Result<(), SplitError> {
+            let cg = dyne_split::dcg::read_file(std::path::Path::new(&file)).map_err(SplitError::from)?;
+            let staged = match &out_dir {
+                Some(dir) => Some(StagedDir::begin(dir)?),
+                None => None,
+            };
+            if let Some(staged) = &staged {
+                map.record(staged, &resource)?;
+            }
+            let notes = vec![format!("coupling graph read from a file; its attributes are as the file declares them")];
+            let m = matched_plan(&cg, (&map, &resource, &graph), "classical", notes, staged.as_ref())?;
+            println!("graph {file}: {} units, {} couplings; {n} devices of the device map; matched ({}):", cg.len(), cg.couplings().len(), m.label);
+            for (i, part) in m.parts.iter().enumerate() {
+                let units = m.part.iter().filter(|&&p| p == i).count();
+                println!("  part {i} on {}: {units} units", graph.devices[part.device].id);
+            }
+            println!("  {} interfaces; not run (a graph file carries no arithmetic)", m.interfaces.len());
+            match staged {
+                Some(staged) => staged.commit(),
+                None => Ok(()),
+            }
+        };
+        return planned().unwrap_or_else(|e| e.exit());
+    }
+    let path = dynm.unwrap_or_else(|| die("--dynm FILE or --from-graph FILE.dcg is required"));
+    // the matched split is the default for a written device map; the shorthand keeps the four baselines
+    let split = split.unwrap_or_else(|| if map.generated_from_nodes.is_some() { "all" } else { "match" }.to_string());
     let bytes = std::fs::read(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     if bytes.len() > LOAD_CAP {
         die(&format!("{path}: {} bytes, more than mlp-core loads ({LOAD_CAP})", bytes.len()));
@@ -93,13 +197,19 @@ fn main() {
     let net = MlpVertices::new(&m, x);
     let p = mlp(&widths);
     let steps = net.steps();
-    let dev = Device { ops_per_s: 1e7, memory: kib * 1024, joules_per_op: 1e-8, power_w: None, domain: 0, central: false };
-    let mut d = Devices { devices: vec![dev; n], links: Vec::new() };
-    for i in 0..n {
-        for j in i + 1..n {
-            d.links.push(Link { a: i, b: j, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+    let d = if map.generated_from_nodes.is_some() {
+        // the shorthand: the placeholder figures this tool has always used for N equal devices
+        let dev = Device { ops_per_s: 1e7, memory: kib * 1024, joules_per_op: 1e-8, power_w: None, domain: 0, central: false };
+        let mut d = Devices { devices: vec![dev; n], links: Vec::new() };
+        for i in 0..n {
+            for j in i + 1..n {
+                d.links.push(Link { a: i, b: j, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
+            }
         }
-    }
+        d
+    } else {
+        graph.to_devices()
+    };
     let lim = Some(MAX_LINKS);
     let all: Vec<(&str, Choice)> = vec![
         ("rows of every layer (structure-aware)", Choice::Given(mlp_rows(&widths, n, 0))),
@@ -108,16 +218,40 @@ fn main() {
         ("multilevel (baseline)", Choice::Multilevel(MultilevelOptions { max_neighbours: lim, ..MultilevelOptions::default() })),
     ];
     let keys = ["rows", "layers", "greedy", "multilevel"];
-    if split != "all" && !keys.contains(&split.as_str()) {
-        die(&format!("--split: one of rows, layers, greedy, multilevel, all (not {split})"));
+    if split != "all" && split != "match" && !keys.contains(&split.as_str()) {
+        die(&format!("--split: one of rows, layers, greedy, multilevel, all, match (not {split})"));
     }
-    println!(
-        "network {path}: widths {widths:?}, {} parameters; {n} devices of {kib} KiB for weights (placeholder figures); per inference:",
-        m.n_params()
-    );
+    let staged = out_dir.as_ref().map(|dir| {
+        let staged = StagedDir::begin(dir).unwrap_or_else(|e| e.exit());
+        map.record(&staged, &resource).unwrap_or_else(|e| e.exit());
+        staged
+    });
+    let mut all: Vec<(String, Choice, &str)> = all.into_iter().zip(keys).map(|((label, choice), key)| (label.to_string(), choice, key)).collect();
+    if split == "match" {
+        // the network's computation graph as a coupling graph, matched against the device map
+        let matched = || -> Result<(String, Split), SplitError> {
+            let cg = dyne_split::entries::mlp(&*m, Rational::ONE).map_err(SplitError::from)?;
+            if cg.len() != p.len() {
+                return Err(SplitError::bad_input(path.clone(), "the network's coupling graph and its computation graph differ in size"));
+            }
+            let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
+            let matching = matched_plan(&cg, (&map, &resource, &graph), "neural", notes, staged.as_ref())?;
+            Ok((matching.label.clone(), Split { device: matching.device }))
+        };
+        let (label, s) = matched().unwrap_or_else(|e| e.exit());
+        all.push((format!("matched against the device map ({label})"), Choice::Given(s), "match"));
+    }
+    if map.generated_from_nodes.is_some() {
+        println!(
+            "network {path}: widths {widths:?}, {} parameters; {n} devices of {kib} KiB for weights (placeholder figures); per inference:",
+            m.n_params()
+        );
+    } else {
+        println!("network {path}: widths {widths:?}, {} parameters; {n} devices of the device map; per inference:", m.n_params());
+    }
     let mut all_exact = true;
-    for ((label, choice), key) in all.into_iter().zip(keys) {
-        if split != "all" && split != key {
+    for (label, choice, key) in all {
+        if split != key && (split != "all" || key == "match") {
             continue;
         }
         let mut o = Options::new(choice);
@@ -142,5 +276,8 @@ fn main() {
     }
     if !all_exact {
         std::process::exit(1);
+    }
+    if let Some(staged) = staged {
+        staged.commit().unwrap_or_else(|e| e.exit());
     }
 }
