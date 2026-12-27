@@ -703,6 +703,32 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
     }
 
+    /// Puts a plan made elsewhere in place of the running one, by the same procedure as any other switch: for
+    /// a caller that decides the interfaces itself (the neighbours of small models, decided again when the
+    /// resource changes). The plan must be for the same graph. If its parts and interfaces equal the running
+    /// plan's, nothing is switched, a [`Switch`] with `changed: false` is recorded and `false` is returned.
+    /// Otherwise every device switches at one step (the next step in the exact mode, the next step plus the
+    /// margin in the realtime mode) and `true` is returned. The fallback plans of the plan that ran are dropped;
+    /// they are made again at the next change of `resource.yaml`.
+    pub fn install_plan(&mut self, plan: PartitionPlan, cause: Cause) -> Result<bool, SplitError> {
+        let now = self.keeper.clock().now_ns();
+        let old = self.plan();
+        if plan.parts == old.parts && plan.interfaces == old.interfaces {
+            let devices = old.parts.iter().map(|p| p.device.clone()).collect();
+            self.stats.switches.push(Switch { step: self.step, at_ns: now, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices });
+            return Ok(false);
+        }
+        let partitioned = Partitioned { plan, ..self.prepared.partitioned.clone() };
+        let checkpoint_on = partitioned.plan.parts.iter().map(|p| p.checkpoint_on.clone()).collect();
+        let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new() };
+        if self.mode == "realtime" {
+            self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: None, decided_ns: now });
+        } else {
+            self.install(next, cause, SwitchTo::Rebuilt, now)?;
+        }
+        Ok(true)
+    }
+
     /// Tells the run that the plan must be made again for a reason the keeper does not see (the flow turned).
     pub fn replan(&mut self, cause: Cause) -> Result<(), SplitError> {
         let now = self.keeper.clock().now_ns();
