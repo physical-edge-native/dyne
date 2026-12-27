@@ -97,6 +97,7 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
             f.m(f.m(0.5, x), f.a(1.0, f.tanh(u)))
         }
         Unary::Sqrt => f.sqrt(x),
+        Unary::Number => f.r(x),
         // as ONNX defines it: min(max(x, lo), hi)
         Unary::Clip(lo, hi) => {
             if x < lo {
@@ -151,6 +152,8 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
             f.m(g, f.a(f.m(0.5, f.a(1.0, t)), f.m(f.m(f.m(0.5, x), f.s(1.0, f.m(t, t))), du)))
         }
         Unary::Sqrt => f.d(g, f.m(2.0, y)),
+        // a whole number has no gradient
+        Unary::Number => 0.0,
         Unary::Clip(lo, hi) => {
             if x >= lo && x <= hi {
                 g
@@ -168,6 +171,13 @@ fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
         Binary::Mul => f.m(a, b),
         Binary::Div => f.d(a, b),
         Binary::Pow => f.r(libm::pow(a, b)),
+        Binary::Equal => {
+            if a == b {
+                1.0
+            } else {
+                0.0
+            }
+        }
     }
 }
 
@@ -464,6 +474,15 @@ impl<'g> State<'g> {
                 let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
                 binary_forward(f, *kind, av, bv)
             }
+            Op::Where { c, a, b, ic, ia, ib } => {
+                // all three are read, so that what is read does not depend on the values
+                let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
+                if self.rd(d, *c, ic[i] as usize) != 0.0 {
+                    av
+                } else {
+                    bv
+                }
+            }
             Op::BatchNorm { x, scale, bias, mean, var, eps } => {
                 let xd = &g.values[*x].dims;
                 let c = i / xd[2..].iter().product::<usize>() % xd[1];
@@ -601,9 +620,18 @@ impl<'g> State<'g> {
                     Binary::Mul => (f.m(gi, bv), f.m(gi, av)),
                     Binary::Div => (f.d(gi, bv), f.r(-f.d(f.m(gi, y), bv))),
                     Binary::Pow => (f.m(gi, f.m(bv, f.r(libm::pow(av, f.s(bv, 1.0))))), f.m(gi, f.m(y, f.r(libm::log(av))))),
+                    // a condition has no gradient
+                    Binary::Equal => return,
                 };
                 self.put(d, *a, ae, ta);
                 self.put(d, *b, be, tb);
+            }
+            Op::Where { c, a, b, ic, ia, ib } => {
+                if self.pk(*c, ic[i] as usize) != 0.0 {
+                    self.put(d, *a, ia[i] as usize, gi);
+                } else {
+                    self.put(d, *b, ib[i] as usize, gi);
+                }
             }
             Op::BatchNorm { x, scale, bias, mean, var, eps } => {
                 let xd = &g.values[*x].dims;
@@ -632,6 +660,7 @@ impl<'g> State<'g> {
                 let count = g.values[*indices].len();
                 self.owner_of(*indices, (i / post) % count)
             }
+            Op::Where { c, a, b, ic, ia, ib } => [self.owner_of(*a, ia[i] as usize), self.owner_of(*b, ib[i] as usize), self.owner_of(*c, ic[i] as usize)].into_iter().find(|&o| o != FREE).unwrap_or(FREE),
             _ => FREE,
         }
     }
@@ -1088,6 +1117,7 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
         Op::Lookup { .. } => (0, 1),
         Op::Unary { f, .. } => match f {
             Unary::Relu | Unary::Clip(..) | Unary::LeakyRelu(_) | Unary::Sqrt => (1, 2),
+            Unary::Number => (1, 0),
             Unary::Tanh | Unary::Sigmoid => (20, 4),
             Unary::Elu(_) => (22, 3),
             Unary::Erf => (20, 25),
@@ -1099,7 +1129,9 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Binary::Mul => (1, 4),
             Binary::Div => (1, 5),
             Binary::Pow => (20, 46),
+            Binary::Equal => (1, 0),
         },
+        Op::Where { .. } => (1, 1),
         Op::BatchNorm { .. } => (6, 9),
     }
 }
