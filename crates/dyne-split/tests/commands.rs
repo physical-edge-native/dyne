@@ -119,3 +119,55 @@ fn the_matched_split_depends_on_the_device_map_and_stays_bit_exact() {
     assert_ne!(parts(&written), parts(&equal));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn split_plan_records_the_device_map_it_was_made_for() {
+    let dir = scratch("plan");
+    let bin = env!("CARGO_BIN_EXE_dyne-split-plan");
+    let plan = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
+    // the number in --split is the shorthand: the generated device map is written with the boards' files
+    let out = dir.join("four");
+    let o = plan(&["--out", out.to_str().unwrap(), "--grid", "12x12", "--steps", "5", "--split", "rect:2x2"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let generated = DeviceMapInput::from_nodes(4).unwrap();
+    assert_eq!(read(&out.join("device.yaml")), generated.yaml);
+    assert_eq!(read(&out.join("resource.yaml")), generated.resource().unwrap().to_yaml());
+    let boards = read(&out.join("expected.txt"));
+    assert_eq!(boards.lines().count(), 4);
+    // the same with --devices 4 and with a written device map of four devices: the same boards
+    let written = dir.join("device.yaml");
+    std::fs::write(&written, &generated.yaml).unwrap();
+    for (name, devices) in [("number", "4"), ("file", written.to_str().unwrap())] {
+        let out = dir.join(name);
+        let o = plan(&["--out", out.to_str().unwrap(), "--grid", "12x12", "--steps", "5", "--split", "rect:2x2", "--devices", devices]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        assert_eq!(read(&out.join("expected.txt")), boards);
+        assert_eq!(read(&out.join("device.yaml")), generated.yaml);
+    }
+    // a device map that does not have the split's number of devices is refused, and nothing is written
+    let three = dir.join("three.yaml");
+    std::fs::write(&three, MAP).unwrap();
+    let out = dir.join("refused");
+    let o = plan(&["--out", out.to_str().unwrap(), "--grid", "12x12", "--steps", "5", "--split", "rect:2x2", "--devices", three.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_BAD_INPUT\",\"message\":\"bad input at --devices: the device map has 3 devices"));
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn split_compare_predict_needs_a_device_map() {
+    let bin = env!("CARGO_BIN_EXE_dyne-split-compare");
+    let predict = |extra: &[&str]| Command::new(bin).args(["--predict", "--grid", "12", "--us-per-point", "67", "--rtt-ms", "4"]).args(extra).output().unwrap();
+    let o = predict(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+    let number = predict(&["--devices", "4"]);
+    assert!(number.status.success());
+    let dir = scratch("compare");
+    let written = dir.join("device.yaml");
+    std::fs::write(&written, DeviceMapInput::from_nodes(4).unwrap().yaml).unwrap();
+    let file = predict(&["--devices", written.to_str().unwrap()]);
+    assert_eq!(text(&file.stdout), text(&number.stdout));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -117,9 +117,34 @@ devices:
 Class `cpu` because the existing commands that take a number of devices run Dyne's 64-bit solvers on a PC. The ids
 are padded to four digits so that their order by bytes is their order by number.
 
+## The existing commands and the device map
+
+Decided by the coordinating agent for today; question A-7 stays open for the maintainer.
+
+- **`--devices VALUE`** in `dyne-split-run`, `dyne-split-plan` and `dyne-split-compare --predict`: a whole number is
+  the shorthand that generates the device map of that many identical devices on one wired network; anything else
+  is the path of a `device.yaml` (`DeviceMapInput::from_arg`). A device map that cannot be read or is wrong is the
+  JSON error on the standard error output, exit status 1.
+- **`dyne-split-run`**: without `--devices`, `E_NO_DEVICE_MAP`. With the shorthand it prints what it printed before
+  (the placeholder figures of its cost model are kept, so `crates/dyne-split/examples/dyne_split_run.txt` is
+  unchanged). With a `device.yaml`, the cost model's devices and links are `DeviceGraph::to_devices()`. New:
+  `--split match` (not part of `all`) calls `matching::match_split` and `plan::build_plan` on the network's graph
+  (`CouplingGraph::from_problem`, strengths not analysed, said so in the plan's `analysis.notes`) and runs the
+  matched split with the bit-exact check; `--out DIR` writes `device.yaml` (given or generated), `resource.yaml`,
+  and for `match` `plan.json` and the parts' descriptions, all or nothing (`error::StagedDir`).
+- **`dyne-split-plan`**: the number of devices in `--split` (`rect:PXxPY`, `rows:N`, `greedy:N`, a list of speeds)
+  is the same shorthand when `--devices` is not given, and must agree with the device map when it is. `DIR` gets
+  `device.yaml` and `resource.yaml` next to the boards' files. `--split best` takes the cost model's devices from a
+  written device map. The boards' files and checksums of every existing invocation are unchanged.
+- **Where the generated device map is recorded:** as the file `device.yaml` in the output directory, whose SHA-256
+  is the plan's `input.device_yaml_sha256` (the plan itself has no field for the text).
+- **`dyne-split-compare` without `--predict`** takes no device map: it is a fixed study of built-in cases on
+  built-in device sets, and its table is compared byte for byte in the regression check.
+
 ## Outside area A's files
 
 - `crates/dyne-split/src/lib.rs`: the `pub mod` lines of `device_graph`, `device_map`, `resource`, `sha256`, `yaml`.
 - `crates/dyne-split/Cargo.toml`: the `[[bin]]` entry of `dyne-resource`.
+- `crates/dyne-split/src/bin/dyne-split-run.rs`, `dyne-split-plan.rs`, `dyne-split-compare.rs`: the device map (assigned to area A by the coordinating agent).
 - Nothing was added to `rational.rs` or `error.rs`.
 - `crates/dyne-split/src/sha256.rs` and `yaml.rs` are new and shared (the coupling graph's hash uses `sha256`).

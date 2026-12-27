@@ -31,10 +31,11 @@ decide ties. A path with less bandwidth but much less latency is therefore not c
 minimise transfer time plus latency for some message size instead? The matcher could then need a path per
 interface size.
 
-**A-7. `--devices` already means a number.** `dyne-split-run --devices N` and `dyne-split-plan --devices N` take a
-count; section 15.1 gives `dyne partition --devices device.yaml` a file. Nothing was changed. When the commands are
-unified, should the old commands keep `--devices N` (as the shorthand that generates a device map) and take the
-file under another name, or switch?
+**A-7. `--devices` already means a number.** `dyne-split-run --devices N` and `dyne-split-plan --devices N` took
+a count; section 15.1 gives `dyne partition --devices device.yaml` a file. For today (the coordinating agent's
+decision): the existing commands keep `--devices`; a whole number is the shorthand that generates a device map,
+anything else is the path of a `device.yaml`. A file whose name is only digits can therefore not be given without
+a `./` in front. Is this the form to keep when the commands are unified?
 
 **A-8. A device observed as not alive stays in `resource.yaml`.** It keeps its entry (`alive: false`) and takes
 no part in any path. REQ-HEAL-8 reads that way to me; noted because it decides what "the same bytes as a split of
@@ -45,3 +46,20 @@ from one made from a `device.yaml` without that device (the entry, and the revis
 without error; `E_TOPOLOGY_DISCONNECTED` is raised when a split needs two such devices (`require_connected`), as
 REQ-MAP-2 words it ("when the split does not fit in one connected component"). Should the device map itself be
 refused instead?
+
+**A-10. `dyne-split-plan` without any number of devices.** `dyne-split-plan --split best` without `--devices` used
+4 equal devices, and the regression check calls it that way. REQ-MAP-1 reads as "stop with `E_NO_DEVICE_MAP`";
+section 0.2 forbids breaking existing behaviour. The code keeps the 4 devices and writes the generated
+`device.yaml` to the output directory. Likewise the default `--split greedy:4`. Should these stop instead (the
+regression check's invocations would then name `--devices 4`)?
+
+**A-11. The fixed splits do not come from matching.** `rows`, `layers`, `rect`, `greedy` and `multilevel` in the
+existing commands are still the fixed forms and general partitioners they were; only `dyne-split-run --split match`
+places the model by matching it against the device map. They are kept because the regression check pins their
+output. Should they stay as baselines to compare with, or be removed once the matched split covers their uses?
+
+**A-12. The shorthand's two sets of figures.** For `dyne-split-run --devices N`, the generated device map says
+class `cpu` (4 GiB, 1e10 operations per second, a 100 Mbit/s cable), while the printed cost model keeps the tool's
+old placeholders (16 KiB, 1e7 operations per second, 1 MB/s) so that its output is unchanged. With `--split match`
+the matcher uses the device map and the printed line the placeholders; the line can then report a memory limit as
+broken that the matcher never had. Which figures should the shorthand stand for?
