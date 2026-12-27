@@ -65,8 +65,7 @@ because these compare that output:
 - `scripts/dyne_split_onnx.py`, whose `--split` choices and default (`all`) mirror the tool's.
 
 Making the matched split the default for the shorthand too means changing those three. They were left as they are
-(section 0.2: no existing check is changed). `dyne-split-plan` still writes only the fixed forms (the matched split
-comes there with the one-call `partition`). Should the three be updated so that the default is the matched split
+(section 0.2: no existing check is changed). `dyne-split-plan` has `--split match` by name; its default is still `greedy:4`. Should the three be updated so that the default is the matched split
 in every case?
 
 **A-12. The shorthand's two sets of figures.** For `dyne-split-run --devices N`, the generated device map says
@@ -74,3 +73,13 @@ class `cpu` (4 GiB, 1e10 operations per second, a 100 Mbit/s cable), while the p
 old placeholders (16 KiB, 1e7 operations per second, 1 MB/s) so that its output is unchanged. With `--split match`
 the matcher uses the device map and the printed line the placeholders; the line can then report a memory limit as
 broken that the matcher never had. Which figures should the shorthand stand for?
+
+**A-13. Initial values of a problem file.** The format of section 15.2 has no initial values, and a run needs
+some. `dyne-split-run --problem` starts from 1 in the central third of the grid and 0 elsewhere (at rest for the
+wave equation), and prints that. With a `fixed` boundary the value outside the grid is 0. Where should initial
+values and the fixed boundary's value come from?
+
+**A-14. Solvers a problem file can name but `dyne-split-run` cannot run.** `vibration` and `lbm` have templates
+(a plan can be made) but no arithmetic in dyne-split (the airflow's is in dyne-native, the vibration field's in
+vib-core). `--problem` stops with `E_MODE_UNSUPPORTED` for them unless `--plan-only yes` is given. The same holds
+for coefficients per place and solid cells.
