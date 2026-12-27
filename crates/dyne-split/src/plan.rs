@@ -337,10 +337,16 @@ pub struct PartitionPlan {
     pub input: PlanInput,
     /// `exact`.
     pub mode: String,
+    /// `structure_native`, `exact_partition` or `distributed` (REQ-SN-1), from `structure_native`.
+    pub kind: String,
+    pub structure_native: StructureNative,
+    /// `infer` or `train` (REQ-TASK-1).
+    pub task: String,
     pub analysis: Analysis,
     pub parts: Vec<PlanPart>,
     pub interfaces: Vec<PlanInterface>,
     pub networks: Vec<PlanNetwork>,
+    pub traffic: Traffic,
     /// One-way couplings: the first field is computed before the second (field numbers).
     pub order: Vec<(u64, u64)>,
     /// Upstream and downstream parts (REQ-FLOW-2): for every interface whose values go one way, the sending part
@@ -354,6 +360,55 @@ pub struct PartitionPlan {
     pub fallbacks: Vec<(String, String)>,
     pub decisions: Vec<Decision>,
     pub seed: Option<u64>,
+}
+
+/// Bytes per second of one network, or of all together (REQ-TRAF-1), exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficRow {
+    /// Raw sensor data that leaves the device of its sensor (0: the units that read a sensor are on its device).
+    pub raw_sensor: Ratio,
+    /// The interfaces' exchanges, both directions, one exchange per step counted for a field solved by iteration.
+    pub interface: Ratio,
+    /// Summaries to the global component and corrections back, one of each per step counted.
+    pub summary: Ratio,
+    /// What one device doing the same work alone would need: every sensor's raw data sent to the fastest device
+    /// over the path of the smallest transfer time.
+    pub centralized_baseline: Ratio,
+}
+
+/// The plan's traffic per network (by identifier, in the device map's order) and in total. A value that passes
+/// several networks counts in each of them and once in the total.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub networks: Vec<(String, TrafficRow)>,
+    pub total: TrafficRow,
+}
+
+/// Which of the four conditions of a structure-native model hold (REQ-SN-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructureNative {
+    /// Every part and the global component are on exactly one device each; interfaces are real links.
+    pub device_mapping: bool,
+    /// The parts come from matching the model's structure against the device map.
+    pub matching: bool,
+    /// Parts exchange with their neighbours only; with the global component only summaries and corrections.
+    pub neighbor_only: bool,
+    /// There is a global component.
+    pub global_model: bool,
+}
+
+impl StructureNative {
+    /// `structure_native` when all four hold; else `exact_partition` for a plan in exact mode without a global
+    /// component, and `distributed` for anything else.
+    pub fn kind(&self, exact: bool) -> &'static str {
+        if self.device_mapping && self.matching && self.neighbor_only && self.global_model {
+            "structure_native"
+        } else if exact && !self.global_model {
+            "exact_partition"
+        } else {
+            "distributed"
+        }
+    }
 }
 
 /// What the caller knows beyond the matcher's result.
@@ -385,6 +440,8 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
+    pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
     /// stops with `E_STABILITY_UNVERIFIED`.
     pub allow_unverified: bool,
@@ -406,6 +463,7 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            task: "infer".to_string(),
             allow_unverified: false,
         }
     }
@@ -569,6 +627,8 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     }
     // the global component
     let mut net_bits: Vec<Ratio> = m.networks.iter().map(|n| n.load_bps).collect();
+    let mut summary_net = vec![Ratio::ZERO; supply.networks.len()];
+    let mut summary_total = Ratio::ZERO;
     let global = if m.global_fields.is_empty() {
         None
     } else {
@@ -625,8 +685,11 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             links.push(path.devices.iter().map(|&x| dev_id(x)).collect());
             // one summary up and one correction down per step at least
             let add = ratio((2 + m.parts.len() as u128) * bytes as u128 * 8 * step.num(), step.den());
+            let add_bytes = ratio((2 + m.parts.len() as u128) * bytes as u128 * step.num(), step.den());
+            summary_total = summary_total.checked_add(add_bytes).unwrap_or(summary_total);
             for &n in &path.networks {
                 net_bits[n] = net_bits[n].checked_add(add).unwrap_or(net_bits[n]);
+                summary_net[n] = summary_net[n].checked_add(add_bytes).unwrap_or(summary_net[n]);
             }
         }
         Some(PlanGlobal {
@@ -698,10 +761,18 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
     let parts_in_order = part_order(&interfaces, m.parts.len());
-    let plan = PartitionPlan {
+    // the four conditions of a structure-native model: the parts are on one device each and come from the
+    // matcher; they exchange along the model's own couplings, between neighbouring parts only
+    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only: true, global_model: global.is_some() };
+    let zero_row = || TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: Ratio::ZERO };
+    let mut plan = PartitionPlan {
         version: PLAN_VERSION,
         input: options.input.clone(),
         mode: "exact".to_string(),
+        kind: structure_native.kind(true).to_string(),
+        structure_native,
+        task: options.task.clone(),
+        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row() },
         analysis,
         parts,
         interfaces,
@@ -714,7 +785,57 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         decisions,
         seed: None,
     };
+    // traffic (REQ-TRAF-1)
+    let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
+    let table = plan.exchange_table(demand)?;
+    for (f, (interface, _, _, bytes, _)) in table.flows.iter().zip(plan.expected_exchange(demand, &table, 1)) {
+        let per_second = ratio(bytes as u128 * step.num(), step.den() * f.period_steps.max(1) as u128);
+        plus(&mut plan.traffic.total.interface, per_second);
+        for &n in &m.interfaces[interface].networks {
+            plus(&mut plan.traffic.networks[n].1.interface, per_second);
+        }
+    }
+    plan.traffic.total.summary = summary_total;
+    for (n, x) in summary_net.into_iter().enumerate() {
+        plan.traffic.networks[n].1.summary = x;
+    }
+    // every raw edge's data, from the device of its sensor to the fastest device
+    let mut fastest: Option<usize> = None;
+    for (d, dev) in supply.devices.iter().enumerate() {
+        if dev.alive && fastest.is_none_or(|f| dev.flops > supply.devices[f].flops) {
+            fastest = Some(d);
+        }
+    }
+    for e in demand.edges.iter().filter(|e| e.raw) {
+        let (Some(to), from) = (fastest, m.device[e.src]) else { continue };
+        let rate = demand.units[e.src].rate_hz;
+        let per_second = ratio(e.bytes as u128 * rate.num(), rate.den());
+        // raw edges are never cut: nothing of them is between devices in this plan
+        if m.device[e.dst] != from {
+            plus(&mut plan.traffic.total.raw_sensor, per_second);
+        }
+        if from != to {
+            if let Some(path) = &supply.paths[from][to] {
+                plus(&mut plan.traffic.total.centralized_baseline, per_second);
+                for &n in &path.networks {
+                    plus(&mut plan.traffic.networks[n].1.centralized_baseline, per_second);
+                }
+            }
+        }
+    }
     Ok(PlanFiles { plan, artifacts })
+}
+
+fn traffic_row(id: Option<&String>, r: &TrafficRow) -> J {
+    let mut o = Vec::new();
+    if let Some(id) = id {
+        o.push(("id", J::s(id.clone())));
+    }
+    o.push(("raw_sensor", J::s(r.raw_sensor.text())));
+    o.push(("interface", J::s(r.interface.text())));
+    o.push(("summary", J::s(r.summary.text())));
+    o.push(("centralized_baseline", J::s(r.centralized_baseline.text())));
+    J::Obj(o)
 }
 
 /// The upstream and downstream pairs of parts from the one-way interfaces; empty if they form a cycle.
@@ -1171,10 +1292,28 @@ impl PartitionPlan {
             ("version", J::Num(self.version as u128)),
             ("input", input),
             ("mode", J::s(self.mode.clone())),
+            ("kind", J::s(self.kind.clone())),
+            (
+                "structure_native",
+                J::Obj(vec![
+                    ("device_mapping", J::Bool(self.structure_native.device_mapping)),
+                    ("matching", J::Bool(self.structure_native.matching)),
+                    ("neighbor_only", J::Bool(self.structure_native.neighbor_only)),
+                    ("global_model", J::Bool(self.structure_native.global_model)),
+                ]),
+            ),
+            ("task", J::s(self.task.clone())),
             ("analysis", J::Obj(vec![("method", J::s(self.analysis.method.clone())), ("notes", J::Arr(self.analysis.notes.iter().map(|n| J::s(n.clone())).collect()))])),
             ("parts", J::Arr(parts)),
             ("interfaces", J::Arr(interfaces)),
             ("networks", J::Arr(networks)),
+            (
+                "traffic",
+                J::Obj(vec![
+                    ("networks", J::Arr(self.traffic.networks.iter().map(|(id, r)| traffic_row(Some(id), r)).collect())),
+                    ("total", traffic_row(None, &self.traffic.total)),
+                ]),
+            ),
             ("order", J::Arr(order)),
             ("global", global),
             ("guarantees", guarantees),
@@ -1326,6 +1465,16 @@ impl PartitionPlan {
     pub fn verify(&self, demand: &Demand) -> Result<(), SplitError> {
         if self.version != PLAN_VERSION {
             return Err(SplitError::plan_version(self.version));
+        }
+        let invalid = |place: &str, reason: &str| SplitError::plan_invalid("REQ-SN-1", place, reason);
+        if self.structure_native.global_model != self.global.is_some() {
+            return Err(invalid("structure_native.global_model", "it must say whether the plan has a global component"));
+        }
+        if self.kind != self.structure_native.kind(self.mode == "exact") {
+            return Err(invalid("kind", "it does not follow from the four conditions in structure_native and the mode"));
+        }
+        if self.task != "infer" && self.task != "train" {
+            return Err(SplitError::plan_invalid("REQ-TASK-1", "task", "infer or train is expected"));
         }
         self.exchange_table(demand).map(|_| ())
     }
@@ -1747,10 +1896,31 @@ impl PartitionPlan {
             });
         }
         let seed = get(&root, "", "seed")?;
+        let sn = get(&root, "", "structure_native")?;
+        let flag = |key: &'static str| -> Result<bool, SplitError> {
+            match get(sn, "structure_native", key)? {
+                Value::Bool(b) => Ok(*b),
+                _ => Err(bad("structure_native", "true or false for each condition")),
+            }
+        };
+        let structure_native = StructureNative { device_mapping: flag("device_mapping")?, matching: flag("matching")?, neighbor_only: flag("neighbor_only")?, global_model: flag("global_model")? };
+        let tr = get(&root, "", "traffic")?;
+        let row = |v: &Value, place: &str| -> Result<TrafficRow, SplitError> {
+            let one = |key: &'static str| -> Result<Ratio, SplitError> { Ratio::parse(&text_of(v, place, key)?).ok_or_else(|| bad(place, "bytes per second as an exact number in text")) };
+            Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, centralized_baseline: one("centralized_baseline")? })
+        };
+        let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")? };
+        for v in list(tr, "traffic", "networks")? {
+            traffic.networks.push((text_of(v, "traffic.networks[]", "id")?, row(v, "traffic.networks[]")?));
+        }
         Ok(PartitionPlan {
             version,
             input,
             mode: text_of(&root, "", "mode")?,
+            kind: text_of(&root, "", "kind")?,
+            structure_native,
+            task: text_of(&root, "", "task")?,
+            traffic,
             analysis,
             parts,
             interfaces,

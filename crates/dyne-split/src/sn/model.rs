@@ -64,6 +64,9 @@ impl LinearWeights {
 pub struct NetWeights {
     pub phi: Network,
     pub psi: Network,
+    /// The relative position is divided by this before `phi` reads it (the largest distance along an axis
+    /// between connected places where the weights were trained), so the weights serve a domain of another size.
+    pub rel_scale: f64,
 }
 
 /// The inputs of `phi`.
@@ -212,13 +215,11 @@ pub(crate) fn forward(net: &Network, x: &[f64]) -> Vec<f64> {
 }
 
 /// A dense layer of zeros.
-#[allow(dead_code)]
 pub(crate) fn layer(n_in: usize, n_out: usize, act: u32) -> DenseLayer {
     DenseLayer { n_in, n_out, act, w: vec![0.0; n_in * n_out], bias: vec![0.0; n_out] }
 }
 
 /// A network in the format `format` with Dyne's own functions.
-#[allow(dead_code)]
 pub(crate) fn network(format: Format, layers: Vec<DenseLayer>) -> Network {
     Network { layers, weights_f32: format == Format::F32, clip: None, arithmetic: Arithmetic::of(format) }
 }
@@ -257,7 +258,7 @@ impl Model {
                 let mut sum = vec![0.0f64; m];
                 for &j in &self.neighbors[i] {
                     let rel = self.places.relative(i, j);
-                    let message = forward(&w.phi, &[u[i], u[j], n.round(rel[0]), n.round(rel[1]), n.round(rel[2])]);
+                    let message = forward(&w.phi, &[u[i], u[j], n.div(n.round(rel[0]), w.rel_scale), n.div(n.round(rel[1]), w.rel_scale), n.div(n.round(rel[2]), w.rel_scale)]);
                     for (s, v) in sum.iter_mut().zip(&message) {
                         *s = n.add(*s, *v);
                     }

@@ -465,3 +465,15 @@ fn the_other_commands_fail_with_the_structured_error_too() {
     one_json_line(&compare(&["--ops-per-point", "lots"]), "E_BAD_INPUT", 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_settings_of_partition_are_written_field_by_field_by_a_caller() {
+    use dyne_split::commands::PartitionSettings;
+    // struct-update syntax from another crate: every field is public
+    let settings = PartitionSettings { task: "infer".to_string(), allow_unverified: true, ..PartitionSettings::default() };
+    assert_eq!(settings.mode, "exact");
+    let mut by_name = PartitionSettings::default();
+    by_name.set("parts", "auto").unwrap();
+    assert!(by_name.set("parts", "all").is_err());
+    assert_ne!(by_name, settings);
+}
