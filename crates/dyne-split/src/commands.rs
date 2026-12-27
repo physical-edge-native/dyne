@@ -891,7 +891,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             Ok(report.text)
         }
-        "run" if option("--runtime").is_some() || option("--stats").is_some() || option("--record").is_some() => {
+        "run" if option("--runtime").is_some() || option("--record").is_some() => {
             // a run under self-healing, with events, statistics and a record (heal_cmd)
             allowed(&["--steps", "--verify-single", "--runtime", "--stats", "--record"])?;
             let args = crate::heal_cmd::RunArgs {

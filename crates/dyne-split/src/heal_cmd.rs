@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `dyne partition … --recovery rollback\|reconstruct\|none`, `--checkpoint-interval N`, `--replicas N`, `--allow-no-fallback` | Any of these makes the split prepare for the loss of every device ([`crate::heal::partition_with_fallbacks`]): the fallback plans are written under `fallback/`, and `healing.yaml` keeps the settings for `dyne run` |
 //! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` written beside it, and that it uses no device that is not alive there |
-//! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
+//! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` (`--runtime` or `--record` selects this run) | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
 //! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
 //! | `dyne replace out/ --part N --artifact FILE` | Puts another description in place of part N's, if it exchanges in the same form; only that part's hash changes |
 //!

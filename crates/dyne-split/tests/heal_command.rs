@@ -89,7 +89,7 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     assert!(v.contains("the plan without b is valid: 2 parts"), "{v}");
     fails(&["verify", s(&out), "--plan", "fallback/without-z.json"], "E_PLAN_INVALID");
     // the run without events equals one device
-    let plain = ok(&["run", s(&out), "--stats", s(&dir.join("plain.json")), "--verify-single"]);
+    let plain = ok(&["run", s(&out), "--record", s(&dir.join("plain")), "--stats", s(&dir.join("plain.json")), "--verify-single"]);
     assert!(plain.contains("equal to one device bit for bit: yes"), "{plain}");
     // b stops after step 20 has finished
     std::fs::write(dir.join("runtime.yaml"), "version: 1\nevents:\n  - {step: 20, stop_device: b}\n").unwrap();
