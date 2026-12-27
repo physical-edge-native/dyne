@@ -338,6 +338,9 @@ pub struct PlanOptions {
     pub summary_value_bytes: u64,
     /// Write a description per part ([`PlanFiles::artifacts`]). Off for a graph given directly (REQ-IR-6).
     pub artifacts: bool,
+    /// Per field (by position): the couplings an empty box of the same size would have, and how many of them the
+    /// shape (solid cells) and zero coefficients took away. Empty when not known (no template).
+    pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
 }
@@ -355,6 +358,7 @@ impl Default for PlanOptions {
             max_exchanges: 10_000,
             summary_value_bytes: 8,
             artifacts: true,
+            shape: Vec::new(),
             notable_ratio: 2,
         }
     }
@@ -778,6 +782,18 @@ fn decisions(
             } else if fx(lo).saturating_mul(k) <= mean && fx(lo) != mean {
                 source.push("coefficient".to_string());
                 coefficient_note = format!(" Its coefficient factor is as low as {}, at most 1/{k} of the mean.", lo.text());
+            }
+        }
+        // the share of couplings the shape removed, for the fields that meet here (known per field, not per
+        // interface); `geometry` is named when the shape removed any
+        for &f in &info.fields {
+            if let Some(&(possible, by_shape, by_coefficient)) = options.shape.get(f) {
+                evidence.push((format!("field {f}: couplings possible in an empty box"), possible.to_string()));
+                evidence.push((format!("field {f}: couplings removed by the shape"), by_shape.to_string()));
+                evidence.push((format!("field {f}: couplings removed by zero coefficients"), by_coefficient.to_string()));
+                if by_shape > 0 && !source.contains(&"geometry".to_string()) {
+                    source.push("geometry".to_string());
+                }
             }
         }
         if m.device_dependent == Some(true) {
@@ -1272,7 +1288,9 @@ pub fn partition_instance(
         stability,
         given_directly: false,
     };
-    partition_graph(&made.graph, devices, settings, &provenance, options)
+    let mut options = options.clone();
+    options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
+    partition_graph(&made.graph, devices, settings, &provenance, &options)
 }
 
 impl Partitioned {

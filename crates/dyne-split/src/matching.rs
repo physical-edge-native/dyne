@@ -1456,6 +1456,28 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             }
         }
     };
+    // when every unit and every device has a position: each block on the device nearest to it (REQ-MAP-4), which
+    // the single moves below then improve. Distances are compared as whole micrometres, squared, in integers;
+    // the lower-numbered device wins a tie.
+    if !exhaustive_done {
+        let micro = |p: [f64; 3]| -> [i128; 3] { p.map(|c| (c * 1e6).round() as i128) };
+        let units = &ctx.demand.units;
+        let devs: Option<Vec<(usize, [i128; 3])>> = ctx.used.iter().map(|&d| ctx.supply.devices[d].pos.map(|p| (d, micro(p)))).collect();
+        if let (Some(devs), true) = (devs, units.iter().all(|u| u.pos.is_some())) {
+            let a: Vec<usize> = (0..nb)
+                .map(|b| {
+                    let p = micro(units[ctx.blocks[b][0]].pos.unwrap());
+                    let dist = |q: &[i128; 3]| -> i128 { (0..3).map(|k| (p[k] - q[k]) * (p[k] - q[k])).sum() };
+                    devs.iter().min_by_key(|(d, q)| (dist(q), *d)).map(|(d, _)| *d).unwrap()
+                })
+                .collect();
+            if pinned_ok(&a) {
+                if let Some(o) = ctx.key(&a) {
+                    add("every unit on the nearest device by position".to_string(), a, o, &mut cands);
+                }
+            }
+        }
+    }
     if !exhaustive_done && ctx.used.len() <= nb {
         let mut weight = vec![1u128; nd];
         for &d in &ctx.used {
@@ -1965,7 +1987,7 @@ impl Supply {
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
                 sensors: d.sensors.clone(),
-                pos: None,
+                pos: d.pos.map(|p| p.map(|c| if c.negative { -c.abs.to_f64() } else { c.abs.to_f64() })),
                 alive: d.alive,
             })
             .collect();
