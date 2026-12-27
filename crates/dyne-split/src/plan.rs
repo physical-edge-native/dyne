@@ -330,6 +330,11 @@ pub struct PartitionPlan {
     pub networks: Vec<PlanNetwork>,
     /// One-way couplings: the first field is computed before the second (field numbers).
     pub order: Vec<(u64, u64)>,
+    /// Upstream and downstream parts (REQ-FLOW-2): for every interface whose values go one way, the sending part
+    /// before the receiving one, as `(first, then)` pairs in interface order. The pairs have no cycle; when the
+    /// one-way interfaces do form a cycle (a flow that circulates) the list is empty and only each interface's
+    /// `direction` holds. Parts that are neither upstream nor downstream of each other are simply not paired.
+    pub part_order: Vec<(usize, usize)>,
     pub global: Option<PlanGlobal>,
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
@@ -664,6 +669,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    let parts_in_order = part_order(&interfaces, m.parts.len());
     let plan = PartitionPlan {
         version: PLAN_VERSION,
         input: options.input.clone(),
@@ -673,6 +679,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         interfaces,
         networks,
         order: m.order.iter().map(|&(a, b)| (field_id(a), field_id(b))).collect(),
+        part_order: parts_in_order,
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -680,6 +687,36 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         seed: None,
     };
     Ok(PlanFiles { plan, artifacts })
+}
+
+/// The upstream and downstream pairs of parts from the one-way interfaces; empty if they form a cycle.
+fn part_order(interfaces: &[PlanInterface], parts: usize) -> Vec<(usize, usize)> {
+    let pairs: Vec<(usize, usize)> = interfaces
+        .iter()
+        .filter_map(|i| match i.exchange.direction {
+            Flow::AToB => Some((i.a, i.b)),
+            Flow::BToA => Some((i.b, i.a)),
+            Flow::Both => None,
+        })
+        .collect();
+    // a cycle is left when parts without a part before them are taken away again and again
+    let mut left: Vec<(usize, usize)> = pairs.clone();
+    let mut alive = vec![true; parts];
+    loop {
+        let free: Vec<usize> = (0..parts).filter(|&p| alive[p] && !left.iter().any(|&(_, then)| then == p)).collect();
+        if free.is_empty() {
+            break;
+        }
+        for p in free {
+            alive[p] = false;
+            left.retain(|&(first, _)| first != p);
+        }
+    }
+    if left.is_empty() {
+        pairs
+    } else {
+        Vec::new()
+    }
 }
 
 /// The mean of the edges' strengths and of their coefficient factors, as 64.64 fixed point.
@@ -893,6 +930,25 @@ fn decisions(
             text: format!("Field {} feeds field {} and nothing comes back: {} is computed first.", id(a), id(b), id(a)),
         });
     }
+    let one_way = interfaces.iter().filter(|i| i.exchange.direction != Flow::Both).count();
+    if one_way > 0 {
+        let pairs = part_order(interfaces, m.parts.len());
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-FLOW-2".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![
+                ("one_way_interfaces".to_string(), one_way.to_string()),
+                ("pairs".to_string(), pairs.iter().map(|(a, b)| format!("{a}>{b}")).collect::<Vec<_>>().join(",")),
+            ],
+            alternatives: Vec::new(),
+            text: if pairs.is_empty() {
+                "Values go one way over some interfaces, but those directions form a cycle of parts, so no order of parts is recorded; each interface's direction holds.".to_string()
+            } else {
+                format!("Values go one way over {one_way} interfaces: the sending part of each is upstream of the receiving one, and these pairs have no cycle.")
+            },
+        });
+    }
     if let Some(g) = global {
         out.push(Decision {
             interface: None,
@@ -980,7 +1036,13 @@ impl PartitionPlan {
             .iter()
             .map(|n| J::Obj(vec![("id", J::s(n.id.clone())), ("load_bps", J::Num(n.load_bps as u128)), ("capacity_bps", J::Num(n.capacity_bps as u128))]))
             .collect();
-        let order = self.order.iter().map(|&(a, b)| J::Obj(vec![("first", J::Num(a as u128)), ("then", J::Num(b as u128))])).collect();
+        // fields first, then parts; `kind` keeps the two apart
+        let order = self
+            .order
+            .iter()
+            .map(|&(a, b)| J::Obj(vec![("kind", J::s("fields")), ("first", J::Num(a as u128)), ("then", J::Num(b as u128))]))
+            .chain(self.part_order.iter().map(|&(a, b)| J::Obj(vec![("kind", J::s("parts")), ("first", J::Num(a as u128)), ("then", J::Num(b as u128))])))
+            .collect();
         let global = match &self.global {
             None => J::Null,
             Some(g) => J::Obj(vec![
@@ -1498,8 +1560,14 @@ impl PartitionPlan {
             networks.push(PlanNetwork { id: text_of(n, "networks[]", "id")?, load_bps: num(n, "networks[]", "load_bps")?, capacity_bps: num(n, "networks[]", "capacity_bps")? });
         }
         let mut order = Vec::new();
+        let mut part_order = Vec::new();
         for o in list(&root, "", "order")? {
-            order.push((num(o, "order[]", "first")?, num(o, "order[]", "then")?));
+            let pair = (num(o, "order[]", "first")?, num(o, "order[]", "then")?);
+            match text_of(o, "order[]", "kind")?.as_str() {
+                "fields" => order.push(pair),
+                "parts" => part_order.push((pair.0 as usize, pair.1 as usize)),
+                _ => return Err(bad("order[].kind", "fields or parts")),
+            }
         }
         let g = get(&root, "", "global")?;
         let global = if g.is_null() {
@@ -1570,6 +1638,7 @@ impl PartitionPlan {
             interfaces,
             networks,
             order,
+            part_order,
             global,
             guarantees,
             fallbacks,

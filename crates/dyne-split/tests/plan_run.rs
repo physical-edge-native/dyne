@@ -109,7 +109,18 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     let d = chain(32, false, false);
     assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 1, 8, 50), (1, 0, 1, 8, 50)]);
     let d = chain(32, true, false);
-    assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 1, 8, 50)]);
+    let up = make(&d, &s);
+    assert_eq!(up.part_order, [(0, 1)]);
+    assert!(up.to_json().contains(r#""order":[{"kind":"parts","first":0,"then":1}]"#));
+    assert_eq!(PartitionPlan::from_json(&up.to_json()).unwrap(), up);
+    assert_eq!(run_and_check(&d, &up, 50), [(0, 1, 1, 8, 50)]);
+    // a ring whose values go round one way: the one-way interfaces form a cycle, so no order of parts
+    let mut ring = chain(12, true, false);
+    ring.edges.push(edge(11, 0, Kind::Flux, 1));
+    ring.edges.sort_by_key(|e| (e.src, e.dst));
+    let round = make(&ring, &wired(3));
+    assert!(round.interfaces.len() == 3 && round.interfaces.iter().all(|i| i.exchange.direction != Flow::Both));
+    assert!(round.part_order.is_empty());
     let d = chain(32, false, true);
     assert_eq!(run_and_check(&d, &make(&d, &s), 50), [(0, 1, 2, 16, 50), (1, 0, 2, 16, 50)]);
     // four parts
