@@ -48,10 +48,13 @@ pub mod commands;
 pub mod device_graph;
 pub mod device_map;
 pub mod coupling;
+#[cfg(feature = "std")]
+pub mod dense;
 pub mod dcg;
 pub mod entries;
 pub mod error;
 pub mod exec;
+pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
 pub mod instructions;
@@ -74,6 +77,8 @@ pub mod structure;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
+#[cfg(feature = "std")]
+pub mod train;
 #[cfg(feature = "std")]
 pub mod mlp_model;
 #[cfg(feature = "std")]

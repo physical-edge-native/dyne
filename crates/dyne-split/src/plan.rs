@@ -191,6 +191,25 @@ pub struct Exchange {
     /// Bytes of one exchange in each direction (0 for a direction that sends nothing).
     pub bytes_a_to_b: u64,
     pub bytes_b_to_a: u64,
+    /// What the run sends here, which the bytes are counted by: values both ways, or (a flux interface of a
+    /// field run in flux form) one flux per cut face from the owner and the other side's values back.
+    pub form: Form,
+}
+
+/// What a run sends over an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Values,
+    Flux,
+}
+
+impl Form {
+    pub fn name(self) -> &'static str {
+        match self {
+            Form::Values => "values",
+            Form::Flux => "flux",
+        }
+    }
 }
 
 /// One interface of the plan.
@@ -334,6 +353,11 @@ pub struct PlanOptions {
     /// Convergence of an iteratively solved field: relative tolerance and the most exchanges per step.
     pub tolerance: Ratio,
     pub max_exchanges: u64,
+    /// The fields' run exchanges in flux form (the built-in heat, wave and vibration runs do): a flux interface is
+    /// then counted as one flux per cut face from the owner and the other side's values back. Off: values both
+    /// ways, which is what the generic executors send. The caller states it; it is recorded per interface as
+    /// `exchange.form`.
+    pub flux_form: bool,
     /// Bytes of one number of a summary or a correction.
     pub summary_value_bytes: u64,
     /// Write a description per part ([`PlanFiles::artifacts`]). Off for a graph given directly (REQ-IR-6).
@@ -354,6 +378,7 @@ impl Default for PlanOptions {
             tolerance: ratio(1, 1_000_000),
             max_exchanges: 10_000,
             summary_value_bytes: 8,
+            flux_form: false,
             artifacts: true,
             notable_ratio: 2,
         }
@@ -497,7 +522,15 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             rate_hz: i.rate_hz,
             link: i.link.iter().map(|&d| dev_id(d)).collect(),
             networks: i.networks.iter().map(|&n| supply.networks[n].id.clone()).collect(),
-            exchange: Exchange { halo_width: halo, period_steps: period, per_step, direction, bytes_a_to_b: i.a_to_b.bytes, bytes_b_to_a: i.b_to_a.bytes },
+            exchange: Exchange {
+                halo_width: halo,
+                period_steps: period,
+                per_step,
+                direction,
+                bytes_a_to_b: i.a_to_b.bytes,
+                bytes_b_to_a: i.b_to_a.bytes,
+                form: if i.kind == Kind::Flux && i.fields.iter().any(|&f| demand.fields[f].flux_form) { Form::Flux } else { Form::Values },
+            },
             power_w,
         });
     }
@@ -935,6 +968,7 @@ impl PartitionPlan {
                             ("direction", J::s(i.exchange.direction.name())),
                             ("bytes_a_to_b", J::Num(i.exchange.bytes_a_to_b as u128)),
                             ("bytes_b_to_a", J::Num(i.exchange.bytes_b_to_a as u128)),
+                            ("form", J::s(i.exchange.form.name())),
                         ]),
                     ),
                     ("power_w", J::s(i.power_w.text())),
@@ -1065,6 +1099,21 @@ impl PartitionPlan {
                 return Err(invalid("REQ-EXC-1", format!("interfaces[{k}].exchange.period_steps"), "the period is at least one step".to_string()));
             }
         }
+        // units of one group share a part (REQ-SP-1)
+        let mut part_of_group: alloc::collections::BTreeMap<u64, (usize, usize)> = Default::default();
+        for (u, x) in demand.units.iter().enumerate() {
+            if let Some(g) = x.group {
+                match part_of_group.get(&g) {
+                    Some(&(first, p)) if p != part[u] => {
+                        return Err(invalid("REQ-SP-1", format!("parts[{}].units", part[u]), format!("units {first} and {u} of group {g} are in parts {p} and {}", part[u])));
+                    }
+                    Some(_) => {}
+                    None => {
+                        part_of_group.insert(g, (u, part[u]));
+                    }
+                }
+            }
+        }
         // per (interface, direction): unit -> smallest span of its cut edges; and the kinds of edges
         struct Dir {
             units: alloc::collections::BTreeMap<usize, u32>,
@@ -1094,7 +1143,7 @@ impl PartitionPlan {
             let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
             if !allowed {
                 return Err(invalid(
-                    "REQ-EXC-2",
+                    "REQ-EXC-1",
                     format!("interfaces[{k}].exchange.direction"),
                     format!("the setting is one way ({}) but edge ({}, {}) goes the other way", i.exchange.direction.name(), e.src, e.dst),
                 ));
@@ -1103,7 +1152,7 @@ impl PartitionPlan {
             let need = is.max(id);
             if need % i.exchange.period_steps != 0 {
                 return Err(invalid(
-                    "REQ-EXC-2",
+                    "REQ-EXC-1",
                     format!("interfaces[{k}].exchange.period_steps"),
                     format!("a period of {} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", i.exchange.period_steps, e.src, e.dst),
                 ));
@@ -1124,7 +1173,7 @@ impl PartitionPlan {
                 // the halo the plan gives decides what is sent: only units within it
                 if let Some((&u, &span)) = d.units.iter().find(|&(_, &span)| span > i.exchange.halo_width) {
                     return Err(invalid(
-                        "REQ-EXC-2",
+                        "REQ-EXC-1",
                         format!("interfaces[{k}].exchange.halo_width"),
                         format!("a halo of {} is narrower than the reach of an edge from unit {u}, which lies {span} behind the border", i.exchange.halo_width),
                     ));
@@ -1132,7 +1181,7 @@ impl PartitionPlan {
                 let period = i.exchange.period_steps;
                 if period > 1 && d.fast_to_slow && d.slow_to_fast {
                     return Err(invalid(
-                        "REQ-EXC-2",
+                        "REQ-EXC-1",
                         format!("interfaces[{k}].exchange.period_steps"),
                         "edges from faster to slower units and from slower to faster ones share a direction: the period must be 1".to_string(),
                     ));
@@ -1228,6 +1277,9 @@ pub fn partition_graph(
     let resource_yaml = resource.to_yaml();
     let supply = Supply::from_device_graph(&resource.graph());
     let mut demand = Demand::from_graph(graph);
+    for f in demand.fields.iter_mut() {
+        f.flux_form = options.flux_form;
+    }
     let direct = provenance.given_directly;
     if direct {
         for e in demand.edges.iter_mut() {
@@ -1268,7 +1320,8 @@ pub fn partition_instance(
 ) -> Result<Partitioned, SplitError> {
     let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
-    let evidence = crate::template::stability(template, instance).map_err(graph_error)?;
+    // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
+    let evidence = crate::template::check_stability(template, instance, true)?.evidence;
     let mut stability = Stability::default();
     if !evidence.is_empty() {
         let all = evidence.iter().all(|e| e.holds);
@@ -1409,7 +1462,19 @@ impl PartitionPlan {
             let direction = Flow::from_name(&text_of(x, place, "direction")?).ok_or_else(|| bad("interfaces[].exchange.direction", "both, a_to_b or b_to_a"))?;
             let halo_width = u32::try_from(num(x, place, "halo_width")?).map_err(|_| bad("interfaces[].exchange.halo_width", "too large"))?;
             let exchange =
-                Exchange { halo_width, period_steps: num(x, place, "period_steps")?, per_step, direction, bytes_a_to_b: num(x, place, "bytes_a_to_b")?, bytes_b_to_a: num(x, place, "bytes_b_to_a")? };
+                Exchange {
+                halo_width,
+                period_steps: num(x, place, "period_steps")?,
+                per_step,
+                direction,
+                bytes_a_to_b: num(x, place, "bytes_a_to_b")?,
+                bytes_b_to_a: num(x, place, "bytes_b_to_a")?,
+                form: match text_of(x, place, "form")?.as_str() {
+                    "values" => Form::Values,
+                    "flux" => Form::Flux,
+                    _ => return Err(bad("interfaces[].exchange.form", "values or flux")),
+                },
+            };
             let owner = get(i, "interfaces[]", "owner")?;
             interfaces.push(PlanInterface {
                 id: num(i, "interfaces[]", "id")? as usize,

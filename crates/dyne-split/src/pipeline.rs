@@ -563,7 +563,7 @@ where
     // bytes compared are those of the values the plan's halo and direction select, and the exchanges are the plan's.
     let mut expected_exchange = plan.expected_exchange(&table, steps);
     for (e, f) in expected_exchange.iter_mut().zip(&table.flows) {
-        if plan.interfaces[f.interface].kind == crate::coupling::Kind::Flux {
+        if plan.interfaces[f.interface].exchange.form == crate::plan::Form::Flux {
             e.3 = table.flow_bytes(&problem, f);
         }
     }

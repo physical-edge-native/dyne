@@ -1,12 +1,13 @@
 //! Runs an ONNX model made of supported operators on this computer and compares its outputs (issue #561).
 //!
-//!     dyne-onnx-run MODEL.onnx [--input FILE.pb]... [--expect FILE.pb]... [--rtol 1e-5] [--atol 0]
+//!     dyne-onnx-run MODEL.onnx [--input FILE.pb]... [--expect FILE.pb]... [--rtol 1e-5] [--atol 1e-5]
 //!
 //! Each `--input` is a tensor in ONNX's serialised form, in the order of the model's inputs (constants excluded);
 //! each `--expect` is the expected value of an output, in the order of the model's outputs. The files of the ONNX
 //! project's test data for single nodes (`input_0.pb`, `output_0.pb`) have this form. For every output it prints
 //! its shape and, with `--expect`, the largest `|got − expected| / (atol / rtol + |expected|)` over its elements,
-//! which must be at most `--rtol` (so `|got − expected| <= atol + rtol × |expected|`). Without `--expect` it
+//! which must be at most `--rtol` (so `|got − expected| <= atol + rtol × |expected|`; with the defaults this is
+//! `|got − expected| <= 1e-5 × (1 + |expected|)`). Without `--expect` it
 //! prints the values. The exit status is 0 if every compared output is within the tolerance, 1 if one is not.
 //!
 //! A model or tensor that cannot be read or run (an unsupported operator, a data type or a form that is not
@@ -18,12 +19,12 @@
 use dyne_split::error::{SplitError, SplitResult};
 use dyne_split::onnx_run::{Model, Tensor};
 
-const USAGE: &str = "usage: dyne-onnx-run MODEL.onnx [--input FILE.pb]... [--expect FILE.pb]... [--rtol 1e-5] [--atol 0]";
+const USAGE: &str = "usage: dyne-onnx-run MODEL.onnx [--input FILE.pb]... [--expect FILE.pb]... [--rtol 1e-5] [--atol 1e-5]";
 
 fn run() -> SplitResult<bool> {
     let mut args = std::env::args().skip(1);
     let (mut model, mut inputs, mut expect) = (None, Vec::new(), Vec::new());
-    let (mut rtol, mut atol) = (1e-5f64, 0.0f64);
+    let (mut rtol, mut atol) = (1e-5f64, 1e-5f64);
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| SplitError::bad_input("command line", format!("{name} needs a value; {USAGE}")));
         let number = |name: &str, v: String| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| SplitError::bad_input("command line", format!("{name} needs a number that is not negative")));

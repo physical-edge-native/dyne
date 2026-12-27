@@ -26,7 +26,7 @@ fn devices(n: usize) -> String {
 
 fn split(kind: &str, inst: &ProblemInstance, n: usize) -> Partitioned {
     let map = DeviceMapInput::from_yaml(&devices(n)).unwrap();
-    partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()))
+    partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions { flux_form: true, ..PlanOptions::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()))
 }
 
 /// A ramp with a step in it: no symmetry that could hide a wrong neighbour.
@@ -57,8 +57,8 @@ fn both(kind: &str, inst: &ProblemInstance, n: usize, steps: u64) -> (Partitione
 }
 
 fn heat(grid: &[u32]) -> ProblemInstance {
-    // r = alpha dt / dx² = 1/5
-    ProblemInstance::new(grid, r(1, 20), r(1, 1000)).with("alpha", r(1, 2))
+    // r = alpha dt / dx² = 1/8: stable in 1 to 3 dimensions
+    ProblemInstance::new(grid, r(1, 20), r(1, 1000)).with("alpha", r(5, 16))
 }
 
 #[test]
@@ -142,6 +142,10 @@ fn what_cannot_be_run_says_so() {
     assert_eq!(code(run_builtin("heat", &inst, &[0.0; 63], None, 1).unwrap_err()), "E_BAD_INPUT");
     let flat = ProblemInstance::new(&[8, 8], r(1, 1), r(1, 1)).with("tau", r(3, 5));
     assert_eq!(code(run_builtin("lbm", &flat, &[1.0; 64], None, 1).unwrap_err()), "E_MODE_UNSUPPORTED");
+    // an unstable problem is not run: r = 2/5 in 2D
+    let hot = ProblemInstance::new(&[8, 8], r(1, 20), r(1, 1000)).with("alpha", r(1, 1));
+    assert_eq!(code(run_builtin("heat", &hot, &[0.0; 64], None, 1).unwrap_err()), "E_UNSTABLE");
+    assert_eq!(code(dyne_split::builtin_run::run_builtin_single("heat", &hot, &[0.0; 64], 1).unwrap_err()), "E_UNSTABLE");
     // a table that does not deliver what a part needs
     let part = split("heat", &inst, 2);
     let mut table = part.plan.exchange_table(&part.demand).unwrap();

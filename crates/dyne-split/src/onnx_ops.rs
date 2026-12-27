@@ -12,6 +12,10 @@
 //! `attribute` = 5, `domain` = 7; `AttributeProto`: `g` = 6, `graphs` = 11), from `onnx.proto` of the ONNX
 //! project. It adds no dependency.
 //!
+//! [`Coverage::require_model_supported`] also checks what else a model declares: the version of the operator set
+//! (`E_UNSUPPORTED_OPSET` outside [`OPSET_MIN`]..=[`OPSET_MAX`]), the data types of its inputs, outputs and
+//! constants (`E_UNSUPPORTED_DTYPE`), and the shapes of its inputs (`E_DYNAMIC_SHAPE`).
+//!
 //! Supported means: the operator is one that the importer `scripts/onnx_import.py` can turn into a `.dynm` file.
 //! The importer accepts some of them only in some positions (for example `Clip` only at the output); those
 //! refusals are the importer's and are not `E_UNSUPPORTED_OP`.
@@ -32,6 +36,29 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Add", "Clip", "Constant", "Div", "Elu", "Flatten", "Gemm", "Identity", "LeakyRelu", "MatMul", "Mul", "Relu",
     "Reshape", "Sigmoid", "Sub", "Tanh",
 ];
+
+/// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
+/// `Div` and `Gemm` broadcast shapes the way they do today; older versions used attributes that are not read.
+pub const OPSET_MIN: i64 = 7;
+/// The newest supported version: the newest one whose definitions of the supported operators were checked against
+/// the ONNX project's test data for single nodes (`scripts/onnx_node_check.py`).
+pub const OPSET_MAX: i64 = 29;
+
+/// ONNX's numbers of the supported element types: 32-bit and 64-bit floating point, and 64-bit integers (the
+/// target shape of `Reshape`).
+const TYPE_F32: u64 = 1;
+const TYPE_I64: u64 = 7;
+const TYPE_F64: u64 = 11;
+
+/// A value the model declares (an input or an output): its name, its element type (ONNX's number; 0 if the model
+/// gives none) and its shape: `None` if the model gives no shape, else one entry per dimension, `None` for a
+/// dimension that is not a fixed number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueInfo {
+    pub name: String,
+    pub elem_type: u64,
+    pub shape: Option<Vec<Option<u64>>>,
+}
 
 /// Whether `op` of `domain` is supported. The default domain is written `""` or `ai.onnx`.
 pub fn is_supported(domain: &str, op: &str) -> bool {
@@ -59,6 +86,14 @@ pub struct Coverage {
     pub ops: Vec<OpUse>,
     /// The number of nodes read.
     pub nodes: u64,
+    /// The version of the default operator set the model declares (`None`: it declares none, which ONNX reads as
+    /// version 1).
+    pub opset: Option<i64>,
+    /// The model's inputs that have no constant value, and its outputs, in the order of the file.
+    pub inputs: Vec<ValueInfo>,
+    pub outputs: Vec<ValueInfo>,
+    /// The constants (initializers, and tensors of `Constant` nodes): name and element type, in the order read.
+    pub constants: Vec<(String, u64)>,
 }
 
 impl Coverage {
@@ -84,6 +119,48 @@ impl Coverage {
         } else {
             Err(SplitError::unsupported_op(bad))
         }
+    }
+
+    /// How many kinds of operators are supported, and how many kinds the model uses.
+    pub fn supported_kinds(&self) -> (usize, usize) {
+        (self.ops.iter().filter(|o| o.supported).count(), self.ops.len())
+    }
+
+    /// Everything [`check_model`] checks, in this order: every operator supported (`E_UNSUPPORTED_OP`, all listed);
+    /// the default operator set's version within [`OPSET_MIN`]..=[`OPSET_MAX`] (`E_UNSUPPORTED_OPSET`); inputs,
+    /// outputs and constants of 32-bit or 64-bit floating point, or of 64-bit integers, which only a shape may be
+    /// (an operator that computes refuses them when it is run) (`E_UNSUPPORTED_DTYPE`, the first one found); every input with a shape whose dimensions are fixed numbers,
+    /// except that the first dimension of an input of two or more dimensions may be left open: it is the batch,
+    /// and the supported operators treat the rows of a batch independently (`E_DYNAMIC_SHAPE`, the first input
+    /// found).
+    pub fn require_model_supported(&self) -> SplitResult<()> {
+        self.require_supported()?;
+        let version = self.opset.unwrap_or(1);
+        if !(OPSET_MIN..=OPSET_MAX).contains(&version) {
+            return Err(SplitError::unsupported_opset(version, OPSET_MIN, OPSET_MAX));
+        }
+        for (what, values) in [("input", &self.inputs), ("output", &self.outputs)] {
+            for v in values.iter() {
+                if ![TYPE_F32, TYPE_F64, TYPE_I64].contains(&v.elem_type) {
+                    return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(v.elem_type), std::format!("{what} {}", v.name)));
+                }
+            }
+        }
+        for (name, t) in &self.constants {
+            if ![TYPE_F32, TYPE_F64, TYPE_I64].contains(t) {
+                return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(*t), std::format!("constant {name}")));
+            }
+        }
+        for v in &self.inputs {
+            let fixed = match &v.shape {
+                None => false,
+                Some(dims) => dims.iter().enumerate().all(|(k, d)| d.is_some() || (k == 0 && dims.len() >= 2)),
+            };
+            if !fixed {
+                return Err(SplitError::dynamic_shape(v.name.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// One line per operator: `<op>\t<count>\t<supported|unsupported>`, sorted by name.
@@ -151,6 +228,17 @@ impl<R: Read + Seek> Reader<R> {
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
+    /// A small message read whole (a declared value, an operator set id).
+    fn small(&mut self, len: u64) -> SplitResult<Vec<u8>> {
+        if len > 1 << 20 {
+            return Err(bad(self.pos, "a declaration is longer than 1 MiB"));
+        }
+        let mut buf = std::vec![0u8; len as usize];
+        self.r.read_exact(&mut buf).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
+        self.pos += len;
+        Ok(buf)
+    }
+
     /// The next field's number and wire type, or `None` at `end`.
     fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
         if self.pos >= end {
@@ -194,6 +282,16 @@ struct Scan {
     // key: (domain, op); BTreeMap so the order never depends on the order of the nodes
     ops: BTreeMap<String, OpUse>,
     nodes: u64,
+    /// (name, element type) of the tensors of `Constant` nodes and of initializers
+    constants: Vec<(String, u64)>,
+    inputs: Vec<ValueInfo>,
+    outputs: Vec<ValueInfo>,
+}
+
+impl Scan {
+    fn new() -> Scan {
+        Scan { ops: BTreeMap::new(), nodes: 0, constants: Vec::new(), inputs: Vec::new(), outputs: Vec::new() }
+    }
 }
 
 fn graph<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan) -> SplitResult<()> {
@@ -205,6 +303,19 @@ fn graph<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Sca
             let n = r.len(end)?;
             let node_end = r.pos + n;
             node(r, node_end, depth, scan)?;
+        } else if depth == 0 && field == 5 && wire == 2 {
+            let n = r.len(end)?;
+            let tensor_end = r.pos + n;
+            let t = tensor_type(r, tensor_end)?;
+            scan.constants.push(t);
+        } else if depth == 0 && (field == 11 || field == 12) && wire == 2 {
+            let n = r.len(end)?;
+            let v = value_info(&r.small(n)?)?;
+            if field == 11 {
+                scan.inputs.push(v);
+            } else {
+                scan.outputs.push(v);
+            }
         } else {
             r.skip_value(wire, end)?;
         }
@@ -212,12 +323,88 @@ fn graph<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Sca
     Ok(())
 }
 
+/// The name and element type of a tensor, without reading its values.
+fn tensor_type<R: Read + Seek>(r: &mut Reader<R>, end: u64) -> SplitResult<(String, u64)> {
+    let (mut name, mut data_type) = (String::new(), 0u64);
+    while let Some((field, wire)) = r.tag(end)? {
+        match (field, wire) {
+            (2, 0) => data_type = r.varint()?,
+            (8, 2) => {
+                let n = r.len(end)?;
+                name = r.text(n)?;
+            }
+            _ => r.skip_value(wire, end)?,
+        }
+    }
+    Ok((name, data_type))
+}
+
+/// A declared value: `ValueInfoProto` (name = 1, type = 2), `TypeProto.tensor_type` = 1, its `elem_type` = 1 and
+/// `shape` = 2, a shape's `dim` = 1, a dimension's `dim_value` = 1 (anything else is not a fixed number).
+fn value_info(bytes: &[u8]) -> SplitResult<ValueInfo> {
+    use crate::onnx_run::{text, Pb, Val};
+    let mut v = ValueInfo { name: String::new(), elem_type: 0, shape: None };
+    let mut p = Pb::new(bytes);
+    while let Some((field, val)) = p.next()? {
+        match (field, val) {
+            (1, Val::Bytes(b)) => v.name = text(b),
+            (2, Val::Bytes(type_proto)) => {
+                let mut p = Pb::new(type_proto);
+                while let Some((field, val)) = p.next()? {
+                    let (1, Val::Bytes(tensor)) = (field, val) else { continue };
+                    let mut p = Pb::new(tensor);
+                    while let Some((field, val)) = p.next()? {
+                        match (field, val) {
+                            (1, Val::Varint(t)) => v.elem_type = t,
+                            (2, Val::Bytes(shape)) => {
+                                let mut dims = Vec::new();
+                                let mut p = Pb::new(shape);
+                                while let Some((field, val)) = p.next()? {
+                                    let (1, Val::Bytes(dim)) = (field, val) else { continue };
+                                    let mut fixed = None;
+                                    let mut p = Pb::new(dim);
+                                    while let Some((field, val)) = p.next()? {
+                                        if let (1, Val::Varint(n)) = (field, val) {
+                                            fixed = Some(n);
+                                        }
+                                    }
+                                    // a negative number is not a size
+                                    dims.push(fixed.filter(|&n| n <= i64::MAX as u64));
+                                }
+                                v.shape = Some(dims);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(v)
+}
+
+/// An operator set a model imports: (domain, version) (`OperatorSetIdProto`: domain = 1, version = 2).
+fn opset_id(bytes: &[u8]) -> SplitResult<(String, i64)> {
+    use crate::onnx_run::{text, Pb, Val};
+    let (mut domain, mut version) = (String::new(), 0i64);
+    let mut p = Pb::new(bytes);
+    while let Some((field, val)) = p.next()? {
+        match (field, val) {
+            (1, Val::Bytes(b)) => domain = text(b),
+            (2, Val::Varint(n)) => version = n as i64,
+            _ => {}
+        }
+    }
+    Ok((domain, version))
+}
+
 fn node<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan) -> SplitResult<()> {
     let index = scan.nodes;
     scan.nodes += 1;
     let (mut name, mut op, mut domain) = (String::new(), String::new(), String::new());
     // sub-graphs are read after the node itself is counted, so a node comes before the nodes inside it
-    let mut inner = Scan { ops: BTreeMap::new(), nodes: 0 };
+    let mut inner = Scan::new();
     let mut inner_runs: Vec<Scan> = Vec::new();
     while let Some((field, wire)) = r.tag(end)? {
         match (field, wire) {
@@ -240,6 +427,10 @@ fn node<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan
             }
             _ => r.skip_value(wire, end)?,
         }
+    }
+    for (tensor_name, t) in core::mem::take(&mut inner.constants) {
+        let shown = if !tensor_name.is_empty() { tensor_name } else if !name.is_empty() { std::format!("of node {name}") } else { std::format!("of node {index}") };
+        scan.constants.push((shown, t));
     }
     if inner.nodes > 0 {
         inner_runs.push(inner);
@@ -280,6 +471,11 @@ fn attribute<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut
             let n = r.len(end)?;
             let graph_end = r.pos + n;
             graph(r, graph_end, depth + 1, scan)?;
+        } else if field == 5 && wire == 2 {
+            let n = r.len(end)?;
+            let tensor_end = r.pos + n;
+            let t = tensor_type(r, tensor_end)?;
+            scan.constants.push(t);
         } else {
             r.skip_value(wire, end)?;
         }
@@ -291,14 +487,21 @@ fn attribute<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut
 /// `E_BAD_INPUT` if it is not an ONNX file or has no graph.
 pub fn scan<R: Read + Seek>(source: R, len: u64) -> SplitResult<Coverage> {
     let mut r = Reader { r: BufReader::new(source), pos: 0 };
-    let mut scan = Scan { ops: BTreeMap::new(), nodes: 0 };
+    let mut scan = Scan::new();
     let mut graphs = 0;
+    let mut opset = None;
     while let Some((field, wire)) = r.tag(len)? {
         if field == 7 && wire == 2 {
             let n = r.len(len)?;
             let end = r.pos + n;
             graph(&mut r, end, 0, &mut scan)?;
             graphs += 1;
+        } else if field == 8 && wire == 2 {
+            let n = r.len(len)?;
+            let (domain, version) = opset_id(&r.small(n)?)?;
+            if domain.is_empty() || domain == "ai.onnx" {
+                opset = Some(version);
+            }
         } else {
             r.skip_value(wire, len)?;
         }
@@ -306,7 +509,10 @@ pub fn scan<R: Read + Seek>(source: R, len: u64) -> SplitResult<Coverage> {
     if graphs == 0 {
         return Err(bad(len, "the file has no graph: this is not an ONNX model"));
     }
-    Ok(Coverage { ops: scan.ops.into_values().collect(), nodes: scan.nodes })
+    // an input that has a constant value is a constant, not something the caller gives
+    let constant_names: Vec<&str> = scan.constants.iter().map(|(n, _)| n.as_str()).collect();
+    let inputs = scan.inputs.iter().filter(|v| !constant_names.contains(&v.name.as_str())).cloned().collect();
+    Ok(Coverage { ops: scan.ops.into_values().collect(), nodes: scan.nodes, opset, inputs, outputs: scan.outputs, constants: scan.constants })
 }
 
 /// [`scan`] of bytes in memory.
@@ -320,6 +526,15 @@ pub fn scan_file(path: impl AsRef<std::path::Path>) -> SplitResult<Coverage> {
     let file = std::fs::File::open(path).map_err(|e| SplitError::io(path, &e))?;
     let len = file.metadata().map_err(|e| SplitError::io(path, &e))?.len();
     scan(file, len)
+}
+
+/// Reads the model at `path` and stops with the code of the first thing Dyne does not support in it: operators
+/// (all listed), the operator set's version, a data type, a dynamic shape
+/// ([`Coverage::require_model_supported`]).
+pub fn check_model(path: impl AsRef<std::path::Path>) -> SplitResult<Coverage> {
+    let coverage = scan_file(path)?;
+    coverage.require_model_supported()?;
+    Ok(coverage)
 }
 
 /// Reads the model at `path` and stops with `E_UNSUPPORTED_OP` if it uses an operator that Dyne does not support;
@@ -446,6 +661,94 @@ mod tests {
         assert_eq!(bad.len(), 2);
         assert_eq!((bad[0].op.as_str(), bad[0].count, bad[0].first_node.as_str()), ("Einsum", 2, "inner_einsum"));
         assert_eq!((bad[1].op.as_str(), bad[1].count, bad[1].first_node.as_str()), ("If", 1, "if0"));
+    }
+
+    /// A model of one Gemm node with the given opset field, input declaration and initializer type.
+    fn declared(opset: Option<u64>, input: Vec<u8>, constant_type: u64) -> Vec<u8> {
+        let mut g = field(1, &node("Gemm", "l0"));
+        let mut t = Vec::new();
+        varint(2 << 3, &mut t);
+        varint(constant_type, &mut t);
+        t.extend(field(8, b"w"));
+        g.extend(field(5, &t));
+        g.extend(field(11, &input));
+        g.extend(field(11, &field(1, b"w"))); // a constant listed among the inputs, as older exporters do
+        let mut m = field(7, &g);
+        if let Some(v) = opset {
+            let mut id = Vec::new();
+            varint(2 << 3, &mut id);
+            varint(v, &mut id);
+            m.extend(field(8, &id));
+        }
+        m
+    }
+    /// An input `x` of the given element type; `dims`: `Some(n)` a fixed size, `None` a named one; no shape at all
+    /// if `dims` is `None`.
+    fn input_of(elem_type: u64, dims: Option<&[Option<u64>]>) -> Vec<u8> {
+        let mut tensor = Vec::new();
+        varint(1 << 3, &mut tensor);
+        varint(elem_type, &mut tensor);
+        if let Some(dims) = dims {
+            let mut shape = Vec::new();
+            for d in dims {
+                let mut dim = Vec::new();
+                match d {
+                    Some(n) => {
+                        varint(1 << 3, &mut dim);
+                        varint(*n, &mut dim);
+                    }
+                    None => dim.extend(field(2, b"N")),
+                }
+                shape.extend(field(1, &dim));
+            }
+            tensor.extend(field(2, &shape));
+        }
+        let mut v = field(1, b"x");
+        v.extend(field(2, &field(1, &tensor)));
+        v
+    }
+
+    #[test]
+    fn the_declarations_of_a_model_are_checked() {
+        let fixed = input_of(1, Some(&[Some(1), Some(4)]));
+        let c = scan_bytes(&declared(Some(17), fixed.clone(), 1)).unwrap();
+        assert_eq!(c.opset, Some(17));
+        assert_eq!(c.inputs, [ValueInfo { name: "x".into(), elem_type: 1, shape: Some(std::vec![Some(1), Some(4)]) }]);
+        assert_eq!(c.constants, [("w".to_string(), 1)]);
+        assert!(c.require_model_supported().is_ok());
+        let code = |m: Vec<u8>| scan_bytes(&m).unwrap().require_model_supported().map_err(|e| (e.code, e.details.to_json()));
+
+        // the operator set's version: both ends of the range pass, one beyond each end does not; none declared is 1
+        assert!(code(declared(Some(OPSET_MIN as u64), fixed.clone(), 1)).is_ok());
+        assert!(code(declared(Some(OPSET_MAX as u64), fixed.clone(), 1)).is_ok());
+        for (declared_version, version) in [(Some(OPSET_MIN as u64 - 1), OPSET_MIN - 1), (Some(OPSET_MAX as u64 + 1), OPSET_MAX + 1), (None, 1)] {
+            let want = std::format!("{{\"supported\":{{\"max\":{OPSET_MAX},\"min\":{OPSET_MIN}}},\"version\":{version}}}");
+            assert_eq!(code(declared(declared_version, fixed.clone(), 1)), Err((ErrorCode::UnsupportedOpset, want)));
+        }
+
+        // data types: half precision (10) as a constant and as an input; 64-bit floating point passes
+        assert_eq!(code(declared(Some(17), fixed.clone(), 10)), Err((ErrorCode::UnsupportedDtype, "{\"dtype\":\"FLOAT16\",\"location\":\"constant w\"}".to_string())));
+        assert_eq!(
+            code(declared(Some(17), input_of(10, Some(&[Some(1), Some(4)])), 1)),
+            Err((ErrorCode::UnsupportedDtype, "{\"dtype\":\"FLOAT16\",\"location\":\"input x\"}".to_string()))
+        );
+        assert!(code(declared(Some(17), input_of(11, Some(&[Some(1), Some(4)])), 11)).is_ok());
+        // 64-bit integers may be declared (a shape); 32-bit integers (6) may not
+        assert!(code(declared(Some(17), fixed.clone(), 7)).is_ok());
+        assert!(code(declared(Some(17), input_of(7, Some(&[Some(4)])), 1)).is_ok());
+        assert_eq!(code(declared(Some(17), input_of(6, Some(&[Some(4)])), 1)).unwrap_err().0, ErrorCode::UnsupportedDtype);
+
+        // shapes: an open batch dimension passes; any other open dimension, or no shape, does not
+        assert!(code(declared(Some(17), input_of(1, Some(&[None, Some(4)])), 1)).is_ok());
+        let dynamic = Err((ErrorCode::DynamicShape, "{\"input\":\"x\"}".to_string()));
+        assert_eq!(code(declared(Some(17), input_of(1, Some(&[Some(1), None])), 1)), dynamic);
+        assert_eq!(code(declared(Some(17), input_of(1, Some(&[None])), 1)), dynamic);
+        assert_eq!(code(declared(Some(17), input_of(1, None), 1)), dynamic);
+
+        // an unsupported operator is reported before the declarations
+        let mut g = field(1, &node("Conv", "c0"));
+        g.extend(field(11, &input_of(10, None)));
+        assert_eq!(code(field(7, &g)).unwrap_err().0, ErrorCode::UnsupportedOp);
     }
 
     #[test]

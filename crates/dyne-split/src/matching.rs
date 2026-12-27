@@ -138,6 +138,10 @@ pub struct DemandField {
     pub iterative: bool,
     /// The conserved quantity's name, if any.
     pub conserved: Option<String>,
+    /// The field's run exchanges in flux form: across a cut face the owner sends one flux and gets the other
+    /// side's value. Otherwise (the default) both sides send the values the other reads. It decides how an
+    /// interface's bytes are counted, so it must say what the run really does.
+    pub flux_form: bool,
 }
 
 /// What the model asks for (REQ-MATCH-1). Units in number order, edges sorted by `(src, dst)`.
@@ -533,6 +537,8 @@ struct Ctx<'a> {
     den_comp: Vec<u128>,
     den_net: Vec<u128>,
     den_ns: u128,
+    /// the candidate builders size parts by the number of units instead of by compute while this is set
+    by_count: core::cell::Cell<bool>,
     /// the first tie rule's weight of every edge
     edge_tie: Vec<u128>,
     /// for a flux edge: 1 when the opposite flux edge exists too (a face read from both sides), 2 when it does
@@ -574,6 +580,15 @@ impl<'a> Ctx<'a> {
         self.block_sensors[block].iter().all(|s| self.supply.devices[dev].sensors.contains(s))
     }
 
+    /// What a block weighs when the candidate builders size the parts: its compute, or its number of units.
+    fn size(&self, b: usize) -> u128 {
+        if self.by_count.get() {
+            self.blocks[b].len() as u128
+        } else {
+            self.block_compute[b]
+        }
+    }
+
     /// Moves every block that may not be where `assign` puts it (a fixed unit, a sensor the device lacks) to the
     /// device it is fixed to, or else to the lowest-numbered used device that may hold it.
     fn repair(&self, assign: &mut [usize]) {
@@ -589,6 +604,10 @@ impl<'a> Ctx<'a> {
     /// Whether cut edge `i`, from a unit on side `from` to a unit on side `to` (devices or parts, numbered alike),
     /// stands for a flux that `from` computes and sends (REQ-SP-3, section 9.1 of the instructions).
     fn sends_flux(&self, i: usize, from: usize, to: usize) -> bool {
+        let e = &self.demand.edges[i];
+        if !self.demand.fields[self.demand.units[e.src].field].flux_form {
+            return false;
+        }
         match self.edge_face[i] {
             1 => from < to,
             2 => true,
@@ -964,7 +983,7 @@ fn device_chain(ctx: &Ctx) -> Vec<usize> {
 /// Run ends along `order` for `devs` so that each run's compute is in proportion to its device's speed (every run
 /// keeps at least one block). Returns the first block position of each run after the first.
 fn proportional_cuts(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Vec<usize> {
-    let total: u128 = order.iter().map(|&b| ctx.block_compute[b] as u128).sum::<u128>().max(1);
+    let total: u128 = order.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
     let speed: u128 = devs.iter().map(|&d| weight[d]).sum();
     let mut cuts = Vec::with_capacity(devs.len() - 1);
     let mut acc_speed = 0u128;
@@ -975,7 +994,7 @@ fn proportional_cuts(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]
         // the first position where the compute so far reaches the share, rounded to the nearer side
         let target = total * acc_speed; // compared against acc * speed
         while pos < order.len() {
-            let c = ctx.block_compute[order[pos]] as u128;
+            let c = ctx.size(order[pos]);
             if (2 * acc + c) * speed > 2 * target {
                 break;
             }
@@ -986,7 +1005,7 @@ fn proportional_cuts(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]
         let hi = order.len() - (devs.len() - 1 - k);
         let p = pos.clamp(lo, hi);
         while pos < p {
-            acc += ctx.block_compute[order[pos]] as u128;
+            acc += ctx.size(order[pos]);
             pos += 1;
         }
         pos = p;
@@ -1140,7 +1159,7 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
         let (left, right) = devs.split_at(k);
         let speed = |ds: &[usize]| -> u128 { ds.iter().map(|&d| weight[d]).sum() };
         let (sl, sr) = (speed(left), speed(right));
-        let total: u128 = set.iter().map(|&b| ctx.block_compute[b] as u128).sum::<u128>().max(1);
+        let total: u128 = set.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
         let between = reach(left, right);
         // the cheapest path from each half to every outside group, worked out when first needed
         let mut to_group: BTreeMap<(u8, usize), u128> = BTreeMap::new();
@@ -1159,7 +1178,7 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
                 let mut acc = 0u128;
                 let mut cut = 0;
                 while cut < sorted.len() {
-                    let c = ctx.block_compute[sorted[cut]] as u128;
+                    let c = ctx.size(sorted[cut]);
                     if (2 * acc + c) * (sl + sr) > 2 * total * sl {
                         break;
                     }
@@ -1505,6 +1524,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         })
         .collect();
     Ok(Ctx {
+        by_count: core::cell::Cell::new(false),
         edge_face,
         balance,
         t_den,
@@ -1603,6 +1623,11 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             weight[d] = ctx.supply.devices[d].flops.max(1) as u128;
         }
         build(&weight, "sized to the devices' speeds", &mut cands);
+        // the same with parts sized by their number of units: units of unequal compute (fewer inputs at a
+        // border) otherwise bend an otherwise straight cut
+        ctx.by_count.set(true);
+        build(&weight, "units counted, sized to the devices' speeds", &mut cands);
+        ctx.by_count.set(false);
         // then sized to what each device has left of the step after its communication: from the best candidate so
         // far, the time T* at which the devices' remaining times, times their speeds, add up to the whole compute
         let total: u128 = ctx.block_compute.iter().map(|&c| c as u128).sum();
@@ -2125,6 +2150,7 @@ impl Demand {
                     reach: f.reach,
                     iterative: f.solve == crate::coupling::Solve::Iterative,
                     conserved: f.conserved.clone(),
+                    flux_form: false,
                 })
                 .collect(),
         }
