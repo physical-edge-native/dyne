@@ -517,3 +517,42 @@ fn a_network_is_split_for_training_with_the_memory_training_needs() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_statistics_of_a_run_as_a_file() {
+    let dir = scratch("stats");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+    let stats = dir.join("stats.json");
+    let printed = ok(&["run", s(&out), "--steps", "7", "--verify-single", "--stats", s(&stats)]);
+    let json = read(&stats);
+    assert!(json.starts_with("{\"equal_to_single\":true,\"interfaces\":[{\"bytes_per_exchange\":") && json.ends_with("\"}\n"), "{json}");
+    assert!(json.contains(",\"steps\":7,\"values\":["));
+    // the file states what the command printed: the digest, and every interface's exchanges
+    let sha = printed.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    assert!(json.contains(&format!("\"values_sha256\":\"{sha}\"")));
+    assert_eq!(json.matches("\"exchanges\":").count(), printed.matches(" exchanges of ").count());
+    // the values: 18 x 12 of them, the decimal form reads back to the stated bits, and the bits give the digest
+    let list = |key: &str| -> Vec<String> {
+        let rest = &json[json.find(&format!("\"{key}\":[")).unwrap() + key.len() + 4..];
+        rest[..rest.find(']').unwrap()].split(',').map(|x| x.trim_matches('"').to_string()).collect()
+    };
+    let (values, bits) = (list("values"), list("values_bits"));
+    assert_eq!((values.len(), bits.len()), (18 * 12, 18 * 12));
+    for (v, b) in values.iter().zip(&bits) {
+        assert_eq!(format!("{:016x}", v.parse::<f64>().unwrap().to_bits()), *b);
+    }
+    let mut bytes = Vec::new();
+    for b in &bits {
+        bytes.extend_from_slice(&u64::from_str_radix(b, 16).unwrap().to_le_bytes());
+    }
+    assert_eq!(dyne_split::sha256::sha256_hex(&bytes), sha);
+    // the same run, the same bytes; without the comparison the file says so
+    ok(&["run", s(&out), "--steps", "7", "--verify-single", "--stats", s(&dir.join("again.json"))]);
+    assert_eq!(read(&dir.join("again.json")), json);
+    ok(&["run", s(&out), "--steps", "7", "--stats", s(&dir.join("plain.json"))]);
+    assert_eq!(read(&dir.join("plain.json")), json.replace("\"equal_to_single\":true", "\"equal_to_single\":null"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

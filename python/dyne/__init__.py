@@ -138,9 +138,10 @@ def resource(device_yaml, output):
         return f.read()
 
 
-def run(directory, steps=None, verify_single=False, input_seed=None):
+def run(directory, steps=None, verify_single=False, input_seed=None, stats=None):
     """`dyne run <directory>`: runs the plan of an output directory. Returns what the command printed; with
-    `verify_single`, a run that does not equal one device is a DyneError."""
+    `verify_single`, a run that does not equal one device is a DyneError. `stats` is the path of a JSON file the
+    command writes: the final value of every unit and what every interface exchanged."""
     args = ["run", directory]
     if steps is not None:
         args += ["--steps", str(steps)]
@@ -148,6 +149,8 @@ def run(directory, steps=None, verify_single=False, input_seed=None):
         args += ["--verify-single"]
     if input_seed is not None:
         args += ["--input-seed", str(input_seed)]
+    if stats is not None:
+        args += ["--stats", stats]
     return _call(*args)
 
 

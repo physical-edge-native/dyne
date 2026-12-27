@@ -8,7 +8,7 @@
 //!                [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...]
 //!                [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/
 //! dyne resource device.yaml -o resource.yaml
-//! dyne run out/ [--steps N] [--verify-single] [--input-seed S]
+//! dyne run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json]
 //! dyne run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single]
 //! dyne verify out/
 //! dyne onnx-coverage <model.onnx>
@@ -52,6 +52,9 @@
 //! | the other equations of [`GridSolver`] | one thread per device ([`crate::threads::run_threads_table`]) | the same model on one device, bit for bit |
 //! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: the run must reach the plan's residual tolerance |
 //! | a network | one thread per device, one inference of a seeded input | the same on one device and mlp-core's own inference, bit for bit |
+//!
+//! `--stats FILE` also writes the run as JSON ([`RunReport::stats_json`]): the final value of every unit and
+//! what every interface exchanged.
 //!
 //! The devices' number formats are read from the directory's `resource.yaml`. Another equation with a part on a
 //! fixed-point device stops with `E_MODE_UNSUPPORTED` (its error has no bound here); a network runs in its own data
@@ -122,7 +125,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -481,6 +484,39 @@ pub struct RunSettings {
     pub verify_single: bool,
     /// The seed of a network's input.
     pub input_seed: u64,
+}
+
+impl RunReport {
+    /// The run as one line of JSON, for `dyne run --stats FILE`: the keys in alphabetical order,
+    ///
+    /// ```text
+    /// {"equal_to_single":true|false|null,
+    ///  "interfaces":[{"bytes_per_exchange":B,"exchanges":N,"from":PART,"interface":I,"to":PART},...],
+    ///  "steps":N,"values":[...],"values_bits":["..."],"values_sha256":"..."}
+    /// ```
+    ///
+    /// `interfaces` is what was measured, per interface and direction, in the order the command prints it.
+    /// `values` are the final values as the shortest decimal numbers that read back to the same bits (`null` for
+    /// one that is not finite); `values_bits` are the same values as 16 hexadecimal digits each, exact in every
+    /// case. The same run gives the same bytes.
+    pub fn stats_json(&self) -> String {
+        let interfaces: Vec<String> = self
+            .measured
+            .iter()
+            .map(|(i, from, to, bytes, n)| format!("{{\"bytes_per_exchange\":{bytes},\"exchanges\":{n},\"from\":{from},\"interface\":{i},\"to\":{to}}}"))
+            .collect();
+        let values: Vec<String> = self.values.iter().map(|v| if v.is_finite() { format!("{v:?}") } else { "null".to_string() }).collect();
+        let bits: Vec<String> = self.values.iter().map(|v| format!("\"{:016x}\"", v.to_bits())).collect();
+        format!(
+            "{{\"equal_to_single\":{},\"interfaces\":[{}],\"steps\":{},\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
+            self.equal_to_single.map_or("null".to_string(), |e| e.to_string()),
+            interfaces.join(","),
+            self.steps,
+            values.join(","),
+            bits.join(","),
+            self.values_sha256
+        )
+    }
 }
 
 impl Default for RunSettings {
@@ -883,7 +919,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended"];
     let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
@@ -995,9 +1031,13 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(report.text)
         }
         "run" => {
-            allowed(&["--steps", "--verify-single", "--input-seed"])?;
+            allowed(&["--steps", "--verify-single", "--input-seed", "--stats"])?;
             let settings = RunSettings { steps: number("--steps")?, verify_single: set.contains(&"--verify-single"), input_seed: number("--input-seed")?.unwrap_or(1) };
             let report = run(&one("output directory")?, &settings)?;
+            // the statistics are written whatever the comparison says: they are what was run
+            if let Some(stats) = option("--stats") {
+                crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
+            }
             if report.equal_to_single == Some(false) {
                 return Err(SplitError::mode_unsupported("exact", format!("the split run does not equal one device ({})", report.text.replace('\n', "; "))));
             }
