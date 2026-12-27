@@ -84,6 +84,8 @@ pub struct SharedParams {
     pub bytes: u64,
     /// The units that read it, increasing.
     pub units: Vec<UnitId>,
+    /// Whether a training step updates it ([`OpGraph::params`]).
+    pub trainable: bool,
 }
 
 /// The coupling graph of a model and how its units map to the model's points.
@@ -93,6 +95,11 @@ pub struct OpCoupling {
     /// The unit of every point.
     pub unit_of_point: Vec<UnitId>,
     pub shared: Vec<SharedParams>,
+    /// Per unit: how many of the values it keeps are numbers of the model's format (not indices). Training keeps
+    /// one error term for each ([`crate::optrain`]).
+    pub unit_values: Vec<u64>,
+    /// Per unit: how many of the stored numbers in its memory a training step updates.
+    pub unit_params: Vec<u64>,
 }
 
 impl OpCoupling {
@@ -164,6 +171,7 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
     }
     let mut point_compute = vec![0u64; points];
     let mut point_memory = vec![0u64; points];
+    let mut point_values = vec![0u64; points];
     // per stored value: which elements are read, and the points that read any of it
     // (per element: NONE, the one point that reads it, or MANY)
     const MANY: u32 = u32::MAX - 1;
@@ -174,6 +182,7 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
         if range.node.is_none() {
             for p in 0..range.len {
                 point_memory[range.first + p] += bytes_of(range.value);
+                point_values[range.first + p] += u64::from(!g.values[range.value].int);
             }
         }
     }
@@ -218,6 +227,7 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
             let (forward, backward) = cost(g, k, i);
             point_compute[point as usize] += forward + if options.train { backward } else { 0 };
             point_memory[point as usize] += bytes_of(out);
+            point_values[point as usize] += u64::from(!g.values[out].int);
             // the weight a value is multiplied by: its partner in a product of a Conv or a MatMul
             let mut strengths: Vec<((usize, usize), Option<f64>)> = Vec::new();
             if paired {
@@ -295,9 +305,12 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
     let n_units = unit_field.len();
     let mut compute = vec![0u64; n_units];
     let mut memory = vec![0u64; n_units];
+    let mut unit_values = vec![0u64; n_units];
+    let mut unit_params = vec![0u64; n_units];
     for p in 0..points {
         compute[unit_of_point[p] as usize] += point_compute[p];
         memory[unit_of_point[p] as usize] += point_memory[p];
+        unit_values[unit_of_point[p] as usize] += point_values[p];
     }
 
     // stored numbers: a tensor whose every element is read by one point only (a dense layer's rows), or that one
@@ -309,14 +322,19 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
         if units.is_empty() {
             continue;
         }
+        let trainable = g.params.contains(&v);
         if units.len() == 1 {
-            memory[*units.first().expect("one unit") as usize] += bytes * read[v].iter().filter(|&&p| p != NONE).count() as u64;
+            let u = *units.first().expect("one unit") as usize;
+            let kept = read[v].iter().filter(|&&p| p != NONE).count() as u64;
+            memory[u] += bytes * kept;
+            unit_params[u] += if trainable { kept } else { 0 };
         } else if read[v].iter().all(|&p| p != MANY) {
             for &p in read[v].iter().filter(|&&p| p != NONE) {
                 memory[unit_of_point[p as usize] as usize] += bytes;
+                unit_params[unit_of_point[p as usize] as usize] += u64::from(trainable);
             }
         } else {
-            shared.push(SharedParams { value: v, name: value.name.clone(), bytes: bytes * value.len() as u64, units: units.into_iter().collect() });
+            shared.push(SharedParams { value: v, name: value.name.clone(), bytes: bytes * value.len() as u64, units: units.into_iter().collect(), trainable });
         }
     }
 
@@ -362,7 +380,7 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
         })
         .collect();
     let graph = CouplingGraph::new(fields, units, couplings).map_err(graph_error)?;
-    Ok(OpCoupling { graph, unit_of_point, shared })
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
