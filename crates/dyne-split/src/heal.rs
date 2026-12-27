@@ -4,7 +4,7 @@
 //!
 //! - a **fallback plan** per device: the ordinary partition plan for the devices that remain, written beside the
 //!   plan as `fallback/without-<device>.json` and named in the plan's `fallbacks`
-//!   (`partition_with_fallbacks`). A device whose loss leaves no valid plan is a single point of failure: an
+//!   ([`partition_with_fallbacks`], [`prepare_with`]). A device whose loss leaves no valid plan is a single point of failure: an
 //!   error (`E_NO_FALLBACK`) unless [`HealSettings::allow_no_fallback`] is set, and then recorded;
 //! - for every part, the devices that keep copies of its state ([`Prepared::checkpoint_on`]), when the state
 //!   is restored by going back to a saved step ([`Recovery::Rollback`]).
@@ -22,8 +22,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::clock::{NS_PER_MS, NS_PER_S};
-use crate::error::Warning;
-use crate::plan::Partitioned;
+use crate::device_map::DeviceMapInput;
+use crate::error::{ErrorCode, SplitError};
+use crate::plan::{Decision, Partitioned};
+use crate::rational::Rational;
+use crate::resource::Resource;
 
 /// How the state of a lost device is restored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +152,8 @@ pub struct Fallback {
     pub partitioned: Partitioned,
     /// Remaining devices the plan does not use because they cannot reach the group of devices it runs on.
     pub unreachable: Vec<String>,
+    /// `checkpoint_on[p]` for the fallback plan's own parts (see [`Prepared::checkpoint_on`]).
+    pub checkpoint_on: Vec<Vec<String>>,
 }
 
 /// A device whose loss leaves no valid plan.
@@ -328,9 +333,223 @@ pub struct Report {
     pub message: String,
 }
 
-impl Report {
-    pub(crate) fn warning(step: u64, at_ns: u64, w: &Warning) -> Report {
-        Report { step, at_ns, code: w.code.as_str().to_string(), message: w.message.clone() }
+/// The file a fallback plan is written to, relative to the output directory. A character of the device's id that
+/// is not a letter, a digit, `.`, `_` or `-` is written as `%` and its two hexadecimal digits.
+pub fn fallback_path(device: &str) -> String {
+    let mut name = String::new();
+    for b in device.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            name.push(b as char);
+        } else {
+            name.push_str(&alloc::format!("%{b:02x}"));
+        }
+    }
+    alloc::format!("fallback/without-{name}.json")
+}
+
+/// The bytes of state of every part: the memory of its units.
+fn state_bytes(part: &Partitioned) -> Vec<u64> {
+    let mut out = alloc::vec![0u64; part.plan.parts.len()];
+    for (u, &p) in part.matching.part.iter().enumerate() {
+        out[p] = out[p].saturating_add(part.demand.units[u].memory);
+    }
+    out
+}
+
+/// Where every part's state is saved: for the part's device, the alive devices it reaches directly, by the time
+/// its state takes to get there and then by id; the first `replicas` of them.
+///
+/// With `count_memory` (the recovery goes back to saved state), a device also holds its own last save and the
+/// saves others send it, and all of that must fit in its share of memory: `E_INFEASIBLE_MEMORY` otherwise.
+pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, replicas: usize, memory_share: (u64, u64), count_memory: bool) -> Result<Vec<Vec<String>>, SplitError> {
+    let graph = resource.graph();
+    let bytes = state_bytes(part);
+    let mut out = Vec::new();
+    let mut held = alloc::vec![0u64; graph.devices.len()];
+    for (p, pp) in part.plan.parts.iter().enumerate() {
+        let Some(d) = graph.device(&pp.device) else {
+            out.push(Vec::new());
+            continue;
+        };
+        let mut near: Vec<(Rational, usize)> = (0..graph.devices.len())
+            .filter(|&x| x != d && graph.devices[x].alive && graph.direct(d, x).is_some())
+            .filter_map(|x| graph.transfer_s(d, x, bytes[p]).map(|t| (t, x)))
+            .collect();
+        // the devices are in the order of their ids, so the index breaks ties by id
+        near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        near.truncate(replicas);
+        held[d] = held[d].saturating_add(pp.memory_bytes);
+        if count_memory {
+            held[d] = held[d].saturating_add(bytes[p]);
+            for &(_, x) in &near {
+                held[x] = held[x].saturating_add(bytes[p]);
+            }
+        }
+        out.push(near.iter().map(|&(_, x)| graph.devices[x].id.clone()).collect());
+    }
+    if count_memory {
+        for (d, dev) in graph.devices.iter().enumerate() {
+            let limit = (dev.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128) as u64;
+            if held[d] > limit {
+                return Err(SplitError::infeasible_memory(held[d], limit));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The plan for `resource` (the observed state of `devices`' map), by the ordinary split `split`.
+///
+/// If the alive devices fall into two or more groups that cannot reach each other, the plan is made for the group
+/// with the largest total speed (`flops`; for equal totals, the one with the device of the smallest id), and the
+/// alive devices outside it are returned and recorded in the plan's `decisions`. The plan's `resource.yaml` is
+/// `resource` as it is: those devices stay alive in it.
+pub fn partition_observed(
+    devices: &DeviceMapInput,
+    resource: &Resource,
+    split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
+) -> Result<(Partitioned, Vec<String>), SplitError> {
+    let graph = resource.graph();
+    let groups = graph.components();
+    if groups.is_empty() {
+        return Err(SplitError::bad_input("devices", "no device is alive"));
+    }
+    let total = |g: &Vec<usize>| g.iter().fold(Rational::ZERO, |a, &d| a.checked_add(graph.devices[d].flops).unwrap_or(a));
+    // the groups are ordered by their first device, so the first of equal totals holds the smallest id
+    let mut best = 0;
+    for i in 1..groups.len() {
+        if total(&groups[i]) > total(&groups[best]) {
+            best = i;
+        }
+    }
+    let outside: Vec<usize> = groups.iter().enumerate().filter(|&(i, _)| i != best).flat_map(|(_, g)| g.iter().copied()).collect();
+    if outside.is_empty() {
+        return Ok((split(&devices.with_observed(resource.clone()))?, Vec::new()));
+    }
+    let mut reachable = resource.clone();
+    for &d in &outside {
+        reachable.devices[d].observed.alive = false;
+    }
+    let mut part = split(&devices.with_observed(reachable))?;
+    let unreachable: Vec<String> = outside.iter().map(|&d| graph.devices[d].id.clone()).collect();
+    let used: Vec<&str> = groups[best].iter().map(|&d| graph.devices[d].id.as_str()).collect();
+    part.resource_yaml = resource.to_yaml();
+    part.plan.input.devices_sha256 = resource.sha256();
+    part.plan.decisions.push(Decision {
+        interface: None,
+        rule: "REQ-HEAL-1".to_string(),
+        source: alloc::vec!["device".to_string()],
+        evidence: alloc::vec![("used_group".to_string(), used.join(",")), ("unused_devices".to_string(), unreachable.join(","))],
+        alternatives: Vec::new(),
+        text: alloc::format!(
+            "the alive devices cannot all reach each other; the plan uses the group with the largest total speed ({}) and leaves out {}",
+            used.join(", "),
+            unreachable.join(", ")
+        ),
+    });
+    Ok((part, unreachable))
+}
+
+/// Splits over `devices` with `split` (an ordinary split: [`crate::commands::partition`],
+/// [`crate::plan::partition_graph`] with the caller's arguments) and prepares for the loss of any one device.
+///
+/// For every alive device, the split is made again for the same device map with that device observed as not
+/// alive ([`partition_observed`]). When that fails, when the recovery is `rollback` and no device of the fallback
+/// plan holds a save of the lost device's part, or when the saves do not fit in memory, the device is a single
+/// point of failure: `E_NO_FALLBACK`, or an entry of [`Prepared::single_points`] with
+/// [`HealSettings::allow_no_fallback`].
+///
+/// `mode` is the plan's mode (`exact` or `realtime`), for the default way of restoring state; `memory_share` is the
+/// matcher's ([`crate::matching::Settings::memory_share`]).
+pub fn prepare_with(
+    devices: &DeviceMapInput,
+    mode: &str,
+    memory_share: (u64, u64),
+    heal: &HealSettings,
+    split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
+) -> Result<Prepared, SplitError> {
+    let base = devices.resource()?;
+    let (mut partitioned, _) = partition_observed(devices, &base, split)?;
+    let recovery = heal.recovery_in(mode);
+    let saves = recovery != Recovery::None;
+    let rollback = recovery == Recovery::Rollback;
+    let checkpoint_on = if saves { checkpoint_devices(&partitioned, &base, heal.replicas, memory_share, rollback)? } else { alloc::vec![Vec::new(); partitioned.plan.parts.len()] };
+    let mut fallbacks = Vec::new();
+    let mut single_points = Vec::new();
+    for lost in base.devices.iter().filter(|d| d.observed.alive) {
+        let mut without = base.clone();
+        without.set_alive(&lost.id, false)?;
+        let made = (|| -> Result<Fallback, SplitError> {
+            if !without.devices.iter().any(|d| d.observed.alive) {
+                return Err(SplitError::no_fallback(lost.id.clone(), "no other device remains"));
+            }
+            let (part, unreachable) = partition_observed(devices, &without, split)?;
+            if rollback {
+                let used: Vec<&str> = part.plan.parts.iter().map(|p| p.device.as_str()).collect();
+                for (p, pp) in partitioned.plan.parts.iter().enumerate() {
+                    if pp.device == lost.id && !checkpoint_on[p].iter().any(|c| used.contains(&c.as_str())) {
+                        return Err(SplitError::no_fallback(lost.id.clone(), alloc::format!("no device of the plan without it holds a save of part {p}")));
+                    }
+                }
+            }
+            let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal.replicas, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
+            Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
+        })();
+        match made {
+            Ok(f) => fallbacks.push(f),
+            Err(e) if heal.allow_no_fallback => single_points.push(SinglePoint { device: lost.id.clone(), code: e.code.as_str().to_string(), reason: e.message.clone() }),
+            Err(e) if e.code == ErrorCode::NoFallback => return Err(e),
+            Err(e) => return Err(SplitError::no_fallback(lost.id.clone(), alloc::format!("{}: {}", e.code.as_str(), e.message))),
+        }
+    }
+    partitioned.plan.fallbacks = fallbacks.iter().map(|f| (f.failed_device.clone(), f.path.clone())).collect();
+    for s in &single_points {
+        partitioned.plan.decisions.push(Decision {
+            interface: None,
+            rule: "REQ-HEAL-1".to_string(),
+            source: alloc::vec!["device".to_string()],
+            evidence: alloc::vec![("single_point_of_failure".to_string(), s.device.clone()), ("code".to_string(), s.code.clone())],
+            alternatives: Vec::new(),
+            text: alloc::format!("device {} is a single point of failure: there is no plan without it ({})", s.device, s.reason),
+        });
+    }
+    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended: Vec::new() })
+}
+
+/// `dyne partition` with fallback plans: [`crate::commands::partition`] for `input`, prepared for the loss of any
+/// one device ([`prepare_with`]).
+pub fn partition_with_fallbacks(
+    input: &crate::commands::Input,
+    devices: &DeviceMapInput,
+    settings: &crate::commands::PartitionSettings,
+    heal: &HealSettings,
+) -> Result<Prepared, SplitError> {
+    prepare_with(devices, &settings.mode, settings.matcher.memory_share, heal, &|d| crate::commands::partition(input, d, settings))
+}
+
+impl Prepared {
+    /// The files of the fallback plans, `(relative path, content)`: each plan at its [`Fallback::path`], the
+    /// `resource.yaml` it was made for beside it (`….resource.yaml` in place of `….json`), and its parts'
+    /// descriptions under the directory of the same name (`fallback/without-<device>/`), to which the paths inside
+    /// a fallback plan are relative.
+    pub fn fallback_files(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for f in &self.fallbacks {
+            let stem = f.path.strip_suffix(".json").unwrap_or(&f.path);
+            out.push((f.path.clone(), f.partitioned.plan.to_json()));
+            out.push((alloc::format!("{stem}.resource.yaml"), f.partitioned.resource_yaml.clone()));
+            for (name, text) in &f.partitioned.artifacts {
+                out.push((alloc::format!("{stem}/{name}"), text.clone()));
+            }
+        }
+        out
+    }
+
+    /// Writes the output directory of `dyne partition` with the fallback plans in it, all of it or nothing.
+    pub fn write(&self, dir: &std::path::Path, input: &crate::commands::Input, devices: &DeviceMapInput) -> Result<(), SplitError> {
+        // a graph given directly has no descriptions of parts, in the plan or in its fallback plans
+        let more = self.fallback_files();
+        crate::commands::write_output_with(dir, input, devices, &self.partitioned, &more)
     }
 }
 
