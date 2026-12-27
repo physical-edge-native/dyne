@@ -52,6 +52,12 @@ pub struct StepRecord {
     pub state_sha256: String,
     /// The same per part of the plan that ran the step.
     pub part_sha256: Vec<String>,
+    /// The largest first value of a unit after the step.
+    pub largest: f64,
+}
+
+fn largest(state: &[f64], width: usize) -> f64 {
+    state.iter().step_by(width.max(1)).copied().fold(f64::NEG_INFINITY, f64::max)
 }
 
 fn hash_units(state: &[f64], width: usize, units: impl Iterator<Item = usize>) -> String {
@@ -92,6 +98,7 @@ impl StepRecord {
             messages,
             state_sha256: hash_units(after, width, 0..after.len() / width.max(1)),
             part_sha256: part_hashes(after, width, &table.part, table.parts),
+            largest: largest(after, width),
         }
     }
 }
@@ -188,6 +195,7 @@ impl Record {
                 s += &std::format!("message {} {} {} {}\n", m.from, m.to, list(&m.units), m.values.iter().map(hex).collect::<Vec<_>>().join(" "));
             }
             s += &std::format!("state {}\n", st.state_sha256);
+            s += &std::format!("largest {}\n", hex(&st.largest));
             for (p, h) in st.part_sha256.iter().enumerate() {
                 s += &std::format!("part {p} {h}\n");
             }
@@ -241,7 +249,7 @@ impl Record {
                 }
                 "step" => {
                     let (step, at) = value.split_once(' ').ok_or_else(|| bad(n, "`step <number> <time>`"))?;
-                    r.steps.push(StepRecord { step: num(step)?, at_ns: num(at)?, inputs: Vec::new(), frozen: Vec::new(), messages: Vec::new(), state_sha256: String::new(), part_sha256: Vec::new() });
+                    r.steps.push(StepRecord { step: num(step)?, at_ns: num(at)?, inputs: Vec::new(), frozen: Vec::new(), messages: Vec::new(), state_sha256: String::new(), part_sha256: Vec::new(), largest: f64::NEG_INFINITY });
                 }
                 _ => {
                     let Some(st) = r.steps.last_mut() else { return Err(bad(n, "a line of a step before any `step` line")) };
@@ -258,6 +266,7 @@ impl Record {
                             st.messages.push(Message { from: num(from)? as usize, to: num(to)? as usize, units: ids(units)?, values: floats(f.next().unwrap_or(""))? });
                         }
                         "state" => st.state_sha256 = value.to_string(),
+                        "largest" => st.largest = *floats(value)?.first().ok_or_else(|| bad(n, "a value was expected"))?,
                         "part" => {
                             let (_, h) = value.split_once(' ').ok_or_else(|| bad(n, "`part <number> <hash>`"))?;
                             st.part_sha256.push(h.to_string());
@@ -316,6 +325,7 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
         out.steps.push(StepRecord {
             state_sha256: hash_units(&after, w, 0..n),
             part_sha256: part_hashes(&after, w, part, parts),
+            largest: largest(&after, w),
             ..st.clone()
         });
         state = after;

@@ -10,6 +10,9 @@ description = "Dyne's common form of splitting: a problem graph, the devices at 
 # the executor with one thread per device (src/threads.rs); off for microcontrollers
 default = ["std"]
 std = ["dep:mlp-core", "dep:dyne-core", "dep:wasmi"]
+# running the parts of a model that have no implementation of Dyne's own with ONNX Runtime (src/fallback_ort.rs).
+# Off by default. It links nothing: the runner calls a Python that has the onnx and onnxruntime packages.
+onnxruntime = ["std"]
 
 [dependencies]
 # the wave model's initial bump (src/board.rs WaveGrid), in pure Rust so every target computes the same bits

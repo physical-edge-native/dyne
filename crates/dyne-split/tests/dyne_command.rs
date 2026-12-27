@@ -201,7 +201,8 @@ fn failures_are_structured_and_leave_nothing() {
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
     // modes that are not implemented
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    // the conversion is made for the exact mode only
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
@@ -375,6 +376,8 @@ fn the_settings_and_flags_of_partition() {
         &["--allow-unverified"],
         &["--allow-suspended"],
         &["--input-shape", "1,3,8,8"],
+        &["--fallback", "auto"],
+        &["--fallback", "forbid"],
     ]
     .iter()
     .enumerate()
@@ -414,6 +417,7 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "deadline_s=0"],
         &["--set", "power_budget_w=-1"],
         &["--set", "sharing=wired=sometimes"],
+        &["--fallback", "maybe"],
         &["--task", "learn"],
         &["--train-guarantee", "deterministic"],
         &["--task", "train", "--train-guarantee", "roughly"],
@@ -425,9 +429,7 @@ fn the_settings_and_flags_of_partition() {
     // read and checked, and not implemented: said so, never ignored
     for (extra, named) in [
         (&["--set", "deadline_s=0.01"][..], "deadline_s"),
-        (&["--set", "power_budget_w=1.5"], "power_budget_w"),
-        (&["--set", "energy_weight=0.5"], "energy_weight"),
-        (&["--set", "sharing=wired=shared,wireless=shared"], "sharing"),
+        // (the settings `sharing`, `power_budget_w` and `energy_weight` are used by the matcher now)
         // training is split for a network; a physics problem has no training step
         (&["--task", "train"], "train"),
         (&["--task", "train", "--train-guarantee", "deterministic"], "train"),
@@ -450,6 +452,13 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     .unwrap();
     let out = dir.join("out");
     ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    // the plan says what each part is generated for, and the bound of the fixed-point run with its assumptions
+    let plan = read(&out.join("plan.json"));
+    for target in ["{\"class\":\"mcu\",\"numeric\":\"q15.16\"}", "{\"class\":\"mcu\",\"numeric\":\"f64\"}", "{\"class\":\"mcu\",\"numeric\":\"q7.24\"}"] {
+        assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
+    }
+    assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
+    assert!(plan.contains("\"magnitude\":\"1/1\"}"), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
@@ -469,6 +478,7 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     // the same problem on boards that all compute in 64-bit floating point is the bit-exact run, with other values
     let floating = dir.join("floating");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&floating)]);
+    assert!(!read(&floating.join("plan.json")).contains("\"fixed_point\""));
     let plain = ok(&["run", s(&floating), "--verify-single"]);
     assert!(plain.trim_end().ends_with("equal to one device bit for bit: yes"), "{plain}");
     assert_ne!(sha(&plain), sha(&report));
@@ -653,5 +663,113 @@ fn the_realtime_mode_goes_to_the_matcher() {
     assert_eq!(ok(&["run", s(&out_slower), "--verify-single"]), report);
     // another kind of input has no realtime run here
     fails(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--task", "train", "-o", s(&none)], "E_MODE_UNSUPPORTED");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn training_steps_run_on_the_split_and_agree_with_one_device() {
+    let dir = scratch("train-run");
+    let plan_of = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        let mut args = vec!["train", MODEL, "--devices", "3", "-o", s(&out)];
+        args.extend_from_slice(extra);
+        (ok(&args), out.clone())
+    };
+    let losses = |json: &str| -> Vec<f64> { json.split("\"losses\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect() };
+    let (text, out) = plan_of("sgd", &["--steps", "3", "--batch", "4", "--verify-single"]);
+    assert!(text.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes\n"), "{text}");
+    let json = read(&out.join("training.json"));
+    assert!(json.starts_with("{\"batch\":4,\"guarantee\":\"bit_exact\",\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
+    // gradient descent on one fixed batch with a small rate: the loss goes down from step to step
+    let l = losses(&json);
+    assert!(l.len() == 3 && l[0] > l[1] && l[1] > l[2] && l[2] > 0.0, "{l:?}");
+    // the output is a plan for training, with what the last step sent both ways, and it verifies
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains("\"task\":\"train\""));
+    assert!(plan.contains("\"training\":\"bit_exact\""));
+    assert!(plan.contains("\"forward_bytes\":") && plan.contains("\"backward_bytes\":"), "{plan}");
+    assert_eq!(text.matches(" bytes of gradient terms backward in the last step").count(), plan.matches("\"backward_bytes\":").count());
+    ok(&["verify", s(&out)]);
+    // the same command line gives the same bytes; without the comparison the same parameters
+    let (again, out_again) = plan_of("again", &["--steps", "3", "--batch", "4", "--verify-single"]);
+    assert_eq!(again.replace("again:", "sgd:"), text);
+    for name in ["plan.json", "training.json", "graph.dcg"] {
+        assert_eq!(read(&out_again.join(name)), read(&out.join(name)), "{name}");
+    }
+    let sha = |json: &str| json.split("\"parameters_sha256\":\"").nth(1).unwrap()[..64].to_string();
+    let (_, plain) = plan_of("plain", &["--steps", "3", "--batch", "4"]);
+    assert_eq!(sha(&read(&plain.join("training.json"))), sha(&json));
+    assert!(read(&plain.join("training.json")).ends_with("\"verified\":null}\n"));
+    // another optimizer, rate, batch or seed is another result; the first loss depends on the batch alone
+    let mut seen = vec![sha(&json)];
+    for extra in [&["--optimizer", "adam"][..], &["--rate", "1/50"], &["--target-seed", "7"]] {
+        let mut args = vec!["--steps", "3", "--batch", "4", "--verify-single"];
+        args.extend_from_slice(extra);
+        let (_, o) = plan_of(&format!("v{}", seen.len()), &args);
+        let j = read(&o.join("training.json"));
+        assert!(j.ends_with("\"verified\":true}\n"), "{extra:?}: {j}");
+        assert!(!seen.contains(&sha(&j)), "{extra:?}");
+        if !extra[0].ends_with("-seed") {
+            assert_eq!(losses(&j)[0].to_bits(), l[0].to_bits(), "{extra:?}");
+        }
+        seen.push(sha(&j));
+    }
+    // the weaker guarantee: the same bits when repeated, and the difference from one device is reported
+    let (det, _) = plan_of("det", &["--train-guarantee", "deterministic", "--verify-single"]);
+    assert!(det.contains("largest difference from one device: loss ") && det.trim_end().ends_with("the same bits when the split run is repeated: yes"), "{det}");
+    // wrong uses
+    let none = dir.join("none");
+    fails(&["train", MODEL, "-o", s(&none)], "E_NO_DEVICE_MAP");
+    for extra in [&["--steps", "0"][..], &["--rate", "0"], &["--rate", "fast"], &["--optimizer", "newton"], &["--batch", "0"]] {
+        let mut args = vec!["train", MODEL, "--devices", "3", "-o", s(&none)];
+        args.extend_from_slice(extra);
+        fails(&args, "E_BAD_INPUT");
+    }
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    fails(&["train", s(&heat), "--devices", "3", "-o", s(&none)], "E_MODE_UNSUPPORTED");
+    assert!(!none.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
+    let dir = scratch("replace-solver");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [8, 8]\nspacing = 0.05\ndt = 0.001\nsteps = 60\n\n[coefficients]\nalpha = 0.5\n").unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&heat), "--devices", "4", "-o", s(&out)]);
+    let before = ok(&["run", s(&out), "--verify-single"]);
+    // a network of one layer that gives the flux of a face from the two values beside it: F = 0.2 (a - b), in
+    // mlp-core's file format with 64-bit weights
+    let mut nn: Vec<u8> = b"DYNM".to_vec();
+    nn.extend(1u16.to_le_bytes());
+    nn.extend(0u16.to_le_bytes());
+    for v in [2u32, 1, 3, 0, 1, 2, 1, 0] {
+        nn.extend(v.to_le_bytes());
+    }
+    for w in [0.2f64, -0.2, 0.0] {
+        nn.extend(w.to_le_bytes());
+    }
+    let solver = dir.join("nn.dynm");
+    std::fs::write(&solver, &nn).unwrap();
+    let text = ok(&["replace", s(&out), "--part", "2", "--solver", s(&solver)]);
+    assert!(text.contains("stability verified"), "{text}");
+    let plan = read(&out.join("plan.json"));
+    assert_eq!(plan.matches("\"solver\":\"neural\"").count(), 1, "{plan}");
+    ok(&["verify", s(&out)]);
+    // the run of the mixed plan: the same mix on one device bit for bit, and its statistics as a file
+    let stats = dir.join("stats.json");
+    let after = ok(&["run", s(&out), "--verify-single", "--stats", s(&stats)]);
+    assert_ne!(after, before);
+    let json = read(&stats);
+    assert!(json.starts_with("{\"equal_to_single\":true,\"interfaces\":[{\"bytes_per_exchange\":") && json.contains("\"steps\":60,"), "{json}");
+    assert_eq!(json.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').count(), 64);
+    // wrong uses
+    let artifact = out.join("parts").join("part-0000.json");
+    fails(&["replace", s(&out), "--part", "2", "--solver", s(&solver), "--artifact", s(&artifact)], "E_BAD_INPUT");
+    fails(&["replace", s(&out), "--part", "2"], "E_BAD_INPUT");
+    fails(&["replace", s(&out), "--part", "9", "--solver", s(&solver)], "E_BAD_INPUT");
+    fails(&["replace", s(&out), "--part", "0", "--artifact", s(&artifact), "--allow-unverified"], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }

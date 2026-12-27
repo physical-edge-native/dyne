@@ -177,6 +177,46 @@ impl Tensor {
         Ok(Tensor { name: String::new(), dtype, dims, data })
     }
 
+    /// The tensor in ONNX's serialised form (a `TensorProto` with raw little-endian values), which
+    /// [`Tensor::from_bytes`] reads back to the same tensor.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut out = Vec::new();
+        for &d in &self.dims {
+            out.push(1 << 3);
+            varint(d as u64, &mut out);
+        }
+        out.push(2 << 3);
+        out.push(match self.dtype {
+            Dtype::F32 => 1,
+            Dtype::F64 => 11,
+            Dtype::I64 => 7,
+        });
+        if !self.name.is_empty() {
+            out.push(8 << 3 | 2);
+            varint(self.name.len() as u64, &mut out);
+            out.extend_from_slice(self.name.as_bytes());
+        }
+        let mut raw = Vec::with_capacity(self.data.len() * 8);
+        for &v in &self.data {
+            match self.dtype {
+                Dtype::F32 => raw.extend_from_slice(&(v as f32).to_le_bytes()),
+                Dtype::F64 => raw.extend_from_slice(&v.to_le_bytes()),
+                Dtype::I64 => raw.extend_from_slice(&(v as i64).to_le_bytes()),
+            }
+        }
+        out.push(9 << 3 | 2);
+        varint(raw.len() as u64, &mut out);
+        out.extend_from_slice(&raw);
+        out
+    }
+
     /// Reads a tensor in ONNX's serialised form (a `TensorProto`, as in the `input_0.pb` and `output_0.pb` files of
     /// the ONNX project's test data).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Tensor> {
@@ -339,6 +379,8 @@ pub(crate) struct Node {
     pub(crate) inputs: Vec<String>,
     pub(crate) outputs: Vec<String>,
     pub(crate) attrs: BTreeMap<String, Attr>,
+    /// The operator's domain as the file writes it (empty or `ai.onnx`: the default one).
+    pub(crate) domain: String,
 }
 
 impl Node {
@@ -409,13 +451,14 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
 
 fn node(bytes: &[u8]) -> SplitResult<Node> {
     let mut p = Pb::new(bytes);
-    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new() };
+    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new() };
     while let Some((field, val)) = p.next()? {
         match (field, val) {
             (1, Val::Bytes(b)) => n.inputs.push(text(b)),
             (2, Val::Bytes(b)) => n.outputs.push(text(b)),
             (3, Val::Bytes(b)) => n.name = text(b),
             (4, Val::Bytes(b)) => n.op = text(b),
+            (7, Val::Bytes(b)) => n.domain = text(b),
             (5, Val::Bytes(b)) => {
                 let (name, attr) = attribute(b)?;
                 n.attrs.insert(name, attr);
@@ -479,6 +522,9 @@ pub struct Model {
     pub outputs: Vec<String>,
     /// The version of the default operator set the file declares (1 if none).
     pub(crate) opset: i64,
+    /// What the file declares about its values (inputs, outputs and `value_info`): element type and shape, by
+    /// name.
+    pub(crate) declared: BTreeMap<String, onnx_ops::ValueInfo>,
 }
 
 impl Model {
@@ -526,7 +572,12 @@ impl Model {
         let mut p = Pb::new(graph);
         let (mut nodes, mut constants) = (Vec::new(), BTreeMap::new());
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let mut declared = BTreeMap::new();
         while let Some((field, val)) = p.next()? {
+            if let (11..=13, Val::Bytes(b)) = (field, &val) {
+                let info = onnx_ops::value_info(b)?;
+                declared.insert(info.name.clone(), info);
+            }
             match (field, val) {
                 (1, Val::Bytes(b)) => nodes.push(node(b)?),
                 (5, Val::Bytes(b)) => {
@@ -539,7 +590,7 @@ impl Model {
             }
         }
         inputs.retain(|name| !constants.contains_key(name));
-        Ok(Model { nodes, constants, inputs, outputs, opset })
+        Ok(Model { nodes, constants, inputs, outputs, opset, declared })
     }
 
     /// [`Model::from_bytes`] of a file.

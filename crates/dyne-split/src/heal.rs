@@ -261,6 +261,8 @@ pub struct Switch {
     pub changed: bool,
     /// The number of units whose state moved from one device to another before `step` was computed.
     pub moved_units: u64,
+    /// The devices that run the plan from `step` on: each of them switched at this step.
+    pub devices: Vec<String>,
 }
 
 /// One rewriting of `resource.yaml`.
@@ -353,8 +355,13 @@ pub fn fallback_path(device: &str) -> String {
 /// The bytes of state of every part: the memory of its units.
 fn state_bytes(part: &Partitioned) -> Vec<u64> {
     let mut out = alloc::vec![0u64; part.plan.parts.len()];
-    for (u, &p) in part.matching.part.iter().enumerate() {
-        out[p] = out[p].saturating_add(part.demand.units[u].memory);
+    // suspended units are on no part and hold no state to save
+    if let Ok(of) = crate::suspend::part_of_units(&part.plan, part.demand.units.len()) {
+        for (u, &p) in of.iter().enumerate() {
+            if p < out.len() {
+                out[p] = out[p].saturating_add(part.demand.units[u].memory);
+            }
+        }
     }
     out
 }
@@ -401,16 +408,28 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, replicas: usi
     Ok(out)
 }
 
+/// What a split needs to leave units out: the whole graph, and the ordinary split of another graph (the graph of
+/// the units that stay) over a device map.
+pub struct Suspend<'a> {
+    pub graph: &'a crate::coupling::CouplingGraph,
+    #[allow(clippy::type_complexity)]
+    pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
+}
+
 /// The plan for `resource` (the observed state of `devices`' map), by the ordinary split `split`.
 ///
 /// If the alive devices fall into two or more groups that cannot reach each other, the plan is made for the group
 /// with the largest total speed (`flops`; for equal totals, the one with the device of the smallest id), and the
 /// alive devices outside it are returned and recorded in the plan's `decisions`. The plan's `resource.yaml` is
 /// `resource` as it is: those devices stay alive in it.
+///
+/// With `suspend`, units that no device of that group can take are left out of the split and listed in the
+/// plan's `suspended` ([`crate::suspend`]); without it, such a unit is the ordinary split's error.
 pub fn partition_observed(
     devices: &DeviceMapInput,
     resource: &Resource,
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
+    suspend: Option<&Suspend>,
 ) -> Result<(Partitioned, Vec<String>), SplitError> {
     let graph = resource.graph();
     let groups = graph.components();
@@ -426,14 +445,37 @@ pub fn partition_observed(
         }
     }
     let outside: Vec<usize> = groups.iter().enumerate().filter(|&(i, _)| i != best).flat_map(|(_, g)| g.iter().copied()).collect();
-    if outside.is_empty() {
-        return Ok((split(&devices.with_observed(resource.clone()))?, Vec::new()));
-    }
     let mut reachable = resource.clone();
     for &d in &outside {
         reachable.devices[d].observed.alive = false;
     }
-    let mut part = split(&devices.with_observed(reachable))?;
+    let left_out = suspend.map(|s| crate::suspend::suspended_units(s.graph, &reachable)).unwrap_or_default();
+    let mut part = match suspend {
+        Some(s) if !left_out.is_empty() => {
+            let (reduced, old) = crate::suspend::without(s.graph, &left_out)?;
+            if reduced.is_empty() {
+                return Err(SplitError::bad_input("devices", "no alive device can take any unit: every unit would be suspended"));
+            }
+            let mut part = (s.split)(&reduced, &devices.with_observed(reachable))?;
+            crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
+            part.demand = crate::matching::Demand::from_graph(s.graph);
+            let units: Vec<String> = left_out.iter().map(|x| x.unit.to_string()).collect();
+            part.plan.decisions.push(Decision {
+                interface: None,
+                rule: "W_DEGRADED".to_string(),
+                source: alloc::vec!["device".to_string()],
+                evidence: alloc::vec![("suspended_units".to_string(), units.join(","))],
+                alternatives: Vec::new(),
+                text: alloc::format!("{} units are suspended: no alive device that can be reached can take them; their neighbours go on with the last values", left_out.len()),
+            });
+            part
+        }
+        _ => split(&devices.with_observed(reachable))?,
+    };
+    if outside.is_empty() {
+        // the split was made for `resource` as it is
+        return Ok((part, Vec::new()));
+    }
     let unreachable: Vec<String> = outside.iter().map(|&d| graph.devices[d].id.clone()).collect();
     let used: Vec<&str> = groups[best].iter().map(|&d| graph.devices[d].id.as_str()).collect();
     part.resource_yaml = resource.to_yaml();
@@ -470,9 +512,12 @@ pub fn prepare_with(
     memory_share: (u64, u64),
     heal: &HealSettings,
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
+    suspend: Option<&Suspend>,
 ) -> Result<Prepared, SplitError> {
+    // units are left out only where the settings allow it (a first split: only on request)
+    let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;
-    let (mut partitioned, _) = partition_observed(devices, &base, split)?;
+    let (mut partitioned, _) = partition_observed(devices, &base, split, suspend)?;
     let recovery = heal.recovery_in(mode);
     let saves = recovery != Recovery::None;
     let rollback = recovery == Recovery::Rollback;
@@ -486,7 +531,16 @@ pub fn prepare_with(
             if !without.devices.iter().any(|d| d.observed.alive) {
                 return Err(SplitError::no_fallback(lost.id.clone(), "no other device remains"));
             }
-            let (part, unreachable) = partition_observed(devices, &without, split)?;
+            let (part, unreachable) = partition_observed(devices, &without, split, suspend)?;
+            // a unit wired to a device stays there: a plan that puts it elsewhere is not a plan for this loss
+            let of = crate::suspend::part_of_units(&part.plan, part.demand.units.len())?;
+            for (u, x) in part.demand.units.iter().enumerate() {
+                if let (Some(pin), Some(p)) = (&x.pin, part.plan.parts.get(of[u])) {
+                    if &p.device != pin {
+                        return Err(SplitError::no_fallback(lost.id.clone(), alloc::format!("unit {u} is pinned to device {pin}")));
+                    }
+                }
+            }
             if rollback {
                 let used: Vec<&str> = part.plan.parts.iter().map(|p| p.device.as_str()).collect();
                 for (p, pp) in partitioned.plan.parts.iter().enumerate() {
@@ -530,7 +584,8 @@ pub fn prepare_with(
             text: alloc::format!("device {} is a single point of failure: there is no plan without it ({})", s.device, s.reason),
         });
     }
-    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended: Vec::new() })
+    let suspended = partitioned.plan.suspended.iter().map(|(unit, reason, text)| Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
+    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended })
 }
 
 /// `dyne partition` with fallback plans: [`crate::commands::partition`] for `input`, prepared for the loss of any
@@ -541,7 +596,14 @@ pub fn partition_with_fallbacks(
     settings: &crate::commands::PartitionSettings,
     heal: &HealSettings,
 ) -> Result<Prepared, SplitError> {
-    prepare_with(devices, &settings.mode, settings.matcher.memory_share, heal, &|d| crate::commands::partition(input, d, settings))
+    // a graph given directly can leave units out (`--allow-suspended`, or the setting)
+    let heal = HealSettings { allow_suspended: heal.allow_suspended || settings.allow_suspended, ..heal.clone() };
+    let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&crate::commands::Input::Graph { graph: g.clone() }, d, settings);
+    let suspend = match input {
+        crate::commands::Input::Graph { graph } => Some(Suspend { graph, split: &split_graph }),
+        _ => None,
+    };
+    prepare_with(devices, &settings.mode, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
 }
 
 impl Prepared {
