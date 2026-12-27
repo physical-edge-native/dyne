@@ -253,6 +253,9 @@ pub enum WarningCode {
     /// No split keeps every device's compute within the balance margin of its share by speed; the split with
     /// the smallest largest deviation was taken.
     Imbalance,
+    /// A part of the model has no implementation of Dyne's own and is run by ONNX Runtime: the split is equal to
+    /// one device within a tolerance, not bit for bit.
+    Fallback,
 }
 
 impl WarningCode {
@@ -263,6 +266,7 @@ impl WarningCode {
             WarningCode::Degraded => "W_DEGRADED",
             WarningCode::LatencyMargin => "W_LATENCY_MARGIN",
             WarningCode::Imbalance => "W_IMBALANCE",
+            WarningCode::Fallback => "W_FALLBACK",
         }
     }
 }

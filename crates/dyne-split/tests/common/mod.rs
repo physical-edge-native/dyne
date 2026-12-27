@@ -123,6 +123,23 @@ pub fn node(op: &str, inputs: &[&str], output: &str, attrs: &[Vec<u8>]) -> Vec<u
     n
 }
 
+/// A node with several outputs, named `<op>_<first output>`.
+pub fn node_with_outputs(op: &str, inputs: &[&str], outputs: &[&str], attrs: &[Vec<u8>]) -> Vec<u8> {
+    let mut n = Vec::new();
+    for i in inputs {
+        n.extend(bytes_field(1, i.as_bytes()));
+    }
+    for o in outputs {
+        n.extend(bytes_field(2, o.as_bytes()));
+    }
+    n.extend(bytes_field(3, format!("{op}_{}", outputs[0]).as_bytes()));
+    n.extend(bytes_field(4, op.as_bytes()));
+    for a in attrs {
+        n.extend(bytes_field(5, a));
+    }
+    n
+}
+
 /// A declared input: its name, whether it holds whole numbers, and its shape (`None`: an open dimension).
 pub struct Input<'a> {
     pub name: &'a str,

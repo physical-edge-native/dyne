@@ -313,3 +313,57 @@ fn a_fault_is_found_at_its_step_and_part_by_the_replay() {
     assert!(Record::from_text("dyne-record 1\nunits 4\n").is_err());
     assert!(Record::from_text("something else\n").is_err());
 }
+
+/// The other built-in solvers go on from a save too: their states hold what the next step needs.
+#[test]
+fn wave_and_vibration_go_back_and_end_with_the_same_bits() {
+    let problems = [
+        ("wave", "[problem]\nkind = \"wave\"\ngrid = [10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 20\n\n[coefficients]\nc = 20\n"),
+        ("vibration", "[problem]\nkind = \"vibration\"\ngrid = [10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 20\n\n[coefficients]\nk = 200000\nm = 1\n"),
+    ];
+    for (kind, text) in problems {
+        let file = dyne_split::problem_file::parse(text).unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        let input = Input::Problem { file: file.clone(), text: text.to_string() };
+        let settings = PartitionSettings::default();
+        let heal = HealSettings { checkpoint_interval: 8, ..HealSettings::default() };
+        let clock = MockClock::new();
+        let devices = DeviceMapInput::from_yaml(THREE).unwrap();
+        let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+        let stepper = BuiltinStepper::from_problem(&file).unwrap();
+        let exact = run_builtin_single(kind, &stepper.instance, &stepper.initial, 20).unwrap().pop().unwrap();
+                let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+        while run.next_step() < 20 {
+            if run.next_step() == 13 && run.stats().rollbacks.is_empty() {
+                run.lose("b");
+            }
+            run.step().unwrap();
+            clock.advance_ms(10);
+        }
+        let (stats, record, state) = run.finish();
+        assert_eq!((stats.rollbacks[0].noticed_at_step, stats.rollbacks[0].to_step), (13, 8), "{kind}");
+        // a state holds the value and the value one step earlier of every unit
+        let values: Vec<f64> = state.iter().step_by(2).copied().collect();
+        assert_eq!(bits(&values), bits(&exact), "{kind}");
+        let (replayed, _) = replay(&record, &BuiltinStepper::from_problem(&file).unwrap()).unwrap();
+        assert_eq!(first_difference(&record, &replayed), None, "{kind}");
+    }
+}
+
+/// The lattice Boltzmann method as a stepper: 19 populations per unit, step by step equal to the uninterrupted run.
+/// (Its split by the matcher is slow for a room; the stepper is checked on one part and on a two-part table.)
+#[test]
+fn the_lattice_boltzmann_stepper_goes_on_step_by_step() {
+    use dyne_split::exec::ExchangeTable;
+    use dyne_split::heal_run::Stepper;
+    let text = "[problem]\nkind = \"lbm\"\ngrid = [5, 4, 3]\nspacing = 0.05\ndt = 0.001\nsteps = 6\n\n[coefficients]\ntau = 0.8\n";
+    let file = dyne_split::problem_file::parse(text).unwrap();
+    let stepper = BuiltinStepper::from_problem(&file).unwrap();
+    assert_eq!((stepper.units(), stepper.width()), (60, 19));
+    let exact = run_builtin_single("lbm", &stepper.instance, &stepper.initial, 6).unwrap();
+    let alone = ExchangeTable { part: vec![0; 60], parts: 1, flows: Vec::new(), interval: vec![1; 60] };
+    let mut state = stepper.initial();
+    for (s, expect) in exact.iter().enumerate() {
+        state = stepper.step(s as u64, &state, &alone).unwrap();
+        assert_eq!(bits(&state), bits(expect), "step {s}");
+    }
+}

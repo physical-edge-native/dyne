@@ -177,6 +177,46 @@ impl Tensor {
         Ok(Tensor { name: String::new(), dtype, dims, data })
     }
 
+    /// The tensor in ONNX's serialised form (a `TensorProto` with raw little-endian values), which
+    /// [`Tensor::from_bytes`] reads back to the same tensor.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut out = Vec::new();
+        for &d in &self.dims {
+            out.push(1 << 3);
+            varint(d as u64, &mut out);
+        }
+        out.push(2 << 3);
+        out.push(match self.dtype {
+            Dtype::F32 => 1,
+            Dtype::F64 => 11,
+            Dtype::I64 => 7,
+        });
+        if !self.name.is_empty() {
+            out.push(8 << 3 | 2);
+            varint(self.name.len() as u64, &mut out);
+            out.extend_from_slice(self.name.as_bytes());
+        }
+        let mut raw = Vec::with_capacity(self.data.len() * 8);
+        for &v in &self.data {
+            match self.dtype {
+                Dtype::F32 => raw.extend_from_slice(&(v as f32).to_le_bytes()),
+                Dtype::F64 => raw.extend_from_slice(&v.to_le_bytes()),
+                Dtype::I64 => raw.extend_from_slice(&(v as i64).to_le_bytes()),
+            }
+        }
+        out.push(9 << 3 | 2);
+        varint(raw.len() as u64, &mut out);
+        out.extend_from_slice(&raw);
+        out
+    }
+
     /// Reads a tensor in ONNX's serialised form (a `TensorProto`, as in the `input_0.pb` and `output_0.pb` files of
     /// the ONNX project's test data).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Tensor> {
@@ -339,6 +379,8 @@ pub(crate) struct Node {
     pub(crate) inputs: Vec<String>,
     pub(crate) outputs: Vec<String>,
     pub(crate) attrs: BTreeMap<String, Attr>,
+    /// The operator's domain as the file writes it (empty or `ai.onnx`: the default one).
+    pub(crate) domain: String,
 }
 
 impl Node {
@@ -409,13 +451,14 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
 
 fn node(bytes: &[u8]) -> SplitResult<Node> {
     let mut p = Pb::new(bytes);
-    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new() };
+    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new() };
     while let Some((field, val)) = p.next()? {
         match (field, val) {
             (1, Val::Bytes(b)) => n.inputs.push(text(b)),
             (2, Val::Bytes(b)) => n.outputs.push(text(b)),
             (3, Val::Bytes(b)) => n.name = text(b),
             (4, Val::Bytes(b)) => n.op = text(b),
+            (7, Val::Bytes(b)) => n.domain = text(b),
             (5, Val::Bytes(b)) => {
                 let (name, attr) = attribute(b)?;
                 n.attrs.insert(name, attr);
@@ -437,6 +480,37 @@ fn value_name(bytes: &[u8]) -> SplitResult<String> {
     Ok(name)
 }
 
+/// The `location` of every initializer of the model at `bytes` that keeps its values in a separate file, each
+/// once, in the order of the file.
+pub(crate) fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut p = Pb::new(bytes);
+    while let Some((field, val)) = p.next()? {
+        let (7, Val::Bytes(graph)) = (field, val) else { continue };
+        let mut g = Pb::new(graph);
+        while let Some((field, val)) = g.next()? {
+            let (5, Val::Bytes(tensor)) = (field, val) else { continue };
+            let mut t = Pb::new(tensor);
+            while let Some((field, val)) = t.next()? {
+                let (13, Val::Bytes(entry)) = (field, val) else { continue };
+                let (mut key, mut value) = (String::new(), String::new());
+                let mut e = Pb::new(entry);
+                while let Some((field, val)) = e.next()? {
+                    match (field, val) {
+                        (1, Val::Bytes(b)) => key = text(b),
+                        (2, Val::Bytes(b)) => value = text(b),
+                        _ => {}
+                    }
+                }
+                if key == "location" && !out.contains(&value) {
+                    out.push(value);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// An ONNX model made of supported operators, ready to run.
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -448,6 +522,9 @@ pub struct Model {
     pub outputs: Vec<String>,
     /// The version of the default operator set the file declares (1 if none).
     pub(crate) opset: i64,
+    /// What the file declares about its values (inputs, outputs and `value_info`): element type and shape, by
+    /// name.
+    pub(crate) declared: BTreeMap<String, onnx_ops::ValueInfo>,
 }
 
 impl Model {
@@ -495,7 +572,12 @@ impl Model {
         let mut p = Pb::new(graph);
         let (mut nodes, mut constants) = (Vec::new(), BTreeMap::new());
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let mut declared = BTreeMap::new();
         while let Some((field, val)) = p.next()? {
+            if let (11..=13, Val::Bytes(b)) = (field, &val) {
+                let info = onnx_ops::value_info(b)?;
+                declared.insert(info.name.clone(), info);
+            }
             match (field, val) {
                 (1, Val::Bytes(b)) => nodes.push(node(b)?),
                 (5, Val::Bytes(b)) => {
@@ -508,7 +590,7 @@ impl Model {
             }
         }
         inputs.retain(|name| !constants.contains_key(name));
-        Ok(Model { nodes, constants, inputs, outputs, opset })
+        Ok(Model { nodes, constants, inputs, outputs, opset, declared })
     }
 
     /// [`Model::from_bytes`] of a file.
@@ -546,16 +628,20 @@ impl Model {
             // in `crate::oprun`
             // (a MatMul of more than two dimensions is among the latter)
             let stacked = n.op == "MatMul" && args.iter().flatten().any(|t| t.dims.len() > 2);
-            let mut out = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { eval(n, &args)? } else { crate::opgraph::eval_single(n, &args, self.opset)? };
-            if out.dtype == Dtype::F32 {
-                for v in &mut out.data {
-                    *v = f64::from(*v as f32);
-                }
-            }
             let name = n.outputs.first().filter(|s| !s.is_empty());
             let name = name.ok_or_else(|| bad(&n.at(), "the node has no output"))?;
-            out.name = name.clone();
-            values.insert(name.as_str(), out);
+            let outs = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { vec![eval(n, &args)?] } else { crate::opgraph::eval_single(n, &args, self.opset)? };
+            // one tensor per named output, in the node's order
+            let names = core::iter::once(name).chain(n.outputs[1..].iter().filter(|s| !s.is_empty()));
+            for (name, mut out) in names.zip(outs) {
+                if out.dtype == Dtype::F32 {
+                    for v in &mut out.data {
+                        *v = f64::from(*v as f32);
+                    }
+                }
+                out.name = name.clone();
+                values.insert(name.as_str(), out);
+            }
         }
         let mut result = Vec::with_capacity(self.outputs.len());
         for name in &self.outputs {
