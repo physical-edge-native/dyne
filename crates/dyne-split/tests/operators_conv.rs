@@ -1,0 +1,315 @@
+//! Convolution, pooling and the operators that move elements: one device and split, inference and a training
+//! step (issue #561).
+//!
+//! The models are built in the tests. Each check is one of: a value computed by hand in the test with the sums in
+//! the stated order; the split run against the run on one device, bit for bit; a gradient against the slope of
+//! the loss.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+mod common;
+
+use common::*;
+use dyne_split::error::ErrorCode;
+use dyne_split::onnx_run::{Dtype, Tensor};
+use dyne_split::opgraph::{Format, Kind, Op, OpGraph};
+use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
+
+#[test]
+fn a_convolution_adds_in_the_order_channel_row_column() {
+    // 1 sample, 2 channels of 4 x 5, 3 output channels, kernel 3 x 2, stride (1, 2), padding (1, 0, 1, 1), dilation (1, 2)
+    let (c_in, h, w, m, kh, kw) = (2usize, 4usize, 5usize, 3usize, 3usize, 2usize);
+    let weights = numbers(1, m * c_in * kh * kw);
+    let bias = numbers(2, m);
+    let x = input(&[1, c_in, h, w], 3, true);
+    let attrs = [ints_attr("strides", &[1, 2]), ints_attr("pads", &[1, 0, 1, 1]), ints_attr("dilations", &[1, 2]), ints_attr("kernel_shape", &[3, 2])];
+    let bytes = model(&[node("Conv", &["x", "w", "b"], "y", &attrs)], &[tensor("w", &[m, c_in, kh, kw], &weights, true), tensor("b", &[m], &bias, true)], &[1, c_in, h, w], true);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let y = &infer(&g, &[x.clone()]).unwrap()[0];
+    // rows: 4 + 1 + 1 - 3 + 1 = 4; columns: (5 + 0 + 1 - ((2 - 1) * 2 + 1)) / 2 + 1 = 2
+    assert_eq!(y.dims, [1, m, 4, 2]);
+    for o in 0..m {
+        for oy in 0..4 {
+            for ox in 0..2 {
+                let mut sum = 0.0f64;
+                for c in 0..c_in {
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let (iy, ix) = ((oy + ky) as i64 - 1, (ox * 2 + kx * 2) as i64);
+                            if iy < 0 || iy >= h as i64 || ix >= w as i64 {
+                                continue;
+                            }
+                            sum += weights[((o * c_in + c) * kh + ky) * kw + kx] * x.data[(c * h + iy as usize) * w + ix as usize];
+                        }
+                    }
+                }
+                sum += bias[o];
+                assert_eq!(y.data[(o * 4 + oy) * 2 + ox].to_bits(), sum.to_bits(), "output ({o}, {oy}, {ox})");
+            }
+        }
+    }
+    // every output element is a point; the inputs are points too
+    assert_eq!(g.points(), c_in * h * w + m * 4 * 2);
+    let t = input(&[1, m, 4, 2], 4, true);
+    check_split(&g, &[x.clone()], &[t.clone()]);
+    check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
+}
+
+#[test]
+fn a_convolution_in_groups_and_the_automatic_padding() {
+    // 4 channels in 2 groups, 6 output channels, kernel 3, stride 2, padding chosen so that 7 elements give 4
+    for pad in ["SAME_UPPER", "SAME_LOWER"] {
+        let weights = numbers(5, 6 * 2 * 3);
+        let bytes = model(&[node("Conv", &["x", "w"], "y", &[int_attr("group", 2), ints_attr("strides", &[2]), str_attr("auto_pad", pad)])], &[tensor("w", &[6, 2, 3], &weights, true)], &[2, 4, 7], true);
+        let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+        let x = input(&[2, 4, 7], 6, true);
+        let y = &infer(&g, &[x.clone()]).unwrap()[0];
+        assert_eq!(y.dims, [2, 6, 4]);
+        // by hand: output channel o reads the 2 channels of its group; total padding 2, one on each side
+        for n in 0..2 {
+            for o in 0..6 {
+                for p in 0..4usize {
+                    let mut sum = 0.0f64;
+                    for c in 0..2 {
+                        for k in 0..3 {
+                            let at = (p * 2 + k) as i64 - 1;
+                            if (0..7).contains(&at) {
+                                sum += weights[(o * 2 + c) * 3 + k] * x.data[(n * 4 + o / 3 * 2 + c) * 7 + at as usize];
+                            }
+                        }
+                    }
+                    assert_eq!(y.data[(n * 6 + o) * 4 + p].to_bits(), sum.to_bits(), "{pad} ({n}, {o}, {p})");
+                }
+            }
+        }
+        let t = input(&[2, 6, 4], 7, true);
+        check_split(&g, &[x.clone()], &[t.clone()]);
+        check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
+    }
+}
+
+#[test]
+fn pooling_by_hand() {
+    // 1 x 1 x 4 x 4, the numbers 0..16 with one changed so that a window has its largest element twice
+    let mut values: Vec<f64> = (0..16).map(f64::from).collect();
+    values[4] = 5.0; // window (0, 0) reads 0, 1, 5, 5: the first 5 is at row 1, column 0
+    let x = Tensor::new(Dtype::F64, vec![1, 1, 4, 4], values.clone()).unwrap();
+    let pool = |op: &str, attrs: &[Vec<u8>]| OpGraph::from_onnx(&model(&[node(op, &["x"], "y", attrs)], &[], &[1, 1, 4, 4], true), &[]).unwrap();
+    let k2 = [ints_attr("kernel_shape", &[2, 2]), ints_attr("strides", &[2, 2])];
+    let max = pool("MaxPool", &k2);
+    assert_eq!(infer(&max, &[x.clone()]).unwrap()[0].data, [5.0, 7.0, 13.0, 15.0]);
+    let avg = pool("AveragePool", &k2);
+    // sums in window order (row, column), then one division
+    assert_eq!(infer(&avg, &[x.clone()]).unwrap()[0].data, [((0.0 + 1.0) + 5.0 + 5.0) / 4.0, (2.0 + 3.0 + 6.0 + 7.0) / 4.0, (8.0 + 9.0 + 12.0 + 13.0) / 4.0, (10.0 + 11.0 + 14.0 + 15.0) / 4.0]);
+    let global = pool("GlobalAveragePool", &[]);
+    let all = infer(&global, &[x.clone()]).unwrap();
+    assert_eq!(all[0].dims, [1, 1, 1, 1]);
+    assert_eq!(all[0].data[0].to_bits(), (values.iter().fold(0.0, |s, v| s + v) / 16.0f64).to_bits());
+    // padding: a window partly outside divides by the elements inside, or by the kernel's size if asked
+    let padded = [ints_attr("kernel_shape", &[3, 3]), ints_attr("strides", &[3, 3]), ints_attr("pads", &[1, 1, 1, 1])];
+    let inside = infer(&pool("AveragePool", &padded), &[x.clone()]).unwrap();
+    assert_eq!(inside[0].dims, [1, 1, 2, 2]);
+    assert_eq!(inside[0].data[0], (0.0 + 1.0 + 5.0 + 5.0) / 4.0);
+    let mut with_pad = padded.to_vec();
+    with_pad.push(int_attr("count_include_pad", 1));
+    assert_eq!(infer(&pool("AveragePool", &with_pad), &[x.clone()]).unwrap()[0].data[0], (0.0 + 1.0 + 5.0 + 5.0) / 9.0);
+    // rounding the output size up: 4 elements, kernel 3, stride 2 give 2 windows instead of 1
+    let ceil = pool("MaxPool", &[ints_attr("kernel_shape", &[3, 3]), ints_attr("strides", &[2, 2]), int_attr("ceil_mode", 1)]);
+    assert_eq!(infer(&ceil, &[x.clone()]).unwrap()[0].data, [10.0, 11.0, 14.0, 15.0]);
+
+    // the gradient of a largest element goes to the first largest element of the window only
+    let t = Tensor::new(Dtype::F64, vec![1, 1, 2, 2], vec![0.0; 4]).unwrap();
+    for g in [&max, &avg, &global, &ceil] {
+        let target = Tensor::new(Dtype::F64, g.values[g.outputs[0]].dims.clone(), vec![0.0; g.values[g.outputs[0]].len()]).unwrap();
+        check_split_without_parameters(g, &x, &target);
+    }
+    // seen through a weight in front: y = MaxPool(x * s) with s = 1 for every element
+    let scaled = OpGraph::from_onnx(&model(&[node("Mul", &["x", "s"], "xs", &[]), node("MaxPool", &["xs"], "y", &k2)], &[tensor("s", &[1, 1, 4, 4], &[1.0; 16], true)], &[1, 1, 4, 4], true), &[]).unwrap();
+    let step = sgd_step(&scaled, &[x.clone()], &[t], 0.0).unwrap();
+    // loss = mean of y^2: d loss / d s[e] = 2 * y / 4 * x[e] at the chosen elements (4, 7, 13, 15), 0 elsewhere
+    let mut want = vec![0.0; 16];
+    for (y, e) in [(5.0, 4), (7.0, 7), (13.0, 13), (15.0, 15)] {
+        want[e] = 2.0 * y / 4.0 * values[e];
+    }
+    assert_eq!(step.gradients[0].data, want);
+}
+
+/// A model without parameters has nothing to train; its split inference is still checked, and a training step
+/// must run and send nothing backward towards the inputs.
+fn check_split_without_parameters(g: &OpGraph, x: &Tensor, target: &Tensor) {
+    let single = infer(g, &[x.clone()]).unwrap();
+    for assign in assignments(g.points()) {
+        assert!(same_bits(&infer_split(g, &assign, &[x.clone()]).unwrap().outputs, &single));
+        let step = sgd_step_split(g, &assign, &[x.clone()], &[target.clone()], 0.1).unwrap();
+        assert!(step.step.gradients.is_empty());
+        assert!(step.backward_bytes.iter().all(|&b| b == 0));
+    }
+}
+
+/// A small residual network of 64-bit (`wide`) or 32-bit numbers: convolution, normalisation, `Relu`, pooling, a
+/// block with a skip connection, two branches joined by `Concat`, `Transpose` and `Reshape`, a global average,
+/// `Flatten` and a dense layer. Input `[2, 3, 8, 8]`, output `[2, 3]`.
+fn residual_network(wide: bool) -> Vec<u8> {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), wide);
+    let positive = |name: &str, seed: u64| tensor(name, &[4], &numbers_in(seed, 4, 0.5, 1.5), wide);
+    let mut constants = vec![w("w1", &[4, 3, 3, 3], 11), w("w2", &[4, 4, 3, 3], 12), w("b2", &[4], 13), w("w3", &[4, 4, 3, 3], 14), w("w4", &[4, 2, 1, 1], 15), w("w5", &[3, 8], 16), w("b5", &[3], 17)];
+    for k in 1..=3u64 {
+        constants.extend([positive(&format!("s{k}"), 20 + k), w(&format!("o{k}"), &[4], 30 + k), w(&format!("m{k}"), &[4], 40 + k), positive(&format!("v{k}"), 50 + k)]);
+    }
+    constants.push(int_tensor("shape", &[4], &[2, 8, 4, 1]));
+    let pad = ints_attr("pads", &[1, 1, 1, 1]);
+    let k2 = [ints_attr("kernel_shape", &[2, 2]), ints_attr("strides", &[2, 2])];
+    let nodes = [
+        node("Conv", &["x", "w1"], "c1", &[pad.clone()]),
+        node("BatchNormalization", &["c1", "s1", "o1", "m1", "v1"], "n1", &[]),
+        node("Relu", &["n1"], "r1", &[]),
+        node("MaxPool", &["r1"], "p1", &k2),
+        node("Conv", &["p1", "w2", "b2"], "c2", &[pad.clone()]),
+        node("BatchNormalization", &["c2", "s2", "o2", "m2", "v2"], "n2", &[]),
+        node("Relu", &["n2"], "r2", &[]),
+        node("Conv", &["r2", "w3"], "c3", &[pad.clone()]),
+        node("BatchNormalization", &["c3", "s3", "o3", "m3", "v3"], "n3", &[]),
+        node("Add", &["n3", "p1"], "sum", &[]),
+        node("Relu", &["sum"], "r3", &[]),
+        node("AveragePool", &["r3"], "a", &k2),
+        node("Conv", &["r3", "w4"], "c4", &[int_attr("group", 2), ints_attr("strides", &[2, 2])]),
+        node("Concat", &["a", "c4"], "cat", &[int_attr("axis", 1)]),
+        node("Transpose", &["cat"], "tr", &[ints_attr("perm", &[0, 1, 3, 2])]),
+        node("Reshape", &["tr", "shape"], "rs", &[]),
+        node("GlobalAveragePool", &["rs"], "gap", &[]),
+        node("Flatten", &["gap"], "fl", &[]),
+        node("Gemm", &["fl", "w5", "b5"], "y", &[int_attr("transB", 1)]),
+    ];
+    model(&nodes, &constants, &[2, 3, 8, 8], wide)
+}
+
+#[test]
+fn a_residual_network_split_has_the_bits_of_one_device() {
+    for wide in [true, false] {
+        let g = OpGraph::from_onnx(&residual_network(wide), &[]).unwrap();
+        assert_eq!(g.format, if wide { Format::F64 } else { Format::F32 });
+        // the three normalisations are folded into their convolutions; what moves elements makes no node
+        let ops: Vec<&str> = g.nodes.iter().map(|n| n.onnx_op.as_str()).collect();
+        assert_eq!(ops, ["Conv", "Relu", "MaxPool", "Conv", "Relu", "Conv", "Add", "Relu", "AveragePool", "Conv", "GlobalAveragePool", "Gemm"]);
+        // points: the input, and every node's output except Relu and Add
+        assert_eq!(g.points(), 2 * 3 * 64 + 2 * 4 * 64 + 2 * 4 * 16 * 3 + 2 * 4 * 4 * 2 + 16 + 6);
+        // parameters: the weights, with one bias per convolution that had a normalisation; no statistics
+        let names: Vec<&str> = g.params.iter().map(|&v| g.values[v].name.as_str()).collect();
+        assert_eq!(names, ["w1", "w2", "b2", "w3", "w4", "w5", "b5", "c1.folded_bias", "c3.folded_bias"]);
+        let x = input(&[2, 3, 8, 8], 60, wide);
+        let t = input(&[2, 3], 61, wide);
+        let y = check_split(&g, &[x.clone()], &[t.clone()]);
+        assert_eq!(y[0].dims, [2, 3]);
+        if wide {
+            check_gradients(&g, &[x.clone()], &[t.clone()], 1e-6, 1e-6);
+        } else {
+            // every number of a 32-bit model is a 32-bit number
+            let step = sgd_step(&g, &[x.clone()], &[t.clone()], 0.05).unwrap();
+            let narrow = |t: &Tensor| t.dtype == Dtype::F32 && t.data.iter().all(|&v| f64::from(v as f32).to_bits() == v.to_bits());
+            assert!(y.iter().chain(&step.gradients).chain(&step.updated).all(narrow));
+        }
+        // a small step lowers the loss
+        let step = sgd_step(&g, &[x.clone()], &[t.clone()], 1e-3).unwrap();
+        assert!(sgd_step(&step.apply(&g), &[x], &[t], 0.0).unwrap().loss < step.loss);
+    }
+}
+
+#[test]
+fn a_folded_normalisation_computes_what_the_separate_one_computes() {
+    // the same convolution and normalisation twice: once alone (folded), once with the convolution's result also
+    // read by another node (not folded: an element-by-element node)
+    let constants = |wide| {
+        vec![
+            tensor("w", &[2, 3, 3, 3], &numbers(1, 54), wide),
+            tensor("b", &[2], &numbers(2, 2), wide),
+            tensor("s", &[2], &numbers_in(3, 2, 0.5, 1.5), wide),
+            tensor("o", &[2], &numbers(4, 2), wide),
+            tensor("m", &[2], &numbers(5, 2), wide),
+            tensor("v", &[2], &numbers_in(6, 2, 0.5, 1.5), wide),
+        ]
+    };
+    let folded = model(&[node("Conv", &["x", "w", "b"], "c", &[]), node("BatchNormalization", &["c", "s", "o", "m", "v"], "y", &[float_attr("epsilon", 1e-3)])], &constants(true), &[1, 3, 5, 5], true);
+    let apart = model(
+        &[node("Conv", &["x", "w", "b"], "c", &[]), node("BatchNormalization", &["c", "s", "o", "m", "v"], "n", &[float_attr("epsilon", 1e-3)]), node("Sub", &["c", "c"], "zero", &[]), node("Add", &["n", "zero"], "y", &[])],
+        &constants(true),
+        &[1, 3, 5, 5],
+        true,
+    );
+    let (gf, ga) = (OpGraph::from_onnx(&folded, &[]).unwrap(), OpGraph::from_onnx(&apart, &[]).unwrap());
+    assert_eq!(gf.nodes.len(), 1);
+    assert!(ga.nodes.iter().any(|n| matches!(n.op, Op::BatchNorm { .. })));
+    // folded: the parameters are the scaled weights and the new bias; apart: weights, bias, scale and offset
+    assert_eq!(gf.params.len(), 2);
+    assert_eq!(ga.params.len(), 4);
+    let x = input(&[1, 3, 5, 5], 7, true);
+    let (yf, ya) = (infer(&gf, &[x.clone()]).unwrap(), infer(&ga, &[x.clone()]).unwrap());
+    let worst = yf[0].data.iter().zip(&ya[0].data).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-12, "folded and separate differ by {worst}");
+    // the folded weights by hand, in the stated order: a = scale / sqrt(var + epsilon); W * a; (b - mean) * a + offset
+    let c = constants(true);
+    let read = |k: usize| Tensor::from_bytes(&c[k]).unwrap().data;
+    let (w, b, s, o, m, v) = (read(0), read(1), read(2), read(3), read(4), read(5));
+    let eps = f64::from(1e-3f32);
+    let Kind::Const { data: wf, .. } = &gf.values[gf.params[0]].kind else { panic!() };
+    let Kind::Const { data: bf, .. } = &gf.values[gf.params[1]].kind else { panic!() };
+    for ch in 0..2 {
+        let a = s[ch] / (v[ch] + eps).sqrt();
+        assert_eq!(bf[ch].to_bits(), ((b[ch] - m[ch]) * a + o[ch]).to_bits());
+        for e in 0..27 {
+            assert_eq!(wf[ch * 27 + e].to_bits(), (w[ch * 27 + e] * a).to_bits());
+        }
+    }
+    // both train: split equals one device, gradients are slopes
+    let t = input(&[1, 2, 3, 3], 8, true);
+    for g in [&gf, &ga] {
+        check_split(g, &[x.clone()], &[t.clone()]);
+        check_gradients(g, &[x.clone()], &[t.clone()], 1e-6, 1e-7);
+    }
+}
+
+#[test]
+fn what_a_split_convolution_sends() {
+    // 1 channel of 1 x 4, kernel 1 x 2, no padding: 3 outputs; output p reads inputs p and p + 1
+    let bytes = model(&[node("Conv", &["x", "w"], "y", &[])], &[tensor("w", &[1, 1, 1, 2], &[0.5, -0.25], true)], &[1, 1, 1, 4], true);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let x = input(&[1, 1, 1, 4], 1, true);
+    let t = input(&[1, 1, 1, 3], 2, true);
+    // points 0..4 the inputs, 4..7 the outputs; inputs 0, 1 and output 0 on device 0, the rest on device 1
+    let s = sgd_step_split(&g, &[0, 0, 1, 1, 0, 1, 1], &[x.clone()], &[t.clone()], 0.1).unwrap();
+    // forward: output 1 (device 1) reads input 1 (device 0): one number of 8 bytes; nothing the other way
+    assert_eq!(s.forward_bytes, [0, 8, 0, 0]);
+    // backward: nothing goes towards inputs. Both devices read both weights; device 0 reads them first (output 0),
+    // so it adds their gradients: device 1 sends 2 outputs x 2 weights terms, and gets the 2 new weights back
+    assert_eq!(s.backward_bytes, [0, 0, 32, 0]);
+    assert_eq!(s.update_bytes, [0, 16, 0, 0]);
+    // device 0 keeps inputs 0, 1, output 0 and the 2 weights; device 1 inputs 2, 3, outputs 1, 2, the copy of input 1 and the 2 weights
+    assert_eq!(s.memory_bytes, [5 * 8, 7 * 8]);
+    assert!(s.step.same_bits(&sgd_step(&g, &[x], &[t], 0.1).unwrap()));
+}
+
+#[test]
+fn forms_that_are_not_read_stop_with_a_code() {
+    let w = tensor("w", &[2, 3, 3, 3], &numbers(1, 54), false);
+    let code = |nodes: &[Vec<u8>], constants: &[Vec<u8>]| OpGraph::from_onnx(&model(nodes, constants, &[1, 3, 5, 5], false), &[]).unwrap_err();
+    // operators outside the list: all of them, with counts
+    let e = code(&[node("Conv", &["x", "w"], "c", &[]), node("LSTM", &["c"], "l", &[]), node("Resize", &["l"], "r", &[]), node("LSTM", &["r"], "y", &[])], &[w.clone()]);
+    assert_eq!(e.code, ErrorCode::UnsupportedOp);
+    assert!(e.to_json().contains("\"count\":2") && e.to_json().contains("LSTM") && e.to_json().contains("Resize"), "{}", e.to_json());
+    // channels that do not fit, a kernel larger than the padded input, a wrong number of pads
+    assert_eq!(code(&[node("Conv", &["x", "w"], "y", &[int_attr("group", 3)])], &[w.clone()]).code, ErrorCode::BadInput);
+    assert_eq!(code(&[node("MaxPool", &["x"], "y", &[ints_attr("kernel_shape", &[7, 7])])], &[]).code, ErrorCode::BadInput);
+    assert_eq!(code(&[node("Conv", &["x", "w"], "y", &[ints_attr("pads", &[1, 1])])], &[w.clone()]).code, ErrorCode::BadInput);
+    // a target shape that is computed, not stored: E_DYNAMIC_SHAPE
+    assert_eq!(code(&[node("Reshape", &["x", "x"], "y", &[])], &[]).code, ErrorCode::DynamicShape);
+}
+
+#[test]
+fn an_open_dimension_is_fixed_by_the_caller() {
+    let w = tensor("w", &[2, 3, 3, 3], &numbers(1, 54), false);
+    let bytes = model_with(&[node("Conv", &["x", "w"], "y", &[])], &[w], &[Input { name: "x", int: false, dims: &[None, Some(3), Some(5), Some(5)] }], &["y"], false, 20);
+    assert_eq!(OpGraph::from_onnx(&bytes, &[]).unwrap_err().code, ErrorCode::DynamicShape);
+    let g = OpGraph::from_onnx(&bytes, &[("x", &[4, 3, 5, 5])]).unwrap();
+    assert_eq!(g.values[g.outputs[0]].dims, [4, 2, 3, 3]);
+    // a shape that contradicts a declared dimension is refused
+    assert_eq!(OpGraph::from_onnx(&bytes, &[("x", &[4, 2, 5, 5])]).unwrap_err().code, ErrorCode::BadInput);
+}

@@ -263,7 +263,7 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
     assert!(o.status.success(), "{}", text(&o.stderr));
     let err = text(&o.stderr);
     assert_eq!(err.trim_end().lines().count(), 1, "{err}");
-    assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_margin\":\"1/10\""), "{err}");
+    assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_tolerance\":\"1/10\""), "{err}");
     let plan = dyne_split::plan::PartitionPlan::from_json(&read(&warned.join("plan.json"))).unwrap();
     assert_eq!(commands::plan_warnings(&plan).len(), 1);
     assert!(read(&warned.join("plan.json")).contains("W_IMBALANCE"));

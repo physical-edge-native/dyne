@@ -98,6 +98,7 @@ version = "0.3.0"
 dependencies = [
  "dyne-core",
  "dyne-wire",
+ "flow3d-core",
  "libm",
  "mlp-core",
  "wasmi",

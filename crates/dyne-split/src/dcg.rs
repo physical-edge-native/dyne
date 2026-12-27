@@ -7,11 +7,11 @@
 //! ```json
 //! {"version":1,
 //! "fields":[
-//! {"id":0,"reach":{"kind":"finite","hops":1},"solve":"explicit","conserved":"heat","form":"flux","label":"temperature"}
+//! {"id":0,"reach":{"kind":"finite","hops":1},"solve":"explicit","conserved":"heat","form":"flux","role":"local","label":"temperature"}
 //! ],
 //! "units":[
-//! {"id":0,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.0,0.0,0.0],"group":null,"sensor":null},
-//! {"id":1,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.05,0.0,0.0],"group":null,"sensor":null}
+//! {"id":0,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.0,0.0,0.0],"group":null,"sensor":null,"zone":null},
+//! {"id":1,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.05,0.0,0.0],"group":null,"sensor":null,"zone":null}
 //! ],
 //! "couplings":[
 //! {"src":0,"dst":1,"strength":"1/5","base":"1/5","factor":"1/1","timescale_s":"1/200","kind":"flux","bytes":8,"raw":false,"span":1},
@@ -24,7 +24,7 @@
 //!
 //! The reader is more forgiving than the writer: keys may come in any order, lists in any order; a number may be
 //! written as a JSON number or a decimal string (`0.2` is read as exactly `1/5`); `pin`, `pos`, `group`, `sensor`,
-//! `conserved`, `label`, `form` (values), `raw` (false), `span` (1), `solve` (explicit), `base` and `factor` may be left out. Of
+//! `conserved`, `label`, `form` (values), `role` (local), `zone`, `raw` (false), `span` (1), `solve` (explicit), `base` and `factor` may be left out. Of
 //! `strength`, `base` and `factor`, `strength` alone means `base = strength`, `factor = 1`; when all are given they
 //! must agree. An unknown key is an error.
 //!
@@ -41,7 +41,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::coupling::{Coupling, CouplingGraph, ExchangeForm, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
+use crate::coupling::{Coupling, CouplingGraph, ExchangeForm, Field, FieldRole, GraphError, Kind, Reach, Solve, Timescale, Unit};
 use crate::json::{self, Value};
 use crate::rational::Rational;
 
@@ -73,7 +73,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         }
         let _ = write!(o, ",\"solve\":\"{}\",\"conserved\":", f.solve.name());
         write_opt_str(&mut o, &f.conserved);
-        let _ = write!(o, ",\"form\":\"{}\"", f.form.name());
+        let _ = write!(o, ",\"form\":\"{}\",\"role\":\"{}\"", f.form.name(), f.role.name());
         if labels && !f.label.is_empty() {
             o.push_str(",\"label\":");
             json::write_str(&mut o, &f.label);
@@ -104,6 +104,8 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         }
         o.push_str(",\"sensor\":");
         write_opt_str(&mut o, &u.sensor);
+        o.push_str(",\"zone\":");
+        write_opt_str(&mut o, &u.zone);
         o.push('}');
     }
     o.push_str("\n],\n\"couplings\":[");
@@ -196,7 +198,7 @@ fn opt_str(v: &Value, place: &str, key: &str) -> Result<Option<String>, GraphErr
 
 fn field_of(v: &Value, i: usize) -> Result<Field, GraphError> {
     let place = format!("fields[{i}]");
-    members(v, &place, &["id", "reach", "solve", "conserved", "label", "form"])?;
+    members(v, &place, &["id", "reach", "solve", "conserved", "label", "form", "role"])?;
     let id = int(v, &place, "id")?;
     let Ok(id) = u32::try_from(id) else { return bad(&place, "\"id\" must fit in 32 bits") };
     let rv = need(v, &place, "reach")?;
@@ -233,12 +235,19 @@ fn field_of(v: &Value, i: usize) -> Result<Field, GraphError> {
             None => return bad(&place, "\"form\" must be \"values\" or \"flux\""),
         },
     };
-    Ok(Field { id, reach, solve, conserved: opt_str(v, &place, "conserved")?, label: opt_str(v, &place, "label")?.unwrap_or_default(), form })
+    let role = match v.get("role") {
+        None => FieldRole::Local,
+        Some(s) => match s.as_str().and_then(FieldRole::from_name) {
+            Some(r) => r,
+            None => return bad(&place, "\"role\" must be \"local\" or \"global\""),
+        },
+    };
+    Ok(Field { id, reach, solve, conserved: opt_str(v, &place, "conserved")?, label: opt_str(v, &place, "label")?.unwrap_or_default(), form, role })
 }
 
 fn unit_of(v: &Value, i: usize) -> Result<Unit, GraphError> {
     let place = format!("units[{i}]");
-    members(v, &place, &["id", "field", "compute", "memory", "rate_hz", "pin", "pos", "group", "sensor"])?;
+    members(v, &place, &["id", "field", "compute", "memory", "rate_hz", "pin", "pos", "group", "sensor", "zone"])?;
     let Ok(field) = u32::try_from(int(v, &place, "field")?) else { return bad(&place, "\"field\" must fit in 32 bits") };
     let pos = match v.get("pos") {
         None | Some(Value::Null) => None,
@@ -269,6 +278,7 @@ fn unit_of(v: &Value, i: usize) -> Result<Unit, GraphError> {
         pos,
         group,
         sensor: opt_str(v, &place, "sensor")?,
+        zone: opt_str(v, &place, "zone")?,
     })
 }
 
@@ -355,10 +365,12 @@ mod tests {
         heat.form = ExchangeForm::Flux;
         let mut p = Field::new(1, Reach::Global);
         p.solve = Solve::Iterative;
+        p.role = FieldRole::Global;
         let d = Field::new(2, Reach::Decaying { length: r(7, 2) });
         let mut units: Vec<Unit> = (0..4).map(|i| Unit::new(i, (i / 2) as u32, 6 + i, 8, r(1000, 1))).collect();
         units[0].pin = Some("mcu-0".into());
         units[0].sensor = Some("distance".into());
+        units[0].zone = Some("room-a".into());
         units[1].pos = Some([0.05, -0.0, 1.0e-7]);
         units[2].group = Some(3);
         units[3].group = Some(3);
@@ -386,6 +398,8 @@ mod tests {
         assert_eq!(canonical(&back), canonical(&g));
         assert!(text.contains("\"strength\":\"1/10\",\"base\":\"1/5\",\"factor\":\"1/2\""));
         assert!(text.contains("\"pos\":[0.05,-0.0,1e-7]"));
+        assert!(text.contains("\"zone\":\"room-a\"") && text.contains("\"role\":\"global\""));
+        assert_eq!((back.zones(), back.global_fields()), (vec![(0, "room-a")], vec![1]));
     }
 
     #[test]
