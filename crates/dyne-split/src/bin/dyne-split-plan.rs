@@ -23,7 +23,7 @@
 //! boards (`dyne_split::board::MAX_LINKS`).
 //!
 //! `--split best` (issue #409) chooses the split with `dyne_split::pipeline::split_and_run` (`Choice::Best`) among
-//! the tool's candidates for `--devices N` equal devices (default 4; placeholder figures for the cost model): every
+//! the tool's candidates for the devices of the device map (`--devices`, required for it): every
 //! rectangle shape, greedy regions and multilevel regions for heat (the last two within the neighbour limit), rows
 //! over N devices and the same regions for the network. The choice is
 //! printed and checked bit for bit against one device.
@@ -41,9 +41,9 @@
 //! **The device map** (issue #561). `--devices` takes a `device.yaml`, or a whole number as the shorthand that
 //! generates the device map of that many identical devices on one wired network. The number of devices in `--split`
 //! (`rect:PXxPY`, `rows:N`, `greedy:N`, a list of speeds) is the same shorthand when `--devices` is not given, and
-//! must agree with the device map when it is (`E_BAD_INPUT` otherwise). `--split best` takes its devices and links
-//! for the cost model from a written device map; with the shorthand, and without `--devices` (4 devices, as before
-//! the device map existed), it keeps its placeholder figures. The device map the plan was made for is written to
+//! must agree with the device map when it is (`E_BAD_INPUT` otherwise). The default is `--split match`. `match` and
+//! `best` take their devices, with the figures of the cost model, from the device map alone: without `--devices`
+//! they stop with `E_NO_DEVICE_MAP` (there is no silent number of devices). The device map the plan was made for is written to
 //! `DIR/device.yaml` (the text given, or the generated one) with its canonical `DIR/resource.yaml`. Errors of the
 //! device map are one line of JSON on the standard error output (exit status 1). `--mode exact` is the default and
 //! the only mode; `--mode realtime` stops with `E_MODE_UNSUPPORTED`. Every failure is that one line of JSON: a wrong
@@ -88,7 +88,7 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let mut a = std::env::args().skip(1);
-    let (mut out, mut grid, mut split, mut steps, mut r) = (None, "41x41".to_string(), "greedy:4".to_string(), 200u64, 0.2);
+    let (mut out, mut grid, mut split, mut steps, mut r) = (None, "41x41".to_string(), "match".to_string(), 200u64, 0.2);
     let (mut hot, mut temps, mut peers, mut gen) = ("15,26,12,20".to_string(), "100,20".to_string(), None, 1u64);
     let (mut model, mut dynm, mut seed) =
         ("heat".to_string(), "crates/split-actor/models/test-67-48-48-8.dynm".to_string(), 1u64);
@@ -138,8 +138,12 @@ fn main() {
     // the device map (issue #561): a device.yaml, or a whole number as the shorthand that generates one
     let given = devices_arg.as_deref().map(|v| DeviceMapInput::from_arg(Some(v)).unwrap_or_else(|e| e.exit()));
     let given_resource = given.as_ref().map(|m| m.resource().unwrap_or_else(|e| e.exit()));
-    // --split best without --devices keeps its 4 equal devices (see the note at the top)
-    let devices_n = given.as_ref().map_or(4, |m| m.map.devices.len());
+    // `match` and `best` take their devices from the device map alone: without one nothing is split (no silent
+    // number of devices)
+    if given.is_none() && (split == "match" || split == "best") {
+        SplitError::no_device_map().exit()
+    }
+    let devices_n = given.as_ref().map_or(0, |m| m.map.devices.len());
     let g: Vec<usize> = nums(&grid, 'x');
     let h: Vec<usize> = nums(&hot, ',');
     let t: Vec<f64> = nums(&temps, ',');
@@ -176,19 +180,6 @@ fn main() {
         (Some(n), _) => n.problem(),
         (None, Some(w)) => w.problem(),
         (None, None) => heat.problem(),
-    };
-    // equal devices for the cost model of --split best (placeholder figures)
-    let equal = |n: usize| {
-        let mut d = Devices::default();
-        for _ in 0..n {
-            d.devices.push(Device { ops_per_s: 1e7, memory: 1 << 30, joules_per_op: 1e-9, power_w: None, domain: 0, central: false });
-        }
-        for i in 0..n {
-            for j in i + 1..n {
-                d.links.push(Link { a: i, b: j, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
-            }
-        }
-        d
     };
     let mut matched = None;
     let s = if split == "match" {
@@ -228,11 +219,8 @@ fn main() {
         matched = Some(part);
         s
     } else if split == "best" {
-        // a written device map gives the cost model its devices and links; the shorthand keeps the placeholders
-        let d = match (&given, &given_resource) {
-            (Some(m), Some(r)) if m.generated_from_nodes.is_none() => r.graph().to_devices(),
-            _ => equal(devices_n),
-        };
+        // the cost model's devices and links are the device map's, written or generated
+        let d = given_resource.as_ref().expect("checked above: best needs a device map").graph().to_devices();
         let mut cands: Vec<(String, Split)> = Vec::new();
         match &net {
             None => {

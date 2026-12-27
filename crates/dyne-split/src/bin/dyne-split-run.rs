@@ -1,7 +1,7 @@
 //! From a trained network to a split run, in one command (issue #531, goal G5 of #205).
 //!
 //!     dyne-split-run --dynm FILE --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all]
-//!                    [--device-kib 16] [--input-seed 1] [--out DIR]
+//!                    [--input-seed 1] [--out DIR]
 //!     dyne-split-run --problem FILE.toml --devices N|device.yaml [--out DIR] [--plan-only yes]
 //!     dyne-split-run --from-graph FILE.dcg --devices N|device.yaml [--out DIR]
 //!
@@ -22,20 +22,18 @@
 //! JSON `{"code":…,"message":…,"details":{…}}` on the standard error output with exit status 1, and leaves no
 //! output directory.
 //!
-//! **The devices** come from a device map (issue #561). `--devices device.yaml` reads one: its devices' speeds and
-//! memories and its networks' bandwidths, latencies and energies feed the cost model (the map does not state an
-//! energy per operation, so compute energy counts as 0). `--devices N` is a shorthand that generates the device
-//! map of N identical devices on one wired network; for it the cost model keeps the placeholder figures this tool
-//! always printed: `--device-kib` KiB for weights each (16 KiB, mlp-core's device build, by default), 1e7 operations
-//! per second, 1e-8 J per operation, every pair linked at 1 MB/s with 1 ms latency and 1e-7 J per bit. Without
-//! `--devices` the tool stops with the structured error `E_NO_DEVICE_MAP`.
+//! **The devices** come from a device map (issue #561). `--devices device.yaml` reads one. `--devices N` is a
+//! shorthand that generates the device map of N identical devices (`node0` …, class `cpu`) on one wired network
+//! `lan`, with the defaults of its blanks. Either way the map's figures are the ones used: its devices' speeds and
+//! memories and its networks' bandwidths, latencies and energies feed the matcher and the printed cost model (a
+//! device map does not state an energy per operation, so compute energy counts as 0). Without `--devices` the tool
+//! stops with the structured error `E_NO_DEVICE_MAP`. The older option `--device-kib` is gone: a device's memory is
+//! `memory_bytes` in its device map.
 //!
 //! **`--split match`** lets the matcher of `dyne_split::matching` place the network's units on the devices of the
 //! map (exact mode; the network's graph is `dyne_split::entries::mlp`, an edge's strength the absolute value of its
-//! weight), runs that split like the others and checks it bit for bit. It is the default when `--devices` is a
-//! `device.yaml`. The other names are the fixed forms and general partitioners, kept as baselines to compare with;
-//! `all` runs those four. With the shorthand `--devices N` the default is still `all`, because the regression check
-//! compares that output byte for byte (`crates/dyne-split/examples/dyne_split_run.txt`).
+//! weight), runs that split like the others and checks it bit for bit. It is the default. The other names are the
+//! fixed forms and general partitioners, kept as baselines to compare with; `all` runs those four.
 //!
 //! **`--problem FILE.toml`** takes an equation's problem (`dyne_split::problem_file`). It is `dyne partition`
 //! followed by `dyne run --verify-single` in one call, through the same library functions
@@ -74,13 +72,13 @@ use dyne_split::partition::{GreedyOptions, MultilevelOptions};
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::structure::mlp_layers;
 use dyne_split::plan::PlanOptions;
-use dyne_split::{Device, Devices, Link, Split};
+use dyne_split::Split;
 use mlp_core::{new_mlp, LOAD_CAP, LOAD_OK};
 
 /// A wrong command line: the structured error `E_BAD_INPUT` (one line of JSON on the standard error output, exit
 /// status 1), with the usage in the reason.
 fn die(msg: &str) -> ! {
-    SplitError::bad_input("command line", format!("{msg} (usage: dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact])")).exit()
+    SplitError::bad_input("command line", format!("{msg} (usage: dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact])")).exit()
 }
 
 /// Writes a plan and its parts' descriptions into the staged output directory, if there is one.
@@ -148,13 +146,13 @@ fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_onl
 
 fn main() {
     let mut a = std::env::args().skip(1);
-    let (mut dynm, mut devices, mut split, mut kib, mut seed) = (None, None::<String>, None::<String>, 16u64, 1u64);
+    let (mut dynm, mut devices, mut split, mut seed) = (None, None::<String>, None::<String>, 1u64);
     let (mut out_dir, mut from_graph) = (None::<String>, None::<String>);
     let (mut problem, mut plan_only) = (None::<String>, false);
     let mut mode = "exact".to_string();
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
-            println!("dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact]");
+            println!("dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact]");
             return;
         }
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
@@ -167,7 +165,7 @@ fn main() {
             "--mode" => mode = v,
             "--plan-only" => plan_only = v == "yes" || die("--plan-only yes"),
             "--split" => split = Some(v),
-            "--device-kib" => kib = v.parse().unwrap_or_else(|_| die("--device-kib: a whole number")),
+            "--device-kib" => die("--device-kib is gone: a device's memory is memory_bytes in its device map (--devices device.yaml)"),
             "--input-seed" => seed = v.parse().unwrap_or_else(|_| die("--input-seed: a whole number")),
             _ => die(&format!("unknown option {k}")),
         }
@@ -224,8 +222,8 @@ fn main() {
         return planned().unwrap_or_else(|e| e.exit());
     }
     let path = dynm.unwrap_or_else(|| die("--dynm FILE, --problem FILE.toml or --from-graph FILE.dcg is required"));
-    // the matched split is the default for a written device map; the shorthand keeps the four baselines
-    let split = split.unwrap_or_else(|| if map.generated_from_nodes.is_some() { "all" } else { "match" }.to_string());
+    // the matched split is the default; the fixed forms are baselines by name
+    let split = split.unwrap_or_else(|| "match".to_string());
     let bytes = std::fs::read(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     if bytes.len() > LOAD_CAP {
         die(&format!("{path}: {} bytes, more than mlp-core loads ({LOAD_CAP})", bytes.len()));
@@ -260,19 +258,8 @@ fn main() {
     let net = MlpVertices::new(&m, x);
     let p = mlp(&widths);
     let steps = net.steps();
-    let d = if map.generated_from_nodes.is_some() {
-        // the shorthand: the placeholder figures this tool has always used for N equal devices
-        let dev = Device { ops_per_s: 1e7, memory: kib * 1024, joules_per_op: 1e-8, power_w: None, domain: 0, central: false };
-        let mut d = Devices { devices: vec![dev; n], links: Vec::new() };
-        for i in 0..n {
-            for j in i + 1..n {
-                d.links.push(Link { a: i, b: j, bytes_per_s: 1e6, latency_s: 1e-3, loss: 0.0, joules_per_bit: 1e-7 });
-            }
-        }
-        d
-    } else {
-        graph.to_devices()
-    };
+    // the cost model's devices and links are the device map's, generated or written
+    let d = graph.to_devices();
     let lim = Some(MAX_LINKS);
     let all: Vec<(&str, Choice)> = vec![
         ("rows of every layer (structure-aware)", Choice::Given(mlp_rows(&widths, n, 0))),
@@ -304,14 +291,11 @@ fn main() {
         let (label, s) = matched().unwrap_or_else(|e| e.exit());
         all.push((format!("matched against the device map ({label})"), Choice::Given(s), "match"));
     }
-    if map.generated_from_nodes.is_some() {
-        println!(
-            "network {path}: widths {widths:?}, {} parameters; {n} devices of {kib} KiB for weights (placeholder figures); per inference:",
-            m.n_params()
-        );
-    } else {
-        println!("network {path}: widths {widths:?}, {} parameters; {n} devices of the device map; per inference:", m.n_params());
-    }
+    println!(
+        "network {path}: widths {widths:?}, {} parameters; {n} devices of the device map{}; per inference:",
+        m.n_params(),
+        if map.generated_from_nodes.is_some() { " generated for that number" } else { "" }
+    );
     let mut all_exact = true;
     for (label, choice, key) in all {
         if split != key && (split != "all" || key == "match") {

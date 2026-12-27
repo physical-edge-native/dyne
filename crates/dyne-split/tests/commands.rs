@@ -66,17 +66,30 @@ fn split_run_needs_a_device_map() {
 }
 
 #[test]
-fn a_number_of_devices_generates_a_device_map_and_keeps_the_output() {
-    // the shorthand prints what the tool printed before the device map existed
+fn a_number_of_devices_generates_a_device_map_and_is_matched_like_any_other() {
+    // the shorthand is a device map like a written one: the matched split is the default, and the figures printed
+    // are the generated map's
     let o = run(&["--dynm", MODEL, "--devices", "3"]);
-    assert!(o.status.success());
-    let want = read(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/dyne_split_run.txt"))).replace('\r', "");
-    // the example was written from the repository's root, so only the model's path differs
-    let strip = |s: &str| s.lines().map(|l| l.split_once(": widths").map_or(l, |(_, rest)| rest).to_string()).collect::<Vec<_>>();
-    assert_eq!(strip(&text(&o.stdout)), strip(&want));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert!(stdout.lines().next().unwrap().contains("3 devices of the device map generated for that number"), "{stdout}");
+    assert!(stdout.lines().nth(1).unwrap().starts_with("  matched against the device map ("), "{stdout}");
+    assert!(stdout.contains("within the limits") && stdout.trim_end().ends_with("bit for bit: yes"), "{stdout}");
+    // the same map written out gives the same matched line
+    let dir = scratch("gen");
+    let written = dir.join("three.yaml");
+    std::fs::write(&written, DeviceMapInput::from_nodes(3).unwrap().yaml).unwrap();
+    let w = text(&run(&["--dynm", MODEL, "--devices", written.to_str().unwrap()]).stdout);
+    assert_eq!(w.lines().nth(1), stdout.lines().nth(1));
+    // the fixed forms stay by name; the old option for a placeholder memory is refused
+    let all = text(&run(&["--dynm", MODEL, "--devices", "3", "--split", "all"]).stdout);
+    assert_eq!(all.lines().filter(|l| l.ends_with("bit for bit: yes")).count(), 4, "{all}");
+    let o = run(&["--dynm", MODEL, "--devices", "3", "--device-kib", "16"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("memory_bytes"), "{}", text(&o.stderr));
 
     // with --out, the generated device map is written next to its resource.yaml
-    let dir = scratch("gen");
     let out = dir.join("out");
     let o = run(&["--dynm", MODEL, "--devices", "3", "--split", "rows", "--out", out.to_str().unwrap()]);
     assert!(o.status.success(), "{}", text(&o.stderr));
@@ -326,8 +339,15 @@ fn split_plan_writes_the_boards_files_for_the_matched_split() {
     let dir = scratch("planmatch");
     let bin = env!("CARGO_BIN_EXE_dyne-split-plan");
     let plan = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
-    // the matched split needs a device map
+    // without any device information nothing is split: not by default, not with the cost model's choice
     let none = dir.join("none");
+    for split in [vec![], vec!["--split", "best"]] {
+        let mut args = vec!["--out", none.to_str().unwrap(), "--grid", "12x12", "--steps", "5"];
+        args.extend(split);
+        let o = plan(&args);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+    }
     let o = plan(&["--out", none.to_str().unwrap(), "--grid", "12x12", "--steps", "5", "--split", "match"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
