@@ -171,3 +171,175 @@ fn split_compare_predict_needs_a_device_map() {
     assert_eq!(text(&file.stdout), text(&number.stdout));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn with_a_written_device_map_the_matched_split_is_the_default() {
+    let dir = scratch("default");
+    let map = dir.join("device.yaml");
+    std::fs::write(&map, MAP).unwrap();
+    let default = run(&["--dynm", MODEL, "--devices", map.to_str().unwrap()]);
+    let named = run(&["--dynm", MODEL, "--devices", map.to_str().unwrap(), "--split", "match"]);
+    assert!(default.status.success(), "{}", text(&default.stderr));
+    assert_eq!(text(&default.stdout), text(&named.stdout));
+    assert!(text(&default.stdout).contains("matched against the device map"));
+    // the fixed forms stay available by name, as baselines
+    let all = text(&run(&["--dynm", MODEL, "--devices", map.to_str().unwrap(), "--split", "all"]).stdout);
+    assert_eq!(all.lines().filter(|l| l.ends_with("bit for bit: yes")).count(), 4, "{all}");
+    assert!(!all.contains("matched against the device map"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_graph_file_is_matched_against_the_device_map_and_needs_one() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, Kind, Reach, Timescale, Unit};
+    use dyne_split::rational::Rational;
+    // a chain of 30 units, each needing its two neighbours
+    let n = 30u64;
+    let units = (0..n).map(|i| Unit::new(i, 0, 100, 64, Rational::from_int(100))).collect();
+    let mut couplings = Vec::new();
+    for i in 0..n - 1 {
+        for (src, dst) in [(i, i + 1), (i + 1, i)] {
+            couplings.push(Coupling::new(src, dst, Rational::new(1, 4).unwrap(), Timescale::Inf, Kind::Flux, 8));
+        }
+    }
+    let cg = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, couplings).unwrap();
+    let dir = scratch("graph");
+    let (file, map, out) = (dir.join("chain.dcg"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&file, dyne_split::dcg::to_text(&cg)).unwrap();
+    std::fs::write(&map, MAP).unwrap();
+
+    // without a device map: nothing is split
+    let o = run(&["--from-graph", file.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+
+    let o = run(&["--from-graph", file.to_str().unwrap(), "--devices", map.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert!(stdout.contains("30 units, 58 couplings; 3 devices of the device map"), "{stdout}");
+    assert_eq!(stdout.lines().filter(|l| l.starts_with("  part ")).count(), 3, "{stdout}");
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains(&format!("\"graph_sha256\":\"{}\"", dyne_split::dcg::sha256_hex(&cg))));
+    assert!(plan.contains("\"template_sha256\":null,\"instance_sha256\":null"));
+    assert!(plan.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
+    assert!(plan.contains("\"kind\":\"flux\""), "{plan}");
+    assert_eq!(read(&out.join("device.yaml")), MAP);
+
+    // a file that is not a graph: a structured error and no output directory
+    let bad = dir.join("bad.dcg");
+    std::fs::write(&bad, "not a graph\n").unwrap();
+    let out2 = dir.join("out2");
+    let o = run(&["--from-graph", bad.to_str().unwrap(), "--devices", "3", "--out", out2.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_BAD_INPUT\""), "{}", text(&o.stderr));
+    assert!(!out2.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+const HEAT: &str = "\
+[problem]
+kind = \"heat\"
+grid = [24, 24]
+spacing = 0.05
+dt = 0.001
+steps = 60
+
+[coefficients]
+alpha = 0.5
+
+[boundary]
+kind = \"insulated\"
+";
+
+#[test]
+fn a_problem_file_is_matched_planned_run_and_checked_against_one_device() {
+    let dir = scratch("problem");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    // no device map: nothing is split
+    let o = run(&["--problem", heat.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+
+    let go = |problem: &Path, devices: &str, name: &str| {
+        let out = dir.join(name);
+        let o = run(&["--problem", problem.to_str().unwrap(), "--devices", devices, "--out", out.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        let stdout = text(&o.stdout);
+        assert!(stdout.trim_end().ends_with("equal to one device bit for bit: yes"), "{stdout}");
+        let hash = stdout.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+        (read(&out.join("plan.json")), hash, out)
+    };
+    let (four, hash4, out) = go(&heat, "4", "four");
+    assert_eq!(four.matches("\"device\":\"node-").count(), 4, "{four}");
+    assert!(!four.contains("\"template_sha256\":null") && !four.contains("\"instance_sha256\":null"), "{four}");
+    assert!(four.contains("\"kind\":\"flux\"") && four.contains("\"mode\":\"exact\""), "{four}");
+    assert!(four.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
+    // the generated device map is kept as a file, and the plan names its hash
+    assert_eq!(read(&out.join("device.yaml")), DeviceMapInput::from_nodes(4).unwrap().yaml);
+    assert!(four.contains(&format!("\"device_yaml_sha256\":\"{}\"", sha256_hex(read(&out.join("device.yaml")).as_bytes()))));
+    // the same command again: the same plan, byte for byte
+    assert_eq!(go(&heat, "4", "again").0, four);
+
+    // another device map: another split, the same final values (where it is cut does not change the result)
+    let map = dir.join("device.yaml");
+    std::fs::write(&map, "networks:\n  - {id: cable, kind: wired, devices: [big, small]}\ndevices:\n  - {id: big, class: cpu}\n  - {id: small, class: mcu, memory_bytes: 16384}\n").unwrap();
+    let (two, hash2, _) = go(&heat, map.to_str().unwrap(), "two");
+    assert!(two.contains("\"device\":\"big\"") && two.contains("\"device\":\"small\""), "{two}");
+    assert_eq!(hash2, hash4);
+    // the small device holds fewer units than the big one: the split follows the device map
+    let units = |plan: &str, device: &str| -> u64 {
+        let part = &plan[plan.find(&format!("\"device\":\"{device}\"")).unwrap()..];
+        let list = &part[part.find("\"units\":[[").unwrap() + 9..part.find("]]").unwrap() + 1];
+        list.split("],[").map(|r| r.trim_matches(|c| c == '[' || c == ']')).map(|r| { let (a, b) = r.split_once(',').unwrap(); b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap() + 1 }).sum()
+    };
+    assert_eq!(units(&two, "big") + units(&two, "small"), 24 * 24);
+    assert!(units(&two, "small") < units(&two, "big"), "{two}");
+
+    // the wave equation with a wrapped grid, in one and in three dimensions
+    for (grid, name) in [("[40]", "wave1"), ("[10, 8, 6]", "wave3")] {
+        let wave = dir.join(format!("{name}.toml"));
+        std::fs::write(&wave, HEAT.replace("\"heat\"", "\"wave\"").replace("alpha = 0.5", "c = 20").replace("insulated", "periodic").replace("[24, 24]", grid)).unwrap();
+        go(&wave, "3", name);
+    }
+
+    // a solver this tool has no arithmetic for: a structured error and no output, unless only the plan is asked for
+    let lbm = dir.join("lbm.toml");
+    std::fs::write(&lbm, HEAT.replace("\"heat\"", "\"lbm\"").replace("alpha = 0.5", "tau = 0.8")).unwrap();
+    let out = dir.join("lbm");
+    let o = run(&["--problem", lbm.to_str().unwrap(), "--devices", "3", "--out", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_MODE_UNSUPPORTED\""), "{}", text(&o.stderr));
+    assert!(!out.exists());
+    let o = run(&["--problem", lbm.to_str().unwrap(), "--devices", "3", "--out", out.to_str().unwrap(), "--plan-only", "yes"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("not run (--plan-only)"));
+    assert!(out.join("plan.json").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn split_plan_writes_the_boards_files_for_the_matched_split() {
+    let dir = scratch("planmatch");
+    let bin = env!("CARGO_BIN_EXE_dyne-split-plan");
+    let plan = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
+    // the matched split needs a device map
+    let none = dir.join("none");
+    let o = plan(&["--out", none.to_str().unwrap(), "--grid", "12x12", "--steps", "5", "--split", "match"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+    assert!(!none.exists());
+    for model in ["heat", "wave"] {
+        let out = dir.join(model);
+        let o = plan(&["--out", out.to_str().unwrap(), "--model", model, "--grid", "12x12", "--steps", "5", "--split", "match", "--devices", "3"]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        // one configuration per device of the map, and the plan they were made from
+        assert_eq!(read(&out.join("expected.txt")).lines().filter(|l| l.starts_with("idx ")).count(), 3);
+        let json = read(&out.join("plan.json"));
+        assert_eq!(json.matches("\"device\":\"node-").count(), 3, "{json}");
+        assert!(json.contains("\"kind\":\"flux\""), "{json}");
+        assert!(json.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
+        assert!(out.join("cfg_idx2.json").exists() && out.join("device.yaml").exists());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

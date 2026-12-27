@@ -38,6 +38,24 @@ pub fn builtin_template(kind: &str) -> Option<Template> {
     }
 }
 
+/// The names [`equation_template`] knows.
+pub const EQUATIONS: [&str; 9] =
+    ["heat", "wave", "vibration", "lbm", "anisotropic_diffusion", "advection_upwind", "poisson", "fourth_order", "one_way_pair"];
+
+/// The template of an equation by its name in a problem file: the built-in solvers of [`builtin_template`] and the
+/// other templates of [`equations`] (`anisotropic_diffusion`, `advection_upwind`, `poisson`, `fourth_order`,
+/// `one_way_pair`). `source_every` is used by `one_way_pair` only.
+pub fn equation_template(kind: &str, source_every: u32) -> Option<Template> {
+    match kind {
+        "anisotropic_diffusion" => Some(equations::anisotropic_diffusion()),
+        "advection_upwind" => Some(equations::advection_upwind()),
+        "poisson" => Some(equations::poisson()),
+        "fourth_order" => Some(equations::fourth_order()),
+        "one_way_pair" => Some(equations::one_way_pair(source_every.max(1))),
+        _ => builtin_template(kind),
+    }
+}
+
 /// Entry 1: the coupling graph of a built-in solver (`heat` needs the coefficient `alpha`; `wave`: `c`;
 /// `vibration`: `k` and `m`; `lbm`: `tau`).
 pub fn builtin(kind: &str, instance: &ProblemInstance) -> Result<Instantiated, GraphError> {
@@ -51,6 +69,69 @@ pub fn builtin(kind: &str, instance: &ProblemInstance) -> Result<Instantiated, G
 /// ([`CouplingGraph::from_problem`]).
 pub fn vertex_model(problem: &Problem, declared: &Declared<'_>) -> Result<CouplingGraph, GraphError> {
     CouplingGraph::from_problem(problem, declared)
+}
+
+/// How the strengths of a graph were found, for a plan's `analysis`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Analysis {
+    /// `declared` (the user gave them) or `central_difference`.
+    pub method: &'static str,
+    /// The representative point and the step of the differences, and anything else a reader must know.
+    pub notes: Vec<String>,
+}
+
+/// Entry 2 without declared strengths: the strengths are measured on the model itself.
+///
+/// The strength of the coupling `src -> dst` is `|d value(dst after one step) / d value(src)|`, by a central
+/// difference with the fixed step `h = 2^-10` (the same on every machine): the update of `dst` is run twice, with
+/// `src`'s value raised and lowered by `h`, all other inputs as they are. The representative point is the model's
+/// initial state at step 0; for a model that is not linear the strengths depend on that point, and the notes say
+/// which one was used. A difference of exactly zero keeps its coupling, with strength 0: the model reads the
+/// value even where its slope is zero. Everything but the strength comes from `declared`; if `declared.strength`
+/// is given it is used and nothing is measured.
+pub fn vertex_model_analysed<M: crate::exec::VertexModel>(
+    problem: &Problem,
+    model: &M,
+    declared: &Declared<'_>,
+) -> Result<(CouplingGraph, Analysis), GraphError> {
+    if declared.strength.is_some() {
+        let g = CouplingGraph::from_problem(problem, declared)?;
+        return Ok((g, Analysis { method: "declared", notes: Vec::new() }));
+    }
+    const H: f64 = 1.0 / 1024.0;
+    let states: Vec<M::State> = (0..problem.len()).map(|v| model.init(v)).collect();
+    let values: Vec<f64> = states.iter().enumerate().map(|(v, s)| model.value(v, s)).collect();
+    let mut measured: Vec<Vec<Rational>> = Vec::with_capacity(problem.len());
+    for (dst, ins) in problem.inputs.iter().enumerate() {
+        let mut row = Vec::with_capacity(ins.len());
+        for &src in ins {
+            let run = |shift: f64| {
+                let input = |u: usize| if u == src { values[u] + shift } else { values[u] };
+                model.value(dst, &model.update(dst, 0, &states[dst], &input))
+            };
+            let slope = (run(H) - run(-H)) / (2.0 * H);
+            let Some(s) = Rational::from_f64_abs(slope) else {
+                return Err(GraphError::new(
+                    format!("couplings[({src},{dst})]"),
+                    "the measured slope is not finite or is not an exact rational of 128 bits",
+                ));
+            };
+            row.push(s);
+        }
+        measured.push(row);
+    }
+    let strength = |dst: usize, src: usize| {
+        let k = problem.inputs[dst].iter().position(|&u| u == src).expect("an input of dst");
+        measured[dst][k]
+    };
+    let mut d = declared.clone();
+    d.strength = Some(&strength);
+    let g = CouplingGraph::from_problem(problem, &d)?;
+    let notes = vec![
+        "strength = |central difference| of one step's update, step h = 1/1024".to_string(),
+        "representative point: the model's initial state, step 0".to_string(),
+    ];
+    Ok((g, Analysis { method: "central_difference", notes }))
 }
 
 /// Entry 3: the coupling graph of a dense network with layer widths `widths` (inputs first) and weights
@@ -358,6 +439,53 @@ mod tests {
         assert!(plain.groups().is_empty());
         assert!(mjcf(&BODY.replace("joint2=\"right_knee\"", "joint2=\"elbow\""), &BodyCosts::default()).is_err());
         assert!(mjcf("<mujoco/>", &BodyCosts::default()).is_err());
+    }
+
+    /// Explicit heat on a chain with r = 1/4, and a model with a square in it.
+    struct Chain {
+        n: usize,
+        square: bool,
+    }
+
+    impl crate::exec::VertexModel for Chain {
+        type State = f64;
+        fn init(&self, v: usize) -> f64 {
+            v as f64
+        }
+        fn value(&self, _v: usize, s: &f64) -> f64 {
+            *s
+        }
+        fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+            let mut acc = *own;
+            for u in [v.wrapping_sub(1), v + 1] {
+                if u < self.n {
+                    let x = input(u);
+                    acc += if self.square { 0.5 * x * x } else { 0.25 * (x - own) };
+                }
+            }
+            acc
+        }
+    }
+
+    #[test]
+    fn strengths_measured_on_the_model() {
+        let v = crate::Vertex { ops: 6.0, memory: 8, out_bytes: 8, raw_owner: None };
+        let p = crate::build::chain(4, v);
+        let (g, a) = vertex_model_analysed(&p, &Chain { n: 4, square: false }, &Declared::new()).unwrap();
+        assert_eq!(a.method, "central_difference");
+        assert!(g.couplings().iter().all(|c| c.strength() == r(1, 4) && c.kind == Kind::Info));
+        // not linear: d(0.5 x^2)/dx = x at the initial state, where unit u holds u
+        let (g, a) = vertex_model_analysed(&p, &Chain { n: 4, square: true }, &Declared::new()).unwrap();
+        assert_eq!(g.coupling(2, 1).unwrap().strength(), Rational::from_int(2));
+        assert_eq!(g.coupling(3, 2).unwrap().strength(), Rational::from_int(3));
+        // a slope of zero keeps its coupling
+        assert_eq!(g.coupling(0, 1).unwrap().strength(), Rational::ZERO);
+        assert!(a.notes.iter().any(|n| n.contains("initial state")));
+        // a declared strength is used as it is
+        let one = |_: usize, _: usize| Rational::ONE;
+        let mut d = Declared::new();
+        d.strength = Some(&one);
+        assert_eq!(vertex_model_analysed(&p, &Chain { n: 4, square: true }, &d).unwrap().1.method, "declared");
     }
 
     #[test]

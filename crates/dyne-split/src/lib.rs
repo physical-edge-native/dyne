@@ -60,10 +60,12 @@ pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
 pub mod placement;
+pub mod problem_file;
 pub mod rational;
 pub mod resource;
 pub mod sha256;
 pub mod solver_choice;
+pub mod solvers;
 pub(crate) mod yaml;
 pub mod structure;
 pub mod template;

@@ -1,0 +1,476 @@
+//! A built-in solver's problem as a TOML file (issue #561).
+//!
+//! ```toml
+//! [problem]
+//! kind = "heat"            # "heat" | "wave" | "vibration" | "lbm"
+//! grid = [64, 64]
+//! spacing = 0.05           # metres
+//! dt = 0.001               # seconds
+//! steps = 1000
+//!
+//! [coefficients]
+//! alpha = 0.5              # uniform
+//!
+//! [boundary]
+//! kind = "insulated"       # "insulated" | "fixed" | "periodic"
+//!
+//! [geometry]
+//! kind = "box"
+//! ```
+//!
+//! [`parse`] reads it into a [`ProblemInstance`]; numbers are read exactly as written (`0.05` is `1/20`), so the
+//! coupling graph ([`ProblemFile::graph`]) is the same graph, with the same hash, as one built from the same values
+//! in code. `[boundary]` and `[geometry]` may be left out (insulated, a box).
+//!
+//! `kind` names a template of [`crate::template::equations`]. Each needs its coefficients:
+//!
+//! | `kind` | `[coefficients]` | also |
+//! |---|---|---|
+//! | `heat` | `alpha` | |
+//! | `wave` | `c` | |
+//! | `vibration` | `k`, `m` | |
+//! | `lbm` | `tau` | |
+//! | `anisotropic_diffusion` | `alpha_x`, `alpha_y`, `alpha_z` (those of the grid's axes) | |
+//! | `advection_upwind` | none | `[flow] velocity = [10, -2]`: metres per second along each axis, with sign |
+//! | `poisson` | none | `[boundary] kind = "fixed"` for a solve (the value outside the grid is 0) |
+//! | `fourth_order` | `kappa` | |
+//! | `one_way_pair` | `alpha`, `alpha_source`, `gamma` | `[problem] source_every = 4` (1 if left out) |
+//!
+//! `[flow] velocity` becomes the speeds `u_x`, `u_y`, `u_z` and the instance's flow directions. `source_every` is
+//! part of the template (how often the source field is updated), not of the instance.
+//!
+//! **Initial values**: `[initial] pattern = "centre_block"` (1 in the central third of the grid along every axis,
+//! 0 elsewhere; this is also what a file without `[initial]` means) or `"zero"`. The pattern is kept in
+//! [`ProblemFile::initial`]; it is not part of the instance or of any hash, because it does not change the graph.
+//! For `poisson` the pattern is the right-hand side `f`.
+//!
+//! Not read yet, and refused with `E_BAD_INPUT` rather than ignored: a coefficient given as a file (values per
+//! place), `geometry.kind = "voxel_file"`, and initial values from a file. Build the [`ProblemInstance`] in code
+//! for those.
+//!
+//! The reader knows only the part of TOML this file needs: tables, `key = value` with a string, a number, or a
+//! list of numbers on one line, and `#` comments.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::coupling::GraphError;
+use crate::rational::Rational;
+use crate::template::{instantiate, Boundary, Instantiated, ProblemInstance, Template};
+
+/// What a problem file says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProblemFile {
+    /// The equation: a name [`crate::entries::equation_template`] knows.
+    pub kind: String,
+    pub instance: ProblemInstance,
+    /// How many steps to run.
+    pub steps: u64,
+    /// For `one_way_pair`: the source field is updated every this many steps (1 otherwise).
+    pub source_every: u32,
+    /// The values before the first step.
+    pub initial: Initial,
+}
+
+/// A named pattern of initial values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Initial {
+    /// 1 in the central third of the grid along every axis (at least one point), 0 elsewhere.
+    #[default]
+    CentreBlock,
+    /// 0 everywhere.
+    Zero,
+}
+
+impl Initial {
+    pub fn name(self) -> &'static str {
+        match self {
+            Initial::CentreBlock => "centre_block",
+            Initial::Zero => "zero",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Initial> {
+        match s {
+            "centre_block" => Some(Initial::CentreBlock),
+            "zero" => Some(Initial::Zero),
+            _ => None,
+        }
+    }
+
+    /// The value at the grid point `coords` of a grid of `grid` points (1 to 3 sizes).
+    pub fn value(self, grid: &[u32], coords: [usize; 3]) -> f64 {
+        match self {
+            Initial::Zero => 0.0,
+            Initial::CentreBlock => {
+                let inside = grid.iter().enumerate().all(|(a, &n)| {
+                    let n = n as usize;
+                    let (lo, hi) = (n / 3, (2 * n / 3).max(n / 3 + 1));
+                    coords[a] >= lo && coords[a] < hi
+                });
+                if inside {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+impl ProblemFile {
+    /// The equation's template.
+    pub fn template(&self) -> Template {
+        crate::entries::equation_template(&self.kind, self.source_every).expect("checked by parse")
+    }
+
+    /// The problem's coupling graph: [`instantiate`] of the template and the instance.
+    pub fn graph(&self) -> Result<Instantiated, GraphError> {
+        instantiate(&self.template(), &self.instance)
+    }
+}
+
+enum Val {
+    Str(String),
+    Num(String),
+    List(Vec<String>),
+}
+
+fn bad<T>(line: usize, reason: impl Into<String>) -> Result<T, GraphError> {
+    Err(GraphError::new(format!("line {line}"), reason))
+}
+
+/// The line without its comment (a `#` outside a string).
+fn strip_comment(s: &str) -> &str {
+    let mut in_str = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            '#' if !in_str => return &s[..i],
+            _ => {}
+        }
+    }
+    s
+}
+
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-' | b'_'))
+}
+
+fn value(s: &str, line: usize) -> Result<Val, GraphError> {
+    if let Some(rest) = s.strip_prefix('"') {
+        return match rest.strip_suffix('"') {
+            Some(inner) if !inner.contains(['"', '\\']) => Ok(Val::Str(inner.to_string())),
+            _ => bad(line, "a string is written \"like this\", without escapes"),
+        };
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some(inner) = rest.strip_suffix(']') else { return bad(line, "a list must close on the same line") };
+        let mut out = Vec::new();
+        for item in inner.split(',').map(str::trim) {
+            if item.is_empty() {
+                continue; // a trailing comma
+            }
+            if !is_number(item) {
+                return bad(line, "a list holds numbers");
+            }
+            out.push(item.replace('_', ""));
+        }
+        return Ok(Val::List(out));
+    }
+    if is_number(s) {
+        return Ok(Val::Num(s.replace('_', "")));
+    }
+    bad(line, format!("cannot read the value `{s}`"))
+}
+
+fn rational(v: &Val, line: usize, key: &str) -> Result<Rational, GraphError> {
+    match v {
+        Val::Num(s) => match Rational::parse(s) {
+            Some(r) => Ok(r),
+            None => bad(line, format!("`{key}` must be a non-negative number")),
+        },
+        _ => bad(line, format!("`{key}` must be a number")),
+    }
+}
+
+fn whole(s: &str, line: usize, key: &str) -> Result<u64, GraphError> {
+    match s.parse::<u64>() {
+        Ok(n) => Ok(n),
+        Err(_) => bad(line, format!("`{key}` must be a whole number")),
+    }
+}
+
+fn string<'a>(v: &'a Val, line: usize, key: &str) -> Result<&'a str, GraphError> {
+    match v {
+        Val::Str(s) => Ok(s),
+        _ => bad(line, format!("`{key}` must be a string")),
+    }
+}
+
+/// Reads a problem file. Every failure is an `E_BAD_INPUT` with the line and the reason.
+pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
+    let mut table = String::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let (mut kind, mut grid, mut spacing, mut dt, mut steps) = (None, None, None, None, None);
+    let mut coefficients: Vec<(String, Rational)> = Vec::new();
+    let mut boundary = Boundary::Insulated;
+    let (mut source_every, mut initial) = (1u32, Initial::default());
+    // the flow's velocity along each axis: (speed, negative)
+    let mut velocity: Option<Vec<(Rational, bool)>> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        let s = strip_comment(raw).trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('[') {
+            let Some(name) = rest.strip_suffix(']') else { return bad(line, "a table is written [name]") };
+            table = name.trim().to_string();
+            if !["problem", "coefficients", "boundary", "geometry", "flow", "initial"].contains(&table.as_str()) {
+                return bad(line, format!("unknown table [{table}]"));
+            }
+            continue;
+        }
+        let Some((key, val)) = s.split_once('=') else { return bad(line, "expected `key = value`") };
+        let key = key.trim();
+        if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+            return bad(line, "a key is letters, digits, `_` and `-`");
+        }
+        if seen.iter().any(|(t, k)| *t == table && k == key) {
+            return bad(line, format!("`{key}` is given twice"));
+        }
+        seen.push((table.clone(), key.to_string()));
+        let v = value(val.trim(), line)?;
+        match (table.as_str(), key) {
+            ("problem", "kind") => kind = Some(string(&v, line, key)?.to_string()),
+            ("problem", "grid") => {
+                let Val::List(items) = &v else { return bad(line, "`grid` must be a list of sizes") };
+                let mut g = Vec::new();
+                for it in items {
+                    match u32::try_from(whole(it, line, key)?) {
+                        Ok(n) => g.push(n),
+                        Err(_) => return bad(line, "a grid size must fit in 32 bits"),
+                    }
+                }
+                grid = Some(g);
+            }
+            ("problem", "spacing") => spacing = Some(rational(&v, line, key)?),
+            ("problem", "dt") => dt = Some(rational(&v, line, key)?),
+            ("problem", "steps") => match &v {
+                Val::Num(s) => steps = Some(whole(s, line, key)?),
+                _ => return bad(line, "`steps` must be a whole number"),
+            },
+            ("problem", "source_every") => match &v {
+                Val::Num(s) => match u32::try_from(whole(s, line, key)?) {
+                    Ok(n) if n >= 1 => source_every = n,
+                    _ => return bad(line, "`source_every` must be at least 1 and fit in 32 bits"),
+                },
+                _ => return bad(line, "`source_every` must be a whole number"),
+            },
+            ("flow", "velocity") => {
+                let Val::List(items) = &v else { return bad(line, "`velocity` must be a list of speeds, one per axis") };
+                let mut out = Vec::new();
+                for it in items {
+                    let (negative, magnitude) = match it.strip_prefix('-') {
+                        Some(m) => (true, m),
+                        None => (false, it.as_str()),
+                    };
+                    match Rational::parse(magnitude) {
+                        Some(r) => out.push((r, negative && !r.is_zero())),
+                        None => return bad(line, "a speed must be a number"),
+                    }
+                }
+                velocity = Some(out);
+            }
+            ("initial", "pattern") => match Initial::from_name(string(&v, line, key)?) {
+                Some(i) => initial = i,
+                None => return bad(line, "`pattern` must be \"centre_block\" or \"zero\""),
+            },
+            ("initial", "file") => return bad(line, "initial values are not read from files yet"),
+            ("coefficients", name) => match &v {
+                Val::Str(_) => return bad(line, format!("the coefficient `{name}` names a file; values per place are not read from files yet")),
+                _ => coefficients.push((name.to_string(), rational(&v, line, name)?)),
+            },
+            ("boundary", "kind") => match Boundary::from_name(string(&v, line, key)?) {
+                Some(b) => boundary = b,
+                None => return bad(line, "`kind` must be \"insulated\", \"fixed\" or \"periodic\""),
+            },
+            ("geometry", "kind") => match string(&v, line, key)? {
+                "box" => {}
+                "voxel_file" => return bad(line, "geometry from a voxel file is not read yet"),
+                _ => return bad(line, "`kind` must be \"box\" or \"voxel_file\""),
+            },
+            ("", _) => return bad(line, "a key before the first table"),
+            _ => return bad(line, format!("unknown key `{key}` in [{table}]")),
+        }
+    }
+    let missing = |key: &str| GraphError::new("[problem]", format!("`{key}` is missing"));
+    let mut instance = ProblemInstance::new(
+        &grid.ok_or_else(|| missing("grid"))?,
+        spacing.ok_or_else(|| missing("spacing"))?,
+        dt.ok_or_else(|| missing("dt"))?,
+    );
+    instance.boundary = boundary;
+    for (name, value) in coefficients {
+        instance = instance.with(&name, value);
+    }
+    if let Some(v) = velocity {
+        if v.len() != instance.grid.len() {
+            return Err(GraphError::new("[flow]", "`velocity` needs one speed per axis of the grid"));
+        }
+        for (a, (speed, negative)) in v.into_iter().enumerate() {
+            instance = instance.with(["u_x", "u_y", "u_z"][a], speed);
+            instance.flow_negative[a] = negative;
+        }
+    }
+    let kind = kind.ok_or_else(|| missing("kind"))?;
+    if crate::entries::equation_template(&kind, source_every).is_none() {
+        return Err(GraphError::new("[problem]", format!("`kind` \"{kind}\" is not one of {}", crate::entries::EQUATIONS.join(", "))));
+    }
+    if source_every != 1 && kind != "one_way_pair" {
+        return Err(GraphError::new("[problem]", "`source_every` belongs to the kind \"one_way_pair\""));
+    }
+    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial })
+}
+
+/// Reads a problem file from disk. A file that cannot be read is an `E_BAD_INPUT` too.
+#[cfg(feature = "std")]
+pub fn read_file(path: &std::path::Path) -> Result<ProblemFile, GraphError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text),
+        Err(e) => Err(GraphError::new(format!("{}", path.display()), format!("cannot read the file: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dcg;
+    use alloc::vec;
+
+    const FILE: &str = r#"
+[problem]
+kind = "heat"            # "heat" | "wave" | "vibration" | "lbm"
+grid = [16, 12]
+spacing = 0.05           # metres
+dt = 0.001               # seconds
+steps = 1000
+
+[coefficients]
+alpha = 0.5              # uniform
+
+[boundary]
+kind = "insulated"       # "insulated" | "fixed" | "periodic"
+
+[geometry]
+kind = "box"             # "box" | "voxel_file"
+"#;
+
+    #[test]
+    fn the_file_gives_the_same_graph_as_the_same_values_in_code() {
+        let f = parse(FILE).unwrap();
+        assert_eq!((f.kind.as_str(), f.steps), ("heat", 1000));
+        let from_file = f.graph().unwrap();
+        let inst = ProblemInstance::new(&[16, 12], Rational::new(1, 20).unwrap(), Rational::new(1, 1000).unwrap())
+            .with("alpha", Rational::new(1, 2).unwrap());
+        let from_code = crate::entries::builtin("heat", &inst).unwrap();
+        assert_eq!(dcg::sha256_hex(&from_file.graph), dcg::sha256_hex(&from_code.graph));
+        assert_eq!(from_file.instance_sha256, from_code.instance_sha256);
+        assert_eq!(from_file.template_sha256, from_code.template_sha256);
+        // the tables that may be left out
+        let short = parse(&FILE[..FILE.find("[boundary]").unwrap()]).unwrap();
+        assert_eq!(short, f);
+    }
+
+    #[test]
+    fn other_kinds_and_boundaries() {
+        let wave = FILE.replace("\"heat\"", "\"wave\"").replace("alpha = 0.5", "c = 10").replace("\"insulated\"", "\"periodic\"");
+        let f = parse(&wave).unwrap();
+        assert_eq!(f.instance.boundary, Boundary::Periodic);
+        assert_eq!(f.graph().unwrap().graph.couplings().len(), 16 * 12 * 4);
+    }
+
+    /// Every equation by name: the same graph and hashes from the file as from the same values in code.
+    #[test]
+    fn every_equation_can_be_named() {
+        use crate::template::equations;
+        let r = |n, d| Rational::new(n, d).unwrap();
+        let base = || ProblemInstance::new(&[16, 12], r(1, 20), r(1, 1000));
+        let file = |kind: &str, extra_problem: &str, coefficients: &str, rest: &str| {
+            format!("[problem]\nkind = \"{kind}\"\ngrid = [16, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 10\n{extra_problem}\n[coefficients]\n{coefficients}\n{rest}")
+        };
+        let mut back = base().with("u_x", r(10, 1)).with("u_y", r(2, 1));
+        back.flow_negative[1] = true;
+        let mut fixed = base();
+        fixed.boundary = Boundary::Fixed;
+        let cases: Vec<(String, Template, ProblemInstance)> = vec![
+            (file("vibration", "", "k = 40000\nm = 1", ""), equations::vibration(), base().with("k", r(40000, 1)).with("m", r(1, 1))),
+            (file("lbm", "", "tau = 0.8", ""), equations::lbm(), base().with("tau", r(4, 5))),
+            (
+                file("anisotropic_diffusion", "", "alpha_x = 0.5\nalpha_y = 0.05", ""),
+                equations::anisotropic_diffusion(),
+                base().with("alpha_x", r(1, 2)).with("alpha_y", r(1, 20)),
+            ),
+            (file("advection_upwind", "", "", "[flow]\nvelocity = [10, -2]\n"), equations::advection_upwind(), back),
+            (file("poisson", "", "", "[boundary]\nkind = \"fixed\"\n"), equations::poisson(), fixed),
+            (file("fourth_order", "", "kappa = 0.00000005", ""), equations::fourth_order(), base().with("kappa", r(1, 20_000_000))),
+            (
+                file("one_way_pair", "source_every = 4", "alpha = 0.5\nalpha_source = 0.05\ngamma = 2", ""),
+                equations::one_way_pair(4),
+                base().with("alpha", r(1, 2)).with("alpha_source", r(1, 20)).with("gamma", r(2, 1)),
+            ),
+        ];
+        let mut hashes = Vec::new();
+        for (text, template, inst) in cases {
+            let f = parse(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let from_file = f.graph().unwrap();
+            let from_code = crate::template::instantiate(&template, &inst).unwrap();
+            assert_eq!(dcg::sha256_hex(&from_file.graph), dcg::sha256_hex(&from_code.graph), "{}", f.kind);
+            assert_eq!(from_file.instance_sha256, from_code.instance_sha256, "{}", f.kind);
+            assert_eq!(from_file.template_sha256, from_code.template_sha256, "{}", f.kind);
+            hashes.push(dcg::sha256_hex(&from_file.graph));
+        }
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 7);
+    }
+
+    #[test]
+    fn initial_patterns_and_extras() {
+        let f = parse(FILE).unwrap();
+        assert_eq!((f.initial, f.source_every), (Initial::CentreBlock, 1));
+        // 16 x 12: the block is x in 5..10, y in 4..8
+        assert_eq!(f.initial.value(&[16, 12], [5, 4, 0]), 1.0);
+        assert_eq!(f.initial.value(&[16, 12], [4, 4, 0]), 0.0);
+        assert_eq!(f.initial.value(&[16, 12], [9, 8, 0]), 0.0);
+        assert_eq!(Initial::CentreBlock.value(&[2], [0, 0, 0]), 1.0);
+        let zero = parse(&format!("{FILE}\n[initial]\npattern = \"zero\"\n")).unwrap();
+        assert_eq!(zero.initial, Initial::Zero);
+        // the pattern does not change the graph or the instance
+        assert_eq!(zero.graph().unwrap(), f.graph().unwrap());
+        assert!(parse(&format!("{FILE}\n[initial]\npattern = \"waves\"\n")).is_err());
+        assert!(parse(&format!("{FILE}\n[initial]\nfile = \"u0.bin\"\n")).unwrap_err().reason.contains("not read from files yet"));
+        assert!(parse(&FILE.replace("steps = 1000", "steps = 1000\nsource_every = 2")).is_err());
+        assert!(parse(&format!("{FILE}\n[flow]\nvelocity = [1]\n")).is_err());
+    }
+
+    #[test]
+    fn bad_files_are_refused_with_the_line() {
+        let e = parse(&FILE.replace("steps = 1000", "steps = many")).unwrap_err();
+        assert_eq!((e.code, e.place.as_str()), ("E_BAD_INPUT", "line 7"));
+        assert!(parse(&FILE.replace("\"heat\"", "\"soup\"")).is_err());
+        assert!(parse(&FILE.replace("dt = 0.001", "")).unwrap_err().reason.contains("dt"));
+        assert!(parse(&FILE.replace("dt = 0.001", "dt = -0.001")).is_err());
+        assert!(parse(&FILE.replace("[geometry]", "[weather]")).is_err());
+        assert!(parse(&FILE.replace("\"box\"", "\"voxel_file\"")).unwrap_err().reason.contains("not read yet"));
+        assert!(parse(&FILE.replace("alpha = 0.5", "alpha = \"alpha.csv\"")).unwrap_err().reason.contains("not read from files yet"));
+        assert!(parse(&FILE.replace("alpha = 0.5", "alpha = 0.5\nalpha = 0.6")).is_err());
+        assert!(parse(&FILE.replace("spacing = 0.05", "colour = 3")).is_err());
+        // the solver's coefficient is missing: the graph cannot be made
+        assert!(parse(&FILE.replace("alpha = 0.5", "")).unwrap().graph().is_err());
+    }
+}

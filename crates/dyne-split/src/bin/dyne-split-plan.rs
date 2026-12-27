@@ -46,7 +46,11 @@
 //! the device map existed), it keeps its placeholder figures. The device map the plan was made for is written to
 //! `DIR/device.yaml` (the text given, or the generated one) with its canonical `DIR/resource.yaml`. Errors of the
 //! device map are one line of JSON on the standard error output (exit status 1). The splits themselves are the
-//! fixed forms above; a split matched against the device map is `dyne-split-run --split match` for now.
+//! fixed forms above, or **`--split match`**: the model's graph (a grid point exchanges a flux of strength `r` or
+//! `(c·dt/h)²` with its neighbours; a network's rows read values) is matched against the device map
+//! (`dyne_split::plan::partition_graph`), the boards' files are written for that split (device `i` is the device
+//! map's `i`-th device in increasing order of id), and `DIR` also gets the partition plan `plan.json` with its
+//! parts' descriptions. `--split match` needs `--devices`; without it the tool stops with `E_NO_DEVICE_MAP`.
 //!
 //! Writes `DIR/cfg_idx<i>.json` (publish to `dyne/cfg/<node id>` of the board that runs device `i`) and
 //! `DIR/expected.txt` (one line per device: `idx <i> crc32 0x........ vertices <n> links <ids>`). Without `--peers`
@@ -173,7 +177,44 @@ fn main() {
         }
         d
     };
-    let s = if split == "best" {
+    let mut matched = None;
+    let s = if split == "match" {
+        // the model's graph matched against the device map (issue #561); a device map is required
+        let map = given.as_ref().unwrap_or_else(|| SplitError::no_device_map().exit());
+        let part = (|| {
+            use dyne_split::coupling::{Declared, Kind};
+            use dyne_split::rational::Rational;
+            // the boards' models as graphs with declared attributes: a grid point exchanges a flux with its
+            // neighbours, of strength r (heat) or (c dt / h)² (wave); a network's rows read values
+            let strength = match (&net, &wave) {
+                (Some(_), _) => None,
+                (None, Some(w)) => Some(w.nu2),
+                (None, None) => Some(heat.r),
+            };
+            let exact = match strength {
+                Some(x) => Some(Rational::from_f64(x).ok_or_else(|| SplitError::bad_input("--r or --nu2", "not a non-negative number that fits an exact 128-bit fraction"))?),
+                None => None,
+            };
+            let by_face = |_: usize, _: usize| exact.unwrap_or(Rational::ONE);
+            let mut declared = Declared::new();
+            let mut notes = vec!["the boards' model as a graph with declared attributes; no time scale is declared (the options give none)".to_string()];
+            if exact.is_some() {
+                declared.kind = Kind::Flux;
+                declared.strength = Some(&by_face);
+            } else {
+                notes.push("dense network: strengths not analysed (all 1)".to_string());
+            }
+            let cg = dyne_split::entries::vertex_model(&problem, &declared).map_err(SplitError::from)?;
+            let provenance = dyne_split::plan::Provenance { notes, ..Default::default() };
+            let options = dyne_split::plan::PlanOptions { solver: if net.is_some() { "neural" } else { "classical" }.to_string(), ..Default::default() };
+            dyne_split::plan::partition_graph(&cg, map, &dyne_split::matching::Settings::default(), &provenance, &options)
+        })()
+        .unwrap_or_else(|e: SplitError| e.exit());
+        println!("split match: {}", part.matching.label);
+        let s = Split { device: part.matching.device.clone() };
+        matched = Some(part);
+        s
+    } else if split == "best" {
         // a written device map gives the cost model its devices and links; the shorthand keeps the placeholders
         let d = match (&given, &given_resource) {
             (Some(m), Some(r)) if m.generated_from_nodes.is_none() => r.graph().to_devices(),
@@ -234,10 +275,13 @@ fn main() {
                 multilevel(&problem, &d, limited_multilevel())
             }
         }
-        _ => die("--split rect:PXxPY (heat), rows:N (mlp), greedy:N, greedy:s1,s2,..., multilevel:N, multilevel:s1,s2,... or best"),
+        _ => die("--split match, rect:PXxPY (heat), rows:N (mlp), greedy:N, greedy:s1,s2,..., multilevel:N, multilevel:s1,s2,... or best"),
         }
     };
-    let nd = s.device.iter().max().map_or(0, |m| m + 1);
+    let nd = match &given {
+        Some(m) if matched.is_some() => m.map.devices.len(),
+        _ => s.device.iter().max().map_or(0, |m| m + 1),
+    };
     // The split's number of devices and the device map must agree. Without --devices, the number in --split
     // (rect:PXxPY, rows:N, greedy:N, a list of speeds) is the shorthand that generates the map.
     let (map, resource) = match (given, given_resource) {
@@ -308,6 +352,10 @@ fn main() {
     // what the plan was made for: the device map as given or generated, and its canonical resource.yaml
     write_file_atomic(format!("{out}/device.yaml"), map.yaml.as_bytes()).unwrap_or_else(|e| e.exit());
     write_file_atomic(format!("{out}/resource.yaml"), resource.to_yaml().as_bytes()).unwrap_or_else(|e| e.exit());
+    if let Some(part) = &matched {
+        // the partition plan of the matched split, and its parts' descriptions
+        part.write(&out).unwrap_or_else(|e| e.exit());
+    }
     let mut expected = String::new();
     for b in &boards {
         std::fs::write(format!("{out}/cfg_idx{}.json", b.idx), &b.json).unwrap_or_else(|e| die(&format!("{e}")));

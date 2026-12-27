@@ -393,6 +393,29 @@ mod tests {
     }
 
     #[test]
+    fn damaged_text_is_an_error_never_a_panic() {
+        let (f, u, c) = sample();
+        let text = to_text(&CouplingGraph::new(f, u, c).unwrap());
+        // cut anywhere
+        for end in 0..text.len() - 2 {
+            if text.is_char_boundary(end) {
+                assert_eq!(from_text(&text[..end]).unwrap_err().code, "E_BAD_INPUT");
+            }
+        }
+        // one character replaced anywhere: read or refused, and what is read writes back canonically
+        for (i, _) in text.char_indices().step_by(3) {
+            for repl in ["0", "\"", "}", "-", "x"] {
+                let mut t = String::from(&text[..i]);
+                t.push_str(repl);
+                t.push_str(&text[i + text[i..].chars().next().unwrap().len_utf8()..]);
+                if let Ok(g) = from_text(&t) {
+                    assert_eq!(to_text(&from_text(&to_text(&g)).unwrap()), to_text(&g));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hash_sees_every_attribute() {
         let (f, u, c) = sample();
         let h = sha256_hex(&CouplingGraph::new(f.clone(), u.clone(), c.clone()).unwrap());

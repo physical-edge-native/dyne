@@ -370,6 +370,9 @@
 #      on standard error with the code E_UNSUPPORTED_OP that lists every operator with its count and first node, and
 #      no output file; the check itself is Rust (dyne-onnx-ops, crates/dyne-split/src/onnx_ops.rs). Needs numpy and
 #      onnx; required when REQUIRE_ONNX=1 (CI).
+#  91. dyne-core without the standard library (issue #561): `cargo build -p dyne-core --no-default-features` for
+#      wasm32-unknown-unknown (the target this check already needs; a microcontroller target such as
+#      thumbv7em-none-eabihf builds the same way).
 set -euo pipefail
 
 EXE=""
@@ -1905,6 +1908,13 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "onnx-unsupported FAIL (needs: pip install numpy onnx)"; fail=1
 else
   echo "onnx-unsupported SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [91] dyne-core without the standard library (issue #561) =="
+if cargo build -q -p dyne-core --no-default-features --target wasm32-unknown-unknown; then
+  echo "dyne-core no_std PASS (builds for wasm32-unknown-unknown without the std feature)"
+else
+  echo "dyne-core no_std FAIL (issue #561)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
