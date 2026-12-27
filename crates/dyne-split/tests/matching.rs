@@ -202,12 +202,12 @@ fn all_parts_keeps_each_device_near_its_share_and_auto_takes_the_fastest_split()
     let s = wired(2);
     let all = match_split(&d, &s, &Settings::default()).unwrap();
     assert_eq!(sizes(&all), [128, 128]);
-    assert_eq!((all.objective.excess, all.balance_margin), (0, Some((1, 10))));
+    assert_eq!((all.objective.excess, all.balance_tolerance), (0, Some((1, 10))));
     let auto = match_split(&d, &s, &Settings { parts: Parts::Auto, ..Settings::default() }).unwrap();
     assert!(auto.objective.t_exact < all.objective.t_exact);
-    assert_eq!(auto.balance_margin, None);
+    assert_eq!(auto.balance_tolerance, None);
     // a wider margin allows a faster, less even split
-    let wide = match_split(&d, &s, &Settings { balance_margin: (1, 2), ..Settings::default() }).unwrap();
+    let wide = match_split(&d, &s, &Settings { balance_tolerance: (1, 2), ..Settings::default() }).unwrap();
     assert!(wide.objective.t_exact <= all.objective.t_exact);
     assert_eq!(wide.objective.excess, 0);
     // fixed units can make the margin impossible: the smallest deviation is taken and reported
@@ -242,4 +242,71 @@ fn step_times_are_compared_exactly_and_slow_units_count_by_their_rate() {
     let m = match_split(&slow, &wired(2), &Settings::default()).unwrap();
     assert_eq!(sizes(&m), [8, 4]);
     assert_eq!(m.objective.excess, 0);
+}
+
+/// With fewer groups of units than devices, or with `parts = auto`, only some devices are used: the device a unit
+/// is fixed to, and a device with the sensor a unit needs, are among them however slow they are (REQ-SP-6).
+#[test]
+fn a_slow_device_that_units_are_fixed_to_or_whose_sensor_they_need_stays_in_use() {
+    // devices 0 and 1 are twice as fast as device 2
+    let mut s = wired(3);
+    s.devices[2].flops /= 2;
+    s.devices[2].sensors = vec!["thermo".to_string()];
+    for parts in [Parts::All, Parts::Auto] {
+        let settings = Settings { parts, ..Settings::default() };
+        // one unit, fixed to the slow device
+        let mut d = Demand { units: vec![unit(0)], edges: vec![], fields: vec![field("u")] };
+        d.units[0].pin = Some("node2".to_string());
+        let m = match_split(&d, &s, &settings).unwrap();
+        assert_eq!(m.device, vec![2]);
+        assert_eq!(m.unused_devices, vec![0, 1]);
+        // one unit that needs the sensor only the slow device has
+        d.units[0].pin = None;
+        d.units[0].sensor = Some("thermo".to_string());
+        let m = match_split(&d, &s, &settings).unwrap();
+        assert_eq!(m.device, vec![2]);
+        assert_eq!(m.unused_devices, vec![0, 1]);
+        // two units fixed to the slow device and a free one: the free one goes to a fast device
+        let mut d = Demand { units: vec![unit(0), unit(0), unit(0)], edges: vec![], fields: vec![field("u")] };
+        d.units[0].pin = Some("node2".to_string());
+        d.units[1].pin = Some("node2".to_string());
+        let m = match_split(&d, &s, &Settings { parts: Parts::All, ..Settings::default() }).unwrap();
+        assert_eq!(m.device, vec![2, 2, 0]);
+        assert_eq!(m.unused_devices, vec![1]);
+    }
+}
+
+/// When no split is within the tolerance, the deviations from the shares are compared largest first, then the
+/// second largest, and so on; the tolerance is a setting that can be given as text.
+#[test]
+fn outside_the_tolerance_the_deviations_are_compared_largest_first() {
+    // one unit takes half of the compute: a third each is out of reach for three equal devices
+    let mut d = Demand { units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    for (u, c) in d.units.iter_mut().zip([50, 12, 12, 12, 7, 7]) {
+        u.compute = c;
+    }
+    let s = wired(3);
+    let settings = Settings::default();
+    // the rest as 24 + 26, or as 31 + 19: the same largest deviation, the same step time
+    let even = evaluate_assignment(&d, &s, &settings, &[0, 1, 1, 2, 2, 2]).unwrap();
+    let uneven = evaluate_assignment(&d, &s, &settings, &[0, 1, 1, 2, 1, 2]).unwrap();
+    assert_eq!((even.excess, even.t_exact), (uneven.excess, uneven.t_exact));
+    assert!(even.excess > 0 && even.deviations.len() == 3);
+    assert!(even.deviations[1] < uneven.deviations[1] && even < uneven);
+    let m = match_split(&d, &s, &settings).unwrap();
+    assert_eq!(m.objective, even);
+    let mut per_device = [0u64; 3];
+    for (u, &dev) in d.units.iter().zip(&m.device) {
+        per_device[dev] += u.compute;
+    }
+    per_device.sort_unstable();
+    assert_eq!(per_device, [24, 26, 50]);
+
+    let mut wide = Settings::default();
+    wide.set("balance_tolerance", "0.50").unwrap();
+    assert_eq!(wide.balance_tolerance, (1, 2));
+    assert_eq!(match_split(&d, &s, &wide).unwrap().objective.excess, 0);
+    wide.set("balance_tolerance", "1/4").unwrap();
+    assert_eq!(wide.balance_tolerance, (1, 4));
+    assert!(wide.set("balance_tolerance", "a lot").is_err() && wide.set("no_such", "1").is_err());
 }

@@ -17,8 +17,11 @@
 //! one slow network can therefore lead around it over faster ones; [`DeviceGraph::direct`] still says that the two
 //! can talk directly.
 //!
-//! **Sharing.** Devices on a wireless network share its bandwidth: everything that crosses it adds up against its
-//! effective bandwidth. A wired network gives each pair of devices its bandwidth ([`DeviceGraph::loads`]).
+//! **Sharing.** By default devices on a wireless network share its bandwidth: everything that crosses it adds up
+//! against its effective bandwidth; a wired network gives each pair of devices its bandwidth
+//! ([`DeviceGraph::loads`]). [`Sharing`] is the setting that changes this per kind of network
+//! ([`DeviceGraph::new_with`], [`Resource::graph_with`]); each network of the graph says how it is used
+//! ([`GraphNetwork::shared`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -54,11 +57,73 @@ pub struct GraphDevice {
     pub networks: Vec<usize>,
 }
 
+/// How the devices of a network use its bandwidth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// Each pair of devices has the bandwidth to itself.
+    PerPair,
+    /// Everything that crosses the network adds up against its bandwidth.
+    Shared,
+}
+
+/// The sharing model: a setting, not part of the device map. The default is the instructions' (REQ-MAP-7): a
+/// wired network gives each pair of devices its bandwidth, the devices of a wireless network share it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sharing {
+    pub wired: Share,
+    pub wireless: Share,
+}
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Sharing { wired: Share::PerPair, wireless: Share::Shared }
+    }
+}
+
+impl Sharing {
+    /// How a network of this kind is used.
+    pub fn of(&self, kind: NetworkKind) -> Share {
+        match kind {
+            NetworkKind::Wired => self.wired,
+            NetworkKind::Wireless => self.wireless,
+        }
+    }
+
+    /// Reads `wired=pair|shared,wireless=pair|shared` (either part may be left out and keeps its default).
+    pub fn parse(text: &str) -> Result<Sharing, SplitError> {
+        let mut s = Sharing::default();
+        for item in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let bad = || bad_input("sharing", None, format!("expected `wired=pair|shared` or `wireless=pair|shared`, not `{item}`"));
+            let (kind, share) = item.split_once('=').ok_or_else(bad)?;
+            let share = match share.trim() {
+                "pair" => Share::PerPair,
+                "shared" => Share::Shared,
+                _ => return Err(bad()),
+            };
+            match kind.trim() {
+                "wired" => s.wired = share,
+                "wireless" => s.wireless = share,
+                _ => return Err(bad()),
+            }
+        }
+        Ok(s)
+    }
+
+    /// The canonical text, read back by [`Sharing::parse`]: `wired=pair,wireless=shared` for the default.
+    pub fn canonical(&self) -> String {
+        let name = |s: Share| if s == Share::Shared { "shared" } else { "pair" };
+        format!("wired={},wireless={}", name(self.wired), name(self.wireless))
+    }
+}
+
 /// A network of the graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphNetwork {
     pub id: String,
     pub kind: NetworkKind,
+    /// Whether everything that crosses the network adds up against its bandwidth ([`Sharing`]); `false`: each pair
+    /// of devices has the bandwidth to itself.
+    pub shared: bool,
     /// `bandwidth × strength`, in bits per second.
     pub effective_bps: Rational,
     pub latency_s: Rational,
@@ -100,8 +165,8 @@ pub struct NetworkLoad {
     pub load_bps: Rational,
     /// The network's effective bandwidth (the plan's `networks[].capacity_bps`).
     pub capacity_bps: Rational,
-    /// What is held against the capacity: `load_bps` on a wireless network; on a wired one, the largest load of
-    /// one pair of devices, both directions together.
+    /// What is held against the capacity: `load_bps` on a shared network (a wireless one by default); otherwise
+    /// the largest load of one pair of devices, both directions together.
     pub binding_bps: Rational,
 }
 
@@ -114,11 +179,15 @@ pub struct DeviceGraph {
     routes: Vec<Option<Route>>,
     /// Per device, the cloud device it reaches best.
     cloud: Vec<Option<usize>>,
+    /// As `routes`, for the paths of least power ([`DeviceGraph::power_route`]).
+    power_routes: Vec<Option<Route>>,
 }
 
 /// What a path costs, in the order paths are compared.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Cost {
+    /// Joules per bit, summed, when paths are compared by power first; zero otherwise.
+    energy: Rational,
     /// Seconds per bit: the sum of `1 / effective bandwidth`.
     bit_s: Rational,
     latency_s: Rational,
@@ -135,6 +204,11 @@ impl DeviceGraph {
     /// The graph of a resource's current state. `E_BAD_INPUT` if the sums along a path do not fit exact 128-bit
     /// fractions (a [`Resource`] is checked for this when it is made, so [`Resource::graph`] cannot fail).
     pub fn new(resource: &Resource) -> Result<DeviceGraph, SplitError> {
+        DeviceGraph::new_with(resource, &Sharing::default())
+    }
+
+    /// [`DeviceGraph::new`] with a sharing model other than the default.
+    pub fn new_with(resource: &Resource, sharing: &Sharing) -> Result<DeviceGraph, SplitError> {
         let index = |id: &str| resource.devices.iter().position(|d| d.id == id).expect("a resource's networks name its devices");
         let networks: Vec<GraphNetwork> = resource
             .networks
@@ -145,6 +219,7 @@ impl DeviceGraph {
                 GraphNetwork {
                     id: n.id.clone(),
                     kind: n.kind,
+                    shared: sharing.of(n.kind) == Share::Shared,
                     effective_bps: n.effective_bps(),
                     latency_s: n.latency_s,
                     energy_j_per_bit: n.energy_j_per_bit,
@@ -171,19 +246,23 @@ impl DeviceGraph {
             })
             .collect();
         let n = devices.len();
-        let mut g = DeviceGraph { devices, networks, routes: vec![None; n * n], cloud: vec![None; n] };
+        let mut g = DeviceGraph { devices, networks, routes: vec![None; n * n], cloud: vec![None; n], power_routes: vec![None; n * n] };
         // seconds per bit of each network; None: it carries nothing
         let mut per_bit = Vec::with_capacity(g.networks.len());
         for net in &g.networks {
             per_bit.push(if net.effective_bps.is_zero() { None } else { Some(Rational::ONE.checked_div(net.effective_bps).ok_or_else(too_large)?) });
         }
         for a in 0..n {
-            let best = g.shortest(a, &per_bit)?;
-            for (b, cost) in best.into_iter().enumerate().skip(a) {
-                if let Some(c) = cost {
-                    let back = Route { devices: c.devices.iter().rev().copied().collect(), networks: c.networks.iter().rev().copied().collect() };
-                    g.routes[b * n + a] = Some(back);
-                    g.routes[a * n + b] = Some(Route { devices: c.devices, networks: c.networks });
+            for by_power in [false, true] {
+                let best = g.shortest(a, &per_bit, by_power)?;
+                for (b, cost) in best.into_iter().enumerate().skip(a) {
+                    if let Some(c) = cost {
+                        let back = Route { devices: c.devices.iter().rev().copied().collect(), networks: c.networks.iter().rev().copied().collect() };
+                        let there = Route { devices: c.devices, networks: c.networks };
+                        let table = if by_power { &mut g.power_routes } else { &mut g.routes };
+                        table[b * n + a] = Some(back);
+                        table[a * n + b] = Some(there);
+                    }
                 }
             }
         }
@@ -204,19 +283,22 @@ impl DeviceGraph {
             g.cloud[a] = best.map(|(_, c)| c);
         }
         // the sums the accessors return must fit too
-        for r in g.routes.iter().flatten() {
+        for r in g.routes.iter().chain(&g.power_routes).flatten() {
             g.sum(r, |k| g.networks[k].energy_j_per_bit).ok_or_else(too_large)?;
+            g.sum(r, |k| per_bit[k].expect("a network on a path carries data")).ok_or_else(too_large)?;
+            g.sum(r, |k| g.networks[k].latency_s).ok_or_else(too_large)?;
         }
         Ok(g)
     }
 
     /// The best path from `src` to every device (the order of the module's description): Dijkstra's algorithm
-    /// with the whole path in the label, so that ties are settled the same way everywhere.
-    fn shortest(&self, src: usize, per_bit: &[Option<Rational>]) -> Result<Vec<Option<Cost>>, SplitError> {
+    /// with the whole path in the label, so that ties are settled the same way everywhere. With `by_power` the
+    /// summed energy per bit is compared first, and the usual order settles ties.
+    fn shortest(&self, src: usize, per_bit: &[Option<Rational>], by_power: bool) -> Result<Vec<Option<Cost>>, SplitError> {
         let n = self.devices.len();
         let mut best: Vec<Option<Cost>> = vec![None; n];
         let mut done = vec![false; n];
-        best[src] = Some(Cost { bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
+        best[src] = Some(Cost { energy: Rational::ZERO, bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
         if !self.devices[src].alive {
             return Ok(best);
         }
@@ -235,18 +317,19 @@ impl DeviceGraph {
                 let net = &self.networks[k];
                 let bit_s = from.bit_s.checked_add(bit).ok_or_else(too_large)?;
                 let latency_s = from.latency_s.checked_add(net.latency_s).ok_or_else(too_large)?;
+                let energy = if by_power { from.energy.checked_add(net.energy_j_per_bit).ok_or_else(too_large)? } else { Rational::ZERO };
                 for &v in &net.devices {
                     if done[v] {
                         continue;
                     }
                     // compare before building the candidate's lists
-                    let head = (&bit_s, &latency_s, &(from.hops + 1));
+                    let head = (&energy, &bit_s, &latency_s, &(from.hops + 1));
                     if let Some(old) = &best[v] {
-                        if head > (&old.bit_s, &old.latency_s, &old.hops) {
+                        if head > (&old.energy, &old.bit_s, &old.latency_s, &old.hops) {
                             continue;
                         }
                     }
-                    let mut cand = Cost { bit_s, latency_s, hops: from.hops + 1, devices: from.devices.clone(), networks: from.networks.clone() };
+                    let mut cand = Cost { energy, bit_s, latency_s, hops: from.hops + 1, devices: from.devices.clone(), networks: from.networks.clone() };
                     cand.devices.push(v);
                     cand.networks.push(k);
                     if best[v].as_ref().is_none_or(|old| cand < *old) {
@@ -274,6 +357,35 @@ impl DeviceGraph {
     /// The index of the device with this id.
     pub fn device(&self, id: &str) -> Option<usize> {
         self.devices.iter().position(|d| d.id == id)
+    }
+
+    /// A device's position in metres as floating-point numbers (the observed position if there is one, else the
+    /// stated one), for distances. Not for a decision that must be exact.
+    pub fn position(&self, device: usize) -> Option<[f64; 3]> {
+        self.devices[device].pos.map(|p| [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+    }
+
+    /// The square of the distance in metres between a device and a point, exactly (positions are exact numbers):
+    /// `None` if the device has no position or the number does not fit. Squares compare like distances, so the
+    /// nearest device needs no square root.
+    pub fn distance_squared(&self, device: usize, point: [Signed; 3]) -> Option<Rational> {
+        let p = self.devices[device].pos?;
+        let mut sum = Rational::ZERO;
+        for a in 0..3 {
+            // |x - y| for signed exact numbers
+            let d = if p[a].negative == point[a].negative {
+                if p[a].abs >= point[a].abs { p[a].abs.checked_sub(point[a].abs)? } else { point[a].abs.checked_sub(p[a].abs)? }
+            } else {
+                p[a].abs.checked_add(point[a].abs)?
+            };
+            sum = sum.checked_add(d.checked_mul(d)?)?;
+        }
+        Some(sum)
+    }
+
+    /// The devices that can read a sensor of this kind and are alive, in increasing order.
+    pub fn with_sensor(&self, kind: &str) -> Vec<usize> {
+        (0..self.devices.len()).filter(|&d| self.devices[d].alive && self.devices[d].sensors.iter().any(|s| s == kind)).collect()
     }
 
     /// The index of the network with this id.
@@ -327,6 +439,31 @@ impl DeviceGraph {
     /// reverse.
     pub fn route(&self, a: usize, b: usize) -> Option<&Route> {
         self.routes[a * self.devices.len() + b].as_ref()
+    }
+
+    /// The path from `a` to `b` that spends the least energy per bit (the sum of the networks' `energy_j_per_bit`);
+    /// among equals, the order of [`DeviceGraph::route`]. `resource.yaml` records these paths when a power budget
+    /// or a weight on energy is set, and a split may then choose, interface by interface, which of the two paths
+    /// it uses. [`DeviceGraph::route_transfer_s`], [`DeviceGraph::route_latency_s`] and
+    /// [`DeviceGraph::route_energy_j_per_bit`] give what either path costs.
+    pub fn power_route(&self, a: usize, b: usize) -> Option<&Route> {
+        self.power_routes[a * self.devices.len() + b].as_ref()
+    }
+
+    /// Seconds to move `bytes` along a path, latency not included.
+    pub fn route_transfer_s(&self, r: &Route, bytes: u64) -> Option<Rational> {
+        let bits = Rational::new(bytes as u128 * 8, 1)?;
+        r.networks.iter().try_fold(Rational::ZERO, |s, &k| s.checked_add(bits.checked_div(self.networks[k].effective_bps)?))
+    }
+
+    /// The summed latency of the networks of a path, in seconds.
+    pub fn route_latency_s(&self, r: &Route) -> Option<Rational> {
+        self.sum(r, |k| self.networks[k].latency_s)
+    }
+
+    /// The summed energy per bit of the networks of a path, in joules.
+    pub fn route_energy_j_per_bit(&self, r: &Route) -> Option<Rational> {
+        self.sum(r, |k| self.networks[k].energy_j_per_bit)
     }
 
     /// The number of networks between `a` and `b`.
@@ -409,7 +546,7 @@ impl DeviceGraph {
             let r = self.route(f.from, f.to).ok_or_else(|| self.disconnected())?;
             for (h, &k) in r.networks.iter().enumerate() {
                 total[k] = total[k].checked_add(f.bits_per_s).ok_or_else(too_large)?;
-                if self.networks[k].kind == NetworkKind::Wired {
+                if !self.networks[k].shared {
                     let (u, v) = (r.devices[h], r.devices[h + 1]);
                     let e = pairs.entry((k, u.min(v), u.max(v))).or_insert(Rational::ZERO);
                     *e = e.checked_add(f.bits_per_s).ok_or_else(too_large)?;
@@ -423,7 +560,7 @@ impl DeviceGraph {
             .map(|(net, &load_bps)| NetworkLoad {
                 load_bps,
                 capacity_bps: net.effective_bps,
-                binding_bps: if net.kind == NetworkKind::Wireless { load_bps } else { Rational::ZERO },
+                binding_bps: if net.shared { load_bps } else { Rational::ZERO },
             })
             .collect();
         for (&(k, _, _), &load) in &pairs {
@@ -458,7 +595,7 @@ impl DeviceGraph {
                         net.id,
                         decimal(l.binding_bps),
                         decimal(l.capacity_bps),
-                        if net.kind == NetworkKind::Wireless { "wireless: all its devices share it" } else { "wired: the busiest pair of devices" }
+                        if net.shared { "all its devices share it" } else { "the busiest pair of devices" }
                     ),
                     Json::object([
                         ("interface", interfaces.first().map_or(Json::Null, |&i| Json::UInt(i))),
@@ -507,5 +644,15 @@ impl DeviceGraph {
             })
             .collect();
         crate::Devices { devices, links }
+    }
+}
+
+/// The number format a part is generated for (the plan's `parts[].target.numeric`): the data type of a
+/// floating-point model wins over the device's own format; a model without a data type of its own (a physics
+/// problem, a coupling graph given directly) takes the device's.
+pub fn target_numeric(device: Numeric, model: Option<Numeric>) -> Numeric {
+    match model {
+        Some(m @ (Numeric::F32 | Numeric::F64)) => m,
+        _ => device,
     }
 }

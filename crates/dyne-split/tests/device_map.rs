@@ -693,3 +693,214 @@ fn a_tool_with_its_own_number_of_devices_checks_it_against_the_map() {
     // nothing at all
     assert_eq!(DeviceMapInput::for_count(None, None, None).unwrap_err().code, ErrorCode::NoDeviceMap);
 }
+
+#[test]
+fn networks_differ_and_the_sharing_model_is_a_setting() {
+    use dyne_split::device_graph::{Share, Sharing};
+    // three networks that differ in every figure: a strong cable, a weak radio link, a slow serial line
+    let text = "\
+networks:
+  - {id: cable, kind: wired, bandwidth_bps: 50000000, strength: 1, latency_s: 0.0005, energy_j_per_bit: 2e-9, devices: [hub, pc]}
+  - {id: radio, kind: wireless, bandwidth_bps: 4000000, strength: 0.25, latency_s: 0.006, energy_j_per_bit: 6e-8, devices: [hub, s0, s1]}
+  - {id: serial, kind: wired, bandwidth_bps: 115200, latency_s: 0.002, energy_j_per_bit: 1e-8, devices: [s1, tail]}
+devices:
+  - {id: hub, class: cpu, pos: [0, 0, 1]}
+  - {id: pc, class: cpu, pos: [4, 0, 1], sensors: [camera]}
+  - {id: s0, class: mcu, pos: [-1, 2, 0.5], sensors: [temperature]}
+  - {id: s1, class: mcu, pos: [1, 2, 0.5], sensors: [temperature, distance]}
+  - {id: tail, class: mcu}
+";
+    let res = Resource::from_device_map(&DeviceMap::parse(text).unwrap()).unwrap();
+    let g = res.graph();
+    let d = |id: &str| g.device(id).unwrap();
+    let n = |id: &str| g.network(id).unwrap();
+    // each network keeps its own figures; the path pc -> tail adds them up over cable, radio and serial
+    assert_eq!(g.networks[n("radio")].effective_bps, r("1000000"));
+    let route = g.route(d("pc"), d("tail")).unwrap();
+    assert_eq!(route.networks, vec![n("cable"), n("radio"), n("serial")]);
+    assert_eq!(route.devices, vec![d("pc"), d("hub"), d("s1"), d("tail")]);
+    assert_eq!(g.latency_s(d("pc"), d("tail")), Some(r("0.0085")));
+    assert_eq!(g.energy_j_per_bit(d("pc"), d("tail")), Some(r("7.2e-8")));
+    // 1440 bytes = 11520 bits: 11520/5e7 + 11520/1e6 + 11520/115200
+    let t = r("0.0002304").checked_add(r("0.01152")).unwrap().checked_add(r("0.1")).unwrap();
+    assert_eq!(g.transfer_s(d("pc"), d("tail"), 1440), Some(t));
+
+    // the default sharing: the radio is shared, the cables are per pair
+    assert_eq!((g.networks[n("radio")].shared, g.networks[n("cable")].shared, g.networks[n("serial")].shared), (true, false, false));
+    let transfer = |interface: u64, from: &str, to: &str, bps: u64| Transfer { interface, from: d(from), to: d(to), bits_per_s: Rational::from_int(bps) };
+    let flows = [transfer(0, "s0", "hub", 400_000), transfer(1, "s1", "hub", 400_000), transfer(2, "s0", "s1", 300_000)];
+    let shared = g.loads(&flows).unwrap();
+    assert_eq!((shared[n("radio")].load_bps, shared[n("radio")].binding_bps), (r("1100000"), r("1100000")));
+    assert_eq!(g.require_bandwidth(&flows).unwrap_err().code, ErrorCode::InfeasibleBandwidth);
+
+    // the setting: every pair on the radio has its bandwidth to itself; the same flows now fit
+    let per_pair = Sharing::parse("wireless=pair").unwrap();
+    assert_eq!(per_pair, Sharing { wired: Share::PerPair, wireless: Share::PerPair });
+    let gp = res.graph_with(&per_pair);
+    assert!(!gp.networks[n("radio")].shared);
+    let loads = gp.require_bandwidth(&flows).unwrap();
+    assert_eq!((loads[n("radio")].load_bps, loads[n("radio")].binding_bps), (r("1100000"), r("400000")));
+    // and the other way: a cable that is one shared medium
+    let bus = Sharing::parse("wired=shared, wireless=shared").unwrap();
+    let gb = res.graph_with(&bus);
+    assert!(gb.networks[n("serial")].shared && gb.networks[n("cable")].shared);
+    // the paths do not depend on the sharing model; only who is held against the bandwidth does
+    assert_eq!(gb.route(d("pc"), d("tail")), g.route(d("pc"), d("tail")));
+    assert_eq!(Sharing::default().canonical(), "wired=pair,wireless=shared");
+    assert_eq!(Sharing::parse(&bus.canonical()).unwrap(), bus);
+    assert_eq!(Sharing::parse("").unwrap(), Sharing::default());
+    for bad in ["wireless", "radio=shared", "wired=half"] {
+        assert_eq!(Sharing::parse(bad).unwrap_err().code, ErrorCode::BadInput, "{bad}");
+    }
+    // the matcher's view of the devices takes the sharing from the graph
+    let supply = dyne_split::matching::Supply::from_device_graph(&gp);
+    assert!(supply.networks.iter().all(|net| !net.wireless));
+    assert!(dyne_split::matching::Supply::from_device_graph(&g).networks[n("radio")].wireless);
+
+    // positions and sensors, for placing units near devices
+    assert_eq!(g.position(d("s0")), Some([-1.0, 2.0, 0.5]));
+    assert_eq!(g.position(d("tail")), None);
+    let point = [Signed::parse("0.5").unwrap(), Signed::parse("2").unwrap(), Signed::parse("0.5").unwrap()];
+    assert_eq!(g.distance_squared(d("s0"), point), Some(r("2.25")));
+    assert_eq!(g.distance_squared(d("s1"), point), Some(r("0.25")));
+    assert_eq!(g.distance_squared(d("hub"), point), Some(r("4.5")));
+    assert_eq!(g.distance_squared(d("tail"), point), None);
+    assert_eq!(g.with_sensor("temperature"), vec![d("s0"), d("s1")]);
+    assert_eq!(g.with_sensor("camera"), vec![d("pc")]);
+    assert!(g.with_sensor("pressure").is_empty());
+}
+
+/// Two boards with a fast radio network that is costly per bit and a slow, frugal one through a relay.
+const FRUGAL: &str = "\
+version: 1
+networks:
+  - {id: fast, kind: wireless, bandwidth_bps: 10000000, energy_j_per_bit: 1.0e-7, devices: [a, b]}
+  - {id: slow-1, kind: wireless, bandwidth_bps: 100000, energy_j_per_bit: 1.0e-9, devices: [a, relay]}
+  - {id: slow-2, kind: wireless, bandwidth_bps: 100000, energy_j_per_bit: 1.0e-9, devices: [relay, b]}
+devices:
+  - {id: a, class: mcu}
+  - {id: b, class: mcu}
+  - {id: relay, class: mcu}
+";
+
+#[test]
+fn the_path_of_least_power_is_recorded_when_asked_for() {
+    let resource = Resource::from_device_map(&DeviceMap::parse(FRUGAL).unwrap()).unwrap();
+    let g = resource.graph();
+    let (a, b, relay) = (g.device("a").unwrap(), g.device("b").unwrap(), g.device("relay").unwrap());
+    // by time the direct network, by power the two frugal ones through the relay
+    assert_eq!(g.route(a, b).unwrap().devices, vec![a, b]);
+    let frugal = g.power_route(a, b).unwrap();
+    assert_eq!(frugal.devices, vec![a, relay, b]);
+    assert_eq!(g.power_route(b, a).unwrap().devices, vec![b, relay, a]);
+    assert_eq!(g.route_energy_j_per_bit(frugal), Some(r("2e-9")));
+    assert_eq!(g.route_energy_j_per_bit(g.route(a, b).unwrap()), Some(r("1e-7")));
+    assert_eq!(g.route_energy_j_per_bit(g.route(a, b).unwrap()), g.energy_j_per_bit(a, b));
+    // what the frugal path costs in time is there to weigh against it
+    assert_eq!(g.route_transfer_s(frugal, 1000), Some(r("0.16")));
+    assert_eq!(g.route_transfer_s(g.route(a, b).unwrap(), 1000), g.transfer_s(a, b, 1000));
+    assert!(g.route_latency_s(frugal).unwrap() > g.latency_s(a, b).unwrap());
+    // where the two rules agree, the paths are the same
+    assert_eq!(g.power_route(a, relay), g.route(a, relay));
+    assert_eq!(g.power_route(a, a).unwrap().hops(), 0);
+
+    // the file has the section only when asked for; nothing else changes, and both forms read back
+    let plain = resource.to_yaml();
+    assert!(!plain.contains("power_paths"));
+    let with = resource.clone().with_power_paths(true);
+    let text = with.to_yaml();
+    assert!(text.starts_with(&plain));
+    assert_eq!(&text[plain.len()..], "power_paths:\n  - {a: a, b: b, hops: 2, devices: [a, relay, b], networks: [slow-1, slow-2]}\n  - {a: a, b: relay, hops: 1, devices: [a, relay], networks: [slow-1]}\n  - {a: b, b: relay, hops: 1, devices: [b, relay], networks: [slow-2]}\n");
+    assert_eq!(Resource::parse(&text).unwrap(), with);
+    assert_eq!(Resource::parse(&plain).unwrap(), resource);
+    assert_eq!(with.revision, resource.revision);
+    // a device that went silent is on no path of either kind
+    let mut down = with.clone();
+    down.set_alive("relay", false).unwrap();
+    let g = down.graph();
+    assert_eq!(g.power_route(a, b).unwrap().devices, vec![a, b]);
+    assert_eq!(g.power_route(a, relay), None);
+    assert!(down.to_yaml().ends_with("  - {a: a, b: relay, hops: null, devices: [], networks: []}\n  - {a: b, b: relay, hops: null, devices: [], networks: []}\n"));
+}
+
+#[test]
+fn a_changed_device_map_is_taken_into_the_running_resource() {
+    let mut resource = Resource::from_device_map(&DeviceMap::parse(FRUGAL).unwrap()).unwrap();
+    resource.set_alive("relay", false).unwrap();
+    resource.heartbeat("a", r("12.5")).unwrap();
+    resource.set_observed_strength("fast", r("0.5")).unwrap();
+    assert_eq!(resource.revision, 3);
+
+    // the same declarations, written differently: nothing changes
+    let same = FRUGAL.replace("version: 1\n", "version: 1\n# checked on site\n");
+    let before = resource.clone();
+    assert!(!resource.refresh_from_yaml(&same).unwrap());
+    assert_eq!(resource, before);
+
+    // a device joins and one item of another changes: the numbering continues and what was observed stays
+    let grown = FRUGAL.replace("  - {id: b, class: mcu}\n", "  - {id: b, class: mcu, memory_bytes: 524288}\n  - {id: c, class: cpu}\n").replace("devices: [a, b]}", "devices: [a, b, c]}");
+    assert!(resource.refresh_from_yaml(&grown).unwrap());
+    assert_eq!(resource.revision, 4);
+    let device = |res: &Resource, id: &str| res.devices.iter().find(|d| d.id == id).unwrap().clone();
+    assert!(!device(&resource, "relay").observed.alive);
+    assert_eq!(device(&resource, "a").observed.last_heartbeat_s, Some(r("12.5")));
+    assert_eq!(resource.networks.iter().find(|n| n.id == "fast").unwrap().observed_strength, Some(r("0.5")));
+    assert_eq!(device(&resource, "b").memory_bytes, 524288);
+    assert!(device(&resource, "c").observed.alive);
+    assert_eq!(device(&resource, "c").observed.last_heartbeat_s, None);
+    // the derived part is that of the new map in its observed state: made afresh from the same file and brought
+    // to the same observed state, the text differs only in the revision
+    let mut fresh = Resource::from_device_map(&DeviceMap::parse(&grown).unwrap()).unwrap();
+    fresh.set_alive("relay", false).unwrap();
+    fresh.heartbeat("a", r("12.5")).unwrap();
+    fresh.set_observed_strength("fast", r("0.5")).unwrap();
+    assert_eq!(resource.to_yaml().replace("revision: 4\n", "revision: 3\n"), fresh.to_yaml());
+    assert_eq!(Resource::parse(&resource.to_yaml()).unwrap(), resource);
+
+    // a device is taken out of the file: it is gone from the resource, with its networks' lists
+    let shrunk = grown.replace("  - {id: relay, class: mcu}\n", "").replace("devices: [a, relay]}", "devices: [a]}").replace("devices: [relay, b]}", "devices: [b]}");
+    assert!(resource.refresh_from_yaml(&shrunk).unwrap());
+    assert_eq!(resource.revision, 5);
+    assert!(resource.devices.iter().all(|d| d.id != "relay"));
+    // a file that is wrong changes nothing and says where
+    let before = resource.clone();
+    let e = resource.refresh_from_yaml(&shrunk.replace("class: cpu", "class: mainframe")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadInput);
+    assert_eq!(resource, before);
+
+    // polled as a file: only a change of content is taken in, the new resource.yaml is written, a broken file
+    // leaves both as they were and is looked at again
+    let dir = std::env::temp_dir().join(format!("dyne-device-map-poll-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, out) = (dir.join("device.yaml"), dir.join("resource.yaml"));
+    std::fs::write(&file, FRUGAL).unwrap();
+    let mut resource = Resource::from_device_map(&DeviceMap::parse(FRUGAL).unwrap()).unwrap();
+    let mut polled = dyne_split::resource::DeviceFile::new(&file, Some(FRUGAL));
+    assert!(!polled.poll(&mut resource, Some(&out)).unwrap());
+    assert!(!out.exists());
+    std::fs::write(&file, &same).unwrap();
+    assert!(!polled.poll(&mut resource, Some(&out)).unwrap());
+    assert!(!out.exists());
+    std::fs::write(&file, "version: 1\nnetworks: [\n").unwrap();
+    assert!(polled.poll(&mut resource, Some(&out)).is_err());
+    assert!(!out.exists());
+    assert_eq!(resource.revision, 1);
+    std::fs::write(&file, &grown).unwrap();
+    assert!(polled.poll(&mut resource, Some(&out)).unwrap());
+    assert_eq!(resource.revision, 2);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), resource.to_yaml());
+    assert!(!polled.poll(&mut resource, Some(&out)).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_floating_point_model_keeps_its_data_type_on_every_device() {
+    use dyne_split::device_graph::target_numeric;
+    let q = Numeric::from_name("q15.16").unwrap();
+    assert_eq!(target_numeric(q, Some(Numeric::F32)), Numeric::F32);
+    assert_eq!(target_numeric(Numeric::F64, Some(Numeric::F32)), Numeric::F32);
+    assert_eq!(target_numeric(Numeric::F32, Some(Numeric::F64)), Numeric::F64);
+    // a problem without a data type of its own is computed in the device's format
+    assert_eq!(target_numeric(q, None), q);
+    assert_eq!(target_numeric(Numeric::F32, None), Numeric::F32);
+}

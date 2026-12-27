@@ -172,6 +172,10 @@ fn a_network_a_graph_and_a_poisson_problem() {
     let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
     std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
     fails(&["verify", s(&from_graph)], "E_PLAN_VERSION");
+    // and `dyne run` on a rewritten plan of another version stops with the same error, before anything runs
+    let rewritten = read(&net.join("plan.json")).replacen("\"version\":1", "\"version\":2", 1);
+    std::fs::write(net.join("plan.json"), rewritten).unwrap();
+    assert!(fails(&["run", s(&net)], "E_PLAN_VERSION").contains("\"version\":2"));
 
     // the Poisson equation: a global component, solved by iteration
     let poisson = dir.join("poisson.toml");
@@ -259,7 +263,7 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
     assert!(o.status.success(), "{}", text(&o.stderr));
     let err = text(&o.stderr);
     assert_eq!(err.trim_end().lines().count(), 1, "{err}");
-    assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_margin\":\"1/10\""), "{err}");
+    assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_tolerance\":\"1/10\""), "{err}");
     let plan = dyne_split::plan::PartitionPlan::from_json(&read(&warned.join("plan.json"))).unwrap();
     assert_eq!(commands::plan_warnings(&plan).len(), 1);
     assert!(read(&warned.join("plan.json")).contains("W_IMBALANCE"));
@@ -303,5 +307,132 @@ fn a_room_as_a_tiling_gives_the_digest_of_the_planned_run() {
     fails(&["run", s(&heat), "--parts", "2x2x1"], "E_BAD_INPUT");
     fails(&["run", s(&room), "--parts", "2x2"], "E_BAD_INPUT");
     fails(&["run", s(&room), "--parts", "2x0x1"], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The three levels (a GPU's work on smaller GPUs, on CPUs; a CPU's work on microcontrollers) are one command with
+/// another device map: `crates/dyne-split/examples/levels/`.
+#[test]
+fn the_three_levels_are_the_same_command_with_another_device_map() {
+    let levels = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("levels");
+    let model = levels.join("heat.toml");
+    let dir = scratch("levels");
+    let mut final_values = Vec::new();
+    for (map, class, parts) in [("one-gpu", "gpu", 1), ("level-1-small-gpus", "gpu", 3), ("level-2-cpus", "cpu", 4), ("level-3-mcus", "mcu", 8)] {
+        let (devices, out) = (levels.join(format!("{map}.yaml")), dir.join(map));
+        let printed = ok(&["partition", s(&model), "--devices", s(&devices), "-o", s(&out)]);
+        assert!(printed.contains(&format!("{parts} parts")), "{map}: {printed}");
+        // every device of the map holds a part, within 90 % of its memory
+        let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+        let resource = dyne_split::resource::Resource::parse(&read(&out.join("resource.yaml"))).unwrap();
+        assert_eq!(plan.parts.len(), resource.devices.len());
+        for part in &plan.parts {
+            let device = resource.devices.iter().find(|d| d.id == part.device).unwrap();
+            assert_eq!(device.class.name(), class);
+            assert!(part.memory_bytes * 10 <= device.memory_bytes * 9, "{map}: part {} needs {} of {}", part.id, part.memory_bytes, device.memory_bytes);
+        }
+        // except on the one large device, no device could hold the model alone
+        if parts > 1 {
+            let whole: u64 = plan.parts.iter().map(|p| p.units.iter().map(|(a, b)| b - a + 1).sum::<u64>()).sum::<u64>() * 8;
+            assert!(resource.devices.iter().all(|d| whole * 10 > d.memory_bytes * 9), "{map}");
+        }
+        let report = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
+        assert_eq!(report.equal_to_single, Some(true), "{map}");
+        final_values.push(report.values_sha256);
+    }
+    // the same model gives the same result on every level
+    assert!(final_values.windows(2).all(|w| w[0] == w[1]), "{final_values:?}");
+    // what cannot be done says which limit stops it, and writes nothing
+    let out = dir.join("too-few");
+    let err = fails(&["partition", s(&model), "--devices", s(&levels.join("too-few-mcus.yaml")), "-o", s(&out)], "E_INFEASIBLE_MEMORY");
+    assert!(err.contains("\"required_bytes\":") && err.contains("\"available_bytes\":"), "{err}");
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_settings_and_flags_of_partition() {
+    let dir = scratch("settings");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let map = dir.join("device.yaml");
+    std::fs::write(&map, MAP).unwrap();
+    let plan_with = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        let mut args = vec!["partition", s(&heat), "--devices", s(&map), "-o", s(&out)];
+        args.extend_from_slice(extra);
+        ok(&args);
+        read(&out.join("plan.json"))
+    };
+    let plain = plan_with("plain", &[]);
+    // what states the default changes nothing, byte for byte
+    for (k, extra) in [
+        &["--task", "infer"][..],
+        &["--set", "parts=all"],
+        &["--set", "balance_tolerance=0.1"],
+        &["--set", "balance_tolerance=1/10", "--set", "energy_weight=0"],
+        &["--set", "sharing=wired=pair,wireless=shared"],
+        &["--allow-unverified"],
+        &["--allow-suspended"],
+        &["--input-shape", "1,3,8,8"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(plan_with(&format!("same-{k}"), extra), plain, "{extra:?}");
+    }
+    // a setting that differs is a different configuration in the plan
+    let config = |plan: &str| plan.split("\"config_sha256\":\"").nth(1).unwrap()[..64].to_string();
+    let auto = plan_with("auto", &["--set", "parts=auto"]);
+    let loose = plan_with("loose", &["--set", "balance_tolerance=0.5"]);
+    assert_ne!(config(&auto), config(&plain));
+    assert_ne!(config(&loose), config(&plain));
+    assert_ne!(config(&loose), config(&auto));
+    ok(&["verify", s(&dir.join("auto"))]);
+    ok(&["verify", s(&dir.join("loose"))]);
+
+    let out = dir.join("refused");
+    let partition = |extra: &[&'static str]| {
+        let mut args = vec!["partition".to_string(), s(&heat).to_string(), "--devices".to_string(), s(&map).to_string(), "-o".to_string(), s(&out).to_string()];
+        args.extend(extra.iter().map(|x| x.to_string()));
+        args
+    };
+    let refused = |extra: &[&'static str], code: &str| {
+        let args = partition(extra);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let err = fails(&args, code);
+        assert!(!out.exists(), "{extra:?}");
+        err
+    };
+    // values that are not the setting's, names that are no setting, repeats
+    for extra in [
+        &["--set", "parts=some"][..],
+        &["--set", "balance_tolerance=2"],
+        &["--set", "balance_tolerance=wide"],
+        &["--set", "colour=red"],
+        &["--set", "parts"],
+        &["--set", "parts=all", "--set", "parts=auto"],
+        &["--set", "deadline_s=0"],
+        &["--set", "power_budget_w=-1"],
+        &["--set", "sharing=wired=sometimes"],
+        &["--task", "learn"],
+        &["--train-guarantee", "deterministic"],
+        &["--task", "train", "--train-guarantee", "roughly"],
+        &["--input-shape", "1,x"],
+        &["--input-shape", "1,0,8"],
+    ] {
+        refused(extra, "E_BAD_INPUT");
+    }
+    // read and checked, and not implemented: said so, never ignored
+    for (extra, named) in [
+        (&["--set", "deadline_s=0.01"][..], "deadline_s"),
+        (&["--set", "power_budget_w=1.5"], "power_budget_w"),
+        (&["--set", "energy_weight=0.5"], "energy_weight"),
+        (&["--set", "sharing=wired=shared,wireless=shared"], "sharing"),
+        (&["--task", "train"], "train"),
+        (&["--task", "train", "--train-guarantee", "deterministic"], "train"),
+    ] {
+        assert!(refused(extra, "E_MODE_UNSUPPORTED").contains(named), "{extra:?}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

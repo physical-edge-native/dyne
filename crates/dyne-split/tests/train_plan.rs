@@ -1,0 +1,150 @@
+//! Training on a split made by the matcher: memory for the backward pass, and the plan's record of what a step
+//! sends (issue #561).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::entries::dense_network;
+use dyne_split::error::ErrorCode;
+use dyne_split::matching::Settings;
+use dyne_split::plan::{partition_graph, PlanOptions, Provenance};
+use dyne_split::rational::Rational;
+use dyne_split::dense::Arithmetic;
+use dyne_split::train::{partition_for_training, training_memory, difference, sgd_step, sgd_step_on_plan, sgd_step_on_plan_with, training_graph, training_unit_compute, training_unit_memory, DenseLayer, Network, Optimizer, TrainGuarantee};
+
+/// Deterministic numbers in (-1, 1).
+fn numbers(seed: u64, n: usize) -> Vec<f64> {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn network(widths: &[usize]) -> Network {
+    let layers = (1..widths.len())
+        .map(|l| DenseLayer {
+            n_in: widths[l - 1],
+            n_out: widths[l],
+            // Relu between the layers, none at the output (mlp-core's codes 2 and 0)
+            act: if l + 1 < widths.len() { 2 } else { 0 },
+            w: numbers(l as u64, widths[l - 1] * widths[l]),
+            bias: numbers(100 + l as u64, widths[l]),
+        })
+        .collect();
+    Network { layers, weights_f32: false, clip: None, arithmetic: Arithmetic::MLP_CORE }
+}
+
+fn two_devices(memory_bytes: u64) -> DeviceMapInput {
+    let yaml = format!(
+        "version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [a, b]\ndevices:\n  - id: a\n    class: cpu\n    memory_bytes: {memory_bytes}\n  - id: b\n    class: cpu\n    memory_bytes: {memory_bytes}\n"
+    );
+    DeviceMapInput::from_yaml(&yaml).unwrap()
+}
+
+#[test]
+fn the_memory_of_training_is_weights_gradients_optimizer_state_and_kept_values() {
+    let net = network(&[3, 5, 2]);
+    // batch 4, stochastic gradient descent, 8-byte values.
+    // inputs: 8 * 4; hidden rows: 2 * 8 * (3 + 1) + 2 * 8 * 4 + 8 + 8 * 2; output rows: 2 * 8 * (5 + 1) + 2 * 8 * 4 + 8
+    let m = training_unit_memory(&net, 4, Optimizer::Sgd);
+    assert_eq!(m, [32, 32, 32, 152, 152, 152, 152, 152, 168, 168]);
+    // the optimizer's state: one more copy of the weights for momentum, two for Adam
+    assert_eq!(training_unit_memory(&net, 4, Optimizer::Momentum)[3], 152 + 32);
+    assert_eq!(training_unit_memory(&net, 4, Optimizer::Adam)[8], 168 + 2 * 48);
+    // a larger batch keeps more values
+    assert_eq!(training_unit_memory(&net, 64, Optimizer::Sgd)[3], 152 + 2 * 8 * 60);
+    // work: forward 2 * n_in, backward 4 * n_in + 2
+    assert_eq!(training_unit_compute(&net), [0, 0, 0, 20, 20, 20, 20, 20, 32, 32]);
+
+    let rate = Rational::new(10, 1).unwrap();
+    let g = training_graph(&net, rate, 4, Optimizer::Sgd).unwrap();
+    let inference = dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), rate).unwrap();
+    assert_eq!(g.units().iter().map(|u| u.memory).collect::<Vec<_>>(), m);
+    assert_eq!(g.units().iter().map(|u| u.compute).collect::<Vec<_>>(), training_unit_compute(&net));
+    // every coupling and its reverse: the gradient goes back along the same edges
+    assert_eq!(g.couplings().len(), 2 * inference.couplings().len());
+    for c in inference.couplings() {
+        let back = g.coupling(c.dst, c.src).expect("the reverse coupling");
+        assert_eq!((back.strength(), back.bytes), (c.strength(), 8));
+        assert!(g.coupling(c.src, c.dst).is_some());
+    }
+    assert!(training_graph(&net, rate, 0, Optimizer::Sgd).is_err());
+}
+
+#[test]
+fn a_split_that_holds_inference_can_be_too_small_for_training() {
+    let net = network(&[8, 16, 16, 4]);
+    let rate = Rational::new(10, 1).unwrap();
+    let settings = Settings { explain: false, ..Settings::default() };
+    let inference = dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), rate).unwrap();
+    let training = training_graph(&net, rate, 16, Optimizer::Sgd).unwrap();
+    let weights: u64 = inference.units().iter().map(|u| u.memory).sum();
+    let with_training: u64 = training.units().iter().map(|u| u.memory).sum();
+    assert!(with_training > 2 * weights - 8 * 8, "{with_training} against {weights}");
+    // two devices that hold the weights with room to spare, but not the training step
+    let small = two_devices(weights);
+    let plan = |graph, devices: &DeviceMapInput| partition_graph(graph, devices, &settings, &Provenance::default(), &PlanOptions::default());
+    assert!(plan(&inference, &small).is_ok());
+    let e = plan(&training, &small).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasibleMemory);
+
+    // the same through the one call for the task: the error says how the amount is made up
+    let e = partition_for_training(&net, &small, &settings, rate, 16, Optimizer::Adam).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasibleMemory);
+    let m = training_memory(&net, 16, Optimizer::Adam);
+    assert_eq!(m.total(), training_unit_memory(&net, 16, Optimizer::Adam).iter().sum::<u64>());
+    assert_eq!((m.gradients, m.optimizer_state), (m.weights, 2 * m.weights));
+    let d = e.details.to_json();
+    for (key, value) in [("weights_bytes", m.weights), ("gradients_bytes", m.gradients), ("optimizer_state_bytes", m.optimizer_state), ("activations_bytes", m.activations), ("batch", 16)] {
+        assert!(d.contains(&format!("\"{key}\":{value}")), "{key} in {d}");
+    }
+    assert!(d.contains("\"required_bytes\":") && d.contains("\"available_bytes\":"), "{d}");
+    // a larger batch needs more: the amount of kept values grows with it
+    assert!(training_memory(&net, 64, Optimizer::Sgd).activations == 4 * training_memory(&net, 16, Optimizer::Sgd).activations);
+    assert!(partition_for_training(&net, &two_devices(2 * with_training), &settings, rate, 16, Optimizer::Sgd).is_ok());
+
+    // with enough memory: every part's memory includes what its units keep for the backward pass
+    let roomy = two_devices(2 * with_training);
+    let mut p = plan(&training, &roomy).unwrap();
+    let per_unit = training_unit_memory(&net, 16, Optimizer::Sgd);
+    for part in &p.matching.parts {
+        let kept: u64 = part.units.iter().flat_map(|&(a, b)| a..=b).map(|u| per_unit[u]).sum();
+        assert!(part.memory_bytes >= kept, "part {}: {} bytes recorded, {kept} kept by its units", part.id, part.memory_bytes);
+        assert!(part.memory_bytes <= 2 * with_training * 9 / 10);
+    }
+    for (k, part) in p.plan.parts.iter().enumerate() {
+        assert_eq!(part.memory_bytes, p.matching.parts[k].memory_bytes);
+    }
+
+    // the step on the plan's split: the bits of one device, and the plan records what was sent
+    let inputs: Vec<Vec<f64>> = (0..16).map(|s| numbers(200 + s, 8)).collect();
+    let targets: Vec<Vec<f64>> = (0..16).map(|s| numbers(300 + s, 4)).collect();
+    let single = sgd_step(&net, &inputs, &targets, 0.01).unwrap();
+    assert!(p.plan.interfaces.iter().all(|i| i.training.is_none()));
+    let split = sgd_step_on_plan(&net, &mut p, &inputs, &targets, 0.01).unwrap();
+    assert!(split.step.gradients.same_bits(&single.gradients));
+    assert!(split.step.updated.same_bits(&single.updated));
+    assert_eq!(p.plan.interfaces.len(), 1);
+    let i = &p.plan.interfaces[0];
+    let sent = split.interfaces();
+    assert_eq!(i.training, Some((sent[0].forward_bytes, sent[0].backward_bytes)));
+    assert!(sent[0].forward_bytes > 0 && sent[0].backward_bytes > 0);
+    assert_eq!(i.bytes, sent[0].forward_bytes + sent[0].backward_bytes);
+    // the deterministic guarantee: fewer bytes back, the same bits every time, close to one device's result
+    let mut p2 = plan(&training, &roomy).unwrap();
+    let fast = sgd_step_on_plan_with(&net, &mut p2, &inputs, &targets, 0.01, TrainGuarantee::Deterministic).unwrap();
+    let again = sgd_step_on_plan_with(&net, &mut plan(&training, &roomy).unwrap(), &inputs, &targets, 0.01, TrainGuarantee::Deterministic).unwrap();
+    assert!(fast.step.updated.same_bits(&again.step.updated) && fast.step.gradients.same_bits(&again.step.gradients));
+    let fast_sent = fast.interfaces();
+    assert_eq!(fast_sent[0].forward_bytes, sent[0].forward_bytes);
+    assert!(fast_sent[0].backward_bytes < sent[0].backward_bytes, "{} against {}", fast_sent[0].backward_bytes, sent[0].backward_bytes);
+    let d = difference(&single, &fast.step);
+    assert!(d.parameters_relative_l2 < 1e-12 && d.loss_relative == 0.0, "{d:?}");
+    assert_eq!(difference(&single, &split.step).parameters_relative_l2, 0.0);
+    assert_eq!((TrainGuarantee::Deterministic.name(), TrainGuarantee::from_name("bit_exact")), ("deterministic", Some(TrainGuarantee::BitExact)));
+    let json = p.plan.to_json();
+    assert!(json.contains(&format!("\"forward_bytes\":{}", sent[0].forward_bytes)) && json.contains(&format!("\"backward_bytes\":{}", sent[0].backward_bytes)), "{json}");
+}

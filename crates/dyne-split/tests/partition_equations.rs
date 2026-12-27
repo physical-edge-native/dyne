@@ -299,3 +299,18 @@ fn a_wall_in_the_box_is_named_as_a_source_of_the_decisions() {
     assert_eq!(open.plan.input.template_sha256, p.plan.input.template_sha256);
     assert_ne!(open.plan.input.instance_sha256, p.plan.input.instance_sha256);
 }
+
+/// A field whose stability cannot be verified stops the partition unless the caller allows it; allowed, the plan
+/// says `unverified` (REQ-ST-3).
+#[test]
+fn an_unverifiable_field_stops_unless_allowed() {
+    let mut t = equations::heat();
+    t.fields[0].stability.clear();
+    t.fields[0].unconditional = false;
+    let devices = DeviceMapInput::from_yaml(ROOM).unwrap();
+    let e = partition_instance(&t, &instance(&[8, 8]), &devices, &Settings::default(), &PlanOptions::default()).err().expect("must stop");
+    assert_eq!(e.code, dyne_split::error::ErrorCode::StabilityUnverified);
+    let allowed = PlanOptions { allow_unverified: true, ..PlanOptions::default() };
+    let p = partition_instance(&t, &instance(&[8, 8]), &devices, &Settings::default(), &allowed).unwrap();
+    assert_eq!(p.plan.guarantees.stability.status, "unverified");
+}
