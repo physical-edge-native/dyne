@@ -29,7 +29,7 @@
 //!   - {at_s: 1.0, hold_heartbeat: b, for_s: 0.6}
 //!   - {step: 300, flip_bit: 0, unit: 17}    # or part: 2 (the part's first unit): the state after step 300
 //!   - {step: 40, device_yaml: other.yaml}   # from then on device.yaml is read from this file
-//!   - {step: 100, lose_messages: 20, network: radio}
+//!   - {step: 100, lose_messages: 20, network: radio}         # to_device: b may be added; misses are counted per network
 //!   - {step: 50, heartbeat: b, pos: [3, 0, 1], zone: hall}   # a heartbeat that says where the device is
 //!   - {step: 60, observe_strength: 0.25, network: radio}
 //! ```
@@ -390,7 +390,7 @@ fn number_json(x: f64) -> String {
 /// The statistics of a run as JSON, on one line.
 ///
 /// Keys: `steps`, `steps_computed`, `final_sha256`, `final_values`, `step_sha256` (one per step: the hash of the
-/// state after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, plan}` (`plan`:
+/// state after it), `step_max` (one per step: the largest value after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, devices, plan}` (`device`: the device the cause names; `devices`: the devices that run the plan from `step` on, each of which switched at that step; `plan`:
 /// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
 /// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
@@ -404,10 +404,11 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"final_sha256\":{},", s(&crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
     out += &std::format!("\"final_values\":{},", list(state.iter().map(|x| number_json(*x)).collect()));
     out += &std::format!("\"step_sha256\":{},", list(record.steps.iter().map(|st| s(&st.state_sha256)).collect()));
+    out += &std::format!("\"step_max\":{},", list(record.steps.iter().map(|st| number_json(st.largest)).collect()));
     let switches = stats.switches.iter().enumerate().map(|(k, w)| {
         let plan = plans.iter().find(|p| p.0 == k).map_or("null".to_string(), |p| s(&p.1));
         std::format!(
-            "{{\"step\":{},\"at_s\":{},\"cause\":{},\"device\":{},\"to\":{},\"revision\":{},\"changed\":{},\"moved_units\":{},\"plan\":{plan}}}",
+            "{{\"step\":{},\"at_s\":{},\"cause\":{},\"device\":{},\"to\":{},\"revision\":{},\"changed\":{},\"moved_units\":{},\"devices\":{},\"plan\":{plan}}}",
             w.step,
             secs(w.at_ns),
             s(w.cause.name()),
@@ -415,7 +416,8 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
             s(if w.to == crate::heal::SwitchTo::Fallback { "fallback" } else { "rebuilt" }),
             w.revision,
             w.changed,
-            w.moved_units
+            w.moved_units,
+            list(w.devices.iter().map(|d| s(d)).collect())
         )
     });
     out += &std::format!("\"switches\":{},", list(switches.collect()));
@@ -446,7 +448,7 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
         return Ok((Input::Problem { file, text: text.clone() }, std::boxed::Box::new(stepper), std::format!("{}\n{text}", "problem"), Some(steps)));
     }
     if dir.join("model.dynm").exists() || dir.join("body.xml").exists() {
-        return Err(SplitError::mode_unsupported("self-healing run", "a network or a joint tree cannot yet be run under self-healing; a heat problem and a coupling graph can"));
+        return Err(SplitError::mode_unsupported("self-healing run", "a network or a joint tree cannot yet be run under self-healing; a built-in problem and a coupling graph can"));
     }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     let stepper = CountingStepper::new(&Demand::from_graph(&graph))?;
@@ -543,14 +545,18 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let parts = run.plan().parts.len();
     let (stats, mut record, state) = run.finish();
     record.model = model;
+    // the hash and the values printed are those of `dyne run`: one value per unit for wave and vibration (the
+    // state also holds the value one step earlier), all of the state otherwise
+    let leapfrog = matches!(&input, Input::Problem { file, .. } if file.kind == "wave" || file.kind == "vibration");
+    let values: Vec<f64> = if leapfrog { state.iter().step_by(2).copied().collect() } else { state.clone() };
     if let Some(folder) = &args.record {
         std::fs::create_dir_all(folder).map_err(|e| SplitError::io(folder, &e))?;
         crate::error::write_file_atomic(folder.join("record.txt"), record.to_text().as_bytes())?;
     }
     if let Some(path) = &args.stats {
-        crate::error::write_file_atomic(path, stats_json(&stats, &record, &state, &plans).as_bytes())?;
+        crate::error::write_file_atomic(path, stats_json(&stats, &record, &values, &plans).as_bytes())?;
     }
-    let sha = crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    let sha = crate::sha256::sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
     let mut text = std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n");
     text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
     for w in &stats.warnings {
@@ -559,11 +565,12 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     if single.is_some() {
         let Input::Problem { file, .. } = &input else { unreachable!("checked above") };
         let b = BuiltinStepper::from_problem(file)?;
-        let mut reference = b.initial.clone();
-        let alone = ExchangeTable { part: std::vec![0; n], parts: 1, flows: Vec::new(), interval: std::vec![1; n] };
+        let (units, w) = (b.units(), b.width());
+        let mut reference = b.initial();
+        let alone = ExchangeTable { part: std::vec![0; units], parts: 1, flows: Vec::new(), interval: std::vec![1; units] };
         for s in 0..steps {
             for &(u, v) in &rt.inputs {
-                reference[u] += v;
+                reference[u * w] += v;
             }
             reference = b.step(s, &reference, &alone)?;
         }

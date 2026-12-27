@@ -7,15 +7,20 @@ The onnx package builds its node test cases (a model of one node, inputs, expect
 dyne-onnx-ops --supported, the table in crates/dyne-split/src/onnx_ops.rs, which is longer than the list of
 operators that scripts/onnx_import.py converts to a dense network), leaves out the
 "_expanded" variants (the same node rewritten with other operators), writes each case's model and tensors to DIR
-and runs dyne-onnx-run (Rust, crates/dyne-split/src/onnx_run.rs) on it with --rtol 1e-5 --atol 1e-7. Nothing is
+and runs dyne-onnx-run (Rust, crates/dyne-split/src/onnx_run.rs) on it with --rtol 1e-5 --atol 1e-5. Nothing is
 decided here: the comparison and the refusals are dyne-onnx-run's.
 
 Result per case: PASS (within the tolerance), FAIL (outside it), or REFUSED with the error code when the
 evaluator states that it does not implement that form (another data type, a tensor of more dimensions).
 The exit status is 0 if no case fails and every case in REQUIRED passes. --list prints the names by result.
 
-The tolerance: |got - expected| <= 1e-7 + 1e-5 * |expected|. The absolute part matters only next to zero, where
-the expected value itself is a 32-bit rounding of a tiny number.
+The tolerance: |got - expected| <= 1e-5 * (1 + |expected|), the measure of the requirement itself. The absolute
+part matters next to zero: the expected values are 32-bit results of sums of many terms, so an element that
+should be about zero carries an error of about 1e-7 of the terms' size, far more than 1e-5 of its own size.
+
+The cases in WITNESS are compared with ONNX Runtime's result for the same model and inputs instead of the
+package's expected values, each for the reason written next to its name. Without onnxruntime such a case is
+reported as skipped (--require-ort makes that a failure).
 
 With the onnxruntime package installed it also compares dyne-onnx-run with ONNX Runtime: two dense networks
 (Gemm and Tanh, 32-bit and 64-bit weights, from scripts/onnx_check.py's helper) on a batch of 100 random inputs
@@ -45,6 +50,24 @@ REQUIRED = [
     'test_gemm_transposeA', 'test_gemm_transposeB', 'test_matmul_2d', 'test_relu', 'test_sigmoid',
     'test_sigmoid_example', 'test_tanh', 'test_tanh_example',
 ]
+
+
+# cases whose expected values in the onnx package cannot be met to 1e-5 by any exact computation
+WITNESS = {
+    # the package writes this case's expected values with 4 decimals; ONNX Runtime is 2.9e-4 away from them too
+    'test_averagepool_2d_ceil_last_window_starts_on_pad': 'the expected values are written to 4 decimals',
+}
+
+
+def onnxruntime_outputs(model_path, model, inputs):
+    """ONNX Runtime's outputs for a case, or None if onnxruntime is not installed."""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return None
+    names = [i.name for i in model.graph.input]
+    session = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+    return session.run(None, dict(zip(names, inputs)))
 
 
 def main():
@@ -94,7 +117,13 @@ def main():
             if not all(isinstance(x, np.ndarray) for x in inputs + outputs):
                 verdicts.append('REFUSED (an input or output is a list or an optional value, not a tensor)')
                 continue
-            cmd = [a.run_bin, model_path, '--rtol', '1e-5', '--atol', '1e-7']
+            if c.name in WITNESS:
+                outputs = onnxruntime_outputs(model_path, c.model, inputs)
+                if outputs is None:
+                    verdicts.append('FAIL (needs onnxruntime: ' + WITNESS[c.name] + ')' if a.require_ort
+                                    else 'REFUSED (skipped without onnxruntime: ' + WITNESS[c.name] + ')')
+                    continue
+            cmd = [a.run_bin, model_path, '--rtol', '1e-5', '--atol', '1e-5']
             for kind, arrays in (('input', inputs), ('expect', outputs)):
                 for i, arr in enumerate(arrays):
                     p = os.path.join(d, f'{kind}_{k}_{i}.pb')
@@ -124,6 +153,9 @@ def main():
             print(f'{results[n]} {n}')
     for n in failed:
         print(f'{n}: {results[n]}')
+    for n in sorted(WITNESS):
+        if n in results:
+            print(f'{n}: compared with ONNX Runtime, not with the package ({WITNESS[n]}): {results[n]}')
     for n in missing:
         print(f'required case {n}: {results.get(n, "not in this version of the onnx package")}')
     by_op = {}

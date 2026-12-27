@@ -1,0 +1,171 @@
+//! Local time steps: where the heat coefficient is large, the places take several small steps within one step;
+//! the split run equals the single run bit for bit (issue #561).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::entries::{builtin, builtin_template};
+use dyne_split::error::ErrorCode;
+use dyne_split::exec::{ExchangeTable, Flow};
+use dyne_split::matching::Settings;
+use dyne_split::multirate_run::{run_heat_multirate, run_heat_multirate_single};
+use dyne_split::plan::{partition_instance, PlanOptions};
+use dyne_split::rational::Rational;
+use dyne_split::template::{check_stability, substeps, Boundary, Coefficient, ProblemInstance};
+
+fn r(n: u128, d: u128) -> Rational {
+    Rational::new(n, d).unwrap()
+}
+
+fn devices(n: usize) -> String {
+    let ids: Vec<String> = (0..n).map(|i| format!("pc-{i}")).collect();
+    let mut y = format!("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [{}]\ndevices:\n", ids.join(", "));
+    for id in ids {
+        y.push_str(&format!("  - id: {id}\n    class: cpu\n"));
+    }
+    y
+}
+
+/// A 14 x 10 plate with `alpha dt / dx² = 1/8` (the limit in 2D is 1/4), and a 3 x 4 block where the coefficient
+/// is five times as large: 5/8 there, so the block needs 3 small steps.
+fn plate(boundary: Boundary) -> (ProblemInstance, Vec<bool>) {
+    let (nx, ny) = (14usize, 10usize);
+    let slow = r(5, 16);
+    let block: Vec<bool> = (0..nx * ny).map(|p| (5..8).contains(&(p % nx)) && (3..7).contains(&(p / nx))).collect();
+    let values = block.iter().map(|&b| if b { r(25, 16) } else { slow }).collect();
+    let mut inst = ProblemInstance::new(&[nx as u32, ny as u32], r(1, 20), r(1, 1000));
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: slow, values: Some(values) });
+    inst.boundary = boundary;
+    (inst, block)
+}
+
+fn start(n: usize) -> Vec<f64> {
+    (0..n).map(|i| 1.0 + (i % 7) as f64 * 0.125 + if i > n / 3 { 0.5 } else { 0.0 }).collect()
+}
+
+#[test]
+fn without_the_setting_the_problem_is_unstable_and_with_it_the_block_takes_three_small_steps() {
+    let (mut inst, block) = plate(Boundary::Insulated);
+    let t = builtin_template("heat").unwrap();
+    let plain = builtin("heat", &inst).unwrap();
+    let e = check_stability(&t, &inst, true).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unstable);
+    inst.local_time_steps = true;
+    let check = check_stability(&t, &inst, true).unwrap();
+    assert_eq!((check.method, check.max_substeps), ("multirate-local-cfl", 3));
+    assert!(check.evidence.iter().all(|e| e.holds));
+    // 5/8 over 3 small steps: 5/24 <= 1/4
+    assert_eq!((check.evidence[0].value, check.evidence[0].limit), (r(5, 24), r(1, 4)));
+    let sub = substeps(&t, &inst).unwrap();
+    assert!(sub[0].iter().zip(&block).all(|(&m, &b)| m == if b { 3 } else { 1 }));
+    // the graph: the block is one group and costs three times as much; the rest is as without the setting
+    let made = builtin("heat", &inst).unwrap();
+    assert_eq!(made.substeps, sub[0]);
+    assert_ne!(made.instance_sha256, plain.instance_sha256);
+    let groups: Vec<Option<u64>> = made.graph.units().iter().map(|u| u.group).collect();
+    let first = block.iter().position(|&b| b).unwrap();
+    for (p, &b) in block.iter().enumerate() {
+        assert_eq!(groups[p], if b { groups[first] } else { None });
+        assert_eq!(made.graph.units()[p].compute, plain.graph.units()[p].compute * if b { 3 } else { 1 });
+    }
+    assert!(groups[first].is_some());
+    assert_eq!(made.graph.couplings(), plain.graph.couplings());
+    // a uniform, stable problem has no fast place, with or without the setting
+    let mut even = ProblemInstance::new(&[6, 6], r(1, 20), r(1, 1000)).with("alpha", r(5, 16));
+    even.local_time_steps = true;
+    let c = check_stability(&t, &even, true).unwrap();
+    assert_eq!((c.method, c.max_substeps), ("explicit-step-limit", 1));
+    assert!(builtin("heat", &even).unwrap().graph.units().iter().all(|u| u.group.is_none()));
+}
+
+#[test]
+fn the_split_run_equals_the_single_run_bit_for_bit_and_stays_bounded() {
+    for boundary in [Boundary::Insulated, Boundary::Fixed, Boundary::Periodic] {
+        let (mut inst, block) = plate(boundary);
+        inst.local_time_steps = true;
+        let initial = start(block.len());
+        let steps = 300;
+        let one = run_heat_multirate_single(&inst, &initial, steps).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let (lo, hi) = initial.iter().fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+        let (lo, hi) = if boundary == Boundary::Fixed { (0.0, hi) } else { (lo, hi) };
+        for s in &one {
+            assert!(s.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12), "the single run leaves the range of its start");
+        }
+        if boundary != Boundary::Fixed {
+            // what leaves one side of a face arrives on the other
+            let (a, b): (f64, f64) = (initial.iter().sum(), one[steps as usize - 1].iter().sum());
+            assert!((a - b).abs() < 1e-10 * a.abs(), "the total moved from {a} to {b}");
+        }
+        assert_ne!(one[steps as usize - 1], initial);
+        let alone = run_heat_multirate(&inst, &initial, None, steps).unwrap();
+        assert!(alone.measured.is_empty() && alone.states == one);
+        // two devices from a partition plan (the plan keeps the block on one part), then strips by hand
+        let map = DeviceMapInput::from_yaml(&devices(2)).unwrap();
+        let part = partition_instance(&builtin_template("heat").unwrap(), &inst, &map, &Settings::default(), &PlanOptions::default())
+            .unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let planned = part.plan.exchange_table(&part.demand).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let first = block.iter().position(|&b| b).unwrap();
+        assert!(block.iter().enumerate().all(|(p, &b)| !b || planned.part[p] == planned.part[first]));
+        // three strips along x with the block inside the middle one, and four parts that cut along the block's edges
+        let strips = strips_table(&[5, 9], boundary == Boundary::Periodic);
+        let tight = strips_table(&[5, 8, 11], boundary == Boundary::Periodic);
+        for (name, table) in [("plan", &planned), ("three strips", &strips), ("four strips", &tight)] {
+            let run = run_heat_multirate(&inst, &initial, Some(table), steps).unwrap_or_else(|e| panic!("{name}: {}", e.to_json()));
+            for (s, (a, b)) in run.states.iter().zip(&one).enumerate() {
+                assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{name}: step {} differs from one device", s + 1);
+            }
+            assert!(run.measured.iter().any(|m| m.bytes > 0));
+            assert!(run.measured.iter().all(|m| m.bytes == m.bytes_per_exchange * steps));
+        }
+    }
+}
+
+/// The 14 x 10 plate cut into strips along x at the given columns: every unit's value goes to the neighbouring
+/// strip that reads it.
+fn strips_table(cuts: &[usize], periodic: bool) -> ExchangeTable {
+    let (nx, ny) = (14usize, 10usize);
+    let strip = |x: usize| cuts.iter().filter(|&&c| x >= c).count();
+    let part: Vec<usize> = (0..nx * ny).map(|p| strip(p % nx)).collect();
+    let mut sends: std::collections::BTreeMap<(usize, usize), std::collections::BTreeSet<usize>> = Default::default();
+    for p in 0..nx * ny {
+        let x = p % nx;
+        let mut reads = Vec::new();
+        if x + 1 < nx {
+            reads.push(p + 1);
+        } else if periodic {
+            reads.push(p + 1 - nx);
+        }
+        if x > 0 {
+            reads.push(p - 1);
+        } else if periodic {
+            reads.push(p + nx - 1);
+        }
+        for q in reads {
+            if part[q] != part[p] {
+                sends.entry((part[p], part[q])).or_default().insert(p);
+            }
+        }
+    }
+    let flows = sends
+        .into_iter()
+        .map(|((from, to), units)| Flow { interface: 0, from, to, units: units.into_iter().collect(), period_steps: 1, phase_steps: 0 })
+        .collect();
+    ExchangeTable { part, parts: cuts.len() + 1, flows, interval: vec![1; nx * ny] }
+}
+
+#[test]
+fn a_table_that_cuts_the_block_and_an_instance_without_the_setting_are_refused() {
+    let (mut inst, block) = plate(Boundary::Insulated);
+    let initial = start(block.len());
+    let e = run_heat_multirate_single(&inst, &initial, 1).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadInput);
+    inst.local_time_steps = true;
+    // left and right halves: the cut at x = 7 goes through the block (x = 5..8)
+    let nx = 14usize;
+    let part: Vec<usize> = (0..block.len()).map(|p| usize::from(p % nx >= 7)).collect();
+    let border = |x: usize| (0..block.len()).filter(|p| p % nx == x).collect::<Vec<_>>();
+    let flow = |from: usize, to: usize, units: Vec<usize>| dyne_split::exec::Flow { interface: 0, from, to, units, period_steps: 1, phase_steps: 0 };
+    let table = dyne_split::exec::ExchangeTable { part, parts: 2, flows: vec![flow(0, 1, border(6)), flow(1, 0, border(7))], interval: vec![1; block.len()] };
+    let e = run_heat_multirate(&inst, &initial, Some(&table), 1).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalid);
+}

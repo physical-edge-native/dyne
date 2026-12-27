@@ -103,7 +103,9 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Conv"),
     both("Div"),
     both("Elu"),
+    both("Equal"),
     both("Erf"),
+    both("Expand"),
     both("Flatten"),
     both("Gather"),
     both("Gelu"),
@@ -121,6 +123,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Relu"),
     both("Reshape"),
     both("ScatterND"),
+    both("Shape"),
     both("Sigmoid"),
     both("Slice"),
     both("Softmax"),
@@ -130,6 +133,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Tanh"),
     both("Transpose"),
     both("Unsqueeze"),
+    both("Where"),
 ];
 
 /// Whether [`OpGraph::from_onnx`] reads operator `op` of `domain` (the default domain is `""` or `ai.onnx`).
@@ -239,6 +243,8 @@ pub enum Unary {
     Gelu { tanh: bool },
     Sqrt,
     Clip(f64, f64),
+    /// A whole number as a number of the model's format (`Cast` of computed whole numbers).
+    Number,
 }
 
 /// An element-by-element operator of two operands, with ONNX's broadcasting of shapes.
@@ -249,6 +255,8 @@ pub enum Binary {
     Mul,
     Div,
     Pow,
+    /// 1 where the two are equal, else 0 (a whole number: a condition).
+    Equal,
 }
 
 /// What a node computes. The definitions, element by element, are in [`crate::oprun`].
@@ -278,6 +286,8 @@ pub enum Op {
     Unary { x: ValueId, f: Unary },
     /// Output element `i` reads `a[ia[i]]` and `b[ib[i]]`.
     Binary { a: ValueId, b: ValueId, f: Binary, ia: Vec<u32>, ib: Vec<u32> },
+    /// `Where`: output element `i` is `a[ia[i]]` where `c[ic[i]]` is not zero, else `b[ib[i]]`.
+    Where { c: ValueId, a: ValueId, b: ValueId, ic: Vec<u32>, ia: Vec<u32>, ib: Vec<u32> },
     /// `BatchNormalization` that could not be folded; `x` is `[N, C, ...]`, the others `[C]`.
     BatchNorm { x: ValueId, scale: ValueId, bias: ValueId, mean: ValueId, var: ValueId, eps: f64 },
 }
@@ -286,7 +296,7 @@ impl Op {
     /// Whether every output element is computed from one element of the value before it (and constants): such
     /// elements are not points.
     pub fn is_elementwise(&self) -> bool {
-        matches!(self, Op::Unary { .. } | Op::Binary { .. } | Op::BatchNorm { .. } | Op::Lookup { .. })
+        matches!(self, Op::Unary { .. } | Op::Binary { .. } | Op::BatchNorm { .. } | Op::Lookup { .. } | Op::Where { .. })
     }
 
     /// The values the node reads.
@@ -299,6 +309,7 @@ impl Op {
             Op::ScatterAdd { data, updates, .. } => vec![*data, *updates],
             Op::Lookup { table, indices, .. } => vec![*table, *indices],
             Op::Binary { a, b, .. } => vec![*a, *b],
+            Op::Where { c, a, b, .. } => vec![*a, *b, *c],
             Op::BatchNorm { x, scale, bias, mean, var, .. } => vec![*x, *scale, *bias, *mean, *var],
         }
     }
@@ -392,7 +403,8 @@ impl OpGraph {
         self.params.iter().map(|&v| self.values[v].len() as u64).sum()
     }
 
-    /// Reads a model from the bytes of an ONNX file. `input_shapes` fixes the shape of inputs by name; an input
+    /// Reads a model from the bytes of an ONNX file. `input_shapes` fixes the shape of inputs by name (the empty
+    /// name stands for the model's first input); an input
     /// with an open dimension that is not fixed this way stops with `E_DYNAMIC_SHAPE`. Operators outside
     /// [`OPERATORS`] stop with `E_UNSUPPORTED_OP` (all listed); a form of a listed operator that is not read
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
@@ -464,7 +476,9 @@ impl OpGraph {
         }
         for name in &model.inputs {
             let info = coverage.inputs.iter().find(|v| &v.name == name).ok_or_else(|| bad("ONNX model", format!("input {name} is not declared")))?;
-            let dims: Vec<usize> = match input_shapes.iter().find(|(n, _)| n == name) {
+            // an empty name stands for the model's first input
+            let first = b.g.inputs.is_empty();
+            let dims: Vec<usize> = match input_shapes.iter().find(|(n, _)| n == name || (first && n.is_empty())) {
                 Some((_, dims)) => dims.to_vec(),
                 None => match &info.shape {
                     Some(dims) if dims.iter().all(|d| d.is_some()) => dims.iter().map(|d| d.unwrap() as usize).collect(),
@@ -521,6 +535,12 @@ impl OpGraph {
         let values = &g.values;
         g.params.retain(|&v| matches!(values[v].kind, Kind::Const { param: true, .. }));
         Ok(b.g)
+    }
+
+    /// The files, relative to the model's directory, in which the model at `bytes` keeps weights (ONNX's
+    /// external data), each once, in the order of the file. Empty for a model that holds all its numbers.
+    pub fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
+        crate::onnx_run::external_files(bytes)
     }
 
     /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
@@ -915,6 +935,54 @@ impl Builder {
                 }
                 self.binary(n, Binary::Pow)
             }
+            "Equal" => {
+                // whole numbers or numbers of the format, the two of one kind; the result is a condition
+                let (a, b) = (self.arg(n, 0)?, self.arg(n, 1)?);
+                if self.g.values[a].int != self.g.values[b].int {
+                    return Err(bad(&at, "Equal of whole numbers with floating-point numbers"));
+                }
+                let dims = broadcast(&at, self.dims(a), self.dims(b))?;
+                let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+                let out = self.compute(n, Op::Binary { a, b, f: Binary::Equal, ia, ib }, dims)?;
+                self.g.values[out].int = true;
+                Ok(())
+            }
+            "Shape" => {
+                let v = self.arg(n, 0)?;
+                let rank = self.dims(v).len() as i64;
+                let clamp = |x: i64| (if x < 0 { x + rank } else { x }).clamp(0, rank) as usize;
+                let (start, end) = (clamp(n.int("start", 0)?), clamp(n.int("end", rank)?));
+                let data: Vec<f64> = self.dims(v)[start..end.max(start)].iter().map(|&d| d as f64).collect();
+                self.push(&out_name, vec![data.len()], true, Kind::Const { data, param: false });
+                Ok(())
+            }
+            "Expand" => {
+                let v = self.arg(n, 0)?;
+                let shape = sizes(&at, "size", self.ints(self.arg(n, 1)?)?, 0)?;
+                let dims = broadcast(&at, self.dims(v), &shape)?;
+                let index = broadcast_index(self.dims(v), &dims);
+                self.view(&out_name, dims, index.into_iter().map(|e| (v, e as usize)).collect());
+                Ok(())
+            }
+            "Where" => {
+                let (c, a, b) = (self.arg(n, 0)?, self.float_arg(n, 1)?, self.float_arg(n, 2)?);
+                if !self.g.values[c].int {
+                    return Err(bad(&at, "the condition of a Where must be a condition or whole numbers"));
+                }
+                let dims = broadcast(&at, &broadcast(&at, self.dims(a), self.dims(b))?, self.dims(c))?;
+                let (ic, ia, ib) = (broadcast_index(self.dims(c), &dims), broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+                match self.g.stored(c) {
+                    // a stored condition only chooses elements: no node
+                    Some(cond) => {
+                        let src = (0..ic.len()).map(|i| if cond[ic[i] as usize] != 0.0 { (a, ia[i] as usize) } else { (b, ib[i] as usize) }).collect();
+                        self.view(&out_name, dims, src);
+                    }
+                    None => {
+                        self.compute(n, Op::Where { c, a, b, ic, ia, ib }, dims)?;
+                    }
+                }
+                Ok(())
+            }
             "Relu" => self.unary(n, Unary::Relu),
             "Tanh" => self.unary(n, Unary::Tanh),
             "Sigmoid" => self.unary(n, Unary::Sigmoid),
@@ -953,7 +1021,12 @@ impl Builder {
                 match (to, int) {
                     // between floating-point types: the model has one number format, so nothing changes
                     (1 | 11, false) => self.name_out(n, v),
-                    (7, true) => self.name_out(n, v),
+                    // whole numbers stay whole numbers; a condition (BOOL) is a whole number that is zero or not
+                    (7 | 9, true) => self.name_out(n, v),
+                    (1 | 11, true) if self.g.stored(v).is_none() => {
+                        let dims = self.dims(v).to_vec();
+                        self.compute(n, Op::Unary { x: v, f: Unary::Number }, dims)?;
+                    }
                     (1 | 11, true) => {
                         // stored whole numbers become constants of the model's format
                         let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of whole numbers to floating point is read for constants only"))?;

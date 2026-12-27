@@ -309,6 +309,8 @@ fn an_open_dimension_is_fixed_by_the_caller() {
     let bytes = model_with(&[node("Conv", &["x", "w"], "y", &[])], &[w], &[Input { name: "x", int: false, dims: &[None, Some(3), Some(5), Some(5)] }], &["y"], false, 20);
     assert_eq!(OpGraph::from_onnx(&bytes, &[]).unwrap_err().code, ErrorCode::DynamicShape);
     let g = OpGraph::from_onnx(&bytes, &[("x", &[4, 3, 5, 5])]).unwrap();
+    // the empty name stands for the first input
+    assert_eq!(OpGraph::from_onnx(&bytes, &[("", &[4, 3, 5, 5])]).unwrap(), g);
     assert_eq!(g.values[g.outputs[0]].dims, [4, 2, 3, 3]);
     // a shape that contradicts a declared dimension is refused
     assert_eq!(OpGraph::from_onnx(&bytes, &[("x", &[4, 2, 5, 5])]).unwrap_err().code, ErrorCode::BadInput);
@@ -329,6 +331,8 @@ fn weights_kept_in_a_separate_file_are_read() {
     std::fs::write(dir.join("model.onnx"), &outside).unwrap();
     let x = input(&[1, 3, 5, 5], 2, false);
     let want = infer(&OpGraph::from_onnx(&inside, &[]).unwrap(), &[x.clone()]).unwrap();
+    assert_eq!(OpGraph::external_files(&outside).unwrap(), ["weights.bin"]);
+    assert!(OpGraph::external_files(&inside).unwrap().is_empty());
     let g = OpGraph::from_onnx_file(dir.join("model.onnx"), &[]).unwrap();
     assert!(same_bits(&infer(&g, &[x.clone()]).unwrap(), &want));
     assert!(same_bits(&dyne_split::onnx_run::Model::from_file(dir.join("model.onnx")).unwrap().run(&[x]).unwrap(), &want));

@@ -177,6 +177,46 @@ impl Tensor {
         Ok(Tensor { name: String::new(), dtype, dims, data })
     }
 
+    /// The tensor in ONNX's serialised form (a `TensorProto` with raw little-endian values), which
+    /// [`Tensor::from_bytes`] reads back to the same tensor.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut out = Vec::new();
+        for &d in &self.dims {
+            out.push(1 << 3);
+            varint(d as u64, &mut out);
+        }
+        out.push(2 << 3);
+        out.push(match self.dtype {
+            Dtype::F32 => 1,
+            Dtype::F64 => 11,
+            Dtype::I64 => 7,
+        });
+        if !self.name.is_empty() {
+            out.push(8 << 3 | 2);
+            varint(self.name.len() as u64, &mut out);
+            out.extend_from_slice(self.name.as_bytes());
+        }
+        let mut raw = Vec::with_capacity(self.data.len() * 8);
+        for &v in &self.data {
+            match self.dtype {
+                Dtype::F32 => raw.extend_from_slice(&(v as f32).to_le_bytes()),
+                Dtype::F64 => raw.extend_from_slice(&v.to_le_bytes()),
+                Dtype::I64 => raw.extend_from_slice(&(v as i64).to_le_bytes()),
+            }
+        }
+        out.push(9 << 3 | 2);
+        varint(raw.len() as u64, &mut out);
+        out.extend_from_slice(&raw);
+        out
+    }
+
     /// Reads a tensor in ONNX's serialised form (a `TensorProto`, as in the `input_0.pb` and `output_0.pb` files of
     /// the ONNX project's test data).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Tensor> {
@@ -438,6 +478,37 @@ fn value_name(bytes: &[u8]) -> SplitResult<String> {
         }
     }
     Ok(name)
+}
+
+/// The `location` of every initializer of the model at `bytes` that keeps its values in a separate file, each
+/// once, in the order of the file.
+pub(crate) fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut p = Pb::new(bytes);
+    while let Some((field, val)) = p.next()? {
+        let (7, Val::Bytes(graph)) = (field, val) else { continue };
+        let mut g = Pb::new(graph);
+        while let Some((field, val)) = g.next()? {
+            let (5, Val::Bytes(tensor)) = (field, val) else { continue };
+            let mut t = Pb::new(tensor);
+            while let Some((field, val)) = t.next()? {
+                let (13, Val::Bytes(entry)) = (field, val) else { continue };
+                let (mut key, mut value) = (String::new(), String::new());
+                let mut e = Pb::new(entry);
+                while let Some((field, val)) = e.next()? {
+                    match (field, val) {
+                        (1, Val::Bytes(b)) => key = text(b),
+                        (2, Val::Bytes(b)) => value = text(b),
+                        _ => {}
+                    }
+                }
+                if key == "location" && !out.contains(&value) {
+                    out.push(value);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// An ONNX model made of supported operators, ready to run.
