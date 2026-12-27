@@ -655,3 +655,68 @@ fn the_realtime_mode_goes_to_the_matcher() {
     fails(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--task", "train", "-o", s(&none)], "E_MODE_UNSUPPORTED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn training_steps_run_on_the_split_and_agree_with_one_device() {
+    let dir = scratch("train-run");
+    let plan_of = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        let mut args = vec!["train", MODEL, "--devices", "3", "-o", s(&out)];
+        args.extend_from_slice(extra);
+        (ok(&args), out.clone())
+    };
+    let losses = |json: &str| -> Vec<f64> { json.split("\"losses\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect() };
+    let (text, out) = plan_of("sgd", &["--steps", "3", "--batch", "4", "--verify-single"]);
+    assert!(text.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes\n"), "{text}");
+    let json = read(&out.join("training.json"));
+    assert!(json.starts_with("{\"batch\":4,\"guarantee\":\"bit_exact\",\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
+    // gradient descent on one fixed batch with a small rate: the loss goes down from step to step
+    let l = losses(&json);
+    assert!(l.len() == 3 && l[0] > l[1] && l[1] > l[2] && l[2] > 0.0, "{l:?}");
+    // the output is a plan for training, with what the last step sent both ways, and it verifies
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains("\"task\":\"train\""));
+    assert!(plan.contains("\"forward_bytes\":") && plan.contains("\"backward_bytes\":"), "{plan}");
+    assert_eq!(text.matches(" bytes of gradient terms backward in the last step").count(), plan.matches("\"backward_bytes\":").count());
+    ok(&["verify", s(&out)]);
+    // the same command line gives the same bytes; without the comparison the same parameters
+    let (again, out_again) = plan_of("again", &["--steps", "3", "--batch", "4", "--verify-single"]);
+    assert_eq!(again.replace("again:", "sgd:"), text);
+    for name in ["plan.json", "training.json", "graph.dcg"] {
+        assert_eq!(read(&out_again.join(name)), read(&out.join(name)), "{name}");
+    }
+    let sha = |json: &str| json.split("\"parameters_sha256\":\"").nth(1).unwrap()[..64].to_string();
+    let (_, plain) = plan_of("plain", &["--steps", "3", "--batch", "4"]);
+    assert_eq!(sha(&read(&plain.join("training.json"))), sha(&json));
+    assert!(read(&plain.join("training.json")).ends_with("\"verified\":null}\n"));
+    // another optimizer, rate, batch or seed is another result; the first loss depends on the batch alone
+    let mut seen = vec![sha(&json)];
+    for extra in [&["--optimizer", "adam"][..], &["--rate", "1/50"], &["--target-seed", "7"]] {
+        let mut args = vec!["--steps", "3", "--batch", "4", "--verify-single"];
+        args.extend_from_slice(extra);
+        let (_, o) = plan_of(&format!("v{}", seen.len()), &args);
+        let j = read(&o.join("training.json"));
+        assert!(j.ends_with("\"verified\":true}\n"), "{extra:?}: {j}");
+        assert!(!seen.contains(&sha(&j)), "{extra:?}");
+        if !extra[0].ends_with("-seed") {
+            assert_eq!(losses(&j)[0].to_bits(), l[0].to_bits(), "{extra:?}");
+        }
+        seen.push(sha(&j));
+    }
+    // the weaker guarantee: the same bits when repeated, and the difference from one device is reported
+    let (det, _) = plan_of("det", &["--train-guarantee", "deterministic", "--verify-single"]);
+    assert!(det.contains("largest difference from one device: loss ") && det.trim_end().ends_with("the same bits when the split run is repeated: yes"), "{det}");
+    // wrong uses
+    let none = dir.join("none");
+    fails(&["train", MODEL, "-o", s(&none)], "E_NO_DEVICE_MAP");
+    for extra in [&["--steps", "0"][..], &["--rate", "0"], &["--rate", "fast"], &["--optimizer", "newton"], &["--batch", "0"]] {
+        let mut args = vec!["train", MODEL, "--devices", "3", "-o", s(&none)];
+        args.extend_from_slice(extra);
+        fails(&args, "E_BAD_INPUT");
+    }
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    fails(&["train", s(&heat), "--devices", "3", "-o", s(&none)], "E_MODE_UNSUPPORTED");
+    assert!(!none.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
