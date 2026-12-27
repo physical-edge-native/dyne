@@ -52,6 +52,8 @@ pub mod instructions;
 pub mod matching;
 pub mod measures;
 pub mod partition;
+#[cfg(feature = "std")]
+pub mod plan;
 pub mod placement;
 pub mod rational;
 pub mod resource;

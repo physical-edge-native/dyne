@@ -138,7 +138,7 @@ fn constraint_edges_and_groups_are_never_cut() {
 /// Two pairs of devices, each pair on its own wired network, joined by a thin wireless network through devices 1
 /// and 2.
 fn two_groups() -> Supply {
-    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], pos: None };
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], pos: None, alive: true };
     let net = |id: &str, wireless: bool, bps: u64| SupplyNetwork {
         id: id.to_string(),
         wireless,

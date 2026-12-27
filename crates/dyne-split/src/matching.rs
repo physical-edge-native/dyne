@@ -161,6 +161,8 @@ pub struct SupplyDevice {
     pub sensors: Vec<String>,
     /// Its position in metres, if known.
     pub pos: Option<[f64; 3]>,
+    /// `false`: observed as not answering; it gets no part.
+    pub alive: bool,
 }
 
 /// One network.
@@ -196,7 +198,7 @@ impl Supply {
     /// The device map `--nodes N` stands for: `n` identical devices on one wired network.
     pub fn uniform(n: usize, flops: u64, memory_bytes: u64, capacity_bps: u64, latency_ns: u64) -> Supply {
         let devices = (0..n)
-            .map(|i| SupplyDevice { id: format!("node-{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), pos: None })
+            .map(|i| SupplyDevice { id: format!("node-{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), pos: None, alive: true })
             .collect();
         let networks = vec![SupplyNetwork {
             id: "wired-0".to_string(),
@@ -1424,8 +1426,8 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
-    let nd = supply.devices.len();
-    let all: Vec<usize> = (0..nd).collect();
+    let all: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    let nd = all.len();
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
         let ctx = context(demand, supply, settings, used)?;
         let cands = search(&ctx, settings)?;
@@ -1731,4 +1733,100 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         device_dependent: None,
         capacity_dependent: None,
     })
+}
+
+impl Demand {
+    /// What a coupling graph asks for. Fields are numbered by their position in the graph's field list; a field's
+    /// name here is its number, never its label, so that a label cannot change a decision or the plan.
+    pub fn from_graph(graph: &crate::coupling::CouplingGraph) -> Demand {
+        let fields = graph.fields();
+        let index = |id: crate::coupling::FieldId| fields.iter().position(|f| f.id == id).expect("checked by the graph");
+        Demand {
+            units: graph
+                .units()
+                .iter()
+                .map(|u| DemandUnit {
+                    field: index(u.field),
+                    compute: u.compute,
+                    memory: u.memory,
+                    rate_hz: u.rate_hz,
+                    pin: u.pin.clone(),
+                    group: u.group,
+                    sensor: u.sensor.clone(),
+                    pos: u.pos,
+                })
+                .collect(),
+            edges: graph
+                .couplings()
+                .iter()
+                .map(|c| DemandEdge {
+                    src: c.src as usize,
+                    dst: c.dst as usize,
+                    kind: c.kind,
+                    bytes: c.bytes,
+                    strength: c.strength(),
+                    base: Some(c.base),
+                    factor: Some(c.factor),
+                    raw: c.raw,
+                    span: c.span,
+                })
+                .collect(),
+            fields: fields
+                .iter()
+                .map(|f| DemandField {
+                    name: format!("field {}", f.id),
+                    reach: f.reach,
+                    iterative: f.solve == crate::coupling::Solve::Iterative,
+                    conserved: f.conserved.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Supply {
+    /// What a device graph offers. Speeds and bandwidths are rounded down to whole operations and bits per second,
+    /// latencies to whole nanoseconds. A device observed as not answering stays in the list (so that numbers keep
+    /// their meaning) but gets no part.
+    pub fn from_device_graph(graph: &crate::device_graph::DeviceGraph) -> Supply {
+        let whole = |r: Ratio| -> u64 { (r.num() / r.den()).min(u64::MAX as u128) as u64 };
+        let nd = graph.devices.len();
+        let devices = graph
+            .devices
+            .iter()
+            .map(|d| SupplyDevice {
+                id: d.id.clone(),
+                flops: whole(d.flops).max(1),
+                memory_bytes: d.memory_bytes,
+                cloud: d.location == crate::device_map::Location::Cloud,
+                sensors: d.sensors.clone(),
+                pos: None,
+                alive: d.alive,
+            })
+            .collect();
+        let networks = graph
+            .networks
+            .iter()
+            .map(|n| SupplyNetwork {
+                id: n.id.clone(),
+                wireless: n.kind == crate::device_map::NetworkKind::Wireless,
+                capacity_bps: whole(n.effective_bps),
+                latency_ns: (n.latency_s.num().saturating_mul(1_000_000_000) / n.latency_s.den()).min(u64::MAX as u128) as u64,
+                energy_j_per_bit: n.energy_j_per_bit,
+            })
+            .collect();
+        let paths = (0..nd)
+            .map(|a| {
+                (0..nd)
+                    .map(|b| {
+                        if a == b {
+                            return None;
+                        }
+                        graph.route(a, b).map(|r| SupplyPath { devices: r.devices.clone(), networks: r.networks.clone() })
+                    })
+                    .collect()
+            })
+            .collect();
+        Supply { devices, networks, paths }
+    }
 }
