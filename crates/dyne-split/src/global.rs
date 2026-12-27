@@ -19,8 +19,9 @@
 //!
 //! 1. neighbouring parts exchange their border values (the interfaces' exchange, halo width from the plan);
 //! 2. every part computes its residual `r_i = c_i + sum_j w_ij u_j - u_i` and sends the global component a
-//!    **summary** of two numbers: the sum of its residuals and their largest magnitude;
-//! 3. the global component stops the iteration if the largest magnitude is within the tolerance; otherwise it
+//!    **summary** of two numbers: the sum of its residuals and the sum of their squares;
+//! 3. the global component stops the iteration if the residual's 2-norm is within the tolerance relative to the
+//!    right-hand side's 2-norm (in `f64`); otherwise it
 //!    solves the **coarse problem** (one unknown per part: the system restricted to functions that are constant on
 //!    each part) and returns the **correction**: one number per part;
 //! 4. every part adds its part's correction to its values (and its neighbours' corrections to its copies of their
@@ -93,32 +94,43 @@ fn weights(demand: &Demand) -> Vec<Vec<(usize, f64)>> {
     w
 }
 
+/// The 2-norm of the right-hand side, squared, summed in unit order (the scale a residual is measured against).
 fn scale_of(rhs: &[f64]) -> f64 {
-    rhs.iter().fold(0.0f64, |m, c| m.max(c.abs())).max(f64::MIN_POSITIVE)
+    let mut s = 0.0f64;
+    for c in rhs {
+        s += c * c;
+    }
+    s.max(f64::MIN_POSITIVE)
 }
 
-/// The Jacobi iteration on one device: sweeps until the largest residual magnitude is at most `tolerance` times the
-/// largest right-hand side magnitude, or `max_sweeps` sweeps. Returns the values, the sweeps and whether it
+/// Whether the residual, given as the sum of its squares, is within `tolerance` relative to the right-hand side
+/// (2-norms, in `f64`): `sqrt(sum r²) <= tolerance * sqrt(sum c²)`.
+fn converged(residual_squares: f64, tolerance: f64, rhs_squares: f64) -> bool {
+    libm::sqrt(residual_squares) <= tolerance * libm::sqrt(rhs_squares)
+}
+
+/// The Jacobi iteration on one device: sweeps until the residual's 2-norm is at most `tolerance` times the
+/// right-hand side's 2-norm, or `max_sweeps` sweeps. Returns the values, the sweeps and whether it
 /// converged.
 pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u64) -> (Vec<f64>, u64, bool) {
     let n = demand.units.len();
     assert_eq!(rhs.len(), n, "one right-hand side value per unit");
     let w = weights(demand);
-    let limit = tolerance * scale_of(rhs);
+    let scale = scale_of(rhs);
     let mut u = vec![0.0f64; n];
     let mut sweeps = 0;
     loop {
         let mut next = vec![0.0f64; n];
-        let mut rmax = 0.0f64;
+        let mut squares = 0.0f64;
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
                 x += wij * u[j];
             }
-            rmax = rmax.max((x - u[i]).abs());
+            squares += (x - u[i]) * (x - u[i]);
             next[i] = x;
         }
-        if rmax <= limit {
+        if converged(squares, tolerance, scale) {
             return (u, sweeps, true);
         }
         if sweeps == max_sweeps {
@@ -172,7 +184,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
         }
     }
     let w = weights(demand);
-    let limit = tolerance * scale_of(rhs);
+    let scale = scale_of(rhs);
     let mut mine: Vec<Vec<usize>> = vec![Vec::new(); np];
     for (u, &p) in part.iter().enumerate() {
         mine[p].push(u);
@@ -229,6 +241,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
         }
         // 2. residuals and summaries, part by part
         let mut sums = vec![0.0f64; np];
+        let mut squares = vec![0.0f64; np];
         let mut rmax = 0.0f64;
         for p in 0..np {
             let mut local_max = 0.0f64;
@@ -249,6 +262,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
                 }
                 let ri = x - own[p][&i];
                 sums[p] += ri;
+                squares[p] += ri * ri;
                 local_max = local_max.max(ri.abs());
             }
             rmax = rmax.max(local_max);
@@ -265,8 +279,13 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
             ));
         }
         run.residual_max = rmax;
-        // 3. the global component: stop, or solve the coarse problem
-        if rmax <= limit {
+        // 3. the global component: stop (the residual's 2-norm against the right-hand side's, from the parts' sums
+        //    of squares added in part order), or solve the coarse problem
+        let mut total = 0.0f64;
+        for sq in &squares {
+            total += sq;
+        }
+        if converged(total, tolerance, scale) {
             run.converged = true;
             break;
         }
@@ -381,7 +400,7 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         }
     }
     let w = weights(demand);
-    let limit = tolerance * scale_of(rhs);
+    let scale = scale_of(rhs);
     let mut coarse = vec![vec![0.0f64; np]; np];
     for i in 0..n {
         coarse[part[i]][part[i]] += 1.0;
@@ -394,7 +413,7 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
     loop {
         iterations += 1;
         let mut sums = vec![0.0f64; np];
-        let mut rmax = 0.0f64;
+        let mut squares = vec![0.0f64; np];
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
@@ -402,9 +421,13 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
             }
             let ri = x - u[i];
             sums[part[i]] += ri;
-            rmax = rmax.max(ri.abs());
+            squares[part[i]] += ri * ri;
         }
-        if rmax <= limit {
+        let mut total = 0.0f64;
+        for sq in &squares {
+            total += sq;
+        }
+        if converged(total, tolerance, scale) {
             return Ok((u, iterations, true));
         }
         if iterations >= max_exchanges {

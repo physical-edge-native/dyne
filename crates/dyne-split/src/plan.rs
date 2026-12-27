@@ -307,7 +307,8 @@ impl Default for Stability {
 /// The plan's guarantees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
-    /// `bit_exact` in exact mode.
+    /// `bit_exact` in exact mode; `tolerance` in realtime mode, with the relative L2 error allowed against one
+    /// device in `equivalence_tolerance` and no reference (REQ-EX-2).
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
     /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
@@ -452,6 +453,8 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2); 1/100000 by default.
+    pub realtime_tolerance: Ratio,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -475,6 +478,7 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            realtime_tolerance: ratio(1, 100_000),
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -763,10 +767,11 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
+    let realtime = settings.mode == crate::matching::Mode::Realtime;
     let guarantees = Guarantees {
-        equivalence: "bit_exact".to_string(),
-        equivalence_reference: global.as_ref().map(|_| "two_level_single_device".to_string()),
-        equivalence_tolerance: global.as_ref().map(|_| options.tolerance),
+        equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
+        equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
+        equivalence_tolerance: if realtime { Some(options.realtime_tolerance) } else { global.as_ref().map(|_| options.tolerance) },
         conservation,
         stability: options.stability.clone(),
         recovery: None,
@@ -782,8 +787,8 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,
         input: options.input.clone(),
-        mode: "exact".to_string(),
-        kind: structure_native.kind(true).to_string(),
+        mode: if realtime { "realtime" } else { "exact" }.to_string(),
+        kind: structure_native.kind(!realtime).to_string(),
         structure_native,
         task: options.task.clone(),
         traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row() },
@@ -963,18 +968,32 @@ fn decisions(
     if let Some(c) = m.capacity_dependent {
         evidence.push(("same_split_without_memory_limits".to_string(), (!c).to_string()));
     }
+    let realtime = settings.mode == crate::matching::Mode::Realtime;
+    if realtime {
+        // strength * latency in nanoseconds / time scale, summed over the cut edges
+        evidence.push(("error_estimate_ns".to_string(), fixed_text(m.objective.e_cut)));
+    }
     out.push(Decision {
         interface: None,
         rule: "REQ-SP-7".to_string(),
         source: source.clone(),
         evidence,
         alternatives: alternatives.clone(),
-        text: format!(
-            "{} parts on {} devices: the estimated step time is {} s, the smallest among the candidates tried.",
-            m.parts.len(),
-            supply.devices.len(),
-            seconds(m.objective.t_as)
-        ),
+        text: if realtime {
+            format!(
+                "{} parts on {} devices: among the candidates that keep the deadlines, the latency rule and the bandwidths, the estimated error of cutting is the smallest; the estimated step time is {} s.",
+                m.parts.len(),
+                supply.devices.len(),
+                seconds(m.objective.t_as)
+            )
+        } else {
+            format!(
+                "{} parts on {} devices: the estimated step time is {} s, the smallest among the candidates tried.",
+                m.parts.len(),
+                supply.devices.len(),
+                seconds(m.objective.t_as)
+            )
+        },
     });
     if m.objective.excess > 0 {
         let (n, d) = m.balance_tolerance.unwrap_or((1, 10));
@@ -1012,15 +1031,26 @@ fn decisions(
             ),
         });
     }
-    if !m.unused_devices.is_empty() {
-        let ids: Vec<String> = m.unused_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    if !spare.is_empty() {
         out.push(Decision {
             interface: None,
             rule: "REQ-SP-7".to_string(),
             source: vec!["device".to_string()],
-            evidence: vec![("unused_devices".to_string(), ids.join(","))],
+            evidence: vec![("unused_devices".to_string(), spare.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: using them would not shorten the step.", ids.join(", ")),
+            text: format!("Devices {} get no part: using them would not shorten the step.", spare.join(", ")),
+        });
+    }
+    if !m.unreachable_devices.is_empty() {
+        let ids: Vec<String> = m.unreachable_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-7".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("unreachable_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: no network joins them to the devices in use, the group with the largest sum of speeds.", ids.join(", ")),
         });
     }
     for (pi, i) in interfaces.iter().zip(&m.interfaces) {
@@ -1284,6 +1314,7 @@ impl PartitionPlan {
                         ("reference", J::s(r.clone())),
                         ("tolerance_to_plain_single_device", J::s(t.text())),
                     ]),
+                    (None, Some(t)) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))]),
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
                 },
             ),
@@ -1641,11 +1672,7 @@ pub fn partition_graph_with_weights(
     if graph.blocks().is_empty() {
         return partition_graph(graph, devices, settings, provenance, options);
     }
-    let mut couplings = graph.couplings().to_vec();
-    for (k, block) in graph.blocks().iter().enumerate() {
-        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
-    }
-    let plain = crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?;
+    let plain = crate::blocks::expand(graph, weight)?;
     let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
     p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
     Ok(p)
@@ -1915,6 +1942,7 @@ impl PartitionPlan {
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "reference")?),
             },
             equivalence_tolerance: match eq.get("tolerance_to_plain_single_device") {
+                None if eq.get("tolerance").is_some() => Some(rational(eq, "guarantees.equivalence", "tolerance")?),
                 None => None,
                 Some(_) => Some(rational(eq, "guarantees.equivalence", "tolerance_to_plain_single_device")?),
             },

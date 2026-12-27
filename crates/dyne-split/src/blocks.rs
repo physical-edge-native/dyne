@@ -49,7 +49,134 @@ pub struct WeightRef {
     pub sha256: String,
 }
 
-/// All the couplings from a range of sending units to a range of receiving units.
+/// The form of a convolution's couplings: which sending units a receiving unit reads.
+///
+/// The sending range is one sample of the input, `in_channels` channels of `in_spatial` positions each, channel
+/// by channel and row-major inside a channel (ONNX's order); the receiving range is `out_channels` channels of
+/// `out_spatial` positions in the same order. Output position `o` of a channel in group `g` reads, along every
+/// dimension `d`, the input positions `o[d] * strides[d] - pads[d] + k * dilations[d]` for `k` in
+/// `0..kernel[d]` that lie inside the input, of the `in_channels / group` channels of group `g`. The weights have
+/// the shape `[out_channels, in_channels / group * kernel positions]`: for an output channel, input channel by
+/// input channel of its group, the kernel row-major (ONNX's kernel, flattened per output channel). A model run
+/// on a batch has one block per sample, with the same weights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvWindow {
+    pub in_channels: u64,
+    pub out_channels: u64,
+    pub group: u64,
+    pub in_spatial: Vec<u64>,
+    pub out_spatial: Vec<u64>,
+    pub kernel: Vec<u64>,
+    pub strides: Vec<u64>,
+    /// The padding before the first position of each dimension.
+    pub pads: Vec<u64>,
+    pub dilations: Vec<u64>,
+}
+
+impl ConvWindow {
+    fn product(v: &[u64]) -> u64 {
+        v.iter().product()
+    }
+
+    /// Why the window is not a window, if it is not.
+    fn check(&self) -> Result<(), &'static str> {
+        let rank = self.kernel.len();
+        if rank == 0 || [&self.in_spatial, &self.out_spatial, &self.strides, &self.pads, &self.dilations].iter().any(|v| v.len() != rank) {
+            return Err("the window's lists must have one entry per dimension, at least one");
+        }
+        let positive = |v: &[u64]| v.iter().all(|&x| x > 0);
+        if !positive(&self.in_spatial) || !positive(&self.out_spatial) || !positive(&self.kernel) || !positive(&self.strides) || !positive(&self.dilations) {
+            return Err("sizes, strides and dilations of the window must be 1 or more");
+        }
+        if self.group == 0 || self.in_channels == 0 || self.out_channels == 0 || self.in_channels % self.group != 0 || self.out_channels % self.group != 0 {
+            return Err("the channels must be positive multiples of the group");
+        }
+        Ok(())
+    }
+
+    /// The input position along dimension `d` that output position `o` reads with kernel position `k`, if it is
+    /// inside the input.
+    fn tap(&self, d: usize, o: u64, k: u64) -> Option<u64> {
+        let at = (o * self.strides[d] + k * self.dilations[d]).checked_sub(self.pads[d])?;
+        (at < self.in_spatial[d]).then_some(at)
+    }
+
+    /// Calls `f(row, column, sending index, receiving index)` for every coupling of the window, receiving unit
+    /// by receiving unit: `row` and `column` name the weight, the indices count from the start of the two ranges.
+    fn each(&self, f: &mut dyn FnMut(u64, u64, u64, u64)) {
+        let rank = self.kernel.len();
+        let (in_len, out_len, k_len) = (Self::product(&self.in_spatial), Self::product(&self.out_spatial), Self::product(&self.kernel));
+        let (per_group_in, per_group_out) = (self.in_channels / self.group, self.out_channels / self.group);
+        let coords = |mut index: u64, sizes: &[u64]| {
+            let mut c = alloc::vec![0u64; rank];
+            for d in (0..rank).rev() {
+                c[d] = index % sizes[d];
+                index /= sizes[d];
+            }
+            c
+        };
+        for m in 0..self.out_channels {
+            let g = m / per_group_out;
+            for o in 0..out_len {
+                let oc = coords(o, &self.out_spatial);
+                for k in 0..k_len {
+                    let kc = coords(k, &self.kernel);
+                    let mut at = 0u64;
+                    let mut inside = true;
+                    for d in 0..rank {
+                        match self.tap(d, oc[d], kc[d]) {
+                            Some(i) => at = at * self.in_spatial[d] + i,
+                            None => {
+                                inside = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !inside {
+                        continue;
+                    }
+                    for cg in 0..per_group_in {
+                        f(m, cg * k_len + k, (g * per_group_in + cg) * in_len + at, m * out_len + o);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The number of couplings: per pair of channels of a group, the kernel positions inside the input, summed
+    /// over the output positions (a product over the dimensions).
+    fn edges(&self) -> u128 {
+        let mut per_channel_pair: u128 = 1;
+        for d in 0..self.kernel.len() {
+            let mut inside = 0u128;
+            for o in 0..self.out_spatial[d] {
+                inside += (0..self.kernel[d]).filter(|&k| self.tap(d, o, k).is_some()).count() as u128;
+            }
+            per_channel_pair *= inside;
+        }
+        per_channel_pair * self.out_channels as u128 * (self.in_channels / self.group) as u128
+    }
+
+    fn text(&self) -> String {
+        let list = |v: &[u64]| v.iter().map(|x| format!("{x}")).collect::<Vec<_>>().join(",");
+        format!(
+            "{{\"in_channels\":{},\"out_channels\":{},\"group\":{},\"in_spatial\":[{}],\"out_spatial\":[{}],\"kernel\":[{}],\"strides\":[{}],\"pads\":[{}],\"dilations\":[{}]}}",
+            self.in_channels,
+            self.out_channels,
+            self.group,
+            list(&self.in_spatial),
+            list(&self.out_spatial),
+            list(&self.kernel),
+            list(&self.strides),
+            list(&self.pads),
+            list(&self.dilations)
+        )
+    }
+}
+
+/// All the couplings from a range of sending units to a range of receiving units: every receiving unit reads
+/// every sending unit (a dense layer), or, with [`Block::conv`] set, the sending units inside its window (a
+/// convolution).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     /// The sending units: `src_first .. src_first + src_count`.
@@ -63,8 +190,12 @@ pub struct Block {
     pub bytes: u64,
     pub timescale_s: Timescale,
     pub weights: WeightRef,
-    /// For each receiving unit, in order: the sum of the magnitudes of its weights, exactly.
+    /// For each receiving unit, in order: the sum of the magnitudes of its weights, exactly. For a convolution:
+    /// one sum per output channel, over its whole kernel (what a unit away from the border reads; a unit at the
+    /// border reads a part of it).
     pub row_abs_sum: Vec<Rational>,
+    /// The window of a convolution; `None` for a block in which every receiving unit reads every sending unit.
+    pub conv: Option<ConvWindow>,
 }
 
 /// The SHA-256 of a matrix of weights: `rows` receiving units by `cols` sending units, `weight(row, col)` read row
@@ -137,12 +268,64 @@ impl Block {
             timescale_s,
             weights: WeightRef { file: String::new(), offset: 0, shape: [dst_count, src_count], dtype, sha256 },
             row_abs_sum,
+            conv: None,
         })
+    }
+
+    /// A block for a convolution on one sample: the sending units are the input's elements from `src_first`, the
+    /// receiving units the output's elements from `dst_first`, both laid out as [`ConvWindow`] says.
+    /// `weight(row, col)` is the kernel's value for output channel `row` and column `col` (input channel of the
+    /// group, then kernel position). Reads every weight once, for the hash and the sums per output channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv(src_first: UnitId, dst_first: UnitId, kind: Kind, bytes: u64, timescale_s: Timescale, dtype: Format, window: ConvWindow, weight: &dyn Fn(u64, u64) -> f64) -> SplitResult<Block> {
+        window.check().map_err(|why| SplitError::bad_input("block", why))?;
+        let (rows, cols) = (window.out_channels, window.in_channels / window.group * ConvWindow::product(&window.kernel));
+        let (src_count, dst_count) = (window.in_channels * ConvWindow::product(&window.in_spatial), window.out_channels * ConvWindow::product(&window.out_spatial));
+        if src_first < dst_first + dst_count && dst_first < src_first + src_count {
+            return Err(SplitError::bad_input("block", "the sending and the receiving range overlap: a unit would read itself"));
+        }
+        let mut row_abs_sum = Vec::with_capacity(rows as usize);
+        for r in 0..rows {
+            let mut sum = Rational::ZERO;
+            for c in 0..cols {
+                let at = || format!("block weight[{r}][{c}]");
+                let w = Rational::from_f64_abs(weight(r, c)).ok_or_else(|| SplitError::bad_input(at(), "the weight is not finite or is not an exact rational of 128 bits"))?;
+                sum = sum.checked_add(w).ok_or_else(|| SplitError::bad_input(at(), "the sum of the channel's magnitudes is not an exact rational of 128 bits"))?;
+            }
+            row_abs_sum.push(sum);
+        }
+        let sha256 = weights_sha256(rows, cols, dtype, weight);
+        Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes, timescale_s, weights: WeightRef { file: String::new(), offset: 0, shape: [rows, cols], dtype, sha256 }, row_abs_sum, conv: Some(window) })
+    }
+
+    /// Whether the block's sums, its weights' shape and its ranges fit together; the reason if they do not.
+    pub fn check_shape(&self) -> Result<(), &'static str> {
+        match &self.conv {
+            None => {
+                if self.row_abs_sum.len() as u64 != self.dst_count || self.weights.shape != [self.dst_count, self.src_count] {
+                    return Err("the block needs one sum per receiving unit and weights of shape [receiving, sending]");
+                }
+            }
+            Some(w) => {
+                w.check()?;
+                let cols = w.in_channels / w.group * ConvWindow::product(&w.kernel);
+                if self.row_abs_sum.len() as u64 != w.out_channels || self.weights.shape != [w.out_channels, cols] {
+                    return Err("a convolution's block needs one sum per output channel and weights of shape [output channels, input channels of a group times kernel positions]");
+                }
+                if self.src_count != w.in_channels * ConvWindow::product(&w.in_spatial) || self.dst_count != w.out_channels * ConvWindow::product(&w.out_spatial) {
+                    return Err("a convolution's ranges must hold channels times positions units");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// How many couplings the block stands for.
     pub fn edges(&self) -> u128 {
-        self.src_count as u128 * self.dst_count as u128
+        match &self.conv {
+            Some(w) => w.edges(),
+            None => self.src_count as u128 * self.dst_count as u128,
+        }
     }
 
     /// The block's canonical text: one line of JSON with the keys in this order, without the weights' location.
@@ -160,8 +343,10 @@ impl Block {
             crate::json::write_str(&mut place, &self.weights.file);
             place.push_str(&format!(",\"offset\":{},", self.weights.offset));
         }
+        // the window is written only for a convolution: a dense block has the text and the hash it always had
+        let conv = self.conv.as_ref().map(|w| format!(",\"conv\":{}", w.text())).unwrap_or_default();
         format!(
-            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{{}\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]}}",
+            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{{}\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]{}}}",
             self.src_first,
             self.src_count,
             self.dst_first,
@@ -174,21 +359,58 @@ impl Block {
             self.weights.shape[1],
             self.weights.dtype.name(),
             self.weights.sha256,
-            sums.join(",")
+            sums.join(","),
+            conv
         )
     }
 
     /// Whether the pair `(src, dst)` is one of the block's couplings.
     pub fn covers(&self, src: UnitId, dst: UnitId) -> bool {
-        (self.src_first..self.src_first + self.src_count).contains(&src) && (self.dst_first..self.dst_first + self.dst_count).contains(&dst)
+        let in_ranges = (self.src_first..self.src_first + self.src_count).contains(&src) && (self.dst_first..self.dst_first + self.dst_count).contains(&dst);
+        let Some(w) = &self.conv else {
+            return in_ranges;
+        };
+        if !in_ranges {
+            return false;
+        }
+        let (in_len, out_len) = (ConvWindow::product(&w.in_spatial), ConvWindow::product(&w.out_spatial));
+        let (c, mut i) = ((src - self.src_first) / in_len, (src - self.src_first) % in_len);
+        let (m, mut o) = ((dst - self.dst_first) / out_len, (dst - self.dst_first) % out_len);
+        if c / (w.in_channels / w.group) != m / (w.out_channels / w.group) {
+            return false;
+        }
+        // along every dimension some position of the kernel must lead from the output position to the input one
+        for d in (0..w.kernel.len()).rev() {
+            let (id, od) = (i % w.in_spatial[d], o % w.out_spatial[d]);
+            i /= w.in_spatial[d];
+            o /= w.out_spatial[d];
+            if !(0..w.kernel[d]).any(|k| w.tap(d, od, k) == Some(id)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The block as single couplings, sorted by `(src, dst)`: one for every pair, with the strength `|weight|`
     /// (zero weights included, as the block includes them). `weight(row, col)` must be the weights the block was
     /// made from: their hash is checked first (`E_BAD_INPUT` if it differs).
     pub fn couplings(&self, weight: &dyn Fn(u64, u64) -> f64) -> SplitResult<Vec<Coupling>> {
-        if weights_sha256(self.dst_count, self.src_count, self.weights.dtype, weight) != self.weights.sha256 {
+        if weights_sha256(self.weights.shape[0], self.weights.shape[1], self.weights.dtype, weight) != self.weights.sha256 {
             return Err(SplitError::bad_input("block weights", "the weights given are not the block's: their SHA-256 differs"));
+        }
+        if let Some(w) = &self.conv {
+            // a pair of units is read through one kernel position only, so every coupling is one weight
+            let mut out = Vec::new();
+            let mut bad = None;
+            w.each(&mut |row, col, src, dst| match Rational::from_f64_abs(weight(row, col)) {
+                Some(s) => out.push(Coupling::new(self.src_first + src, self.dst_first + dst, s, self.timescale_s.clone(), self.kind, self.bytes)),
+                None => bad = Some((row, col)),
+            });
+            if let Some((r, c)) = bad {
+                return Err(SplitError::bad_input(format!("block weight[{r}][{c}]"), "the weight is not an exact rational of 128 bits"));
+            }
+            out.sort_by_key(|c| (c.src, c.dst));
+            return Ok(out);
         }
         let mut out = Vec::with_capacity(self.edges() as usize);
         for c in 0..self.src_count {
@@ -205,7 +427,27 @@ impl Block {
     /// every receiving unit reads every sending unit, that is the number of sending units in `from` whenever `to`
     /// holds a receiving unit. The bytes of that direction are the count times [`Block::bytes`]. The result is
     /// sorted by `(from, to)`.
+    ///
+    /// For a convolution the count is taken over the windows: a sending unit counts for `to` when a receiving
+    /// unit of `to` has it in its window (this walks every coupling of the block once).
     pub fn cut(&self, part: &dyn Fn(UnitId) -> usize) -> Vec<((usize, usize), u64)> {
+        if let Some(w) = &self.conv {
+            let mut read: alloc::collections::BTreeSet<(usize, usize, u64)> = alloc::collections::BTreeSet::new();
+            w.each(&mut |_, _, src, dst| {
+                let (from, to) = (part(self.src_first + src), part(self.dst_first + dst));
+                if from != to {
+                    read.insert((from, to, src));
+                }
+            });
+            let mut out: Vec<((usize, usize), u64)> = Vec::new();
+            for (from, to, _) in read {
+                match out.last_mut() {
+                    Some((pair, n)) if *pair == (from, to) => *n += 1,
+                    _ => out.push(((from, to), 1)),
+                }
+            }
+            return out;
+        }
         let mut senders: alloc::collections::BTreeMap<usize, u64> = alloc::collections::BTreeMap::new();
         for u in self.src_first..self.src_first + self.src_count {
             *senders.entry(part(u)).or_insert(0) += 1;
@@ -463,4 +705,138 @@ mod tests {
         assert_eq!(Block::new(0, 4, 3, 4, Kind::Info, 8, Timescale::Inf, Format::F64, &w).unwrap_err().code, ErrorCode::BadInput);
         assert_eq!(Block::new(0, 3, 3, 4, Kind::Info, 8, Timescale::Inf, Format::F64, &|_, _| f64::NAN).unwrap_err().code, ErrorCode::BadInput);
     }
+
+    /// A convolution of 2 channels of 4 x 5 to 4 channels of 4 x 2, in 2 groups: kernel 3 x 2, strides 1 and 2,
+    /// one row of padding above.
+    fn window() -> ConvWindow {
+        ConvWindow { in_channels: 2, out_channels: 4, group: 2, in_spatial: vec![4, 5], out_spatial: vec![4, 2], kernel: vec![3, 2], strides: vec![1, 2], pads: vec![1, 0], dilations: vec![1, 1] }
+    }
+
+    /// The same convolution's couplings counted directly from its definition: (sending unit, receiving unit, row, column).
+    fn by_definition(src_first: u64, dst_first: u64) -> Vec<(u64, u64, u64, u64)> {
+        let mut out = Vec::new();
+        for m in 0..4u64 {
+            let c = m / 2; // group 0: input channel 0 and output channels 0, 1; group 1: 1 and 2, 3
+            for oy in 0..4i64 {
+                for ox in 0..2i64 {
+                    for ky in 0..3i64 {
+                        for kx in 0..2i64 {
+                            let (iy, ix) = (oy - 1 + ky, ox * 2 + kx);
+                            if (0..4).contains(&iy) && (0..5).contains(&ix) {
+                                out.push((src_first + c * 20 + (iy * 5 + ix) as u64, dst_first + m * 8 + (oy * 2 + ox) as u64, m, (ky * 2 + kx) as u64));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn a_convolutions_block_stands_for_the_couplings_of_its_windows() {
+        let kernel = numbers(7, 4 * 6);
+        let weight = |r: u64, c: u64| kernel[(r * 6 + c) as usize];
+        let b = Block::conv(10, 50, Kind::Info, 4, Timescale::Inf, Format::F32, window(), &weight).unwrap();
+        assert_eq!((b.src_first, b.src_count, b.dst_first, b.dst_count), (10, 40, 50, 32));
+        assert_eq!(b.weights.shape, [4, 6]);
+        b.check_shape().unwrap();
+        let expected = by_definition(10, 50);
+        // the top row of outputs loses one kernel row to the padding and the bottom row one to the edge:
+        // 4 output channels * 2 columns * (2 + 3 + 3 + 2) kernel rows * 2 kernel columns
+        assert_eq!(expected.len(), 4 * 2 * 10 * 2);
+        assert_eq!(b.edges(), expected.len() as u128);
+        // written out, the couplings are those of the definition, each with the magnitude of its one weight
+        let written = b.couplings(&weight).unwrap();
+        let got: Vec<(u64, u64, Rational)> = written.iter().map(|c| (c.src, c.dst, c.strength())).collect();
+        let want: Vec<(u64, u64, Rational)> = expected.iter().map(|&(s, d, r, c)| (s, d, Rational::from_f64_abs(weight(r, c)).unwrap())).collect();
+        assert_eq!(got, want);
+        assert!(written.iter().all(|c| c.bytes == 4 && c.kind == Kind::Info));
+        // covers says the same for every pair of the two ranges, and nothing outside them
+        for src in 0..100 {
+            for dst in 0..100 {
+                assert_eq!(b.covers(src, dst), expected.iter().any(|&(s, d, _, _)| (s, d) == (src, dst)), "({src}, {dst})");
+            }
+        }
+        // one sum per output channel: its whole kernel
+        let sums: Vec<Rational> = (0..4).map(|m| (0..6).fold(Rational::ZERO, |a, c| a.checked_add(Rational::from_f64_abs(weight(m, c)).unwrap()).unwrap())).collect();
+        assert_eq!(b.row_abs_sum, sums);
+        // a cut: the distinct sending units of one part that a receiving unit of the other reads
+        for part in [|u: u64| (u % 3) as usize, |u: u64| usize::from(u >= 30), |u: u64| usize::from(u % 5 >= 2)] {
+            let mut pairs = alloc::collections::BTreeSet::new();
+            for &(s, d, _, _) in &expected {
+                if part(s) != part(d) {
+                    pairs.insert((part(s), part(d), s));
+                }
+            }
+            let mut want: alloc::collections::BTreeMap<(usize, usize), u64> = alloc::collections::BTreeMap::new();
+            for (from, to, _) in pairs {
+                *want.entry((from, to)).or_insert(0) += 1;
+            }
+            assert_eq!(b.cut(&part), want.into_iter().collect::<Vec<_>>());
+        }
+        // other weights are refused, and another kernel is another hash
+        assert_eq!(b.couplings(&|r, c| weight(r, c) + 1.0).unwrap_err().code, ErrorCode::BadInput);
+        let other = Block::conv(10, 50, Kind::Info, 4, Timescale::Inf, Format::F32, window(), &|r, c| weight(c % 4, r)).unwrap();
+        assert_ne!(other.canonical(), b.canonical());
+        // windows that are no windows, and ranges that overlap
+        let mut odd = window();
+        odd.group = 3;
+        assert!(Block::conv(10, 50, Kind::Info, 4, Timescale::Inf, Format::F32, odd, &weight).is_err());
+        let mut short = window();
+        short.strides = vec![1];
+        assert!(Block::conv(10, 50, Kind::Info, 4, Timescale::Inf, Format::F32, short, &weight).is_err());
+        assert!(Block::conv(10, 40, Kind::Info, 4, Timescale::Inf, Format::F32, window(), &weight).is_err());
+    }
+
+    #[test]
+    fn a_graph_with_a_convolutions_block_is_written_and_read_back() {
+        use crate::coupling::{CouplingGraph, Field, Reach, Unit};
+        let kernel = numbers(9, 4 * 6);
+        let weight = |r: u64, c: u64| kernel[(r * 6 + c) as usize];
+        let b = Block::conv(0, 40, Kind::Info, 4, Timescale::Inf, Format::F32, window(), &weight).unwrap();
+        let fields = vec![Field::new(0, Reach::Finite { hops: 1 })];
+        let units: Vec<Unit> = (0..72).map(|u| Unit::new(u, 0, 1, 4, Rational::ONE)).collect();
+        let g = CouplingGraph::with_blocks(fields.clone(), units.clone(), Vec::new(), vec![b.clone()]).unwrap();
+        let text = crate::dcg::to_text(&g);
+        assert!(text.contains("\"conv\":{\"in_channels\":2,\"out_channels\":4,\"group\":2,\"in_spatial\":[4,5],\"out_spatial\":[4,2],\"kernel\":[3,2],\"strides\":[1,2],\"pads\":[1,0],\"dilations\":[1,1]}"), "{text}");
+        let back = crate::dcg::from_text(&text).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(crate::dcg::sha256_hex(&back), crate::dcg::sha256_hex(&g));
+        // the window is part of the hash: the same kernel with another stride is another graph
+        let mut wide = window();
+        wide.strides = vec![1, 3];
+        let b2 = Block::conv(0, 40, Kind::Info, 4, Timescale::Inf, Format::F32, wide, &weight).unwrap();
+        let g2 = CouplingGraph::with_blocks(fields.clone(), units.clone(), Vec::new(), vec![b2]).unwrap();
+        assert_ne!(crate::dcg::sha256_hex(&g2), crate::dcg::sha256_hex(&g));
+        // written out edge by edge it is the graph of the definition
+        let plain = expand(&g, &|_, r, c| weight(r, c)).unwrap();
+        assert_eq!(plain.couplings().len(), by_definition(0, 40).len());
+        // a block whose ranges do not hold channels times positions is refused by the graph
+        let mut wrong = b.clone();
+        wrong.dst_count = 31;
+        assert!(CouplingGraph::with_blocks(fields.clone(), units.clone(), Vec::new(), vec![wrong]).is_err());
+        // a single coupling may sit beside the block where the window does not reach, not where it does
+        let beside = Coupling::new(19, 40, Rational::ONE, Timescale::Inf, Kind::Info, 4);
+        assert!(!b.covers(19, 40) && b.covers(0, 40));
+        assert!(CouplingGraph::with_blocks(fields.clone(), units.clone(), vec![beside], vec![b.clone()]).is_ok());
+        let inside = Coupling::new(0, 40, Rational::ONE, Timescale::Inf, Kind::Info, 4);
+        assert!(CouplingGraph::with_blocks(fields, units, vec![inside], vec![b]).is_err());
+    }
+}
+
+/// The graph with every block written out as single couplings, `weight(block, row, column)` being the weight
+/// from the block's sending unit `column` to its receiving unit `row` (checked against the block's SHA-256).
+/// A graph without blocks comes back as it is. The result has another hash than the graph with blocks: it is
+/// for the matcher and the run, not for the record.
+pub fn expand(graph: &crate::coupling::CouplingGraph, weight: &dyn Fn(usize, u64, u64) -> f64) -> SplitResult<crate::coupling::CouplingGraph> {
+    if graph.blocks().is_empty() {
+        return Ok(graph.clone());
+    }
+    let mut couplings = graph.couplings().to_vec();
+    for (k, block) in graph.blocks().iter().enumerate() {
+        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
+    }
+    Ok(crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?)
 }
