@@ -402,7 +402,7 @@ fn number_json(x: f64) -> String {
 
 /// The statistics of a run as JSON, on one line.
 ///
-/// Keys: `steps`, `steps_computed`, `final_sha256`, `final_values`, `step_sha256` (one per step: the hash of the
+/// Keys: `steps`, `steps_computed`, `values_sha256`, `values` (the same names as the plain run's statistics), `step_sha256` (one per step: the hash of the
 /// state after it), `step_max` (one per step: the largest value after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, devices, plan}` (`device`: the device the cause names; `devices`: the devices that run the plan from `step` on, each of which switched at that step; `plan`:
 /// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
@@ -414,8 +414,8 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     let list = |v: Vec<String>| std::format!("[{}]", v.join(","));
     let mut out = String::from("{");
     out += &std::format!("\"steps\":{},\"steps_computed\":{},", stats.steps, stats.steps_computed);
-    out += &std::format!("\"final_sha256\":{},", s(&crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
-    out += &std::format!("\"final_values\":{},", list(state.iter().map(|x| number_json(*x)).collect()));
+    out += &std::format!("\"values_sha256\":{},", s(&crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
+    out += &std::format!("\"values\":{},", list(state.iter().map(|x| number_json(*x)).collect()));
     out += &std::format!("\"step_sha256\":{},", list(record.steps.iter().map(|st| s(&st.state_sha256)).collect()));
     out += &std::format!("\"step_max\":{},", list(record.steps.iter().map(|st| number_json(st.largest)).collect()));
     let switches = stats.switches.iter().enumerate().map(|(k, w)| {
