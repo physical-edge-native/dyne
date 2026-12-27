@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 
 use crate::error::SplitError;
 use crate::rational::Rational;
+use crate::resource::Resource;
 use crate::sha256::sha256_hex;
 use crate::yaml::{self, Node, Value};
 
@@ -657,5 +658,34 @@ impl DeviceMapInput {
             (None, Some(n)) => DeviceMapInput::from_nodes(n),
             (None, None) => Err(SplitError::no_device_map()),
         }
+    }
+
+    /// The device map of this input with its blanks filled ([`Resource::from_device_map`]).
+    pub fn resource(&self) -> Result<Resource, SplitError> {
+        Resource::from_device_map(&self.map)
+    }
+
+    /// The value of a command's `--devices` (also `--nodes`): a whole number is the shorthand that generates a
+    /// device map of that many identical devices; anything else is the path of a `device.yaml`. `None` (the option
+    /// was not given) is `E_NO_DEVICE_MAP`. A file that cannot be read is `E_BAD_INPUT` with the path.
+    #[cfg(feature = "std")]
+    pub fn from_arg(value: Option<&str>) -> Result<DeviceMapInput, SplitError> {
+        let Some(value) = value else { return Err(SplitError::no_device_map()) };
+        if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
+            let n = value.parse::<usize>().map_err(|_| bad_input("devices", None, "the number of devices is too large"))?;
+            return DeviceMapInput::from_nodes(n);
+        }
+        let path = std::path::Path::new(value);
+        let text = std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))?;
+        DeviceMapInput::from_yaml(&text)
+    }
+
+    /// Writes what a split's output keeps of the device map into its staged output directory: `device.yaml`
+    /// (the user's text, or the generated one) and `resource.yaml` (the canonical text of `resource`). Their hashes
+    /// are the plan's `input.device_yaml_sha256` and `input.devices_sha256`.
+    #[cfg(feature = "std")]
+    pub fn record(&self, dir: &crate::error::StagedDir, resource: &Resource) -> Result<(), SplitError> {
+        dir.write("device.yaml", self.yaml.as_bytes())?;
+        dir.write("resource.yaml", resource.to_yaml().as_bytes())
     }
 }

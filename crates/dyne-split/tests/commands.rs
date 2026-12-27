@@ -1,0 +1,121 @@
+//! The commands take the device map (issue #561, requirement REQ-MAP-1): `--devices` is a `device.yaml`, or a whole
+//! number as the shorthand that generates one; without it nothing is split.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::sha256::sha256_hex;
+
+const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm");
+
+/// Two small boards and a PC on one slow radio network.
+const MAP: &str = "\
+networks:
+  - {id: radio, kind: wireless, bandwidth_bps: 250000, devices: [m0, m1, pc]}
+devices:
+  - {id: m0, class: mcu}
+  - {id: m1, class: mcu}
+  - {id: pc, class: cpu}
+";
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-split-commands-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dyne-split-run")).args(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn split_run_needs_a_device_map() {
+    let o = run(&["--dynm", MODEL]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        text(&o.stderr),
+        "{\"code\":\"E_NO_DEVICE_MAP\",\"message\":\"no device map was given: a split needs a model and a device map (device.yaml)\",\"details\":{}}\n"
+    );
+    // a device map that cannot be read or is wrong: a structured error, and no output directory
+    let dir = scratch("bad");
+    let out = dir.join("out");
+    let o = run(&["--dynm", MODEL, "--devices", dir.join("missing.yaml").to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_BAD_INPUT\""));
+    let bad = dir.join("bad.yaml");
+    std::fs::write(&bad, MAP.replace("class: cpu", "class: mainframe")).unwrap();
+    let o = run(&["--dynm", MODEL, "--devices", bad.to_str().unwrap(), "--split", "match", "--out", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_BAD_INPUT\",\"message\":\"bad input at devices[2].class"));
+    assert!(!out.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_number_of_devices_generates_a_device_map_and_keeps_the_output() {
+    // the shorthand prints what the tool printed before the device map existed
+    let o = run(&["--dynm", MODEL, "--devices", "3"]);
+    assert!(o.status.success());
+    let want = read(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/dyne_split_run.txt"))).replace('\r', "");
+    // the example was written from the repository's root, so only the model's path differs
+    let strip = |s: &str| s.lines().map(|l| l.split_once(": widths").map_or(l, |(_, rest)| rest).to_string()).collect::<Vec<_>>();
+    assert_eq!(strip(&text(&o.stdout)), strip(&want));
+
+    // with --out, the generated device map is written next to its resource.yaml
+    let dir = scratch("gen");
+    let out = dir.join("out");
+    let o = run(&["--dynm", MODEL, "--devices", "3", "--split", "rows", "--out", out.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let generated = DeviceMapInput::from_nodes(3).unwrap();
+    assert_eq!(read(&out.join("device.yaml")), generated.yaml);
+    assert_eq!(read(&out.join("resource.yaml")), generated.resource().unwrap().to_yaml());
+    assert!(!out.join("plan.json").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_matched_split_depends_on_the_device_map_and_stays_bit_exact() {
+    let dir = scratch("match");
+    let map = dir.join("device.yaml");
+    std::fs::write(&map, MAP).unwrap();
+    let plan_of = |devices: &str, name: &str| {
+        let out = dir.join(name);
+        let o = run(&["--dynm", MODEL, "--devices", devices, "--split", "match", "--out", out.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        let stdout = text(&o.stdout);
+        assert_eq!(stdout.lines().count(), 2, "{stdout}");
+        assert!(stdout.lines().nth(1).unwrap().starts_with("  matched against the device map ("), "{stdout}");
+        assert!(stdout.trim_end().ends_with("equal to the unsplit network bit for bit: yes"), "{stdout}");
+        // the plan names the hashes of the two files written next to it
+        let plan = read(&out.join("plan.json"));
+        assert!(plan.contains(&format!("\"device_yaml_sha256\":\"{}\"", sha256_hex(read(&out.join("device.yaml")).as_bytes()))));
+        assert!(plan.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
+        assert!(out.join("parts").join("part-0000.json").exists());
+        plan
+    };
+    let written = plan_of(map.to_str().unwrap(), "written");
+    assert_eq!(read(&dir.join("written").join("device.yaml")), MAP);
+    assert!(written.contains("\"device\":\"pc\"") && written.contains("\"networks\":[\"radio\"]"), "{written}");
+    // the same command again gives the same bytes
+    assert_eq!(plan_of(map.to_str().unwrap(), "again"), written);
+    // the same network on three equal devices on a cable is split differently: the parts hold other units
+    let equal = plan_of("3", "equal");
+    let parts = |plan: &str| plan[plan.find("\"parts\":").unwrap()..plan.find("\"interfaces\":").unwrap()].split("\"units\":").skip(1).map(|p| p[..p.find(",\"memory_bytes\"").unwrap()].to_string()).collect::<Vec<_>>();
+    assert_eq!(parts(&written).len(), 3);
+    assert_ne!(parts(&written), parts(&equal));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
