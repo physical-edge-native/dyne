@@ -1,0 +1,933 @@
+//! Running an [`OpGraph`] on one device and split over several: inference and one training step (issue #561).
+//!
+//! Every operator is defined once, element by element: what one output element reads and in which order it adds
+//! (the forward computation), and which term it gives back to each element it read (the backward computation).
+//! A run on one device and a run split over devices use the same definitions, so they give the same bits; what a
+//! split adds is who computes each element and what has to be sent for it.
+//!
+//! **Forward.** Sums start from 0 and add one term at a time, in increasing index along ONNX's axes:
+//!
+//! - `Conv`: over (input channel, kernel position in row-major order), skipping positions in the padding; then
+//!   the bias.
+//! - `MatMul`, `Gemm`: over the inner index; `Gemm` then multiplies by `alpha` (if not 1) and adds `beta * C`.
+//! - `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `ReduceSum`: over the window or the reduced axes in
+//!   row-major order, then one division. `MaxPool`: the first largest element of the window.
+//! - `Softmax`: `exp(x - max)` divided by the sum of these over the row. `LayerNormalization`: the mean, then the
+//!   mean of the squared differences, then `(x - mean) / sqrt(var + epsilon) * scale + bias`.
+//! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.
+//!
+//! No sum is reordered and no product is fused with an addition. `exp`, `tanh` and `erf` are the functions of
+//! [`math`], the same on every device. Every single result is rounded to the model's [`Format`].
+//!
+//! **Backward.** The loss is the mean of the squared errors over all elements of all outputs; output element
+//! `o` starts with `2 * (y - target) / count`. The nodes are visited from the last to the first, the output
+//! elements of a node in increasing order. Each output element, with its gradient `g` complete, gives one term
+//! to every element it read (`w * g` to an input of a `Conv`, `g * x` to the weight, and so on, in the order it
+//! read them). An element's gradient is the sum of the terms given to it, added in the order they are produced.
+//! A parameter's gradient is such a sum too. Then `p -= rate * gradient` for every parameter.
+//!
+//! **A split.** Each point ([`OpGraph::point_ranges`]) has a device; an element-by-element result is computed
+//! where its operand is. Forward, a device that computes an element needs the elements it reads: each is sent
+//! once to each other device that reads it. Backward, the device of an output element computes the terms (it kept
+//! what it read) and sends each term whose receiving element is on another device; that device does the
+//! additions, in the order above, so no sum is ever divided between devices. A parameter element is kept by every
+//! device that reads it; its gradient is added on the device that reads it first in the forward order (its home),
+//! which receives the other devices' terms and, after the update, sends the new value to the others.
+//! The functions here run the devices one after another in one process and count what would be sent; they show
+//! what each device computes and sends, not how long it takes.
+//!
+//! Needs the `std` feature (on by default).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::borrow::Cow;
+use std::format;
+use std::vec;
+use std::vec::Vec;
+
+use crate::error::{SplitError, SplitResult};
+use crate::onnx_run::{Dtype, Tensor};
+use crate::opgraph::{Binary, Format, Kind, Op, OpGraph, Unary};
+
+/// The functions every device uses, so that the same input gives the same bits everywhere (pure Rust).
+pub mod math {
+    pub fn exp(x: f64) -> f64 {
+        libm::exp(x)
+    }
+    pub fn tanh(x: f64) -> f64 {
+        libm::tanh(x)
+    }
+    pub fn erf(x: f64) -> f64 {
+        libm::erf(x)
+    }
+    pub fn sigmoid(x: f64) -> f64 {
+        1.0 / (1.0 + libm::exp(-x))
+    }
+}
+
+const FREE: u32 = u32::MAX;
+const SQRT_2: f64 = core::f64::consts::SQRT_2;
+/// 2 / sqrt(pi)
+const TWO_OVER_SQRT_PI: f64 = core::f64::consts::FRAC_2_SQRT_PI;
+/// 1 / sqrt(2 pi)
+const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+/// sqrt(2 / pi)
+const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
+const GELU_CUBIC: f64 = 0.044715;
+
+fn bad(at: &str, reason: impl Into<std::string::String>) -> SplitError {
+    SplitError::bad_input(at, reason)
+}
+
+fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
+    match kind {
+        Unary::Relu => {
+            if x > 0.0 || x.is_nan() {
+                x
+            } else {
+                0.0
+            }
+        }
+        Unary::Tanh => f.r(math::tanh(x)),
+        Unary::Sigmoid => f.r(math::sigmoid(x)),
+        Unary::Elu(alpha) => {
+            if x < 0.0 {
+                f.m(alpha, f.s(f.r(math::exp(x)), 1.0))
+            } else {
+                x
+            }
+        }
+        Unary::LeakyRelu(alpha) => {
+            if x < 0.0 {
+                f.m(alpha, x)
+            } else {
+                x
+            }
+        }
+        Unary::Erf => f.r(math::erf(x)),
+        Unary::Gelu { tanh: false } => f.m(f.m(0.5, x), f.a(1.0, f.r(math::erf(f.d(x, f.r(SQRT_2)))))),
+        Unary::Gelu { tanh: true } => {
+            let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
+            f.m(f.m(0.5, x), f.a(1.0, f.r(math::tanh(u))))
+        }
+        Unary::Sqrt => f.r(libm::sqrt(x)),
+        // as ONNX defines it: min(max(x, lo), hi)
+        Unary::Clip(lo, hi) => {
+            if x < lo {
+                lo.min(hi)
+            } else if x > hi {
+                hi
+            } else {
+                x
+            }
+        }
+    }
+}
+
+/// The term an element-by-element result with gradient `g` gives to its operand `x` (`y` is the result).
+fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
+    match kind {
+        // at exactly 0 the slope of the negative side, as in `crate::train`
+        Unary::Relu => {
+            if x > 0.0 {
+                g
+            } else {
+                0.0
+            }
+        }
+        Unary::Tanh => f.m(g, f.s(1.0, f.m(y, y))),
+        Unary::Sigmoid => f.m(g, f.m(y, f.s(1.0, y))),
+        // for x <= 0 the value is alpha * (exp(x) - 1), whose slope alpha * exp(x) is the value plus alpha
+        Unary::Elu(alpha) => {
+            if x > 0.0 {
+                g
+            } else {
+                f.m(g, f.a(y, alpha))
+            }
+        }
+        Unary::LeakyRelu(alpha) => {
+            if x > 0.0 {
+                g
+            } else {
+                f.m(g, alpha)
+            }
+        }
+        Unary::Erf => f.m(g, f.m(f.r(TWO_OVER_SQRT_PI), f.r(math::exp(f.r(-f.m(x, x)))))),
+        Unary::Gelu { tanh: false } => {
+            let cdf = f.m(0.5, f.a(1.0, f.r(math::erf(f.d(x, f.r(SQRT_2))))));
+            let pdf = f.m(f.r(INV_SQRT_2PI), f.r(math::exp(f.m(-0.5, f.m(x, x)))));
+            f.m(g, f.a(cdf, f.m(x, pdf)))
+        }
+        Unary::Gelu { tanh: true } => {
+            let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
+            let t = f.r(math::tanh(u));
+            let du = f.m(f.r(SQRT_2_OVER_PI), f.a(1.0, f.m(f.m(3.0, f.r(GELU_CUBIC)), f.m(x, x))));
+            f.m(g, f.a(f.m(0.5, f.a(1.0, t)), f.m(f.m(f.m(0.5, x), f.s(1.0, f.m(t, t))), du)))
+        }
+        Unary::Sqrt => f.d(g, f.m(2.0, y)),
+        Unary::Clip(lo, hi) => {
+            if x >= lo && x <= hi {
+                g
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
+    match kind {
+        Binary::Add => f.a(a, b),
+        Binary::Sub => f.s(a, b),
+        Binary::Mul => f.m(a, b),
+        Binary::Div => f.d(a, b),
+        Binary::Pow => f.r(libm::pow(a, b)),
+    }
+}
+
+/// What the devices of a split hold and have sent.
+struct Split {
+    nd: usize,
+    words: usize,
+    /// bytes of one element of each value
+    bytes: Vec<u64>,
+    /// per value given or computed: the device of each element
+    owner: Vec<Vec<u32>>,
+    /// per value: for each element, one bit per device that holds a copy without owning it
+    held: Vec<Vec<u64>>,
+    /// per parameter: the device that adds each element's gradient
+    home: Vec<Vec<u32>>,
+    forward: Vec<u64>,
+    backward: Vec<u64>,
+}
+
+impl Split {
+    #[inline]
+    fn read(&mut self, d: u32, rv: usize, re: usize) {
+        if d == FREE {
+            return;
+        }
+        let (word, bit) = (re * self.words + d as usize / 64, 1u64 << (d % 64));
+        let owner = self.owner[rv].get(re).copied().unwrap_or(FREE);
+        if owner == d {
+            return;
+        }
+        if self.held[rv][word] & bit != 0 {
+            return;
+        }
+        self.held[rv][word] |= bit;
+        if owner != FREE {
+            self.forward[owner as usize * self.nd + d as usize] += self.bytes[rv];
+        } else if let Some(h) = self.home[rv].get_mut(re) {
+            if *h == FREE {
+                *h = d;
+            }
+        }
+    }
+}
+
+struct State<'g> {
+    g: &'g OpGraph,
+    f: Format,
+    val: Vec<Cow<'g, [f64]>>,
+    grad: Vec<Vec<f64>>,
+    split: Option<Split>,
+    /// two numbers of the row last computed for (node, first element of the row, device)
+    row: Option<((usize, usize, u32), (f64, f64))>,
+    err: Option<SplitError>,
+}
+
+impl<'g> State<'g> {
+    #[inline]
+    fn rd(&mut self, d: u32, v: usize, e: usize) -> f64 {
+        let (rv, re) = self.g.root(v, e);
+        if let Some(s) = &mut self.split {
+            s.read(d, rv, re);
+        }
+        self.val[rv][re]
+    }
+
+    #[inline]
+    fn pk(&self, v: usize, e: usize) -> f64 {
+        let (rv, re) = self.g.root(v, e);
+        self.val[rv][re]
+    }
+
+    /// Gives term `t`, computed on device `d`, to element `e` of value `v`.
+    #[inline]
+    fn put(&mut self, d: u32, v: usize, e: usize, t: f64) {
+        let (rv, re) = self.g.root(v, e);
+        let Some(slot) = self.grad[rv].get_mut(re) else { return };
+        *slot = self.f.a(*slot, t);
+        if let Some(s) = &mut self.split {
+            let to = match s.owner[rv].get(re) {
+                Some(&o) => o,
+                None => s.home[rv].get(re).copied().unwrap_or(FREE),
+            };
+            if d != FREE && to != FREE && to != d {
+                s.backward[d as usize * s.nd + to as usize] += s.bytes[rv];
+            }
+        }
+    }
+
+    fn owner_of(&self, v: usize, e: usize) -> u32 {
+        let (rv, re) = self.g.root(v, e);
+        match &self.split {
+            Some(s) => s.owner[rv].get(re).copied().unwrap_or(FREE),
+            None => 0,
+        }
+    }
+
+    /// The mean and the deviation of the row of `x` that starts at `b`, for `LayerNormalization`.
+    fn norm_row(&mut self, k: usize, d: u32, x: usize, b: usize, offs: &[u32], eps: f64) -> (f64, f64) {
+        if let Some((key, numbers)) = self.row {
+            if key == (k, b, d) {
+                return numbers;
+            }
+        }
+        let f = self.f;
+        let n = offs.len() as f64;
+        let mut sum = 0.0;
+        for &o in offs {
+            sum = f.a(sum, self.rd(d, x, b + o as usize));
+        }
+        let mean = f.d(sum, n);
+        let mut squares = 0.0;
+        for &o in offs {
+            let dv = f.s(self.rd(d, x, b + o as usize), mean);
+            squares = f.a(squares, f.m(dv, dv));
+        }
+        let sd = f.r(libm::sqrt(f.a(f.d(squares, n), eps)));
+        self.row = Some(((k, b, d), (mean, sd)));
+        (mean, sd)
+    }
+
+    /// The largest element of a row and the sum of `exp(x - largest)` over it, for `Softmax`.
+    fn soft_row(&mut self, k: usize, d: u32, x: usize, b: usize, offs: &[u32]) -> (f64, f64) {
+        if let Some((key, numbers)) = self.row {
+            if key == (k, b, d) {
+                return numbers;
+            }
+        }
+        let f = self.f;
+        let mut largest = f64::NEG_INFINITY;
+        for &o in offs {
+            let v = self.rd(d, x, b + o as usize);
+            if v > largest {
+                largest = v;
+            }
+        }
+        let mut sum = 0.0;
+        for &o in offs {
+            let v = self.rd(d, x, b + o as usize);
+            sum = f.a(sum, f.r(math::exp(f.s(v, largest))));
+        }
+        self.row = Some(((k, b, d), (largest, sum)));
+        (largest, sum)
+    }
+
+    /// The table element a `Lookup` output element reads.
+    fn lookup(&mut self, k: usize, d: u32, i: usize, read: bool) -> Option<usize> {
+        let g = self.g;
+        let Op::Lookup { indices, dim, post, .. } = &g.nodes[k].op else { return None };
+        let count = g.values[*indices].len();
+        let (pre, which, q) = (i / (count * post), (i / post) % count, i % post);
+        let raw = if read { self.rd(d, *indices, which) } else { self.pk(*indices, which) } as i64;
+        let index = if raw < 0 { raw + *dim as i64 } else { raw };
+        if index < 0 || index >= *dim as i64 {
+            if self.err.is_none() {
+                self.err = Some(bad(&format!("node {}", g.nodes[k].name), format!("index {raw} into a dimension of {dim}")));
+            }
+            return None;
+        }
+        Some((pre * dim + index as usize) * post + q)
+    }
+
+    /// Output element `i` of node `k`, computed on device `d`.
+    fn forward(&mut self, k: usize, i: usize, d: u32) -> f64 {
+        let g = self.g;
+        let f = self.f;
+        match &g.nodes[k].op {
+            Op::Conv { x, w, b, group, win } => {
+                let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+                let (m, cg) = (wd[0], wd[1]);
+                let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+                let (n, o, sp) = (i / (m * osz), (i / osz) % m, i % osz);
+                let first_channel = o / (m / group) * cg;
+                let mut acc = 0.0;
+                for c in 0..cg {
+                    let xb = (n * xd[1] + first_channel + c) * isz;
+                    let wb = (o * cg + c) * ksz;
+                    win.taps(sp, |kp, at| {
+                        let p = f.m(self.rd(d, *w, wb + kp), self.rd(d, *x, xb + at));
+                        acc = f.a(acc, p);
+                    });
+                }
+                if let Some(b) = b {
+                    acc = f.a(acc, self.rd(d, *b, o));
+                }
+                acc
+            }
+            Op::MatMul { a, b, rows, inner, cols, ba, bb, c, alpha, beta } => {
+                let (t, r, col) = (i / (rows * cols), (i / cols) % rows, i % cols);
+                let a0 = (ba[t] as usize * rows + r) * inner;
+                let b0 = bb[t] as usize * inner * cols + col;
+                let mut acc = 0.0;
+                for q in 0..*inner {
+                    let p = f.m(self.rd(d, *a, a0 + q), self.rd(d, *b, b0 + q * cols));
+                    acc = f.a(acc, p);
+                }
+                if *alpha != 1.0 {
+                    acc = f.m(acc, *alpha);
+                }
+                if let Some((c, ci)) = c {
+                    let cv = self.rd(d, *c, ci[i % ci.len()] as usize);
+                    acc = f.a(acc, if *beta == 1.0 { cv } else { f.m(*beta, cv) });
+                }
+                acc
+            }
+            Op::Pool { x, max, include_pad, win } => {
+                let (osz, isz) = (win.out_len(), win.in_len());
+                let (xb, sp) = (i / osz * isz, i % osz);
+                if *max {
+                    let (mut best, mut first) = (f64::NAN, true);
+                    win.taps(sp, |_, at| {
+                        let v = self.rd(d, *x, xb + at);
+                        if first || v > best {
+                            best = v;
+                            first = false;
+                        }
+                    });
+                    best
+                } else {
+                    let (mut acc, mut count) = (0.0, 0usize);
+                    win.taps(sp, |_, at| {
+                        acc = f.a(acc, self.rd(d, *x, xb + at));
+                        count += 1;
+                    });
+                    f.d(acc, if *include_pad { win.kernel_len() } else { count } as f64)
+                }
+            }
+            Op::Reduce { x, base, offs, mean } => {
+                let b = base[i] as usize;
+                let mut acc = 0.0;
+                for &o in offs {
+                    acc = f.a(acc, self.rd(d, *x, b + o as usize));
+                }
+                if *mean {
+                    f.d(acc, offs.len() as f64)
+                } else {
+                    acc
+                }
+            }
+            Op::Softmax { x, base, offs } => {
+                let (largest, sum) = self.soft_row(k, d, *x, base[i] as usize, offs);
+                f.d(f.r(math::exp(f.s(self.rd(d, *x, i), largest))), sum)
+            }
+            Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
+                let (mean, sd) = self.norm_row(k, d, *x, base[i] as usize, offs, *eps);
+                let mut y = f.m(f.d(f.s(self.rd(d, *x, i), mean), sd), self.rd(d, *scale, ps[i] as usize));
+                if let Some(bias) = bias {
+                    y = f.a(y, self.rd(d, *bias, ps[i] as usize));
+                }
+                y
+            }
+            Op::ScatterAdd { data, updates, start, list } => {
+                let mut acc = self.rd(d, *data, i);
+                for &e in &list[start[i] as usize..start[i + 1] as usize] {
+                    acc = f.a(acc, self.rd(d, *updates, e as usize));
+                }
+                acc
+            }
+            Op::Lookup { table, .. } => match self.lookup(k, d, i, true) {
+                Some(e) => self.rd(d, *table, e),
+                None => f64::NAN,
+            },
+            Op::Unary { x, f: kind } => {
+                let xv = self.rd(d, *x, i);
+                unary_forward(f, *kind, xv)
+            }
+            Op::Binary { a, b, f: kind, ia, ib } => {
+                let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
+                binary_forward(f, *kind, av, bv)
+            }
+            Op::BatchNorm { x, scale, bias, mean, var, eps } => {
+                let xd = &g.values[*x].dims;
+                let c = i / xd[2..].iter().product::<usize>() % xd[1];
+                let sd = f.r(libm::sqrt(f.a(self.rd(d, *var, c), *eps)));
+                let y = f.m(f.d(f.s(self.rd(d, *x, i), self.rd(d, *mean, c)), sd), self.rd(d, *scale, c));
+                f.a(y, self.rd(d, *bias, c))
+            }
+        }
+    }
+
+    /// Output element `i` of node `k`, on device `d`, gives its terms to what it read; `gi` is its gradient.
+    fn backward(&mut self, k: usize, i: usize, d: u32, gi: f64) {
+        let g = self.g;
+        let f = self.f;
+        let out = g.nodes[k].out;
+        match &g.nodes[k].op {
+            Op::Conv { x, w, b, group, win } => {
+                let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+                let (m, cg) = (wd[0], wd[1]);
+                let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+                let (n, o, sp) = (i / (m * osz), (i / osz) % m, i % osz);
+                let first_channel = o / (m / group) * cg;
+                for c in 0..cg {
+                    let xb = (n * xd[1] + first_channel + c) * isz;
+                    let wb = (o * cg + c) * ksz;
+                    win.taps(sp, |kp, at| {
+                        let (wv, xv) = (self.pk(*w, wb + kp), self.pk(*x, xb + at));
+                        self.put(d, *w, wb + kp, f.m(gi, xv));
+                        self.put(d, *x, xb + at, f.m(wv, gi));
+                    });
+                }
+                if let Some(b) = b {
+                    self.put(d, *b, o, gi);
+                }
+            }
+            Op::MatMul { a, b, rows, inner, cols, ba, bb, c, alpha, beta } => {
+                let (t, r, col) = (i / (rows * cols), (i / cols) % rows, i % cols);
+                let a0 = (ba[t] as usize * rows + r) * inner;
+                let b0 = bb[t] as usize * inner * cols + col;
+                let gs = if *alpha != 1.0 { f.m(gi, *alpha) } else { gi };
+                for q in 0..*inner {
+                    let (av, bv) = (self.pk(*a, a0 + q), self.pk(*b, b0 + q * cols));
+                    self.put(d, *b, b0 + q * cols, f.m(gs, av));
+                    self.put(d, *a, a0 + q, f.m(bv, gs));
+                }
+                if let Some((c, ci)) = c {
+                    self.put(d, *c, ci[i % ci.len()] as usize, if *beta == 1.0 { gi } else { f.m(*beta, gi) });
+                }
+            }
+            Op::Pool { x, max, include_pad, win } => {
+                let (osz, isz) = (win.out_len(), win.in_len());
+                let (xb, sp) = (i / osz * isz, i % osz);
+                if *max {
+                    let (mut best, mut at_best) = (f64::NAN, None);
+                    win.taps(sp, |_, at| {
+                        let v = self.pk(*x, xb + at);
+                        if at_best.is_none() || v > best {
+                            best = v;
+                            at_best = Some(at);
+                        }
+                    });
+                    if let Some(at) = at_best {
+                        self.put(d, *x, xb + at, gi);
+                    }
+                } else {
+                    let mut count = 0usize;
+                    win.taps(sp, |_, _| count += 1);
+                    let t = f.d(gi, if *include_pad { win.kernel_len() } else { count } as f64);
+                    win.taps(sp, |_, at| self.put(d, *x, xb + at, t));
+                }
+            }
+            Op::Reduce { x, base, offs, mean } => {
+                let b = base[i] as usize;
+                let t = if *mean { f.d(gi, offs.len() as f64) } else { gi };
+                for &o in offs {
+                    self.put(d, *x, b + o as usize, t);
+                }
+            }
+            Op::Softmax { x, base, offs } => {
+                // the slope of result i by input j is y[i] * ((i == j) - y[j])
+                let b = base[i] as usize;
+                let yi = self.val[out][i];
+                for &o in offs {
+                    let j = b + o as usize;
+                    let same = if j == i { 1.0 } else { 0.0 };
+                    let t = f.m(gi, f.m(yi, f.s(same, self.val[out][j])));
+                    self.put(d, *x, j, t);
+                }
+            }
+            Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
+                let b = base[i] as usize;
+                let (mean, sd) = self.norm_row(k, d, *x, b, offs, *eps);
+                let di = f.s(self.pk(*x, i), mean);
+                let sv = self.pk(*scale, ps[i] as usize);
+                self.put(d, *scale, ps[i] as usize, f.m(gi, f.d(di, sd)));
+                if let Some(bias) = bias {
+                    self.put(d, *bias, ps[i] as usize, gi);
+                }
+                // the slope of (x[i] - mean) / sd by x[j] is ((i == j) - 1/n) / sd - d[i] * d[j] / (n * sd^3)
+                let gs = f.m(gi, sv);
+                let n = offs.len() as f64;
+                let inv_n = f.d(1.0, n);
+                let n_sd3 = f.m(n, f.m(sd, f.m(sd, sd)));
+                for &o in offs {
+                    let j = b + o as usize;
+                    let dj = f.s(self.pk(*x, j), mean);
+                    let same = if j == i { 1.0 } else { 0.0 };
+                    let slope = f.s(f.d(f.s(same, inv_n), sd), f.d(f.m(di, dj), n_sd3));
+                    self.put(d, *x, j, f.m(gs, slope));
+                }
+            }
+            Op::ScatterAdd { data, updates, start, list } => {
+                self.put(d, *data, i, gi);
+                for &e in &list[start[i] as usize..start[i + 1] as usize] {
+                    self.put(d, *updates, e as usize, gi);
+                }
+            }
+            Op::Lookup { table, .. } => {
+                if let Some(e) = self.lookup(k, d, i, false) {
+                    self.put(d, *table, e, gi);
+                }
+            }
+            Op::Unary { x, f: kind } => {
+                let t = unary_term(f, *kind, self.pk(*x, i), self.val[out][i], gi);
+                self.put(d, *x, i, t);
+            }
+            Op::Binary { a, b, f: kind, ia, ib } => {
+                let (ae, be) = (ia[i] as usize, ib[i] as usize);
+                let (av, bv, y) = (self.pk(*a, ae), self.pk(*b, be), self.val[out][i]);
+                let (ta, tb) = match kind {
+                    Binary::Add => (gi, gi),
+                    Binary::Sub => (gi, f.r(-gi)),
+                    Binary::Mul => (f.m(gi, bv), f.m(gi, av)),
+                    Binary::Div => (f.d(gi, bv), f.r(-f.d(f.m(gi, y), bv))),
+                    Binary::Pow => (f.m(gi, f.m(bv, f.r(libm::pow(av, f.s(bv, 1.0))))), f.m(gi, f.m(y, f.r(libm::log(av))))),
+                };
+                self.put(d, *a, ae, ta);
+                self.put(d, *b, be, tb);
+            }
+            Op::BatchNorm { x, scale, bias, mean, var, eps } => {
+                let xd = &g.values[*x].dims;
+                let c = i / xd[2..].iter().product::<usize>() % xd[1];
+                let sd = f.r(libm::sqrt(f.a(self.pk(*var, c), *eps)));
+                let normal = f.d(f.s(self.pk(*x, i), self.pk(*mean, c)), sd);
+                let sv = self.pk(*scale, c);
+                self.put(d, *scale, c, f.m(gi, normal));
+                self.put(d, *bias, c, gi);
+                self.put(d, *x, i, f.d(f.m(gi, sv), sd));
+            }
+        }
+    }
+
+    /// The device an element-by-element result is computed on: that of its first operand that is not stored in
+    /// the model.
+    fn elementwise_device(&mut self, k: usize, i: usize) -> u32 {
+        let g = self.g;
+        match &g.nodes[k].op {
+            Op::Unary { x, .. } | Op::BatchNorm { x, .. } => self.owner_of(*x, i),
+            Op::Binary { a, b, ia, ib, .. } => match self.owner_of(*a, ia[i] as usize) {
+                FREE => self.owner_of(*b, ib[i] as usize),
+                o => o,
+            },
+            Op::Lookup { indices, post, .. } => {
+                let count = g.values[*indices].len();
+                self.owner_of(*indices, (i / post) % count)
+            }
+            _ => FREE,
+        }
+    }
+
+    fn run_forward(&mut self) -> SplitResult<()> {
+        let g = self.g;
+        for (k, node) in g.nodes.iter().enumerate() {
+            let out = node.out;
+            let elementwise = node.op.is_elementwise();
+            for i in 0..g.values[out].len() {
+                let d = match &self.split {
+                    None => 0,
+                    Some(_) if elementwise => {
+                        let d = self.elementwise_device(k, i);
+                        self.split.as_mut().expect("a split").owner[out][i] = d;
+                        d
+                    }
+                    Some(s) => s.owner[out][i],
+                };
+                let y = self.forward(k, i, d);
+                self.val[out].to_mut()[i] = y;
+            }
+            if let Some(e) = self.err.take() {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn outputs(&self) -> Vec<Tensor> {
+        let g = self.g;
+        let dtype = |int: bool| match (int, self.f) {
+            (true, _) => Dtype::I64,
+            (false, Format::F32) => Dtype::F32,
+            (false, Format::F64) => Dtype::F64,
+        };
+        g.outputs
+            .iter()
+            .map(|&v| {
+                let value = &g.values[v];
+                let data = (0..value.len()).map(|e| self.pk(v, e)).collect();
+                Tensor { name: value.name.clone(), dtype: dtype(value.int), dims: value.dims.clone(), data }
+            })
+            .collect()
+    }
+}
+
+fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usize]>, train: bool) -> SplitResult<State<'g>> {
+    if inputs.len() != g.inputs.len() {
+        return Err(bad("inputs", format!("the model has {} inputs and {} were given", g.inputs.len(), inputs.len())));
+    }
+    let f = g.format;
+    let mut val: Vec<Cow<'g, [f64]>> = Vec::with_capacity(g.values.len());
+    for value in &g.values {
+        val.push(match &value.kind {
+            Kind::Const { data, .. } => Cow::Borrowed(&data[..]),
+            Kind::Node(_) => Cow::Owned(vec![0.0; value.len()]),
+            Kind::Input | Kind::View(_) => Cow::Owned(Vec::new()),
+        });
+    }
+    for (&v, t) in g.inputs.iter().zip(inputs) {
+        let value = &g.values[v];
+        if t.dims != value.dims || (t.dtype == Dtype::I64) != value.int {
+            return Err(bad(&format!("input {}", value.name), format!("a tensor of shape {:?} ({:?}) where shape {:?} of {} is needed", t.dims, t.dtype, value.dims, if value.int { "whole numbers" } else { "floating point" })));
+        }
+        val[v] = Cow::Owned(if value.int { t.data.clone() } else { t.data.iter().map(|&x| f.r(x)).collect() });
+    }
+    let mut grad: Vec<Vec<f64>> = vec![Vec::new(); g.values.len()];
+    if train {
+        for (v, value) in g.values.iter().enumerate() {
+            if matches!(value.kind, Kind::Node(_) | Kind::Const { param: true, .. }) {
+                grad[v] = vec![0.0; value.len()];
+            }
+        }
+    }
+    let split = match device_of_point {
+        None => None,
+        Some(devices) => {
+            let ranges = g.point_ranges();
+            let points = ranges.last().map_or(0, |r| r.first + r.len);
+            if devices.len() != points {
+                return Err(bad("device_of_point", format!("{} entries for a model of {points} points", devices.len())));
+            }
+            let nd = devices.iter().max().map_or(1, |&d| d + 1);
+            if nd > u32::MAX as usize / 2 {
+                return Err(bad("device_of_point", "a device number is too large"));
+            }
+            let words = nd.div_ceil(64);
+            let mut owner: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
+            for r in &ranges {
+                owner[r.value] = devices[r.first..r.first + r.len].iter().map(|&d| d as u32).collect();
+            }
+            for n in &g.nodes {
+                if n.op.is_elementwise() {
+                    owner[n.out] = vec![FREE; g.values[n.out].len()];
+                }
+            }
+            let held = g.values.iter().map(|value| if matches!(value.kind, Kind::View(_)) { Vec::new() } else { vec![0u64; value.len() * words] }).collect();
+            let home = g.values.iter().map(|value| if matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
+            let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
+            Some(Split { nd, words, bytes, owner, held, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd] })
+        }
+    };
+    Ok(State { g, f, val, grad, split, row: None, err: None })
+}
+
+/// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
+pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
+    let mut val: Vec<Cow<'_, [f64]>> = vec![Cow::Owned(Vec::new()); g.values.len()];
+    let out = g.nodes[k].out;
+    for v in g.nodes[k].op.operands() {
+        for e in 0..g.values[v].len() {
+            let (rv, _) = g.root(v, e);
+            if let Kind::Const { data, .. } = &g.values[rv].kind {
+                if val[rv].is_empty() {
+                    val[rv] = Cow::Borrowed(&data[..]);
+                }
+            }
+        }
+    }
+    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, row: None, err: None };
+    let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
+    match st.err {
+        Some(e) => Err(e),
+        None => Ok(data),
+    }
+}
+
+/// Runs the model on one device: one tensor per model output.
+pub fn infer(g: &OpGraph, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
+    let mut st = prepare(g, inputs, None, false)?;
+    st.run_forward()?;
+    Ok(st.outputs())
+}
+
+/// The result of [`infer_split`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitRun {
+    pub outputs: Vec<Tensor>,
+    /// The number of devices: one more than the largest device number of the assignment.
+    pub devices: usize,
+    /// `bytes[a * devices + b]`: bytes of values device `a` sent to device `b` (each element once to each other
+    /// device that reads it; a number of the model's format takes [`Format::bytes`], an index 8).
+    pub bytes: Vec<u64>,
+    /// `memory_bytes[d]`: what device `d` keeps: the elements it owns, the elements it received, and the stored
+    /// numbers (weights, constants) it reads.
+    pub memory_bytes: Vec<u64>,
+}
+
+fn memory(g: &OpGraph, s: &Split) -> Vec<u64> {
+    let mut out = vec![0u64; s.nd];
+    for v in 0..g.values.len() {
+        for &o in &s.owner[v] {
+            if o != FREE {
+                out[o as usize] += s.bytes[v];
+            }
+        }
+        for (w, &word) in s.held[v].iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let d = (w % s.words) * 64 + bits.trailing_zeros() as usize;
+                out[d] += s.bytes[v];
+                bits &= bits - 1;
+            }
+        }
+    }
+    out
+}
+
+/// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
+/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
+pub fn infer_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor]) -> SplitResult<SplitRun> {
+    let mut st = prepare(g, inputs, Some(device_of_point), false)?;
+    st.run_forward()?;
+    let outputs = st.outputs();
+    let s = st.split.expect("a split");
+    let memory_bytes = memory(g, &s);
+    Ok(SplitRun { outputs, devices: s.nd, bytes: s.forward, memory_bytes })
+}
+
+/// The result of one training step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    /// The gradient of the loss by every parameter, one tensor per entry of [`OpGraph::params`].
+    pub gradients: Vec<Tensor>,
+    /// The parameters after `p -= rate * gradient`, in the same order.
+    pub updated: Vec<Tensor>,
+    /// The loss before the step: the mean of the squared errors.
+    pub loss: f64,
+}
+
+impl Step {
+    /// The model with the updated parameters.
+    pub fn apply(&self, g: &OpGraph) -> OpGraph {
+        let mut out = g.clone();
+        for (&v, t) in g.params.iter().zip(&self.updated) {
+            out.values[v].kind = Kind::Const { data: t.data.clone(), param: true };
+        }
+        out
+    }
+
+    /// Whether every gradient, every updated parameter and the loss have the same bits as in `other`.
+    pub fn same_bits(&self, other: &Step) -> bool {
+        let same = |a: &[Tensor], b: &[Tensor]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.dims == y.dims && x.data.iter().zip(&y.data).all(|(p, q)| p.to_bits() == q.to_bits()));
+        same(&self.gradients, &other.gradients) && same(&self.updated, &other.updated) && self.loss.to_bits() == other.loss.to_bits()
+    }
+}
+
+fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<Step> {
+    let g = st.g;
+    let f = st.f;
+    if targets.len() != g.outputs.len() {
+        return Err(bad("targets", format!("the model has {} outputs and {} targets were given", g.outputs.len(), targets.len())));
+    }
+    for (&v, t) in g.outputs.iter().zip(targets) {
+        if t.dims != g.values[v].dims || g.values[v].int {
+            return Err(bad(&format!("target of {}", g.values[v].name), format!("a tensor of shape {:?} for a floating-point output of shape {:?}", t.dims, g.values[v].dims)));
+        }
+    }
+    if !rate.is_finite() {
+        return Err(bad("rate", "the learning rate must be a finite number"));
+    }
+    let count: usize = g.outputs.iter().map(|&v| g.values[v].len()).sum();
+    if count == 0 {
+        return Err(bad("outputs", "the model has no output element"));
+    }
+    st.run_forward()?;
+    let mut loss = 0.0;
+    for (&v, t) in g.outputs.iter().zip(targets) {
+        for e in 0..g.values[v].len() {
+            let diff = f.s(st.pk(v, e), f.r(t.data[e]));
+            loss = f.a(loss, f.m(diff, diff));
+            // the error of an output is computed where the output is
+            let d = st.owner_of(v, e);
+            st.put(d, v, e, f.d(f.m(2.0, diff), count as f64));
+        }
+    }
+    for (k, node) in g.nodes.iter().enumerate().rev() {
+        let out = node.out;
+        for i in 0..g.values[out].len() {
+            let gi = st.grad[out][i];
+            let d = match &st.split {
+                None => 0,
+                Some(s) => s.owner[out][i],
+            };
+            st.backward(k, i, d, gi);
+        }
+    }
+    let dtype = if f == Format::F32 { Dtype::F32 } else { Dtype::F64 };
+    let (mut gradients, mut updated) = (Vec::with_capacity(g.params.len()), Vec::with_capacity(g.params.len()));
+    for &v in &g.params {
+        let value = &g.values[v];
+        let grads = st.grad[v].clone();
+        let new: Vec<f64> = st.val[v].iter().zip(&grads).map(|(&p, &gp)| f.s(p, f.m(f.r(rate), gp))).collect();
+        gradients.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: grads });
+        updated.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: new });
+    }
+    Ok(Step { gradients, updated, loss: f.d(loss, count as f64) })
+}
+
+/// One step of stochastic gradient descent on one device, for the batch the inputs hold: the loss is the mean of
+/// the squared errors against `targets` (one tensor per model output), `rate` the learning rate. The order of the
+/// operations is in the module documentation.
+pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Step> {
+    let mut st = prepare(g, inputs, None, true)?;
+    run_step(&mut st, targets, rate)
+}
+
+/// The result of one training step of a split model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitStep {
+    pub step: Step,
+    /// The number of devices: one more than the largest device number of the assignment.
+    pub devices: usize,
+    /// `forward_bytes[a * devices + b]`: bytes of values device `a` sent to device `b`, as in [`SplitRun::bytes`].
+    pub forward_bytes: Vec<u64>,
+    /// `backward_bytes[a * devices + b]`: bytes of gradient terms device `a` sent to device `b` (one per term
+    /// whose receiving element, or whose parameter's home, is on another device). No term is sent towards the
+    /// model's inputs.
+    pub backward_bytes: Vec<u64>,
+    /// `update_bytes[a * devices + b]`: bytes of updated parameters device `a` (their home) sent to device `b`
+    /// (which reads them too).
+    pub update_bytes: Vec<u64>,
+    /// As [`SplitRun::memory_bytes`]: what each device keeps of values and parameters (not counting gradients).
+    pub memory_bytes: Vec<u64>,
+}
+
+/// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
+/// have the bits of [`sgd_step`] for every assignment.
+pub fn sgd_step_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
+    let mut st = prepare(g, inputs, Some(device_of_point), true)?;
+    let step = run_step(&mut st, targets, rate)?;
+    let s = st.split.expect("a split");
+    let mut update_bytes = vec![0u64; s.nd * s.nd];
+    for &v in &g.params {
+        for (e, &h) in s.home[v].iter().enumerate() {
+            if h == FREE {
+                continue;
+            }
+            for w in 0..s.words {
+                let mut bits = s.held[v][e * s.words + w];
+                while bits != 0 {
+                    let d = w * 64 + bits.trailing_zeros() as usize;
+                    if d != h as usize {
+                        update_bytes[h as usize * s.nd + d] += s.bytes[v];
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+    let memory_bytes = memory(g, &s);
+    Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes })
+}
