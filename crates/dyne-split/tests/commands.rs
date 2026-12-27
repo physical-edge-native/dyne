@@ -317,3 +317,29 @@ fn a_problem_file_is_matched_planned_run_and_checked_against_one_device() {
     assert!(out.join("plan.json").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn split_plan_writes_the_boards_files_for_the_matched_split() {
+    let dir = scratch("planmatch");
+    let bin = env!("CARGO_BIN_EXE_dyne-split-plan");
+    let plan = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
+    // the matched split needs a device map
+    let none = dir.join("none");
+    let o = plan(&["--out", none.to_str().unwrap(), "--grid", "12x12", "--steps", "5", "--split", "match"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+    assert!(!none.exists());
+    for model in ["heat", "wave"] {
+        let out = dir.join(model);
+        let o = plan(&["--out", out.to_str().unwrap(), "--model", model, "--grid", "12x12", "--steps", "5", "--split", "match", "--devices", "3"]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        // one configuration per device of the map, and the plan they were made from
+        assert_eq!(read(&out.join("expected.txt")).lines().filter(|l| l.starts_with("idx ")).count(), 3);
+        let json = read(&out.join("plan.json"));
+        assert_eq!(json.matches("\"device\":\"node-").count(), 3, "{json}");
+        assert!(json.contains("\"kind\":\"flux\""), "{json}");
+        assert!(json.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
+        assert!(out.join("cfg_idx2.json").exists() && out.join("device.yaml").exists());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
