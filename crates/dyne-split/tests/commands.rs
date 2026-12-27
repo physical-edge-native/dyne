@@ -224,6 +224,9 @@ fn a_graph_file_is_matched_against_the_device_map_and_needs_one() {
     assert!(plan.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
     assert!(plan.contains("\"kind\":\"flux\""), "{plan}");
     assert_eq!(read(&out.join("device.yaml")), MAP);
+    // a graph has no update rule: the plan alone, and stability does not apply
+    assert!(!out.join("parts").exists());
+    assert!(plan.contains("\"status\":\"not_applicable\""), "{plan}");
 
     // a file that is not a graph: a structured error and no output directory
     let bad = dir.join("bad.dcg");
@@ -271,7 +274,7 @@ fn a_problem_file_is_matched_planned_run_and_checked_against_one_device() {
         (read(&out.join("plan.json")), hash, out)
     };
     let (four, hash4, out) = go(&heat, "4", "four");
-    assert_eq!(four.matches("\"device\":\"node-").count(), 4, "{four}");
+    assert_eq!(four.matches("\"device\":\"node").count(), 4, "{four}");
     assert!(!four.contains("\"template_sha256\":null") && !four.contains("\"instance_sha256\":null"), "{four}");
     assert!(four.contains("\"kind\":\"flux\"") && four.contains("\"mode\":\"exact\""), "{four}");
     assert!(four.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
@@ -336,7 +339,7 @@ fn split_plan_writes_the_boards_files_for_the_matched_split() {
         // one configuration per device of the map, and the plan they were made from
         assert_eq!(read(&out.join("expected.txt")).lines().filter(|l| l.starts_with("idx ")).count(), 3);
         let json = read(&out.join("plan.json"));
-        assert_eq!(json.matches("\"device\":\"node-").count(), 3, "{json}");
+        assert_eq!(json.matches("\"device\":\"node").count(), 3, "{json}");
         assert!(json.contains("\"kind\":\"flux\""), "{json}");
         assert!(json.contains(&format!("\"devices_sha256\":\"{}\"", sha256_hex(read(&out.join("resource.yaml")).as_bytes()))));
         assert!(out.join("cfg_idx2.json").exists() && out.join("device.yaml").exists());

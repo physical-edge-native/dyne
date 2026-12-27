@@ -3,7 +3,7 @@
 //!
 //! [`Resource::from_device_map`] fills every blank of a [`DeviceMap`] with its default and marks it.
 //! [`Resource::to_yaml`] writes the canonical text: fixed key order, networks and devices in increasing order of
-//! id, exact numbers. The same `device.yaml` gives the same bytes, and [`Resource::sha256`] of those bytes is the
+//! id ([`crate::device_map::id_order`]: digits compare as numbers), exact numbers. The same `device.yaml` gives the same bytes, and [`Resource::sha256`] of those bytes is the
 //! partition plan's `input.devices_sha256`. The text also carries what [`crate::device_graph::DeviceGraph`] derives:
 //! each network's effective bandwidth, the pairs that can talk directly, the bridging devices, the hop count and
 //! path between any two devices, and each device's path to the cloud.
@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use crate::device_graph::{DeviceGraph, Route};
 use crate::device_map::{
-    bad_input, decimal, yaml_error, yaml_list, yaml_str, DeviceClass, DeviceMap, Fields, Location, NetworkKind, Numeric, Signed,
+    bad_input, decimal, id_order, yaml_error, yaml_list, yaml_str, DeviceClass, DeviceMap, Fields, Location, NetworkKind, Numeric, Signed,
     FORMAT_VERSION,
 };
 use crate::error::SplitError;
@@ -151,9 +151,9 @@ pub struct Resource {
     pub version: u32,
     /// 1 when made from a `device.yaml`; one more after every observed change.
     pub revision: u64,
-    /// In increasing order of id; a network's position here is its index in the [`DeviceGraph`].
+    /// In increasing order of id ([`crate::device_map::id_order`]); a network's position here is its index in the [`DeviceGraph`].
     pub networks: Vec<ResourceNetwork>,
-    /// In increasing order of id; a device's position here is its index in the [`DeviceGraph`].
+    /// In increasing order of id ([`crate::device_map::id_order`]); a device's position here is its index in the [`DeviceGraph`].
     pub devices: Vec<ResourceDevice>,
 }
 
@@ -181,7 +181,7 @@ impl Resource {
                 let d = network_defaults(n.kind);
                 let blanks = [n.bandwidth_bps.is_none(), n.strength.is_none(), n.latency_s.is_none(), n.energy_j_per_bit.is_none()];
                 let mut devices = n.devices.clone();
-                devices.sort();
+                devices.sort_by(|a, b| id_order(a, b));
                 devices.dedup();
                 ResourceNetwork {
                     id: n.id.clone(),
@@ -196,7 +196,7 @@ impl Resource {
                 }
             })
             .collect();
-        networks.sort_by(|a, b| a.id.cmp(&b.id));
+        networks.sort_by(|a, b| id_order(&a.id, &b.id));
         let mut devices: Vec<ResourceDevice> = map
             .devices
             .iter()
@@ -223,7 +223,7 @@ impl Resource {
                 }
             })
             .collect();
-        devices.sort_by(|a, b| a.id.cmp(&b.id));
+        devices.sort_by(|a, b| id_order(&a.id, &b.id));
         let r = Resource { version: FORMAT_VERSION, revision: 1, networks, devices };
         r.validate()?;
         Ok(r)
@@ -232,7 +232,8 @@ impl Resource {
     /// Everything [`Resource::graph`] and [`Resource::to_yaml`] rely on.
     fn validate(&self) -> Result<(), SplitError> {
         let sorted = |ids: Vec<&String>| ids.windows(2).all(|w| w[0] < w[1]);
-        if !sorted(self.networks.iter().map(|n| &n.id).collect()) || !sorted(self.devices.iter().map(|d| &d.id).collect()) {
+        let in_id_order = |ids: Vec<&String>| ids.windows(2).all(|w| id_order(w[0], w[1]) == core::cmp::Ordering::Less);
+        if !in_id_order(self.networks.iter().map(|n| &n.id).collect()) || !in_id_order(self.devices.iter().map(|d| &d.id).collect()) {
             return Err(bad_input("", None, "networks and devices must be in increasing order of id, without repeats"));
         }
         if self.devices.is_empty() {
@@ -249,7 +250,7 @@ impl Resource {
         }
         for n in &self.networks {
             let place = format!("networks[{}]", n.id);
-            if !sorted(n.devices.iter().collect()) {
+            if !in_id_order(n.devices.iter().collect()) {
                 return Err(bad_input(&format!("{place}.devices"), None, "must be in increasing order, without repeats"));
             }
             if let Some(d) = n.devices.iter().find(|d| !self.devices.iter().any(|x| x.id == **d)) {

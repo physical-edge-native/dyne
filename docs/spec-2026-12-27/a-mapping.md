@@ -66,8 +66,9 @@ states the values. See question A-1.
   `0.8`, `5.0e-8`, `4/5`.
 - **Beyond section 7.2:** `numeric: f64` is accepted (question A-2); `version` may be left out and is then 1
   (question A-3); `class` is required, because the other defaults depend on it.
-- **`resource.yaml`, canonical form.** Fixed key order. Networks and devices in increasing order of `id` (by
-  bytes); the devices of a network and the sensors of a device likewise, without repeats. Numbers as a whole number,
+- **`resource.yaml`, canonical form.** Fixed key order. Networks and devices in increasing order of `id`, where a
+  run of digits compares as a number (`device_map::id_order`: `node2` before `node10`; otherwise by bytes); the
+  devices of a network likewise, the sensors of a device by bytes, without repeats. Numbers as a whole number,
   else an exact decimal if there is one (`0.005`, `0.00000005`), else a fraction (`1/3`). Texts plain when they
   start with a letter and hold only letters, digits, `-`, `_`, `.`; otherwise in double quotes. `null` for an absent
   value. One line per direct pair, per pair's path and per device's path to the cloud. So the same content gives
@@ -80,7 +81,8 @@ states the values. See question A-1.
 
 ## Rules that decide ties (deterministic)
 
-- **Index of a device or network** in `DeviceGraph`: its position in increasing order of `id`.
+- **Index of a device or network** in `DeviceGraph`: its position in increasing order of `id` (`id_order`), so the
+  generated `node0` … `node{N-1}` have the indices 0 … N-1.
 - **The recorded path between two devices** ("the one with the shortest transfer time", section 7.3): smallest
   transfer time per bit, which is the sum of `1 / effective bandwidth` over the networks crossed (the transfer
   time of any message is this times its size, so the choice does not depend on a size); then smallest summed
@@ -99,23 +101,22 @@ states the values. See question A-1.
 
 ## The generated device map (`--nodes N`)
 
-`DeviceMap::identical(N)` is this text, which the plan records (`DeviceMapInput::yaml`):
+`DeviceMap::identical(N)` is the text the fourth edition of the instructions fixes: devices `node0` … `node{N-1}`
+(class `cpu`, everything else blank) on one network `lan` (kind `wired`, everything else blank).
+`DeviceMapInput::yaml` holds it for the plan's `input.generated_device_yaml`:
 
 ```yaml
 version: 1
 networks:
-  - id: wired-0
+  - id: lan
     kind: wired
-    devices: [node-0000, node-0001]
+    devices: [node0, node1]
 devices:
-  - id: node-0000
+  - id: node0
     class: cpu
-  - id: node-0001
+  - id: node1
     class: cpu
 ```
-
-Class `cpu` because the existing commands that take a number of devices run Dyne's 64-bit solvers on a PC. The ids
-are padded to four digits so that their order by bytes is their order by number.
 
 ## The existing commands and the device map
 
