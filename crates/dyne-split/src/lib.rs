@@ -69,6 +69,7 @@ pub mod plan;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;
+pub mod realtime_run;
 pub mod resource;
 pub mod sha256;
 pub mod solver_choice;

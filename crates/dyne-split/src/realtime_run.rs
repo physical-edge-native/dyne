@@ -1,0 +1,415 @@
+//! The built-in solvers when messages are late or lost (issue #561): the real-time mode, where no part waits, and
+//! the exact mode, where a lost message is sent again.
+//!
+//! # Real-time mode ([`run_builtin_realtime`])
+//!
+//! Every part does its step at its own deadline with **the latest value that has arrived** for each thing it
+//! receives; it never waits. The run is simulated in steps: a message sent for step `s` over a directed exchange
+//! arrives at the step `arrival(exchange, s)` gives (`s` itself: in time; later: late; `None`: lost). At step
+//! `s` a receiver uses, per exchange, the message with the highest send step among those that have arrived by
+//! `s`.
+//!
+//! - `heat`, `wave`, `vibration` (flux form): the higher-numbered part sends its border values; the owner computes
+//!   each cut face's flux from its own current value and the latest value it has of the other side, applies it,
+//!   and sends the fluxes; the other part applies the latest fluxes it has. Before anything has arrived the owner
+//!   uses the other side's initial values (exchanged at set-up) and the other part a flux of zero.
+//! - `lbm`: each part collides the latest populations it has of its neighbours' border cells (their initial ones
+//!   before anything arrives).
+//!
+//! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
+//! single-device run; [`RealtimeRun::error`] gives the relative L2 difference after every step
+//! (`|x - reference| / |reference|` over all values), and [`RealtimeRun::within`] whether every step is within the
+//! tolerance (1e-5 by default; 1e-3 is the default for arithmetic converted to fixed point; both are settings of
+//! [`RealtimeOptions`]). Per exchange the run counts the messages that were late and lost and the steps at which
+//! the receiver went on with an older value.
+//!
+//! # Exact mode with lost messages ([`run_builtin_resending`])
+//!
+//! A message that does not arrive is sent again until it does; nobody goes on without it. The result is the exact
+//! run's, bit for bit; only the number of sends grows. The resends are counted per exchange, with the longest run
+//! of misses in a row (a network whose misses go on is one whose strength has dropped; acting on that is the
+//! running system's part).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use flow3d_core::{equilibrium, opp, post_collision, Cell, C, Q};
+
+use crate::builtin_run::{coefficient, run_builtin, run_builtin_single, unsupported, BuiltinRun, Grid, Nb};
+use crate::error::SplitError;
+use crate::exec::ExchangeTable;
+use crate::template::{Boundary, ProblemInstance};
+
+/// The default tolerance of the real-time mode: relative L2 error against the single-device run.
+pub const TOLERANCE: f64 = 1e-5;
+/// The default tolerance when the arithmetic was converted to fixed point.
+pub const TOLERANCE_FIXED_POINT: f64 = 1e-3;
+
+/// Settings of [`run_builtin_realtime`].
+pub struct RealtimeOptions<'a> {
+    /// The largest relative L2 error against the single-device run that still counts as agreeing.
+    pub tolerance: f64,
+    /// `arrival(exchange, send step)`: the step at which the message arrives (not before its send step), or `None`
+    /// if it is lost. `exchange` is the index of the flow in the exchange table.
+    pub arrival: &'a dyn Fn(usize, u64) -> Option<u64>,
+}
+
+/// What happened on one directed exchange (one flow of the table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub interface: usize,
+    pub from: usize,
+    pub to: usize,
+    pub sent: u64,
+    /// Arrived at a later step than they were sent for.
+    pub late: u64,
+    pub lost: u64,
+    /// Steps at which the receiver went on with a value older than that step's.
+    pub stale_steps: u64,
+    /// The longest run of steps in a row without this step's value.
+    pub longest_stale_run: u64,
+}
+
+/// The result of [`run_builtin_realtime`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RealtimeRun {
+    /// The state after every step (as `BuiltinRun::states`).
+    pub states: Vec<Vec<f64>>,
+    /// The relative L2 difference from the single-device run after every step.
+    pub error: Vec<f64>,
+    /// The largest of [`RealtimeRun::error`].
+    pub worst_error: f64,
+    pub tolerance: f64,
+    /// Every step is within the tolerance.
+    pub within: bool,
+    /// One entry per flow of the table, in the table's order.
+    pub deliveries: Vec<Delivery>,
+}
+
+/// The messages of one exchange: those still on their way, and the latest that has arrived.
+struct Channel {
+    /// `(arrival step, send step, payload)`.
+    pending: Vec<(u64, u64, Vec<f64>)>,
+    latest: Option<(u64, Vec<f64>)>,
+}
+
+impl Channel {
+    fn deliver(&mut self, now: u64) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].0 <= now {
+                let (_, sent, payload) = self.pending.swap_remove(i);
+                if self.latest.as_ref().is_none_or(|(s, _)| *s < sent) {
+                    self.latest = Some((sent, payload));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn relative_l2(x: &[f64], reference: &[f64]) -> f64 {
+    let mut d = 0.0;
+    let mut r = 0.0;
+    for (a, b) in x.iter().zip(reference) {
+        d += (a - b) * (a - b);
+        r += b * b;
+    }
+    if r == 0.0 {
+        if d == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        libm::sqrt(d / r)
+    }
+}
+
+/// Runs the built-in solver `kind` in real-time mode, split as `table` says. See the module's description.
+///
+/// Errors: those of [`run_builtin`] for the problem and the table, and `E_BAD_INPUT` when `arrival` gives a step
+/// before the send step.
+pub fn run_builtin_realtime(
+    kind: &str,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<RealtimeRun, SplitError> {
+    // the reference, and all the checks of the problem (kind, stability, sizes)
+    let reference = run_builtin_single(kind, instance, initial, steps)?;
+    // the checks of the table against the problem: one exact step
+    run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
+    let made = crate::entries::builtin(kind, instance)?;
+    let n = made.graph.len();
+    let g = |a: usize| instance.grid.get(a).copied().unwrap_or(1) as usize;
+    let mut point_of = vec![0usize; n];
+    for (p, u) in made.unit_of[0].iter().enumerate() {
+        if let Some(u) = u {
+            point_of[*u as usize] = p;
+        }
+    }
+    let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
+    let part = &table.part;
+    let lbm = kind == "lbm";
+    let ndim = instance.grid.len();
+    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+    let mut deliveries: Vec<Delivery> = table
+        .flows
+        .iter()
+        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
+        .collect();
+    let mut stale_run = vec![0u64; table.flows.len()];
+    let flow_of = |from: usize, to: usize| table.flows.iter().position(|f| f.from == from && f.to == to);
+    let send = |i: usize, step: u64, payload: Vec<f64>, channels: &mut Vec<Channel>, deliveries: &mut Vec<Delivery>| -> Result<(), SplitError> {
+        deliveries[i].sent += 1;
+        match (options.arrival)(i, step) {
+            None => deliveries[i].lost += 1,
+            Some(a) if a < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {a}"))),
+            Some(a) => {
+                if a > step {
+                    deliveries[i].late += 1;
+                }
+                channels[i].pending.push((a, step, payload));
+            }
+        }
+        Ok(())
+    };
+    // marks, per flow and step, whether the receiver had this step's value
+    let mut mark = |i: usize, fresh: bool, deliveries: &mut Vec<Delivery>| {
+        if fresh {
+            stale_run[i] = 0;
+        } else {
+            deliveries[i].stale_steps += 1;
+            stale_run[i] += 1;
+            deliveries[i].longest_stale_run = deliveries[i].longest_stale_run.max(stale_run[i]);
+        }
+    };
+    let mut states: Vec<Vec<f64>> = Vec::with_capacity(steps as usize);
+
+    if lbm {
+        let omega = 1.0 / instance.coefficients["tau"].reference.to_f64();
+        let collide = |pop: &[f64]| {
+            let mut out = [0.0; Q];
+            post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out);
+            out
+        };
+        let start: Vec<[f64; Q]> = initial
+            .iter()
+            .map(|&rho| {
+                let mut e = [0.0; Q];
+                equilibrium(rho, [0.0; 3], &mut e);
+                e
+            })
+            .collect();
+        let mut f = start.clone();
+        for step in 0..steps {
+            for (i, fl) in table.flows.iter().enumerate() {
+                let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u]).collect();
+                send(i, step, payload, &mut channels, &mut deliveries)?;
+            }
+            // what every part has of the others' border cells: the latest arrived, else the initial ones
+            let mut halo: Vec<BTreeMap<usize, [f64; Q]>> = vec![BTreeMap::new(); table.parts];
+            for (i, fl) in table.flows.iter().enumerate() {
+                channels[i].deliver(step);
+                mark(i, channels[i].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
+                for (k, &u) in fl.units.iter().enumerate() {
+                    let pop = match &channels[i].latest {
+                        Some((_, payload)) => collide(&payload[k * Q..(k + 1) * Q]),
+                        None => collide(&start[u]),
+                    };
+                    halo[fl.to].insert(u, pop);
+                }
+            }
+            let own: Vec<[f64; Q]> = f.iter().map(|p| collide(p)).collect();
+            let mut next = vec![[0.0f64; Q]; n];
+            for v in 0..n {
+                next[v][0] = own[v][0];
+                for i in 1..Q {
+                    next[v][i] = match grid.nb(v, [-C[i][0], -C[i][1], -C[i][2]]) {
+                        Nb::Itself => own[v][i],
+                        Nb::None => own[v][opp(i)],
+                        Nb::Unit(w) if part[w] == part[v] => own[w][i],
+                        Nb::Unit(w) => halo[part[v]][&w][i],
+                    };
+                }
+            }
+            f = next;
+            states.push(f.iter().flatten().copied().collect());
+        }
+    } else {
+        let k = coefficient(kind, instance)?;
+        let leapfrog = kind != "heat";
+        let fixed = instance.boundary == Boundary::Fixed;
+        let neighbour = |v: usize, a: usize, sign: i32| {
+            let mut off = [0i32; 3];
+            off[a] = sign;
+            grid.nb(v, off)
+        };
+        // the cut faces, grouped by the flow that carries their fluxes, in a fixed order
+        let mut cuts: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // (lo, hi, owner, value flow, flux flow)
+        for lo in 0..n {
+            for a in 0..ndim {
+                if let Nb::Unit(hi) = neighbour(lo, a, 1) {
+                    if part[lo] != part[hi] {
+                        let (owner, other) = (part[lo].min(part[hi]), part[lo].max(part[hi]));
+                        // run_builtin's one step above has checked that both flows exist
+                        let value_flow = flow_of(other, owner).expect("checked by the exact step");
+                        let flux_flow = flow_of(owner, other).expect("checked by the exact step");
+                        cuts.push((lo, hi, owner, value_flow, flux_flow));
+                    }
+                }
+            }
+        }
+        let mut cur = initial.to_vec();
+        let mut prev = initial.to_vec();
+        for step in 0..steps {
+            let ks = if leapfrog && step == 0 { 0.5 * k } else { k };
+            // 1. the higher-numbered parts send their border values
+            for (i, fl) in table.flows.iter().enumerate() {
+                if cuts.iter().any(|c| c.3 == i) {
+                    send(i, step, fl.units.iter().map(|&u| cur[u]).collect(), &mut channels, &mut deliveries)?;
+                }
+            }
+            // 2. the owners compute the fluxes from the latest values they have, and send them
+            let mut owner_flux: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+            let mut outgoing: Vec<Vec<f64>> = vec![Vec::new(); table.flows.len()];
+            let mut value_seen = vec![false; table.flows.len()];
+            for &(lo, hi, owner, value_flow, flux_flow) in &cuts {
+                if !value_seen[value_flow] {
+                    value_seen[value_flow] = true;
+                    channels[value_flow].deliver(step);
+                    mark(value_flow, channels[value_flow].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
+                }
+                let theirs = if part[lo] == owner { hi } else { lo };
+                let at = table.flows[value_flow].units.binary_search(&theirs).expect("checked by the exact step");
+                let other_value = match &channels[value_flow].latest {
+                    Some((_, payload)) => payload[at],
+                    None => initial[theirs],
+                };
+                let (u_lo, u_hi) = if part[lo] == owner { (cur[lo], other_value) } else { (other_value, cur[hi]) };
+                let f = ks * (u_hi - u_lo);
+                owner_flux.insert((lo, hi), f);
+                outgoing[flux_flow].push(f);
+            }
+            for (i, payload) in outgoing.into_iter().enumerate() {
+                if !payload.is_empty() {
+                    send(i, step, payload, &mut channels, &mut deliveries)?;
+                }
+            }
+            // 3. the other parts take the latest fluxes they have (zero before any has arrived)
+            let mut other_flux: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+            let mut flux_seen = vec![false; table.flows.len()];
+            let mut position = vec![0usize; table.flows.len()];
+            for &(lo, hi, _, _, flux_flow) in &cuts {
+                if !flux_seen[flux_flow] {
+                    flux_seen[flux_flow] = true;
+                    channels[flux_flow].deliver(step);
+                    mark(flux_flow, channels[flux_flow].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
+                }
+                let at = position[flux_flow];
+                position[flux_flow] += 1;
+                other_flux.insert((lo, hi), channels[flux_flow].latest.as_ref().map_or(0.0, |(_, payload)| payload[at]));
+            }
+            // 4. the update, as in the exact run
+            let face = |lo: usize, hi: usize, me: usize| -> f64 {
+                if part[lo] == part[hi] {
+                    ks * (cur[hi] - cur[lo])
+                } else if part[me] == part[lo].min(part[hi]) {
+                    owner_flux[&(lo, hi)]
+                } else {
+                    other_flux[&(lo, hi)]
+                }
+            };
+            let mut next = vec![0.0f64; n];
+            for v in 0..n {
+                let u = cur[v];
+                let mut acc = 0.0f64;
+                for a in 0..ndim {
+                    let low = match neighbour(v, a, -1) {
+                        Nb::Unit(w) => -face(w, v, v),
+                        Nb::None if fixed => -(ks * (u - 0.0)),
+                        _ => 0.0,
+                    };
+                    let high = match neighbour(v, a, 1) {
+                        Nb::Unit(w) => face(v, w, v),
+                        Nb::None if fixed => ks * (0.0 - u),
+                        _ => 0.0,
+                    };
+                    acc = if a == 0 { low + high } else { (acc + low) + high };
+                }
+                next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
+            }
+            prev = cur;
+            cur = next;
+            states.push(cur.clone());
+        }
+    }
+    let error: Vec<f64> = states.iter().zip(&reference).map(|(x, r)| relative_l2(x, r)).collect();
+    let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
+    let within = worst_error <= options.tolerance;
+    Ok(RealtimeRun { states, error, worst_error, tolerance: options.tolerance, within, deliveries })
+}
+
+/// What resending cost on one directed exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resends {
+    pub interface: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Messages delivered (one per exchange of the run).
+    pub delivered: u64,
+    /// Sends that did not arrive and were repeated.
+    pub resent: u64,
+    /// The most misses in a row.
+    pub longest_miss_run: u64,
+}
+
+/// Runs the built-in solver `kind` in exact mode over exchanges that lose messages: `lost(exchange, step,
+/// attempt)` says whether the `attempt`-th send (from 0) of the message of `step` over the flow `exchange` of the
+/// table is lost. A lost message is sent again until it arrives; the result is [`run_builtin`]'s, bit for bit.
+/// `max_attempts` bounds the sends of one message: when none of them arrives the run cannot go on in exact mode and
+/// stops with `E_MODE_UNSUPPORTED`.
+pub fn run_builtin_resending(
+    kind: &str,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    table: &ExchangeTable,
+    steps: u64,
+    lost: &dyn Fn(usize, u64, u64) -> bool,
+    max_attempts: u64,
+) -> Result<(BuiltinRun, Vec<Resends>), SplitError> {
+    let run = run_builtin(kind, instance, initial, Some(table), steps)?;
+    let mut out = Vec::with_capacity(table.flows.len());
+    for (i, (f, m)) in table.flows.iter().zip(&run.measured).enumerate() {
+        let mut r = Resends { interface: f.interface, from: f.from, to: f.to, delivered: 0, resent: 0, longest_miss_run: 0 };
+        let mut miss_run = 0u64;
+        // the steps at which this flow exchanged (every step for the built-in runs, when it carries anything)
+        for step in 0..m.exchanges {
+            let mut attempt = 0u64;
+            while lost(i, step, attempt) {
+                attempt += 1;
+                r.resent += 1;
+                miss_run += 1;
+                r.longest_miss_run = r.longest_miss_run.max(miss_run);
+                if attempt >= max_attempts {
+                    return Err(unsupported(&format!(
+                        "the message of step {step} from part {} to part {} did not arrive in {max_attempts} sends; the exact mode cannot go on without it",
+                        f.from, f.to
+                    )));
+                }
+            }
+            miss_run = 0;
+            r.delivered += 1;
+        }
+        out.push(r);
+    }
+    Ok((run, out))
+}
