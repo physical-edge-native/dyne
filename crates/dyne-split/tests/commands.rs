@@ -346,3 +346,50 @@ fn split_plan_writes_the_boards_files_for_the_matched_split() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn other_equations_and_the_poisson_solve_run_from_a_problem_file() {
+    let dir = scratch("equations");
+    let write = |name: &str, text: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    // upwind advection and the one-way pair: run and checked like heat
+    let advection = write(
+        "advection.toml",
+        HEAT.replace("\"heat\"", "\"advection_upwind\"").replace("[coefficients]\nalpha = 0.5\n", "[flow]\nvelocity = [10, -2]\n").replace("insulated", "periodic"),
+    );
+    let pair = write(
+        "pair.toml",
+        HEAT.replace("\"heat\"", "\"one_way_pair\"").replace("steps = 60", "steps = 60\nsource_every = 4").replace("alpha = 0.5", "alpha = 0.5\nalpha_source = 0.1\ngamma = 2"),
+    );
+    for file in [&advection, &pair] {
+        let o = run(&["--problem", file.to_str().unwrap(), "--devices", "4"]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        assert!(text(&o.stdout).trim_end().ends_with("equal to one device bit for bit: yes"), "{}", text(&o.stdout));
+    }
+
+    // the Poisson equation reaches everywhere in one step: the plan has a global component, and the solve is checked
+    let poisson = write("poisson.toml", "[problem]\nkind = \"poisson\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n".to_string());
+    let out = dir.join("poisson");
+    let o = run(&["--problem", poisson.to_str().unwrap(), "--devices", "4", "--out", out.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert!(stdout.contains("global component: yes"), "{stdout}");
+    assert!(stdout.contains("equal to one device bit for bit: yes"), "{stdout}");
+    assert!(stdout.contains("residual within the plan's tolerance (1e-6 of the largest right-hand side): yes"), "{stdout}");
+    let sweeps = |marker: &str| stdout.split(marker).nth(1).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
+    assert!(sweeps("with the global component: ") < sweeps("without the global component: "), "{stdout}");
+    let plan = read(&out.join("plan.json"));
+    assert!(!plan.contains("\"global\":null") && plan.contains("until_converged"), "{plan}");
+    // on one device nothing is split and no global component is placed
+    let one = text(&run(&["--problem", poisson.to_str().unwrap(), "--devices", "1"]).stdout);
+    assert!(one.contains("global component: none") && one.contains("bit for bit: yes"), "{one}");
+    // a Poisson problem that is not fixed at the edge is not solved here
+    let free = write("free.toml", read(&poisson).replace("fixed", "periodic"));
+    let o = run(&["--problem", free.to_str().unwrap(), "--devices", "4"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).starts_with("{\"code\":\"E_MODE_UNSUPPORTED\""), "{}", text(&o.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
