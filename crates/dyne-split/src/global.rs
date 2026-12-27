@@ -29,7 +29,15 @@
 //! Without step 3's correction this is the Jacobi iteration, and the split run then equals the single-device
 //! Jacobi iteration bit for bit ([`solve_plan`] with `use_global = false`, [`solve_single`]). With the correction
 //! the iteration is another one: it converges to the same solution within the tolerance in fewer iterations, but
-//! not to the same bits, so the plan states its equivalence as a tolerance when a global component is placed.
+//! not to the bits of the plain Jacobi iteration. What the split run then equals bit for bit is the same two-level
+//! iteration run on one device ([`solve_two_level_single`]: the same parts, summaries, coarse solve and order of
+//! sums, with every value in one array and nothing exchanged). The plan records both: the reference of the
+//! bit-exact equivalence and the tolerance to the plain single-device solve.
+//!
+//! One field only: a graph with more than one field is refused rather than solved as one system. The boundary is
+//! the graph's: a unit without a neighbour on some side simply has no term there, which for the Poisson template is
+//! the value zero outside the box (a fixed boundary); a problem stated with another boundary is not what this
+//! solves, and the caller must not pass it.
 //! All sums run in increasing unit order and the coarse solve is Gaussian elimination in a fixed order, so the
 //! same plan gives the same bits on every platform.
 //!
@@ -133,6 +141,9 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
     let n = demand.units.len();
     if rhs.len() != n {
         return Err(SplitError::bad_input("rhs", format!("{} values for {} units", rhs.len(), n)));
+    }
+    if demand.fields.len() != 1 {
+        return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
     let table = plan.exchange_table(demand)?;
     let part = &table.part;
@@ -345,4 +356,72 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         x[col] /= m[col][col];
     }
     Some(x)
+}
+
+/// The two-level iteration of [`solve_plan`] (with its global component) on one device: the same parts, the same
+/// summaries in the same order, the same coarse solve and the same sweeps, with every value in one array and
+/// nothing exchanged. Returns the values and the iterations (rounds of residual check). The split run equals this
+/// bit for bit; that is the sense in which a plan with a global component is bit-exact.
+pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]) -> Result<(Vec<f64>, u64, bool), SplitError> {
+    let n = demand.units.len();
+    if rhs.len() != n {
+        return Err(SplitError::bad_input("rhs", format!("{} values for {} units", rhs.len(), n)));
+    }
+    if demand.fields.len() != 1 {
+        return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
+    }
+    let part = plan.part_of_units(n)?;
+    let np = plan.parts.len();
+    let mut tolerance = 1e-6;
+    let mut max_exchanges = 10_000u64;
+    for i in &plan.interfaces {
+        if let PerStep::UntilConverged { tolerance: t, max_exchanges: m } = i.exchange.per_step {
+            tolerance = t.num() as f64 / t.den() as f64;
+            max_exchanges = m;
+        }
+    }
+    let w = weights(demand);
+    let limit = tolerance * scale_of(rhs);
+    let mut coarse = vec![vec![0.0f64; np]; np];
+    for i in 0..n {
+        coarse[part[i]][part[i]] += 1.0;
+        for &(j, wij) in &w[i] {
+            coarse[part[i]][part[j]] -= wij;
+        }
+    }
+    let mut u = vec![0.0f64; n];
+    let mut iterations = 0;
+    loop {
+        iterations += 1;
+        let mut sums = vec![0.0f64; np];
+        let mut rmax = 0.0f64;
+        for i in 0..n {
+            let mut x = rhs[i];
+            for &(j, wij) in &w[i] {
+                x += wij * u[j];
+            }
+            let ri = x - u[i];
+            sums[part[i]] += ri;
+            rmax = rmax.max(ri.abs());
+        }
+        if rmax <= limit {
+            return Ok((u, iterations, true));
+        }
+        if iterations >= max_exchanges {
+            return Ok((u, iterations, false));
+        }
+        let e = solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
+        for i in 0..n {
+            u[i] += e[part[i]];
+        }
+        let mut next = vec![0.0f64; n];
+        for i in 0..n {
+            let mut x = rhs[i];
+            for &(j, wij) in &w[i] {
+                x += wij * u[j];
+            }
+            next[i] = x;
+        }
+        u = next;
+    }
 }

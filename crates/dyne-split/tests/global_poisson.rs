@@ -4,7 +4,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use dyne_split::device_map::DeviceMapInput;
-use dyne_split::global::{solve_plan, solve_single};
+use dyne_split::global::{solve_plan, solve_single, solve_two_level_single};
 use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_instance, Partitioned, PlanOptions};
 use dyne_split::rational::Rational;
@@ -35,7 +35,8 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     let p = poisson(&[12, 12], 4);
     let g = p.plan.global.as_ref().expect("the plan places a global component");
     assert_eq!((g.summary_dimension, g.summary_per_part, g.correction_per_part), (4, 2, 4));
-    assert_eq!(p.plan.guarantees.equivalence, "tolerance");
+    assert_eq!(p.plan.guarantees.equivalence, "bit_exact");
+    assert_eq!(p.plan.guarantees.equivalence_reference.as_deref(), Some("two_level_single_device"));
     let c = rhs(p.demand.units.len());
     let (reference, sweeps, ok) = solve_single(&p.demand, &c, 1e-6, 100_000);
     assert!(ok);
@@ -71,6 +72,12 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     assert_eq!(two.corrections, two.sweeps * 4);
     assert_eq!(two.correction_bytes, two.sweeps * 4 * g.correction_per_part * g.bytes_per_part);
 
+    // the same two-level iteration on one device: the split run equals it bit for bit, iteration for iteration
+    let (one, rounds, ok) = solve_two_level_single(&p.demand, &p.plan, &c).unwrap();
+    assert!(ok);
+    assert_eq!(rounds, two.iterations);
+    assert!(two.values.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()));
+
     // the same plan gives the same bits again
     assert_eq!(solve_plan(&p.demand, &p.plan, &c, true).unwrap(), two);
 }
@@ -85,4 +92,18 @@ fn one_part_needs_no_global_component_and_a_forbidden_one_stops_the_split() {
     let no = PlanOptions { allow_global: false, ..PlanOptions::default() };
     let e = partition_instance(&equations::poisson(), &inst, &map, &Settings::default(), &no).unwrap_err();
     assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");
+}
+
+/// The iterations needed as parts are added (not a requirement yet; printed for the record with `--nocapture`).
+#[test]
+fn iterations_for_two_four_and_eight_parts() {
+    for n in [2usize, 4, 8] {
+        let p = poisson(&[16, 16], n);
+        let c = rhs(p.demand.units.len());
+        let plain = solve_plan(&p.demand, &p.plan, &c, false).unwrap();
+        let two = solve_plan(&p.demand, &p.plan, &c, true).unwrap();
+        assert!(plain.converged && two.converged);
+        assert!(two.iterations <= plain.iterations);
+        println!("{n} parts: {} iterations with the global component, {} without", two.iterations, plain.iterations);
+    }
 }

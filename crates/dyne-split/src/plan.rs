@@ -272,10 +272,12 @@ impl Default for Stability {
 /// The plan's guarantees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
-    /// `bit_exact` in exact mode; `tolerance` when a global component is placed: the iteration with its correction
-    /// reaches the single-device solution within the tolerance, not bit for bit (see [`crate::global`]).
+    /// `bit_exact` in exact mode.
     pub equivalence: String,
-    /// The tolerance of a `tolerance` equivalence.
+    /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
+    /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
+    /// which it reaches the solution of the plain single-device iteration. `None` otherwise.
+    pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
@@ -620,7 +622,8 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
     let guarantees = Guarantees {
-        equivalence: if global.is_some() { "tolerance" } else { "bit_exact" }.to_string(),
+        equivalence: "bit_exact".to_string(),
+        equivalence_reference: global.as_ref().map(|_| "two_level_single_device".to_string()),
         equivalence_tolerance: global.as_ref().map(|_| options.tolerance),
         conservation,
         stability: options.stability.clone(),
@@ -943,9 +946,13 @@ impl PartitionPlan {
         let guarantees = J::Obj(vec![
             (
                 "equivalence",
-                match self.guarantees.equivalence_tolerance {
-                    None => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
-                    Some(t) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("value", J::s(t.text()))]),
+                match (&self.guarantees.equivalence_reference, self.guarantees.equivalence_tolerance) {
+                    (Some(r), Some(t)) => J::Obj(vec![
+                        ("kind", J::s(self.guarantees.equivalence.clone())),
+                        ("reference", J::s(r.clone())),
+                        ("tolerance_to_plain_single_device", J::s(t.text())),
+                    ]),
+                    _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
                 },
             ),
             (
@@ -1441,9 +1448,13 @@ impl PartitionPlan {
         }
         let guarantees = Guarantees {
             equivalence: text_of(eq, "guarantees.equivalence", "kind")?,
-            equivalence_tolerance: match eq.get("value") {
+            equivalence_reference: match eq.get("reference") {
                 None => None,
-                Some(_) => Some(rational(eq, "guarantees.equivalence", "value")?),
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "reference")?),
+            },
+            equivalence_tolerance: match eq.get("tolerance_to_plain_single_device") {
+                None => None,
+                Some(_) => Some(rational(eq, "guarantees.equivalence", "tolerance_to_plain_single_device")?),
             },
             conservation,
             stability: Stability {

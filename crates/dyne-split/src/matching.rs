@@ -300,7 +300,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 20_000, explain: true }
+        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true }
     }
 }
 
@@ -1486,15 +1486,28 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
                     lo = mid + 1;
                 }
             }
-            let mut next = vec![1u128; nd];
+            // both sets of shares on one scale (parts per 2^40 of the whole compute), then four steps from the
+            // shares in use towards the shares by time left: a device whose communication alone fills the step
+            // would otherwise get nothing at once, and a part too thin to separate its neighbours sends their
+            // traffic through it
+            const WHOLE: u128 = 1 << 40;
+            let scaled = |v: &[u128]| -> Vec<u128> {
+                let sum: u128 = ctx.used.iter().map(|&d| v[d]).sum::<u128>().max(1);
+                (0..nd).map(|d| if ctx.used.contains(&d) { (v[d] * WHOLE / sum).max(1) } else { 1 }).collect()
+            };
+            let mut left = vec![0u128; nd];
             for &d in &ctx.used {
-                next[d] = (flops(d) * lo.saturating_sub(comm[d]) / 1_000_000).max(1);
+                left[d] = flops(d) * lo.saturating_sub(comm[d]) / 1_000_000;
             }
-            if next == weight {
+            let (from, to) = (scaled(&weight), scaled(&left));
+            if from == to {
                 break;
             }
-            weight = next;
-            build(&weight, &format!("sized to the time left after communication (round {round})"), &mut cands);
+            for step in 1..=4u128 {
+                let mixed: Vec<u128> = (0..nd).map(|d| ((from[d] * (4 - step) + to[d] * step) / 4).max(1)).collect();
+                build(&mixed, &format!("sized {step}/4 of the way to the time left after communication (round {round})"), &mut cands);
+            }
+            weight = to;
         }
     }
     let sort = |cands: &mut Vec<Candidate>| {
@@ -1510,11 +1523,11 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     };
     sort(&mut cands);
     if !exhaustive_done {
-        // improve the three best, each with a third of the budget
+        // improve the twelve best, each with an equal share of the budget
         let e = ctx.demand.edges.len().max(1) as u64;
         // bounded work: an evaluation visits every edge once
-        let total = settings.refine_limit.min(300_000_000 / e).max(64);
-        let top = cands.len().min(3);
+        let total = settings.refine_limit.min(150_000_000 / e).max(64);
+        let top = cands.len().min(12);
         let mut improved: Vec<Candidate> = Vec::new();
         for c in cands.iter().take(top) {
             let mut a = c.assign.clone();
