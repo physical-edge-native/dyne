@@ -318,6 +318,9 @@ pub struct RunStats {
     pub checkpoints: Vec<u64>,
     /// Readings of `device.yaml` that were not a valid device map; the run went on with the last valid one.
     pub bad_device_maps: u64,
+    /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
+    /// A message is sent again in the exact mode and missed in the realtime mode.
+    pub interfaces: Vec<(usize, u64, u64)>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
 }

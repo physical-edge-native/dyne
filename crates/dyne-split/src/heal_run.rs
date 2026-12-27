@@ -208,8 +208,39 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     record: Record,
     stats: RunStats,
     handled: usize,
-    /// `(step, unit, amount)`: after the step, the amount is added to the unit's first value.
-    faults: Vec<(u64, usize, f64)>,
+    /// `(step, unit, fault)`: after the step, the unit's first value is changed.
+    faults: Vec<(u64, usize, Fault)>,
+    /// Devices whose heartbeats do not arrive before the given time, though they are up.
+    held: BTreeMap<String, u64>,
+    drops: Drops,
+    /// Messages sent per interface so far, for the every-n-th pattern.
+    sent: BTreeMap<usize, u64>,
+    /// Changes of `resource.yaml` that wait for the next round.
+    queued: Vec<Rewrite>,
+    /// Every plan that was put in place, with the index of its entry in [`RunStats::switches`].
+    installed: Vec<(usize, PartitionPlan)>,
+}
+
+/// A wrong computation, for trying out the record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    /// The amount is added to the value.
+    Add(f64),
+    /// One bit of the value (0: the lowest) is turned over.
+    FlipBit(u32),
+}
+
+/// Interface messages that do not arrive, for trying out a run (the exchange itself is not disturbed in the
+/// exact mode: a message is sent again until it arrives, and only the counts change).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drops {
+    /// Each message is lost with this probability (0 to 1), decided by a generator started from `seed`.
+    pub rate: f64,
+    pub seed: u64,
+    /// Every n-th message of each interface is lost.
+    pub every_nth: Option<u64>,
+    /// Only messages that use this network are lost; `None`: on any network.
+    pub network: Option<String>,
 }
 
 fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
@@ -253,6 +284,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             stats: RunStats::default(),
             handled: 0,
             faults: Vec::new(),
+            held: BTreeMap::new(),
+            drops: Drops::default(),
+            sent: BTreeMap::new(),
+            queued: Vec::new(),
+            installed: Vec::new(),
             prepared,
         };
         run.sums = run.part_sums();
@@ -280,7 +316,38 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// A fault for trying out the record: the device that holds `unit` computes step `step` wrongly, by `amount`
     /// in the unit's first value. It changes the state after that step.
     pub fn inject_fault(&mut self, step: u64, unit: usize, amount: f64) {
-        self.faults.push((step, unit, amount));
+        self.faults.push((step, unit, Fault::Add(amount)));
+    }
+
+    /// Like [`HealRun::inject_fault`], with any [`Fault`].
+    pub fn inject(&mut self, step: u64, unit: usize, fault: Fault) {
+        self.faults.push((step, unit, fault));
+    }
+
+    /// The heartbeats of `device` do not arrive until the clock shows `until_ns`, though the device is up and
+    /// computes. Shorter than the timeout, nothing happens; longer, the device is taken as lost and returns.
+    pub fn hold_heartbeats(&mut self, device: &str, until_ns: u64) {
+        self.held.insert(device.to_string(), until_ns);
+    }
+
+    /// Interface messages that do not arrive from now on.
+    pub fn set_drops(&mut self, drops: Drops) {
+        self.drops = drops;
+    }
+
+    /// `count` messages in a row did not arrive on `network`.
+    pub fn lose_messages(&mut self, network: &str, count: u64) -> Result<(), SplitError> {
+        for _ in 0..count {
+            if let Some(r) = self.keeper.delivery(network, false)? {
+                self.queued.push(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every plan that was put in place while running, with the index of its entry in [`RunStats::switches`].
+    pub fn installed(&self) -> &[(usize, PartitionPlan)] {
+        &self.installed
     }
 
     /// The simulated device `device` stops: no heartbeats, no computing, its state is gone.
@@ -379,6 +446,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.table = table;
         self.owner = owner;
         self.prepared = next;
+        self.installed.push((self.stats.switches.len() - 1, self.prepared.partitioned.plan.clone()));
         for u in 0..n {
             self.frozen[u] = !self.up.get(&self.owner[u]).copied().unwrap_or(false);
         }
@@ -557,9 +625,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let now = self.keeper.clock().now_ns();
         let interval = self.heal.heartbeat_interval_ns;
         let switched_before = self.stats.switches.iter().filter(|s| s.changed).count();
-        let mut rewrites = Vec::new();
+        let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
         for id in ids {
+            if self.held.get(&id).is_some_and(|&until| now < until) {
+                continue;
+            }
             let due = self.beat_ns.get(&id).is_none_or(|&t| now >= t + interval);
             if due {
                 self.beat_ns.insert(id.clone(), now);
@@ -623,9 +694,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 after[u * w..(u + 1) * w].copy_from_slice(&self.state[u * w..(u + 1) * w]);
             }
         }
-        for &(_, u, amount) in self.faults.iter().filter(|f| f.0 == s) {
-            after[u * w] += amount;
+        for &(_, u, fault) in self.faults.iter().filter(|f| f.0 == s) {
+            after[u * w] = match fault {
+                Fault::Add(amount) => after[u * w] + amount,
+                Fault::FlipBit(bit) => f64::from_bits(after[u * w].to_bits() ^ (1u64 << (bit % 64))),
+            };
         }
+        self.count_messages(s)?;
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
         self.record.push(StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()));
         self.state = after;
@@ -633,6 +708,60 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.stats.steps = self.step;
         self.stats.steps_computed += 1;
         Ok(Progress::Computed(s))
+    }
+
+    /// Counts the step's interface messages that did not arrive at the first try ([`Drops`]): sent again in the
+    /// exact mode, missed in the realtime mode; either way the keeper hears of it.
+    fn count_messages(&mut self, s: u64) -> Result<(), SplitError> {
+        if self.drops.rate <= 0.0 && self.drops.every_nth.is_none() {
+            return Ok(());
+        }
+        let due: Vec<usize> = self.table.flows.iter().filter(|f| s % f.period_steps.max(1) == f.phase_steps).map(|f| f.interface).collect();
+        for i in due {
+            let networks = self.plan().interfaces.get(i).map(|x| x.networks.clone()).unwrap_or_default();
+            if self.drops.network.as_ref().is_some_and(|n| !networks.contains(n)) {
+                continue;
+            }
+            let k = self.sent.entry(i).or_insert(0);
+            *k += 1;
+            let nth = self.drops.every_nth.is_some_and(|n| n > 0 && *k % n == 0);
+            let random = self.drops.rate > 0.0 && {
+                // splitmix64 of the seed, the interface and the message's number
+                let mut z = self.drops.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                ((z >> 11) as f64 / (1u64 << 53) as f64) < self.drops.rate
+            };
+            let lost = nth || random;
+            let entry = match self.stats.interfaces.iter().position(|x| x.0 == i) {
+                Some(e) => e,
+                None => {
+                    self.stats.interfaces.push((i, 0, 0));
+                    self.stats.interfaces.sort();
+                    self.stats.interfaces.iter().position(|x| x.0 == i).expect("just added")
+                }
+            };
+            if lost {
+                if self.mode == "realtime" {
+                    self.stats.interfaces[entry].2 += 1;
+                } else {
+                    self.stats.interfaces[entry].1 += 1;
+                }
+            }
+            for n in &networks {
+                if lost {
+                    if let Some(r) = self.keeper.delivery(n, false)? {
+                        self.queued.push(r);
+                    }
+                }
+                // in the exact mode the message sent again arrives
+                if !lost || self.mode != "realtime" {
+                    self.keeper.delivery(n, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Ends the run and returns what it reports, with the record.
