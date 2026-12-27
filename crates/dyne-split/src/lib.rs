@@ -62,6 +62,8 @@ pub mod global;
 pub mod heal;
 pub mod instructions;
 pub mod json;
+#[cfg(feature = "std")]
+pub mod keeper;
 pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
