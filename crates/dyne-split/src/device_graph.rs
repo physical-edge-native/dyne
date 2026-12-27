@@ -179,11 +179,15 @@ pub struct DeviceGraph {
     routes: Vec<Option<Route>>,
     /// Per device, the cloud device it reaches best.
     cloud: Vec<Option<usize>>,
+    /// As `routes`, for the paths of least power ([`DeviceGraph::power_route`]).
+    power_routes: Vec<Option<Route>>,
 }
 
 /// What a path costs, in the order paths are compared.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Cost {
+    /// Joules per bit, summed, when paths are compared by power first; zero otherwise.
+    energy: Rational,
     /// Seconds per bit: the sum of `1 / effective bandwidth`.
     bit_s: Rational,
     latency_s: Rational,
@@ -242,19 +246,23 @@ impl DeviceGraph {
             })
             .collect();
         let n = devices.len();
-        let mut g = DeviceGraph { devices, networks, routes: vec![None; n * n], cloud: vec![None; n] };
+        let mut g = DeviceGraph { devices, networks, routes: vec![None; n * n], cloud: vec![None; n], power_routes: vec![None; n * n] };
         // seconds per bit of each network; None: it carries nothing
         let mut per_bit = Vec::with_capacity(g.networks.len());
         for net in &g.networks {
             per_bit.push(if net.effective_bps.is_zero() { None } else { Some(Rational::ONE.checked_div(net.effective_bps).ok_or_else(too_large)?) });
         }
         for a in 0..n {
-            let best = g.shortest(a, &per_bit)?;
-            for (b, cost) in best.into_iter().enumerate().skip(a) {
-                if let Some(c) = cost {
-                    let back = Route { devices: c.devices.iter().rev().copied().collect(), networks: c.networks.iter().rev().copied().collect() };
-                    g.routes[b * n + a] = Some(back);
-                    g.routes[a * n + b] = Some(Route { devices: c.devices, networks: c.networks });
+            for by_power in [false, true] {
+                let best = g.shortest(a, &per_bit, by_power)?;
+                for (b, cost) in best.into_iter().enumerate().skip(a) {
+                    if let Some(c) = cost {
+                        let back = Route { devices: c.devices.iter().rev().copied().collect(), networks: c.networks.iter().rev().copied().collect() };
+                        let there = Route { devices: c.devices, networks: c.networks };
+                        let table = if by_power { &mut g.power_routes } else { &mut g.routes };
+                        table[b * n + a] = Some(back);
+                        table[a * n + b] = Some(there);
+                    }
                 }
             }
         }
@@ -275,19 +283,22 @@ impl DeviceGraph {
             g.cloud[a] = best.map(|(_, c)| c);
         }
         // the sums the accessors return must fit too
-        for r in g.routes.iter().flatten() {
+        for r in g.routes.iter().chain(&g.power_routes).flatten() {
             g.sum(r, |k| g.networks[k].energy_j_per_bit).ok_or_else(too_large)?;
+            g.sum(r, |k| per_bit[k].expect("a network on a path carries data")).ok_or_else(too_large)?;
+            g.sum(r, |k| g.networks[k].latency_s).ok_or_else(too_large)?;
         }
         Ok(g)
     }
 
     /// The best path from `src` to every device (the order of the module's description): Dijkstra's algorithm
-    /// with the whole path in the label, so that ties are settled the same way everywhere.
-    fn shortest(&self, src: usize, per_bit: &[Option<Rational>]) -> Result<Vec<Option<Cost>>, SplitError> {
+    /// with the whole path in the label, so that ties are settled the same way everywhere. With `by_power` the
+    /// summed energy per bit is compared first, and the usual order settles ties.
+    fn shortest(&self, src: usize, per_bit: &[Option<Rational>], by_power: bool) -> Result<Vec<Option<Cost>>, SplitError> {
         let n = self.devices.len();
         let mut best: Vec<Option<Cost>> = vec![None; n];
         let mut done = vec![false; n];
-        best[src] = Some(Cost { bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
+        best[src] = Some(Cost { energy: Rational::ZERO, bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
         if !self.devices[src].alive {
             return Ok(best);
         }
@@ -306,18 +317,19 @@ impl DeviceGraph {
                 let net = &self.networks[k];
                 let bit_s = from.bit_s.checked_add(bit).ok_or_else(too_large)?;
                 let latency_s = from.latency_s.checked_add(net.latency_s).ok_or_else(too_large)?;
+                let energy = if by_power { from.energy.checked_add(net.energy_j_per_bit).ok_or_else(too_large)? } else { Rational::ZERO };
                 for &v in &net.devices {
                     if done[v] {
                         continue;
                     }
                     // compare before building the candidate's lists
-                    let head = (&bit_s, &latency_s, &(from.hops + 1));
+                    let head = (&energy, &bit_s, &latency_s, &(from.hops + 1));
                     if let Some(old) = &best[v] {
-                        if head > (&old.bit_s, &old.latency_s, &old.hops) {
+                        if head > (&old.energy, &old.bit_s, &old.latency_s, &old.hops) {
                             continue;
                         }
                     }
-                    let mut cand = Cost { bit_s, latency_s, hops: from.hops + 1, devices: from.devices.clone(), networks: from.networks.clone() };
+                    let mut cand = Cost { energy, bit_s, latency_s, hops: from.hops + 1, devices: from.devices.clone(), networks: from.networks.clone() };
                     cand.devices.push(v);
                     cand.networks.push(k);
                     if best[v].as_ref().is_none_or(|old| cand < *old) {
@@ -427,6 +439,31 @@ impl DeviceGraph {
     /// reverse.
     pub fn route(&self, a: usize, b: usize) -> Option<&Route> {
         self.routes[a * self.devices.len() + b].as_ref()
+    }
+
+    /// The path from `a` to `b` that spends the least energy per bit (the sum of the networks' `energy_j_per_bit`);
+    /// among equals, the order of [`DeviceGraph::route`]. `resource.yaml` records these paths when a power budget
+    /// or a weight on energy is set, and a split may then choose, interface by interface, which of the two paths
+    /// it uses. [`DeviceGraph::route_transfer_s`], [`DeviceGraph::route_latency_s`] and
+    /// [`DeviceGraph::route_energy_j_per_bit`] give what either path costs.
+    pub fn power_route(&self, a: usize, b: usize) -> Option<&Route> {
+        self.power_routes[a * self.devices.len() + b].as_ref()
+    }
+
+    /// Seconds to move `bytes` along a path, latency not included.
+    pub fn route_transfer_s(&self, r: &Route, bytes: u64) -> Option<Rational> {
+        let bits = Rational::new(bytes as u128 * 8, 1)?;
+        r.networks.iter().try_fold(Rational::ZERO, |s, &k| s.checked_add(bits.checked_div(self.networks[k].effective_bps)?))
+    }
+
+    /// The summed latency of the networks of a path, in seconds.
+    pub fn route_latency_s(&self, r: &Route) -> Option<Rational> {
+        self.sum(r, |k| self.networks[k].latency_s)
+    }
+
+    /// The summed energy per bit of the networks of a path, in joules.
+    pub fn route_energy_j_per_bit(&self, r: &Route) -> Option<Rational> {
+        self.sum(r, |k| self.networks[k].energy_j_per_bit)
     }
 
     /// The number of networks between `a` and `b`.
@@ -607,5 +644,15 @@ impl DeviceGraph {
             })
             .collect();
         crate::Devices { devices, links }
+    }
+}
+
+/// The number format a part is generated for (the plan's `parts[].target.numeric`): the data type of a
+/// floating-point model wins over the device's own format; a model without a data type of its own (a physics
+/// problem, a coupling graph given directly) takes the device's.
+pub fn target_numeric(device: Numeric, model: Option<Numeric>) -> Numeric {
+    match model {
+        Some(m @ (Numeric::F32 | Numeric::F64)) => m,
+        _ => device,
     }
 }

@@ -90,6 +90,22 @@ class DyneFromPython(unittest.TestCase):
         self.assertEqual(e.exception.code, "E_BAD_INPUT")
         self.assertFalse(os.path.exists(missing))
 
+    def test_settings_are_the_commands(self):
+        by_python = dyne.partition(self.heat, self.map, os.path.join(self.dir, "py"), task="infer", allow_unverified=True,
+                                   allow_suspended=True, input_shape=[1, 8], settings={"parts": "auto", "balance_tolerance": "0.25"})
+        by_command = os.path.join(self.dir, "cli")
+        subprocess.run([dyne.binary(), "partition", self.heat, "--devices", self.map, "-o", by_command, "--set", "parts=auto",
+                        "--set", "balance_tolerance=0.25"], check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual(by_python.plan_json, read(os.path.join(by_command, "plan.json")))
+        plain = dyne.partition(self.heat, self.map, os.path.join(self.dir, "plain"))
+        self.assertNotEqual(by_python.plan["input"]["config_sha256"], plain.plan["input"]["config_sha256"])
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.partition(self.heat, self.map, os.path.join(self.dir, "no"), settings={"colour": "red"})
+        self.assertEqual(e.exception.code, "E_BAD_INPUT")
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.partition(self.heat, self.map, os.path.join(self.dir, "no"), task="train", train_guarantee="deterministic")
+        self.assertEqual(e.exception.code, "E_MODE_UNSUPPORTED")
+
 
 if __name__ == "__main__":
     unittest.main()

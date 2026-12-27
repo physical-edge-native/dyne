@@ -1,0 +1,6 @@
+# Not enough: two such microcontrollers cannot hold the model.
+networks:
+  - {id: net, kind: wireless, devices: [mcu0, mcu1]}
+devices:
+  - {id: mcu0, class: mcu, memory_bytes: 4096}
+  - {id: mcu1, class: mcu, memory_bytes: 4096}

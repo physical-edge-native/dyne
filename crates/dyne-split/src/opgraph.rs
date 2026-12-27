@@ -1,0 +1,1522 @@
+//! A model as a graph of operators over tensors of fixed shapes, for splitting it element by element (issue #561).
+//!
+//! [`OpGraph`] is what an ONNX model becomes before it is split: every value has a fixed shape, every operator
+//! that computes is a node whose output elements are each defined by the input elements they read
+//! ([`crate::oprun`]), and every operator that only moves elements (`Reshape`, `Transpose`, `Flatten`, `Squeeze`,
+//! `Unsqueeze`, `Slice`, `Concat`, `Gather` and `ScatterND` with constant indices, `Identity`, `Cast` between
+//! floating-point types) is resolved when the model is read: its output is a *view*, a table saying which element
+//! of which other value each of its elements is. Views make no node, hold no numbers and cost no arithmetic.
+//!
+//! **Points.** The elements that a split assigns to devices are the *points*: every element of a model input and
+//! every output element of a node that reads several elements (a sum, a window, a row): `Conv`, `MatMul`/`Gemm`,
+//! the pooling operators, `ReduceMean`/`ReduceSum`, `Softmax`, `LayerNormalization`, `ScatterND` with addition.
+//! [`OpGraph::point_ranges`] lists them in order. The output elements of element-by-element operators (`Relu`,
+//! `Add`, `Mul`, ...) are not points: each is computed on the device of the element it is computed from (the first
+//! operand that is not a constant).
+//!
+//! **Parameters.** The model's floating-point initializers are its parameters: the tensors a training step
+//! updates ([`OpGraph::params`]). Tensors of `Constant` nodes are constants. The mean and variance of a
+//! `BatchNormalization` are constants too (the operator is read in its inference form).
+//!
+//! **`BatchNormalization`.** When it follows a `Conv` or a `Gemm`/`MatMul` whose result nothing else reads and
+//! whose weights nothing else uses, it is folded into that layer when the model is read: with
+//! `a = scale / sqrt(var + epsilon)` per channel, the weights become `W * a` and the bias `(b - mean) * a + B`,
+//! computed in the model's number format in this order. Otherwise it stays an element-by-element node.
+//!
+//! **Numbers.** One [`Format`] for the whole model: every single operation's result is rounded to it. A model
+//! that mixes 32-bit and 64-bit floating point stops with `E_MODE_UNSUPPORTED`.
+//!
+//! Needs the `std` feature (on by default).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::collections::BTreeMap;
+use std::format;
+use std::string::{String, ToString};
+use std::vec;
+use std::vec::Vec;
+
+use crate::error::{SplitError, SplitResult, UnsupportedOp};
+use crate::onnx_ops;
+use crate::onnx_run::{Attr, Dtype, Model, Node};
+
+/// The index of a value in [`OpGraph::values`].
+pub type ValueId = usize;
+
+/// The number format every device computes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// 32-bit floating point: the result of every operation is rounded to 32 bits.
+    F32,
+    /// 64-bit floating point.
+    F64,
+}
+
+impl Format {
+    /// `v` rounded to the format.
+    #[inline]
+    pub fn r(self, v: f64) -> f64 {
+        match self {
+            Format::F32 => f64::from(v as f32),
+            Format::F64 => v,
+        }
+    }
+    /// The bytes of one number.
+    pub fn bytes(self) -> u64 {
+        match self {
+            Format::F32 => 4,
+            Format::F64 => 8,
+        }
+    }
+    #[inline]
+    pub(crate) fn a(self, x: f64, y: f64) -> f64 {
+        self.r(x + y)
+    }
+    #[inline]
+    pub(crate) fn s(self, x: f64, y: f64) -> f64 {
+        self.r(x - y)
+    }
+    #[inline]
+    pub(crate) fn m(self, x: f64, y: f64) -> f64 {
+        self.r(x * y)
+    }
+    #[inline]
+    pub(crate) fn d(self, x: f64, y: f64) -> f64 {
+        self.r(x / y)
+    }
+}
+
+/// One operator this module reads, and whether a split run of it is implemented for inference and for training.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpSupport {
+    pub op: &'static str,
+    pub infer: bool,
+    pub train: bool,
+}
+
+const fn both(op: &'static str) -> OpSupport {
+    OpSupport { op, infer: true, train: true }
+}
+
+/// The ONNX operators (default domain) that [`OpGraph::from_onnx`] reads, sorted by name. Every one has its
+/// forward and its backward computation in [`crate::oprun`].
+pub const OPERATORS: &[OpSupport] = &[
+    both("Add"),
+    both("AveragePool"),
+    both("BatchNormalization"),
+    both("Cast"),
+    both("Clip"),
+    both("Concat"),
+    both("Constant"),
+    both("Conv"),
+    both("Div"),
+    both("Elu"),
+    both("Erf"),
+    both("Flatten"),
+    both("Gather"),
+    both("Gelu"),
+    both("Gemm"),
+    both("GlobalAveragePool"),
+    both("Identity"),
+    both("LayerNormalization"),
+    both("LeakyRelu"),
+    both("MatMul"),
+    both("MaxPool"),
+    both("Mul"),
+    both("Pow"),
+    both("ReduceMean"),
+    both("ReduceSum"),
+    both("Relu"),
+    both("Reshape"),
+    both("ScatterND"),
+    both("Sigmoid"),
+    both("Slice"),
+    both("Softmax"),
+    both("Sqrt"),
+    both("Squeeze"),
+    both("Sub"),
+    both("Tanh"),
+    both("Transpose"),
+    both("Unsqueeze"),
+];
+
+/// Whether [`OpGraph::from_onnx`] reads operator `op` of `domain` (the default domain is `""` or `ai.onnx`).
+pub fn reads(domain: &str, op: &str) -> bool {
+    (domain.is_empty() || domain == "ai.onnx") && OPERATORS.binary_search_by(|o| o.op.cmp(op)).is_ok()
+}
+
+/// Where a value's numbers come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    /// Given when the model is run.
+    Input,
+    /// Stored in the model. `param`: a training step updates it.
+    Const { data: Vec<f64>, param: bool },
+    /// Computed by node `nodes[k]`.
+    Node(usize),
+    /// Element `e` is element `map[e].1` of value `map[e].0`, which is never itself a view.
+    View(Vec<(u32, u32)>),
+}
+
+/// A tensor of the graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Value {
+    /// Its name in the ONNX file (made up for values this module adds).
+    pub name: String,
+    pub dims: Vec<usize>,
+    /// Whether it holds whole numbers (indices), not numbers of the model's format.
+    pub int: bool,
+    pub kind: Kind,
+}
+
+impl Value {
+    pub fn len(&self) -> usize {
+        self.dims.iter().product()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The sliding window of `Conv` and of the pooling operators, over up to three spatial dimensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub kernel: Vec<usize>,
+    pub strides: Vec<usize>,
+    /// The padding before the first element of each dimension.
+    pub pads: Vec<usize>,
+    pub dilations: Vec<usize>,
+    pub in_spatial: Vec<usize>,
+    pub out_spatial: Vec<usize>,
+}
+
+impl Window {
+    /// The number of positions of the kernel.
+    pub fn kernel_len(&self) -> usize {
+        self.kernel.iter().product()
+    }
+    pub fn in_len(&self) -> usize {
+        self.in_spatial.iter().product()
+    }
+    pub fn out_len(&self) -> usize {
+        self.out_spatial.iter().product()
+    }
+
+    /// Calls `f(kernel position, input position)` for every position of the kernel that lies inside the input,
+    /// for the output position `out` (all three are row-major indices), in increasing kernel position: the order
+    /// of every sum over a window.
+    #[inline]
+    pub fn taps(&self, out: usize, mut f: impl FnMut(usize, usize)) {
+        let rank = self.kernel.len();
+        let mut oc = [0usize; 3];
+        let mut rest = out;
+        for k in (0..rank).rev() {
+            oc[k] = rest % self.out_spatial[k];
+            rest /= self.out_spatial[k];
+        }
+        let mut kc = [0usize; 3];
+        'positions: for kpos in 0..self.kernel_len() {
+            let mut rest = kpos;
+            for k in (0..rank).rev() {
+                kc[k] = rest % self.kernel[k];
+                rest /= self.kernel[k];
+            }
+            let mut flat = 0usize;
+            for k in 0..rank {
+                let at = oc[k] * self.strides[k] + kc[k] * self.dilations[k];
+                if at < self.pads[k] || at - self.pads[k] >= self.in_spatial[k] {
+                    continue 'positions;
+                }
+                flat = flat * self.in_spatial[k] + (at - self.pads[k]);
+            }
+            f(kpos, flat);
+        }
+    }
+}
+
+/// An element-by-element operator of one operand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unary {
+    Relu,
+    Tanh,
+    Sigmoid,
+    Elu(f64),
+    LeakyRelu(f64),
+    Erf,
+    /// `Gelu`; `tanh`: its approximation with `tanh`.
+    Gelu { tanh: bool },
+    Sqrt,
+    Clip(f64, f64),
+}
+
+/// An element-by-element operator of two operands, with ONNX's broadcasting of shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+}
+
+/// What a node computes. The definitions, element by element, are in [`crate::oprun`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// `x` is `[N, C, spatial...]`, `w` is `[M, C / group, kernel...]`, `b` is `[M]`.
+    Conv { x: ValueId, w: ValueId, b: Option<ValueId>, group: usize, win: Window },
+    /// `a` is `[batch a, rows, inner]`, `b` is `[batch b, inner, cols]`; output batch `t` reads batch `ba[t]` of
+    /// `a` and `bb[t]` of `b`. Then `* alpha` (if not 1) and `+ beta * c[ci[i]]` (`Gemm`).
+    MatMul { a: ValueId, b: ValueId, rows: usize, inner: usize, cols: usize, ba: Vec<u32>, bb: Vec<u32>, c: Option<(ValueId, Vec<u32>)>, alpha: f64, beta: f64 },
+    /// `MaxPool` (`max`) or `AveragePool`/`GlobalAveragePool`; `include_pad`: an average divides by the size of
+    /// the kernel, not by the number of positions inside the input.
+    Pool { x: ValueId, max: bool, include_pad: bool, win: Window },
+    /// `ReduceSum`, or `ReduceMean` (`mean`): output element `i` reads the elements `base[i] + offs[..]` of `x`.
+    Reduce { x: ValueId, base: Vec<u32>, offs: Vec<u32>, mean: bool },
+    /// Element `i` is in the row `base[i] + offs[..]` of `x`.
+    Softmax { x: ValueId, base: Vec<u32>, offs: Vec<u32> },
+    /// As `Softmax` for the rows; element `i` uses `scale[ps[i]]` and `bias[ps[i]]`.
+    LayerNorm { x: ValueId, scale: ValueId, bias: Option<ValueId>, base: Vec<u32>, offs: Vec<u32>, ps: Vec<u32>, eps: f64 },
+    /// `ScatterND` with `reduction = "add"`: output element `i` is `data[i]` plus the elements
+    /// `list[start[i]..start[i + 1]]` of `updates`, in this (increasing) order.
+    ScatterAdd { data: ValueId, updates: ValueId, start: Vec<u32>, list: Vec<u32> },
+    /// `Gather` of a stored table by indices given at run time (an embedding): `table` is
+    /// `[pre, dim, post]`-shaped, the output `[pre, indices..., post]`.
+    Lookup { table: ValueId, indices: ValueId, dim: usize, post: usize },
+    Unary { x: ValueId, f: Unary },
+    /// Output element `i` reads `a[ia[i]]` and `b[ib[i]]`.
+    Binary { a: ValueId, b: ValueId, f: Binary, ia: Vec<u32>, ib: Vec<u32> },
+    /// `BatchNormalization` that could not be folded; `x` is `[N, C, ...]`, the others `[C]`.
+    BatchNorm { x: ValueId, scale: ValueId, bias: ValueId, mean: ValueId, var: ValueId, eps: f64 },
+}
+
+impl Op {
+    /// Whether every output element is computed from one element of the value before it (and constants): such
+    /// elements are not points.
+    pub fn is_elementwise(&self) -> bool {
+        matches!(self, Op::Unary { .. } | Op::Binary { .. } | Op::BatchNorm { .. } | Op::Lookup { .. })
+    }
+
+    /// The values the node reads.
+    pub fn operands(&self) -> Vec<ValueId> {
+        match self {
+            Op::Conv { x, w, b, .. } => [Some(*x), Some(*w), *b].into_iter().flatten().collect(),
+            Op::MatMul { a, b, c, .. } => [Some(*a), Some(*b), c.as_ref().map(|c| c.0)].into_iter().flatten().collect(),
+            Op::Pool { x, .. } | Op::Reduce { x, .. } | Op::Softmax { x, .. } | Op::Unary { x, .. } => vec![*x],
+            Op::LayerNorm { x, scale, bias, .. } => [Some(*x), Some(*scale), *bias].into_iter().flatten().collect(),
+            Op::ScatterAdd { data, updates, .. } => vec![*data, *updates],
+            Op::Lookup { table, indices, .. } => vec![*table, *indices],
+            Op::Binary { a, b, .. } => vec![*a, *b],
+            Op::BatchNorm { x, scale, bias, mean, var, .. } => vec![*x, *scale, *bias, *mean, *var],
+        }
+    }
+}
+
+/// A node: one operator and the value it computes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpNode {
+    /// The name of the ONNX node (empty if it has none).
+    pub name: String,
+    /// The ONNX operator it was read from.
+    pub onnx_op: String,
+    pub op: Op,
+    pub out: ValueId,
+}
+
+/// A range of points: all elements of one value. See the module documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointRange {
+    pub value: ValueId,
+    /// The node that computes the value; `None` for a model input.
+    pub node: Option<usize>,
+    /// The number of the range's first point.
+    pub first: usize,
+    pub len: usize,
+}
+
+/// A model ready to be run and split. See the module documentation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpGraph {
+    pub format: Format,
+    pub values: Vec<Value>,
+    /// In an order in which every node comes after the nodes it reads.
+    pub nodes: Vec<OpNode>,
+    /// The model's inputs, in the order of the file.
+    pub inputs: Vec<ValueId>,
+    /// The model's outputs, in the order of the file.
+    pub outputs: Vec<ValueId>,
+    /// The parameters: the constants a training step updates, in the order of the file.
+    pub params: Vec<ValueId>,
+}
+
+fn bad(at: &str, reason: impl Into<String>) -> SplitError {
+    SplitError::bad_input(at, reason)
+}
+
+impl OpGraph {
+    /// The value and element that element `e` of value `v` is (itself unless `v` is a view).
+    #[inline]
+    pub fn root(&self, v: ValueId, e: usize) -> (usize, usize) {
+        match &self.values[v].kind {
+            Kind::View(map) => (map[e].0 as usize, map[e].1 as usize),
+            _ => (v, e),
+        }
+    }
+
+    /// The ranges of points, in order: the model's inputs, then the nodes that are not element by element.
+    pub fn point_ranges(&self) -> Vec<PointRange> {
+        let mut out = Vec::new();
+        let mut first = 0;
+        for &v in &self.inputs {
+            let len = self.values[v].len();
+            out.push(PointRange { value: v, node: None, first, len });
+            first += len;
+        }
+        for (k, n) in self.nodes.iter().enumerate() {
+            if !n.op.is_elementwise() {
+                let len = self.values[n.out].len();
+                out.push(PointRange { value: n.out, node: Some(k), first, len });
+                first += len;
+            }
+        }
+        out
+    }
+
+    /// The number of points.
+    pub fn points(&self) -> usize {
+        self.point_ranges().last().map_or(0, |r| r.first + r.len)
+    }
+
+    /// The numbers a device keeps per run for the backward pass of a training step, if it holds everything: one
+    /// per element of every input and of every node's output.
+    pub fn saved_values(&self) -> u64 {
+        let inputs: usize = self.inputs.iter().map(|&v| self.values[v].len()).sum();
+        let nodes: usize = self.nodes.iter().map(|n| self.values[n.out].len()).sum();
+        (inputs + nodes) as u64
+    }
+
+    /// The number of parameters (single numbers).
+    pub fn param_count(&self) -> u64 {
+        self.params.iter().map(|&v| self.values[v].len() as u64).sum()
+    }
+
+    /// Reads a model from the bytes of an ONNX file. `input_shapes` fixes the shape of inputs by name; an input
+    /// with an open dimension that is not fixed this way stops with `E_DYNAMIC_SHAPE`. Operators outside
+    /// [`OPERATORS`] stop with `E_UNSUPPORTED_OP` (all listed); a form of a listed operator that is not read
+    /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
+    /// on them (`Gather` and `ScatterND` of computed values, shapes, axes) stop with `E_DYNAMIC_SHAPE`.
+    pub fn from_onnx(bytes: &[u8], input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+        let coverage = onnx_ops::scan_bytes(bytes)?;
+        let unsupported: Vec<UnsupportedOp> = coverage
+            .ops
+            .iter()
+            .filter(|o| !reads("", &o.op))
+            .map(|o| UnsupportedOp { op: o.op.clone(), count: o.count, first_node: o.first_node.clone(), first_node_index: o.first_node_index })
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(SplitError::unsupported_op(unsupported));
+        }
+        let version = coverage.opset.unwrap_or(1);
+        if !(onnx_ops::OPSET_MIN..=onnx_ops::OPSET_MAX).contains(&version) {
+            return Err(SplitError::unsupported_opset(version, onnx_ops::OPSET_MIN, onnx_ops::OPSET_MAX));
+        }
+        let model = Model::parse(bytes)?;
+        // one format for all floating-point numbers of the model
+        let mut formats: Vec<Format> = Vec::new();
+        let mut note = |f: Format| {
+            if !formats.contains(&f) {
+                formats.push(f);
+            }
+        };
+        for v in &coverage.inputs {
+            match v.elem_type {
+                1 => note(Format::F32),
+                11 => note(Format::F64),
+                7 => {}
+                other => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(other), format!("input {}", v.name))),
+            }
+        }
+        for t in model.constants.values() {
+            match t.dtype {
+                Dtype::F32 => note(Format::F32),
+                Dtype::F64 => note(Format::F64),
+                Dtype::I64 => {}
+            }
+        }
+        for n in &model.nodes {
+            if let Some(Attr::Tensor(t)) = n.attrs.get("value") {
+                match t.dtype {
+                    Dtype::F32 => note(Format::F32),
+                    Dtype::F64 => note(Format::F64),
+                    Dtype::I64 => {}
+                }
+            }
+        }
+        let format = match formats[..] {
+            [] => Format::F32,
+            [f] => f,
+            _ => return Err(SplitError::mode_unsupported("exact", "the model mixes 32-bit and 64-bit floating point: an exact split needs one number format on all devices")),
+        };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
+        for n in &model.nodes {
+            for name in &n.inputs {
+                *b.readers.entry(name.clone()).or_insert(0) += 1;
+            }
+        }
+        for name in &model.outputs {
+            *b.readers.entry(name.clone()).or_insert(0) += 1;
+        }
+        for name in &model.inputs {
+            let info = coverage.inputs.iter().find(|v| &v.name == name).ok_or_else(|| bad("ONNX model", format!("input {name} is not declared")))?;
+            let dims: Vec<usize> = match input_shapes.iter().find(|(n, _)| n == name) {
+                Some((_, dims)) => dims.to_vec(),
+                None => match &info.shape {
+                    Some(dims) if dims.iter().all(|d| d.is_some()) => dims.iter().map(|d| d.unwrap() as usize).collect(),
+                    _ => return Err(SplitError::dynamic_shape(name.clone())),
+                },
+            };
+            if let Some(declared) = &info.shape {
+                let fits = declared.len() == dims.len() && declared.iter().zip(&dims).all(|(d, &g)| d.map_or(true, |d| d as usize == g));
+                if !fits {
+                    return Err(bad(&format!("input {name}"), format!("the shape {dims:?} given for it does not fit the declared shape {declared:?}")));
+                }
+            }
+            let v = b.push(name, dims, info.elem_type == 7, Kind::Input);
+            b.g.inputs.push(v);
+        }
+        // the constants in the order of the file (the map is sorted by name; the scan kept the order)
+        let mut seen: Vec<&str> = Vec::new();
+        for (name, _) in &coverage.constants {
+            let Some(t) = model.constants.get(name) else { continue };
+            if seen.contains(&name.as_str()) {
+                continue;
+            }
+            seen.push(name.as_str());
+            let int = t.dtype == Dtype::I64;
+            let v = b.push(name, t.dims.clone(), int, Kind::Const { data: t.data.clone(), param: !int });
+            if !int {
+                b.g.params.push(v);
+            }
+        }
+        for n in &model.nodes {
+            b.node(n)?;
+        }
+        for name in &model.outputs {
+            let v = *b.names.get(name).ok_or_else(|| bad("ONNX model", format!("the output {name} is not computed")))?;
+            b.g.outputs.push(v);
+        }
+        // a parameter is a stored tensor that some node reads and that was not made a constant (the statistics
+        // of a normalisation, an exponent); what a folded normalisation left behind is read by no node
+        let g = &mut b.g;
+        let mut read = vec![false; g.values.len()];
+        for n in &g.nodes {
+            for v in n.op.operands() {
+                match &g.values[v].kind {
+                    Kind::View(map) => map.iter().for_each(|&(r, _)| read[r as usize] = true),
+                    _ => read[v] = true,
+                }
+            }
+        }
+        for (v, value) in g.values.iter_mut().enumerate() {
+            if let Kind::Const { param, .. } = &mut value.kind {
+                *param &= read[v];
+            }
+        }
+        let values = &g.values;
+        g.params.retain(|&v| matches!(values[v].kind, Kind::Const { param: true, .. }));
+        Ok(b.g)
+    }
+
+    /// [`OpGraph::from_onnx`] of a file.
+    pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+        let path = path.as_ref();
+        OpGraph::from_onnx(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, input_shapes)
+    }
+
+    /// Whether any element of `v` is given at run time or computed (not stored in the model).
+    pub fn is_variable(&self, v: ValueId) -> bool {
+        match &self.values[v].kind {
+            Kind::Input | Kind::Node(_) => true,
+            Kind::Const { .. } => false,
+            Kind::View(map) => map.iter().any(|&(r, _)| !matches!(self.values[r as usize].kind, Kind::Const { .. })),
+        }
+    }
+
+    /// The numbers of `v` if all of them are stored in the model.
+    pub fn stored(&self, v: ValueId) -> Option<Vec<f64>> {
+        match &self.values[v].kind {
+            Kind::Const { data, .. } => Some(data.clone()),
+            Kind::View(map) => map
+                .iter()
+                .map(|&(r, e)| match &self.values[r as usize].kind {
+                    Kind::Const { data, .. } => Some(data[e as usize]),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+}
+
+// ---- reading an ONNX model ----
+
+struct Builder {
+    g: OpGraph,
+    names: BTreeMap<String, ValueId>,
+    /// how many node inputs and model outputs name each value
+    readers: BTreeMap<String, usize>,
+    opset: i64,
+}
+
+fn strides_of(dims: &[usize]) -> Vec<usize> {
+    let mut s = vec![1usize; dims.len()];
+    for k in (0..dims.len().saturating_sub(1)).rev() {
+        s[k] = s[k + 1] * dims[k + 1];
+    }
+    s
+}
+
+/// The shape two shapes broadcast to.
+fn broadcast(at: &str, a: &[usize], b: &[usize]) -> SplitResult<Vec<usize>> {
+    let rank = a.len().max(b.len());
+    let mut out = vec![0; rank];
+    for k in 0..rank {
+        let da = if k + a.len() >= rank { a[k + a.len() - rank] } else { 1 };
+        let db = if k + b.len() >= rank { b[k + b.len() - rank] } else { 1 };
+        out[k] = match (da, db) {
+            (x, y) if x == y => x,
+            (1, y) => y,
+            (x, 1) => x,
+            _ => return Err(bad(at, format!("shapes {a:?} and {b:?} do not broadcast"))),
+        };
+    }
+    Ok(out)
+}
+
+/// For every element of the broadcast shape `out`, the element of a tensor of shape `dims` it reads.
+fn broadcast_index(dims: &[usize], out: &[usize]) -> Vec<u32> {
+    let total: usize = out.iter().product();
+    let offset = out.len() - dims.len();
+    let strides = strides_of(dims);
+    let mut index = Vec::with_capacity(total);
+    let mut counter = vec![0usize; out.len()];
+    for _ in 0..total {
+        let mut i = 0;
+        for k in 0..dims.len() {
+            if dims[k] != 1 {
+                i += counter[k + offset] * strides[k];
+            }
+        }
+        index.push(i as u32);
+        for k in (0..out.len()).rev() {
+            counter[k] += 1;
+            if counter[k] < out[k] {
+                break;
+            }
+            counter[k] = 0;
+        }
+    }
+    index
+}
+
+/// For a tensor of shape `dims` and a sorted set of axes: the offsets of the elements of one row over these
+/// axes (row-major), and for every element the first element of its row.
+fn rows_over(dims: &[usize], axes: &[usize]) -> (Vec<u32>, Vec<u32>) {
+    let strides = strides_of(dims);
+    let mut offs = vec![0u32];
+    for &a in axes {
+        let mut next = Vec::with_capacity(offs.len() * dims[a]);
+        for &o in &offs {
+            for c in 0..dims[a] {
+                next.push(o + (c * strides[a]) as u32);
+            }
+        }
+        offs = next;
+    }
+    let total: usize = dims.iter().product();
+    let mut base = Vec::with_capacity(total);
+    for e in 0..total {
+        let mut b = e;
+        for &a in axes {
+            b -= ((e / strides[a]) % dims[a]) * strides[a];
+        }
+        base.push(b as u32);
+    }
+    (offs, base)
+}
+
+fn axis_of(at: &str, axis: i64, rank: usize) -> SplitResult<usize> {
+    let a = if axis < 0 { axis + rank as i64 } else { axis };
+    if a < 0 || a >= rank.max(1) as i64 {
+        return Err(bad(at, format!("axis {axis} for a tensor of {rank} dimensions")));
+    }
+    Ok(a as usize)
+}
+
+fn ints_attr(n: &Node, name: &str) -> SplitResult<Option<Vec<i64>>> {
+    match n.attrs.get(name) {
+        None => Ok(None),
+        Some(Attr::Ints(v)) => Ok(Some(v.clone())),
+        Some(_) => Err(bad(&n.at(), format!("attribute {name} is not a list of whole numbers"))),
+    }
+}
+
+fn str_attr<'a>(n: &'a Node, name: &str, default: &'a str) -> SplitResult<&'a str> {
+    match n.attrs.get(name) {
+        None => Ok(default),
+        Some(Attr::Str(s)) => Ok(s.as_str()),
+        Some(_) => Err(bad(&n.at(), format!("attribute {name} is not a text"))),
+    }
+}
+
+fn sizes(at: &str, what: &str, v: Vec<i64>, min: i64) -> SplitResult<Vec<usize>> {
+    v.into_iter().map(|x| if x >= min { Ok(x as usize) } else { Err(bad(at, format!("{what} {x}"))) }).collect()
+}
+
+impl Builder {
+    fn push(&mut self, name: &str, dims: Vec<usize>, int: bool, kind: Kind) -> ValueId {
+        self.g.values.push(Value { name: name.to_string(), dims, int, kind });
+        let v = self.g.values.len() - 1;
+        if !name.is_empty() {
+            self.names.insert(name.to_string(), v);
+        }
+        v
+    }
+
+    fn arg(&self, n: &Node, k: usize) -> SplitResult<ValueId> {
+        let name = n.inputs.get(k).filter(|s| !s.is_empty()).ok_or_else(|| bad(&n.at(), format!("input {k} is missing")))?;
+        self.names.get(name).copied().ok_or_else(|| bad(&n.at(), format!("its input {name} has no value yet")))
+    }
+
+    fn opt(&self, n: &Node, k: usize) -> SplitResult<Option<ValueId>> {
+        match n.inputs.get(k) {
+            Some(s) if !s.is_empty() => self.arg(n, k).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn dims(&self, v: ValueId) -> &[usize] {
+        &self.g.values[v].dims
+    }
+
+    /// Whole numbers stored in the model (a shape, axes, indices); `E_DYNAMIC_SHAPE` if they are computed.
+    fn ints(&self, v: ValueId) -> SplitResult<Vec<i64>> {
+        let data = self.g.stored(v).ok_or_else(|| SplitError::dynamic_shape(self.g.values[v].name.clone()))?;
+        Ok(data.iter().map(|&x| x as i64).collect())
+    }
+
+    fn float_arg(&self, n: &Node, k: usize) -> SplitResult<ValueId> {
+        let v = self.arg(n, k)?;
+        if self.g.values[v].int {
+            return Err(SplitError::unsupported_dtype("INT64", n.at()));
+        }
+        Ok(v)
+    }
+
+    /// A value whose element `e` is element `src[e].1` of value `src[e].0`.
+    fn view(&mut self, name: &str, dims: Vec<usize>, src: Vec<(ValueId, usize)>) -> ValueId {
+        debug_assert_eq!(dims.iter().product::<usize>(), src.len());
+        let int = src.first().map_or(false, |&(v, _)| self.g.values[v].int);
+        let map: Vec<(u32, u32)> = src
+            .into_iter()
+            .map(|(v, e)| {
+                let (r, re) = self.g.root(v, e);
+                (r as u32, re as u32)
+            })
+            .collect();
+        self.push(name, dims, int, Kind::View(map))
+    }
+
+    /// The same elements in the same order under another shape.
+    fn reshaped(&mut self, name: &str, v: ValueId, dims: Vec<usize>) -> ValueId {
+        let n = self.g.values[v].len();
+        self.view(name, dims, (0..n).map(|e| (v, e)).collect())
+    }
+
+    /// Adds a computing node; if all it reads is stored in the model and none of it is a parameter, its result
+    /// is computed now and stored as a constant.
+    fn compute(&mut self, n: &Node, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
+        let operands = op.operands();
+        let variable = operands.iter().any(|&v| self.g.is_variable(v));
+        let out = self.push(&n.outputs[0], dims, false, Kind::Node(self.g.nodes.len()));
+        self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out });
+        if !variable {
+            let uses_param = operands.iter().any(|&v| {
+                let len = self.g.values[v].len();
+                (0..len).any(|e| matches!(self.g.values[self.g.root(v, e).0].kind, Kind::Const { param: true, .. }))
+            });
+            if uses_param {
+                return Err(bad(&n.at(), "it computes from parameters only; a value computed from the model's weights alone is not read here"));
+            }
+            let data = crate::oprun::fold(&self.g, self.g.nodes.len() - 1)?;
+            self.g.nodes.pop();
+            self.g.values[out].kind = Kind::Const { data, param: false };
+        }
+        Ok(out)
+    }
+
+    fn window(&self, n: &Node, in_spatial: &[usize], kernel: Vec<usize>, pooling: bool) -> SplitResult<Window> {
+        let at = n.at();
+        let rank = in_spatial.len();
+        if rank == 0 || rank > 3 || kernel.len() != rank {
+            return Err(bad(&at, format!("a kernel of {} dimensions over {rank} spatial dimensions: one to three, the same number, are read", kernel.len())));
+        }
+        let strides = sizes(&at, "stride", ints_attr(n, "strides")?.unwrap_or_else(|| vec![1; rank]), 1)?;
+        let dilations = sizes(&at, "dilation", ints_attr(n, "dilations")?.unwrap_or_else(|| vec![1; rank]), 1)?;
+        if strides.len() != rank || dilations.len() != rank || kernel.iter().any(|&k| k == 0) {
+            return Err(bad(&at, "strides, dilations and the kernel must have one positive entry per spatial dimension"));
+        }
+        let ceil = pooling && n.int("ceil_mode", 0)? != 0;
+        let span: Vec<usize> = (0..rank).map(|k| dilations[k] * (kernel[k] - 1) + 1).collect();
+        let (mut begin, mut end) = (vec![0usize; rank], vec![0usize; rank]);
+        match str_attr(n, "auto_pad", "NOTSET")? {
+            "NOTSET" => {
+                if let Some(p) = ints_attr(n, "pads")? {
+                    let p = sizes(&at, "padding", p, 0)?;
+                    if p.len() != 2 * rank {
+                        return Err(bad(&at, "pads must have two entries per spatial dimension"));
+                    }
+                    begin = p[..rank].to_vec();
+                    end = p[rank..].to_vec();
+                }
+            }
+            "VALID" => {}
+            mode @ ("SAME_UPPER" | "SAME_LOWER") => {
+                for k in 0..rank {
+                    let out = in_spatial[k].div_ceil(strides[k]);
+                    let total = ((out - 1) * strides[k] + span[k]).saturating_sub(in_spatial[k]);
+                    let small = total / 2;
+                    (begin[k], end[k]) = if mode == "SAME_UPPER" { (small, total - small) } else { (total - small, small) };
+                }
+            }
+            other => return Err(bad(&at, format!("auto_pad {other}"))),
+        }
+        let mut out_spatial = Vec::with_capacity(rank);
+        for k in 0..rank {
+            let padded = in_spatial[k] + begin[k] + end[k];
+            if padded < span[k] {
+                return Err(bad(&at, format!("a kernel spanning {} over {} elements with padding", span[k], in_spatial[k])));
+            }
+            let free = padded - span[k];
+            let mut out = if ceil { free.div_ceil(strides[k]) + 1 } else { free / strides[k] + 1 };
+            // with rounding up, the last window must start inside the input or its left padding
+            if ceil && (out - 1) * strides[k] >= in_spatial[k] + begin[k] {
+                out -= 1;
+            }
+            out_spatial.push(out);
+        }
+        Ok(Window { kernel, strides, pads: begin, dilations, in_spatial: in_spatial.to_vec(), out_spatial })
+    }
+
+    fn binary(&mut self, n: &Node, f: Binary) -> SplitResult<()> {
+        let (a, b) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
+        let dims = broadcast(&n.at(), self.dims(a), self.dims(b))?;
+        let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        self.compute(n, Op::Binary { a, b, f, ia, ib }, dims)?;
+        Ok(())
+    }
+
+    fn unary(&mut self, n: &Node, f: Unary) -> SplitResult<()> {
+        let x = self.float_arg(n, 0)?;
+        let dims = self.dims(x).to_vec();
+        self.compute(n, Op::Unary { x, f }, dims)?;
+        Ok(())
+    }
+
+    /// `a` times `b` with ONNX's rules for vectors and for leading (batch) dimensions; then Gemm's scale and
+    /// third operand.
+    fn matmul(&mut self, n: &Node, a: ValueId, b: ValueId, c: Option<ValueId>, alpha: f64, beta: f64) -> SplitResult<()> {
+        let at = n.at();
+        let (ad, bd) = (self.dims(a).to_vec(), self.dims(b).to_vec());
+        if ad.is_empty() || bd.is_empty() {
+            return Err(bad(&at, "MatMul of a single number"));
+        }
+        // a vector on the left is a row, on the right a column; that dimension is dropped from the result
+        let (a_batch, rows, inner) = match ad.len() {
+            1 => (&ad[..0], 1, ad[0]),
+            r => (&ad[..r - 2], ad[r - 2], ad[r - 1]),
+        };
+        let (b_batch, inner_b, cols) = match bd.len() {
+            1 => (&bd[..0], bd[0], 1),
+            r => (&bd[..r - 2], bd[r - 2], bd[r - 1]),
+        };
+        if inner != inner_b {
+            return Err(bad(&at, format!("shapes {ad:?} and {bd:?} cannot be multiplied")));
+        }
+        let batch = broadcast(&at, a_batch, b_batch)?;
+        let (ba, bb) = (broadcast_index(a_batch, &batch), broadcast_index(b_batch, &batch));
+        let mut dims = batch.clone();
+        if ad.len() >= 2 {
+            dims.push(rows);
+        }
+        if bd.len() >= 2 {
+            dims.push(cols);
+        }
+        let c = match c {
+            None => None,
+            Some(c) => {
+                let full = [rows, cols];
+                if broadcast(&at, self.dims(c), &full)? != full {
+                    return Err(bad(&at, format!("its third input of shape {:?} does not broadcast to {full:?}", self.dims(c))));
+                }
+                Some((c, broadcast_index(self.dims(c), &full)))
+            }
+        };
+        self.compute(n, Op::MatMul { a, b, rows, inner, cols, ba, bb, c, alpha, beta }, dims)?;
+        Ok(())
+    }
+
+    fn transposed(&mut self, v: ValueId, perm: &[usize]) -> ValueId {
+        let dims = self.dims(v).to_vec();
+        let strides = strides_of(&dims);
+        let out_dims: Vec<usize> = perm.iter().map(|&p| dims[p]).collect();
+        let total: usize = dims.iter().product();
+        let mut src = Vec::with_capacity(total);
+        let mut counter = vec![0usize; dims.len()];
+        for _ in 0..total {
+            let e: usize = (0..perm.len()).map(|k| counter[k] * strides[perm[k]]).sum();
+            src.push((v, e));
+            for k in (0..out_dims.len()).rev() {
+                counter[k] += 1;
+                if counter[k] < out_dims[k] {
+                    break;
+                }
+                counter[k] = 0;
+            }
+        }
+        self.view("", out_dims, src)
+    }
+
+    fn name_out(&mut self, n: &Node, v: ValueId) {
+        self.names.insert(n.outputs[0].clone(), v);
+    }
+
+    fn node(&mut self, n: &Node) -> SplitResult<()> {
+        let at = n.at();
+        if n.outputs.first().map_or(true, |s| s.is_empty()) {
+            return Err(bad(&at, "the node has no output"));
+        }
+        let out_name = n.outputs[0].clone();
+        match n.op.as_str() {
+            "Add" => self.binary(n, Binary::Add),
+            "Sub" => self.binary(n, Binary::Sub),
+            "Mul" => self.binary(n, Binary::Mul),
+            "Div" => self.binary(n, Binary::Div),
+            "Pow" => {
+                // a stored exponent is a constant of the formula, not a weight: a training step leaves it
+                let e = self.float_arg(n, 1)?;
+                for k in 0..self.g.values[e].len() {
+                    let (r, _) = self.g.root(e, k);
+                    if let Kind::Const { param, .. } = &mut self.g.values[r].kind {
+                        *param = false;
+                    }
+                }
+                self.binary(n, Binary::Pow)
+            }
+            "Relu" => self.unary(n, Unary::Relu),
+            "Tanh" => self.unary(n, Unary::Tanh),
+            "Sigmoid" => self.unary(n, Unary::Sigmoid),
+            "Erf" => self.unary(n, Unary::Erf),
+            "Sqrt" => self.unary(n, Unary::Sqrt),
+            "Elu" => self.unary(n, Unary::Elu(n.float("alpha", 1.0)?)),
+            "LeakyRelu" => self.unary(n, Unary::LeakyRelu(n.float("alpha", f64::from(0.01f32))?)),
+            "Gelu" => match str_attr(n, "approximate", "none")? {
+                "none" => self.unary(n, Unary::Gelu { tanh: false }),
+                "tanh" => self.unary(n, Unary::Gelu { tanh: true }),
+                other => Err(bad(&at, format!("approximate = {other}"))),
+            },
+            "Clip" => {
+                let mut lo = n.float("min", f64::NEG_INFINITY)?;
+                let mut hi = n.float("max", f64::INFINITY)?;
+                for (k, limit) in [(1, &mut lo), (2, &mut hi)] {
+                    if let Some(v) = self.opt(n, k)? {
+                        let data = self.g.stored(v).ok_or_else(|| bad(&at, "a limit of Clip must be a constant"))?;
+                        if data.len() != 1 {
+                            return Err(bad(&at, "a limit of Clip must be one number"));
+                        }
+                        *limit = data[0];
+                    }
+                }
+                self.unary(n, Unary::Clip(lo, hi))
+            }
+            "Identity" => {
+                let v = self.arg(n, 0)?;
+                self.name_out(n, v);
+                Ok(())
+            }
+            "Cast" => {
+                let v = self.arg(n, 0)?;
+                let to = n.int("to", 0)?;
+                let int = self.g.values[v].int;
+                match (to, int) {
+                    // between floating-point types: the model has one number format, so nothing changes
+                    (1 | 11, false) => self.name_out(n, v),
+                    (7, true) => self.name_out(n, v),
+                    (1 | 11, true) => {
+                        // stored whole numbers become constants of the model's format
+                        let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of whole numbers to floating point is read for constants only"))?;
+                        let f = self.g.format;
+                        let dims = self.dims(v).to_vec();
+                        self.push(&out_name, dims, false, Kind::Const { data: data.iter().map(|&x| f.r(x)).collect(), param: false });
+                    }
+                    (7, false) => {
+                        let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of floating point to whole numbers is read for constants only"))?;
+                        let dims = self.dims(v).to_vec();
+                        self.push(&out_name, dims, true, Kind::Const { data: data.iter().map(|&x| x.trunc()).collect(), param: false });
+                    }
+                    _ => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(to as u64), at)),
+                }
+                Ok(())
+            }
+            "Constant" => {
+                let f = self.g.format;
+                let (dims, int, data) = match (n.attrs.get("value"), n.attrs.get("value_float"), n.attrs.get("value_floats"), n.attrs.get("value_int"), n.attrs.get("value_ints")) {
+                    (Some(Attr::Tensor(t)), None, None, None, None) => (t.dims.clone(), t.dtype == Dtype::I64, t.data.clone()),
+                    (None, Some(Attr::Float(v)), None, None, None) => (vec![], false, vec![f.r(*v)]),
+                    (None, None, Some(Attr::Floats(v)), None, None) => (vec![v.len()], false, v.iter().map(|&x| f.r(x)).collect()),
+                    (None, None, None, Some(Attr::Int(v)), None) => (vec![], true, vec![*v as f64]),
+                    (None, None, None, None, Some(Attr::Ints(v))) => (vec![v.len()], true, v.iter().map(|&x| x as f64).collect()),
+                    _ => return Err(bad(&at, "a Constant must have exactly one of value, value_float, value_floats, value_int, value_ints")),
+                };
+                self.push(&out_name, dims, int, Kind::Const { data, param: false });
+                Ok(())
+            }
+            "Flatten" => {
+                let v = self.arg(n, 0)?;
+                let rank = self.dims(v).len() as i64;
+                let axis = n.int("axis", 1)?;
+                let axis = if axis < 0 { axis + rank } else { axis };
+                if axis < 0 || axis > rank {
+                    return Err(bad(&at, format!("axis {axis} for a tensor of {rank} dimensions")));
+                }
+                let d = self.dims(v);
+                let dims = vec![d[..axis as usize].iter().product(), d[axis as usize..].iter().product()];
+                self.reshaped(&out_name, v, dims);
+                Ok(())
+            }
+            "Reshape" => {
+                let v = self.arg(n, 0)?;
+                let shape = self.ints(self.arg(n, 1)?)?;
+                let allow_zero = n.int("allowzero", 0)? != 0;
+                let total = self.g.values[v].len();
+                let mut dims = Vec::with_capacity(shape.len());
+                let (mut known, mut open) = (1usize, None);
+                for (k, &d) in shape.iter().enumerate() {
+                    let size = match d {
+                        -1 if open.is_none() => {
+                            open = Some(k);
+                            1
+                        }
+                        0 if !allow_zero => *self.dims(v).get(k).ok_or_else(|| bad(&at, "a 0 in the target shape has no dimension to copy"))?,
+                        d if d >= 0 => d as usize,
+                        _ => return Err(bad(&at, format!("target shape {shape:?}"))),
+                    };
+                    dims.push(size);
+                    if open != Some(k) {
+                        known *= size;
+                    }
+                }
+                if let Some(k) = open {
+                    if known == 0 || total % known != 0 {
+                        return Err(bad(&at, format!("{total} elements do not fit the target shape {shape:?}")));
+                    }
+                    dims[k] = total / known;
+                }
+                if dims.iter().product::<usize>() != total {
+                    return Err(bad(&at, format!("{total} elements do not fit the target shape {shape:?}")));
+                }
+                self.reshaped(&out_name, v, dims);
+                Ok(())
+            }
+            "Squeeze" | "Unsqueeze" => {
+                let v = self.arg(n, 0)?;
+                let axes = match ints_attr(n, "axes")? {
+                    Some(a) => Some(a),
+                    None => match self.opt(n, 1)? {
+                        Some(a) => Some(self.ints(a)?),
+                        None => None,
+                    },
+                };
+                let d = self.dims(v).to_vec();
+                let dims = if n.op == "Squeeze" {
+                    let drop: Vec<usize> = match axes {
+                        Some(a) => a.iter().map(|&x| axis_of(&at, x, d.len())).collect::<SplitResult<_>>()?,
+                        None => (0..d.len()).filter(|&k| d[k] == 1).collect(),
+                    };
+                    if drop.iter().any(|&k| d[k] != 1) {
+                        return Err(bad(&at, "Squeeze of a dimension that is not 1"));
+                    }
+                    (0..d.len()).filter(|k| !drop.contains(k)).map(|k| d[k]).collect()
+                } else {
+                    let axes = axes.ok_or_else(|| bad(&at, "Unsqueeze needs axes"))?;
+                    let rank = d.len() + axes.len();
+                    let at_axes: Vec<usize> = axes.iter().map(|&x| axis_of(&at, x, rank)).collect::<SplitResult<_>>()?;
+                    let mut rest = d.iter();
+                    (0..rank).map(|k| if at_axes.contains(&k) { 1 } else { *rest.next().unwrap_or(&1) }).collect()
+                };
+                self.reshaped(&out_name, v, dims);
+                Ok(())
+            }
+            "Transpose" => {
+                let v = self.arg(n, 0)?;
+                let rank = self.dims(v).len();
+                let perm: Vec<usize> = match ints_attr(n, "perm")? {
+                    Some(p) => sizes(&at, "perm entry", p, 0)?,
+                    None => (0..rank).rev().collect(),
+                };
+                let mut sorted = perm.clone();
+                sorted.sort_unstable();
+                if sorted != (0..rank).collect::<Vec<_>>() {
+                    return Err(bad(&at, format!("perm {perm:?} for a tensor of {rank} dimensions")));
+                }
+                let t = self.transposed(v, &perm);
+                self.name_out(n, t);
+                Ok(())
+            }
+            "Concat" => {
+                let parts: Vec<ValueId> = (0..n.inputs.len()).map(|k| self.arg(n, k)).collect::<SplitResult<_>>()?;
+                let first = *parts.first().ok_or_else(|| bad(&at, "Concat of nothing"))?;
+                let rank = self.dims(first).len();
+                let axis = axis_of(&at, n.int("axis", 0)?, rank)?;
+                let mut dims = self.dims(first).to_vec();
+                dims[axis] = 0;
+                for &p in &parts {
+                    let d = self.dims(p);
+                    if d.len() != rank || (0..rank).any(|k| k != axis && d[k] != self.dims(first)[k]) || self.g.values[p].int != self.g.values[first].int {
+                        return Err(bad(&at, "the parts of a Concat must agree in type and in every dimension but the axis"));
+                    }
+                    dims[axis] += d[axis];
+                }
+                let outer: usize = dims[..axis].iter().product();
+                let inner: usize = dims[axis + 1..].iter().product();
+                let mut src = Vec::with_capacity(dims.iter().product());
+                for o in 0..outer {
+                    for &p in &parts {
+                        let chunk = self.dims(p)[axis] * inner;
+                        src.extend((0..chunk).map(|e| (p, o * chunk + e)));
+                    }
+                }
+                self.view(&out_name, dims, src);
+                Ok(())
+            }
+            "Slice" => {
+                let v = self.arg(n, 0)?;
+                let d = self.dims(v).to_vec();
+                let rank = d.len();
+                let from_input = |b: &Builder, k: usize| -> SplitResult<Option<Vec<i64>>> {
+                    match b.opt(n, k)? {
+                        Some(x) => b.ints(x).map(Some),
+                        None => Ok(None),
+                    }
+                };
+                let pick = |attr: Option<Vec<i64>>, input: Option<Vec<i64>>| attr.or(input);
+                let starts = pick(ints_attr(n, "starts")?, from_input(self, 1)?).ok_or_else(|| bad(&at, "Slice needs starts"))?;
+                let ends = pick(ints_attr(n, "ends")?, from_input(self, 2)?).ok_or_else(|| bad(&at, "Slice needs ends"))?;
+                let axes = pick(ints_attr(n, "axes")?, from_input(self, 3)?).unwrap_or_else(|| (0..starts.len() as i64).collect());
+                let steps = from_input(self, 4)?.unwrap_or_else(|| vec![1; starts.len()]);
+                if ends.len() != starts.len() || axes.len() != starts.len() || steps.len() != starts.len() {
+                    return Err(bad(&at, "starts, ends, axes and steps must have the same length"));
+                }
+                // per dimension: the first index, the step and the count
+                let mut range: Vec<(i64, i64, usize)> = d.iter().map(|&s| (0, 1, s)).collect();
+                for k in 0..starts.len() {
+                    let a = axis_of(&at, axes[k], rank)?;
+                    let (size, step) = (d[a] as i64, steps[k]);
+                    if step == 0 {
+                        return Err(bad(&at, "a step of 0"));
+                    }
+                    let clamp = |x: i64, lo: i64, hi: i64| (if x < 0 { x + size } else { x }).clamp(lo, hi);
+                    let (start, end) = if step > 0 { (clamp(starts[k], 0, size), clamp(ends[k], 0, size)) } else { (clamp(starts[k], 0, size - 1), clamp(ends[k], -1, size - 1)) };
+                    // an end far below zero with a negative step means "through the first element"
+                    let end = if step < 0 && ends[k] < -size { -1 } else { end };
+                    let count = if step > 0 { (end - start + step - 1).div_euclid(step).max(0) } else { (start - end - step - 1).div_euclid(-step).max(0) };
+                    range[a] = (start, step, count as usize);
+                }
+                let dims: Vec<usize> = range.iter().map(|r| r.2).collect();
+                let strides = strides_of(&d);
+                let total: usize = dims.iter().product();
+                let mut src = Vec::with_capacity(total);
+                let mut counter = vec![0usize; rank];
+                for _ in 0..total {
+                    let e: i64 = (0..rank).map(|k| (range[k].0 + range[k].1 * counter[k] as i64) * strides[k] as i64).sum();
+                    src.push((v, e as usize));
+                    for k in (0..rank).rev() {
+                        counter[k] += 1;
+                        if counter[k] < dims[k] {
+                            break;
+                        }
+                        counter[k] = 0;
+                    }
+                }
+                self.view(&out_name, dims, src);
+                Ok(())
+            }
+            "Gather" => {
+                let (data, idx) = (self.arg(n, 0)?, self.arg(n, 1)?);
+                let d = self.dims(data).to_vec();
+                let axis = axis_of(&at, n.int("axis", 0)?, d.len())?;
+                let pre: usize = d[..axis].iter().product();
+                let post: usize = d[axis + 1..].iter().product();
+                let mut dims = d[..axis].to_vec();
+                dims.extend_from_slice(self.dims(idx));
+                dims.extend_from_slice(&d[axis + 1..]);
+                if !self.g.values[idx].int {
+                    return Err(bad(&at, "the indices of a Gather must be whole numbers"));
+                }
+                match self.g.stored(idx) {
+                    Some(indices) => {
+                        let mut src = Vec::with_capacity(dims.iter().product());
+                        for p in 0..pre {
+                            for &i in &indices {
+                                let i = if i < 0.0 { i as i64 + d[axis] as i64 } else { i as i64 };
+                                if i < 0 || i >= d[axis] as i64 {
+                                    return Err(bad(&at, format!("index {i} into a dimension of {}", d[axis])));
+                                }
+                                src.extend((0..post).map(|q| (data, (p * d[axis] + i as usize) * post + q)));
+                            }
+                        }
+                        self.view(&out_name, dims, src);
+                    }
+                    // indices given at run time: only into a stored table (an embedding); the edges of a graph
+                    // network must be constants
+                    None if !self.g.is_variable(data) && !self.g.values[data].int => {
+                        self.compute(n, Op::Lookup { table: data, indices: idx, dim: d[axis], post }, dims)?;
+                    }
+                    None => return Err(SplitError::dynamic_shape(self.g.values[idx].name.clone())),
+                }
+                Ok(())
+            }
+            "ScatterND" => {
+                let (data, idx, upd) = (self.arg(n, 0)?, self.arg(n, 1)?, self.arg(n, 2)?);
+                let indices = self.ints(idx)?;
+                let d = self.dims(data).to_vec();
+                let id = self.dims(idx).to_vec();
+                let q = *id.last().ok_or_else(|| bad(&at, "the indices of a ScatterND need a last dimension"))?;
+                if q == 0 || q > d.len() {
+                    return Err(bad(&at, format!("index tuples of {q} entries into a tensor of {} dimensions", d.len())));
+                }
+                let slices: usize = id[..id.len() - 1].iter().product();
+                let tail: usize = d[q..].iter().product();
+                let mut want = id[..id.len() - 1].to_vec();
+                want.extend_from_slice(&d[q..]);
+                if self.dims(upd) != want {
+                    return Err(bad(&at, format!("updates of shape {:?} where {want:?} is needed", self.dims(upd))));
+                }
+                // the first element of the slice each tuple addresses
+                let mut first = Vec::with_capacity(slices);
+                for s in 0..slices {
+                    let mut e = 0usize;
+                    for k in 0..q {
+                        let i = indices[s * q + k];
+                        let i = if i < 0 { i + d[k] as i64 } else { i };
+                        if i < 0 || i >= d[k] as i64 {
+                            return Err(bad(&at, format!("index {i} into a dimension of {}", d[k])));
+                        }
+                        e = e * d[k] + i as usize;
+                    }
+                    first.push(e * tail);
+                }
+                let total: usize = d.iter().product();
+                match str_attr(n, "reduction", "none")? {
+                    "none" => {
+                        // a later update of the same element replaces an earlier one
+                        let mut src: Vec<(ValueId, usize)> = (0..total).map(|e| (data, e)).collect();
+                        for (s, &f) in first.iter().enumerate() {
+                            for t in 0..tail {
+                                src[f + t] = (upd, s * tail + t);
+                            }
+                        }
+                        self.view(&out_name, d, src);
+                    }
+                    "add" => {
+                        if self.g.values[data].int || self.g.values[upd].int {
+                            return Err(SplitError::unsupported_dtype("INT64", at));
+                        }
+                        // for every output element, the update elements added to it, in increasing order
+                        let mut count = vec![0u32; total + 1];
+                        for &f in &first {
+                            for t in 0..tail {
+                                count[f + t + 1] += 1;
+                            }
+                        }
+                        for e in 0..total {
+                            count[e + 1] += count[e];
+                        }
+                        let start = count.clone();
+                        let mut list = vec![0u32; slices * tail];
+                        for (s, &f) in first.iter().enumerate() {
+                            for t in 0..tail {
+                                list[count[f + t] as usize] = (s * tail + t) as u32;
+                                count[f + t] += 1;
+                            }
+                        }
+                        self.compute(n, Op::ScatterAdd { data, updates: upd, start, list }, d)?;
+                    }
+                    other => return Err(bad(&at, format!("reduction = {other}: none and add are read"))),
+                }
+                Ok(())
+            }
+            "MatMul" => {
+                let (a, b) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
+                self.matmul(n, a, b, None, 1.0, 1.0)
+            }
+            "Gemm" => {
+                let (mut a, mut b) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
+                if self.dims(a).len() != 2 || self.dims(b).len() != 2 {
+                    return Err(bad(&at, format!("Gemm of shapes {:?} and {:?}: two dimensions each", self.dims(a), self.dims(b))));
+                }
+                if n.int("transA", 0)? != 0 {
+                    a = self.transposed(a, &[1, 0]);
+                }
+                if n.int("transB", 0)? != 0 {
+                    b = self.transposed(b, &[1, 0]);
+                }
+                let c = match self.opt(n, 2)? {
+                    Some(_) => Some(self.float_arg(n, 2)?),
+                    None => None,
+                };
+                self.matmul(n, a, b, c, n.float("alpha", 1.0)?, n.float("beta", 1.0)?)
+            }
+            "Conv" => {
+                let (x, w) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
+                let b = match self.opt(n, 2)? {
+                    Some(_) => Some(self.float_arg(n, 2)?),
+                    None => None,
+                };
+                let (xd, wd) = (self.dims(x).to_vec(), self.dims(w).to_vec());
+                if xd.len() < 3 || wd.len() != xd.len() {
+                    return Err(bad(&at, format!("Conv of an input of shape {xd:?} with weights of shape {wd:?}")));
+                }
+                let group = n.int("group", 1)?;
+                if group < 1 || wd[0] % group as usize != 0 || xd[1] != wd[1] * group as usize {
+                    return Err(bad(&at, format!("{} input channels, weights of shape {wd:?} and group {group} do not fit", xd[1])));
+                }
+                if let Some(k) = ints_attr(n, "kernel_shape")? {
+                    if sizes(&at, "kernel size", k, 1)? != wd[2..] {
+                        return Err(bad(&at, "kernel_shape differs from the shape of the weights"));
+                    }
+                }
+                if let Some(b) = b {
+                    if self.dims(b) != [wd[0]] {
+                        return Err(bad(&at, format!("a bias of shape {:?} for {} output channels", self.dims(b), wd[0])));
+                    }
+                }
+                let win = self.window(n, &xd[2..], wd[2..].to_vec(), false)?;
+                let mut dims = vec![xd[0], wd[0]];
+                dims.extend_from_slice(&win.out_spatial);
+                self.compute(n, Op::Conv { x, w, b, group: group as usize, win }, dims)?;
+                Ok(())
+            }
+            "MaxPool" | "AveragePool" | "GlobalAveragePool" => {
+                let x = self.float_arg(n, 0)?;
+                let xd = self.dims(x).to_vec();
+                if xd.len() < 3 {
+                    return Err(bad(&at, format!("pooling of an input of shape {xd:?}")));
+                }
+                let win = if n.op == "GlobalAveragePool" {
+                    let rank = xd.len() - 2;
+                    if rank > 3 {
+                        return Err(bad(&at, "more than three spatial dimensions"));
+                    }
+                    Window { kernel: xd[2..].to_vec(), strides: vec![1; rank], pads: vec![0; rank], dilations: vec![1; rank], in_spatial: xd[2..].to_vec(), out_spatial: vec![1; rank] }
+                } else {
+                    let kernel = sizes(&at, "kernel size", ints_attr(n, "kernel_shape")?.ok_or_else(|| bad(&at, "pooling needs kernel_shape"))?, 1)?;
+                    self.window(n, &xd[2..], kernel, true)?
+                };
+                if n.outputs.len() > 1 && !n.outputs[1].is_empty() {
+                    return Err(bad(&at, "the second output of MaxPool (the positions) is not read"));
+                }
+                let mut dims = vec![xd[0], xd[1]];
+                dims.extend_from_slice(&win.out_spatial);
+                let include_pad = n.op == "AveragePool" && n.int("count_include_pad", 0)? != 0;
+                self.compute(n, Op::Pool { x, max: n.op == "MaxPool", include_pad, win }, dims)?;
+                Ok(())
+            }
+            "ReduceMean" | "ReduceSum" => {
+                let x = self.float_arg(n, 0)?;
+                let d = self.dims(x).to_vec();
+                let axes = match ints_attr(n, "axes")? {
+                    Some(a) => Some(a),
+                    None => match self.opt(n, 1)? {
+                        Some(a) => Some(self.ints(a)?),
+                        None => None,
+                    },
+                };
+                let mut axes: Vec<usize> = match axes {
+                    Some(a) if !a.is_empty() => a.iter().map(|&v| axis_of(&at, v, d.len())).collect::<SplitResult<_>>()?,
+                    _ if n.int("noop_with_empty_axes", 0)? != 0 => {
+                        self.name_out(n, x);
+                        return Ok(());
+                    }
+                    _ => (0..d.len()).collect(),
+                };
+                axes.sort_unstable();
+                axes.dedup();
+                let keep = n.int("keepdims", 1)? != 0;
+                let (offs, all_base) = rows_over(&d, &axes);
+                // the output elements in row-major order are the rows in increasing order of their first element
+                let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
+                let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
+                self.compute(n, Op::Reduce { x, base, offs, mean: n.op == "ReduceMean" }, dims)?;
+                Ok(())
+            }
+            "Softmax" => {
+                let x = self.float_arg(n, 0)?;
+                let d = self.dims(x).to_vec();
+                // before version 13 the row is everything from the axis on
+                let axes: Vec<usize> = if self.opset >= 13 {
+                    vec![axis_of(&at, n.int("axis", -1)?, d.len())?]
+                } else {
+                    (axis_of(&at, n.int("axis", 1)?, d.len())?..d.len()).collect()
+                };
+                let (offs, base) = rows_over(&d, &axes);
+                self.compute(n, Op::Softmax { x, base, offs }, d)?;
+                Ok(())
+            }
+            "LayerNormalization" => {
+                let (x, scale) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
+                let bias = match self.opt(n, 2)? {
+                    Some(_) => Some(self.float_arg(n, 2)?),
+                    None => None,
+                };
+                let d = self.dims(x).to_vec();
+                let axis = axis_of(&at, n.int("axis", -1)?, d.len())?;
+                let axes: Vec<usize> = (axis..d.len()).collect();
+                let (offs, base) = rows_over(&d, &axes);
+                if broadcast(&at, self.dims(scale), &d)? != d {
+                    return Err(bad(&at, format!("a scale of shape {:?} for an input of shape {d:?}", self.dims(scale))));
+                }
+                if let Some(b) = bias {
+                    if self.dims(b) != self.dims(scale) {
+                        return Err(bad(&at, "the bias must have the shape of the scale"));
+                    }
+                }
+                let ps = broadcast_index(self.dims(scale), &d);
+                if n.outputs.len() > 1 && n.outputs[1..].iter().any(|s| !s.is_empty()) {
+                    return Err(bad(&at, "the outputs for the mean and the deviation are not read"));
+                }
+                let eps = self.g.format.r(n.float("epsilon", f64::from(1e-5f32))?);
+                self.compute(n, Op::LayerNorm { x, scale, bias, base, offs, ps, eps }, d)?;
+                Ok(())
+            }
+            "BatchNormalization" => self.batch_norm(n),
+            // from_onnx has refused every other operator
+            other => Err(bad(&at, format!("operator {other} is not read"))),
+        }
+    }
+
+    /// The parameter tensor that is all of `v` (directly or through a view), if nothing else reads it.
+    fn own_param(&self, v: ValueId) -> Option<ValueId> {
+        let root = match &self.g.values[v].kind {
+            Kind::Const { param: true, .. } => v,
+            Kind::View(map) => {
+                let r = map.first()?.0;
+                let whole = map.len() == self.g.values[r as usize].len() && map.iter().all(|&(x, _)| x == r);
+                if !whole || !matches!(self.g.values[r as usize].kind, Kind::Const { param: true, .. }) {
+                    return None;
+                }
+                r as usize
+            }
+            _ => return None,
+        };
+        (self.readers.get(&self.g.values[root].name).copied() == Some(1)).then_some(root)
+    }
+
+    fn batch_norm(&mut self, n: &Node) -> SplitResult<()> {
+        let at = n.at();
+        let x = self.float_arg(n, 0)?;
+        let (scale, bias, mean, var) = (self.float_arg(n, 1)?, self.float_arg(n, 2)?, self.float_arg(n, 3)?, self.float_arg(n, 4)?);
+        if n.int("training_mode", 0)? != 0 || n.outputs.len() > 1 && n.outputs[1..].iter().any(|s| !s.is_empty()) {
+            return Err(bad(&at, "BatchNormalization is read in its inference form only"));
+        }
+        let xd = self.dims(x).to_vec();
+        if xd.len() < 2 || [scale, bias, mean, var].iter().any(|&v| self.dims(v) != [xd[1]]) {
+            return Err(bad(&at, format!("an input of shape {xd:?} needs scale, bias, mean and variance of {} values each", xd.get(1).copied().unwrap_or(0))));
+        }
+        let f = self.g.format;
+        let eps = f.r(n.float("epsilon", f64::from(1e-5f32))?);
+        // the statistics are constants, not parameters
+        for v in [mean, var] {
+            if let Kind::Const { param, .. } = &mut self.g.values[v].kind {
+                *param = false;
+            }
+        }
+        let stored = (self.g.stored(scale), self.g.stored(bias), self.g.stored(mean), self.g.stored(var));
+        let layer = match self.g.values[x].kind {
+            Kind::Node(k) if self.readers.get(&self.g.values[x].name).copied() == Some(1) => Some(k),
+            _ => None,
+        };
+        if let (Some(k), (Some(sc), Some(bi), Some(me), Some(va))) = (layer, &stored) {
+            let a: Vec<f64> = (0..xd[1]).map(|c| f.d(sc[c], f.r(libm::sqrt(f.a(va[c], eps))))).collect();
+            let new_bias = |old: Option<&[f64]>| -> Vec<f64> { (0..xd[1]).map(|c| f.a(f.m(f.s(old.map_or(0.0, |b| b[c]), me[c]), a[c]), bi[c])).collect() };
+            let folded_bias_name = format!("{}.folded_bias", self.g.values[x].name);
+            match self.g.nodes[k].op.clone() {
+                Op::Conv { w, b, .. } => {
+                    let own_b = match b {
+                        None => Some(None),
+                        Some(b) => self.own_param(b).filter(|&r| r == b).map(Some),
+                    };
+                    if let (Some(wr), Some(own_b)) = (self.own_param(w).filter(|&r| r == w), own_b) {
+                        let per_channel = self.g.values[wr].len() / xd[1];
+                        if let Kind::Const { data, .. } = &mut self.g.values[wr].kind {
+                            for (e, v) in data.iter_mut().enumerate() {
+                                *v = f.m(*v, a[e / per_channel]);
+                            }
+                        }
+                        let b_new = match own_b {
+                            Some(b) => {
+                                let old = self.g.stored(b).expect("a parameter");
+                                self.g.values[b].kind = Kind::Const { data: new_bias(Some(&old)), param: true };
+                                b
+                            }
+                            None => {
+                                let v = self.push(&folded_bias_name, vec![xd[1]], false, Kind::Const { data: new_bias(None), param: true });
+                                self.g.params.push(v);
+                                v
+                            }
+                        };
+                        if let Op::Conv { b, .. } = &mut self.g.nodes[k].op {
+                            *b = Some(b_new);
+                        }
+                        self.name_out(n, x);
+                        return Ok(());
+                    }
+                }
+                Op::MatMul { b: wv, c, cols, rows, alpha, beta, .. } if xd.len() == 2 && alpha == 1.0 && beta == 1.0 => {
+                    let own_c = match &c {
+                        None => Some(None),
+                        Some((c, _)) => self.own_param(*c).filter(|r| r == c && self.dims(*r) == [cols]).map(Some),
+                    };
+                    if let (Some(wr), Some(own_c)) = (self.own_param(wv), own_c) {
+                        // element (k, j) of the matrix is scaled by channel j, wherever it is stored
+                        let places: Vec<(usize, usize)> = (0..self.g.values[wv].len()).map(|e| (self.g.root(wv, e).1, e % cols)).collect();
+                        if let Kind::Const { data, .. } = &mut self.g.values[wr].kind {
+                            for (re, ch) in places {
+                                data[re] = f.m(data[re], a[ch]);
+                            }
+                        }
+                        let c_new = match own_c {
+                            Some(c) => {
+                                let old = self.g.stored(c).expect("a parameter");
+                                self.g.values[c].kind = Kind::Const { data: new_bias(Some(&old)), param: true };
+                                c
+                            }
+                            None => {
+                                let v = self.push(&folded_bias_name, vec![cols], false, Kind::Const { data: new_bias(None), param: true });
+                                self.g.params.push(v);
+                                v
+                            }
+                        };
+                        if let Op::MatMul { c, .. } = &mut self.g.nodes[k].op {
+                            *c = Some((c_new, (0..rows * cols).map(|i| (i % cols) as u32).collect()));
+                        }
+                        self.name_out(n, x);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.compute(n, Op::BatchNorm { x, scale, bias, mean, var, eps }, xd)?;
+        Ok(())
+    }
+}

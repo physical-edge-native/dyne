@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! dyne analyze <input> -o graph.dcg
-//! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/
+//! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
+//!                [--task infer|train] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...]
+//!                [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/
 //! dyne resource device.yaml -o resource.yaml
 //! dyne run out/ [--steps N] [--verify-single] [--input-seed S]
 //! dyne run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single]
@@ -57,8 +59,28 @@
 //! device map the tiling stands for, runs with [`crate::lbm_digest`] and prints only the SHA-256 of the last state.
 //! No coupling graph is built and the matcher is not run there; the output says so.
 //!
-//! **Not implemented, and stopping with `E_MODE_UNSUPPORTED`:** `--mode realtime`, `--ai-mode structure-native`,
-//! `replay`.
+//! **Settings of `partition`** are given as `--set KEY=VALUE`, as often as needed ([`PartitionSettings::set`]);
+//! a key given twice is `E_BAD_INPUT`:
+//!
+//! | key | value | default | meaning |
+//! |---|---|---|---|
+//! | `parts` | `all` or `auto` | `all` | every device gets a part, or the objective also decides how many devices are used |
+//! | `balance_tolerance` | a number from 0 to 1 | `0.1` | how far a device's compute may be from its share by speed |
+//! | `sharing` | `wired=per_pair\|shared,wireless=per_pair\|shared` | `wired=per_pair,wireless=shared` | whether everything that crosses a network adds up against its bandwidth |
+//! | `deadline_s` | seconds | each device's own (its fastest unit's period) | the time one step may take |
+//! | `power_budget_w` | watts | none | the most power the exchange may take |
+//! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
+//!
+//! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
+//! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
+//! out units no device can take; `--task` says whether the split is counted for inference or for training, and
+//! `--train-guarantee` which of the two guarantees a training run gives; `--input-shape` fixes the free
+//! dimensions of an ONNX model's input.
+//!
+//! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `--mode realtime`,
+//! `--ai-mode structure-native`, `--task train`, the settings `sharing` (other than the default), `deadline_s`,
+//! `power_budget_w` and a positive `energy_weight`, and `replay`. `--allow-suspended` and `--input-shape` are
+//! read and checked; a split that would need them stops with the error it stops with without them.
 //!
 //! Every failure is a [`SplitError`]; the binary prints it as one line of JSON and exits with status 1. A plan's
 //! warnings (`W_IMBALANCE` and the others; [`plan_warnings`]) are in its `decisions` and are printed by
@@ -76,7 +98,8 @@ use crate::coupling::CouplingGraph;
 use crate::device_map::DeviceMapInput;
 use crate::entries::BodyCosts;
 use crate::error::{Json, SplitError, StagedDir, Warning, WarningCode};
-use crate::matching::{Demand, Settings};
+use crate::device_graph::Sharing;
+use crate::matching::{Demand, Parts, Settings};
 use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance};
 use crate::problem_file::ProblemFile;
 use crate::rational::Rational;
@@ -85,7 +108,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -169,11 +192,119 @@ pub struct PartitionSettings {
     /// `exact` (the only one implemented) or `structure-native`.
     pub ai_mode: String,
     pub matcher: Settings,
+    /// `infer` or `train` (`--task`).
+    pub task: String,
+    /// `bit_exact` or `deterministic` (`--train-guarantee`); only with `task = train`.
+    pub train_guarantee: Option<String>,
+    /// Go on when a field's stability cannot be verified (`--allow-unverified`).
+    pub allow_unverified: bool,
+    /// Let a first split leave out units that no device can take (`--allow-suspended`).
+    pub allow_suspended: bool,
+    /// The dimensions of an ONNX model's input (`--input-shape`).
+    pub input_shape: Option<Vec<u64>>,
+    /// How a network's bandwidth is shared (the setting `sharing`).
+    pub sharing: Sharing,
+    /// The settings `deadline_s`, `power_budget_w` and `energy_weight`, as exact numbers; `None`: not set.
+    pub deadline_s: Option<Rational>,
+    pub power_budget_w: Option<Rational>,
+    pub energy_weight: Option<Rational>,
+    /// The keys given with [`PartitionSettings::set`], to refuse a repeat.
+    given: Vec<String>,
 }
 
 impl Default for PartitionSettings {
     fn default() -> Self {
-        PartitionSettings { mode: "exact".to_string(), ai_mode: "exact".to_string(), matcher: Settings::default() }
+        PartitionSettings {
+            mode: "exact".to_string(),
+            ai_mode: "exact".to_string(),
+            matcher: Settings::default(),
+            task: "infer".to_string(),
+            train_guarantee: None,
+            allow_unverified: false,
+            allow_suspended: false,
+            input_shape: None,
+            sharing: Sharing::default(),
+            deadline_s: None,
+            power_budget_w: None,
+            energy_weight: None,
+            given: Vec::new(),
+        }
+    }
+}
+
+impl PartitionSettings {
+    /// One setting by its name (the table in the module's description), as `--set KEY=VALUE` gives it.
+    /// `E_BAD_INPUT` for a name that is not a setting, a value that is not one of the setting's, or a repeat.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), SplitError> {
+        let place = format!("--set {key}");
+        if self.given.iter().any(|k| k == key) {
+            return Err(SplitError::bad_input(place, "given twice"));
+        }
+        let number = |what: &str| Rational::parse(value).ok_or_else(|| SplitError::bad_input(place.clone(), format!("{what}, not {value:?}")));
+        match key {
+            "parts" => {
+                self.matcher.parts = match value {
+                    "all" => Parts::All,
+                    "auto" => Parts::Auto,
+                    _ => return Err(SplitError::bad_input(place, format!("all or auto, not {value:?}"))),
+                }
+            }
+            "balance_tolerance" => {
+                let r = number("a number from 0 to 1")?;
+                match (u64::try_from(r.num()), u64::try_from(r.den())) {
+                    (Ok(n), Ok(d)) if r <= Rational::ONE => self.matcher.balance_tolerance = (n, d),
+                    _ => return Err(SplitError::bad_input(place, format!("a number from 0 to 1, not {value:?}"))),
+                }
+            }
+            "sharing" => self.sharing = Sharing::parse(value)?,
+            "deadline_s" => {
+                let r = number("a number of seconds above 0")?;
+                if r.is_zero() {
+                    return Err(SplitError::bad_input(place, "a number of seconds above 0, not 0"));
+                }
+                self.deadline_s = Some(r);
+            }
+            "power_budget_w" => self.power_budget_w = Some(number("a number of watts, 0 or more")?),
+            "energy_weight" => self.energy_weight = Some(number("a number, 0 or more")?),
+            _ => {
+                return Err(SplitError::bad_input(place, "not a setting; the settings are parts, balance_tolerance, sharing, deadline_s, power_budget_w, energy_weight"))
+            }
+        }
+        self.given.push(key.to_string());
+        Ok(())
+    }
+
+    /// What is read but not implemented: stops instead of giving a plan that ignores it.
+    fn refuse_unimplemented(&self) -> Result<(), SplitError> {
+        match self.task.as_str() {
+            "infer" => {
+                if let Some(g) = &self.train_guarantee {
+                    return Err(SplitError::bad_input("--train-guarantee", format!("{g:?} is given, and the task is infer: it applies to --task train")));
+                }
+            }
+            "train" => {
+                match self.train_guarantee.as_deref() {
+                    None | Some("bit_exact") | Some("deterministic") => {}
+                    Some(other) => return Err(SplitError::bad_input("--train-guarantee", format!("bit_exact or deterministic, not {other:?}"))),
+                }
+                return Err(SplitError::mode_unsupported("task train", "the command splits for inference; a split counted for training is not implemented in it yet"));
+            }
+            other => return Err(SplitError::bad_input("--task", format!("infer or train, not {other:?}"))),
+        }
+        let unsupported = |name: &str| Err(SplitError::mode_unsupported(format!("setting {name}"), "the setting is read and checked, and the matcher does not use it yet"));
+        if self.sharing != Sharing::default() {
+            return unsupported("sharing");
+        }
+        if self.deadline_s.is_some() {
+            return unsupported("deadline_s");
+        }
+        if self.power_budget_w.is_some() {
+            return unsupported("power_budget_w");
+        }
+        if self.energy_weight.is_some_and(|w| !w.is_zero()) {
+            return unsupported("energy_weight");
+        }
+        Ok(())
     }
 }
 
@@ -195,7 +326,8 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         }
         other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
     }
-    let with = |solver: &str| PlanOptions { solver: solver.to_string(), ..PlanOptions::default() };
+    settings.refuse_unimplemented()?;
+    let with = |solver: &str| PlanOptions { solver: solver.to_string(), allow_unverified: settings.allow_unverified, ..PlanOptions::default() };
     match input {
         // the template's fields say the form their run exchanges in (flux for heat, wave and vibration), and the plan
         // is counted in it; `run` checks the plan's form before it runs
@@ -210,13 +342,22 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         }
         // a graph given directly: the plan alone, no stability, and nothing in the plan that says how it came here,
         // so that the command and a call of `partition_graph` with `Provenance::direct()` give the same bytes
-        Input::Graph { graph } => partition_graph(graph, devices, &settings.matcher, &Provenance::direct(), &PlanOptions::default()),
+        Input::Graph { graph } => partition_graph(graph, devices, &settings.matcher, &Provenance::direct(), &PlanOptions { allow_unverified: settings.allow_unverified, ..PlanOptions::default() }),
     }
 }
 
 /// Writes the output directory of `dyne partition` (see the module's description), all of it or nothing.
 pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned) -> Result<(), SplitError> {
+    write_output_with(dir, input, devices, part, &[])
+}
+
+/// [`write_output`] with more files (`(relative path, content)`: the fallback plans), in the same all-or-nothing
+/// step.
+pub fn write_output_with(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)]) -> Result<(), SplitError> {
     let staged = StagedDir::begin(dir)?;
+    for (name, text) in more {
+        staged.write(name, text.as_bytes())?;
+    }
     staged.write("plan.json", part.plan.to_json().as_bytes())?;
     if !matches!(input, Input::Graph { .. }) {
         for (name, text) in &part.artifacts {
@@ -631,8 +772,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts"];
-    let flags = ["--verify-single"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--input-shape", "--set"];
+    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended"];
     let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
     while i < rest.len() {
@@ -676,7 +817,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
         }
         "partition" => {
-            allowed(&["-o", "--devices", "--nodes", "--mode", "--ai-mode"])?;
+            allowed(&["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--train-guarantee", "--input-shape", "--set", "--allow-unverified", "--allow-suspended"])?;
             // the device map first: without one nothing is read or split
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             let (path, out) = (one("input")?, output()?);
@@ -686,6 +827,20 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if let Some(m) = option("--ai-mode") {
                 settings.ai_mode = m.to_string();
+            }
+            if let Some(t) = option("--task") {
+                settings.task = t.to_string();
+            }
+            settings.train_guarantee = option("--train-guarantee").map(str::to_string);
+            settings.allow_unverified = set.contains(&"--allow-unverified");
+            settings.allow_suspended = set.contains(&"--allow-suspended");
+            if let Some(shape) = option("--input-shape") {
+                let dims: Option<Vec<u64>> = shape.split(',').map(|d| d.parse::<u64>().ok().filter(|&d| d > 0)).collect();
+                settings.input_shape = Some(dims.ok_or_else(|| SplitError::bad_input("--input-shape", format!("whole numbers above 0 separated by commas, not {shape:?}")))?);
+            }
+            for (_, pair) in options.iter().filter(|(k, _)| *k == "--set") {
+                let (key, value) = pair.split_once('=').ok_or_else(|| SplitError::bad_input("--set", format!("KEY=VALUE, not {pair:?}")))?;
+                settings.set(key, value)?;
             }
             let input = Input::read(&path)?;
             let part = partition(&input, &devices, &settings)?;

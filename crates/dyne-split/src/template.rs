@@ -392,6 +392,23 @@ pub struct ProblemInstance {
     pub flow_negative: [bool; 3],
     /// The position of grid point (0, 0, 0), in metres.
     pub origin: [f64; 3],
+    /// What single grid points carry besides the equation: a sensor, a zone, a device to stay on.
+    pub marks: Vec<PointMark>,
+    /// A time scale for every coupling the template's stencils make, in place of the template's formula (for a
+    /// problem whose couplings act on another time scale than the equation's own).
+    pub timescale_s: Option<Timescale>,
+}
+
+/// A grid point's unit that uses a sensor, lies in a zone, or must stay on a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointMark {
+    /// Index of the field in the template.
+    pub field: usize,
+    /// The grid point (x fastest).
+    pub point: usize,
+    pub sensor: Option<String>,
+    pub zone: Option<String>,
+    pub pin: Option<String>,
 }
 
 impl ProblemInstance {
@@ -406,6 +423,8 @@ impl ProblemInstance {
             boundary: Boundary::Insulated,
             flow_negative: [false; 3],
             origin: [0.0; 3],
+            marks: Vec::new(),
+            timescale_s: None,
         }
     }
 
@@ -458,6 +477,36 @@ impl ProblemInstance {
                 o.push('"');
                 o.extend(s.iter().map(|&b| if b { '1' } else { '0' }));
                 o.push('"');
+            }
+        }
+        // (a problem without marks and without a time scale of its own keeps the text it had before these existed)
+        if !self.marks.is_empty() || self.timescale_s.is_some() {
+            o.push_str(",\n\"marks\":[");
+            let mut marks: Vec<String> = self
+                .marks
+                .iter()
+                .map(|m| {
+                    let mut t = format!("{{\"field\":{},\"point\":{}", m.field, m.point);
+                    for (key, v) in [("sensor", &m.sensor), ("zone", &m.zone), ("pin", &m.pin)] {
+                        let _ = write!(t, ",\"{key}\":");
+                        match v {
+                            Some(x) => json::write_str(&mut t, x),
+                            None => t.push_str("null"),
+                        }
+                    }
+                    t.push('}');
+                    t
+                })
+                .collect();
+            marks.sort();
+            o.push_str(&marks.join(","));
+            o.push_str("],\"timescale_s\":");
+            match self.timescale_s {
+                None => o.push_str("null"),
+                Some(Timescale::Inf) => o.push_str("\"inf\""),
+                Some(Timescale::Seconds(t)) => {
+                    let _ = write!(o, "\"{t}\"");
+                }
             }
         }
         o.push_str("}\n");
@@ -599,6 +648,14 @@ fn check_instance(t: &Template, inst: &ProblemInstance) -> Result<(), GraphError
         if c.values.as_ref().is_some_and(|v| v.len() != n) {
             return bad(format!("coefficients.{name}"), format!("a coefficient field needs one value per grid point ({n})"));
         }
+    }
+    for (i, m) in inst.marks.iter().enumerate() {
+        if m.field >= t.fields.len() || m.point >= n {
+            return bad(format!("marks[{i}]"), "the mark names a field or a grid point the problem does not have");
+        }
+    }
+    if inst.timescale_s == Some(Timescale::Seconds(Rational::ZERO)) {
+        return bad("timescale_s", "the time scale must be positive");
     }
     if !inst.origin.iter().all(|x| x.is_finite()) {
         return bad("origin", "the origin must be finite");
@@ -758,6 +815,7 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                         }
                     };
                     let time = match (&e.timescale, local_time) {
+                        _ if instance.timescale_s.is_some() => instance.timescale_s.expect("checked"),
                         (None, _) => Timescale::Inf,
                         (Some(t), true) => match local(t) {
                             Ok(v) => Timescale::Seconds(v),
@@ -818,7 +876,23 @@ fn finish(
                 }
             }
         }
-        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form });
+        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form, role: crate::coupling::FieldRole::Local });
+    }
+    for (i, m) in instance.marks.iter().enumerate() {
+        let Some(u) = unit_of[m.field][m.point] else {
+            return bad(format!("marks[{i}]"), "the grid point is inside a solid and has no unit");
+        };
+        // units were pushed field after field in increasing number
+        let unit = &mut units[u as usize];
+        if m.sensor.is_some() {
+            unit.sensor = m.sensor.clone();
+        }
+        if m.zone.is_some() {
+            unit.zone = m.zone.clone();
+        }
+        if m.pin.is_some() {
+            unit.pin = m.pin.clone();
+        }
     }
     let graph = CouplingGraph::new(fields, units, couplings)?;
     Ok(Instantiated {
@@ -880,6 +954,8 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         && old_instance.boundary == new_instance.boundary
         && old_instance.flow_negative == new_instance.flow_negative
         && old_instance.origin == new_instance.origin
+        && old_instance.marks == new_instance.marks
+        && old_instance.timescale_s == new_instance.timescale_s
         && old_instance.coefficients.len() == new_instance.coefficients.len()
         && old_instance.coefficients.iter().zip(&new_instance.coefficients).all(|((an, a), (bn, b))| an == bn && a.reference == b.reference)
         && old.template_sha256 == template.sha256_hex()
@@ -1655,6 +1731,40 @@ mod tests {
         let inst = box2d().with("alpha", r(1, 2));
         assert_eq!(check_stability(&bare, &inst, false).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
         assert!(!check_stability(&bare, &inst, true).unwrap().verified);
+    }
+
+    #[test]
+    fn marks_and_a_time_scale_of_the_problem() {
+        let plain = box2d().with("alpha", r(1, 2));
+        let mut inst = plain.clone();
+        inst.marks = vec![
+            PointMark { field: 0, point: 9, sensor: Some("temperature".into()), zone: Some("room-a".into()), pin: None },
+            PointMark { field: 0, point: 0, sensor: None, zone: None, pin: Some("mcu-0".into()) },
+        ];
+        inst.timescale_s = Some(Timescale::Seconds(r(3, 1)));
+        let out = instantiate(&heat(), &inst).unwrap();
+        assert_eq!(out.graph.sensors(), [(9, "temperature")]);
+        assert_eq!(out.graph.zones(), [(9, "room-a")]);
+        assert_eq!(out.graph.pins(), [(0, "mcu-0")]);
+        assert!(out.graph.couplings().iter().all(|c| c.timescale_s == Timescale::Seconds(r(3, 1)) && c.strength() == r(1, 5)));
+        // they are part of the problem, not of the equation
+        let base = instantiate(&heat(), &plain).unwrap();
+        assert_eq!(out.template_sha256, base.template_sha256);
+        assert_ne!(out.instance_sha256, base.instance_sha256);
+        assert_ne!(dcg::sha256_hex(&out.graph), dcg::sha256_hex(&base.graph));
+        // the order of the marks does not matter
+        let mut swapped = inst.clone();
+        swapped.marks.reverse();
+        assert_eq!(swapped.sha256_hex(), inst.sha256_hex());
+        // a mark on a point that has no unit
+        let mut walled = inst.clone();
+        let mut solid = vec![false; 48];
+        solid[9] = true;
+        walled.solid = Some(solid);
+        assert!(instantiate(&heat(), &walled).is_err());
+        let mut off = plain.clone();
+        off.marks = vec![PointMark { field: 0, point: 48, sensor: None, zone: None, pin: None }];
+        assert!(instantiate(&heat(), &off).is_err());
     }
 
     #[test]

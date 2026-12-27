@@ -1,0 +1,5 @@
+# The whole model on one device: a GPU with room for all of it (the model needs 24576 bytes).
+networks:
+  - {id: net, kind: wired, devices: [gpu0]}
+devices:
+  - {id: gpu0, class: gpu, memory_bytes: 131072}
