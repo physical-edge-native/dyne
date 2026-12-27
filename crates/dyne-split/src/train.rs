@@ -667,6 +667,14 @@ pub fn sgd_step_on_plan_with(
         return Err(SplitError::plan_invalid("REQ-AI-2", "parts", format!("the plan is for {} units and the network has {}", device.len(), net.units())));
     }
     let step = sgd_step_split_with(net, device, inputs, targets, rate, guarantee)?;
+    record_step(partitioned, &step)?;
+    Ok(step)
+}
+
+/// Writes what a split step sent into the plan's interfaces (`PartitionPlan::set_training`).
+fn record_step(partitioned: &mut crate::plan::Partitioned, step: &SplitStep) -> SplitResult<()> {
+    let device = &partitioned.matching.device;
+    let part = &partitioned.matching.part;
     // devices to parts: every unit of a device is in one part
     let mut part_of_device = vec![usize::MAX; step.devices];
     for (u, &d) in device.iter().enumerate() {
@@ -674,8 +682,33 @@ pub fn sgd_step_on_plan_with(
     }
     let traffic: Vec<(usize, usize, u64, u64)> =
         step.interfaces().iter().map(|i| (part_of_device[i.a], part_of_device[i.b], i.forward_bytes, i.backward_bytes)).collect();
-    partitioned.plan.set_training(&traffic)?;
-    Ok(step)
+    partitioned.plan.set_training(&traffic)
+}
+
+/// One training step with the optimizer of `state` on the split a plan describes: [`train_step_split`] with the
+/// plan's assignment of units to devices, after which the plan's interfaces carry what the step sent, as
+/// [`sgd_step_on_plan`] records it (the optimizer's update sends nothing). Call it once per step with the network
+/// and the state the step before returned; `partitioned` is the result of [`partition_for_training`] (or of
+/// [`crate::plan::partition_graph`] for [`training_graph`]) for the same network and the same optimizer, so that
+/// the devices' memory was counted with the optimizer's state.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_on_plan(
+    net: &Network,
+    partitioned: &mut crate::plan::Partitioned,
+    inputs: &[Vec<f64>],
+    targets: &[Vec<f64>],
+    rate: f64,
+    hyper: &Hyper,
+    state: &OptimizerState,
+    guarantee: TrainGuarantee,
+) -> SplitResult<(SplitStep, OptimizerState)> {
+    let device = partitioned.matching.device.clone();
+    if device.len() != net.units() || partitioned.matching.part.len() != net.units() {
+        return Err(SplitError::plan_invalid("REQ-AI-2", "parts", format!("the plan is for {} units and the network has {}", device.len(), net.units())));
+    }
+    let (step, next) = train_step_split(net, &device, inputs, targets, rate, hyper, state, guarantee)?;
+    record_step(partitioned, &step)?;
+    Ok((step, next))
 }
 
 /// The constants of [`Optimizer::Momentum`] and [`Optimizer::Adam`].
