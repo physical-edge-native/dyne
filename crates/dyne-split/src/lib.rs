@@ -64,6 +64,8 @@ pub mod flow_run;
 pub mod global;
 #[cfg(feature = "std")]
 pub mod heal;
+#[cfg(feature = "std")]
+pub mod heal_run;
 pub mod instructions;
 pub mod json;
 #[cfg(feature = "std")]
@@ -80,6 +82,8 @@ pub mod placement;
 pub mod problem_file;
 pub mod rational;
 pub mod realtime_run;
+#[cfg(feature = "std")]
+pub mod record;
 pub mod resource;
 pub mod sha256;
 pub mod solver_choice;
