@@ -39,3 +39,7 @@ required-features = ["std"]
 [[bin]]
 name = "dyne-split-run"
 required-features = ["std"]
+
+[[bin]]
+name = "dyne-onnx-ops"
+required-features = ["std"]

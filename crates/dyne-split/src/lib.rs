@@ -42,8 +42,11 @@ pub mod board;
 pub mod boards_sim;
 pub mod build;
 pub mod central;
+pub mod device_graph;
+pub mod device_map;
 pub mod coupling;
 pub mod dcg;
+pub mod error;
 pub mod exec;
 pub mod instructions;
 pub mod json;
@@ -51,6 +54,7 @@ pub mod measures;
 pub mod partition;
 pub mod placement;
 pub mod rational;
+pub mod resource;
 pub mod sha256;
 pub mod solver_choice;
 pub mod structure;
@@ -61,6 +65,8 @@ pub mod threads;
 pub mod mlp_model;
 #[cfg(feature = "std")]
 pub mod netrun;
+#[cfg(feature = "std")]
+pub mod onnx_ops;
 #[cfg(feature = "std")]
 pub mod pipeline;
 

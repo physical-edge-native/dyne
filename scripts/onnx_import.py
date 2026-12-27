@@ -20,6 +20,14 @@ ONNX (NNの計算グラフと重みの共通交換形式) は PyTorch 等から�
     最後以外の次元が 1 か -1 のもの) は、[1, n] の行に対しては何もしないので取り除く
 それ以外の演算を含むモデルは、未対応の演算の一覧を示して拒否する。
 
+未対応の演算の検査 (issue #561): コマンドとして実行したときは、変換の前に Rust の道具 dyne-onnx-ops
+(crates/dyne-split の onnx_ops。対応している演算の一覧の正本) がモデルのノードの一覧を調べる。未対応の演算が
+あれば、標準エラー出力に JSON {"code":"E_UNSUPPORTED_OP","message":…,"details":{"ops":[…]}} を1行書き
+(未対応の演算すべての名前・個数・最初のノード名)、終了コード 1 で終わる。出力ファイルは作らない。
+dyne-onnx-ops がなければ cargo でビルドする (--ops-bin か環境変数 DYNE_ONNX_OPS で場所を指定できる)。
+この道具の JSON はそのまま通すだけで、Python の側では判断しない。出力ファイルは一時ファイルに書いてから
+名前を替えるので、途中で失敗しても書きかけのファイルは残らない。
+
 畳み込みの演算順: 正規化の演算を出力側から順にたどり、Mul / Div は重みの列に掛ける (割る)、
 Sub / Add は「その時点の重み × 定数」をバイアスから引く (足す)。バイアスの和は math.fsum (正しく丸めた和)
 で取るので、BLAS や OS によらず同じビット列になる。浮動小数点の演算の順が元のグラフと変わるので、
@@ -38,7 +46,9 @@ Sub / Add は「その時点の重み × 定数」をバイアスから引く (�
 
 import argparse
 import math
+import os
 import struct
+import subprocess
 import sys
 from collections import Counter
 
@@ -392,21 +402,56 @@ def summary(n_in, layers, n_params, f32w, nbytes):
     return "\n".join(lines)
 
 
+def rust_op_check(onnx_path, ops_bin=None):
+    """Rust の道具 dyne-onnx-ops でモデルの演算を調べる。返り値: subprocess.CompletedProcess
+    (returncode が 0 以外なら、stderr に構造化されたエラーの JSON が1行ある)。
+    道具がなければ cargo でビルドする。判断は Rust の側にだけある (この関数は呼ぶだけ)"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    exe = "dyne-onnx-ops" + (".exe" if os.name == "nt" else "")
+    path = ops_bin or os.environ.get("DYNE_ONNX_OPS") or os.path.join(root, "target", "release", exe)
+    if not os.path.exists(path):
+        subprocess.run(["cargo", "build", "--release", "-q", "-p", "dyne-split", "--bin", "dyne-onnx-ops"],
+                       check=True, cwd=root)
+    return subprocess.run([path, onnx_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def write_atomic(path, data):
+    """一時ファイルに書いてから名前を替える (失敗したら一時ファイルを消す。書きかけのファイルを残さない)"""
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def main():
     ap = argparse.ArgumentParser(description="ONNX → .dynm (mlp-actor 用の計算グラフ+重み)")
     ap.add_argument("onnx")
     ap.add_argument("-o", "--out", help="出力先 (省略時は拡張子を .dynm に替えた名前)")
     ap.add_argument("--dtype", choices=["auto", "f64", "f32"], default="auto",
                     help="重みの型。auto は元のモデルが float32 なら f32、それ以外は f64")
+    ap.add_argument("--ops-bin", help="dyne-onnx-ops の場所 (省略時は target/release。なければ cargo でビルドする)")
     a = ap.parse_args()
     out = a.out or (a.onnx.rsplit(".", 1)[0] + ".dynm")
+    try:
+        r = rust_op_check(a.onnx, a.ops_bin)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"エラー: 演算の検査の道具 dyne-onnx-ops を実行できません: {e}", file=sys.stderr)
+        sys.exit(2)
+    if r.returncode != 0:
+        sys.stderr.buffer.write(r.stderr)
+        sys.stderr.flush()
+        sys.exit(r.returncode)
     try:
         data, n_in, layers, n_params, f32w = convert(a.onnx, a.dtype)
     except ImportError_ as e:
         print(f"エラー: {e}", file=sys.stderr)
         sys.exit(2)
-    with open(out, "wb") as f:
-        f.write(data)
+    write_atomic(out, data)
     print(summary(n_in, layers, n_params, f32w, len(data)))
     for m in check_limits(n_in, layers, n_params):
         print("警告: " + m)

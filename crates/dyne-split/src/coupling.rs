@@ -683,3 +683,10 @@ mod tests {
         assert_eq!(g.coupling(2, 1).unwrap().strength(), r(1, 2));
     }
 }
+
+impl From<GraphError> for crate::error::SplitError {
+    /// The structured error of the error contract: `E_BAD_INPUT` with the place and the reason.
+    fn from(e: GraphError) -> Self {
+        crate::error::SplitError::bad_input(e.place, e.reason)
+    }
+}
