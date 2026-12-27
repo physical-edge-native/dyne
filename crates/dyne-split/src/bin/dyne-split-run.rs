@@ -17,6 +17,11 @@
 //! device and neighbours). It also prints whether its output equals mlp-core's unsplit inference bit for bit. The
 //! exit status is 1 if any split is not bit-exact.
 //!
+//! **`--mode exact`** (the default) is the only mode: all devices advance in step. `--mode realtime` stops with the
+//! structured error `E_MODE_UNSUPPORTED`. Every failure of this tool, a wrong command line included, is one line of
+//! JSON `{"code":…,"message":…,"details":{…}}` on the standard error output with exit status 1, and leaves no
+//! output directory.
+//!
 //! **The devices** come from a device map (issue #561). `--devices device.yaml` reads one: its devices' speeds and
 //! memories and its networks' bandwidths, latencies and energies feed the cost model (the map does not state an
 //! energy per operation, so compute energy counts as 0). `--devices N` is a shorthand that generates the device
@@ -32,17 +37,17 @@
 //! `all` runs those four. With the shorthand `--devices N` the default is still `all`, because the regression check
 //! compares that output byte for byte (`crates/dyne-split/examples/dyne_split_run.txt`).
 //!
-//! **`--problem FILE.toml`** takes a built-in solver's problem (`dyne_split::problem_file`: kind, grid, spacing,
-//! time step, steps, coefficients, boundary). Its coupling graph is built from the solver's template and the file's
-//! values, matched against the device map and planned (`dyne_split::plan::partition_instance`). For `heat` and
-//! `wave` with uniform coefficients and no solid cells the split is then run for the file's steps, one thread per
-//! device, and compared bit for bit with a run on one device; the exit status is 1 if they differ, and then nothing
-//! is written. The arithmetic is the explicit step of the template, in 1 to 3 dimensions: for heat
-//! `u + r Σ (neighbour − u)` with `r = alpha dt / dx²`; for the wave equation the leapfrog step with
-//! `(c dt / dx)²`. Outside the grid a neighbour is the point itself (`insulated`), 0 (`fixed`) or the far side
-//! (`periodic`). The problem file gives no initial values, so the run starts from 1 in the central third of the
-//! grid and 0 elsewhere (at rest, for the wave equation). `vibration`, `lbm`, coefficients per place and solid
-//! cells have no arithmetic in this tool: they stop with `E_MODE_UNSUPPORTED` unless `--plan-only yes` is given,
+//! **`--problem FILE.toml`** takes an equation's problem (`dyne_split::problem_file`: kind, grid, spacing, time
+//! step, steps, coefficients, boundary, initial pattern). Its coupling graph is built from the equation's template
+//! and the file's values, matched against the device map and planned (`dyne_split::plan::partition_instance`).
+//! Then, for the kinds `dyne_split::solvers::GridSolver` has arithmetic for (heat, wave, vibration, anisotropic
+//! diffusion, upwind advection, the fourth-order equation, the one-way pair; uniform coefficients, no solid cells),
+//! the split is run for the file's steps, one thread per device, and compared bit for bit with a run on one
+//! device. A `poisson` problem (boundary `fixed`) is solved by iteration (`dyne_split::global`): the iteration over
+//! the parts without the global component's correction must equal the one-device iteration bit for bit, and with
+//! the correction it must reach the plan's residual tolerance; the largest difference between the two solutions
+//! is printed. The exit status is 1 if a check fails, and then nothing is written. What has no arithmetic here
+//! (`lbm`, coefficients per place, solid cells) stops with `E_MODE_UNSUPPORTED` unless `--plan-only yes` is given,
 //! which writes the plan without running.
 //!
 //! **`--from-graph FILE.dcg`** takes a coupling graph from a file (`dyne_split::dcg`) in place of a network. A device
@@ -62,9 +67,8 @@ use dyne_split::board::{most_neighbours, MAX_LINKS};
 use dyne_split::build::{mlp, mlp_rows};
 use dyne_split::coupling::CouplingGraph;
 use dyne_split::device_map::DeviceMapInput;
-use dyne_split::exec::VertexModel;
 use dyne_split::plan::{partition_graph, partition_instance, Partitioned, Provenance};
-use dyne_split::problem_file::ProblemFile;
+use dyne_split::solvers::GridSolver;
 use dyne_split::rational::Rational;
 use dyne_split::template::Boundary;
 use dyne_split::error::{SplitError, StagedDir};
@@ -78,10 +82,10 @@ use dyne_split::sha256::sha256_hex;
 use dyne_split::{Device, Devices, Link, Split};
 use mlp_core::{new_mlp, LOAD_CAP, LOAD_OK};
 
+/// A wrong command line: the structured error `E_BAD_INPUT` (one line of JSON on the standard error output, exit
+/// status 1), with the usage in the reason.
 fn die(msg: &str) -> ! {
-    eprintln!("dyne-split-run: {msg}");
-    eprintln!("usage: dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes]");
-    std::process::exit(2);
+    SplitError::bad_input("command line", format!("{msg} (usage: dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact])")).exit()
 }
 
 /// Writes a plan and its parts' descriptions into the staged output directory, if there is one.
@@ -105,107 +109,17 @@ fn matched_plan(cg: &CouplingGraph, map: &DeviceMapInput, solver: &str, notes: V
     Ok(part)
 }
 
-/// The explicit step of a built-in solver on a grid of 1 to 3 dimensions, for `--problem`: heat conduction or the
-/// wave equation with a uniform coefficient. See the module's description for the arithmetic and the initial values.
-struct GridModel {
-    dims: [usize; 3],
-    ndim: usize,
-    wave: bool,
-    /// `alpha dt / dx²` (heat) or `(c dt / dx)²` (wave).
-    k: f64,
-    boundary: Boundary,
-}
-
-impl GridModel {
-    /// `E_MODE_UNSUPPORTED` for what this tool has no arithmetic for.
-    fn new(pf: &ProblemFile) -> Result<GridModel, SplitError> {
-        let no = |why: &str| SplitError::mode_unsupported("exact", format!("dyne-split-run cannot run this problem ({why}); --plan-only yes writes the plan without running"));
-        let inst = &pf.instance;
-        let wave = match pf.kind.as_str() {
-            "heat" => false,
-            "wave" => true,
-            other => return Err(no(&format!("it has no arithmetic for the solver \"{other}\""))),
-        };
-        if inst.solid.is_some() {
-            return Err(no("solid cells are not supported in its arithmetic"));
-        }
-        let name = if wave { "c" } else { "alpha" };
-        let c = inst.coefficients.get(name).ok_or_else(|| SplitError::bad_input(format!("coefficients.{name}"), "this coefficient is required"))?;
-        if c.values.is_some() {
-            return Err(no("a coefficient given per place is not supported in its arithmetic"));
-        }
-        let too_large = || SplitError::bad_input("problem", "the step's coefficient does not fit an exact 128-bit fraction");
-        // heat: alpha dt / dx²; wave: (c dt / dx)², exactly, then the nearest f64
-        let per_dx = c.reference.checked_mul(inst.dt).and_then(|x| x.checked_div(inst.spacing)).ok_or_else(too_large)?;
-        let k = if wave { per_dx.checked_mul(per_dx) } else { per_dx.checked_div(inst.spacing) }.ok_or_else(too_large)?;
-        let g = |i: usize| inst.grid.get(i).copied().unwrap_or(1) as usize;
-        Ok(GridModel { dims: [g(0), g(1), g(2)], ndim: inst.grid.len(), wave, k: k.to_f64(), boundary: inst.boundary })
-    }
-
-    fn coords(&self, v: usize) -> [usize; 3] {
-        [v % self.dims[0], v / self.dims[0] % self.dims[1], v / (self.dims[0] * self.dims[1])]
-    }
-}
-
-impl VertexModel for GridModel {
-    type State = (f64, f64);
-    fn init(&self, v: usize) -> (f64, f64) {
-        let c = self.coords(v);
-        let inside = (0..self.ndim).all(|a| {
-            let (lo, hi) = (self.dims[a] / 3, (2 * self.dims[a] / 3).max(self.dims[a] / 3 + 1));
-            c[a] >= lo && c[a] < hi
-        });
-        (if inside { 1.0 } else { 0.0 }, 0.0)
-    }
-    fn value(&self, _v: usize, s: &(f64, f64)) -> f64 {
-        s.0
-    }
-    fn update(&self, v: usize, step: u64, own: &(f64, f64), input: &dyn Fn(usize) -> f64) -> (f64, f64) {
-        let u = own.0;
-        if self.k == 0.0 {
-            return (u, u);
-        }
-        let c = self.coords(v);
-        let stride = [1, self.dims[0], self.dims[0] * self.dims[1]];
-        // the sum over the faces in a fixed order: axis by axis, the lower neighbour first
-        let mut sum = 0.0;
-        for a in 0..self.ndim {
-            let n = self.dims[a];
-            for up in [false, true] {
-                let outside = if up { c[a] + 1 == n } else { c[a] == 0 };
-                let neighbour = if !outside {
-                    input(if up { v + stride[a] } else { v - stride[a] })
-                } else {
-                    match self.boundary {
-                        Boundary::Insulated => u,
-                        Boundary::Fixed => 0.0,
-                        // the far side; on an axis of one point that is the point itself
-                        Boundary::Periodic if n == 1 => u,
-                        Boundary::Periodic => input(if up { v - (n - 1) * stride[a] } else { v + (n - 1) * stride[a] }),
-                    }
-                };
-                sum += neighbour - u;
-            }
-        }
-        let new = if !self.wave {
-            u + self.k * sum
-        } else if step == 0 {
-            u + (0.5 * self.k) * sum
-        } else {
-            2.0 * u - own.1 + self.k * sum
-        };
-        (new, u)
-    }
-}
-
 /// `--problem`: the problem file matched against the device map, planned, run and checked against one device.
 fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_only: bool) -> Result<bool, SplitError> {
     let pf = dyne_split::problem_file::read_file(std::path::Path::new(file)).map_err(SplitError::from)?;
-    let template = dyne_split::entries::builtin_template(&pf.kind)
-        .ok_or_else(|| SplitError::bad_input("problem.kind", format!("\"{}\" is not a built-in solver", pf.kind)))?;
-    let model = if plan_only { None } else { Some(GridModel::new(&pf)?) };
+    let poisson = pf.kind == "poisson";
+    // what cannot be run is refused before anything is planned or written
+    let model = if plan_only || poisson { None } else { Some(GridSolver::new(&pf)?) };
+    if poisson && !plan_only && pf.instance.boundary != Boundary::Fixed {
+        return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0); --plan-only yes writes the plan without solving"));
+    }
     let options = PlanOptions { solver: "classical".to_string(), ..PlanOptions::default() };
-    let part = partition_instance(&template, &pf.instance, map, &Settings::default(), &options)?;
+    let part = partition_instance(&pf.template(), &pf.instance, map, &Settings::default(), &options)?;
     let resource = map.resource()?;
     let graph = resource.graph();
     let grid: Vec<String> = pf.instance.grid.iter().map(|g| g.to_string()).collect();
@@ -222,29 +136,57 @@ fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_onl
         println!("  part {i} on {}: {units} units", graph.devices[info.device].id);
     }
     println!("  {} interfaces; global component: {}", part.matching.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
-    let mut exact = true;
-    match &model {
-        None => println!("  not run (--plan-only)"),
-        Some(model) => {
-            let made = pf.graph().map_err(SplitError::from)?;
-            let problem = made.graph.to_problem();
-            // the matcher has checked the device map's limits; the older cost model's checks are not applied again
-            let mut o = Options::new(Choice::Given(Split { device: part.matching.device.clone() }));
-            o.allow_violations = true;
-            let out = split_and_run(&problem, &graph.to_devices(), model, pf.steps, &o)
-                .map_err(|e| SplitError::mode_unsupported("exact", format!("the split could not be run: {e:?}")))?;
-            exact = out.bit_exact;
-            let bytes: Vec<u8> = out.split_run.values.iter().flat_map(|x| x.to_le_bytes()).collect();
-            println!("  initial values: 1 in the central third of the grid, 0 elsewhere (the problem file gives none)");
+    let digest = |values: &[f64]| sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    let mut ok = true;
+    if plan_only {
+        println!("  not run (--plan-only)");
+    } else if poisson {
+        // Solved by iteration (dyne_split::global). The iteration over the parts without the global component's
+        // correction is the one-device Jacobi iteration and must equal it bit for bit; with the correction it is
+        // another iteration, which must reach the plan's residual tolerance.
+        let rhs = dyne_split::solvers::poisson_rhs(&pf);
+        let tolerance = options.tolerance.to_f64();
+        let (reference, sweeps, reference_ok) = dyne_split::global::solve_single(&part.demand, &rhs, tolerance, 100_000);
+        let plain = dyne_split::global::solve_plan(&part.demand, &part.plan, &rhs, false)?;
+        let exact = reference_ok && plain.values.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits());
+        println!("  right-hand side: the pattern \"{}\" (the problem file's [initial])", pf.initial.name());
+        println!(
+            "  iteration over the parts without the global component: {} sweeps ({} on one device); sha256 of the values {}; equal to one device bit for bit: {}",
+            plain.iterations,
+            sweeps,
+            digest(&plain.values),
+            if exact { "yes" } else { "NO" }
+        );
+        ok = exact;
+        if part.plan.global.is_some() {
+            let run = dyne_split::global::solve_plan(&part.demand, &part.plan, &rhs, true)?;
+            let worst = run.values.iter().zip(&reference).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            let scale = reference.iter().fold(0.0f64, |m, x| m.max(x.abs()));
             println!(
-                "  run for {} steps, one thread per device; sha256 of the final values {}; equal to one device bit for bit: {}",
-                pf.steps,
-                sha256_hex(&bytes),
-                if exact { "yes" } else { "NO" }
+                "  with the global component: {} sweeps, residual within the plan's tolerance ({tolerance:e} of the largest right-hand side): {}; largest difference from one device {worst:e} (values up to {scale:e}); sha256 of the values {}",
+                run.iterations,
+                if run.converged { "yes" } else { "NO" },
+                digest(&run.values)
             );
+            ok &= run.converged;
         }
+    } else if let Some(model) = &model {
+        let problem = pf.graph().map_err(SplitError::from)?.graph.to_problem();
+        // the matcher has checked the device map's limits; the older cost model's checks are not applied again
+        let mut o = Options::new(Choice::Given(Split { device: part.matching.device.clone() }));
+        o.allow_violations = true;
+        let out = split_and_run(&problem, &graph.to_devices(), model, pf.steps, &o)
+            .map_err(|e| SplitError::mode_unsupported("exact", format!("the split could not be run: {e:?}")))?;
+        ok = out.bit_exact;
+        println!("  initial values: the pattern \"{}\" (the problem file's [initial], or its default)", pf.initial.name());
+        println!(
+            "  run for {} steps, one thread per device; sha256 of the final values {}; equal to one device bit for bit: {}",
+            pf.steps,
+            digest(&out.split_run.values),
+            if ok { "yes" } else { "NO" }
+        );
     }
-    if exact {
+    if ok {
         if let Some(dir) = out_dir {
             let staged = StagedDir::begin(dir)?;
             map.record(&staged, &resource)?;
@@ -252,7 +194,7 @@ fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_onl
             staged.commit()?;
         }
     }
-    Ok(exact)
+    Ok(ok)
 }
 
 fn main() {
@@ -260,9 +202,10 @@ fn main() {
     let (mut dynm, mut devices, mut split, mut kib, mut seed) = (None, None::<String>, None::<String>, 16u64, 1u64);
     let (mut out_dir, mut from_graph) = (None::<String>, None::<String>);
     let (mut problem, mut plan_only) = (None::<String>, false);
+    let mut mode = "exact".to_string();
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
-            println!("dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes]");
+            println!("dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact]");
             return;
         }
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
@@ -272,6 +215,7 @@ fn main() {
             "--out" => out_dir = Some(v),
             "--from-graph" => from_graph = Some(v),
             "--problem" => problem = Some(v),
+            "--mode" => mode = v,
             "--plan-only" => plan_only = v == "yes" || die("--plan-only yes"),
             "--split" => split = Some(v),
             "--device-kib" => kib = v.parse().unwrap_or_else(|_| die("--device-kib: a whole number")),
@@ -281,6 +225,13 @@ fn main() {
     }
     if [dynm.is_some(), from_graph.is_some(), problem.is_some()].iter().filter(|x| **x).count() > 1 {
         die("--dynm, --problem and --from-graph: give one of the three");
+    }
+    // The mode (issue #561): `exact`, in which all devices advance in step and the result equals one device bit for
+    // bit, is what this tool does. `realtime` is not implemented and stops, as any other word does.
+    match mode.as_str() {
+        "exact" => {}
+        "realtime" => SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every device advances in step, and the result equals one device bit for bit").exit(),
+        other => die(&format!("--mode: exact or realtime (not {other})")),
     }
     // the device map: a file, or the one a bare number stands for; without either nothing is split
     let map = DeviceMapInput::from_arg(devices.as_deref()).unwrap_or_else(|e| e.exit());
@@ -293,7 +244,7 @@ fn main() {
         }
         match run_problem(&file, &map, out_dir.as_deref(), plan_only) {
             Ok(true) => return,
-            Ok(false) => std::process::exit(1),
+            Ok(false) => SplitError::mode_unsupported("exact", "the split run does not equal one device; see the lines marked NO on the standard output").exit(),
             Err(e) => e.exit(),
         }
     }
@@ -430,7 +381,7 @@ fn main() {
         }
         let mut o = Options::new(choice);
         o.allow_violations = true;
-        let out = split_and_run(&p, &d, &net, steps, &o).unwrap_or_else(|e| die(&format!("{label}: {e:?}")));
+        let out = split_and_run(&p, &d, &net, steps, &o).unwrap_or_else(|e| SplitError::mode_unsupported("exact", format!("{label}: the split could not be run: {e:?}")).exit());
         let exact = out.bit_exact && net.output(&out.split_run.values).iter().map(|y| y.to_bits()).eq(reference.iter().map(|y| y.to_bits()));
         all_exact &= exact;
         let mut broken: Vec<String> = out.violations.iter().map(|v| format!("{v:?}")).collect();
@@ -449,7 +400,7 @@ fn main() {
         );
     }
     if !all_exact {
-        std::process::exit(1);
+        SplitError::mode_unsupported("exact", "the split run does not equal one device; see the lines marked NO on the standard output").exit();
     }
     if let Some(staged) = staged {
         staged.commit().unwrap_or_else(|e| e.exit());

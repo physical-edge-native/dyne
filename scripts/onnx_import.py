@@ -27,6 +27,8 @@ ONNX (NNの計算グラフと重みの共通交換形式) は PyTorch 等から�
 dyne-onnx-ops がなければ cargo でビルドする (--ops-bin か環境変数 DYNE_ONNX_OPS で場所を指定できる)。
 この道具の JSON はそのまま通すだけで、Python の側では判断しない。出力ファイルは一時ファイルに書いてから
 名前を替えるので、途中で失敗しても書きかけのファイルは残らない。
+対応している演算でも変換できない形 (網の途中の Clip など) は、同じ形の JSON で code が E_BAD_INPUT
+(details は location と reason)、終了コード 1 で終わる。
 
 畳み込みの演算順: 正規化の演算を出力側から順にたどり、Mul / Div は重みの列に掛ける (割る)、
 Sub / Add は「その時点の重み × 定数」をバイアスから引く (足す)。バイアスの和は math.fsum (正しく丸めた和)
@@ -45,6 +47,7 @@ Sub / Add は「その時点の重み × 定数」をバイアスから引く (�
 """
 
 import argparse
+import json
 import math
 import os
 import struct
@@ -449,8 +452,12 @@ def main():
     try:
         data, n_in, layers, n_params, f32w = convert(a.onnx, a.dtype)
     except ImportError_ as e:
-        print(f"エラー: {e}", file=sys.stderr)
-        sys.exit(2)
+        # 変換できない形 (対応している演算の、対応していない使い方など)。ほかの失敗と同じ形の JSON を1行書く
+        err = {"code": "E_BAD_INPUT", "message": f"bad input at {a.onnx}: {e}",
+               "details": {"location": a.onnx, "reason": str(e)}}
+        sys.stderr.buffer.write((json.dumps(err, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        sys.stderr.flush()
+        sys.exit(1)
     write_atomic(out, data)
     print(summary(n_in, layers, n_params, f32w, len(data)))
     for m in check_limits(n_in, layers, n_params):
