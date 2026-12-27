@@ -59,20 +59,20 @@ fn bad(location: &str, reason: impl Into<String>) -> SplitError {
 
 // ---- the wire format, over bytes in memory ----
 
-enum Val<'a> {
+pub(crate) enum Val<'a> {
     Varint(u64),
     Fixed64(u64),
     Bytes(&'a [u8]),
     Fixed32(u32),
 }
 
-struct Pb<'a> {
+pub(crate) struct Pb<'a> {
     b: &'a [u8],
     i: usize,
 }
 
 impl<'a> Pb<'a> {
-    fn new(b: &'a [u8]) -> Self {
+    pub(crate) fn new(b: &'a [u8]) -> Self {
         Pb { b, i: 0 }
     }
 
@@ -101,7 +101,7 @@ impl<'a> Pb<'a> {
         Ok(s)
     }
 
-    fn next(&mut self) -> SplitResult<Option<(u64, Val<'a>)>> {
+    pub(crate) fn next(&mut self) -> SplitResult<Option<(u64, Val<'a>)>> {
         if self.i >= self.b.len() {
             return Ok(None);
         }
@@ -124,7 +124,7 @@ impl<'a> Pb<'a> {
     }
 }
 
-fn text(b: &[u8]) -> String {
+pub(crate) fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
@@ -263,7 +263,7 @@ impl Tensor {
     }
 }
 
-fn onnx_type_name(t: u64) -> String {
+pub(crate) fn onnx_type_name(t: u64) -> String {
     const NAMES: [&str; 17] = [
         "UNDEFINED", "FLOAT", "UINT8", "INT8", "UINT16", "INT16", "INT32", "INT64", "STRING", "BOOL", "FLOAT16",
         "DOUBLE", "UINT32", "UINT64", "COMPLEX64", "COMPLEX128", "BFLOAT16",
@@ -272,7 +272,7 @@ fn onnx_type_name(t: u64) -> String {
 }
 
 #[derive(Clone, Debug)]
-enum Attr {
+pub(crate) enum Attr {
     Float(f64),
     Int(i64),
     Tensor(Tensor),
@@ -282,30 +282,30 @@ enum Attr {
 }
 
 #[derive(Clone, Debug)]
-struct Node {
-    name: String,
-    op: String,
-    inputs: Vec<String>,
-    outputs: Vec<String>,
-    attrs: BTreeMap<String, Attr>,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) op: String,
+    pub(crate) inputs: Vec<String>,
+    pub(crate) outputs: Vec<String>,
+    pub(crate) attrs: BTreeMap<String, Attr>,
 }
 
 impl Node {
-    fn at(&self) -> String {
+    pub(crate) fn at(&self) -> String {
         if self.name.is_empty() {
             format!("node {} (no name)", self.op)
         } else {
             format!("node {} ({})", self.name, self.op)
         }
     }
-    fn int(&self, name: &str, default: i64) -> SplitResult<i64> {
+    pub(crate) fn int(&self, name: &str, default: i64) -> SplitResult<i64> {
         match self.attrs.get(name) {
             None => Ok(default),
             Some(Attr::Int(v)) => Ok(*v),
             Some(_) => Err(bad(&self.at(), format!("attribute {name} is not a whole number"))),
         }
     }
-    fn float(&self, name: &str, default: f64) -> SplitResult<f64> {
+    pub(crate) fn float(&self, name: &str, default: f64) -> SplitResult<f64> {
         match self.attrs.get(name) {
             None => Ok(default),
             Some(Attr::Float(v)) => Ok(*v),
@@ -386,8 +386,8 @@ fn value_name(bytes: &[u8]) -> SplitResult<String> {
 /// An ONNX model made of supported operators, ready to run.
 #[derive(Clone, Debug)]
 pub struct Model {
-    nodes: Vec<Node>,
-    constants: BTreeMap<String, Tensor>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) constants: BTreeMap<String, Tensor>,
     /// The names of the model's inputs, in the order of the file, without those that have a constant value.
     pub inputs: Vec<String>,
     /// The names of the model's outputs, in the order of the file.
@@ -395,9 +395,11 @@ pub struct Model {
 }
 
 impl Model {
-    /// Reads a model. `E_UNSUPPORTED_OP` lists every operator outside [`onnx_ops::SUPPORTED_OPS`].
+    /// Reads a model. `E_UNSUPPORTED_OP` lists every operator outside [`onnx_ops::SUPPORTED_OPS`]; an opset
+    /// version, a data type or a dynamic shape that is not supported stops with its own code
+    /// ([`onnx_ops::Coverage::require_model_supported`]).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Model> {
-        onnx_ops::scan_bytes(bytes)?.require_supported()?;
+        onnx_ops::scan_bytes(bytes)?.require_model_supported()?;
         let mut p = Pb::new(bytes);
         let mut graph: Option<&[u8]> = None;
         while let Some((field, val)) = p.next()? {
@@ -816,13 +818,24 @@ mod tests {
         for t in initializers {
             g.extend(bytes_field(5, t));
         }
+        // a value of 32-bit floating point with one fixed dimension (the evaluator takes shapes from the tensors)
+        let value = |name: &str| {
+            let dim = bytes_field(1, &int_field(1, 1));
+            let mut tensor = int_field(1, 1);
+            tensor.extend(bytes_field(2, &dim));
+            let mut v = bytes_field(1, name.as_bytes());
+            v.extend(bytes_field(2, &bytes_field(1, &tensor)));
+            v
+        };
         for i in inputs {
-            g.extend(bytes_field(11, &bytes_field(1, i.as_bytes())));
+            g.extend(bytes_field(11, &value(i)));
         }
         for o in outputs {
-            g.extend(bytes_field(12, &bytes_field(1, o.as_bytes())));
+            g.extend(bytes_field(12, &value(o)));
         }
-        bytes_field(7, &g)
+        let mut m = bytes_field(7, &g);
+        m.extend(bytes_field(8, &int_field(2, 17))); // opset 17 of the default domain
+        m
     }
     fn f32s(dims: &[usize], values: &[f32]) -> Tensor {
         Tensor::new(Dtype::F32, dims.to_vec(), values.iter().map(|&v| f64::from(v)).collect()).unwrap()
