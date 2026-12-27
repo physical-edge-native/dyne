@@ -30,8 +30,8 @@
 //! what was sent. [`BuiltinRun::flux`] records each shared flux as the owner computed it and as the other side
 //! applied it.
 //!
-//! The run on one device computes every face the same way and adds in the same order, so a split run gives its
-//! bits.
+//! The run on one device ([`run_builtin_single`]) is a plain loop over the grid that computes every face the same
+//! way and adds in the same order, without any exchange code; a split run gives its bits.
 //!
 //! # The lattice Boltzmann method
 //!
@@ -160,7 +160,8 @@ fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, SplitError> {
 }
 
 /// Runs the built-in solver `kind` for `instance` from `initial` (one value per unit, in unit order) for `steps`
-/// steps: on one device when `table` is `None`, else split as `table` says. See the module's description.
+/// steps, split as `table` says (`None`: one part and no exchange, through the same code; the independent
+/// reference is [`run_builtin_single`]). See the module's description.
 ///
 /// Errors: `E_BAD_INPUT` for a wrong number of initial values or a missing coefficient; `E_MODE_UNSUPPORTED` for
 /// another solver, a coefficient per place, `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
@@ -201,6 +202,103 @@ pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], tabl
     } else {
         run_flux(kind, instance, &grid, initial, table, steps)
     }
+}
+
+/// The run on one device as a plain loop over the grid: the reference a split run is compared with. It does not
+/// pass through a partitioner, an exchange table or any exchange code; it computes every face's flux
+/// `k * (u_hi - u_lo)` and adds them per unit in the order the module's description gives (for `lbm`: collide
+/// every unit, then stream). Returns the state after every step, as [`BuiltinRun::states`].
+pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64], steps: u64) -> Result<Vec<Vec<f64>>, SplitError> {
+    if !["heat", "wave", "vibration", "lbm"].contains(&kind) {
+        return Err(unsupported(&format!("the solver \"{kind}\"")));
+    }
+    let made = crate::entries::builtin(kind, instance)?;
+    let n = made.graph.len();
+    if initial.len() != n {
+        return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
+    }
+    let g = |a: usize| instance.grid.get(a).copied().unwrap_or(1) as usize;
+    let mut point_of = vec![0usize; n];
+    for (p, u) in made.unit_of[0].iter().enumerate() {
+        if let Some(u) = u {
+            point_of[*u as usize] = p;
+        }
+    }
+    let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
+    let mut states = Vec::with_capacity(steps as usize);
+    if kind == "lbm" {
+        if instance.grid.len() != 3 {
+            return Err(unsupported("the lattice Boltzmann arithmetic is the 3D one (nineteen directions)"));
+        }
+        if instance.boundary == Boundary::Fixed {
+            return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
+        }
+        let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("coefficients.tau", "this coefficient is required"))?;
+        if tau.values.is_some() {
+            return Err(unsupported("a coefficient given per place"));
+        }
+        let omega = 1.0 / tau.reference.to_f64();
+        let mut f: Vec<[f64; Q]> = initial
+            .iter()
+            .map(|&rho| {
+                let mut e = [0.0; Q];
+                equilibrium(rho, [0.0; 3], &mut e);
+                e
+            })
+            .collect();
+        for _ in 0..steps {
+            let mut post = vec![[0.0f64; Q]; n];
+            for v in 0..n {
+                post_collision(Cell::Fluid, &f[v], omega, [0.0; 3], &mut post[v]);
+            }
+            for v in 0..n {
+                f[v][0] = post[v][0];
+                for i in 1..Q {
+                    f[v][i] = match grid.nb(v, [-C[i][0], -C[i][1], -C[i][2]]) {
+                        Nb::Unit(w) => post[w][i],
+                        Nb::Itself => post[v][i],
+                        Nb::None => post[v][opp(i)],
+                    };
+                }
+            }
+            states.push(f.iter().flatten().copied().collect());
+        }
+        return Ok(states);
+    }
+    let ndim = instance.grid.len();
+    let k = coefficient(kind, instance)?;
+    let leapfrog = kind != "heat";
+    let fixed = instance.boundary == Boundary::Fixed;
+    let mut cur = initial.to_vec();
+    let mut prev = initial.to_vec();
+    for step in 0..steps {
+        let ks = if leapfrog && step == 0 { 0.5 * k } else { k };
+        let mut next = vec![0.0f64; n];
+        for v in 0..n {
+            let u = cur[v];
+            let mut acc = 0.0f64;
+            for a in 0..ndim {
+                let mut off = [0i32; 3];
+                off[a] = -1;
+                match grid.nb(v, off) {
+                    Nb::Unit(w) => acc -= ks * (u - cur[w]),
+                    Nb::None if fixed => acc -= ks * (u - 0.0),
+                    _ => {}
+                }
+                off[a] = 1;
+                match grid.nb(v, off) {
+                    Nb::Unit(w) => acc += ks * (cur[w] - u),
+                    Nb::None if fixed => acc += ks * (0.0 - u),
+                    _ => {}
+                }
+            }
+            next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
+        }
+        prev = cur;
+        cur = next;
+        states.push(cur.clone());
+    }
+    Ok(states)
 }
 
 /// The flow of the table from `from` to `to`, as an index.
@@ -293,9 +391,11 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
             measured[i].exchanges += 1;
             measured[i].bytes += measured[i].bytes_per_exchange;
         }
-        // 2. every owner computes its cut faces' fluxes and sends them; the other side keeps what it received
+        // 2. every owner computes its cut faces' fluxes and writes them into the message of its exchange with
+        //    the other part; the other part reads its fluxes from the bytes it received
         let mut sent: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-        let mut received: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+        let mut wire: Vec<Vec<u8>> = vec![Vec::new(); table.flows.len()];
+        let first_record = flux_log.len();
         for c in &cuts {
             let read = |u: usize| -> Result<f64, SplitError> {
                 if part[u] == c.owner {
@@ -306,9 +406,8 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
             };
             let f = ks * (read(c.hi)? - read(c.lo)?);
             sent.insert((c.lo, c.hi), f);
-            // the message: the same 8 bytes on the other side
-            let arrived = f64::from_bits(f.to_bits());
-            received.insert((c.lo, c.hi), arrived);
+            wire[c.flux_flow].extend_from_slice(&f.to_le_bytes());
+            // what the other side applied is written when it applies it; until then it is not the owner's value
             flux_log.push(FluxRecord {
                 step,
                 interface: c.interface,
@@ -316,19 +415,32 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
                 hi: c.hi as u64,
                 owner: c.owner,
                 owner_bits: f.to_bits(),
-                receiver_bits: arrived.to_bits(),
+                receiver_bits: !f.to_bits(),
             });
-            let _ = c.other;
         }
+        // the other parts decode their messages: the fluxes of a flow come in the order of its cut faces
+        let mut received: BTreeMap<(usize, usize), (f64, usize)> = BTreeMap::new();
+        let mut offset = vec![0usize; table.flows.len()];
+        for (k, c) in cuts.iter().enumerate() {
+            let at = offset[c.flux_flow];
+            offset[c.flux_flow] += 8;
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&wire[c.flux_flow][at..at + 8]);
+            let _ = c.other;
+            received.insert((c.lo, c.hi), (f64::from_le_bytes(b), first_record + k));
+        }
+        let mut applied: Vec<(usize, u64)> = Vec::new();
         // 3. every unit adds its faces' fluxes: a face inside the part is computed there, a cut face is the
         //    owner's value (computed by the unit's part if it is the owner, received otherwise)
-        let face = |lo: usize, hi: usize, me: usize| -> f64 {
+        let mut face = |lo: usize, hi: usize, me: usize| -> f64 {
             if part[lo] == part[hi] {
                 ks * (cur[hi] - cur[lo])
             } else if part[me] == part[lo].min(part[hi]) {
                 sent[&(lo, hi)]
             } else {
-                received[&(lo, hi)]
+                let (f, record) = received[&(lo, hi)];
+                applied.push((record, f.to_bits()));
+                f
             }
         };
         let mut next = vec![0.0f64; n];
@@ -348,6 +460,9 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
                 }
             }
             next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
+        }
+        for (record, bits) in applied {
+            flux_log[record].receiver_bits = bits;
         }
         prev = cur;
         cur = next;

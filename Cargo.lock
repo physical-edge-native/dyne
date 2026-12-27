@@ -134,6 +134,7 @@ dependencies = [
  "dyne-core",
  "dyne-native",
  "dyne-wire",
+ "flow3d-core",
  "libm",
  "mlp-core",
  "wasmi",

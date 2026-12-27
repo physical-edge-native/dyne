@@ -3,7 +3,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use dyne_split::builtin_run::{run_builtin, BuiltinRun};
+use dyne_split::builtin_run::{run_builtin, run_builtin_single, BuiltinRun};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::entries::builtin_template;
 use dyne_split::matching::Settings;
@@ -42,13 +42,16 @@ fn both(kind: &str, inst: &ProblemInstance, n: usize, steps: u64) -> (Partitione
     let table = part.plan.exchange_table(&part.demand).unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert_eq!(table.parts, n);
     let run = run_builtin(kind, inst, &initial, Some(&table), steps).unwrap_or_else(|e| panic!("{kind}: {}", e.to_json()));
-    let one = run_builtin(kind, inst, &initial, None, steps).unwrap();
-    assert_eq!((run.states.len(), one.states.len()), (steps as usize, steps as usize));
-    for (s, (a, b)) in run.states.iter().zip(&one.states).enumerate() {
+    // the reference: a plain loop over the grid, no exchange code
+    let one = run_builtin_single(kind, inst, &initial, steps).unwrap();
+    assert_eq!((run.states.len(), one.len()), (steps as usize, steps as usize));
+    for (s, (a, b)) in run.states.iter().zip(&one).enumerate() {
         assert_eq!(a.len(), b.len());
         assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{kind}: step {} differs from one device", s + 1);
     }
-    assert!(one.flux.is_empty() && one.measured.is_empty());
+    // one part through the run's own code is the same again, and sends nothing
+    let alone = run_builtin(kind, inst, &initial, None, steps).unwrap();
+    assert!(alone.flux.is_empty() && alone.measured.is_empty() && alone.states == one);
     assert_ne!(run.states[steps as usize - 1][..units.min(run.states[0].len())], initial[..]);
     (part, run)
 }
