@@ -143,6 +143,22 @@ pub fn vertex_model_analysed<M: crate::exec::VertexModel>(
 /// carries one activation (`f64`, 8 bytes) and has no time scale of its own (`Inf`). A weight that is not finite,
 /// or too small or large for an exact 128-bit rational, is an error.
 pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f64, rate_hz: Rational) -> Result<CouplingGraph, GraphError> {
+    dense_network_sized(widths, weight, rate_hz, 8)
+}
+
+/// [`dense_network`] with the bytes a device needs to keep one weight or bias given: a row keeps
+/// `bytes_per_weight * (n_in + 1)` bytes (8 for 64-bit weights, 4 for a model whose weights are 32-bit values,
+/// [`crate::dense::Network::bytes_per_weight`]). Everything else is as in [`dense_network`]; an activation that is
+/// exchanged stays 8 bytes, since the runs compute and send 64-bit values.
+pub fn dense_network_sized(
+    widths: &[usize],
+    weight: &dyn Fn(usize, usize, usize) -> f64,
+    rate_hz: Rational,
+    bytes_per_weight: u64,
+) -> Result<CouplingGraph, GraphError> {
+    if bytes_per_weight == 0 {
+        return Err(GraphError::new("bytes_per_weight", "a weight needs at least one byte"));
+    }
     if widths.len() < 2 || widths.contains(&0) {
         return Err(GraphError::new("widths", "a network needs an input width and at least one layer, none of width 0"));
     }
@@ -157,7 +173,7 @@ pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f
         let n_in = if l == 0 { 0 } else { widths[l - 1] as u64 };
         for i in 0..w {
             let id = (off[l] + i) as u64;
-            units.push(Unit::new(id, l as u32, 2 * n_in, if l == 0 { 8 } else { 8 * (n_in + 1) }, rate_hz));
+            units.push(Unit::new(id, l as u32, 2 * n_in, if l == 0 { 8 } else { bytes_per_weight * (n_in + 1) }, rate_hz));
             if l == 0 {
                 continue;
             }
