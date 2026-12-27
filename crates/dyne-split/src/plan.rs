@@ -1,0 +1,966 @@
+//! The partition plan, `plan.json` (issue #561; the maintainer's instructions of 2026-12-27, sections 8 and 9.1).
+//!
+//! [`build_plan`] turns the matcher's result ([`crate::matching::Matching`]) into a [`PartitionPlan`]: the parts and
+//! their devices, the interfaces with the path they take and their **exchange settings**, the load of every
+//! network, the order of one-way coupled fields, the global component, the guarantees and the reasons of the
+//! decisions. [`PartitionPlan::to_json`] writes it as canonical JSON: keys in the fixed order of the
+//! instructions, no spaces, no floating-point numbers (rationals are `"n/d"` strings), one line end at the end.
+//!
+//! The exchange settings are what the runtime follows (`crate::exec::run_plan`), not a note:
+//!
+//! | setting | meaning | how it is derived |
+//! |---|---|---|
+//! | `halo_width` | how many units deep the receiving side keeps copies of the other side | the largest, over the units sent, of the unit's distance behind the border: the smallest `span` of its cut edges |
+//! | `period_steps` | steps between exchanges | the update intervals of the units on both ends of the cut edges (the smallest over the interface) |
+//! | `per_step` | exchanges within one step | 1, or `until_converged` for a field solved iteratively |
+//! | `direction` | which way values go | `both`, `a_to_b` or `b_to_a` from the directions of the cut edges |
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::coupling::Kind;
+use crate::error::SplitError;
+use crate::matching::{ratio, Demand, InterfaceInfo, Matching, Ratio, Settings, Supply};
+use crate::sha256::sha256_hex;
+
+/// The plan's version this code writes and reads.
+pub const PLAN_VERSION: u64 = 1;
+
+/// A JSON value whose objects keep their keys in the order given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    Num(u128),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(&'static str, J)>),
+}
+
+impl J {
+    fn s(x: impl Into<String>) -> J {
+        J::Str(x.into())
+    }
+
+    fn opt(x: &Option<String>) -> J {
+        x.as_ref().map_or(J::Null, |s| J::Str(s.clone()))
+    }
+
+    /// Appends the value's text: no spaces, keys in the order given.
+    pub fn write(&self, out: &mut String) {
+        match self {
+            J::Null => out.push_str("null"),
+            J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            J::Num(n) => out.push_str(&n.to_string()),
+            J::Str(s) => crate::error::write_json_string(s, out),
+            J::Arr(items) => {
+                out.push('[');
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    x.write(out);
+                }
+                out.push(']');
+            }
+            J::Obj(members) => {
+                out.push('{');
+                for (i, (k, v)) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    crate::error::write_json_string(k, out);
+                    out.push(':');
+                    v.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+}
+
+/// The hashes of what the plan was made from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanInput {
+    pub graph_sha256: String,
+    /// `None` when the graph did not come from a template (for example a graph file).
+    pub template_sha256: Option<String>,
+    pub instance_sha256: Option<String>,
+    /// The hash of `device.yaml` as the user wrote it (or as generated from `--nodes`).
+    pub device_yaml_sha256: Option<String>,
+    /// The hash of `resource.yaml`.
+    pub devices_sha256: String,
+    pub config_sha256: String,
+}
+
+/// How the edge attributes were obtained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Analysis {
+    /// `analytic` for declared attributes.
+    pub method: String,
+    pub notes: Vec<String>,
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        Analysis { method: "analytic".to_string(), notes: Vec::new() }
+    }
+}
+
+/// One part of the plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanPart {
+    pub id: usize,
+    /// The device's identifier.
+    pub device: String,
+    /// Inclusive ranges of consecutive unit numbers.
+    pub units: Vec<(u64, u64)>,
+    pub memory_bytes: u64,
+    pub compute: u64,
+    /// `classical`, `neural` or `hybrid`.
+    pub solver: String,
+    /// The part's description for its device, relative to the plan (`parts/part-0000.json`), and its hash.
+    pub artifact: String,
+    pub artifact_sha256: String,
+}
+
+/// Which way values go on an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Both,
+    AToB,
+    BToA,
+}
+
+impl Flow {
+    pub fn name(self) -> &'static str {
+        match self {
+            Flow::Both => "both",
+            Flow::AToB => "a_to_b",
+            Flow::BToA => "b_to_a",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Flow> {
+        match s {
+            "both" => Some(Flow::Both),
+            "a_to_b" => Some(Flow::AToB),
+            "b_to_a" => Some(Flow::BToA),
+            _ => None,
+        }
+    }
+
+    pub fn a_to_b(self) -> bool {
+        self != Flow::BToA
+    }
+
+    pub fn b_to_a(self) -> bool {
+        self != Flow::AToB
+    }
+}
+
+/// Exchanges within one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerStep {
+    /// A fixed number (1 for a field advanced explicitly).
+    Times(u64),
+    /// Until the values converge: the relative tolerance and the most exchanges.
+    UntilConverged { tolerance: Ratio, max_exchanges: u64 },
+}
+
+/// The exchange settings of one interface (REQ-EXC-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exchange {
+    pub halo_width: u32,
+    pub period_steps: u64,
+    pub per_step: PerStep,
+    pub direction: Flow,
+    /// Bytes of one exchange in each direction (0 for a direction that sends nothing).
+    pub bytes_a_to_b: u64,
+    pub bytes_b_to_a: u64,
+}
+
+/// One interface of the plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanInterface {
+    pub id: usize,
+    pub a: usize,
+    pub b: usize,
+    pub kind: Kind,
+    /// The part that computes the shared flux of a flux interface (the lower-numbered one).
+    pub owner: Option<usize>,
+    pub variables: u64,
+    /// Bytes of one exchange in one direction (the larger direction when they differ; the two are in
+    /// [`Exchange`]).
+    pub bytes: u64,
+    pub rate_hz: Ratio,
+    /// The devices passed, by identifier, and the networks used.
+    pub link: Vec<String>,
+    pub networks: Vec<String>,
+    pub exchange: Exchange,
+    /// The power of the communication in watts (REQ-MAP-6).
+    pub power_w: Ratio,
+}
+
+/// One network's load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanNetwork {
+    pub id: String,
+    /// Bits per second through it, rounded up to a whole number.
+    pub load_bps: u64,
+    pub capacity_bps: u64,
+}
+
+/// The global component (REQ-GL-1): where it runs, how large the summary is, and how often it exchanges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanGlobal {
+    /// `coarse_space` for a classical solver.
+    pub kind: String,
+    pub device: String,
+    /// The fields it serves (field numbers).
+    pub fields: Vec<u64>,
+    /// Numbers each part sends, and all of them together (the size of the coarse problem).
+    pub summary_per_part: u64,
+    pub summary_dimension: u64,
+    pub period_steps: u64,
+    /// `each_iteration`: one summary up and one correction down per iteration of the field's solve.
+    pub per_step: String,
+    /// Bytes of one summary and of one correction.
+    pub bytes_per_part: u64,
+    /// The path from each part's device to the global component's device, by identifiers.
+    pub links: Vec<Vec<String>>,
+}
+
+/// A conserved quantity and how its conservation is kept across the split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conservation {
+    pub quantity: String,
+    pub method: String,
+}
+
+/// The stability record (REQ-ST-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stability {
+    /// `verified` or `unverified`.
+    pub status: String,
+    pub method: String,
+    /// Named values as text.
+    pub evidence: Vec<(String, String)>,
+}
+
+impl Default for Stability {
+    fn default() -> Self {
+        Stability { status: "unverified".to_string(), method: "not_checked".to_string(), evidence: Vec::new() }
+    }
+}
+
+/// The plan's guarantees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guarantees {
+    /// `bit_exact` in exact mode.
+    pub equivalence: String,
+    pub conservation: Vec<Conservation>,
+    pub stability: Stability,
+}
+
+/// The reasons of one decision (REQ-SP-8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    /// The interface the decision is about; `None` for one about the whole plan.
+    pub interface: Option<usize>,
+    /// The rule applied (`REQ-SP-7`, ...) or a warning code (`W_STRONG_CUT`).
+    pub rule: String,
+    /// Where the decision comes from: `equation`, `coefficient`, `geometry`, `device`, `capacity`.
+    pub source: Vec<String>,
+    pub evidence: Vec<(String, String)>,
+    /// Candidates that lost: a description and why.
+    pub alternatives: Vec<(String, String)>,
+    pub text: String,
+}
+
+/// The partition plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionPlan {
+    pub version: u64,
+    pub input: PlanInput,
+    /// `exact`.
+    pub mode: String,
+    pub analysis: Analysis,
+    pub parts: Vec<PlanPart>,
+    pub interfaces: Vec<PlanInterface>,
+    pub networks: Vec<PlanNetwork>,
+    /// One-way couplings: the first field is computed before the second (field numbers).
+    pub order: Vec<(u64, u64)>,
+    pub global: Option<PlanGlobal>,
+    pub guarantees: Guarantees,
+    /// Failed device and the plan to switch to; empty until the fallback plans exist.
+    pub fallbacks: Vec<(String, String)>,
+    pub decisions: Vec<Decision>,
+    pub seed: Option<u64>,
+}
+
+/// What the caller knows beyond the matcher's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanOptions {
+    pub input: PlanInput,
+    pub analysis: Analysis,
+    pub stability: Stability,
+    /// `classical`, `neural` or `hybrid`, for every part.
+    pub solver: String,
+    /// The number of each field in the graph, by position (`None`: the position itself).
+    pub field_ids: Option<Vec<u64>>,
+    /// Whether a global component may be placed (REQ-SP-4).
+    pub allow_global: bool,
+    /// Convergence of an iteratively solved field: relative tolerance and the most exchanges per step.
+    pub tolerance: Ratio,
+    pub max_exchanges: u64,
+    /// Bytes of one number of a summary or a correction.
+    pub summary_value_bytes: u64,
+    /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
+    pub notable_ratio: u64,
+}
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        PlanOptions {
+            input: PlanInput::default(),
+            analysis: Analysis::default(),
+            stability: Stability::default(),
+            solver: "classical".to_string(),
+            field_ids: None,
+            allow_global: true,
+            tolerance: ratio(1, 1_000_000),
+            max_exchanges: 10_000,
+            summary_value_bytes: 8,
+            notable_ratio: 2,
+        }
+    }
+}
+
+/// Seconds as a rational from attoseconds.
+fn seconds(attoseconds: u128) -> String {
+    ratio(attoseconds, 1_000_000_000_000_000_000).text()
+}
+
+/// A 64.64 fixed-point value as an exact rational.
+fn fixed_text(x: u128) -> String {
+    ratio(x, 1u128 << 64).text()
+}
+
+/// The description of one part for its device: what it computes and what it exchanges. Its hash changes only when
+/// the part's own units or exchanges change (REQ-OPS-2).
+fn part_artifact(part: &PlanPart, interfaces: &[PlanInterface], sent: &[(Vec<usize>, Vec<usize>)], global: Option<&PlanGlobal>) -> String {
+    let mut mine = Vec::new();
+    for (i, s) in interfaces.iter().zip(sent) {
+        if i.a != part.id && i.b != part.id {
+            continue;
+        }
+        let (out, inn) = if i.a == part.id { (&s.0, &s.1) } else { (&s.1, &s.0) };
+        mine.push(J::Obj(vec![
+            ("interface", J::Num(i.id as u128)),
+            ("peer", J::Num(if i.a == part.id { i.b } else { i.a } as u128)),
+            ("kind", J::s(i.kind.name())),
+            ("owner", J::Bool(i.owner == Some(part.id))),
+            ("halo_width", J::Num(i.exchange.halo_width as u128)),
+            ("period_steps", J::Num(i.exchange.period_steps as u128)),
+            ("per_step", per_step_json(i.exchange.per_step)),
+            ("send", J::Arr(out.iter().map(|&u| J::Num(u as u128)).collect())),
+            ("receive", J::Arr(inn.iter().map(|&u| J::Num(u as u128)).collect())),
+        ]));
+    }
+    let g = match global {
+        None => J::Null,
+        Some(g) => J::Obj(vec![
+            ("device", J::s(g.device.clone())),
+            ("summary_per_part", J::Num(g.summary_per_part as u128)),
+            ("period_steps", J::Num(g.period_steps as u128)),
+        ]),
+    };
+    let mut text = J::Obj(vec![
+        ("version", J::Num(PLAN_VERSION as u128)),
+        ("part", J::Num(part.id as u128)),
+        ("solver", J::s(part.solver.clone())),
+        ("units", ranges_json(&part.units)),
+        ("interfaces", J::Arr(mine)),
+        ("global", g),
+    ])
+    .text();
+    text.push('\n');
+    text
+}
+
+fn ranges_json(r: &[(u64, u64)]) -> J {
+    J::Arr(r.iter().map(|&(a, b)| J::Arr(vec![J::Num(a as u128), J::Num(b as u128)])).collect())
+}
+
+fn per_step_json(p: PerStep) -> J {
+    match p {
+        PerStep::Times(n) => J::Num(n as u128),
+        PerStep::UntilConverged { tolerance, max_exchanges } => J::Obj(vec![
+            ("kind", J::s("until_converged")),
+            ("tolerance", J::s(tolerance.text())),
+            ("max_exchanges", J::Num(max_exchanges as u128)),
+        ]),
+    }
+}
+
+/// The plan and the files that go with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanFiles {
+    pub plan: PartitionPlan,
+    /// `(relative path, content)` of every part's description, in part order.
+    pub artifacts: Vec<(String, String)>,
+}
+
+/// Builds the plan from the matcher's result. Places the global component when a field that reaches everywhere in
+/// one step is split (REQ-SP-4); `E_GLOBAL_WITHOUT_COARSE` if that is not allowed or no device reaches every part.
+pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Matching, options: &PlanOptions) -> Result<PlanFiles, SplitError> {
+    let field_id = |f: usize| -> u64 { options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]) };
+    let dev_id = |d: usize| supply.devices[d].id.clone();
+    let step = m.step_rate_hz;
+    // interfaces
+    let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
+    for i in &m.interfaces {
+        let direction = match (i.a_to_b.bytes > 0, i.b_to_a.bytes > 0) {
+            (true, false) => Flow::AToB,
+            (false, true) => Flow::BToA,
+            _ => Flow::Both,
+        };
+        let mut period = u64::MAX;
+        let mut halo = 0;
+        for d in [&i.a_to_b, &i.b_to_a] {
+            if d.bytes > 0 {
+                period = period.min(d.period_steps);
+                halo = halo.max(d.halo_width);
+            }
+        }
+        let per_step = if i.iterative {
+            PerStep::UntilConverged { tolerance: options.tolerance, max_exchanges: options.max_exchanges }
+        } else {
+            PerStep::Times(1)
+        };
+        // watts = bytes * 8 * exchanges per second * joules per bit summed over the path (REQ-MAP-6), one exchange
+        // per step counted for an iterative field
+        let energy = i.networks.iter().fold(Ratio::ZERO, |e, &n| e.checked_add(supply.networks[n].energy_j_per_bit).unwrap_or(e));
+        let per_second = ratio(i.bytes() as u128 * 8 * step.num(), step.den() * period as u128);
+        let power_w = per_second.checked_mul(energy).unwrap_or(Ratio::ZERO);
+        interfaces.push(PlanInterface {
+            id: i.id,
+            a: i.a,
+            b: i.b,
+            kind: i.kind,
+            owner: i.owner,
+            variables: i.variables,
+            bytes: i.a_to_b.bytes.max(i.b_to_a.bytes),
+            rate_hz: i.rate_hz,
+            link: i.link.iter().map(|&d| dev_id(d)).collect(),
+            networks: i.networks.iter().map(|&n| supply.networks[n].id.clone()).collect(),
+            exchange: Exchange { halo_width: halo, period_steps: period, per_step, direction, bytes_a_to_b: i.a_to_b.bytes, bytes_b_to_a: i.b_to_a.bytes },
+            power_w,
+        });
+    }
+    // the global component
+    let mut net_bits: Vec<Ratio> = m.networks.iter().map(|n| n.load_bps).collect();
+    let global = if m.global_fields.is_empty() {
+        None
+    } else {
+        let name = |f: usize| field_id(f).to_string();
+        if !options.allow_global {
+            return Err(SplitError::global_without_coarse(name(m.global_fields[0])));
+        }
+        // one device that reaches every part: the smallest worst path (time for one summary plus latency), then the
+        // fastest, then the lowest number
+        let bytes = options.summary_value_bytes;
+        let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
+        for (d, dev) in supply.devices.iter().enumerate() {
+            if !dev.alive {
+                continue;
+            }
+            let mut worst = 0u128;
+            let mut ok = true;
+            for p in &m.parts {
+                if p.device == d {
+                    continue;
+                }
+                match &supply.paths[p.device][d] {
+                    None => ok = false,
+                    Some(path) => {
+                        let cost: u128 = path
+                            .networks
+                            .iter()
+                            .map(|&n| {
+                                let net = &supply.networks[n];
+                                (bytes as u128 * 8 * 1_000_000_000_000_000_000) / net.capacity_bps.max(1) as u128 + net.latency_ns as u128 * 1_000_000_000
+                            })
+                            .sum();
+                        worst = worst.max(cost);
+                    }
+                }
+            }
+            if ok {
+                let key = (worst, core::cmp::Reverse(dev.flops), d);
+                if best.is_none_or(|b| key < b) {
+                    best = Some(key);
+                }
+            }
+        }
+        let Some((_, _, d)) = best else {
+            return Err(SplitError::global_without_coarse(name(m.global_fields[0])));
+        };
+        let mut links = Vec::new();
+        for p in &m.parts {
+            if p.device == d {
+                links.push(vec![dev_id(d)]);
+                continue;
+            }
+            let path = supply.paths[p.device][d].as_ref().unwrap();
+            links.push(path.devices.iter().map(|&x| dev_id(x)).collect());
+            // one summary up and one correction down per step at least
+            let add = ratio(2 * bytes as u128 * 8 * step.num(), step.den());
+            for &n in &path.networks {
+                net_bits[n] = net_bits[n].checked_add(add).unwrap_or(net_bits[n]);
+            }
+        }
+        Some(PlanGlobal {
+            kind: "coarse_space".to_string(),
+            device: dev_id(d),
+            fields: m.global_fields.iter().map(|&f| field_id(f)).collect(),
+            summary_per_part: 1,
+            summary_dimension: m.parts.len() as u64,
+            period_steps: 1,
+            per_step: "each_iteration".to_string(),
+            bytes_per_part: bytes,
+            links,
+        })
+    };
+    let networks: Vec<PlanNetwork> = supply
+        .networks
+        .iter()
+        .zip(&net_bits)
+        .map(|(n, load)| PlanNetwork { id: n.id.clone(), load_bps: load.num().div_ceil(load.den()).min(u64::MAX as u128) as u64, capacity_bps: n.capacity_bps })
+        .collect();
+    // parts and their descriptions
+    let sent: Vec<(Vec<usize>, Vec<usize>)> = m.interfaces.iter().map(|i| (i.a_to_b.units.clone(), i.b_to_a.units.clone())).collect();
+    let mut parts: Vec<PlanPart> = m
+        .parts
+        .iter()
+        .map(|p| PlanPart {
+            id: p.id,
+            device: dev_id(p.device),
+            units: p.units.iter().map(|&(a, b)| (a as u64, b as u64)).collect(),
+            memory_bytes: p.memory_bytes,
+            compute: p.compute,
+            solver: options.solver.clone(),
+            artifact: format!("parts/part-{:04}.json", p.id),
+            artifact_sha256: String::new(),
+        })
+        .collect();
+    let mut artifacts = Vec::with_capacity(parts.len());
+    for p in parts.iter_mut() {
+        let text = part_artifact(p, &interfaces, &sent, global.as_ref());
+        p.artifact_sha256 = sha256_hex(text.as_bytes());
+        artifacts.push((p.artifact.clone(), text));
+    }
+    // guarantees
+    let mut conservation: Vec<Conservation> = Vec::new();
+    for i in &m.interfaces {
+        if i.kind != Kind::Flux {
+            continue;
+        }
+        for &f in &i.fields {
+            if let Some(q) = &demand.fields[f].conserved {
+                if !conservation.iter().any(|c| c.quantity == *q) {
+                    conservation.push(Conservation { quantity: q.clone(), method: "shared_flux".to_string() });
+                }
+            }
+        }
+    }
+    conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
+    let guarantees = Guarantees { equivalence: "bit_exact".to_string(), conservation, stability: options.stability.clone() };
+    let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
+    let mut analysis = options.analysis.clone();
+    analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    let plan = PartitionPlan {
+        version: PLAN_VERSION,
+        input: options.input.clone(),
+        mode: "exact".to_string(),
+        analysis,
+        parts,
+        interfaces,
+        networks,
+        order: m.order.iter().map(|&(a, b)| (field_id(a), field_id(b))).collect(),
+        global,
+        guarantees,
+        fallbacks: Vec::new(),
+        decisions,
+        seed: None,
+    };
+    Ok(PlanFiles { plan, artifacts })
+}
+
+/// The mean of the edges' strengths and of their coefficient factors, as 64.64 fixed point.
+fn means(demand: &Demand) -> (u128, Option<u128>) {
+    let fx = |r: Ratio| -> u128 {
+        let whole = r.num() / r.den();
+        let (mut rest, mut den) = (r.num() % r.den(), r.den());
+        while rest > (u128::MAX >> 64) {
+            rest >>= 1;
+            den >>= 1;
+        }
+        (whole.min(u64::MAX as u128) << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
+    };
+    let n = demand.edges.len().max(1) as u128;
+    // sum of (value / n) keeps the sum inside 128 bits
+    let strength: u128 = demand.edges.iter().map(|e| fx(e.strength) / n).sum();
+    let with: Vec<u128> = demand.edges.iter().filter_map(|e| e.factor).map(fx).collect();
+    let factor = (!with.is_empty()).then(|| with.iter().map(|f| f / with.len() as u128).sum());
+    (strength, factor)
+}
+
+fn decisions(
+    demand: &Demand,
+    supply: &Supply,
+    settings: &Settings,
+    m: &Matching,
+    interfaces: &[PlanInterface],
+    global: Option<&PlanGlobal>,
+    options: &PlanOptions,
+) -> Vec<Decision> {
+    let fx = |r: Ratio| -> u128 {
+        let whole = r.num() / r.den();
+        let (mut rest, mut den) = (r.num() % r.den(), r.den());
+        while rest > (u128::MAX >> 64) {
+            rest >>= 1;
+            den >>= 1;
+        }
+        (whole.min(u64::MAX as u128) << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
+    };
+    let k = options.notable_ratio.max(1) as u128;
+    let (mean_strength, mean_factor) = means(demand);
+    let alternatives: Vec<(String, String)> = m
+        .alternatives
+        .iter()
+        .map(|a| (format!("{} (step time {} s, {} bytes per step between devices)", a.label, seconds(a.objective.t_as), a.objective.bytes), a.reason.clone()))
+        .collect();
+    let mut out = Vec::new();
+    // the whole plan: the objective and how many devices are used
+    let slowest = m.parts.iter().max_by_key(|p| (p.compute_as + p.transfer_as + p.latency_as, core::cmp::Reverse(p.id)));
+    let mut evidence = vec![
+        ("objective".to_string(), "T = max over devices of compute / flops + sum of interface bytes * 8 / bandwidth + largest interface latency".to_string()),
+        ("T_s".to_string(), seconds(m.objective.t_as)),
+        ("cut_strength_times_bytes".to_string(), fixed_text(m.objective.cut_strength_bytes)),
+        ("bytes_per_step".to_string(), m.objective.bytes.to_string()),
+        ("parts".to_string(), match settings.parts {
+            crate::matching::Parts::All => "all".to_string(),
+            crate::matching::Parts::Auto => "auto".to_string(),
+        }),
+    ];
+    if let Some(p) = slowest {
+        evidence.push(("slowest_device".to_string(), supply.devices[p.device].id.clone()));
+        evidence.push(("slowest_device_compute_s".to_string(), seconds(p.compute_as)));
+        evidence.push(("slowest_device_transfer_s".to_string(), seconds(p.transfer_as)));
+        evidence.push(("slowest_device_latency_s".to_string(), seconds(p.latency_as)));
+    }
+    let mut source = vec!["equation".to_string()];
+    if m.device_dependent == Some(true) {
+        source.push("device".to_string());
+    }
+    if m.capacity_dependent == Some(true) {
+        source.push("capacity".to_string());
+    }
+    if let Some(d) = m.device_dependent {
+        evidence.push(("same_split_on_identical_devices_on_one_wired_network".to_string(), (!d).to_string()));
+    }
+    if let Some(c) = m.capacity_dependent {
+        evidence.push(("same_split_without_memory_limits".to_string(), (!c).to_string()));
+    }
+    out.push(Decision {
+        interface: None,
+        rule: "REQ-SP-7".to_string(),
+        source: source.clone(),
+        evidence,
+        alternatives: alternatives.clone(),
+        text: format!(
+            "{} parts on {} devices: the estimated step time is {} s, the smallest among the candidates tried.",
+            m.parts.len(),
+            supply.devices.len(),
+            seconds(m.objective.t_as)
+        ),
+    });
+    if !m.unused_devices.is_empty() {
+        let ids: Vec<String> = m.unused_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-7".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("unused_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: using them would not shorten the step.", ids.join(", ")),
+        });
+    }
+    for (pi, i) in interfaces.iter().zip(&m.interfaces) {
+        let info: &InterfaceInfo = i;
+        let mut source = vec!["equation".to_string()];
+        let mut evidence = vec![
+            ("cut_edges".to_string(), info.cut_edges.to_string()),
+            ("strength_min".to_string(), info.strength_min.text()),
+            ("strength_max".to_string(), info.strength_max.text()),
+            ("strength_mean_all_edges".to_string(), fixed_text(mean_strength)),
+            ("cut_strength_times_bytes".to_string(), fixed_text(info.cut_strength_bytes)),
+            ("bytes_a_to_b".to_string(), info.a_to_b.bytes.to_string()),
+            ("bytes_b_to_a".to_string(), info.b_to_a.bytes.to_string()),
+            ("path".to_string(), pi.link.join(" > ")),
+        ];
+        if let Some((lo, hi)) = info.base_range {
+            evidence.push(("base_strength_min".to_string(), lo.text()));
+            evidence.push(("base_strength_max".to_string(), hi.text()));
+        }
+        let mut coefficient_note = String::new();
+        if let (Some((lo, hi)), Some(mean)) = (info.factor_range, mean_factor) {
+            evidence.push(("coefficient_factor_min".to_string(), lo.text()));
+            evidence.push(("coefficient_factor_max".to_string(), hi.text()));
+            evidence.push(("coefficient_factor_mean_all_edges".to_string(), fixed_text(mean)));
+            // named when the cut edges' factor is at least k times, or at most 1/k of, the mean
+            if fx(hi) / k >= mean && fx(hi) != mean {
+                source.push("coefficient".to_string());
+                coefficient_note = format!(" Its coefficient factor reaches {}, at least {k} times the mean.", hi.text());
+            } else if fx(lo).saturating_mul(k) <= mean && fx(lo) != mean {
+                source.push("coefficient".to_string());
+                coefficient_note = format!(" Its coefficient factor is as low as {}, at most 1/{k} of the mean.", lo.text());
+            }
+        }
+        if m.device_dependent == Some(true) {
+            source.push("device".to_string());
+        }
+        if m.capacity_dependent == Some(true) {
+            source.push("capacity".to_string());
+        }
+        let way = match pi.exchange.direction {
+            Flow::Both => "both ways",
+            Flow::AToB => "from the lower to the higher part only",
+            Flow::BToA => "from the higher to the lower part only",
+        };
+        let text = format!(
+            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}), {} values {}, over {}.{}",
+            pi.a,
+            pi.b,
+            info.cut_edges,
+            info.strength_min.text(),
+            info.strength_max.text(),
+            fixed_text(mean_strength),
+            pi.variables,
+            way,
+            pi.networks.join(" > "),
+            coefficient_note
+        );
+        out.push(Decision { interface: Some(pi.id), rule: "REQ-SP-7".to_string(), source, evidence, alternatives: alternatives.clone(), text });
+        if pi.kind == Kind::Flux {
+            out.push(Decision {
+                interface: Some(pi.id),
+                rule: "REQ-SP-3".to_string(),
+                source: vec!["equation".to_string()],
+                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), pi.a.to_string())],
+                alternatives: Vec::new(),
+                text: format!("Flux edges are cut here: each of the {} faces has one flux, computed by part {}; one side subtracts it and the other adds the same value.", pi.variables, pi.a),
+            });
+        }
+        if fx(info.strength_max) / k >= mean_strength && fx(info.strength_max) != mean_strength && mean_strength > 0 {
+            out.push(Decision {
+                interface: Some(pi.id),
+                rule: "W_STRONG_CUT".to_string(),
+                source: vec!["equation".to_string()],
+                evidence: vec![("strength_max".to_string(), info.strength_max.text()), ("strength_mean_all_edges".to_string(), fixed_text(mean_strength))],
+                alternatives: Vec::new(),
+                text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In exact mode this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
+            });
+        }
+    }
+    for &(a, b) in &m.order {
+        let id = |f: usize| options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]);
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-9".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("first".to_string(), id(a).to_string()), ("then".to_string(), id(b).to_string())],
+            alternatives: Vec::new(),
+            text: format!("Field {} feeds field {} and nothing comes back: {} is computed first.", id(a), id(b), id(a)),
+        });
+    }
+    if let Some(g) = global {
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-4".to_string(),
+            source: vec!["equation".to_string(), "device".to_string()],
+            evidence: vec![
+                ("fields".to_string(), g.fields.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")),
+                ("device".to_string(), g.device.clone()),
+                ("summary_dimension".to_string(), g.summary_dimension.to_string()),
+            ],
+            alternatives: Vec::new(),
+            text: format!(
+                "A field that reaches everywhere in one step is split over {} parts, so a global component runs on {}: every part sends {} number(s) and gets a correction back.",
+                g.summary_dimension / g.summary_per_part.max(1),
+                g.device,
+                g.summary_per_part
+            ),
+        });
+    }
+    out
+}
+
+impl PartitionPlan {
+    /// The plan as a JSON value with the keys in the order of the instructions.
+    pub fn json(&self) -> J {
+        let pairs = |v: &[(String, String)]| J::Arr(v.iter().map(|(a, b)| J::Obj(vec![("name", J::s(a.clone())), ("value", J::s(b.clone()))])).collect());
+        let input = J::Obj(vec![
+            ("graph_sha256", J::s(self.input.graph_sha256.clone())),
+            ("template_sha256", J::opt(&self.input.template_sha256)),
+            ("instance_sha256", J::opt(&self.input.instance_sha256)),
+            ("device_yaml_sha256", J::opt(&self.input.device_yaml_sha256)),
+            ("devices_sha256", J::s(self.input.devices_sha256.clone())),
+            ("config_sha256", J::s(self.input.config_sha256.clone())),
+        ]);
+        let parts = self
+            .parts
+            .iter()
+            .map(|p| {
+                J::Obj(vec![
+                    ("id", J::Num(p.id as u128)),
+                    ("device", J::s(p.device.clone())),
+                    ("units", ranges_json(&p.units)),
+                    ("memory_bytes", J::Num(p.memory_bytes as u128)),
+                    ("compute", J::Num(p.compute as u128)),
+                    ("solver", J::s(p.solver.clone())),
+                    ("artifact", J::s(p.artifact.clone())),
+                    ("artifact_sha256", J::s(p.artifact_sha256.clone())),
+                ])
+            })
+            .collect();
+        let interfaces = self
+            .interfaces
+            .iter()
+            .map(|i| {
+                J::Obj(vec![
+                    ("id", J::Num(i.id as u128)),
+                    ("a", J::Num(i.a as u128)),
+                    ("b", J::Num(i.b as u128)),
+                    ("kind", J::s(i.kind.name())),
+                    ("owner", i.owner.map_or(J::Null, |o| J::Num(o as u128))),
+                    ("variables", J::Num(i.variables as u128)),
+                    ("bytes", J::Num(i.bytes as u128)),
+                    ("rate_hz", J::s(i.rate_hz.text())),
+                    ("link", J::Arr(i.link.iter().map(|d| J::s(d.clone())).collect())),
+                    ("networks", J::Arr(i.networks.iter().map(|n| J::s(n.clone())).collect())),
+                    (
+                        "exchange",
+                        J::Obj(vec![
+                            ("halo_width", J::Num(i.exchange.halo_width as u128)),
+                            ("period_steps", J::Num(i.exchange.period_steps as u128)),
+                            ("per_step", per_step_json(i.exchange.per_step)),
+                            ("direction", J::s(i.exchange.direction.name())),
+                            ("bytes_a_to_b", J::Num(i.exchange.bytes_a_to_b as u128)),
+                            ("bytes_b_to_a", J::Num(i.exchange.bytes_b_to_a as u128)),
+                        ]),
+                    ),
+                    ("power_w", J::s(i.power_w.text())),
+                ])
+            })
+            .collect();
+        let networks = self
+            .networks
+            .iter()
+            .map(|n| J::Obj(vec![("id", J::s(n.id.clone())), ("load_bps", J::Num(n.load_bps as u128)), ("capacity_bps", J::Num(n.capacity_bps as u128))]))
+            .collect();
+        let order = self.order.iter().map(|&(a, b)| J::Obj(vec![("first", J::Num(a as u128)), ("then", J::Num(b as u128))])).collect();
+        let global = match &self.global {
+            None => J::Null,
+            Some(g) => J::Obj(vec![
+                ("kind", J::s(g.kind.clone())),
+                ("device", J::s(g.device.clone())),
+                ("fields", J::Arr(g.fields.iter().map(|&f| J::Num(f as u128)).collect())),
+                ("summary_per_part", J::Num(g.summary_per_part as u128)),
+                ("summary_dimension", J::Num(g.summary_dimension as u128)),
+                ("period_steps", J::Num(g.period_steps as u128)),
+                ("per_step", J::s(g.per_step.clone())),
+                ("bytes_per_part", J::Num(g.bytes_per_part as u128)),
+                ("links", J::Arr(g.links.iter().map(|l| J::Arr(l.iter().map(|d| J::s(d.clone())).collect())).collect())),
+            ]),
+        };
+        let st = &self.guarantees.stability;
+        let guarantees = J::Obj(vec![
+            ("equivalence", J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))])),
+            (
+                "conservation",
+                J::Arr(self.guarantees.conservation.iter().map(|c| J::Obj(vec![("quantity", J::s(c.quantity.clone())), ("method", J::s(c.method.clone()))])).collect()),
+            ),
+            ("stability", J::Obj(vec![("status", J::s(st.status.clone())), ("method", J::s(st.method.clone())), ("evidence", pairs(&st.evidence))])),
+        ]);
+        let fallbacks = self.fallbacks.iter().map(|(d, p)| J::Obj(vec![("failed_device", J::s(d.clone())), ("plan", J::s(p.clone()))])).collect();
+        let decisions = self
+            .decisions
+            .iter()
+            .map(|d| {
+                J::Obj(vec![
+                    ("interface", d.interface.map_or(J::Null, |i| J::Num(i as u128))),
+                    ("rule", J::s(d.rule.clone())),
+                    ("source", J::Arr(d.source.iter().map(|s| J::s(s.clone())).collect())),
+                    ("evidence", pairs(&d.evidence)),
+                    ("alternatives", J::Arr(d.alternatives.iter().map(|(c, r)| J::Obj(vec![("candidate", J::s(c.clone())), ("reason", J::s(r.clone()))])).collect())),
+                    ("text", J::s(d.text.clone())),
+                ])
+            })
+            .collect();
+        J::Obj(vec![
+            ("version", J::Num(self.version as u128)),
+            ("input", input),
+            ("mode", J::s(self.mode.clone())),
+            ("analysis", J::Obj(vec![("method", J::s(self.analysis.method.clone())), ("notes", J::Arr(self.analysis.notes.iter().map(|n| J::s(n.clone())).collect()))])),
+            ("parts", J::Arr(parts)),
+            ("interfaces", J::Arr(interfaces)),
+            ("networks", J::Arr(networks)),
+            ("order", J::Arr(order)),
+            ("global", global),
+            ("guarantees", guarantees),
+            ("fallbacks", J::Arr(fallbacks)),
+            ("decisions", J::Arr(decisions)),
+            ("seed", self.seed.map_or(J::Null, |s| J::Num(s as u128))),
+        ])
+    }
+
+    /// The canonical bytes of `plan.json`: one line, a line end at the end.
+    pub fn to_json(&self) -> String {
+        let mut out = self.json().text();
+        out.push('\n');
+        out
+    }
+
+    /// The part of every unit, for `units` units in all.
+    pub fn part_of_units(&self, units: usize) -> Result<Vec<usize>, SplitError> {
+        let mut part = vec![usize::MAX; units];
+        for p in &self.parts {
+            for &(a, b) in &p.units {
+                for u in a..=b {
+                    let u = u as usize;
+                    if u >= units || part[u] != usize::MAX {
+                        return Err(SplitError::plan_invalid("REQ-PLAN-1", format!("parts[{}].units", p.id), format!("unit {u} is outside the graph or in two parts")));
+                    }
+                    part[u] = p.id;
+                }
+            }
+        }
+        if let Some(u) = part.iter().position(|&p| p == usize::MAX) {
+            return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part")));
+        }
+        Ok(part)
+    }
+}
