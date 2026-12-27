@@ -54,6 +54,7 @@ pub mod json;
 pub mod measures;
 pub mod partition;
 pub mod placement;
+pub mod problem_file;
 pub mod rational;
 pub mod resource;
 pub mod sha256;
