@@ -280,6 +280,8 @@ pub(crate) enum Attr {
     Tensor(Tensor),
     Floats(Vec<f64>),
     Ints(Vec<i64>),
+    /// A text (ONNX `STRING`), such as `auto_pad` of `Conv`.
+    Str(String),
     Other,
 }
 
@@ -320,6 +322,7 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     let mut p = Pb::new(bytes);
     let mut name = String::new();
     let (mut f, mut i, mut t) = (None, None, None);
+    let mut st = None;
     let (mut fs, mut is) = (Vec::new(), Vec::new());
     let (mut kind, mut other) = (0u64, false);
     while let Some((field, val)) = p.next()? {
@@ -327,11 +330,12 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
             (1, Val::Bytes(b)) => name = text(b),
             (2, Val::Fixed32(v)) => f = Some(f64::from(f32::from_bits(v))),
             (3, Val::Varint(v)) => i = Some(v as i64),
+            (4, Val::Bytes(b)) => st = Some(text(b)),
             (5, Val::Bytes(b)) => t = Some(Tensor::from_bytes(b)?),
             (7, v) => floats32(v, &mut fs)?,
             (8, v) => ints(v, &mut is)?,
             (20, Val::Varint(v)) => kind = v,
-            (4 | 6 | 9 | 10 | 11, _) => other = true,
+            (6 | 9 | 10 | 11, _) => other = true,
             _ => {}
         }
     }
@@ -339,10 +343,11 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     let attr = match kind {
         1 => Attr::Float(f.unwrap_or(0.0)),
         2 => Attr::Int(i.unwrap_or(0)),
+        3 => Attr::Str(st.unwrap_or_default()),
         4 => t.map_or(Attr::Other, Attr::Tensor),
         6 => Attr::Floats(fs),
         7 => Attr::Ints(is),
-        0 if !other => match (f, i, t) {
+        0 if !other && st.is_none() => match (f, i, t) {
             (Some(v), None, None) => Attr::Float(v),
             (None, Some(v), None) => Attr::Int(v),
             (None, None, Some(v)) => Attr::Tensor(v),
@@ -402,6 +407,12 @@ impl Model {
     /// ([`onnx_ops::Coverage::require_model_supported`]).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Model> {
         onnx_ops::scan_bytes(bytes)?.require_model_supported()?;
+        Model::parse(bytes)
+    }
+
+    /// Reads a model without asking whether its operators can be run here ([`crate::opgraph`] reads more
+    /// operators than [`Model::run`] evaluates, and checks them itself).
+    pub(crate) fn parse(bytes: &[u8]) -> SplitResult<Model> {
         let mut p = Pb::new(bytes);
         let mut graph: Option<&[u8]> = None;
         while let Some((field, val)) = p.next()? {
