@@ -1,0 +1,9 @@
+# Brief for agent a (dyne#561, 2026-12-27)
+
+Written by the coordinating agent (an AI assistant, Claude Code). Read brief-common.md first.
+
+YOUR AREA: A — the device map. Branch `561-device-map`. Files: new modules under crates/dyne-split/src/ (suggested `device_map.rs`, `resource.rs`, `device_graph.rs`) and their tests.
+1. In your first 30 minutes push the public types and function signatures (compiling, bodies may be `todo!()` behind tests marked as not yet written — no ignored existing tests): the parsed `device.yaml`, `resource.yaml`, `DeviceGraph` (devices as points, pairs that can talk directly as edges, per-network effective bandwidth, latency, energy per bit, hop count and path between any two devices as the list of devices and of networks, path to the cloud). Agent D builds the matcher on these, so tell D (through the coordinator) the names as soon as they are pushed. Map onto the existing `Device`, `Link`, `Devices` types in dyne-split where they fit, and record the mapping.
+2. Then implement: REQ-MAP-1 (device map required, `E_NO_DEVICE_MAP`; `--nodes N` / `--parts` only generate a device.yaml of N identical devices on one wired network, and the generated content is recorded), REQ-MAP-8 (defaults filled and marked, canonical resource.yaml, same bytes from the same device.yaml, SHA-256, revision, observed state fields), section 7.2's format and defaults (class defaults go into your mapping file), and of REQ-MAP-7 the path recording and the case of two groups of devices joined by one thin network (wireless networks share bandwidth; wired are per pair).
+3. `dyne resource device.yaml -o resource.yaml` as a library function plus a thin binary, if time allows after 1 and 2.
+Use agent C's error type once it is on the integration branch (until then a local enum with the same codes).

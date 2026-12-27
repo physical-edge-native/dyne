@@ -1,0 +1,10 @@
+# Brief for agent c (dyne#561, 2026-12-27)
+
+Written by the coordinating agent (an AI assistant, Claude Code). Read brief-common.md first.
+
+YOUR AREA: C — errors, ONNX, the status report, and the existing tests. Branch `561-errors-onnx`. Files: a new error module in crates/dyne-split/src/ (suggested `error.rs`), the ONNX entry (scripts/onnx_import.py and whatever Rust it needs), docs/STATUS_REPORT.md, docs/SPEC_MAPPING.md, docs/OPEN_QUESTIONS.md.
+1. In your first 30 minutes push the structured error type (REQ-ERR-1): every code of section 16's table with its `details`, serialised as canonical JSON `{ "code", "message", "details" }`, plus a helper that writes outputs to a temporary directory and renames at the end so a failure leaves no partial files (REQ-ERR-2). Agents A, B and D use it: tell them (through the coordinator) the names as soon as they are pushed.
+2. Section 0.3: investigate the nine points on the current main and write docs/STATUS_REPORT.md (facts with file and line references; say "not present" plainly). Send the coordinator the nine answers in a message as soon as they are written — the maintainer is waiting for them.
+3. REQ-IN-5, today's part: a model with unsupported ONNX operators stops with `E_UNSUPPORTED_OP`, listing every unsupported operator name, its count and the first node name where it appears (all of them, not just the first), as the JSON error on standard error with a non-zero exit, leaving no partial output. Today the importer is Python; INV-6 puts logic in Rust. Decide the smallest correct route (for example a small Rust reader of the ONNX graph's node list, called by the script), and write the choice down.
+4. Keep the three shared documents assembled from the other agents' files under docs/spec-2026-12-27/, in the form of section 20.
+5. Item 7 of section 0.1: after each merge into `spec-2026-12-27`, run the whole of `bash scripts/ci-check.sh` on the integration branch and report failures to the coordinator with the failing step and the pull request that caused it.
