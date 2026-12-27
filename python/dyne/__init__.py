@@ -138,9 +138,10 @@ def resource(device_yaml, output):
         return f.read()
 
 
-def run(directory, steps=None, verify_single=False, input_seed=None):
+def run(directory, steps=None, verify_single=False, input_seed=None, stats=None):
     """`dyne run <directory>`: runs the plan of an output directory. Returns what the command printed; with
-    `verify_single`, a run that does not equal one device is a DyneError."""
+    `verify_single`, a run that does not equal one device is a DyneError. `stats` is the path of a JSON file the
+    command writes: the final value of every unit and what every interface exchanged."""
     args = ["run", directory]
     if steps is not None:
         args += ["--steps", str(steps)]
@@ -148,6 +149,8 @@ def run(directory, steps=None, verify_single=False, input_seed=None):
         args += ["--verify-single"]
     if input_seed is not None:
         args += ["--input-seed", str(input_seed)]
+    if stats is not None:
+        args += ["--stats", stats]
     return _call(*args)
 
 
@@ -158,10 +161,10 @@ def verify(directory):
 
 def onnx_coverage(model):
     """`dyne onnx-coverage <model.onnx>`: the operators the model uses as a list of
-    `(operator, count, supported)`."""
+    `(operator, count, inference, training)`: whether a split runs the operator's inference, and its training."""
     rows = []
     for line in _call("onnx-coverage", model).splitlines():
-        if "\t" in line:  # the last line is the share of supported kinds
-            op, count, state = line.split("\t")
-            rows.append((op, int(count), state == "supported"))
+        if "\t" in line:  # the last lines are the shares of supported kinds
+            op, count, inference, training = line.split("\t")
+            rows.append((op, int(count), inference == "inference:yes", training == "training:yes"))
     return rows
