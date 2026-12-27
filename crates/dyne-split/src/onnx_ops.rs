@@ -35,10 +35,11 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 /// activations that [`crate::dense`] and `scripts/onnx_import.py` take, and the operators of [`crate::opgraph`]
 /// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
-    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu", "Erf",
-    "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu",
-    "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu", "Reshape", "ScatterND", "Sigmoid",
-    "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose", "Unsqueeze",
+    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu",
+    "Equal", "Erf", "Expand", "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity",
+    "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu",
+    "Reshape", "ScatterND", "Shape", "Sigmoid", "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose",
+    "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -81,7 +82,9 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Conv", true, true),
     ("Div", true, true),
     ("Elu", true, true),
+    ("Equal", true, true),
     ("Erf", true, true),
+    ("Expand", true, true),
     ("Flatten", true, true),
     ("Gather", true, true),
     ("Gelu", true, true),
@@ -99,6 +102,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Relu", true, true),
     ("Reshape", true, true),
     ("ScatterND", true, true),
+    ("Shape", true, true),
     ("Sigmoid", true, true),
     ("Slice", true, true),
     ("Softmax", true, true),
@@ -108,6 +112,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Tanh", true, true),
     ("Transpose", true, true),
     ("Unsqueeze", true, true),
+    ("Where", true, true),
 ];
 
 fn entry(domain: &str, op: &str) -> Option<&'static (&'static str, bool, bool)> {

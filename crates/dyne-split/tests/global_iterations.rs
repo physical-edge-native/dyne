@@ -62,3 +62,38 @@ fn the_count_does_not_grow_with_the_parts_and_the_correction_helps() {
     }
     assert!(with[2] <= 2 * with[0], "8 devices need {} rounds, 2 devices {}", with[2], with[0]);
 }
+
+/// The global component stops answering after some iterations: the parts go on alone and still converge, in
+/// more rounds than with it and fewer than without it from the start.
+#[test]
+fn the_parts_go_on_when_the_global_component_is_lost() {
+    use dyne_split::global::{solve_plan_with, GlobalOptions};
+    let points = 48u32;
+    let rhs = vec![0.5f64; points as usize];
+    let options = PlanOptions { tolerance: Rational::new(1, 1_000_000).unwrap(), max_exchanges: 2_000_000, ..PlanOptions::default() };
+    let p = split(points, 4, &options);
+    let with = solve_plan(&p.demand, &p.plan, &rhs, true).unwrap();
+    let without = solve_plan(&p.demand, &p.plan, &rhs, false).unwrap();
+    // no loss: the same run as solve_plan
+    let same = solve_plan_with(&p.demand, &p.plan, &rhs, &GlobalOptions { use_global: true, global_until: None }).unwrap();
+    assert_eq!(same, with);
+    assert_eq!(with.global_lost_after, None);
+    assert_eq!(with.residual_history.len() as u64, with.iterations);
+    assert_eq!(with.residual_history.last().copied(), Some(with.residual_max));
+    assert_eq!(with.sweeps_per_part, vec![with.sweeps; 4]);
+    let k = with.iterations / 4;
+    let lost = solve_plan_with(&p.demand, &p.plan, &rhs, &GlobalOptions { use_global: true, global_until: Some(k) }).unwrap();
+    assert!(lost.converged);
+    assert_eq!(lost.global_lost_after, Some(k));
+    // up to the loss the run is the one with the global component
+    assert!(lost.residual_history[..k as usize].iter().zip(&with.residual_history).all(|(a, b)| a.to_bits() == b.to_bits()));
+    // no summary or correction after it: one summary per part and check, one correction per part and sweep
+    assert_eq!((lost.summaries, lost.corrections), (4 * k, 4 * k));
+    assert!(with.iterations < lost.iterations && lost.iterations < without.iterations, "{} < {} < {}", with.iterations, lost.iterations, without.iterations);
+    assert_eq!(lost.sweeps_per_part, vec![lost.sweeps; 4]);
+    let worst = lost.values.iter().zip(&with.values).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(worst < 1e-2, "the two solutions differ by {worst}");
+    // lost from the start: the run without it
+    let never = solve_plan_with(&p.demand, &p.plan, &rhs, &GlobalOptions { use_global: true, global_until: Some(0) }).unwrap();
+    assert_eq!((never.values, never.iterations, never.summaries), (without.values.clone(), without.iterations, 0));
+}

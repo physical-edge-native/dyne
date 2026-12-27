@@ -43,6 +43,7 @@ pub mod boards_sim;
 pub mod blocks;
 pub mod build;
 pub mod builtin_run;
+pub mod multirate_run;
 pub mod central;
 pub mod clock;
 #[cfg(feature = "std")]

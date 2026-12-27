@@ -131,6 +131,9 @@ pub struct PlanPart {
     pub compute: u64,
     /// `classical`, `neural` or `hybrid`.
     pub solver: String,
+    /// What the part is generated for (REQ-MAP-3): the device's class (`gpu`, `cpu`, `mcu`) and the number format
+    /// (`f64`, `f32`, `f16`, `q15.16`, ...); a floating-point model's data type wins over the device's format.
+    pub target: (String, String),
     /// The part's description for its device, relative to the plan (`parts/part-0000.json`), and its hash.
     /// `None` for a graph given directly: it has no update rule, so only the plan is written (REQ-IR-6).
     pub artifact: Option<String>,
@@ -279,6 +282,11 @@ pub struct PlanGlobal {
     pub bytes_per_part: u64,
     /// The path from each part's device to the global component's device, by identifiers.
     pub links: Vec<Vec<String>>,
+    /// For a global model that is a file of its own ([`crate::sn`]): the file, its hash, and how it serves a
+    /// domain of another size (`size_free` or `retrained`). `None` otherwise; written only when present.
+    pub artifact: Option<String>,
+    pub artifact_sha256: Option<String>,
+    pub form: Option<String>,
 }
 
 /// A conserved quantity and how its conservation is kept across the split.
@@ -315,11 +323,46 @@ pub struct Guarantees {
     /// which it reaches the solution of the plain single-device iteration. `None` otherwise.
     pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
+    /// For a model that was rebuilt and is compared by a measure (`equivalence` is `task_metric`): the measure.
+    /// `None` otherwise; written only when present.
+    pub task_metric: Option<TaskMetric>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
     /// ([`crate::heal::Recovery::Reconstruct`]). Written only when set.
     pub recovery: Option<String>,
+    /// For the task `train`: `bit_exact` or `deterministic` (REQ-TASK-3). Written only when present.
+    pub training: Option<String>,
+    /// With a part on a fixed-point device and a run stated: the error bound of rounding to nearest. Written only
+    /// when present.
+    pub fixed_point: Option<FixedPoint>,
+}
+
+/// The recorded bound of a run in fixed point (REQ-MAP-3): `steps * operations * 2^-(fraction bits + 1)`, for
+/// the format with the fewest fraction bits among the parts, and the magnitude the values were assumed to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedPoint {
+    pub format: String,
+    pub steps: u64,
+    pub operations: u64,
+    pub bound: Ratio,
+    pub magnitude: Ratio,
+}
+
+/// The measure of a rebuilt model against its original, on data set aside ([`crate::sn`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskMetric {
+    /// The measure's name, for example `one_minus_relative_l2`.
+    pub metric: String,
+    /// The value reached, as the shortest text that reads back to the same 64-bit number.
+    pub value: String,
+    /// The value the measure had to reach; `None` when none was set: the value is recorded and reported, and
+    /// nothing is passed or failed on it (`null` in the JSON).
+    pub threshold: Option<Ratio>,
+    pub data_sha256: String,
+    pub seed: u64,
+    /// Training steps (0 for a conversion without training).
+    pub steps: u64,
 }
 
 /// The reasons of one decision (REQ-SP-8).
@@ -467,6 +510,15 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// The data type of the model, if it has one of its own (a network's weights): a floating-point type wins
+    /// over a device's number format in `parts[].target`.
+    pub model_dtype: Option<crate::device_map::Numeric>,
+    /// For a plan with the task `train`: `bit_exact` or `deterministic` (REQ-TASK-3), recorded as
+    /// `guarantees.training`.
+    pub train_guarantee: Option<String>,
+    /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
+    /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
+    pub fixed_point_run: Option<(u64, u64, Ratio)>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2); 1/100000 by default.
     pub realtime_tolerance: Ratio,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
@@ -492,6 +544,9 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            model_dtype: None,
+            train_guarantee: None,
+            fixed_point_run: None,
             realtime_tolerance: ratio(1, 100_000),
             task: "infer".to_string(),
             allow_unverified: false,
@@ -733,6 +788,9 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             per_step: "each_iteration".to_string(),
             bytes_per_part: bytes,
             links,
+            artifact: None,
+            artifact_sha256: None,
+            form: None,
         })
     };
     let networks: Vec<PlanNetwork> = supply
@@ -753,6 +811,10 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             memory_bytes: p.memory_bytes,
             compute: p.compute,
             solver: options.solver.clone(),
+            target: {
+                let d = &supply.devices[p.device];
+                (d.class.name().to_string(), crate::device_graph::target_numeric(d.numeric, options.model_dtype).name())
+            },
             artifact: options.artifacts.then(|| format!("parts/part-{:04}.json", p.id)),
             artifact_sha256: None,
             checkpoint_on: Vec::new(),
@@ -786,9 +848,30 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime { Some(options.realtime_tolerance) } else { global.as_ref().map(|_| options.tolerance) },
+        task_metric: None,
         conservation,
         stability: options.stability.clone(),
         recovery: None,
+        training: if options.task == "train" { Some(options.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string())) } else { None },
+        fixed_point: options.fixed_point_run.and_then(|(steps, operations, magnitude)| {
+            // the coarsest fixed-point format among the parts
+            let mut coarsest: Option<(u8, String)> = None;
+            for p in &m.parts {
+                let d = &supply.devices[p.device];
+                if let crate::device_map::Numeric::Fixed { frac_bits, .. } = crate::device_graph::target_numeric(d.numeric, options.model_dtype) {
+                    if coarsest.as_ref().is_none_or(|(f, _)| frac_bits < *f) {
+                        coarsest = Some((frac_bits, crate::device_graph::target_numeric(d.numeric, options.model_dtype).name()));
+                    }
+                }
+            }
+            coarsest.map(|(frac, format)| FixedPoint {
+                format,
+                steps,
+                operations,
+                bound: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
+                magnitude,
+            })
+        }),
     };
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
     let mut analysis = options.analysis.clone();
@@ -1236,6 +1319,7 @@ impl PartitionPlan {
                     ("memory_bytes", J::Num(p.memory_bytes as u128)),
                     ("compute", J::Num(p.compute as u128)),
                     ("solver", J::s(p.solver.clone())),
+                    ("target", J::Obj(vec![("class", J::s(p.target.0.clone())), ("numeric", J::s(p.target.1.clone()))])),
                     ("artifact", J::opt(&p.artifact)),
                     ("artifact_sha256", J::opt(&p.artifact_sha256)),
                 ];
@@ -1306,7 +1390,8 @@ impl PartitionPlan {
             .collect();
         let global = match &self.global {
             None => J::Null,
-            Some(g) => J::Obj(vec![
+            Some(g) => J::Obj({
+                let mut members = vec![
                 ("kind", J::s(g.kind.clone())),
                 ("device", J::s(g.device.clone())),
                 ("fields", J::Arr(g.fields.iter().map(|&f| J::Num(f as u128)).collect())),
@@ -1317,13 +1402,32 @@ impl PartitionPlan {
                 ("per_step", J::s(g.per_step.clone())),
                 ("bytes_per_part", J::Num(g.bytes_per_part as u128)),
                 ("links", J::Arr(g.links.iter().map(|l| J::Arr(l.iter().map(|d| J::s(d.clone())).collect())).collect())),
-            ]),
+                ];
+                for (key, value) in [("artifact", &g.artifact), ("artifact_sha256", &g.artifact_sha256), ("form", &g.form)] {
+                    if let Some(v) = value {
+                        members.push((key, J::s(v.clone())));
+                    }
+                }
+                members
+            }),
         };
         let st = &self.guarantees.stability;
         let mut guarantees = vec![
             (
                 "equivalence",
                 match (&self.guarantees.equivalence_reference, self.guarantees.equivalence_tolerance) {
+                    _ if self.guarantees.task_metric.is_some() => {
+                        let m = self.guarantees.task_metric.as_ref().expect("checked");
+                        J::Obj(vec![
+                            ("kind", J::s(self.guarantees.equivalence.clone())),
+                            ("metric", J::s(m.metric.clone())),
+                            ("value", J::s(m.value.clone())),
+                            ("threshold", m.threshold.map_or(J::Null, |t| J::s(t.text()))),
+                            ("data_sha256", J::s(m.data_sha256.clone())),
+                            ("seed", J::Num(u128::from(m.seed))),
+                            ("steps", J::Num(u128::from(m.steps))),
+                        ])
+                    }
                     (Some(r), Some(t)) => J::Obj(vec![
                         ("kind", J::s(self.guarantees.equivalence.clone())),
                         ("reference", J::s(r.clone())),
@@ -1341,6 +1445,21 @@ impl PartitionPlan {
         ];
         if let Some(r) = &self.guarantees.recovery {
             guarantees.push(("recovery", J::s(r.clone())));
+        }
+        if let Some(t) = &self.guarantees.training {
+            guarantees.push(("training", J::s(t.clone())));
+        }
+        if let Some(f) = &self.guarantees.fixed_point {
+            guarantees.push((
+                "fixed_point",
+                J::Obj(vec![
+                    ("format", J::s(f.format.clone())),
+                    ("steps", J::Num(f.steps as u128)),
+                    ("operations", J::Num(f.operations as u128)),
+                    ("bound", J::s(f.bound.text())),
+                    ("magnitude", J::s(f.magnitude.text())),
+                ]),
+            ));
         }
         let guarantees = J::Obj(guarantees);
         let mut fallbacks: Vec<J> = self.fallbacks.iter().map(|(d, p)| J::Obj(vec![("failed_device", J::s(d.clone())), ("plan", J::s(p.clone()))])).collect();
@@ -1566,7 +1685,8 @@ impl PartitionPlan {
         if self.structure_native.global_model != self.global.is_some() {
             return Err(invalid("structure_native.global_model", "it must say whether the plan has a global component"));
         }
-        if self.kind != self.structure_native.kind(self.mode == "exact") {
+        // a rebuilt model (one compared by a measure) is never an exact partition
+        if self.kind != self.structure_native.kind(self.mode == "exact" && self.guarantees.task_metric.is_none()) {
             return Err(invalid("kind", "it does not follow from the four conditions in structure_native and the mode"));
         }
         if self.task != "infer" && self.task != "train" {
@@ -1654,7 +1774,7 @@ pub fn partition_graph(
     // the observed state if the split is made again while running, else the map with its blanks filled
     let resource = devices.resource()?;
     let resource_yaml = resource.to_yaml();
-    let supply = Supply::from_device_graph(&resource.graph());
+    let supply = Supply::from_device_graph(&resource.graph_with(&settings.sharing));
     let mut demand = Demand::from_graph(graph);
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
@@ -1850,6 +1970,10 @@ impl PartitionPlan {
                 memory_bytes: num(p, "parts[]", "memory_bytes")?,
                 compute: num(p, "parts[]", "compute")?,
                 solver: text_of(p, "parts[]", "solver")?,
+                target: {
+                    let t = get(p, "parts[]", "target")?;
+                    (text_of(t, "parts[].target", "class")?, text_of(t, "parts[].target", "numeric")?)
+                },
                 artifact: opt_text(p, "parts[]", "artifact")?,
                 artifact_sha256: opt_text(p, "parts[]", "artifact_sha256")?,
                 checkpoint_on: match p.get("checkpoint_on") {
@@ -1959,6 +2083,9 @@ impl PartitionPlan {
                 per_step: text_of(g, "global", "per_step")?,
                 bytes_per_part: num(g, "global", "bytes_per_part")?,
                 links,
+                artifact: g.get("artifact").and_then(Value::as_str).map(str::to_string),
+                artifact_sha256: g.get("artifact_sha256").and_then(Value::as_str).map(str::to_string),
+                form: g.get("form").and_then(Value::as_str).map(str::to_string),
             })
         };
         let gu = get(&root, "", "guarantees")?;
@@ -1979,6 +2106,20 @@ impl PartitionPlan {
                 None => None,
                 Some(_) => Some(rational(eq, "guarantees.equivalence", "tolerance_to_plain_single_device")?),
             },
+            task_metric: match eq.get("metric") {
+                None => None,
+                Some(_) => Some(TaskMetric {
+                    metric: text_of(eq, "guarantees.equivalence", "metric")?,
+                    value: text_of(eq, "guarantees.equivalence", "value")?,
+                    threshold: match eq.get("threshold") {
+                        Some(t) if !t.is_null() => Some(rational(eq, "guarantees.equivalence", "threshold")?),
+                        _ => None,
+                    },
+                    data_sha256: text_of(eq, "guarantees.equivalence", "data_sha256")?,
+                    seed: num(eq, "guarantees.equivalence", "seed")?,
+                    steps: num(eq, "guarantees.equivalence", "steps")?,
+                }),
+            },
             conservation,
             stability: Stability {
                 status: text_of(st, "guarantees.stability", "status")?,
@@ -1986,6 +2127,20 @@ impl PartitionPlan {
                 evidence: pairs(st, "guarantees.stability", "evidence", "name", "value")?,
             },
             recovery: opt_key(gu, "guarantees", "recovery")?,
+            training: match gu.get("training") {
+                None => None,
+                Some(_) => Some(text_of(gu, "guarantees", "training")?),
+            },
+            fixed_point: match gu.get("fixed_point") {
+                None => None,
+                Some(f) => Some(FixedPoint {
+                    format: text_of(f, "guarantees.fixed_point", "format")?,
+                    steps: num(f, "guarantees.fixed_point", "steps")?,
+                    operations: num(f, "guarantees.fixed_point", "operations")?,
+                    bound: rational(f, "guarantees.fixed_point", "bound")?,
+                    magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
+                }),
+            },
         };
         let (mut fallbacks, mut single_points) = (Vec::new(), Vec::new());
         for f in list(&root, "", "fallbacks")? {
