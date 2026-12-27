@@ -97,7 +97,7 @@ devices:
     flops: 20000000
     memory_bytes: 262144
     fpu: false
-    numeric: q15.16
+    numeric: f64
     pos: null
     zone: null
     sensors: []
@@ -202,6 +202,10 @@ fn blanks_are_filled_and_marked_and_the_text_is_canonical() {
     assert_eq!((decimal(radio.bandwidth_bps), decimal(radio.latency_s), decimal(radio.energy_j_per_bit)), ("1000000".into(), "0.005".into(), "0.00000005".into()));
     assert_eq!(radio.strength, Rational::ONE);
     assert_eq!(class_defaults(DeviceClass::Mcu).memory_bytes, 262144);
+    // a microcontroller computes in 64-bit floating point unless its map names a fixed-point format
+    assert_eq!((class_defaults(DeviceClass::Mcu).numeric, class_defaults(DeviceClass::Mcu).fpu), (Numeric::F64, false));
+    assert_eq!(class_defaults(DeviceClass::Cpu).numeric, Numeric::F64);
+    assert_eq!(class_defaults(DeviceClass::Gpu).numeric, Numeric::F32);
 
     // the same device.yaml gives the same bytes, and so does the same content written another way: other order
     // of entries and keys, block lists, comments, other spellings of the same numbers
