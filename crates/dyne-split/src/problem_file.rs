@@ -53,8 +53,14 @@
 //! [`ProblemFile::initial`]; it is not part of the instance or of any hash, because it does not change the graph.
 //! For `poisson` the pattern is the right-hand side `f`.
 //!
+//! **A shape from a file.** `[geometry] kind = "voxel_file"` with `file = "room.vox"` and `sha256 = "…"`: one
+//! byte per grid cell, cell `(x, y, z)` at `x + nx * (y + ny * z)`; 0 open space, 1 solid, 2 an opening. The
+//! file's length must be the number of grid points and its SHA-256 the stated one, else `E_BAD_INPUT`. The
+//! instance's hash contains the file's SHA-256. [`read_file`] loads it (a relative path is relative to the
+//! problem file); [`parse`] alone only records it ([`ProblemFile::apply_voxels`] takes the bytes).
+//!
 //! Not read yet, and refused with `E_BAD_INPUT` rather than ignored: a coefficient given as a file (values per
-//! place), `geometry.kind = "voxel_file"`, and initial values from a file. Build the [`ProblemInstance`] in code
+//! place) and initial values from a file. Build the [`ProblemInstance`] in code
 //! for those.
 //!
 //! The reader knows only the part of TOML this file needs: tables, `key = value` with a string, a number, or a
@@ -84,6 +90,45 @@ pub struct ProblemFile {
     pub initial: Initial,
     /// The velocity over the steps, for a flow that changes during the run (empty: it does not).
     pub velocity_schedule: crate::flow_run::FlowSchedule,
+    /// The voxel file of the shape, when `[geometry] kind = "voxel_file"`: its path as written and its SHA-256.
+    /// [`read_file`] loads it; after [`parse`] alone, give its bytes to [`ProblemFile::apply_voxels`].
+    pub voxel: Option<VoxelFile>,
+}
+
+/// A voxel file named by a problem file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoxelFile {
+    /// The path as written in the problem file (relative paths are relative to the problem file).
+    pub file: String,
+    /// The SHA-256 the problem file states, 64 hexadecimal digits in lower case.
+    pub sha256: String,
+}
+
+impl ProblemFile {
+    /// Sets the shape from the bytes of the voxel file: one byte per grid cell, cell `(x, y, z)` at
+    /// `x + nx * (y + ny * z)` (x varies fastest); 0 is open space, 1 is solid, 2 is an opening (a door, a
+    /// window: open like 0, kept apart in the file). The length must be the number of grid points and the
+    /// SHA-256 the one the problem file states; anything else is `E_BAD_INPUT`. The instance's hash then
+    /// contains the file's SHA-256.
+    pub fn apply_voxels(&mut self, bytes: &[u8]) -> Result<(), GraphError> {
+        let Some(v) = &self.voxel else {
+            return Err(GraphError::new("[geometry]", "the problem does not name a voxel file"));
+        };
+        let cells: usize = self.instance.grid.iter().map(|&n| n as usize).product();
+        if bytes.len() != cells {
+            return Err(GraphError::new(v.file.clone(), format!("the voxel file has {} bytes and the grid has {cells} points", bytes.len())));
+        }
+        if let Some(at) = bytes.iter().position(|&b| b > 2) {
+            return Err(GraphError::new(v.file.clone(), format!("byte {at} is {}: a cell is 0 (open), 1 (solid) or 2 (opening)", bytes[at])));
+        }
+        let found = crate::sha256::sha256_hex(bytes);
+        if found != v.sha256 {
+            return Err(GraphError::new(v.file.clone(), format!("the voxel file's SHA-256 is {found}, the problem file states {}", v.sha256)));
+        }
+        self.instance.solid = Some(bytes.iter().map(|&b| b == 1).collect());
+        self.instance.voxel_sha256 = Some(found);
+        Ok(())
+    }
 }
 
 /// A named pattern of initial values.
@@ -140,6 +185,9 @@ impl ProblemFile {
 
     /// The problem's coupling graph: [`instantiate`] of the template and the instance.
     pub fn graph(&self) -> Result<Instantiated, GraphError> {
+        if self.voxel.is_some() && self.instance.voxel_sha256.is_none() {
+            return Err(GraphError::new("[geometry]", "the voxel file is named but was not loaded: read the problem with read_file, or give its bytes to apply_voxels"));
+        }
         instantiate(&self.template(), &self.instance)
     }
 }
@@ -248,6 +296,7 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     let mut coefficients: Vec<(String, Rational)> = Vec::new();
     let mut boundary = Boundary::Insulated;
     let (mut source_every, mut initial) = (1u32, Initial::default());
+    let (mut voxel_kind, mut voxel_path, mut voxel_hash): (bool, Option<String>, Option<String>) = (false, None, None);
     // (kind or zone name, rows of whole numbers, line)
     let mut sensors: Vec<(String, Vec<Vec<u64>>, usize)> = Vec::new();
     let mut zones: Vec<(String, Vec<Vec<u64>>, usize)> = Vec::new();
@@ -378,9 +427,17 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
             },
             ("geometry", "kind") => match string(&v, line, key)? {
                 "box" => {}
-                "voxel_file" => return bad(line, "geometry from a voxel file is not read yet"),
+                "voxel_file" => voxel_kind = true,
                 _ => return bad(line, "`kind` must be \"box\" or \"voxel_file\""),
             },
+            ("geometry", "file") => voxel_path = Some(string(&v, line, key)?.to_string()),
+            ("geometry", "sha256") => {
+                let h = string(&v, line, key)?;
+                if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                    return bad(line, "`sha256` must be 64 hexadecimal digits in lower case");
+                }
+                voxel_hash = Some(h.to_string());
+            }
             ("", _) => return bad(line, "a key before the first table"),
             _ => return bad(line, format!("unknown key `{key}` in [{table}]")),
         }
@@ -470,16 +527,29 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     if !velocity_schedule.entries.is_empty() && kind != "advection_upwind" {
         return Err(GraphError::new("[flow]", "`velocity_schedule` belongs to the kind \"advection_upwind\""));
     }
-    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial, velocity_schedule })
+    let voxel = match (voxel_kind, voxel_path, voxel_hash) {
+        (true, Some(file), Some(sha256)) => Some(VoxelFile { file, sha256 }),
+        (true, _, _) => return Err(GraphError::new("[geometry]", "`kind = \"voxel_file\"` needs `file` and `sha256`")),
+        (false, None, None) => None,
+        (false, _, _) => return Err(GraphError::new("[geometry]", "`file` and `sha256` belong to `kind = \"voxel_file\"`")),
+    };
+    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial, velocity_schedule, voxel })
 }
 
 /// Reads a problem file from disk. A file that cannot be read is an `E_BAD_INPUT` too.
 #[cfg(feature = "std")]
 pub fn read_file(path: &std::path::Path) -> Result<ProblemFile, GraphError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(e) => Err(GraphError::new(format!("{}", path.display()), format!("cannot read the file: {e}"))),
+    let mut problem = match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text)?,
+        Err(e) => return Err(GraphError::new(format!("{}", path.display()), format!("cannot read the file: {e}"))),
+    };
+    if let Some(v) = problem.voxel.clone() {
+        // a relative path is relative to the problem file
+        let at = path.parent().map_or_else(|| std::path::PathBuf::from(&v.file), |dir| dir.join(&v.file));
+        let bytes = std::fs::read(&at).map_err(|e| GraphError::new(format!("{}", at.display()), format!("cannot read the voxel file: {e}")))?;
+        problem.apply_voxels(&bytes)?;
     }
+    Ok(problem)
 }
 
 #[cfg(test)]
@@ -639,7 +709,7 @@ kind = "box"             # "box" | "voxel_file"
         assert!(parse(&FILE.replace("dt = 0.001", "")).unwrap_err().reason.contains("dt"));
         assert!(parse(&FILE.replace("dt = 0.001", "dt = -0.001")).is_err());
         assert!(parse(&FILE.replace("[geometry]", "[weather]")).is_err());
-        assert!(parse(&FILE.replace("\"box\"", "\"voxel_file\"")).unwrap_err().reason.contains("not read yet"));
+        assert!(parse(&FILE.replace("\"box\"", "\"voxel_file\"")).unwrap_err().reason.contains("needs `file` and `sha256`"));
         assert!(parse(&FILE.replace("alpha = 0.5", "alpha = \"alpha.csv\"")).unwrap_err().reason.contains("not read from files yet"));
         assert!(parse(&FILE.replace("alpha = 0.5", "alpha = 0.5\nalpha = 0.6")).is_err());
         assert!(parse(&FILE.replace("spacing = 0.05", "colour = 3")).is_err());

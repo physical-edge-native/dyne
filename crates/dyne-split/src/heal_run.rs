@@ -1,0 +1,786 @@
+//! Running a plan while devices are lost, return, move, join and leave (issue #561).
+//!
+//! [`HealRun`] is the runtime of self-healing in one process: every device of the plan is simulated, time comes
+//! from a replaceable [`Clock`], and the computation itself is a [`Stepper`] (a built-in solver, or the stand-in
+//! update of a graph given without its model). A test, or a caller that tries out a device map, takes devices
+//! away ([`HealRun::lose`]), brings them back ([`HealRun::bring_back`]), changes `device.yaml` (through the
+//! [`ResourceKeeper`]) and reads what happened from [`RunStats`].
+//!
+//! # What happens when
+//!
+//! Every call of [`HealRun::step`] first lets every simulated device that is up send its heartbeat (if a
+//! heartbeat interval has passed), then lets the keeper look at the time and at `device.yaml`, then handles each
+//! change of `resource.yaml`, and then computes one step if it can (a round in which the plan was replaced
+//! computes nothing: [`Progress::Switched`]).
+//!
+//! **A device of the running plan is lost.** In the exact mode the others cannot finish the step that needs its
+//! values: `step` returns [`Progress::Waiting`] until the silence is noticed. Then, by the way of restoring state
+//! ([`Recovery`]):
+//!
+//! - `rollback`: every device goes back to the last step `c` for which all states were saved (every
+//!   `checkpoint_interval` steps; a save counts when the devices that keep it have confirmed it), switches to
+//!   the fallback plan at step `c`, and runs again from there. External inputs of the steps run again come from
+//!   the record, not from the source. In the exact mode the result equals the run without the loss bit for bit.
+//! - `reconstruct`: nothing goes back. At the switch step the lost part's values are made up: the values its
+//!   neighbours last received from it are kept, the others are the solution of Laplace's equation between them
+//!   (on a chain: the straight line; towards an insulated end: the nearest known value; next to a fixed boundary
+//!   value: that value), and then all of the part's values are shifted so that their sum is the last sum the part
+//!   reported (every `summary_interval` steps). Reported in [`RunStats::reconstructed`]; approximate.
+//! - `none`: the run starts again from the initial state under the fallback plan.
+//!
+//! The switch step is one number for all devices: the saved step (`rollback`), the step nobody has finished yet
+//! (`reconstruct`, exact mode), or, in the realtime mode, the step at which the loss was noticed plus the margin
+//! (3 by default); until then the others go on with the last values they received from the lost part.
+//!
+//! After the switch to the fallback plan, the plan is made again for the devices as they are now; it has the same
+//! parts and interfaces as the fallback plan, so nothing is switched and the [`Switch`] says `changed: false`.
+//!
+//! **Any other change** (a device returns, moves, joins, leaves; a network's strength changes; `device.yaml`
+//! changes; the flow turns): the plan is made again by the ordinary split for the observed resource, with new
+//! fallback plans. If its parts and interfaces differ from the running plan's, every unit's state goes from its
+//! old device to its new one before the switch step is computed, and that step and the later ones run under the
+//! new plan. A device that was taken out of `device.yaml` but is up hands its state over like any other.
+//!
+//! **The global component's device is lost**: from the moment it is noticed until the switch, the run reports
+//! `W_DEGRADED` ([`RunStats::degraded`], reason `no_global`). If no fallback plan exists (the device carried
+//! nothing else, or no other device can carry the global component) the degraded stretch stays open.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::{String, ToString};
+use std::vec;
+use std::vec::Vec;
+
+use crate::clock::Clock;
+use crate::device_map::DeviceMapInput;
+use crate::error::SplitError;
+use crate::exec::ExchangeTable;
+use crate::heal::{prepare_with, Cause, Degraded, HealSettings, Prepared, Reconstructed, Recovery, Report, Rewrite, Rollback, RunStats, Switch, SwitchTo};
+use crate::keeper::{Heartbeat, ResourceKeeper};
+use crate::plan::{PartitionPlan, Partitioned};
+use crate::record::{Record, StepRecord};
+
+/// The computation a [`HealRun`] drives: one step of every unit, split as a table says.
+pub trait Stepper {
+    /// The number of units.
+    fn units(&self) -> usize;
+    /// Values per unit in a state (1 unless a unit holds several numbers).
+    fn width(&self) -> usize {
+        1
+    }
+    /// The state before step 0: `units() * width()` values, unit by unit.
+    fn initial(&self) -> Vec<f64>;
+    /// `Err` if `plan` cannot be run by this computation (for example, counted in another exchange form).
+    fn accepts(&self, _plan: &PartitionPlan) -> Result<(), SplitError> {
+        Ok(())
+    }
+    /// The state after step `step` (from 0) from the state before it, computed split as `table` says. In the
+    /// exact mode the result must not depend on the table.
+    fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError>;
+    /// The values held fixed just outside the domain next to `unit` (one per such boundary face); empty for a
+    /// unit inside, or at an insulated edge. Used when lost values are made up.
+    fn fixed_boundary(&self, _unit: usize) -> Vec<f64> {
+        Vec::new()
+    }
+}
+
+/// A built-in solver as a [`Stepper`]. Today `heat` only: its state is its values, so a run can go on from any
+/// step. (`wave`, `vibration` and `lbm` need a built-in run that continues from a given state.)
+pub struct BuiltinStepper {
+    pub kind: String,
+    pub instance: crate::template::ProblemInstance,
+    pub initial: Vec<f64>,
+}
+
+impl BuiltinStepper {
+    /// From a problem file: its solver, its values and its initial pattern.
+    pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
+        if file.kind != "heat" {
+            return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" cannot yet go on from a saved step; heat can", file.kind)));
+        }
+        let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
+        let n = g(0) * g(1) * g(2);
+        let initial = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
+        Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
+    }
+}
+
+impl Stepper for BuiltinStepper {
+    fn units(&self) -> usize {
+        self.initial.len()
+    }
+    fn initial(&self) -> Vec<f64> {
+        self.initial.clone()
+    }
+    fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        crate::builtin_run::check_form(&self.kind, plan)
+    }
+    fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        let mut run = crate::builtin_run::run_builtin(&self.kind, &self.instance, state, Some(table), 1)?;
+        Ok(run.states.pop().expect("one step was asked for"))
+    }
+}
+
+/// The stand-in update of a coupling graph given without its model: there is no update rule, so every unit
+/// counts its own steps. A unit that is updated once every `i` steps holds, after step `s`, the number
+/// `(s + 1) / i` (whole division). Only splitting, switching, suspended units and the times of outputs can be
+/// checked with it.
+pub struct CountingStepper {
+    /// `interval[u]`: unit `u` is updated once every so many steps.
+    pub interval: Vec<u64>,
+}
+
+impl CountingStepper {
+    pub fn new(demand: &crate::matching::Demand) -> Result<CountingStepper, SplitError> {
+        Ok(CountingStepper { interval: demand.intervals()? })
+    }
+}
+
+impl Stepper for CountingStepper {
+    fn units(&self) -> usize {
+        self.interval.len()
+    }
+    fn initial(&self) -> Vec<f64> {
+        vec![0.0; self.interval.len()]
+    }
+    fn step(&self, step: u64, state: &[f64], _table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        Ok(state.iter().zip(&self.interval).map(|(&x, &i)| if (step + 1) % i.max(1) == 0 { x + 1.0 } else { x }).collect())
+    }
+}
+
+/// What one call of [`HealRun::step`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// The step with this number was computed.
+    Computed(u64),
+    /// Nothing was computed: a device the step needs does not answer, and its loss is not yet established.
+    Waiting,
+    /// Nothing was computed: the plan was replaced, and the step with this number is the first under the new
+    /// plan. [`HealRun::state`] is the state the new plan starts from (after going back, or with made-up values).
+    Switched(u64),
+}
+
+/// External inputs of a step: `(unit, value)`, each added to the unit's first value before the step is computed.
+pub type InputSource = Box<dyn FnMut(u64) -> Vec<(usize, f64)>>;
+
+/// The ordinary split a [`HealRun`] makes plans with.
+pub type SplitFn<'a> = Box<dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError> + 'a>;
+
+/// A switch that was announced for a later step (realtime mode).
+struct Pending {
+    step: u64,
+    cause: Cause,
+    to: SwitchTo,
+    next: Prepared,
+    /// The lost device whose part is made up at the switch, with the units it held.
+    lost: Option<(String, Vec<usize>, usize)>,
+    decided_ns: u64,
+}
+
+/// A plan running under self-healing. See the module's description.
+pub struct HealRun<'a, C: Clock, S: Stepper> {
+    stepper: S,
+    keeper: ResourceKeeper<C>,
+    split: SplitFn<'a>,
+    mode: String,
+    memory_share: (u64, u64),
+    heal: HealSettings,
+    prepared: Prepared,
+    table: ExchangeTable,
+    /// The device of every unit under the running plan.
+    owner: Vec<String>,
+    state: Vec<f64>,
+    /// The next step to compute.
+    step: u64,
+    /// Simulated devices that are up (send heartbeats and compute).
+    up: BTreeMap<String, bool>,
+    beat_ns: BTreeMap<String, u64>,
+    /// Units whose device is down or that are suspended: they keep their values.
+    frozen: Vec<bool>,
+    /// The last save every device has: the step and the state before it.
+    saved: (u64, Vec<f64>),
+    /// The last sum each unit's part reported, as `(step, sum per value of the width)` per part of the running plan.
+    sums: Vec<Vec<f64>>,
+    pending: Option<Pending>,
+    inputs: Option<InputSource>,
+    record: Record,
+    stats: RunStats,
+    handled: usize,
+    /// `(step, unit, fault)`: after the step, the unit's first value is changed.
+    faults: Vec<(u64, usize, Fault)>,
+    /// Devices whose heartbeats do not arrive before the given time, though they are up.
+    held: BTreeMap<String, u64>,
+    drops: Drops,
+    /// Messages sent per interface so far, for the every-n-th pattern.
+    sent: BTreeMap<usize, u64>,
+    /// Changes of `resource.yaml` that wait for the next round.
+    queued: Vec<Rewrite>,
+    /// Every plan that was put in place, with the index of its entry in [`RunStats::switches`].
+    installed: Vec<(usize, PartitionPlan)>,
+}
+
+/// A wrong computation, for trying out the record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    /// The amount is added to the value.
+    Add(f64),
+    /// One bit of the value (0: the lowest) is turned over.
+    FlipBit(u32),
+}
+
+/// Interface messages that do not arrive, for trying out a run (the exchange itself is not disturbed in the
+/// exact mode: a message is sent again until it arrives, and only the counts change).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drops {
+    /// Each message is lost with this probability (0 to 1), decided by a generator started from `seed`.
+    pub rate: f64,
+    pub seed: u64,
+    /// Every n-th message of each interface is lost.
+    pub every_nth: Option<u64>,
+    /// Only messages that use this network are lost; `None`: on any network.
+    pub network: Option<String>,
+}
+
+fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
+    Ok(plan.part_of_units(n)?.into_iter().map(|p| plan.parts[p].device.clone()).collect())
+}
+
+impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
+    /// Starts `prepared` (made by [`prepare_with`] with `split` for `devices`) at step 0. `mode` is the plan's
+    /// (`exact` or `realtime`).
+    pub fn new(prepared: Prepared, devices: DeviceMapInput, heal: HealSettings, stepper: S, clock: C, split: SplitFn<'a>) -> Result<HealRun<'a, C, S>, SplitError> {
+        let plan = &prepared.partitioned.plan;
+        stepper.accepts(plan)?;
+        let n = stepper.units();
+        let table = plan.exchange_table(&prepared.partitioned.demand)?;
+        let owner = owners(plan, n)?;
+        let mode = plan.mode.clone();
+        let keeper = ResourceKeeper::new(devices, heal.clone(), clock)?;
+        let up: BTreeMap<String, bool> = keeper.resource().devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
+        let state = stepper.initial();
+        let width = stepper.width();
+        let record = Record::new(n, width, &state, &table.part);
+        let mut run = HealRun {
+            stepper,
+            keeper,
+            split,
+            mode,
+            memory_share: (9, 10),
+            heal,
+            table,
+            owner,
+            saved: (0, state.clone()),
+            sums: Vec::new(),
+            state,
+            step: 0,
+            up,
+            beat_ns: BTreeMap::new(),
+            frozen: vec![false; n],
+            pending: None,
+            inputs: None,
+            record,
+            stats: RunStats::default(),
+            handled: 0,
+            faults: Vec::new(),
+            held: BTreeMap::new(),
+            drops: Drops::default(),
+            sent: BTreeMap::new(),
+            queued: Vec::new(),
+            installed: Vec::new(),
+            prepared,
+        };
+        run.sums = run.part_sums();
+        Ok(run)
+    }
+
+    /// The matcher's share of memory a part may use, if it is not the default 9/10 (for the saves' memory).
+    pub fn with_memory_share(mut self, share: (u64, u64)) -> Self {
+        self.memory_share = share;
+        self
+    }
+
+    /// External inputs, asked for once per step. A step that is run again after going back gets the recorded
+    /// values, not a second call.
+    pub fn with_inputs(mut self, source: InputSource) -> Self {
+        self.inputs = Some(source);
+        self
+    }
+
+    /// The keeper of `resource.yaml`: give it a `device.yaml` to poll, a file to write, observations.
+    pub fn keeper(&mut self) -> &mut ResourceKeeper<C> {
+        &mut self.keeper
+    }
+
+    /// A fault for trying out the record: the device that holds `unit` computes step `step` wrongly, by `amount`
+    /// in the unit's first value. It changes the state after that step.
+    pub fn inject_fault(&mut self, step: u64, unit: usize, amount: f64) {
+        self.faults.push((step, unit, Fault::Add(amount)));
+    }
+
+    /// Like [`HealRun::inject_fault`], with any [`Fault`].
+    pub fn inject(&mut self, step: u64, unit: usize, fault: Fault) {
+        self.faults.push((step, unit, fault));
+    }
+
+    /// The heartbeats of `device` do not arrive until the clock shows `until_ns`, though the device is up and
+    /// computes. Shorter than the timeout, nothing happens; longer, the device is taken as lost and returns.
+    pub fn hold_heartbeats(&mut self, device: &str, until_ns: u64) {
+        self.held.insert(device.to_string(), until_ns);
+    }
+
+    /// Interface messages that do not arrive from now on.
+    pub fn set_drops(&mut self, drops: Drops) {
+        self.drops = drops;
+    }
+
+    /// `count` messages in a row did not arrive on `network`.
+    pub fn lose_messages(&mut self, network: &str, count: u64) -> Result<(), SplitError> {
+        for _ in 0..count {
+            if let Some(r) = self.keeper.delivery(network, false)? {
+                self.queued.push(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// A heartbeat of `device` that carries where the device is. A move to another zone, or of a metre or more,
+    /// is recorded and the plan is made again in the next round.
+    pub fn heartbeat_from(&mut self, device: &str, beat: &Heartbeat) -> Result<(), SplitError> {
+        let changes = self.keeper.heartbeat(device, beat)?;
+        self.queued.extend(changes);
+        Ok(())
+    }
+
+    /// The strength of `network` was observed (0 to 1); the plan is made again in the next round if it changed.
+    pub fn observe_strength(&mut self, network: &str, strength: crate::rational::Rational) -> Result<(), SplitError> {
+        let change = self.keeper.observe_strength(network, strength)?;
+        self.queued.extend(change);
+        Ok(())
+    }
+
+    /// Every plan that was put in place while running, with the index of its entry in [`RunStats::switches`].
+    pub fn installed(&self) -> &[(usize, PartitionPlan)] {
+        &self.installed
+    }
+
+    /// The simulated device `device` stops: no heartbeats, no computing, its state is gone.
+    pub fn lose(&mut self, device: &str) {
+        self.up.insert(device.to_string(), false);
+        for (u, o) in self.owner.iter().enumerate() {
+            if o == device {
+                self.frozen[u] = true;
+            }
+        }
+    }
+
+    /// The simulated device `device` is up (again, or for the first time: a device that joins).
+    pub fn bring_back(&mut self, device: &str) {
+        self.up.insert(device.to_string(), true);
+    }
+
+    /// The state before the next step: `units * width` values.
+    pub fn state(&self) -> &[f64] {
+        &self.state
+    }
+
+    /// The next step to compute.
+    pub fn next_step(&self) -> u64 {
+        self.step
+    }
+
+    /// The running plan.
+    pub fn plan(&self) -> &PartitionPlan {
+        &self.prepared.partitioned.plan
+    }
+
+    /// The running plan with its fallback plans.
+    pub fn prepared(&self) -> &Prepared {
+        &self.prepared
+    }
+
+    pub fn stats(&self) -> &RunStats {
+        &self.stats
+    }
+
+    /// What every device received, step by step, with the hashes of the states.
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    /// The mode of the plan: `exact` or `realtime`.
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    fn part_sums(&self) -> Vec<Vec<f64>> {
+        let w = self.stepper.width();
+        let mut sums = vec![vec![0.0; w]; self.table.parts];
+        for (u, &p) in self.table.part.iter().enumerate() {
+            for k in 0..w {
+                sums[p][k] += self.state[u * w + k];
+            }
+        }
+        sums
+    }
+
+    fn report(&mut self, code: &str, message: String) {
+        self.stats.warnings.push(Report { step: self.step, at_ns: self.keeper.clock().now_ns(), code: code.to_string(), message });
+    }
+
+    fn open_degraded(&mut self, reason: &str, units: Vec<u64>) {
+        if self.stats.degraded.iter().any(|d| d.reason == reason && d.until_step.is_none()) {
+            return;
+        }
+        self.stats.degraded.push(Degraded { from_step: self.step, until_step: None, reason: reason.to_string(), units });
+        self.report("W_DEGRADED", std::format!("running with reduced accuracy from step {}: {reason}", self.step));
+    }
+
+    fn close_degraded(&mut self, reason: &str, at: u64) {
+        for d in self.stats.degraded.iter_mut().filter(|d| d.reason == reason && d.until_step.is_none()) {
+            d.until_step = Some(at);
+        }
+    }
+
+    /// The plan with its fallback plans for the devices as the keeper sees them now.
+    fn prepare_now(&self) -> Result<Prepared, SplitError> {
+        let heal = HealSettings { allow_no_fallback: true, ..self.heal.clone() };
+        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split)
+    }
+
+    /// Puts `next` in place of the running plan at the current step.
+    fn install(&mut self, next: Prepared, cause: Cause, to: SwitchTo, decided_ns: u64) -> Result<(), SplitError> {
+        let plan = &next.partitioned.plan;
+        self.stepper.accepts(plan)?;
+        let n = self.stepper.units();
+        let table = plan.exchange_table(&next.partitioned.demand)?;
+        let owner = owners(plan, n)?;
+        let moved = owner.iter().zip(&self.owner).filter(|(a, b)| a != b).count() as u64;
+        self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved });
+        self.table = table;
+        self.owner = owner;
+        self.prepared = next;
+        self.installed.push((self.stats.switches.len() - 1, self.prepared.partitioned.plan.clone()));
+        for u in 0..n {
+            self.frozen[u] = !self.up.get(&self.owner[u]).copied().unwrap_or(false);
+        }
+        self.record.plan_changed(self.step, &self.table.part);
+        self.sums = self.part_sums();
+        if self.plan().global.is_some() {
+            let at = self.step;
+            self.close_degraded("no_global", at);
+        }
+        Ok(())
+    }
+
+    /// Makes up the values of `units` (the part `part` of the plan that is being left) at the current step.
+    fn reconstruct(&mut self, units: &[usize], part: usize) {
+        let w = self.stepper.width();
+        let lost: BTreeMap<usize, usize> = units.iter().enumerate().map(|(i, &u)| (u, i)).collect();
+        // the values the neighbours hold: those of the units the lost part sent to other parts
+        let mut known = vec![false; units.len()];
+        for f in self.table.flows.iter().filter(|f| f.from == part) {
+            for u in &f.units {
+                if let Some(&i) = lost.get(u) {
+                    known[i] = true;
+                }
+            }
+        }
+        // the lost part's own edges, from the graph
+        let demand = &self.prepared.partitioned.demand;
+        let mut nb: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+        for e in &demand.edges {
+            if let (Some(&a), Some(&b)) = (lost.get(&e.src), lost.get(&e.dst)) {
+                if a != b && !nb[a].contains(&b) {
+                    nb[a].push(b);
+                    nb[b].push(a);
+                }
+            }
+        }
+        let fixed: Vec<Vec<f64>> = units.iter().map(|&u| self.stepper.fixed_boundary(u)).collect();
+        for k in 0..w {
+            let mut x: Vec<f64> = units.iter().map(|&u| self.state[u * w + k]).collect();
+            let any_known = known.iter().any(|&b| b) || fixed.iter().any(|f| !f.is_empty());
+            if any_known {
+                let mean = {
+                    let (s, c) = known.iter().zip(&x).filter(|(k, _)| **k).fold((0.0, 0usize), |(s, c), (_, v)| (s + v, c + 1));
+                    if c > 0 {
+                        s / c as f64
+                    } else {
+                        0.0
+                    }
+                };
+                for i in 0..x.len() {
+                    if !known[i] {
+                        x[i] = mean;
+                    }
+                }
+                // Laplace's equation on the unknown units, by sweeps in the order of the units (Gauss-Seidel,
+                // forward then backward) until nothing moves by more than one part in 10^13
+                let scale = x.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                for _ in 0..200_000 {
+                    let mut change = 0.0f64;
+                    let order: Vec<usize> = (0..x.len()).chain((0..x.len()).rev()).collect();
+                    for i in order {
+                        if known[i] {
+                            continue;
+                        }
+                        let count = nb[i].len() + fixed[i].len();
+                        if count == 0 {
+                            continue;
+                        }
+                        let sum: f64 = nb[i].iter().map(|&j| x[j]).sum::<f64>() + fixed[i].iter().sum::<f64>();
+                        let v = sum / count as f64;
+                        change = change.max((v - x[i]).abs());
+                        x[i] = v;
+                    }
+                    if change <= 1e-13 * scale {
+                        break;
+                    }
+                }
+            }
+            // shifted so that the sum is the last one the part reported
+            let sum: f64 = x.iter().sum();
+            let shift = (self.sums[part][k] - sum) / x.len().max(1) as f64;
+            for (i, &u) in units.iter().enumerate() {
+                self.state[u * w + k] = x[i] + shift;
+            }
+        }
+        self.stats.reconstructed.push(Reconstructed { part, step: self.step });
+        self.report("W_DEGRADED", std::format!("the state of part {part} was made up at step {} (reconstructed: approximate)", self.step));
+    }
+
+    /// A device of the running plan was lost.
+    fn heal_loss(&mut self, device: &str, at_ns: u64) -> Result<(), SplitError> {
+        let plan = self.plan().clone();
+        if plan.global.as_ref().is_some_and(|g| g.device == device) {
+            self.open_degraded("no_global", Vec::new());
+        }
+        let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
+            // it carried no part: the plan is made again like after any other change
+            return self.rebuild(Cause::DeviceLost(device.to_string()), at_ns);
+        };
+        let Some(fallback) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device).cloned() else {
+            return Err(SplitError::no_fallback(device, "the device is a single point of failure of the running plan"));
+        };
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
+        // the fallback plan as the plan to run; its own fallback plans are made after the switch
+        let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new() };
+        let cause = Cause::DeviceLost(device.to_string());
+        match self.prepared.recovery {
+            Recovery::Rollback | Recovery::None => {
+                let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
+                self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: c });
+                self.state = state;
+                self.step = c;
+                self.record.go_back(c);
+                self.pending = None;
+                self.install(next, cause.clone(), SwitchTo::Fallback, at_ns)?;
+                self.saved = (c, self.state.clone());
+            }
+            Recovery::Reconstruct => {
+                if self.mode == "realtime" {
+                    self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause: cause.clone(), to: SwitchTo::Fallback, next, lost: Some((device.to_string(), units, part)), decided_ns: at_ns });
+                    return Ok(());
+                }
+                self.reconstruct(&units, part);
+                self.install(next, cause.clone(), SwitchTo::Fallback, at_ns)?;
+            }
+        }
+        // then the plan made again for the devices as they are
+        self.rebuild(cause, at_ns)
+    }
+
+    /// Makes the plan again for the observed resource and switches to it if it differs.
+    fn rebuild(&mut self, cause: Cause, at_ns: u64) -> Result<(), SplitError> {
+        let next = match self.prepare_now() {
+            Ok(p) => p,
+            Err(e) => {
+                // no plan for the devices as they are: the running plan stays, and the reason is reported
+                self.report(e.code.as_str(), std::format!("no new plan after {}: {}", cause.name(), e.message));
+                return Ok(());
+            }
+        };
+        let (new, old) = (&next.partitioned.plan, self.plan());
+        if new.parts == old.parts && new.interfaces == old.interfaces {
+            self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0 });
+            // the fallback plans are kept up to date all the same
+            self.prepared.fallbacks = next.fallbacks;
+            self.prepared.single_points = next.single_points;
+            return Ok(());
+        }
+        if self.mode == "realtime" {
+            self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: None, decided_ns: at_ns });
+            return Ok(());
+        }
+        self.install(next, cause, SwitchTo::Rebuilt, at_ns)
+    }
+
+    fn handle(&mut self, r: &Rewrite) -> Result<(), SplitError> {
+        self.stats.rewrites.push(r.clone());
+        match &r.cause {
+            Cause::DeviceLost(d) => {
+                let d = d.clone();
+                self.heal_loss(&d, r.at_ns)
+            }
+            other => self.rebuild(other.clone(), r.at_ns),
+        }
+    }
+
+    /// Tells the run that the plan must be made again for a reason the keeper does not see (the flow turned).
+    pub fn replan(&mut self, cause: Cause) -> Result<(), SplitError> {
+        let now = self.keeper.clock().now_ns();
+        self.rebuild(cause, now)
+    }
+
+    /// One round: heartbeats, the keeper's look at the time and at `device.yaml`, the handling of what changed,
+    /// and one step if every device it needs is there.
+    pub fn step(&mut self) -> Result<Progress, SplitError> {
+        let now = self.keeper.clock().now_ns();
+        let interval = self.heal.heartbeat_interval_ns;
+        let switched_before = self.stats.switches.iter().filter(|s| s.changed).count();
+        let mut rewrites = std::mem::take(&mut self.queued);
+        let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            if self.held.get(&id).is_some_and(|&until| now < until) {
+                continue;
+            }
+            let due = self.beat_ns.get(&id).is_none_or(|&t| now >= t + interval);
+            if due {
+                self.beat_ns.insert(id.clone(), now);
+                rewrites.extend(self.keeper.heartbeat(&id, &Heartbeat::default())?);
+            }
+        }
+        rewrites.extend(self.keeper.tick()?);
+        for r in &rewrites {
+            self.handle(r)?;
+        }
+        self.stats.bad_device_maps = self.keeper.bad_device_maps();
+        while self.handled < self.keeper.reports().len() {
+            let mut r = self.keeper.reports()[self.handled].clone();
+            r.step = self.step;
+            self.stats.warnings.push(r);
+            self.handled += 1;
+        }
+        // an announced switch whose step has come
+        if self.pending.as_ref().is_some_and(|p| p.step <= self.step) {
+            let p = self.pending.take().expect("checked");
+            if let Some((_, units, part)) = &p.lost {
+                self.reconstruct(units, *part);
+            }
+            let fallback = p.to == SwitchTo::Fallback;
+            self.install(p.next, p.cause.clone(), p.to, p.decided_ns)?;
+            if fallback {
+                self.rebuild(p.cause, p.decided_ns)?;
+            }
+        }
+        if self.stats.switches.iter().filter(|s| s.changed).count() > switched_before {
+            return Ok(Progress::Switched(self.step));
+        }
+        // the exact mode waits for every device of the plan; the realtime mode goes on with the last values
+        let missing = self.frozen.iter().any(|&f| f);
+        if missing && self.mode != "realtime" {
+            return Ok(Progress::Waiting);
+        }
+        let s = self.step;
+        // saves and sums are taken of the state before the step
+        if self.prepared.recovery == Recovery::Rollback && s % self.heal.checkpoint_interval.max(1) == 0 && !missing && self.saved.0 != s {
+            self.saved = (s, self.state.clone());
+            self.stats.checkpoints.push(s);
+        }
+        if s % self.heal.summary_interval.max(1) == 0 && !missing {
+            self.sums = self.part_sums();
+        }
+        let w = self.stepper.width();
+        let inputs = match self.record.inputs_of(s) {
+            Some(recorded) => recorded,
+            None => self.inputs.as_mut().map(|f| f(s)).unwrap_or_default(),
+        };
+        let mut before = self.state.clone();
+        for &(u, v) in &inputs {
+            if u < self.stepper.units() {
+                before[u * w] += v;
+            }
+        }
+        let mut after = self.stepper.step(s, &before, &self.table)?;
+        for (u, &frozen) in self.frozen.iter().enumerate() {
+            if frozen {
+                after[u * w..(u + 1) * w].copy_from_slice(&self.state[u * w..(u + 1) * w]);
+            }
+        }
+        for &(_, u, fault) in self.faults.iter().filter(|f| f.0 == s) {
+            after[u * w] = match fault {
+                Fault::Add(amount) => after[u * w] + amount,
+                Fault::FlipBit(bit) => f64::from_bits(after[u * w].to_bits() ^ (1u64 << (bit % 64))),
+            };
+        }
+        self.count_messages(s)?;
+        let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
+        self.record.push(StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()));
+        self.state = after;
+        self.step = s + 1;
+        self.stats.steps = self.step;
+        self.stats.steps_computed += 1;
+        Ok(Progress::Computed(s))
+    }
+
+    /// Counts the step's interface messages that did not arrive at the first try ([`Drops`]): sent again in the
+    /// exact mode, missed in the realtime mode; either way the keeper hears of it.
+    fn count_messages(&mut self, s: u64) -> Result<(), SplitError> {
+        if self.drops.rate <= 0.0 && self.drops.every_nth.is_none() {
+            return Ok(());
+        }
+        let due: Vec<usize> = self.table.flows.iter().filter(|f| s % f.period_steps.max(1) == f.phase_steps).map(|f| f.interface).collect();
+        for i in due {
+            let networks = self.plan().interfaces.get(i).map(|x| x.networks.clone()).unwrap_or_default();
+            if self.drops.network.as_ref().is_some_and(|n| !networks.contains(n)) {
+                continue;
+            }
+            let k = self.sent.entry(i).or_insert(0);
+            *k += 1;
+            let nth = self.drops.every_nth.is_some_and(|n| n > 0 && *k % n == 0);
+            let random = self.drops.rate > 0.0 && {
+                // splitmix64 of the seed, the interface and the message's number
+                let mut z = self.drops.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                ((z >> 11) as f64 / (1u64 << 53) as f64) < self.drops.rate
+            };
+            let lost = nth || random;
+            let entry = match self.stats.interfaces.iter().position(|x| x.0 == i) {
+                Some(e) => e,
+                None => {
+                    self.stats.interfaces.push((i, 0, 0));
+                    self.stats.interfaces.sort();
+                    self.stats.interfaces.iter().position(|x| x.0 == i).expect("just added")
+                }
+            };
+            if lost {
+                if self.mode == "realtime" {
+                    self.stats.interfaces[entry].2 += 1;
+                } else {
+                    self.stats.interfaces[entry].1 += 1;
+                }
+            }
+            for n in &networks {
+                if lost {
+                    if let Some(r) = self.keeper.delivery(n, false)? {
+                        self.queued.push(r);
+                    }
+                }
+                // in the exact mode the message sent again arrives
+                if !lost || self.mode != "realtime" {
+                    self.keeper.delivery(n, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the run and returns what it reports, with the record.
+    pub fn finish(self) -> (RunStats, Record, Vec<f64>) {
+        (self.stats, self.record, self.state)
+    }
+}

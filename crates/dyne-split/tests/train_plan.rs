@@ -148,3 +148,38 @@ fn a_split_that_holds_inference_can_be_too_small_for_training() {
     let json = p.plan.to_json();
     assert!(json.contains(&format!("\"forward_bytes\":{}", sent[0].forward_bytes)) && json.contains(&format!("\"backward_bytes\":{}", sent[0].backward_bytes)), "{json}");
 }
+
+#[test]
+fn momentum_and_adam_run_on_a_plan_with_the_bits_of_one_device() {
+    use dyne_split::train::{train_step, train_step_on_plan, Hyper, OptimizerState};
+    let net0 = network(&[8, 16, 16, 4]);
+    let rate = Rational::new(10, 1).unwrap();
+    let settings = Settings { explain: false, ..Settings::default() };
+    let inputs: Vec<Vec<f64>> = (0..16).map(|s| numbers(200 + s, 8)).collect();
+    let targets: Vec<Vec<f64>> = (0..16).map(|s| numbers(300 + s, 4)).collect();
+    let hyper = Hyper::default();
+    for optimizer in [Optimizer::Momentum, Optimizer::Adam] {
+        // two devices that each hold half of the training step, the optimizer's state included
+        let need = training_memory(&net0, 16, optimizer).total();
+        let mut p = partition_for_training(&net0, &two_devices(need * 3 / 4), &settings, rate, 16, optimizer).unwrap();
+        assert_eq!(p.plan.parts.len(), 2);
+        let (mut single, mut single_state) = (net0.clone(), OptimizerState::new(optimizer, &net0));
+        let (mut split, mut split_state) = (net0.clone(), OptimizerState::new(optimizer, &net0));
+        for _ in 0..4 {
+            let (s, next) = train_step(&single, &inputs, &targets, 0.01, &hyper, &single_state).unwrap();
+            (single, single_state) = (s.updated, next);
+            let (t, next) = train_step_on_plan(&split, &mut p, &inputs, &targets, 0.01, &hyper, &split_state, TrainGuarantee::BitExact).unwrap();
+            assert!(t.step.updated.same_bits(&single), "{optimizer:?}");
+            (split, split_state) = (t.step.updated.clone(), next);
+            assert_eq!(split_state, single_state);
+            // the plan carries what the step sent
+            let sent = t.interfaces();
+            assert_eq!(p.plan.interfaces[0].training, Some((sent[0].forward_bytes, sent[0].backward_bytes)));
+        }
+        assert_eq!(split_state.steps, 4);
+        // a plan for another network stops
+        let other = network(&[8, 4]);
+        let e = train_step_on_plan(&other, &mut p, &inputs, &targets, 0.01, &hyper, &OptimizerState::new(optimizer, &other), TrainGuarantee::BitExact).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalid);
+    }
+}

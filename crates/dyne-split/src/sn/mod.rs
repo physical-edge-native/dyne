@@ -41,6 +41,8 @@ pub mod direct;
 pub mod model;
 pub mod neighbors;
 pub mod places;
+pub mod stability;
+pub mod train;
 
 pub use check::Structure;
 pub use data::{Data, Distribution};
@@ -184,6 +186,11 @@ pub struct Settings {
     pub batch: usize,
     /// The phenomenon the model predicts, for the check of how far the model reads; `None`: no check.
     pub target: Option<Target>,
+    /// The converted model's output becomes its next input. Its stability is then checked by a certified bound
+    /// of its gain ([`stability`]) and recorded in the plan; a model whose gain is not shown to be below 1 stops
+    /// with `E_STABILITY_UNVERIFIED` unless `allow_unverified` is set.
+    pub recurrent: bool,
+    pub allow_unverified: bool,
     /// How often the model runs, for the plan's traffic (1 Hz by default).
     pub rate_hz: Rational,
     /// The partitioner's settings.
@@ -211,6 +218,8 @@ impl Default for Settings {
             seed: 0,
             batch: 16,
             target: None,
+            recurrent: false,
+            allow_unverified: false,
             rate_hz: Rational::ONE,
             matcher: crate::matching::Settings::default(),
             assignment: None,
@@ -371,7 +380,7 @@ fn weights_json(w: &Weights) -> J {
             ("own", num(l.own)),
             ("terms", J::Arr(l.terms.iter().map(|t| J::Obj(vec![("rel", nums(&t.rel)), ("own", num(t.own)), ("neighbor", num(t.neighbor))])).collect())),
         ]),
-        Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
+        Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("rel_scale", num(n.rel_scale)), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
     }
 }
 
@@ -528,7 +537,8 @@ fn task_metric_error(metric: &str, value: f64, threshold: Rational, steps: u64) 
 /// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
 /// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
 /// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
-/// measure does not reach the threshold within [`Settings::max_steps`]; and the partitioner's errors.
+/// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
+/// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
 pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
     let n = original.places()?;
     if places.len() != n {
@@ -651,16 +661,44 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         global,
     };
     let mut steps = 0u64;
-    if !direct {
-        return Err(SplitError::mode_unsupported(
-            "structure-native",
-            "the original model is not linear with a Jacobian that is zero outside the halo (or the conversion without training was forbidden), and training is not implemented",
-        ));
-    }
-    let _ = &mut steps;
-    let (metric, value) = measure(original, &model, &samples)?;
-    if value.is_nan() || value < settings.metric_threshold.to_f64() {
+    let threshold = settings.metric_threshold.to_f64();
+    let (metric, value) = if direct {
+        measure(original, &model, &samples)?
+    } else {
+        if settings.rounds != 1 {
+            return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
+        }
+        if settings.share_weights == Some(false) {
+            return Err(SplitError::mode_unsupported("structure-native", "trained weights are shared by every place; training one set per place is not implemented"));
+        }
+        sharing.shared = true;
+        sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
+        model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph))));
+        let mut want = Vec::with_capacity(samples.train.len());
+        for x in &samples.train {
+            want.push(original.eval(x)?);
+        }
+        let mut name = String::new();
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, &mut |m: &Model| {
+            let (metric, value) = measure(original, m, &samples)?;
+            name = metric;
+            Ok(value)
+        })?;
+        steps = fit.steps;
+        if name.is_empty() {
+            // no step was allowed: the measure of the initial weights
+            measure(original, &model, &samples)?
+        } else {
+            (name, fit.value)
+        }
+    };
+    if value.is_nan() || value < threshold {
         return Err(task_metric_error(&metric, value, settings.metric_threshold, steps));
+    }
+    if settings.recurrent {
+        let record = stability::record(&stability::model_gain(&model));
+        stability::require(&record, settings.allow_unverified)?;
+        part.plan.guarantees.stability = record;
     }
     let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, steps };
     model.neighbors = decided.place.clone();

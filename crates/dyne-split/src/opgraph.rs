@@ -23,7 +23,7 @@
 //! `a = scale / sqrt(var + epsilon)` per channel, the weights become `W * a` and the bias `(b - mean) * a + B`,
 //! computed in the model's number format in this order. Otherwise it stays an element-by-element node.
 //!
-//! **Numbers.** One [`Format`] for the whole model: every single operation's result is rounded to it. A model
+//! **Numbers.** One [`Format`] ([`crate::num`]) for the whole model: every single operation is done in it. A model
 //! that mixes 32-bit and 64-bit floating point stops with `E_MODE_UNSUPPORTED`.
 //!
 //! Needs the `std` feature (on by default).
@@ -43,46 +43,37 @@ use crate::onnx_run::{Attr, Dtype, Model, Node};
 /// The index of a value in [`OpGraph::values`].
 pub type ValueId = usize;
 
-/// The number format every device computes in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    /// 32-bit floating point: the result of every operation is rounded to 32 bits.
-    F32,
-    /// 64-bit floating point.
-    F64,
+pub use crate::num::Format;
+
+/// Short names for the operations of the format, each one rounded to it ([`crate::num`]).
+pub(crate) trait Arith: Copy {
+    fn r(self, v: f64) -> f64;
+    fn a(self, x: f64, y: f64) -> f64;
+    fn s(self, x: f64, y: f64) -> f64;
+    fn m(self, x: f64, y: f64) -> f64;
+    fn d(self, x: f64, y: f64) -> f64;
 }
 
-impl Format {
-    /// `v` rounded to the format.
+impl Arith for Format {
     #[inline]
-    pub fn r(self, v: f64) -> f64 {
-        match self {
-            Format::F32 => f64::from(v as f32),
-            Format::F64 => v,
-        }
-    }
-    /// The bytes of one number.
-    pub fn bytes(self) -> u64 {
-        match self {
-            Format::F32 => 4,
-            Format::F64 => 8,
-        }
+    fn r(self, v: f64) -> f64 {
+        self.round(v)
     }
     #[inline]
-    pub(crate) fn a(self, x: f64, y: f64) -> f64 {
-        self.r(x + y)
+    fn a(self, x: f64, y: f64) -> f64 {
+        self.add(x, y)
     }
     #[inline]
-    pub(crate) fn s(self, x: f64, y: f64) -> f64 {
-        self.r(x - y)
+    fn s(self, x: f64, y: f64) -> f64 {
+        self.sub(x, y)
     }
     #[inline]
-    pub(crate) fn m(self, x: f64, y: f64) -> f64 {
-        self.r(x * y)
+    fn m(self, x: f64, y: f64) -> f64 {
+        self.mul(x, y)
     }
     #[inline]
-    pub(crate) fn d(self, x: f64, y: f64) -> f64 {
-        self.r(x / y)
+    fn d(self, x: f64, y: f64) -> f64 {
+        self.div(x, y)
     }
 }
 
@@ -98,14 +89,15 @@ const fn both(op: &'static str) -> OpSupport {
     OpSupport { op, infer: true, train: true }
 }
 
-/// The ONNX operators (default domain) that [`OpGraph::from_onnx`] reads, sorted by name. Every one has its
-/// forward and its backward computation in [`crate::oprun`].
+/// The ONNX operators (default domain) that [`OpGraph::from_onnx`] reads, sorted by name. `infer`: a model
+/// using it runs split; `train`: a training step of such a model runs split too ([`crate::oprun`]).
 pub const OPERATORS: &[OpSupport] = &[
     both("Add"),
     both("AveragePool"),
     both("BatchNormalization"),
     both("Cast"),
-    both("Clip"),
+    // run only: as in `crate::train`, a model with a Clip is not trained
+    OpSupport { op: "Clip", infer: true, train: false },
     both("Concat"),
     both("Constant"),
     both("Conv"),
@@ -405,6 +397,10 @@ impl OpGraph {
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
     /// on them (`Gather` and `ScatterND` of computed values, shapes, axes) stop with `E_DYNAMIC_SHAPE`.
     pub fn from_onnx(bytes: &[u8], input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+        OpGraph::from_onnx_in(bytes, None, input_shapes)
+    }
+
+    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let coverage = onnx_ops::scan_bytes(bytes)?;
         let unsupported: Vec<UnsupportedOp> = coverage
             .ops
@@ -419,7 +415,7 @@ impl OpGraph {
         if !(onnx_ops::OPSET_MIN..=onnx_ops::OPSET_MAX).contains(&version) {
             return Err(SplitError::unsupported_opset(version, onnx_ops::OPSET_MIN, onnx_ops::OPSET_MAX));
         }
-        let model = Model::parse(bytes)?;
+        let model = Model::parse_in(bytes, dir)?;
         // one format for all floating-point numbers of the model
         let mut formats: Vec<Format> = Vec::new();
         let mut note = |f: Format| {
@@ -526,10 +522,11 @@ impl OpGraph {
         Ok(b.g)
     }
 
-    /// [`OpGraph::from_onnx`] of a file.
+    /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
+    /// from the model's directory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let path = path.as_ref();
-        OpGraph::from_onnx(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, input_shapes)
+        OpGraph::from_onnx_in(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, path.parent(), input_shapes)
     }
 
     /// Whether any element of `v` is given at run time or computed (not stored in the model).
@@ -1446,7 +1443,7 @@ impl Builder {
             _ => None,
         };
         if let (Some(k), (Some(sc), Some(bi), Some(me), Some(va))) = (layer, &stored) {
-            let a: Vec<f64> = (0..xd[1]).map(|c| f.d(sc[c], f.r(libm::sqrt(f.a(va[c], eps))))).collect();
+            let a: Vec<f64> = (0..xd[1]).map(|c| f.d(sc[c], f.sqrt(f.a(va[c], eps)))).collect();
             let new_bias = |old: Option<&[f64]>| -> Vec<f64> { (0..xd[1]).map(|c| f.a(f.m(f.s(old.map_or(0.0, |b| b[c]), me[c]), a[c]), bi[c])).collect() };
             let folded_bias_name = format!("{}.folded_bias", self.g.values[x].name);
             match self.g.nodes[k].op.clone() {
@@ -1519,4 +1516,35 @@ impl Builder {
         self.compute(n, Op::BatchNorm { x, scale, bias, mean, var, eps }, xd)?;
         Ok(())
     }
+}
+
+/// The result of one node for given operands: what [`crate::onnx_run::Model::run`] calls for the operators it
+/// does not evaluate itself, so that an operator has one definition. Operands of whole numbers are taken as
+/// stored (axes, shapes, indices); the others as given at run time.
+pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], opset: i64) -> SplitResult<crate::onnx_run::Tensor> {
+    use crate::onnx_run::Tensor;
+    let format = match args.iter().flatten().find(|t| t.dtype != Dtype::I64).map(|t| t.dtype) {
+        Some(Dtype::F64) => Format::F64,
+        _ => Format::F32,
+    };
+    let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+    let mut given: Vec<Tensor> = Vec::new();
+    for (name, t) in n.inputs.iter().zip(args) {
+        let Some(t) = t else { continue };
+        if b.names.contains_key(name) {
+            continue;
+        }
+        if t.dtype == Dtype::I64 {
+            b.push(name, t.dims.clone(), true, Kind::Const { data: t.data.clone(), param: false });
+        } else {
+            let v = b.push(name, t.dims.clone(), false, Kind::Input);
+            b.g.inputs.push(v);
+            given.push((*t).clone());
+        }
+    }
+    b.node(n)?;
+    let out = *b.names.get(&n.outputs[0]).ok_or_else(|| bad(&n.at(), "the node has no output"))?;
+    b.g.outputs.push(out);
+    let mut result = crate::oprun::infer(&b.g, &given)?;
+    Ok(result.remove(0))
 }

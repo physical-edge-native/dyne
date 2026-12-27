@@ -40,7 +40,7 @@ fn field(name: &str) -> DemandField {
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
-    DemandEdge { src, dst, kind, bytes: 8, strength: ratio(7, 100), base: None, factor: None, raw: false, span }
+    DemandEdge { src, dst, kind, bytes: 8, strength: ratio(7, 100), base: None, factor: None, raw: false, timescale_s: dyne_split::coupling::Timescale::Inf, span }
 }
 
 fn chain(n: usize, upwind: bool, wide: bool) -> Demand {

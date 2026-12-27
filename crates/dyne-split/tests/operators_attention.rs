@@ -13,7 +13,8 @@ use common::*;
 use dyne_split::error::ErrorCode;
 use dyne_split::onnx_run::{Dtype, Tensor};
 use dyne_split::opgraph::{Format, OpGraph};
-use dyne_split::oprun::{infer, math, sgd_step};
+use dyne_split::num as math;
+use dyne_split::oprun::{infer, sgd_step};
 
 fn graph(nodes: &[Vec<u8>], constants: &[Vec<u8>], x_dims: &[usize]) -> OpGraph {
     OpGraph::from_onnx(&model(nodes, constants, x_dims, true), &[]).unwrap()
@@ -239,99 +240,6 @@ fn constants_computed_from_constants_are_stored() {
     // a model that mixes 32-bit and 64-bit numbers cannot be split exactly
     let mixed = model(&[node("Mul", &["x", "k"], "y", &[])], &[tensor("k", &[3], &[1.0, 2.0, 3.0], false)], &[3], true);
     assert_eq!(OpGraph::from_onnx(&mixed, &[]).unwrap_err().code, ErrorCode::ModeUnsupported);
-}
-
-/// A transformer encoder layer over `tokens` tokens of 8 numbers with 2 heads, then the mean over the tokens and
-/// a dense layer with a `Softmax`: `x` is `[1, tokens, 8]`, `y` is `[1, 3]`. The first normalisation is the
-/// operator, the second is written out with `ReduceMean`, `Sub`, `Pow`, `Sqrt` and `Div`; the first activation is
-/// `Gelu`, written out with `Erf` if `erf_form`.
-fn encoder(tokens: usize, wide: bool, erf_form: bool) -> Vec<u8> {
-    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.5).collect::<Vec<_>>(), wide);
-    let ones = |name: &str, n: usize, seed: u64| tensor(name, &[n], &numbers_in(seed, n, 0.8, 1.2), wide);
-    let constant = |name: &str, v: f64| node("Constant", &[], name, &[tensor_attr("value", &tensor("", &[], &[v], wide))]);
-    let split_shape = [1, tokens as i64, 2, 4];
-    let mut nodes = vec![
-        node("Add", &["x", "pos"], "h0", &[]),
-        // attention: queries, keys and values of 2 heads of 4 numbers
-        node("MatMul", &["h0", "wq"], "q0", &[]),
-        node("Add", &["q0", "bq"], "q1", &[]),
-        node("MatMul", &["h0", "wk"], "k0", &[]),
-        node("Add", &["k0", "bk"], "k1", &[]),
-        node("MatMul", &["h0", "wv"], "v0", &[]),
-        node("Add", &["v0", "bv"], "v1", &[]),
-        node("Reshape", &["q1", "heads"], "q2", &[]),
-        node("Reshape", &["k1", "heads"], "k2", &[]),
-        node("Reshape", &["v1", "heads"], "v2", &[]),
-        node("Transpose", &["q2"], "q", &[ints_attr("perm", &[0, 2, 1, 3])]),
-        node("Transpose", &["k2"], "kt", &[ints_attr("perm", &[0, 2, 3, 1])]),
-        node("Transpose", &["v2"], "v", &[ints_attr("perm", &[0, 2, 1, 3])]),
-        node("MatMul", &["q", "kt"], "s0", &[]),
-        constant("scale", 2.0),
-        node("Div", &["s0", "scale"], "s1", &[]),
-        node("Softmax", &["s1"], "att", &[int_attr("axis", -1)]),
-        node("MatMul", &["att", "v"], "c0", &[]),
-        node("Transpose", &["c0"], "c1", &[ints_attr("perm", &[0, 2, 1, 3])]),
-        node("Reshape", &["c1", "joined"], "c2", &[]),
-        node("MatMul", &["c2", "wo"], "o0", &[]),
-        node("Add", &["o0", "bo"], "o1", &[]),
-        node("Add", &["h0", "o1"], "r1", &[]),
-        node("LayerNormalization", &["r1", "g1", "e1"], "n1", &[]),
-        // feed-forward
-        node("MatMul", &["n1", "w1"], "f0", &[]),
-        node("Add", &["f0", "b1"], "f1", &[]),
-    ];
-    if erf_form {
-        nodes.extend([constant("root2", std::f64::consts::SQRT_2), constant("half", 0.5), constant("one", 1.0)]);
-        nodes.extend([node("Div", &["f1", "root2"], "g0", &[]), node("Erf", &["g0"], "g1e", &[]), node("Add", &["g1e", "one"], "g2", &[]), node("Mul", &["f1", "g2"], "g3", &[]), node("Mul", &["g3", "half"], "f2", &[])]);
-    } else {
-        nodes.push(node("Gelu", &["f1"], "f2", &[]));
-    }
-    nodes.extend([
-        node("MatMul", &["f2", "w2"], "f3", &[]),
-        node("Add", &["f3", "b2"], "f4", &[]),
-        node("Add", &["n1", "f4"], "r2", &[]),
-        // the second normalisation, written out
-        node("ReduceMean", &["r2"], "m", &[ints_attr("axes", &[-1])]),
-        node("Sub", &["r2", "m"], "d", &[]),
-        constant("two", 2.0),
-        node("Pow", &["d", "two"], "d2", &[]),
-        node("ReduceMean", &["d2"], "var", &[ints_attr("axes", &[-1])]),
-        constant("eps", 1e-5),
-        node("Add", &["var", "eps"], "ve", &[]),
-        node("Sqrt", &["ve"], "sd", &[]),
-        node("Div", &["d", "sd"], "nd", &[]),
-        node("Mul", &["nd", "g2n"], "ng", &[]),
-        node("Add", &["ng", "e2"], "n2", &[]),
-        // the mean over the tokens, a dense layer, Softmax
-        node("ReduceMean", &["n2"], "pooled", &[ints_attr("axes", &[1]), int_attr("keepdims", 0)]),
-        node("Gemm", &["pooled", "wc", "bc"], "logits", &[int_attr("transB", 1)]),
-        node("Softmax", &["logits"], "y", &[]),
-    ]);
-    let constants = vec![
-        w("pos", &[tokens, 8], 1),
-        w("wq", &[8, 8], 2),
-        w("bq", &[8], 3),
-        w("wk", &[8, 8], 4),
-        w("bk", &[8], 5),
-        w("wv", &[8, 8], 6),
-        w("bv", &[8], 7),
-        w("wo", &[8, 8], 8),
-        w("bo", &[8], 9),
-        ones("g1", 8, 10),
-        w("e1", &[8], 11),
-        w("w1", &[8, 16], 12),
-        w("b1", &[16], 13),
-        w("w2", &[16, 8], 14),
-        w("b2", &[8], 15),
-        ones("g2n", 8, 16),
-        w("e2", &[8], 17),
-        w("wc", &[3, 8], 18),
-        w("bc", &[3], 19),
-        int_tensor("heads", &[4], &split_shape),
-        int_tensor("joined", &[3], &[1, tokens as i64, 8]),
-    ];
-    let dims = [Some(1), Some(tokens), Some(8)];
-    model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &dims }], &["y"], wide, 17_u64.max(if erf_form { 17 } else { 20 }))
 }
 
 #[test]
