@@ -35,7 +35,7 @@ pub struct ClassDefaults {
     pub numeric: Numeric,
 }
 
-/// The defaults of a class. The values and their reasons are in docs/spec-2026-12-27/device-map-mapping.md.
+/// The defaults of a class. The values and their reasons are in docs/spec-2026-12-27/a-mapping.md.
 ///
 /// | class | flops | memory | fpu | numeric |
 /// |---|---|---|---|---|
