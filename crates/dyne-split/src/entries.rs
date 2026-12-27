@@ -39,8 +39,20 @@ pub fn builtin_template(kind: &str) -> Option<Template> {
 }
 
 /// The names [`equation_template`] knows.
-pub const EQUATIONS: [&str; 9] =
-    ["heat", "wave", "vibration", "lbm", "anisotropic_diffusion", "advection_upwind", "poisson", "fourth_order", "one_way_pair"];
+pub const EQUATIONS: [&str; 12] = [
+    "heat",
+    "wave",
+    "vibration",
+    "lbm",
+    "anisotropic_diffusion",
+    "advection_upwind",
+    "poisson",
+    "fourth_order",
+    "one_way_pair",
+    "lbm2d",
+    "lbm_with_scalar",
+    "lbm_with_scalar_3d",
+];
 
 /// The template of an equation by its name in a problem file: the built-in solvers of [`builtin_template`] and the
 /// other templates of [`equations`] (`anisotropic_diffusion`, `advection_upwind`, `poisson`, `fourth_order`,
@@ -52,6 +64,9 @@ pub fn equation_template(kind: &str, source_every: u32) -> Option<Template> {
         "poisson" => Some(equations::poisson()),
         "fourth_order" => Some(equations::fourth_order()),
         "one_way_pair" => Some(equations::one_way_pair(source_every.max(1))),
+        "lbm2d" => Some(equations::lbm2d()),
+        "lbm_with_scalar" => Some(equations::lbm_with_scalar(false)),
+        "lbm_with_scalar_3d" => Some(equations::lbm_with_scalar(true)),
         _ => builtin_template(kind),
     }
 }
