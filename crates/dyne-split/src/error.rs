@@ -298,12 +298,14 @@ fn envelope(code: &str, message: &str, details: &Json) -> String {
 }
 
 /// One unsupported ONNX operator: its name (with its domain when that is not the default one, as `domain::Op`),
-/// how many nodes use it, and the name of the first of those nodes in the order of the model's graph.
+/// how many nodes use it, and the first of those nodes in the order of the model's graph: its name (empty if the
+/// node has none) and its position (the count of nodes before it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsupportedOp {
     pub op: String,
     pub count: u64,
     pub first_node: String,
+    pub first_node_index: u64,
 }
 
 /// A failure of the split: a code, a message for a person, and details for a program (always a JSON object).
@@ -384,6 +386,7 @@ impl SplitError {
                     ("op", Json::Str(o.op.clone())),
                     ("count", Json::UInt(o.count)),
                     ("first_node", Json::Str(o.first_node.clone())),
+                    ("first_node_index", Json::UInt(o.first_node_index)),
                 ])
             })
             .collect();
@@ -827,14 +830,14 @@ mod tests {
     #[test]
     fn the_json_is_canonical() {
         let e = SplitError::unsupported_op(vec![
-            UnsupportedOp { op: "Resize".into(), count: 1, first_node: "/up/Resize".into() },
-            UnsupportedOp { op: "Einsum".into(), count: 3, first_node: "node \"7\"".into() },
+            UnsupportedOp { op: "Resize".into(), count: 1, first_node: "/up/Resize".into(), first_node_index: 4 },
+            UnsupportedOp { op: "Einsum".into(), count: 3, first_node: "node \"7\"".into(), first_node_index: 7 },
         ]);
         assert_eq!(
             e.to_json(),
             "{\"code\":\"E_UNSUPPORTED_OP\",\"message\":\"the model uses 2 unsupported ONNX operators: Einsum, Resize\",\
-             \"details\":{\"ops\":[{\"count\":3,\"first_node\":\"node \\\"7\\\"\",\"op\":\"Einsum\"},\
-             {\"count\":1,\"first_node\":\"/up/Resize\",\"op\":\"Resize\"}]}}"
+             \"details\":{\"ops\":[{\"count\":3,\"first_node\":\"node \\\"7\\\"\",\"first_node_index\":7,\"op\":\"Einsum\"},\
+             {\"count\":1,\"first_node\":\"/up/Resize\",\"first_node_index\":4,\"op\":\"Resize\"}]}}"
         );
         assert_eq!(
             SplitError::no_device_map().to_json(),

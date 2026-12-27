@@ -7,7 +7,9 @@
 Converts the ONNX file with scripts/onnx_import.py (dense layers and the activations it lists) into a temporary
 .dynm file, then runs dyne-split-run on it: the network is split over N devices, each split is run on the PC with one
 thread per device and checked bit for bit against mlp-core's unsplit inference. The exit status is dyne-split-run's
-(1 if any split is not bit-exact), or 2 if the ONNX file cannot be converted.
+(1 if any split is not bit-exact), or 2 if the ONNX file cannot be converted. A model with unsupported operators
+stops first: dyne-onnx-ops (Rust, issue #561) writes one line of JSON with the code E_UNSUPPORTED_OP on standard
+error, listing every unsupported operator, and the exit status is 1.
 
 Builds dyne-split-run first if --bin is missing (cargo build --release -p dyne-split --bin dyne-split-run).
 Needs numpy and onnx (pip install numpy onnx).
@@ -35,6 +37,15 @@ def main():
     ap.add_argument('--bin', default=os.path.join('target', 'release', 'dyne-split-run' + ('.exe' if os.name == 'nt' else '')))
     a = ap.parse_args()
     import onnx_import
+    try:
+        r = onnx_import.rust_op_check(a.onnx)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f'dyne_split_onnx: cannot run dyne-onnx-ops: {e}', file=sys.stderr)
+        sys.exit(2)
+    if r.returncode != 0:
+        sys.stderr.buffer.write(r.stderr)
+        sys.stderr.flush()
+        sys.exit(r.returncode)
     try:
         data, n_in, layers, n_params, f32w = onnx_import.convert(a.onnx, a.dtype)
     except Exception as e:  # unsupported operations, shapes or a missing onnx package

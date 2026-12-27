@@ -1,0 +1,460 @@
+//! Which operators an ONNX model uses, and whether Dyne supports them (issue #561).
+//!
+//! [`scan`] reads only the list of nodes of an ONNX file: every node's operator, its domain and its name, in the
+//! order of the graph (and inside the sub-graphs that a node carries as attributes, such as the branches of `If`).
+//! The weights are not read: the reader walks the file's fields and seeks past everything else, so the memory it
+//! uses does not grow with the size of the model. [`check_supported`] stops with `E_UNSUPPORTED_OP` if the model
+//! uses any operator outside [`SUPPORTED_OPS`], listing every such operator with its count and the first node that
+//! uses it.
+//!
+//! An ONNX file is a Protocol Buffers message. The reader knows the wire format and the few field numbers it needs
+//! (`ModelProto.graph` = 7, `GraphProto.node` = 1, `NodeProto`: `output` = 2, `name` = 3, `op_type` = 4,
+//! `attribute` = 5, `domain` = 7; `AttributeProto`: `g` = 6, `graphs` = 11), from `onnx.proto` of the ONNX
+//! project. It adds no dependency.
+//!
+//! Supported means: the operator is one that the importer `scripts/onnx_import.py` can turn into a `.dynm` file.
+//! The importer accepts some of them only in some positions (for example `Clip` only at the output); those
+//! refusals are the importer's and are not `E_UNSUPPORTED_OP`.
+//!
+//! Needs the `std` feature (on by default).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::collections::BTreeMap;
+use std::io::{BufReader, Read, Seek};
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use crate::error::{SplitError, SplitResult, UnsupportedOp};
+
+/// The ONNX operators (default domain) that Dyne's importer supports, sorted.
+pub const SUPPORTED_OPS: &[&str] = &[
+    "Add", "Clip", "Constant", "Div", "Elu", "Flatten", "Gemm", "Identity", "LeakyRelu", "MatMul", "Mul", "Relu",
+    "Reshape", "Sigmoid", "Sub", "Tanh",
+];
+
+/// Whether `op` of `domain` is supported. The default domain is written `""` or `ai.onnx`.
+pub fn is_supported(domain: &str, op: &str) -> bool {
+    (domain.is_empty() || domain == "ai.onnx") && SUPPORTED_OPS.binary_search(&op).is_ok()
+}
+
+/// One operator of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpUse {
+    /// The operator's name; with its domain in front (`domain::Op`) when that is not the default one.
+    pub op: String,
+    /// How many nodes use it.
+    pub count: u64,
+    /// The name of the first node that uses it, in the order of the graph (empty if that node has no name).
+    pub first_node: String,
+    /// The position of that node: the count of nodes before it, sub-graphs included, in the order they are read.
+    pub first_node_index: u64,
+    /// Whether Dyne supports it.
+    pub supported: bool,
+}
+
+/// The operators of a model, sorted by name.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Coverage {
+    pub ops: Vec<OpUse>,
+    /// The number of nodes read.
+    pub nodes: u64,
+}
+
+impl Coverage {
+    /// The unsupported operators, sorted by name.
+    pub fn unsupported(&self) -> Vec<UnsupportedOp> {
+        self.ops
+            .iter()
+            .filter(|o| !o.supported)
+            .map(|o| UnsupportedOp {
+                op: o.op.clone(),
+                count: o.count,
+                first_node: o.first_node.clone(),
+                first_node_index: o.first_node_index,
+            })
+            .collect()
+    }
+
+    /// `Ok` if every operator is supported, else `E_UNSUPPORTED_OP` with all the unsupported ones.
+    pub fn require_supported(&self) -> SplitResult<()> {
+        let bad = self.unsupported();
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(SplitError::unsupported_op(bad))
+        }
+    }
+
+    /// One line per operator: `<op>\t<count>\t<supported|unsupported>`, sorted by name.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for o in &self.ops {
+            out.push_str(&o.op);
+            out.push('\t');
+            out.push_str(&o.count.to_string());
+            out.push_str(if o.supported { "\tsupported\n" } else { "\tunsupported\n" });
+        }
+        out
+    }
+}
+
+/// The longest name the reader keeps (an operator, a domain, a node); a longer one is not a sensible model.
+const NAME_MAX: u64 = 1 << 16;
+/// How deep sub-graphs may nest.
+const DEPTH_MAX: u32 = 64;
+
+struct Reader<R> {
+    r: BufReader<R>,
+    pos: u64,
+}
+
+fn bad(pos: u64, reason: &str) -> SplitError {
+    SplitError::bad_input(std::format!("ONNX file, byte {pos}"), reason)
+}
+
+impl<R: Read + Seek> Reader<R> {
+    fn byte(&mut self) -> SplitResult<u8> {
+        let mut b = [0u8; 1];
+        self.r.read_exact(&mut b).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
+        self.pos += 1;
+        Ok(b[0])
+    }
+
+    fn varint(&mut self) -> SplitResult<u64> {
+        let start = self.pos;
+        let mut value = 0u64;
+        for i in 0..10 {
+            let b = self.byte()?;
+            value |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(bad(start, "a number is longer than 10 bytes"))
+    }
+
+    fn skip(&mut self, n: u64) -> SplitResult<()> {
+        let step = i64::try_from(n).map_err(|_| bad(self.pos, "a field is too long"))?;
+        self.r.seek_relative(step).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
+        self.pos += n;
+        Ok(())
+    }
+
+    fn text(&mut self, len: u64) -> SplitResult<String> {
+        if len > NAME_MAX {
+            return Err(bad(self.pos, "a name is longer than 65536 bytes"));
+        }
+        let mut buf = std::vec![0u8; len as usize];
+        self.r.read_exact(&mut buf).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
+        self.pos += len;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// The next field's number and wire type, or `None` at `end`.
+    fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
+        if self.pos >= end {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let tag = self.varint()?;
+        let (field, wire) = (tag >> 3, (tag & 7) as u8);
+        if field == 0 {
+            return Err(bad(start, "field number 0: this is not an ONNX file"));
+        }
+        Ok(Some((field, wire)))
+    }
+
+    /// The length of a length-delimited field, checked against `end`.
+    fn len(&mut self, end: u64) -> SplitResult<u64> {
+        let start = self.pos;
+        let n = self.varint()?;
+        if n > end.saturating_sub(self.pos) {
+            return Err(bad(start, "a field is longer than what contains it"));
+        }
+        Ok(n)
+    }
+
+    /// Skips the value of a field that the reader does not use.
+    fn skip_value(&mut self, wire: u8, end: u64) -> SplitResult<()> {
+        match wire {
+            0 => self.varint().map(|_| ()),
+            1 => self.skip(8),
+            2 => {
+                let n = self.len(end)?;
+                self.skip(n)
+            }
+            5 => self.skip(4),
+            _ => Err(bad(self.pos, "an unknown wire type: this is not an ONNX file")),
+        }
+    }
+}
+
+struct Scan {
+    // key: (domain, op); BTreeMap so the order never depends on the order of the nodes
+    ops: BTreeMap<String, OpUse>,
+    nodes: u64,
+}
+
+fn graph<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan) -> SplitResult<()> {
+    if depth > DEPTH_MAX {
+        return Err(bad(r.pos, "sub-graphs nest deeper than 64 levels"));
+    }
+    while let Some((field, wire)) = r.tag(end)? {
+        if field == 1 && wire == 2 {
+            let n = r.len(end)?;
+            let node_end = r.pos + n;
+            node(r, node_end, depth, scan)?;
+        } else {
+            r.skip_value(wire, end)?;
+        }
+    }
+    Ok(())
+}
+
+fn node<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan) -> SplitResult<()> {
+    let index = scan.nodes;
+    scan.nodes += 1;
+    let (mut name, mut op, mut domain) = (String::new(), String::new(), String::new());
+    // sub-graphs are read after the node itself is counted, so a node comes before the nodes inside it
+    let mut inner = Scan { ops: BTreeMap::new(), nodes: 0 };
+    let mut inner_runs: Vec<Scan> = Vec::new();
+    while let Some((field, wire)) = r.tag(end)? {
+        match (field, wire) {
+            (3, 2) => {
+                let n = r.len(end)?;
+                name = r.text(n)?;
+            }
+            (4, 2) => {
+                let n = r.len(end)?;
+                op = r.text(n)?;
+            }
+            (7, 2) => {
+                let n = r.len(end)?;
+                domain = r.text(n)?;
+            }
+            (5, 2) => {
+                let n = r.len(end)?;
+                let attr_end = r.pos + n;
+                attribute(r, attr_end, depth, &mut inner)?;
+            }
+            _ => r.skip_value(wire, end)?,
+        }
+    }
+    if inner.nodes > 0 {
+        inner_runs.push(inner);
+    }
+    if op.is_empty() {
+        return Err(bad(end, "a node has no operator"));
+    }
+    let supported = is_supported(&domain, &op);
+    let shown = if domain.is_empty() || domain == "ai.onnx" { op } else { std::format!("{domain}::{op}") };
+    record(scan, shown, 1, name, index, supported);
+    for run in inner_runs {
+        for (_, o) in run.ops {
+            record(scan, o.op, o.count, o.first_node, scan.nodes + o.first_node_index, o.supported);
+        }
+        scan.nodes += run.nodes;
+    }
+    Ok(())
+}
+
+fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_node_index: u64, supported: bool) {
+    match scan.ops.get_mut(&op) {
+        Some(o) => {
+            o.count += count;
+            if first_node_index < o.first_node_index {
+                o.first_node = first_node;
+                o.first_node_index = first_node_index;
+            }
+        }
+        None => {
+            scan.ops.insert(op.clone(), OpUse { op, count, first_node, first_node_index, supported });
+        }
+    }
+}
+
+fn attribute<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan) -> SplitResult<()> {
+    while let Some((field, wire)) = r.tag(end)? {
+        if (field == 6 || field == 11) && wire == 2 {
+            let n = r.len(end)?;
+            let graph_end = r.pos + n;
+            graph(r, graph_end, depth + 1, scan)?;
+        } else {
+            r.skip_value(wire, end)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the operators of an ONNX model of `len` bytes from `source` (see the module documentation).
+/// `E_BAD_INPUT` if it is not an ONNX file or has no graph.
+pub fn scan<R: Read + Seek>(source: R, len: u64) -> SplitResult<Coverage> {
+    let mut r = Reader { r: BufReader::new(source), pos: 0 };
+    let mut scan = Scan { ops: BTreeMap::new(), nodes: 0 };
+    let mut graphs = 0;
+    while let Some((field, wire)) = r.tag(len)? {
+        if field == 7 && wire == 2 {
+            let n = r.len(len)?;
+            let end = r.pos + n;
+            graph(&mut r, end, 0, &mut scan)?;
+            graphs += 1;
+        } else {
+            r.skip_value(wire, len)?;
+        }
+    }
+    if graphs == 0 {
+        return Err(bad(len, "the file has no graph: this is not an ONNX model"));
+    }
+    Ok(Coverage { ops: scan.ops.into_values().collect(), nodes: scan.nodes })
+}
+
+/// [`scan`] of bytes in memory.
+pub fn scan_bytes(bytes: &[u8]) -> SplitResult<Coverage> {
+    scan(std::io::Cursor::new(bytes), bytes.len() as u64)
+}
+
+/// [`scan`] of a file.
+pub fn scan_file(path: impl AsRef<std::path::Path>) -> SplitResult<Coverage> {
+    let path = path.as_ref();
+    let file = std::fs::File::open(path).map_err(|e| SplitError::io(path, &e))?;
+    let len = file.metadata().map_err(|e| SplitError::io(path, &e))?.len();
+    scan(file, len)
+}
+
+/// Reads the model at `path` and stops with `E_UNSUPPORTED_OP` if it uses an operator that Dyne does not support;
+/// the error lists every such operator, its count and its first node.
+pub fn check_supported(path: impl AsRef<std::path::Path>) -> SplitResult<Coverage> {
+    let coverage = scan_file(path)?;
+    coverage.require_supported()?;
+    Ok(coverage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+
+    // a small writer of the wire format, for the tests only
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn field(number: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint(number << 3 | 2, &mut out);
+        varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+    fn node_in(domain: &str, op: &str, name: &str, attributes: &[Vec<u8>]) -> Vec<u8> {
+        let mut n = Vec::new();
+        n.extend(field(1, b"x"));
+        n.extend(field(2, b"y"));
+        if !name.is_empty() {
+            n.extend(field(3, name.as_bytes()));
+        }
+        n.extend(field(4, op.as_bytes()));
+        for a in attributes {
+            n.extend(field(5, a));
+        }
+        if !domain.is_empty() {
+            n.extend(field(7, domain.as_bytes()));
+        }
+        n
+    }
+    fn node(op: &str, name: &str) -> Vec<u8> {
+        node_in("", op, name, &[])
+    }
+    fn graph_of(nodes: &[Vec<u8>]) -> Vec<u8> {
+        let mut g = Vec::new();
+        for n in nodes {
+            g.extend(field(1, n));
+        }
+        g.extend(field(2, b"g"));
+        // an initializer with raw data, which the reader must pass over
+        g.extend(field(5, &field(9, &[0xffu8; 300])));
+        g
+    }
+    fn model_of(graph: &[u8]) -> Vec<u8> {
+        let mut m = Vec::new();
+        varint(1 << 3, &mut m); // ir_version, a varint field
+        varint(9, &mut m);
+        m.extend(field(2, b"test"));
+        m.extend(field(7, graph));
+        m.extend(field(8, &[0x10, 0x11])); // an opset import
+        m
+    }
+
+    #[test]
+    fn the_supported_list_is_sorted() {
+        assert!(SUPPORTED_OPS.windows(2).all(|w| w[0] < w[1]));
+        assert!(is_supported("", "Gemm") && is_supported("ai.onnx", "Tanh"));
+        assert!(!is_supported("", "Conv") && !is_supported("com.example", "Gemm"));
+    }
+
+    #[test]
+    fn a_supported_model_passes() {
+        let m = model_of(&graph_of(&[node("Gemm", "l0"), node("Tanh", "a0"), node("Gemm", "l1")]));
+        let c = scan_bytes(&m).unwrap();
+        assert_eq!(c.nodes, 3);
+        assert_eq!(c.to_text(), "Gemm\t2\tsupported\nTanh\t1\tsupported\n");
+        assert!(c.require_supported().is_ok());
+    }
+
+    #[test]
+    fn every_unsupported_operator_is_listed_with_its_count_and_first_node() {
+        let nodes = [
+            node("Gemm", "l0"),
+            node("Softmax", "sm_a"),
+            node("Conv", "conv_a"),
+            node("Softmax", "sm_b"),
+            node("Conv", ""),
+            node_in("com.example", "Gemm", "custom", &[]),
+            node("Softmax", "sm_c"),
+        ];
+        let e = scan_bytes(&model_of(&graph_of(&nodes))).unwrap().require_supported().unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedOp);
+        assert_eq!(
+            e.to_json(),
+            "{\"code\":\"E_UNSUPPORTED_OP\",\"message\":\"the model uses 3 unsupported ONNX operators: Conv, \
+             Softmax, com.example::Gemm\",\"details\":{\"ops\":[\
+             {\"count\":2,\"first_node\":\"conv_a\",\"first_node_index\":2,\"op\":\"Conv\"},\
+             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"Softmax\"},\
+             {\"count\":1,\"first_node\":\"custom\",\"first_node_index\":5,\"op\":\"com.example::Gemm\"}]}}"
+        );
+        // the same nodes in another order give the same operators and counts
+        let mut reversed = nodes.to_vec();
+        reversed.reverse();
+        let r = scan_bytes(&model_of(&graph_of(&reversed))).unwrap();
+        let names = |c: &Coverage| c.ops.iter().map(|o| (o.op.clone(), o.count, o.supported)).collect::<Vec<_>>();
+        assert_eq!(names(&r), names(&scan_bytes(&model_of(&graph_of(&nodes))).unwrap()));
+    }
+
+    #[test]
+    fn nodes_inside_sub_graphs_are_read() {
+        let branch = graph_of(&[node("Relu", "inner_relu"), node("Einsum", "inner_einsum")]);
+        let mut attr = field(1, b"then_branch");
+        attr.extend(field(6, &branch));
+        let m = model_of(&graph_of(&[node_in("", "If", "if0", &[attr]), node("Einsum", "outer_einsum")]));
+        let c = scan_bytes(&m).unwrap();
+        assert_eq!(c.nodes, 4);
+        let bad = c.unsupported();
+        assert_eq!(bad.len(), 2);
+        assert_eq!((bad[0].op.as_str(), bad[0].count, bad[0].first_node.as_str()), ("Einsum", 2, "inner_einsum"));
+        assert_eq!((bad[1].op.as_str(), bad[1].count, bad[1].first_node.as_str()), ("If", 1, "if0"));
+    }
+
+    #[test]
+    fn what_is_not_an_onnx_file_is_bad_input() {
+        for bytes in [&b""[..], &b"hello, this is not a model"[..], &[0x3a, 0x7f, 0x01][..]] {
+            assert_eq!(scan_bytes(bytes).unwrap_err().code, ErrorCode::BadInput);
+        }
+        // a model cut short
+        let m = model_of(&graph_of(&[node("Gemm", "l0")]));
+        assert_eq!(scan_bytes(&m[..m.len() / 2]).unwrap_err().code, ErrorCode::BadInput);
+    }
+}
