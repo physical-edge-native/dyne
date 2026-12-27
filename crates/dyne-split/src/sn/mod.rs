@@ -41,6 +41,7 @@ pub mod direct;
 pub mod model;
 pub mod neighbors;
 pub mod places;
+pub mod stability;
 pub mod train;
 
 pub use check::Structure;
@@ -185,6 +186,11 @@ pub struct Settings {
     pub batch: usize,
     /// The phenomenon the model predicts, for the check of how far the model reads; `None`: no check.
     pub target: Option<Target>,
+    /// The converted model's output becomes its next input. Its stability is then checked by a certified bound
+    /// of its gain ([`stability`]) and recorded in the plan; a model whose gain is not shown to be below 1 stops
+    /// with `E_STABILITY_UNVERIFIED` unless `allow_unverified` is set.
+    pub recurrent: bool,
+    pub allow_unverified: bool,
     /// How often the model runs, for the plan's traffic (1 Hz by default).
     pub rate_hz: Rational,
     /// The partitioner's settings.
@@ -212,6 +218,8 @@ impl Default for Settings {
             seed: 0,
             batch: 16,
             target: None,
+            recurrent: false,
+            allow_unverified: false,
             rate_hz: Rational::ONE,
             matcher: crate::matching::Settings::default(),
             assignment: None,
@@ -529,7 +537,8 @@ fn task_metric_error(metric: &str, value: f64, threshold: Rational, steps: u64) 
 /// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
 /// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
 /// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
-/// measure does not reach the threshold within [`Settings::max_steps`]; and the partitioner's errors.
+/// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
+/// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
 pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
     let n = original.places()?;
     if places.len() != n {
@@ -685,6 +694,11 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     };
     if value.is_nan() || value < threshold {
         return Err(task_metric_error(&metric, value, settings.metric_threshold, steps));
+    }
+    if settings.recurrent {
+        let record = stability::record(&stability::model_gain(&model));
+        stability::require(&record, settings.allow_unverified)?;
+        part.plan.guarantees.stability = record;
     }
     let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, steps };
     model.neighbors = decided.place.clone();

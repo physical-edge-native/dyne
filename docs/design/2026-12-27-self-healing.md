@@ -1,0 +1,66 @@
+# Self-healing and operation in dyne-split (2026-12-27)
+
+Written by an AI assistant (Claude Code) for issue #561. It records how the crate `dyne-split` prepares for and
+handles the loss of a device, and the choices that the maintainer's instructions left to the implementation.
+Choices marked *provisional* wait for the maintainer.
+
+## What was built
+
+| Part | File | In one sentence |
+|---|---|---|
+| Clock | `src/clock.rs` | Everything that depends on time reads it through the trait `Clock`; tests move a `MockClock` by hand |
+| Fallback plans | `src/heal.rs` | At the split, the ordinary split is made again without each device in turn; the results are written beside the plan |
+| Resource keeper | `src/keeper.rs` | Holds `resource.yaml` as observed: heartbeats, silence, moves, lost messages, and the polling of `device.yaml` |
+| Self-healing run | `src/heal_run.rs` | Simulates the devices of a plan in one process, switches plans at one step number, restores lost state |
+| Record and replay | `src/record.rs` | Keeps what every device received per step and the hashes of the states; computes the run again on one computer |
+| Flow watcher | `src/flow_turn.rs` | Says when the mean direction of a flow has stayed turned and the split is to be made again |
+| Commands | `src/heal_cmd.rs` | What `dyne partition/verify/run/replay/replace` do with the self-healing options |
+
+## Decisions
+
+1. **A fallback plan is the ordinary split, not a patch of the running plan.** The device map is kept as the
+   user wrote it; the lost device is marked `alive: false` in the resource, and the same matcher runs. So a
+   fallback plan satisfies every hard rule by construction, and it equals, in parts and interfaces, the split of
+   a device map that never had the device (tested). *Alternative:* move the lost part to a neighbour. Rejected:
+   it needs its own proof that the hard rules still hold.
+2. **The same path makes plans while running.** `DeviceMapInput` can carry the observed resource; the keeper
+   hands it to the ordinary split. After a switch to a fallback plan the plan is made again and compared: equal
+   parts and interfaces are recorded as `changed: false` and nothing is switched.
+3. **When the remaining devices fall into groups**, the group with the largest total `flops` goes on (for equal
+   totals, the one that holds the smallest id). The devices outside stay alive in `resource.yaml` and are named
+   in the plan's `decisions`.
+4. **Where states are saved.** A part's state goes to the devices its device reaches directly, ordered by the
+   time the state takes to get there and then by id. With `rollback`, a device's own last save and the saves it
+   holds for others are counted against its share of memory. *Provisional:* this is checked after the matcher
+   has chosen; the matcher does not weigh it.
+5. **One switch step for all devices.** `rollback`: the last step for which every state was saved. `reconstruct`
+   in the exact mode: the step nobody has finished. Realtime mode: the step of the notice plus a margin. `none`:
+   step 0.
+6. **Made-up state** is Laplace's equation between the values the neighbours hold, solved by Gauss-Seidel sweeps
+   in the order of the units, then shifted to the last sum the part reported. On a chain this is the straight
+   line (tested). It is reported (`reconstructed`, `W_DEGRADED`) and the plan says
+   `guarantees.recovery = approximate`.
+7. **A record is at the level of the exchange table**: the values of the units that crossed from one part to
+   another, not the bytes of a wire format. The replay computes each part's step from that part's own values and
+   the values it received, so a part that computed wrongly in the field is the first whose hash differs.
+8. **Ten lost messages in a row halve a network's observed strength.** *Provisional:* the instructions say the
+   strength is lowered, not by how much.
+9. **A new device is noticed by its heartbeat, but enters through `device.yaml`.** A heartbeat does not say what
+   a device is or which networks it is on; the keeper reads `device.yaml` at once when an unknown device is
+   heard, and counts the heartbeat if the file does not list it.
+10. **Fallback plans are made only when a self-healing option is given** (`--recovery`, `--checkpoint-interval`,
+    `--replicas`, `--allow-no-fallback`). *Provisional:* made at every split, a split for one device would stop
+    with `E_NO_FALLBACK`.
+
+## Limits
+
+- The self-healing run computes heat problems and coupling graphs given without a model (each unit counts its
+  own steps). Wave, vibration and the lattice Boltzmann method need a built-in run that continues from a given
+  state and step.
+- The run is a simulation in one process. Nothing here was measured on boards; real delays, real radio loss and
+  the cost of sending a save are outside it.
+- Suspended units (units no alive device can take) are not placed yet: the plan has the key, the split does not
+  fill it.
+- The loss of the global component's device is tracked (`W_DEGRADED` from the notice to the switch), but the run
+  has no global component to go on without.
+- In the realtime mode a lost message is counted; the receiver's use of the last value is not simulated here.

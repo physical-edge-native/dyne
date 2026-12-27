@@ -422,8 +422,8 @@ impl CouplingGraph {
             if b.src_first < b.dst_first + b.dst_count && b.dst_first < b.src_first + b.src_count {
                 return Err(GraphError::new(place(), "the sending and the receiving range overlap"));
             }
-            if b.row_abs_sum.len() as u64 != b.dst_count || b.weights.shape != [b.dst_count, b.src_count] {
-                return Err(GraphError::new(place(), "the block needs one sum per receiving unit and weights of shape [receiving, sending]"));
+            if let Err(why) = b.check_shape() {
+                return Err(GraphError::new(place(), why));
             }
             if b.timescale_s == Timescale::Seconds(Rational::ZERO) {
                 return Err(GraphError::new(place(), "timescale_s must be positive"));

@@ -318,6 +318,9 @@ pub struct RunStats {
     pub checkpoints: Vec<u64>,
     /// Readings of `device.yaml` that were not a valid device map; the run went on with the last valid one.
     pub bad_device_maps: u64,
+    /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
+    /// A message is sent again in the exact mode and missed in the realtime mode.
+    pub interfaces: Vec<(usize, u64, u64)>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
 }
@@ -492,7 +495,14 @@ pub fn prepare_with(
                     }
                 }
             }
+            let mut part = part;
             let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal.replicas, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
+            for (p, on) in checkpoint_on.iter().enumerate() {
+                part.plan.parts[p].checkpoint_on = on.clone();
+            }
+            if recovery == Recovery::Reconstruct {
+                part.plan.guarantees.recovery = Some("approximate".to_string());
+            }
             Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
         })();
         match made {
@@ -503,6 +513,13 @@ pub fn prepare_with(
         }
     }
     partitioned.plan.fallbacks = fallbacks.iter().map(|f| (f.failed_device.clone(), f.path.clone())).collect();
+    partitioned.plan.single_points = single_points.iter().map(|s| (s.device.clone(), s.reason.clone())).collect();
+    for (p, on) in checkpoint_on.iter().enumerate() {
+        partitioned.plan.parts[p].checkpoint_on = on.clone();
+    }
+    if recovery == Recovery::Reconstruct {
+        partitioned.plan.guarantees.recovery = Some("approximate".to_string());
+    }
     for s in &single_points {
         partitioned.plan.decisions.push(Decision {
             interface: None,

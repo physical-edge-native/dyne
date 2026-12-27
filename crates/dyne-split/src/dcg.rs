@@ -344,7 +344,7 @@ fn coupling_of(v: &Value, i: usize) -> Result<Coupling, GraphError> {
 fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
     use crate::blocks::{Block, WeightRef};
     let place = format!("blocks[{i}]");
-    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum"])?;
+    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum", "conv"])?;
     let pair = |key: &str| -> Result<(u64, u64), GraphError> {
         match need(v, &place, key)?.as_arr() {
             Some([a, b]) => match (a.as_u64(), b.as_u64()) {
@@ -385,7 +385,32 @@ fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
         return bad(&place, "\"row_abs_sum\" must be a list");
     };
     let row_abs_sum = sums.iter().map(|x| rational_of(x, &place, "row_abs_sum")).collect::<Result<Vec<_>, _>>()?;
-    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum })
+    // a convolution's window: whole numbers, and a list per dimension
+    let conv = match v.get("conv") {
+        None => None,
+        Some(c) => {
+            let cplace = format!("{place}.conv");
+            members(c, &cplace, &["in_channels", "out_channels", "group", "in_spatial", "out_spatial", "kernel", "strides", "pads", "dilations"])?;
+            let numbers = |key: &str| -> Result<Vec<u64>, GraphError> {
+                match need(c, &cplace, key)?.as_arr().map(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()) {
+                    Some(Some(list)) => Ok(list),
+                    _ => bad(&cplace, format!("\"{key}\" must be a list of whole numbers")),
+                }
+            };
+            Some(crate::blocks::ConvWindow {
+                in_channels: int(c, &cplace, "in_channels")?,
+                out_channels: int(c, &cplace, "out_channels")?,
+                group: int(c, &cplace, "group")?,
+                in_spatial: numbers("in_spatial")?,
+                out_spatial: numbers("out_spatial")?,
+                kernel: numbers("kernel")?,
+                strides: numbers("strides")?,
+                pads: numbers("pads")?,
+                dilations: numbers("dilations")?,
+            })
+        }
+    };
+    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv })
 }
 
 /// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
