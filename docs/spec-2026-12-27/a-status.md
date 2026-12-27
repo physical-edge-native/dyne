@@ -28,7 +28,7 @@ from this file.
 | REQ-MAP-7, today's part: paths and two groups joined by a thin network | Done: every pair has its list of devices and of networks; pairs that cannot talk directly are never treated as direct; wireless networks share their bandwidth, wired ones give it to each pair (`DeviceGraph::loads`, `require_bandwidth` → `E_INFEASIBLE_BANDWIDTH`); unreachable devices → `E_TOPOLOGY_DISCONNECTED` | `device_graph.rs` |
 | `dyne resource device.yaml -o resource.yaml` | Done as the library function `resource::write_resource_file` and the thin binary `dyne-resource`. A failure leaves no output file and prints one line of JSON | `resource.rs`, `bin/dyne-resource.rs` |
 
-Tests: `crates/dyne-split/tests/device_map.rs` (11 tests), `tests/commands.rs` (5 tests of the commands), and unit tests in `yaml.rs` and `sha256.rs`.
+Tests: `crates/dyne-split/tests/device_map.rs` (11 tests), `tests/commands.rs` (9 tests of the commands), and unit tests in `yaml.rs` and `sha256.rs`.
 
 ## Not done, and why
 
