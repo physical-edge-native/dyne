@@ -53,10 +53,21 @@ section 0.2 forbids breaking existing behaviour. The code keeps the 4 devices an
 `device.yaml` to the output directory. Likewise the default `--split greedy:4`. Should these stop instead (the
 regression check's invocations would then name `--devices 4`)?
 
-**A-11. The fixed splits do not come from matching.** `rows`, `layers`, `rect`, `greedy` and `multilevel` in the
-existing commands are still the fixed forms and general partitioners they were; only `dyne-split-run --split match`
-places the model by matching it against the device map. They are kept because the regression check pins their
-output. Should they stay as baselines to compare with, or be removed once the matched split covers their uses?
+**A-11. The matched split is not yet the default everywhere.** In `dyne-split-run`, the split matched against
+the device map is the default when `--devices` is a `device.yaml`; `rows`, `layers`, `greedy`, `multilevel` (and
+`all`, those four) stay available by name as baselines. With the shorthand `--devices N` the default is still `all`,
+because these compare that output:
+
+- `crates/dyne-split/examples/dyne_split_run.txt` (the whole output of `--devices 3`, compared byte for byte by
+  step 80 of `scripts/ci-check.sh`);
+- step 80 of `scripts/ci-check.sh` itself, which also counts exactly 4 lines ending in `bit for bit: yes` from
+  `scripts/dyne_split_onnx.py --devices 2`;
+- `scripts/dyne_split_onnx.py`, whose `--split` choices and default (`all`) mirror the tool's.
+
+Making the matched split the default for the shorthand too means changing those three. They were left as they are
+(section 0.2: no existing check is changed). `dyne-split-plan` still writes only the fixed forms (the matched split
+comes there with the one-call `partition`). Should the three be updated so that the default is the matched split
+in every case?
 
 **A-12. The shorthand's two sets of figures.** For `dyne-split-run --devices N`, the generated device map says
 class `cpu` (4 GiB, 1e10 operations per second, a 100 Mbit/s cable), while the printed cost model keeps the tool's
