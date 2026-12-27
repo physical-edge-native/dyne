@@ -84,6 +84,12 @@ fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, us
     assert!(threads.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "threads not bit-exact");
     assert_eq!(threads.measured, split.measured);
     assert_eq!(threads.run.bytes_per_step, split.run.bytes_per_step);
+    // ... and so does a virtual network that loses, delays and reorders messages
+    let net = dyne_split::netrun::NetOptions::new(0.2, 800, 600);
+    let (lossy, sent) = dyne_split::netrun::run_virtnet_table(&problem, &table, &model, steps, &net).unwrap();
+    assert!(lossy.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "virtual network not bit-exact");
+    assert_eq!(sent, split.measured);
+    assert_eq!(lossy.run.bytes_per_step, split.run.bytes_per_step);
     let expected = plan.expected_exchange(&table, steps);
     let got: Vec<_> = split.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
     assert_eq!(got, expected, "measured exchange differs from the plan");
