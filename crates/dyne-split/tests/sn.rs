@@ -201,10 +201,14 @@ fn neighbours_need_connected_places_and_devices_that_talk_directly() {
     let original = Original::Linear(LinearModel::from_dense(Format::F64, n, &a, &vec![0.0; n]));
     let devices = DeviceMapInput::from_yaml(ROW).unwrap();
     let assignment: Vec<usize> = (0..n).map(|i| i / 2).collect();
-    let s = Settings { assignment: Some(assignment), metric_threshold: Rational::ZERO, direct_conversion: true, ..settings() };
-    // the closing edge carries a coefficient, so the Jacobian cannot be cut out whole: training would be needed
-    let e = sn::convert(&original, &places, &devices, &s).unwrap_err();
-    assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED");
+    let s = Settings { assignment: Some(assignment), metric_threshold: Rational::ZERO, hidden: 4, max_steps: 25, ..settings() };
+    // the closing edge carries a coefficient, so the Jacobian cannot be cut out whole: the model is trained, and
+    // no place reads across the edge that was dropped
+    let c = sn::convert(&original, &places, &devices, &s).unwrap();
+    assert!(!c.direct);
+    assert_eq!(c.equivalence.steps, 25);
+    assert!(!c.model.neighbors[0].contains(&7) && !c.model.neighbors[7].contains(&0));
+    assert!(c.conditions.neighbor_only && c.conditions.device_mapping && !c.conditions.matching);
     // the rule itself: places 7 and 0 are connected, parts 3 and 0 are not neighbours
     let graph = places.graph(&Neighbors::Coupling).unwrap();
     let ids: Vec<String> = (0..4).map(|k| format!("dev-{k}")).collect();
@@ -304,4 +308,54 @@ fn places_are_connected_by_couplings_by_nearest_places_or_by_radius() {
     assert_eq!(Neighbors::parse("knn:4").unwrap(), Neighbors::Knn { k: 4 });
     assert_eq!(Neighbors::parse("radius:0.5").unwrap().text(), "radius:1/2");
     assert_eq!(Neighbors::parse("nearest").unwrap_err().code.as_str(), "E_BAD_INPUT");
+}
+
+fn trained_settings() -> Settings {
+    Settings { direct_conversion: false, hidden: 8, batch: 8, max_steps: 600, metric_threshold: Rational::new(9, 10).unwrap(), data: Data::generated(5, 96, Distribution::Uniform), ..Settings::default() }
+}
+
+#[test]
+fn a_model_is_trained_when_the_jacobian_may_not_be_cut_out_and_two_trainings_give_the_same_bytes() {
+    let original = Original::Linear(heat_step(4, 2, 0.2, Format::F64));
+    let places = Places::grid([4, 2, 1], 1.0).unwrap();
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let a = sn::convert(&original, &places, &devices, &trained_settings()).unwrap();
+    assert!(!a.direct);
+    assert!(a.equivalence.steps > 0 && a.equivalence.steps <= 600);
+    assert!(a.equivalence.value >= 0.9, "{}", a.equivalence.value);
+    assert_eq!(a.kind, PlanKind::StructureNative);
+    assert!(a.sharing.shared);
+    assert_eq!(a.sharing.reason, "trained");
+    assert!(matches!(a.model.local, sn::Local::Shared(sn::Weights::Net(_))));
+    assert!(a.structure.neighbor_only(true));
+    // the measure the plan records is the measure of the model that was written
+    let samples = sn::data::samples(&trained_settings().data, 8).unwrap();
+    let want: Vec<Vec<f64>> = samples.held_out.iter().map(|x| original.eval(x).unwrap()).collect();
+    let got: Vec<Vec<f64>> = samples.held_out.iter().map(|x| a.model.run(x).unwrap().outputs).collect();
+    assert_eq!(sn::data::one_minus_relative_l2(&got, &want), a.equivalence.value);
+    assert_eq!(a.equivalence.data_sha256, samples.sha256);
+    // fixed optimiser, seed and batch order, ordered sums: the same bytes again
+    let b = sn::convert(&original, &places, &devices, &trained_settings()).unwrap();
+    assert_eq!(a.plan_json(), b.plan_json());
+    assert_eq!(a.artifacts, b.artifacts);
+    // another seed gives other weights
+    let c = sn::convert(&original, &places, &devices, &Settings { seed: 1, ..trained_settings() }).unwrap();
+    assert_ne!(a.artifacts, c.artifacts);
+}
+
+#[test]
+fn training_that_does_not_reach_the_threshold_in_its_steps_stops_with_the_measure() {
+    let original = Original::Linear(heat_step(4, 2, 0.2, Format::F64));
+    let places = Places::grid([4, 2, 1], 1.0).unwrap();
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let s = Settings { max_steps: 1, metric_threshold: Rational::parse("0.999999999").unwrap(), ..trained_settings() };
+    let e = sn::convert(&original, &places, &devices, &s).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_TASK_METRIC");
+    let json = e.to_json();
+    for key in ["\"metric\":\"one_minus_relative_l2\"", "\"value\":", "\"threshold\":\"999999999/1000000000\"", "\"steps\":1"] {
+        assert!(json.contains(key), "{key} in {json}");
+    }
+    // the same model with the Jacobian cut out reaches it without a step
+    let direct = sn::convert(&original, &places, &devices, &Settings { direct_conversion: true, ..s }).unwrap();
+    assert_eq!(direct.equivalence.steps, 0);
 }
