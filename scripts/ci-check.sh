@@ -363,6 +363,13 @@
 #      theory/guarantee/measured_jacobian.py: the assembly with the idealised block gives the checker's r* (MJ-H0
 #      held), and the fresh-start linearisation does not predict the simulator's limits (MJ-H1 refuted: it is
 #      unstable at every r measured). The result is pinned: a change that flips either fails here.
+#  90. G4 (issue #559): the warm learned actor's linearisation along the chain's trajectory
+#      (crates/dyne-core/examples/learned_warm_jacobian.rs; its table reduced and pinned in
+#      theory/guarantee/warm_jacobian.txt by theory/guarantee/warm_jacobian.py). The harness: a restored memory
+#      snapshot continues bit-identically (WJ-H0a), and the in-process chain equals dyne-sim's field bit for bit after
+#      101 steps (WJ-H0b). One line (L31 | F3 | L31, r = 0.55, 2000 steps) is recomputed and must equal
+#      theory/guarantee/warm_jacobian_line.txt, and the pinned result must stay: the frozen-history radius is not below 1 at r = 0.50 for every chain
+#      (WJ-H1 refuted) and its crossing does not predict the limits (WJ-H2 refuted).
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
@@ -1885,6 +1892,50 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
 else
   echo "measured-jac    SKIP (numpy not installed)"
 fi
+
+echo "== [90] G4: the warm learned actor's linearisation along the trajectory (issue #559) =="
+WJ_FD=crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm
+WJ_LW=crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm
+cargo build -q --release -p dyne-core --example learned_warm_jacobian
+WJ_EX="target/release/examples/learned_warm_jacobian${EXE}"
+WJ_TMP=$(mktemp -d)
+WJ_DT=$("$PY" -c "print(repr(0.55 / 64 / 64))" || true)
+if "$WJ_EX" "$WJ_FD" "$WJ_LW" --field 31 3 31 0.55 101 > "$WJ_TMP/me.txt" 2> "$WJ_TMP/h0a.txt" \
+   && grep -q '^WJ-H0a holds' "$WJ_TMP/h0a.txt" \
+   && "$SIM1" --wasm "$WJ_FD" --wasm-node "0=$WJ_LW" --wasm-node "2=$WJ_LW" --nodes 3 --weights 31,3,31 --points 65 \
+        --steps 101 --dt "$WJ_DT" --alpha 1 --ram-cap-kb 100000 --allow-unstable --quiet \
+        --field-csv "$WJ_TMP/sim.csv" --field-every 100 > /dev/null 2>&1 \
+   && "$PY" - "$WJ_TMP/sim.csv" "$WJ_TMP/me.txt" <<'PYEOF'
+import struct, sys
+sim = [float(l.split(',')[4]) for l in open(sys.argv[1]).read().split('\n')[1:] if l and l.split(',')[1] == '100']
+me = [struct.unpack('>d', bytes.fromhex(l))[0] for l in open(sys.argv[2]).read().split()]
+sys.exit(0 if len(sim) == 65 and len(me) == 65 and all(a == b for a, b in zip(sim, me)) else 1)
+PYEOF
+then
+  echo "warm-jac-h0     PASS (WJ-H0a: a restored snapshot continues bit-identically; WJ-H0b: the in-process chain equals dyne-sim after 101 steps)"
+else
+  cat "$WJ_TMP/h0a.txt"; echo "warm-jac-h0     FAIL (want WJ-H0a and WJ-H0b; issue #559)"; fail=1
+fi
+"$WJ_EX" "$WJ_FD" "$WJ_LW" --only 31 3 31 0.55 2000 2> /dev/null | tr -d '\r' > "$WJ_TMP/line.txt" || true
+if [ -s "$WJ_TMP/line.txt" ] && cmp -s "$WJ_TMP/line.txt" <(tr -d '\r' < theory/guarantee/warm_jacobian_line.txt); then
+  echo "warm-jac-line   PASS (the recomputed line equals theory/guarantee/warm_jacobian_line.txt)"
+else
+  cut -c1-200 "$WJ_TMP/line.txt"; echo "warm-jac-line   FAIL (want theory/guarantee/warm_jacobian_line.txt; issue #559)"; fail=1
+fi
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  WJ_GOT=$("$PY" theory/guarantee/warm_jacobian.py 2>&1 | tr -d '\r' || true)
+  printf '%s\n' "$WJ_GOT" | grep -E '^WJ-H' || true
+  if printf '%s\n' "$WJ_GOT" | grep -q '^WJ-H1 .*: refuted$' && printf '%s\n' "$WJ_GOT" | grep -q '^WJ-H2 .*: refuted$'; then
+    echo "warm-jac        PASS (WJ-H1 and WJ-H2 refuted, as recorded in docs/2026-12-24-g4-mixed-limit-sim.md)"
+  else
+    printf '%s\n' "$WJ_GOT"; echo "warm-jac        FAIL (want WJ-H1 refuted and WJ-H2 refuted; issue #559)"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "warm-jac        FAIL (numpy is required here)"; fail=1
+else
+  echo "warm-jac        SKIP (numpy not installed)"
+fi
+rm -rf "$WJ_TMP"
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
