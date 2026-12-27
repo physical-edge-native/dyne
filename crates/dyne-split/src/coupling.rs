@@ -277,12 +277,15 @@ pub struct CouplingGraph {
     /// Coupling indices sorted by `(dst, src)`, and `in_start[u]..in_start[u + 1]` into it.
     in_order: Vec<usize>,
     in_start: Vec<usize>,
+    /// Couplings held as blocks ([`crate::blocks::Block`]), sorted by `(dst_first, src_first)`. Empty unless the
+    /// graph was made with [`CouplingGraph::with_blocks`].
+    blocks: Vec<crate::blocks::Block>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks
     }
 }
 
@@ -362,7 +365,53 @@ impl CouplingGraph {
         }
         let mut in_order: Vec<usize> = (0..couplings.len()).collect();
         in_order.sort_by_key(|&i| (couplings[i].dst, couplings[i].src));
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new() })
+    }
+
+    /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
+    /// coupling from its range of sending units to its range of receiving units ([`crate::blocks::Block`]).
+    /// Checks that every block's ranges are units of the graph, that it has one sum per receiving unit, that no
+    /// two blocks share a pair of units and that no single coupling repeats a pair a block covers.
+    ///
+    /// [`CouplingGraph::couplings`], [`CouplingGraph::out_edges`], [`CouplingGraph::in_edges`] and the methods
+    /// built on them see the single couplings only; [`CouplingGraph::blocks`] gives the blocks. Code that works
+    /// edge by edge writes a block out with [`crate::blocks::Block::couplings`] first.
+    pub fn with_blocks(fields: Vec<Field>, units: Vec<Unit>, couplings: Vec<Coupling>, mut blocks: Vec<crate::blocks::Block>) -> Result<CouplingGraph, GraphError> {
+        let mut g = CouplingGraph::new(fields, units, couplings)?;
+        let n = g.units.len() as u64;
+        blocks.sort_by_key(|b| (b.dst_first, b.src_first));
+        for (i, b) in blocks.iter().enumerate() {
+            let place = || format!("blocks[{i}]");
+            let inside = |first: u64, count: u64| count > 0 && first.checked_add(count).is_some_and(|end| end <= n);
+            if !inside(b.src_first, b.src_count) || !inside(b.dst_first, b.dst_count) {
+                return Err(GraphError::new(place(), "a range of the block is empty or names a unit that does not exist"));
+            }
+            if b.src_first < b.dst_first + b.dst_count && b.dst_first < b.src_first + b.src_count {
+                return Err(GraphError::new(place(), "the sending and the receiving range overlap"));
+            }
+            if b.row_abs_sum.len() as u64 != b.dst_count || b.weights.shape != [b.dst_count, b.src_count] {
+                return Err(GraphError::new(place(), "the block needs one sum per receiving unit and weights of shape [receiving, sending]"));
+            }
+            if b.timescale_s == Timescale::Seconds(Rational::ZERO) {
+                return Err(GraphError::new(place(), "timescale_s must be positive"));
+            }
+            for (j, o) in blocks.iter().enumerate().take(i) {
+                let ranges_meet = |a1: u64, c1: u64, a2: u64, c2: u64| a1 < a2 + c2 && a2 < a1 + c1;
+                if ranges_meet(b.src_first, b.src_count, o.src_first, o.src_count) && ranges_meet(b.dst_first, b.dst_count, o.dst_first, o.dst_count) {
+                    return Err(GraphError::new(place(), format!("the block shares a pair of units with blocks[{j}]")));
+                }
+            }
+        }
+        if let Some(c) = g.couplings.iter().find(|c| blocks.iter().any(|b| b.covers(c.src, c.dst))) {
+            return Err(GraphError::new(format!("couplings[({},{})]", c.src, c.dst), "the pair is already one of a block's couplings"));
+        }
+        g.blocks = blocks;
+        Ok(g)
+    }
+
+    /// The couplings held as blocks, sorted by `(dst_first, src_first)`.
+    pub fn blocks(&self) -> &[crate::blocks::Block] {
+        &self.blocks
     }
 
     /// The fields, by `id`.
