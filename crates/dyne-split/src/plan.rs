@@ -506,6 +506,20 @@ pub struct PlanFiles {
 /// Builds the plan from the matcher's result. Places the global component when a field that reaches everywhere in
 /// one step is split (REQ-SP-4); `E_GLOBAL_WITHOUT_COARSE` if that is not allowed or no device reaches every part.
 pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Matching, options: &PlanOptions) -> Result<PlanFiles, SplitError> {
+    build_plan_with_means(demand, supply, settings, m, options, None)
+}
+
+/// [`build_plan`] for a demand whose edges are not listed one by one (couplings held as blocks, read in a stream:
+/// [`crate::dense_stream`]): `edge_means` gives what the decisions' evidence needs of all the edges, the mean of
+/// their strengths and of their coefficient factors as 64.64 fixed point. `None`: computed from `demand.edges`.
+pub fn build_plan_with_means(
+    demand: &Demand,
+    supply: &Supply,
+    settings: &Settings,
+    m: &Matching,
+    options: &PlanOptions,
+    edge_means: Option<(u128, Option<u128>)>,
+) -> Result<PlanFiles, SplitError> {
     let field_id = |f: usize| -> u64 { options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]) };
     let dev_id = |d: usize| supply.devices[d].id.clone();
     let step = m.step_rate_hz;
@@ -694,7 +708,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         conservation,
         stability: options.stability.clone(),
     };
-    let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
+    let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
     let parts_in_order = part_order(&interfaces, m.parts.len());
@@ -747,17 +761,20 @@ fn part_order(interfaces: &[PlanInterface], parts: usize) -> Vec<(usize, usize)>
     }
 }
 
+/// A strength as 64.64 fixed point, rounded down, as the means of the decisions count it.
+pub(crate) fn strength_fixed(r: Ratio) -> u128 {
+    let whole = r.num() / r.den();
+    let (mut rest, mut den) = (r.num() % r.den(), r.den());
+    while rest > (u128::MAX >> 64) {
+        rest >>= 1;
+        den >>= 1;
+    }
+    (whole.min(u64::MAX as u128) << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
+}
+
 /// The mean of the edges' strengths and of their coefficient factors, as 64.64 fixed point.
 fn means(demand: &Demand) -> (u128, Option<u128>) {
-    let fx = |r: Ratio| -> u128 {
-        let whole = r.num() / r.den();
-        let (mut rest, mut den) = (r.num() % r.den(), r.den());
-        while rest > (u128::MAX >> 64) {
-            rest >>= 1;
-            den >>= 1;
-        }
-        (whole.min(u64::MAX as u128) << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
-    };
+    let fx = strength_fixed;
     let n = demand.edges.len().max(1) as u128;
     // sum of (value / n) keeps the sum inside 128 bits
     let strength: u128 = demand.edges.iter().map(|e| fx(e.strength) / n).sum();
@@ -774,6 +791,7 @@ fn decisions(
     interfaces: &[PlanInterface],
     global: Option<&PlanGlobal>,
     options: &PlanOptions,
+    edge_means: Option<(u128, Option<u128>)>,
 ) -> Vec<Decision> {
     let fx = |r: Ratio| -> u128 {
         let whole = r.num() / r.den();
@@ -785,7 +803,7 @@ fn decisions(
         (whole.min(u64::MAX as u128) << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
     };
     let k = options.notable_ratio.max(1) as u128;
-    let (mean_strength, mean_factor) = means(demand);
+    let (mean_strength, mean_factor) = edge_means.unwrap_or_else(|| means(demand));
     let alternatives: Vec<(String, String)> = m
         .alternatives
         .iter()

@@ -235,9 +235,10 @@ const NAME_MAX: u64 = 1 << 16;
 /// How deep sub-graphs may nest.
 const DEPTH_MAX: u32 = 64;
 
-struct Reader<R> {
+/// A reader of the wire format over a file: it seeks past what is not asked for.
+pub(crate) struct Reader<R> {
     r: BufReader<R>,
-    pos: u64,
+    pub(crate) pos: u64,
 }
 
 fn bad(pos: u64, reason: &str) -> SplitError {
@@ -245,14 +246,18 @@ fn bad(pos: u64, reason: &str) -> SplitError {
 }
 
 impl<R: Read + Seek> Reader<R> {
-    fn byte(&mut self) -> SplitResult<u8> {
+    pub(crate) fn new(source: R) -> Reader<R> {
+        Reader { r: BufReader::new(source), pos: 0 }
+    }
+
+    pub(crate) fn byte(&mut self) -> SplitResult<u8> {
         let mut b = [0u8; 1];
         self.r.read_exact(&mut b).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
         self.pos += 1;
         Ok(b[0])
     }
 
-    fn varint(&mut self) -> SplitResult<u64> {
+    pub(crate) fn varint(&mut self) -> SplitResult<u64> {
         let start = self.pos;
         let mut value = 0u64;
         for i in 0..10 {
@@ -265,14 +270,14 @@ impl<R: Read + Seek> Reader<R> {
         Err(bad(start, "a number is longer than 10 bytes"))
     }
 
-    fn skip(&mut self, n: u64) -> SplitResult<()> {
+    pub(crate) fn skip(&mut self, n: u64) -> SplitResult<()> {
         let step = i64::try_from(n).map_err(|_| bad(self.pos, "a field is too long"))?;
         self.r.seek_relative(step).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
         self.pos += n;
         Ok(())
     }
 
-    fn text(&mut self, len: u64) -> SplitResult<String> {
+    pub(crate) fn text(&mut self, len: u64) -> SplitResult<String> {
         if len > NAME_MAX {
             return Err(bad(self.pos, "a name is longer than 65536 bytes"));
         }
@@ -283,7 +288,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// A small message read whole (a declared value, an operator set id).
-    fn small(&mut self, len: u64) -> SplitResult<Vec<u8>> {
+    pub(crate) fn small(&mut self, len: u64) -> SplitResult<Vec<u8>> {
         if len > 1 << 20 {
             return Err(bad(self.pos, "a declaration is longer than 1 MiB"));
         }
@@ -294,7 +299,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The next field's number and wire type, or `None` at `end`.
-    fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
+    pub(crate) fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
         if self.pos >= end {
             return Ok(None);
         }
@@ -308,7 +313,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The length of a length-delimited field, checked against `end`.
-    fn len(&mut self, end: u64) -> SplitResult<u64> {
+    pub(crate) fn len(&mut self, end: u64) -> SplitResult<u64> {
         let start = self.pos;
         let n = self.varint()?;
         if n > end.saturating_sub(self.pos) {
@@ -318,7 +323,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Skips the value of a field that the reader does not use.
-    fn skip_value(&mut self, wire: u8, end: u64) -> SplitResult<()> {
+    pub(crate) fn skip_value(&mut self, wire: u8, end: u64) -> SplitResult<()> {
         match wire {
             0 => self.varint().map(|_| ()),
             1 => self.skip(8),

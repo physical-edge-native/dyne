@@ -381,6 +381,11 @@
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
+#  94. a large dense ONNX model with its weights in a separate file (issue #561): the test
+#      crates/dyne-split/tests/dense_stream_memory.rs writes a model of 225 MiB of weights to the temporary
+#      directory, reads it in a stream, splits it over two devices and runs it, and counts every allocation: the
+#      peak must stay under 32 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
+#      device. Release build; the model is generated, nothing is downloaded.
 set -euo pipefail
 
 EXE=""
@@ -1952,6 +1957,13 @@ if [ -n "$PY" ]; then
   fi
 else
   echo "dyne-python      SKIP (no Python 3.8 or later)"
+fi
+
+echo "== [94] a dense ONNX model of 225 MiB of weights in a separate file, within 32 MiB (issue #561) =="
+if LM_GOT=$(cargo test -q --release -p dyne-split --test dense_stream_memory -- --ignored --nocapture 2>&1); then
+  echo "onnx-large       PASS ($(printf '%s\n' "$LM_GOT" | grep '^memory-large:' | head -1))"
+else
+  printf '%s\n' "$LM_GOT"; echo "onnx-large       FAIL (issue #561)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
