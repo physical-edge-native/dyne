@@ -30,6 +30,8 @@
 //!   - {step: 300, flip_bit: 0, unit: 17}    # or part: 2 (the part's first unit): the state after step 300
 //!   - {step: 40, device_yaml: other.yaml}   # from then on device.yaml is read from this file
 //!   - {step: 100, lose_messages: 20, network: radio}
+//!   - {step: 50, heartbeat: b, pos: [3, 0, 1], zone: hall}   # a heartbeat that says where the device is
+//!   - {step: 60, observe_strength: 0.25, network: radio}
 //! ```
 //!
 //! A path in it is relative to the file. A run with the mock clock is deterministic.
@@ -235,6 +237,8 @@ enum Action {
     Hold(String, u64),
     DeviceYaml(PathBuf),
     LoseMessages(String, u64),
+    Beat(String, crate::keeper::Heartbeat),
+    Strength(String, crate::rational::Rational),
 }
 
 struct Event {
@@ -322,8 +326,21 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
             Action::DeviceYaml(path.parent().unwrap_or(Path::new(".")).join(f))
         } else if let Some(n) = number::<u64>(e, "lose_messages", &at)? {
             Action::LoseMessages(name("network").ok_or_else(|| bad(&at, "lose_messages needs network"))?, n)
+        } else if let Some(d) = name("heartbeat") {
+            let pos = match key(e, "pos").map(items) {
+                None => None,
+                Some([x, y, z]) => {
+                    let c = |n: &Node| text(n).and_then(crate::device_map::Signed::parse).ok_or_else(|| bad(&at, "pos holds three numbers"));
+                    Some([c(x)?, c(y)?, c(z)?])
+                }
+                Some(_) => return Err(bad(&at, "pos holds three numbers")),
+            };
+            Action::Beat(d, crate::keeper::Heartbeat { pos, zone: name("zone") })
+        } else if let Some(v) = name("observe_strength") {
+            let strength = crate::rational::Rational::parse(&v).filter(|r| *r <= crate::rational::Rational::ONE).ok_or_else(|| bad(&at, "observe_strength is a number from 0 to 1"))?;
+            Action::Strength(name("network").ok_or_else(|| bad(&at, "observe_strength needs network"))?, strength)
         } else {
-            return Err(bad(&at, "an event is one of stop_device, start_device, hold_heartbeat, flip_bit, device_yaml, lose_messages"));
+            return Err(bad(&at, "an event is one of stop_device, start_device, hold_heartbeat, flip_bit, device_yaml, lose_messages, heartbeat, observe_strength"));
         };
         rt.events.push(Event { step, at_ns, action, done: false });
     }
@@ -497,6 +514,8 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
                 Action::Hold(d, for_ns) => run.hold_heartbeats(d, now + for_ns),
                 Action::DeviceYaml(p) => *source.borrow_mut() = p.clone(),
                 Action::LoseMessages(net, count) => run.lose_messages(net, *count)?,
+                Action::Beat(d, beat) => run.heartbeat_from(d, beat)?,
+                Action::Strength(net, strength) => run.observe_strength(net, *strength)?,
             }
         }
         match run.step()? {

@@ -345,6 +345,21 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         Ok(())
     }
 
+    /// A heartbeat of `device` that carries where the device is. A move to another zone, or of a metre or more,
+    /// is recorded and the plan is made again in the next round.
+    pub fn heartbeat_from(&mut self, device: &str, beat: &Heartbeat) -> Result<(), SplitError> {
+        let changes = self.keeper.heartbeat(device, beat)?;
+        self.queued.extend(changes);
+        Ok(())
+    }
+
+    /// The strength of `network` was observed (0 to 1); the plan is made again in the next round if it changed.
+    pub fn observe_strength(&mut self, network: &str, strength: crate::rational::Rational) -> Result<(), SplitError> {
+        let change = self.keeper.observe_strength(network, strength)?;
+        self.queued.extend(change);
+        Ok(())
+    }
+
     /// Every plan that was put in place while running, with the index of its entry in [`RunStats::switches`].
     pub fn installed(&self) -> &[(usize, PartitionPlan)] {
         &self.installed

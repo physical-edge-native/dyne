@@ -180,3 +180,32 @@ fn replacing_one_parts_description_changes_one_hash_or_nothing() {
     assert_eq!(read(&out.join("parts/part-0001.json")), new);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn observations_rewrite_resource_yaml_and_an_unchanged_plan_is_not_switched() {
+    let (dir, out) = prepared("observe", &["--recovery", "none"]);
+    // the same content under another name: nothing; lost messages and an observed strength: new revisions
+    std::fs::write(dir.join("same.yaml"), MAP).unwrap();
+    std::fs::write(
+        dir.join("runtime.yaml"),
+        "events:\n  - {step: 5, device_yaml: same.yaml}\n  - {step: 10, lose_messages: 20, network: cable}\n  - {step: 20, heartbeat: a, pos: [0, 0, 0], zone: hall}\n  - {step: 25, heartbeat: a, zone: lab}\n",
+    )
+    .unwrap();
+    let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&dir.join("stats.json")), "--verify-single"]);
+    assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
+    let resource = read(&out.join("resource.yaml"));
+    // twenty misses in a row: the strength was halved twice; then the device was seen in another zone
+    assert!(resource.contains("observed_strength: 0.25"), "{resource}");
+    assert!(resource.starts_with("version: 1\nrevision: 4\n"), "{resource}");
+    assert!(resource.contains("zone: lab"), "{resource}");
+    let stats = read(&dir.join("stats.json"));
+    assert_eq!(stats.matches("\"cause\":\"strength_changed\",\"subject\":\"cable\"").count(), 2, "{stats}");
+    assert!(stats.contains("\"cause\":\"device_moved\",\"subject\":\"a\""), "{stats}");
+    // the plans made again have the same parts and interfaces: recorded, not switched
+    assert!(stats.contains("\"changed\":false") && !stats.contains("\"changed\":true"), "{stats}");
+    assert!(!out.join("replans").exists());
+    // a runtime file with an unknown key is refused
+    std::fs::write(dir.join("bad.yaml"), "events:\n  - {step: 1, explode: a}\n").unwrap();
+    fails(&["run", s(&out), "--runtime", s(&dir.join("bad.yaml"))], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
