@@ -177,8 +177,9 @@ pub struct Settings {
     /// for trained weights.
     pub share_weights: Option<bool>,
     pub data: Data,
-    /// The measure must reach this (99/100 by default).
-    pub metric_threshold: Rational,
+    /// The measure must reach this (99/100 by default). `None`: no threshold; the conversion runs to the end
+    /// (training does all of `max_steps`), and the value is recorded and reported without passing or failing.
+    pub metric_threshold: Option<Rational>,
     /// The most training steps (2000 by default).
     pub max_steps: u64,
     /// The seed of the initial weights (0 by default).
@@ -218,7 +219,7 @@ impl Default for Settings {
             direct_conversion: true,
             share_weights: None,
             data: Data::default(),
-            metric_threshold: Rational::new(99, 100).expect("a number"),
+            metric_threshold: Some(Rational::new(99, 100).expect("a number")),
             max_steps: 2000,
             seed: 0,
             batch: 16,
@@ -306,7 +307,8 @@ pub struct Equivalence {
     pub metric: String,
     /// The value reached on the data set aside.
     pub value: f64,
-    pub threshold: Rational,
+    /// `None`: no threshold was set.
+    pub threshold: Option<Rational>,
     pub data_sha256: String,
     pub seed: u64,
     /// The number of training steps (0 for a conversion without training).
@@ -697,7 +699,8 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         global,
     };
     let mut steps = 0u64;
-    let threshold = settings.metric_threshold.to_f64();
+    // without a threshold nothing stops training early and nothing fails
+    let threshold = settings.metric_threshold.map_or(f64::INFINITY, |t| t.to_f64());
     let (metric, value) = if direct {
         measure(original, &model, &samples)?
     } else {
@@ -728,8 +731,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
             (name, fit.value)
         }
     };
-    if value.is_nan() || value < threshold {
-        return Err(task_metric_error(&metric, value, settings.metric_threshold, steps));
+    if let Some(wanted) = settings.metric_threshold {
+        if value.is_nan() || value < threshold {
+            return Err(task_metric_error(&metric, value, wanted, steps));
+        }
     }
     if settings.recurrent {
         let record = stability::record(&stability::model_gain(&model));

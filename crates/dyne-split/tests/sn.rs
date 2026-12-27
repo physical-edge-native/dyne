@@ -203,7 +203,7 @@ fn neighbours_need_connected_places_and_devices_that_talk_directly() {
     let original = Original::Linear(LinearModel::from_dense(Format::F64, n, &a, &vec![0.0; n]));
     let devices = DeviceMapInput::from_yaml(ROW).unwrap();
     let assignment: Vec<usize> = (0..n).map(|i| i / 2).collect();
-    let s = Settings { assignment: Some(assignment), metric_threshold: Rational::ZERO, hidden: 4, max_steps: 25, ..settings() };
+    let s = Settings { assignment: Some(assignment), metric_threshold: Some(Rational::ZERO), hidden: 4, max_steps: 25, ..settings() };
     // the closing edge carries a coefficient, so the Jacobian cannot be cut out whole: the model is trained, and
     // no place reads across the edge that was dropped
     let c = sn::convert(&original, &places, &devices, &s).unwrap();
@@ -313,7 +313,7 @@ fn places_are_connected_by_couplings_by_nearest_places_or_by_radius() {
 }
 
 fn trained_settings() -> Settings {
-    Settings { direct_conversion: false, hidden: 8, batch: 8, max_steps: 600, metric_threshold: Rational::new(9, 10).unwrap(), data: Data::generated(5, 96, Distribution::Uniform), ..Settings::default() }
+    Settings { direct_conversion: false, hidden: 8, batch: 8, max_steps: 600, metric_threshold: Some(Rational::new(9, 10).unwrap()), data: Data::generated(5, 96, Distribution::Uniform), ..Settings::default() }
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn training_that_does_not_reach_the_threshold_in_its_steps_stops_with_the_measur
     let original = Original::Linear(heat_step(4, 2, 0.2, Format::F64));
     let places = Places::grid([4, 2, 1], 1.0).unwrap();
     let devices = DeviceMapInput::from_nodes(2).unwrap();
-    let s = Settings { max_steps: 1, metric_threshold: Rational::parse("0.999999999").unwrap(), ..trained_settings() };
+    let s = Settings { max_steps: 1, metric_threshold: Some(Rational::parse("0.999999999").unwrap()), ..trained_settings() };
     let e = sn::convert(&original, &places, &devices, &s).unwrap_err();
     assert_eq!(e.code.as_str(), "E_TASK_METRIC");
     let json = e.to_json();
@@ -433,4 +433,84 @@ fn shared_weights_are_laid_over_a_larger_domain_as_they_are() {
     let per_place = sn::convert(&original, &small_places, &devices, &Settings { share_weights: Some(false), ..settings() }).unwrap();
     assert!(!per_place.sharing.shared);
     assert_eq!(per_place.deploy(&large_places, &devices).unwrap_err().code.as_str(), "E_BAD_INPUT");
+}
+
+/// The twelve vertices and thirty edges of an icosahedron, as a declaration of places: a small mesh on a sphere.
+fn icosahedron() -> String {
+    let phi = (1.0 + 5f64.sqrt()) / 2.0;
+    let mut v: Vec<[f64; 3]> = Vec::new();
+    for s1 in [-1.0, 1.0] {
+        for s2 in [-1.0, 1.0] {
+            v.push([0.0, s1, s2 * phi]);
+            v.push([s1, s2 * phi, 0.0]);
+            v.push([s1 * phi, 0.0, s2]);
+        }
+    }
+    let mut text = String::from("# an icosahedral mesh\n");
+    for (k, p) in v.iter().enumerate() {
+        text += &format!("place {k} {} {} {}\n", p[0], p[1], p[2]);
+    }
+    for a in 0..12 {
+        for b in a + 1..12 {
+            let d2: f64 = (0..3).map(|c| (v[a][c] - v[b][c]) * (v[a][c] - v[b][c])).sum();
+            if (d2 - 4.0).abs() < 1e-9 {
+                text += &format!("edge {a} {b}\n");
+            }
+        }
+    }
+    text
+}
+
+#[test]
+fn a_network_on_a_mesh_is_converted_to_the_end_without_a_threshold_and_runs_split() {
+    let places = Places::from_text(&icosahedron()).unwrap();
+    assert_eq!((places.len(), places.edges.len()), (12, 30));
+    let graph = places.graph(&Neighbors::Coupling).unwrap();
+    assert!(graph.adj.iter().all(|a| a.len() == 5));
+    // the original: one round of message passing over the mesh's edges with a tanh, then a linear read-out
+    let n = 12;
+    let mut first = vec![0.0; n * n];
+    let mut second = vec![0.0; n * n];
+    for i in 0..n {
+        first[i * n + i] = 0.6;
+        for &j in &graph.adj[i] {
+            first[i * n + j] = 0.15;
+        }
+        second[i * n + i] = 1.25;
+    }
+    let net = dyne_split::dense::Network {
+        layers: vec![
+            dyne_split::dense::DenseLayer { n_in: n, n_out: n, act: 1, w: first, bias: vec![0.0; n] },
+            dyne_split::dense::DenseLayer { n_in: n, n_out: n, act: 0, w: second, bias: vec![0.05; n] },
+        ],
+        weights_f32: false,
+        clip: None,
+        arithmetic: dyne_split::dense::Arithmetic::of(Format::F64),
+    };
+    let original = Original::Network(net);
+    let devices = DeviceMapInput::from_nodes(3).unwrap();
+    let s = Settings { metric_threshold: None, max_steps: 60, hidden: 6, batch: 8, data: Data::generated(2, 64, Distribution::Normal), ..Settings::default() };
+    let c = sn::convert(&original, &places, &devices, &s).unwrap();
+    // to the end: every step was done, whatever the measure
+    assert!(!c.direct);
+    assert_eq!(c.equivalence.steps, 60);
+    assert_eq!(c.equivalence.threshold, None);
+    assert!(c.equivalence.value.is_finite());
+    assert!(c.plan_json().contains("\"threshold\":null"));
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
+    // what it is called follows from the structure, not from the measure
+    assert_eq!(c.kind, PlanKind::StructureNative);
+    assert_eq!(c.conditions, Conditions { device_mapping: true, matching: true, neighbor_only: true, global_model: true });
+    // it runs split: values go between neighbouring small models only, summaries up and corrections down
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).cos()).collect();
+    let run = c.run(&x).unwrap();
+    assert!(run.outputs.iter().all(|v| v.is_finite()));
+    assert!(!run.exchanged.is_empty() && run.exchanged.iter().all(|&(a, b, _)| c.decided.are_neighbors(a, b)));
+    assert_eq!((run.summaries.len(), run.corrections.len()), (3, 3));
+    // a threshold that is not reached still fails when one is set
+    let e = sn::convert(&original, &places, &devices, &Settings { metric_threshold: Some(Rational::parse("0.999999").unwrap()), max_steps: 1, ..s }).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_TASK_METRIC");
+    // a declaration with a wrong line names it
+    let e = Places::from_text("place 0 0 0 0\nplace 2 1 0 0\n").unwrap_err();
+    assert!(e.to_json().contains("line 2"));
 }

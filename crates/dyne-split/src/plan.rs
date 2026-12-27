@@ -356,7 +356,9 @@ pub struct TaskMetric {
     pub metric: String,
     /// The value reached, as the shortest text that reads back to the same 64-bit number.
     pub value: String,
-    pub threshold: Ratio,
+    /// The value the measure had to reach; `None` when none was set: the value is recorded and reported, and
+    /// nothing is passed or failed on it (`null` in the JSON).
+    pub threshold: Option<Ratio>,
     pub data_sha256: String,
     pub seed: u64,
     /// Training steps (0 for a conversion without training).
@@ -1405,7 +1407,7 @@ impl PartitionPlan {
                             ("kind", J::s(self.guarantees.equivalence.clone())),
                             ("metric", J::s(m.metric.clone())),
                             ("value", J::s(m.value.clone())),
-                            ("threshold", J::s(m.threshold.text())),
+                            ("threshold", m.threshold.map_or(J::Null, |t| J::s(t.text()))),
                             ("data_sha256", J::s(m.data_sha256.clone())),
                             ("seed", J::Num(u128::from(m.seed))),
                             ("steps", J::Num(u128::from(m.steps))),
@@ -2076,7 +2078,10 @@ impl PartitionPlan {
                 Some(_) => Some(TaskMetric {
                     metric: text_of(eq, "guarantees.equivalence", "metric")?,
                     value: text_of(eq, "guarantees.equivalence", "value")?,
-                    threshold: rational(eq, "guarantees.equivalence", "threshold")?,
+                    threshold: match eq.get("threshold") {
+                        Some(t) if !t.is_null() => Some(rational(eq, "guarantees.equivalence", "threshold")?),
+                        _ => None,
+                    },
                     data_sha256: text_of(eq, "guarantees.equivalence", "data_sha256")?,
                     seed: num(eq, "guarantees.equivalence", "seed")?,
                     steps: num(eq, "guarantees.equivalence", "steps")?,

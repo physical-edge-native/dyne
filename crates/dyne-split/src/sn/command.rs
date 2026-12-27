@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
-//!      [--places NXxNYxNZ] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
+//!      [--places NXxNYxNZ | --places-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
 //!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
 //!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
 //!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
@@ -10,7 +10,9 @@
 //! ```
 //!
 //! **Inputs.** A network (`.dynm`) with as many outputs as inputs: its places are the grid `--places` names
-//! (x fastest), which is required. A `heat` problem (`.toml`): the original model is one explicit step of the
+//! (x fastest) or the places a declaration file gives (`--places-file`, [`Places::from_text`]: the vertices of
+//! a mesh with their edges, the positions of an image's patches, or any other places); one of the two is
+//! required. A `heat` problem (`.toml`): the original model is one explicit step of the
 //! solver, read off by running the single-device solver on unit inputs; the places, their positions and their
 //! couplings are the problem's coupling graph.
 //!
@@ -32,12 +34,12 @@ use crate::rational::Rational;
 use crate::sn::{convert, Converted, Data, Distribution, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 14] =
-    ["--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 15] =
+    ["--places-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 1] = ["--recurrent"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--places NXxNYxNZ] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--places NXxNYxNZ | --places-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -116,6 +118,8 @@ pub struct Arguments {
     pub settings: Settings,
     /// `--places`.
     pub places: Option<[usize; 3]>,
+    /// The path of `--places-file`: a declaration of places ([`Places::from_text`]).
+    pub places_file: Option<String>,
     /// The path of `--data`, read by [`partition`] once the number of places is known.
     pub data_file: Option<String>,
 }
@@ -134,7 +138,7 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
         s.rounds = whole("--rounds", &v)?;
     }
     if let Some(v) = option("--metric-threshold") {
-        s.metric_threshold = Rational::parse(&v).ok_or_else(|| bad("--metric-threshold", format!("a number, not {v:?}")))?;
+        s.metric_threshold = if v == "none" { None } else { Some(Rational::parse(&v).ok_or_else(|| bad("--metric-threshold", format!("a number or none, not {v:?}")))?) };
     }
     if let Some(v) = option("--max-steps") {
         s.max_steps = whole("--max-steps", &v)?;
@@ -179,7 +183,11 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     s.recurrent = flag("--recurrent");
     s.allow_unverified = flag("--allow-unverified");
     let places = option("--places").map(|v| grid_shape(&v)).transpose()?;
-    Ok(Arguments { settings: s, places, data_file })
+    let places_file = option("--places-file");
+    if places.is_some() && places_file.is_some() {
+        return Err(bad("--places-file", "--places and --places-file: give one of the two"));
+    }
+    Ok(Arguments { settings: s, places, places_file, data_file })
 }
 
 /// One explicit step of the built-in heat solver as a linear model: the single-device solver run for one step on
@@ -209,15 +217,19 @@ pub fn heat_step(instance: &crate::template::ProblemInstance) -> SplitResult<Lin
 
 /// The original model and the places of an input (see the module's description). `E_MODE_UNSUPPORTED` for an
 /// input that has neither.
-pub fn original(input: &Input, grid: Option<[usize; 3]>) -> SplitResult<(Original, Places, &'static str)> {
+pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places>) -> SplitResult<(Original, Places, &'static str)> {
     match input {
         Input::Network { bytes } => {
             let net = crate::dense::Network::from_mlp(&*crate::commands::load_network(bytes, "model")?)?;
-            let shape = grid.ok_or_else(|| bad("--places", "a network's places are not in its file: give the grid of the places, for example --places 8x8"))?;
-            Ok((Original::Network(net), Places::grid(shape, 1.0)?, "neural"))
+            let places = match (declared, grid) {
+                (Some(p), _) => p,
+                (None, Some(shape)) => Places::grid(shape, 1.0)?,
+                (None, None) => return Err(bad("--places", "a network's places are not in its file: give a grid (--places 8x8) or a declaration of places (--places-file FILE)")),
+            };
+            Ok((Original::Network(net), places, "neural"))
         }
         Input::Problem { file, .. } if file.kind == "heat" => {
-            if grid.is_some() {
+            if grid.is_some() || declared.is_some() {
                 return Err(bad("--places", "a problem's places are its grid; --places is for a network"));
             }
             let graph = file.graph().map_err(SplitError::from)?.graph;
@@ -231,7 +243,11 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>) -> SplitResult<(Origina
 /// `dyne partition --ai-mode structure-native`, without writing anything. `base` is the directory `--data` is
 /// relative to.
 pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
-    let (model, places, solver) = original(input, arguments.places)?;
+    let declared = match &arguments.places_file {
+        Some(path) => Some(Places::from_text(&std::fs::read_to_string(path).map_err(|e| SplitError::io(Path::new(path), &e))?)?),
+        None => None,
+    };
+    let (model, places, solver) = original(input, arguments.places, declared)?;
     let mut settings = arguments.settings.clone();
     settings.matcher = matcher.clone();
     settings.solver = solver.to_string();
@@ -275,7 +291,7 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
         if c.direct { "weights cut out of the Jacobian" } else { "weights trained" },
         c.equivalence.metric,
         c.equivalence.value,
-        c.equivalence.threshold.text(),
+        c.equivalence.threshold.map_or("none".to_string(), |t| t.text()),
         c.equivalence.steps
     );
     for p in &c.plan.parts {
