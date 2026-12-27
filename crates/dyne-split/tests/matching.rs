@@ -5,7 +5,7 @@
 use dyne_split::matching::*;
 
 fn unit(field: usize) -> DemandUnit {
-    DemandUnit { field, compute: 10, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, pos: None }
+    DemandUnit { field, compute: 10, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None }
 }
 
 fn field(name: &str) -> DemandField {
@@ -484,4 +484,31 @@ fn a_power_budget_limits_the_split_and_an_energy_weight_counts_the_power() {
     assert!(two.objective.weighted > two.objective.t_as && two.objective.weighted - two.objective.t_as >= 63_999_999_000_000_000 && two.objective.weighted - two.objective.t_as <= 64_000_000_000_000_000);
     settings.set("energy_weight", "10000").unwrap();
     assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 1);
+}
+
+/// A unit that reads a sensor goes to a device with that sensor: in the unit's zone when it has one, else the
+/// nearest; every unit and sensor without such a device is named (REQ-MAP-9).
+#[test]
+fn sensor_units_go_to_the_device_of_their_zone_or_the_nearest_one() {
+    let mut s = wired(3);
+    for (i, d) in s.devices.iter_mut().enumerate() {
+        d.sensors = vec!["thermo".to_string()];
+        d.zone = Some(format!("room{i}"));
+        d.pos = Some([i as f64 * 10.0, 0.0, 0.0]);
+    }
+    let mut d = Demand { units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    // unit 0 reads the sensor of room 2; unit 1 has no zone and stands at x = 11, nearest to the device at x = 10
+    d.units[0].sensor = Some("thermo".to_string());
+    d.units[0].zone = Some("room2".to_string());
+    d.units[1].sensor = Some("thermo".to_string());
+    d.units[1].pos = Some([11.0, 0.0, 0.0]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!((m.device[0], m.device[1]), (2, 1));
+    // a zone without a device that has the sensor, and a sensor nobody has: both are named
+    d.units[0].zone = Some("attic".to_string());
+    d.units[5].sensor = Some("lidar".to_string());
+    let e = match_split(&d, &s, &Settings::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_NO_SENSOR_DEVICE");
+    let text = e.to_json();
+    assert!(text.contains(r#""missing":[{"sensor":"thermo","unit":0},{"sensor":"lidar","unit":5}]"#), "{text}");
 }

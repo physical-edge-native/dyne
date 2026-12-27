@@ -7,7 +7,7 @@ use dyne_split::matching::*;
 use dyne_split::plan::*;
 
 fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
-    let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, pos: None };
+    let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None };
     let mut d = Demand {
         units: vec![unit; n],
         edges: Vec::new(),

@@ -88,6 +88,25 @@ fn scaled96(r: Ratio) -> u128 {
     (whole << 96) | ((rest << 96) / den.max(1))
 }
 
+/// The distance between two positions in whole micrometres (rounded down), computed with integers only.
+fn distance_um(a: [f64; 3], b: [f64; 3]) -> u128 {
+    let mut sum: u128 = 0;
+    for k in 0..3 {
+        // metres to micrometres, to the nearest
+        let d = ((a[k] * 1e6).round() as i128 - (b[k] * 1e6).round() as i128).unsigned_abs();
+        sum = sum.saturating_add(d.saturating_mul(d));
+    }
+    // integer square root
+    let mut r = (sum as f64).sqrt() as u128;
+    while r.saturating_mul(r) > sum {
+        r -= 1;
+    }
+    while (r + 1).saturating_mul(r + 1) <= sum {
+        r += 1;
+    }
+    r
+}
+
 fn fixed(r: Ratio) -> u128 {
     let whole = r.num() / r.den();
     if whole > u64::MAX as u128 {
@@ -119,7 +138,9 @@ pub struct DemandUnit {
     pub group: Option<u64>,
     /// The kind of sensor whose readings it uses directly, if any.
     pub sensor: Option<String>,
-    /// Its position in metres, if known (only compared, never computed with).
+    /// The zone it is in (a room's name), if stated: with a sensor, it goes to a device of that zone.
+    pub zone: Option<String>,
+    /// Its position in metres, if known. Distances are taken in whole micrometres.
     pub pos: Option<[f64; 3]>,
 }
 
@@ -720,9 +741,11 @@ struct Ctx<'a> {
     /// for a flux edge: 1 when the opposite flux edge exists too (a face read from both sides), 2 when it does
     /// not (a face read from one side only); 0 for any other edge
     edge_face: Vec<u8>,
-    /// the device a block is fixed to, and the sensors it needs
+    /// the device a block is fixed to, the sensors it needs, and, for a block with sensors, the devices that
+    /// may read them for it (in its units' zones, or the nearest ones; REQ-MAP-9), in increasing order
     block_pin: Vec<Option<usize>>,
     block_sensors: Vec<Vec<String>>,
+    block_devices: Vec<Option<Vec<usize>>>,
     /// undirected neighbours between blocks
     block_nb: Vec<Vec<usize>>,
     /// edge strengths as fixed point
@@ -768,7 +791,10 @@ impl<'a> Ctx<'a> {
         if self.block_pin[block].is_some_and(|p| p != dev) {
             return false;
         }
-        self.block_sensors[block].iter().all(|s| self.supply.devices[dev].sensors.contains(s))
+        match &self.block_devices[block] {
+            Some(devs) => devs.binary_search(&dev).is_ok(),
+            None => true,
+        }
     }
 
     /// What a block weighs when the candidate builders size the parts: its compute, or its number of units.
@@ -1812,18 +1838,45 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     }
     // the rules are looked at in the order in which their errors are reported: units fixed to different devices
     // (above), then sensors, then groups too large for any device
+    // A unit with a sensor goes to a device that can read it: one in the unit's zone if it has a zone, else the
+    // nearest one if positions are known, else any (REQ-MAP-9). Every unit and sensor without such a device is
+    // named in the error.
+    let mut block_devices: Vec<Option<Vec<usize>>> = vec![None; nb];
+    let mut missing: Vec<(usize, String)> = Vec::new();
     for (b, us) in blocks.iter().enumerate() {
         for &u in us {
-            let Some(s) = &demand.units[u].sensor else { continue };
-            let has = |d: usize| supply.devices[d].sensors.contains(s);
-            let ok = match block_pin[b] {
-                Some(d) => has(d),
-                None => used.iter().any(|&d| has(d)),
-            };
-            if !ok {
-                return Err(SplitError::no_sensor_device(u as u64, s.clone()));
+            let x = &demand.units[u];
+            let Some(s) = &x.sensor else { continue };
+            let mut devs: Vec<usize> = used.iter().copied().filter(|&d| supply.devices[d].sensors.contains(s) && block_pin[b].is_none_or(|p| p == d)).collect();
+            if let Some(zone) = &x.zone {
+                devs.retain(|&d| supply.devices[d].zone.as_ref() == Some(zone));
+            } else if let Some(at) = x.pos {
+                let near: Vec<(u128, usize)> = devs.iter().filter_map(|&d| supply.devices[d].pos.map(|p| (distance_um(at, p), d))).collect();
+                if let Some(&(least, _)) = near.iter().min() {
+                    devs = near.iter().filter(|&&(dist, _)| dist == least).map(|&(_, d)| d).collect();
+                }
             }
+            // the block's devices suit all its units
+            let all = match block_devices[b].take() {
+                Some(before) => before.into_iter().filter(|d| devs.contains(d)).collect::<Vec<usize>>(),
+                None => devs,
+            };
+            if all.is_empty() {
+                missing.push((u, s.clone()));
+            }
+            block_devices[b] = Some(all);
         }
+    }
+    if let Some((u, s)) = missing.first() {
+        let mut e = SplitError::no_sensor_device(*u as u64, s.clone());
+        if let crate::error::Json::Object(details) = &mut e.details {
+            use crate::error::Json;
+            details.insert(
+                "missing".to_string(),
+                Json::Array(missing.iter().map(|(u, s)| Json::object([("unit", Json::UInt(*u as u64)), ("sensor", Json::Str(s.clone()))])).collect()),
+            );
+        }
+        return Err(e);
     }
     for (b, us) in blocks.iter().enumerate() {
         // a block of more than one unit must fit some device (REQ-SP-1)
@@ -1943,6 +1996,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_memory,
         block_pin,
         block_sensors,
+        block_devices,
         block_nb,
         edge_fixed,
         edge_start,
@@ -2693,6 +2747,7 @@ impl Demand {
                     pin: u.pin.clone(),
                     group: u.group,
                     sensor: u.sensor.clone(),
+                    zone: u.zone.clone(),
                     pos: u.pos,
                 })
                 .collect(),
@@ -2746,7 +2801,7 @@ impl Supply {
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),
-                pos: None,
+                pos: d.pos.map(|p| p.map(|c| if c.negative { -c.abs.to_f64() } else { c.abs.to_f64() })),
                 alive: d.alive,
             })
             .collect();
