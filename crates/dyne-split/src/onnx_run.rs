@@ -339,6 +339,8 @@ pub(crate) struct Node {
     pub(crate) inputs: Vec<String>,
     pub(crate) outputs: Vec<String>,
     pub(crate) attrs: BTreeMap<String, Attr>,
+    /// The operator's domain as the file writes it (empty or `ai.onnx`: the default one).
+    pub(crate) domain: String,
 }
 
 impl Node {
@@ -409,13 +411,14 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
 
 fn node(bytes: &[u8]) -> SplitResult<Node> {
     let mut p = Pb::new(bytes);
-    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new() };
+    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new() };
     while let Some((field, val)) = p.next()? {
         match (field, val) {
             (1, Val::Bytes(b)) => n.inputs.push(text(b)),
             (2, Val::Bytes(b)) => n.outputs.push(text(b)),
             (3, Val::Bytes(b)) => n.name = text(b),
             (4, Val::Bytes(b)) => n.op = text(b),
+            (7, Val::Bytes(b)) => n.domain = text(b),
             (5, Val::Bytes(b)) => {
                 let (name, attr) = attribute(b)?;
                 n.attrs.insert(name, attr);
@@ -448,6 +451,9 @@ pub struct Model {
     pub outputs: Vec<String>,
     /// The version of the default operator set the file declares (1 if none).
     pub(crate) opset: i64,
+    /// What the file declares about its values (inputs, outputs and `value_info`): element type and shape, by
+    /// name.
+    pub(crate) declared: BTreeMap<String, onnx_ops::ValueInfo>,
 }
 
 impl Model {
@@ -495,7 +501,12 @@ impl Model {
         let mut p = Pb::new(graph);
         let (mut nodes, mut constants) = (Vec::new(), BTreeMap::new());
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let mut declared = BTreeMap::new();
         while let Some((field, val)) = p.next()? {
+            if let (11..=13, Val::Bytes(b)) = (field, &val) {
+                let info = onnx_ops::value_info(b)?;
+                declared.insert(info.name.clone(), info);
+            }
             match (field, val) {
                 (1, Val::Bytes(b)) => nodes.push(node(b)?),
                 (5, Val::Bytes(b)) => {
@@ -508,7 +519,7 @@ impl Model {
             }
         }
         inputs.retain(|name| !constants.contains_key(name));
-        Ok(Model { nodes, constants, inputs, outputs, opset })
+        Ok(Model { nodes, constants, inputs, outputs, opset, declared })
     }
 
     /// [`Model::from_bytes`] of a file.
