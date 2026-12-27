@@ -8,7 +8,7 @@
 //! Without a device map nothing is split ([`DeviceMapInput::resolve`] stops with `E_NO_DEVICE_MAP`). A bare number
 //! of devices (`--nodes N`, `--parts NxMxK`) is kept only as a shorthand that **generates** a device map of N
 //! identical devices on one wired network ([`DeviceMap::identical`]); the generated text is kept so that the
-//! partition plan can record it.
+//! partition plan can record it (`input.generated_device_yaml`).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -242,6 +242,34 @@ pub fn decimal(r: Rational) -> String {
         Some((n, p)) => format!("{}.{:0width$}", n / p, n % p, width = k as usize),
         None => r.text(),
     }
+}
+
+/// The order of ids in `resource.yaml` and of indices in the device graph: like the order of bytes, except that a
+/// run of digits is compared as a number, so `node2` comes before `node10`. Ids that differ only in leading zeros
+/// (`a1`, `a01`) are told apart by their bytes.
+pub fn id_order(a: &str, b: &str) -> core::cmp::Ordering {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < x.len() && j < y.len() {
+        if x[i].is_ascii_digit() && y[j].is_ascii_digit() {
+            let run = |s: &[u8], from: usize| (from..s.len()).find(|&k| !s[k].is_ascii_digit()).unwrap_or(s.len());
+            let (ie, je) = (run(x, i), run(y, j));
+            let strip = |s: &[u8]| -> usize { s.iter().position(|&c| c != b'0').unwrap_or(s.len()) };
+            let (dx, dy) = (&x[i..ie][strip(&x[i..ie])..], &y[j..je][strip(&y[j..je])..]);
+            let ord = dx.len().cmp(&dy.len()).then_with(|| dx.cmp(dy));
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+            (i, j) = (ie, je);
+        } else {
+            if x[i] != y[j] {
+                return x[i].cmp(&y[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (x.len() - i).cmp(&(y.len() - j)).then_with(|| a.cmp(b))
 }
 
 /// A string as YAML: plain if that reads back as the same string, else in double quotes.
@@ -523,13 +551,14 @@ impl DeviceMap {
         Ok(DeviceMap { version, networks, devices })
     }
 
-    /// What `--nodes n` stands for: `n` identical devices (`node-0000`, …; class `cpu`, every other item blank)
-    /// on one wired network `wired-0` (every item blank). `E_BAD_INPUT` if `n` is zero.
+    /// What `--nodes n` stands for: `n` identical devices `node0` … `node{n-1}` (class `cpu`, every other item
+    /// blank) on one wired network `lan` (every item blank), as the instructions fix it. `E_BAD_INPUT` if `n` is
+    /// zero.
     pub fn identical(n: usize) -> Result<DeviceMap, SplitError> {
         if n == 0 {
             return Err(bad_input("nodes", None, "the number of devices must be at least 1"));
         }
-        let ids: Vec<String> = (0..n).map(|i| format!("node-{i:04}")).collect();
+        let ids: Vec<String> = (0..n).map(|i| format!("node{i}")).collect();
         let devices = ids
             .iter()
             .map(|id| DeviceDecl {
@@ -546,7 +575,7 @@ impl DeviceMap {
             })
             .collect();
         let network = NetworkDecl {
-            id: "wired-0".to_string(),
+            id: "lan".to_string(),
             kind: NetworkKind::Wired,
             bandwidth_bps: None,
             strength: None,
