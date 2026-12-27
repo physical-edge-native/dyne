@@ -128,9 +128,12 @@ Decided by the coordinating agent for today; question A-7 stays open for the mai
 - **`dyne-split-run`**: without `--devices`, `E_NO_DEVICE_MAP`. With the shorthand it prints what it printed before
   (the placeholder figures of its cost model are kept, so `crates/dyne-split/examples/dyne_split_run.txt` is
   unchanged). With a `device.yaml`, the cost model's devices and links are `DeviceGraph::to_devices()`. New:
-  `--split match` (not part of `all`) calls `matching::match_split` and `plan::build_plan` on the network's graph
-  (`CouplingGraph::from_problem`, strengths not analysed, said so in the plan's `analysis.notes`) and runs the
-  matched split with the bit-exact check; `--out DIR` writes `device.yaml` (given or generated), `resource.yaml`,
+  `--split match` calls `matching::match_split` and `plan::build_plan` on the network's graph (`entries::mlp`) and
+  runs the matched split with the bit-exact check; it is the default when `--devices` is a `device.yaml` (with the
+  shorthand the default stays `all`, the four fixed forms; question A-11). `--from-graph FILE.dcg` (REQ-IR-6) takes
+  a coupling graph file in place of a network: it still needs a device map, is matched and planned, and is not run
+  (a graph file carries no arithmetic). `dyne-split-plan` and `dyne-split-compare` have no `--from-graph`: they
+  need the model itself (the boards' configurations, the cost table). `--out DIR` writes `device.yaml` (given or generated), `resource.yaml`,
   and for `match` `plan.json` and the parts' descriptions, all or nothing (`error::StagedDir`).
 - **`dyne-split-plan`**: the number of devices in `--split` (`rect:PXxPY`, `rows:N`, `greedy:N`, a list of speeds)
   is the same shorthand when `--devices` is not given, and must agree with the device map when it is. `DIR` gets
