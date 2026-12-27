@@ -769,7 +769,7 @@ pub fn apply_update(net: &Network, gradients: &Network, rate: f64, hyper: &Hyper
         Optimizer::Momentum => {
             let mu = n.round(hyper.momentum);
             let velocity = next.first.as_mut().expect("checked above");
-            let mut each = |w: &mut f64, g: f64, v: &mut f64| {
+            let each = |w: &mut f64, g: f64, v: &mut f64| {
                 *v = n.add(n.mul(mu, *v), g);
                 *w = n.sub(*w, n.mul(r, *v));
             };
