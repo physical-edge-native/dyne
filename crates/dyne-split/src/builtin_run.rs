@@ -132,7 +132,7 @@ pub(crate) fn unsupported(why: &str) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the built-in run has no arithmetic for this problem ({why})"))
 }
 
-fn invalid(place: impl Into<String>, reason: impl Into<String>) -> SplitError {
+pub(crate) fn invalid(place: impl Into<String>, reason: impl Into<String>) -> SplitError {
     SplitError::plan_invalid("REQ-EXC-2", place, reason)
 }
 
@@ -421,11 +421,11 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
 }
 
 /// The flow of the table from `from` to `to`, as an index.
-fn flow_index(table: &ExchangeTable, from: usize, to: usize) -> Option<usize> {
+pub(crate) fn flow_index(table: &ExchangeTable, from: usize, to: usize) -> Option<usize> {
     table.flows.iter().position(|f| f.from == from && f.to == to)
 }
 
-fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
+pub(crate) fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
     table
         .flows
         .iter()
