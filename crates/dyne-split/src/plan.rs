@@ -229,9 +229,11 @@ pub struct PlanGlobal {
     pub device: String,
     /// The fields it serves (field numbers).
     pub fields: Vec<u64>,
-    /// Numbers each part sends, and all of them together (the size of the coarse problem).
+    /// Numbers each part sends each time (the sum of its residuals and their largest magnitude), the size of the
+    /// coarse problem (one unknown per part), and the numbers each part gets back (the whole coarse correction).
     pub summary_per_part: u64,
     pub summary_dimension: u64,
+    pub correction_per_part: u64,
     pub period_steps: u64,
     /// `each_iteration`: one summary up and one correction down per iteration of the field's solve.
     pub per_step: String,
@@ -267,8 +269,11 @@ impl Default for Stability {
 /// The plan's guarantees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
-    /// `bit_exact` in exact mode.
+    /// `bit_exact` in exact mode; `tolerance` when a global component is placed: the iteration with its correction
+    /// reaches the single-device solution within the tolerance, not bit for bit (see [`crate::global`]).
     pub equivalence: String,
+    /// The tolerance of a `tolerance` equivalence.
+    pub equivalence_tolerance: Option<Ratio>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
 }
@@ -537,7 +542,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             let path = supply.paths[p.device][d].as_ref().unwrap();
             links.push(path.devices.iter().map(|&x| dev_id(x)).collect());
             // one summary up and one correction down per step at least
-            let add = ratio(2 * bytes as u128 * 8 * step.num(), step.den());
+            let add = ratio((2 + m.parts.len() as u128) * bytes as u128 * 8 * step.num(), step.den());
             for &n in &path.networks {
                 net_bits[n] = net_bits[n].checked_add(add).unwrap_or(net_bits[n]);
             }
@@ -546,8 +551,9 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             kind: "coarse_space".to_string(),
             device: dev_id(d),
             fields: m.global_fields.iter().map(|&f| field_id(f)).collect(),
-            summary_per_part: 1,
+            summary_per_part: 2,
             summary_dimension: m.parts.len() as u64,
+            correction_per_part: m.parts.len() as u64,
             period_steps: 1,
             per_step: "each_iteration".to_string(),
             bytes_per_part: bytes,
@@ -597,7 +603,12 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
-    let guarantees = Guarantees { equivalence: "bit_exact".to_string(), conservation, stability: options.stability.clone() };
+    let guarantees = Guarantees {
+        equivalence: if global.is_some() { "tolerance" } else { "bit_exact" }.to_string(),
+        equivalence_tolerance: global.as_ref().map(|_| options.tolerance),
+        conservation,
+        stability: options.stability.clone(),
+    };
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
@@ -819,8 +830,8 @@ fn decisions(
             ],
             alternatives: Vec::new(),
             text: format!(
-                "A field that reaches everywhere in one step is split over {} parts, so a global component runs on {}: every part sends {} number(s) and gets a correction back.",
-                g.summary_dimension / g.summary_per_part.max(1),
+                "A field that reaches everywhere in one step is split over {} parts, so a global component runs on {}: every part sends {} numbers each iteration and gets the coarse correction back.",
+                g.summary_dimension,
                 g.device,
                 g.summary_per_part
             ),
@@ -901,6 +912,7 @@ impl PartitionPlan {
                 ("fields", J::Arr(g.fields.iter().map(|&f| J::Num(f as u128)).collect())),
                 ("summary_per_part", J::Num(g.summary_per_part as u128)),
                 ("summary_dimension", J::Num(g.summary_dimension as u128)),
+                ("correction_per_part", J::Num(g.correction_per_part as u128)),
                 ("period_steps", J::Num(g.period_steps as u128)),
                 ("per_step", J::s(g.per_step.clone())),
                 ("bytes_per_part", J::Num(g.bytes_per_part as u128)),
@@ -909,7 +921,13 @@ impl PartitionPlan {
         };
         let st = &self.guarantees.stability;
         let guarantees = J::Obj(vec![
-            ("equivalence", J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))])),
+            (
+                "equivalence",
+                match self.guarantees.equivalence_tolerance {
+                    None => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
+                    Some(t) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("value", J::s(t.text()))]),
+                },
+            ),
             (
                 "conservation",
                 J::Arr(self.guarantees.conservation.iter().map(|c| J::Obj(vec![("quantity", J::s(c.quantity.clone())), ("method", J::s(c.method.clone()))])).collect()),

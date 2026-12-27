@@ -1,0 +1,87 @@
+//! The global component on the Poisson equation (issue #561, REQ-SP-4 and REQ-GL-1): a field that reaches
+//! everywhere, split over parts, is solved with a summary from every part and a coarse correction back.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::global::{solve_plan, solve_single};
+use dyne_split::matching::Settings;
+use dyne_split::plan::{partition_instance, Partitioned, PlanOptions};
+use dyne_split::rational::Rational;
+use dyne_split::template::{equations, ProblemInstance};
+
+fn devices(n: usize) -> String {
+    let ids: Vec<String> = (0..n).map(|i| format!("pc-{i}")).collect();
+    let mut y = format!("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [{}]\ndevices:\n", ids.join(", "));
+    for id in ids {
+        y.push_str(&format!("  - id: {id}\n    class: cpu\n    flops: 20000\n"));
+    }
+    y
+}
+
+fn poisson(grid: &[u32], n: usize) -> Partitioned {
+    let inst = ProblemInstance::new(grid, Rational::new(1, 20).unwrap(), Rational::new(1, 100).unwrap());
+    let map = DeviceMapInput::from_yaml(&devices(n)).unwrap();
+    partition_instance(&equations::poisson(), &inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()))
+}
+
+/// A source in one corner region and a sink in the opposite one, plus a uniform load.
+fn rhs(n: usize) -> Vec<f64> {
+    (0..n).map(|i| 1e-3 + if i % 7 == 0 { 2e-3 } else { 0.0 } - if i % 11 == 0 { 1e-3 } else { 0.0 }).collect()
+}
+
+#[test]
+fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_device_solution() {
+    let p = poisson(&[12, 12], 4);
+    let g = p.plan.global.as_ref().expect("the plan places a global component");
+    assert_eq!((g.summary_dimension, g.summary_per_part, g.correction_per_part), (4, 2, 4));
+    assert_eq!(p.plan.guarantees.equivalence, "tolerance");
+    let c = rhs(p.demand.units.len());
+    let (reference, sweeps, ok) = solve_single(&p.demand, &c, 1e-6, 100_000);
+    assert!(ok);
+
+    // without the correction the split iteration is the single-device Jacobi iteration, bit for bit
+    let plain = solve_plan(&p.demand, &p.plan, &c, false).unwrap();
+    assert!(plain.converged);
+    assert_eq!(plain.iterations, sweeps);
+    assert!(plain.values.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert_eq!((plain.summaries, plain.corrections), (0, 0));
+
+    // with it: the same solution within the tolerance, in fewer iterations
+    let two = solve_plan(&p.demand, &p.plan, &c, true).unwrap();
+    assert!(two.converged);
+    assert!(two.iterations < plain.iterations, "{} sweeps with the global component, {} without", two.iterations, plain.iterations);
+    let scale = reference.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let worst = two.values.iter().zip(&reference).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(worst <= 1e-3 * scale, "largest difference {worst} against values up to {scale}");
+
+    // what was exchanged is what the plan says: every interface once per residual check, both ways, the halo of
+    // the plan; every part one summary of two numbers per check and the coarse correction per sweep
+    let checks = two.iterations + 1;
+    let table = p.plan.exchange_table(&p.demand).unwrap();
+    assert_eq!(two.measured.len(), table.flows.len());
+    for (m, f) in two.measured.iter().zip(&table.flows) {
+        let i = &p.plan.interfaces[f.interface];
+        let bytes = if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
+        assert_eq!((m.exchanges, m.bytes_per_exchange), (checks, bytes));
+    }
+    assert_eq!(two.summaries, checks * 4);
+    assert_eq!(two.summary_bytes, checks * 4 * g.summary_per_part * g.bytes_per_part);
+    assert_eq!(two.corrections, two.iterations * 4);
+    assert_eq!(two.correction_bytes, two.iterations * 4 * g.correction_per_part * g.bytes_per_part);
+
+    // the same plan gives the same bits again
+    assert_eq!(solve_plan(&p.demand, &p.plan, &c, true).unwrap(), two);
+}
+
+#[test]
+fn one_part_needs_no_global_component_and_a_forbidden_one_stops_the_split() {
+    let one = poisson(&[8, 8], 1);
+    assert!(one.plan.global.is_none());
+    assert_eq!(one.plan.guarantees.equivalence, "bit_exact");
+    let inst = ProblemInstance::new(&[8, 8], Rational::new(1, 20).unwrap(), Rational::new(1, 100).unwrap());
+    let map = DeviceMapInput::from_yaml(&devices(2)).unwrap();
+    let no = PlanOptions { allow_global: false, ..PlanOptions::default() };
+    let e = partition_instance(&equations::poisson(), &inst, &map, &Settings::default(), &no).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");
+}
