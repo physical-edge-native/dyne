@@ -17,6 +17,11 @@
 //! device and neighbours). It also prints whether its output equals mlp-core's unsplit inference bit for bit. The
 //! exit status is 1 if any split is not bit-exact.
 //!
+//! **`--mode exact`** (the default) is the only mode: all devices advance in step. `--mode realtime` stops with the
+//! structured error `E_MODE_UNSUPPORTED`. Every failure of this tool, a wrong command line included, is one line of
+//! JSON `{"code":…,"message":…,"details":{…}}` on the standard error output with exit status 1, and leaves no
+//! output directory.
+//!
 //! **The devices** come from a device map (issue #561). `--devices device.yaml` reads one: its devices' speeds and
 //! memories and its networks' bandwidths, latencies and energies feed the cost model (the map does not state an
 //! energy per operation, so compute energy counts as 0). `--devices N` is a shorthand that generates the device
@@ -77,10 +82,10 @@ use dyne_split::sha256::sha256_hex;
 use dyne_split::{Device, Devices, Link, Split};
 use mlp_core::{new_mlp, LOAD_CAP, LOAD_OK};
 
+/// A wrong command line: the structured error `E_BAD_INPUT` (one line of JSON on the standard error output, exit
+/// status 1), with the usage in the reason.
 fn die(msg: &str) -> ! {
-    eprintln!("dyne-split-run: {msg}");
-    eprintln!("usage: dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes]");
-    std::process::exit(2);
+    SplitError::bad_input("command line", format!("{msg} (usage: dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact])")).exit()
 }
 
 /// Writes a plan and its parts' descriptions into the staged output directory, if there is one.
@@ -197,9 +202,10 @@ fn main() {
     let (mut dynm, mut devices, mut split, mut kib, mut seed) = (None, None::<String>, None::<String>, 16u64, 1u64);
     let (mut out_dir, mut from_graph) = (None::<String>, None::<String>);
     let (mut problem, mut plan_only) = (None::<String>, false);
+    let mut mode = "exact".to_string();
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
-            println!("dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes]");
+            println!("dyne-split-run (--dynm FILE | --problem FILE.toml | --from-graph FILE.dcg) --devices N|device.yaml [--split match|rows|layers|greedy|multilevel|all] [--device-kib 16] [--input-seed 1] [--out DIR] [--plan-only yes] [--mode exact]");
             return;
         }
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
@@ -209,6 +215,7 @@ fn main() {
             "--out" => out_dir = Some(v),
             "--from-graph" => from_graph = Some(v),
             "--problem" => problem = Some(v),
+            "--mode" => mode = v,
             "--plan-only" => plan_only = v == "yes" || die("--plan-only yes"),
             "--split" => split = Some(v),
             "--device-kib" => kib = v.parse().unwrap_or_else(|_| die("--device-kib: a whole number")),
@@ -218,6 +225,13 @@ fn main() {
     }
     if [dynm.is_some(), from_graph.is_some(), problem.is_some()].iter().filter(|x| **x).count() > 1 {
         die("--dynm, --problem and --from-graph: give one of the three");
+    }
+    // The mode (issue #561): `exact`, in which all devices advance in step and the result equals one device bit for
+    // bit, is what this tool does. `realtime` is not implemented and stops, as any other word does.
+    match mode.as_str() {
+        "exact" => {}
+        "realtime" => SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every device advances in step, and the result equals one device bit for bit").exit(),
+        other => die(&format!("--mode: exact or realtime (not {other})")),
     }
     // the device map: a file, or the one a bare number stands for; without either nothing is split
     let map = DeviceMapInput::from_arg(devices.as_deref()).unwrap_or_else(|e| e.exit());
@@ -230,7 +244,7 @@ fn main() {
         }
         match run_problem(&file, &map, out_dir.as_deref(), plan_only) {
             Ok(true) => return,
-            Ok(false) => std::process::exit(1),
+            Ok(false) => SplitError::mode_unsupported("exact", "the split run does not equal one device; see the lines marked NO on the standard output").exit(),
             Err(e) => e.exit(),
         }
     }
@@ -367,7 +381,7 @@ fn main() {
         }
         let mut o = Options::new(choice);
         o.allow_violations = true;
-        let out = split_and_run(&p, &d, &net, steps, &o).unwrap_or_else(|e| die(&format!("{label}: {e:?}")));
+        let out = split_and_run(&p, &d, &net, steps, &o).unwrap_or_else(|e| SplitError::mode_unsupported("exact", format!("{label}: the split could not be run: {e:?}")).exit());
         let exact = out.bit_exact && net.output(&out.split_run.values).iter().map(|y| y.to_bits()).eq(reference.iter().map(|y| y.to_bits()));
         all_exact &= exact;
         let mut broken: Vec<String> = out.violations.iter().map(|v| format!("{v:?}")).collect();
@@ -386,7 +400,7 @@ fn main() {
         );
     }
     if !all_exact {
-        std::process::exit(1);
+        SplitError::mode_unsupported("exact", "the split run does not equal one device; see the lines marked NO on the standard output").exit();
     }
     if let Some(staged) = staged {
         staged.commit().unwrap_or_else(|e| e.exit());

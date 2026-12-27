@@ -393,3 +393,31 @@ fn other_equations_and_the_poisson_solve_run_from_a_problem_file() {
     assert!(text(&o.stderr).starts_with("{\"code\":\"E_MODE_UNSUPPORTED\""), "{}", text(&o.stderr));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_mode_that_is_not_implemented_and_a_wrong_command_line_stop_with_the_structured_error() {
+    let dir = scratch("mode");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let out = dir.join("out");
+    let json_line = |o: &Output, code: &str| {
+        assert_eq!(o.status.code(), Some(1));
+        assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
+        let err = text(&o.stderr);
+        assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+        assert!(err.starts_with(&format!("{{\"code\":\"{code}\",\"message\":\"")) && err.trim_end().ends_with("}}"), "{err}");
+        err
+    };
+    // the realtime mode is named in the error, and nothing is written
+    let o = run(&["--problem", heat.to_str().unwrap(), "--devices", "2", "--mode", "realtime", "--out", out.to_str().unwrap()]);
+    assert!(json_line(&o, "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
+    assert!(!out.exists());
+    // the exact mode is the default and can be named
+    let o = run(&["--problem", heat.to_str().unwrap(), "--devices", "2", "--mode", "exact"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    // wrong command lines
+    for args in [vec!["--problem", heat.to_str().unwrap(), "--devices", "2", "--mode", "fast"], vec!["--colour", "red"], vec!["--devices", "2"], vec!["--dynm"], vec!["--dynm", MODEL, "--devices", "2", "--split", "diagonal"]] {
+        json_line(&run(&args), "E_BAD_INPUT");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

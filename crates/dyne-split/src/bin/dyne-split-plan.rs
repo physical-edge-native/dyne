@@ -76,9 +76,10 @@ fn nums<T: std::str::FromStr>(s: &str, sep: char) -> Vec<T> {
     s.split(sep).map(|x| x.trim().parse().unwrap_or_else(|_| die(&format!("bad number in {s:?}")))).collect()
 }
 
+/// A wrong command line or input: the structured error `E_BAD_INPUT` (one line of JSON on the standard error
+/// output, exit status 1).
 fn die(msg: &str) -> ! {
-    eprintln!("dyne-split-plan: {msg}");
-    exit(1)
+    SplitError::bad_input("command line", msg).exit()
 }
 
 fn main() {
