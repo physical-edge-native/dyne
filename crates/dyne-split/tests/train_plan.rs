@@ -10,7 +10,7 @@ use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_graph, PlanOptions, Provenance};
 use dyne_split::rational::Rational;
 use dyne_split::dense::Arithmetic;
-use dyne_split::train::{difference, sgd_step, sgd_step_on_plan, sgd_step_on_plan_with, training_graph, training_unit_compute, training_unit_memory, DenseLayer, Network, Optimizer, TrainGuarantee};
+use dyne_split::train::{partition_for_training, training_memory, difference, sgd_step, sgd_step_on_plan, sgd_step_on_plan_with, training_graph, training_unit_compute, training_unit_memory, DenseLayer, Network, Optimizer, TrainGuarantee};
 
 /// Deterministic numbers in (-1, 1).
 fn numbers(seed: u64, n: usize) -> Vec<f64> {
@@ -90,6 +90,21 @@ fn a_split_that_holds_inference_can_be_too_small_for_training() {
     assert!(plan(&inference, &small).is_ok());
     let e = plan(&training, &small).unwrap_err();
     assert_eq!(e.code, ErrorCode::InfeasibleMemory);
+
+    // the same through the one call for the task: the error says how the amount is made up
+    let e = partition_for_training(&net, &small, &settings, rate, 16, Optimizer::Adam).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasibleMemory);
+    let m = training_memory(&net, 16, Optimizer::Adam);
+    assert_eq!(m.total(), training_unit_memory(&net, 16, Optimizer::Adam).iter().sum::<u64>());
+    assert_eq!((m.gradients, m.optimizer_state), (m.weights, 2 * m.weights));
+    let d = e.details.to_json();
+    for (key, value) in [("weights_bytes", m.weights), ("gradients_bytes", m.gradients), ("optimizer_state_bytes", m.optimizer_state), ("activations_bytes", m.activations), ("batch", 16)] {
+        assert!(d.contains(&format!("\"{key}\":{value}")), "{key} in {d}");
+    }
+    assert!(d.contains("\"required_bytes\":") && d.contains("\"available_bytes\":"), "{d}");
+    // a larger batch needs more: the amount of kept values grows with it
+    assert!(training_memory(&net, 64, Optimizer::Sgd).activations == 4 * training_memory(&net, 16, Optimizer::Sgd).activations);
+    assert!(partition_for_training(&net, &two_devices(2 * with_training), &settings, rate, 16, Optimizer::Sgd).is_ok());
 
     // with enough memory: every part's memory includes what its units keep for the backward pass
     let roomy = two_devices(2 * with_training);

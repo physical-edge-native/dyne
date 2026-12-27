@@ -561,6 +561,83 @@ pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: 
     Ok(crate::coupling::CouplingGraph::new(inference.fields().to_vec(), units, couplings)?)
 }
 
+/// What a whole network keeps in training, in bytes, by kind: the sum of [`training_unit_memory`] over the units,
+/// taken apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrainingMemory {
+    /// Weights and biases.
+    pub weights: u64,
+    /// Their gradients (the same amount).
+    pub gradients: u64,
+    /// The optimizer's state (0, 1 or 2 times the weights).
+    pub optimizer_state: u64,
+    /// The values kept for the backward pass, for the whole batch (inputs, sums and values of the rows).
+    pub activations: u64,
+    /// What one sample's backward pass needs besides: deltas and the gradient terms received.
+    pub backward_pass: u64,
+}
+
+impl TrainingMemory {
+    /// All of it.
+    pub fn total(&self) -> u64 {
+        self.weights + self.gradients + self.optimizer_state + self.activations + self.backward_pass
+    }
+}
+
+/// [`TrainingMemory`] of a network for a batch size and an optimizer.
+pub fn training_memory(net: &Network, batch: u64, optimizer: Optimizer) -> TrainingMemory {
+    let b = net.arithmetic.format.bytes();
+    let mut m = TrainingMemory { weights: 0, gradients: 0, optimizer_state: 0, activations: 0, backward_pass: 0 };
+    m.activations += b * batch * net.layers.first().map_or(0, |l| l.n_in) as u64;
+    for (l, ly) in net.layers.iter().enumerate() {
+        let n_above = net.layers.get(l + 1).map_or(0, |a| a.n_out) as u64;
+        let (rows, weights) = (ly.n_out as u64, b * (ly.n_in as u64 + 1));
+        m.weights += rows * weights;
+        m.gradients += rows * weights;
+        m.optimizer_state += rows * weights * optimizer.state_per_weight();
+        m.activations += rows * 2 * b * batch;
+        m.backward_pass += rows * (b + b * n_above);
+    }
+    m
+}
+
+/// Splits the network over a device map for the task "train": [`training_graph`] through
+/// [`crate::plan::partition_graph`]. If no split holds the training memory, the `E_INFEASIBLE_MEMORY` error says,
+/// besides what the matcher reports, how the network's amount is made up: its details get `weights_bytes`,
+/// `gradients_bytes`, `optimizer_state_bytes`, `activations_bytes` and `backward_pass_bytes` ([`TrainingMemory`]),
+/// `batch` and `training_total_bytes`.
+pub fn partition_for_training(
+    net: &Network,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &crate::matching::Settings,
+    rate_hz: crate::rational::Rational,
+    batch: u64,
+    optimizer: Optimizer,
+) -> SplitResult<crate::plan::Partitioned> {
+    use crate::error::{ErrorCode, Json};
+    let graph = training_graph(net, rate_hz, batch, optimizer)?;
+    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions::default()) {
+        Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
+            let m = training_memory(net, batch, optimizer);
+            if let Json::Object(map) = &mut e.details {
+                for (key, value) in [
+                    ("weights_bytes", m.weights),
+                    ("gradients_bytes", m.gradients),
+                    ("optimizer_state_bytes", m.optimizer_state),
+                    ("activations_bytes", m.activations),
+                    ("backward_pass_bytes", m.backward_pass),
+                    ("training_total_bytes", m.total()),
+                    ("batch", batch),
+                ] {
+                    map.insert(key.to_string(), Json::UInt(value));
+                }
+            }
+            Err(e)
+        }
+        other => other,
+    }
+}
+
 /// One training step on the split a plan describes: [`sgd_step_split`] with the plan's assignment of units to
 /// devices, after which the plan's interfaces carry what the step sent (forward values and backward gradient
 /// terms apart, direction both; `PartitionPlan::set_training`). `partitioned` is the result of
