@@ -29,7 +29,8 @@
 //! must agree. An unknown key is an error.
 //!
 //! The **content hash** ([`sha256_hex`]) is the SHA-256 of [`canonical`]: the same text without the fields'
-//! `label`s, because a name shown to people is not part of the graph. So the hash does not depend on the order in
+//! `label`s and `form`s (`"form":"flux"` says that the field's run exchanges fluxes; left out for values), because
+//! a name shown to people and the way a run exchanges are not part of the graph. So the hash does not depend on the order in
 //! which the graph was built or on the names.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
@@ -39,7 +40,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::coupling::{Coupling, CouplingGraph, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
+use crate::coupling::{Coupling, CouplingGraph, ExchangeForm, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
 use crate::json::{self, Value};
 use crate::rational::Rational;
 
@@ -74,6 +75,9 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         if labels && !f.label.is_empty() {
             o.push_str(",\"label\":");
             json::write_str(&mut o, &f.label);
+        }
+        if labels && f.form == ExchangeForm::Flux {
+            o.push_str(",\"form\":\"flux\"");
         }
         o.push('}');
     }
@@ -193,7 +197,7 @@ fn opt_str(v: &Value, place: &str, key: &str) -> Result<Option<String>, GraphErr
 
 fn field_of(v: &Value, i: usize) -> Result<Field, GraphError> {
     let place = format!("fields[{i}]");
-    members(v, &place, &["id", "reach", "solve", "conserved", "label"])?;
+    members(v, &place, &["id", "reach", "solve", "conserved", "label", "form"])?;
     let id = int(v, &place, "id")?;
     let Ok(id) = u32::try_from(id) else { return bad(&place, "\"id\" must fit in 32 bits") };
     let rv = need(v, &place, "reach")?;
@@ -223,7 +227,14 @@ fn field_of(v: &Value, i: usize) -> Result<Field, GraphError> {
             None => return bad(&place, "\"solve\" must be \"explicit\" or \"iterative\""),
         },
     };
-    Ok(Field { id, reach, solve, conserved: opt_str(v, &place, "conserved")?, label: opt_str(v, &place, "label")?.unwrap_or_default() })
+    let form = match v.get("form") {
+        None => ExchangeForm::Values,
+        Some(s) => match s.as_str().and_then(ExchangeForm::from_name) {
+            Some(f) => f,
+            None => return bad(&place, "\"form\" must be \"values\" or \"flux\""),
+        },
+    };
+    Ok(Field { id, reach, solve, conserved: opt_str(v, &place, "conserved")?, label: opt_str(v, &place, "label")?.unwrap_or_default(), form })
 }
 
 fn unit_of(v: &Value, i: usize) -> Result<Unit, GraphError> {
@@ -342,6 +353,7 @@ mod tests {
         let mut heat = Field::new(0, Reach::Finite { hops: 1 });
         heat.conserved = Some("heat".into());
         heat.label = "temperature \"T\"".into();
+        heat.form = ExchangeForm::Flux;
         let mut p = Field::new(1, Reach::Global);
         p.solve = Solve::Iterative;
         let d = Field::new(2, Reach::Decaying { length: r(7, 2) });
@@ -389,7 +401,8 @@ mod tests {
         let g2 = CouplingGraph::new(f2, u2, c2).unwrap();
         assert_eq!(sha256_hex(&g), sha256_hex(&g2));
         assert_ne!(to_text(&g), to_text(&g2));
-        assert!(!canonical(&g).contains("label"));
+        assert!(!canonical(&g).contains("label") && !canonical(&g).contains("form"));
+        assert!(to_text(&g).contains("\"form\":\"flux\""));
     }
 
     #[test]

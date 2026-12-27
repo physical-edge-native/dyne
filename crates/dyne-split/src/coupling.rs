@@ -192,6 +192,34 @@ impl Solve {
     }
 }
 
+/// What a field's run sends over an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ExchangeForm {
+    /// Each side sends the values the other side reads.
+    #[default]
+    Values,
+    /// Across a cut face the owner (the lower-numbered part) sends one flux and gets the other side's value (the
+    /// built-in heat, wave and vibration runs).
+    Flux,
+}
+
+impl ExchangeForm {
+    pub fn name(self) -> &'static str {
+        match self {
+            ExchangeForm::Values => "values",
+            ExchangeForm::Flux => "flux",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<ExchangeForm> {
+        match s {
+            "values" => Some(ExchangeForm::Values),
+            "flux" => Some(ExchangeForm::Flux),
+            _ => None,
+        }
+    }
+}
+
 /// Units of one kind of quantity: a temperature field, a pressure field, a layer's outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -204,11 +232,16 @@ pub struct Field {
     /// A name to show to a person. It is **not** part of the graph's content: it does not enter the canonical
     /// bytes or the hash, and nothing may be decided on it.
     pub label: String,
+    /// What the field's run sends over an interface. It says how the entry's solver exchanges, not what depends
+    /// on what, so like the label it is **not** part of the graph's content (canonical bytes and hash): the same
+    /// equation written for a run in another form is the same graph. A plan reads it to count an interface's bytes
+    /// and records it as `exchange.form`.
+    pub form: ExchangeForm,
 }
 
 impl Field {
     pub fn new(id: FieldId, reach: Reach) -> Field {
-        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new() }
+        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new(), form: ExchangeForm::Values }
     }
 }
 

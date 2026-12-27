@@ -26,7 +26,7 @@ fn devices(n: usize) -> String {
 
 fn split(kind: &str, inst: &ProblemInstance, n: usize) -> Partitioned {
     let map = DeviceMapInput::from_yaml(&devices(n)).unwrap();
-    partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions { flux_form: true, ..PlanOptions::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()))
+    partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()))
 }
 
 /// A ramp with a step in it: no symmetry that could hide a wrong neighbour.
@@ -146,6 +146,19 @@ fn what_cannot_be_run_says_so() {
     let hot = ProblemInstance::new(&[8, 8], r(1, 20), r(1, 1000)).with("alpha", r(1, 1));
     assert_eq!(code(run_builtin("heat", &hot, &[0.0; 64], None, 1).unwrap_err()), "E_UNSTABLE");
     assert_eq!(code(dyne_split::builtin_run::run_builtin_single("heat", &hot, &[0.0; 64], 1).unwrap_err()), "E_UNSTABLE");
+    // a plan counted in another form than the run exchanges in
+    let part = split("heat", &inst, 2);
+    assert!(part.plan.interfaces.iter().all(|i| i.exchange.form == dyne_split::plan::Form::Flux), "the built-in heat template says flux");
+    dyne_split::builtin_run::run_builtin_plan("heat", &inst, &start(64), &part.plan, &part.demand, 2).unwrap();
+    let mut as_values = part.plan.clone();
+    for i in as_values.interfaces.iter_mut() {
+        i.exchange.form = dyne_split::plan::Form::Values;
+    }
+    assert_eq!(code(dyne_split::builtin_run::run_builtin_plan("heat", &inst, &start(64), &as_values, &part.demand, 2).unwrap_err()), "E_PLAN_INVALID");
+    let boxed = ProblemInstance::new(&[6, 6, 4], r(1, 1), r(1, 1)).with("tau", r(3, 5));
+    let air = split("lbm", &boxed, 2);
+    dyne_split::builtin_run::run_builtin_plan("lbm", &boxed, &vec![1.0; 144], &air.plan, &air.demand, 2).unwrap();
+    assert_eq!(code(dyne_split::builtin_run::check_form("heat", &air.plan).unwrap_err()), "E_PLAN_INVALID");
     // a table that does not deliver what a part needs
     let part = split("heat", &inst, 2);
     let mut table = part.plan.exchange_table(&part.demand).unwrap();

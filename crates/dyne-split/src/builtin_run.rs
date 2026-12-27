@@ -209,6 +209,44 @@ pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], tabl
     }
 }
 
+/// [`run_builtin`] from a partition plan: the exchange table is the plan's, and the plan must have been made for
+/// the form this run exchanges in. `heat`, `wave` and `vibration` run in flux form, so every flux interface of the
+/// plan must say `exchange.form = flux`; `lbm` exchanges values, so every interface must say `values`. A plan in
+/// the other form counts other bytes than the run sends, and stops here with `E_PLAN_INVALID`.
+#[cfg(feature = "std")]
+pub fn run_builtin_plan(
+    kind: &str,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    plan: &crate::plan::PartitionPlan,
+    demand: &crate::matching::Demand,
+    steps: u64,
+) -> Result<BuiltinRun, SplitError> {
+    check_form(kind, plan)?;
+    let table = plan.exchange_table(demand)?;
+    run_builtin(kind, instance, initial, Some(&table), steps)
+}
+
+/// The form `kind`'s run exchanges in against the form every interface of `plan` was counted in.
+#[cfg(feature = "std")]
+pub fn check_form(kind: &str, plan: &crate::plan::PartitionPlan) -> Result<(), SplitError> {
+    use crate::plan::Form;
+    let runs = if kind == "lbm" { Form::Values } else { Form::Flux };
+    for i in &plan.interfaces {
+        // an interface that is not a flux interface carries values in either form
+        let planned = i.exchange.form;
+        let is_flux_interface = i.kind == crate::coupling::Kind::Flux;
+        if planned != runs && (is_flux_interface || planned == Form::Flux) {
+            return Err(SplitError::plan_invalid(
+                "REQ-EXC-2",
+                format!("interfaces[{}].exchange.form", i.id),
+                format!("the plan counts this interface in the form \"{}\" and the run of \"{kind}\" exchanges in the form \"{}\"", planned.name(), runs.name()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The run on one device as a plain loop over the grid: the reference a split run is compared with. It does not
 /// pass through a partitioner, an exchange table or any exchange code; it computes every face's flux
 /// `k * (u_hi - u_lo)` and adds them per unit in the order the module's description gives (for `lbm`: collide

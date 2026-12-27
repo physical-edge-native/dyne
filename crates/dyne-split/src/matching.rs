@@ -2161,7 +2161,7 @@ impl Demand {
                     reach: f.reach,
                     iterative: f.solve == crate::coupling::Solve::Iterative,
                     conserved: f.conserved.clone(),
-                    flux_form: false,
+                    flux_form: f.form == crate::coupling::ExchangeForm::Flux,
                 })
                 .collect(),
         }
