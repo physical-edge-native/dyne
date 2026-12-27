@@ -40,9 +40,11 @@ use alloc::vec::Vec;
 pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;
+pub mod blocks;
 pub mod build;
 pub mod builtin_run;
 pub mod central;
+pub mod clock;
 #[cfg(feature = "std")]
 pub mod commands;
 pub mod device_graph;
@@ -56,11 +58,17 @@ pub mod error;
 pub mod exec;
 #[cfg(feature = "std")]
 pub mod fixed;
+#[cfg(feature = "std")]
+pub mod fixed_run;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
+#[cfg(feature = "std")]
+pub mod heal;
 pub mod instructions;
 pub mod json;
+#[cfg(feature = "std")]
+pub mod keeper;
 pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
@@ -72,8 +80,11 @@ pub mod plan;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;
+pub mod realtime_run;
 pub mod resource;
 pub mod sha256;
+#[cfg(feature = "std")]
+pub mod sn;
 pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;
@@ -81,6 +92,7 @@ pub mod structure;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
+pub mod transport_run;
 #[cfg(feature = "std")]
 pub mod train;
 #[cfg(feature = "std")]
@@ -93,6 +105,10 @@ pub mod onnx_ops;
 pub mod ops;
 #[cfg(feature = "std")]
 pub mod onnx_run;
+#[cfg(feature = "std")]
+pub mod opgraph;
+#[cfg(feature = "std")]
+pub mod oprun;
 #[cfg(feature = "std")]
 pub mod pipeline;
 

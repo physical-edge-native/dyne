@@ -1752,7 +1752,7 @@ if [ "$DR_GOT" = "$(tr -d '\r' < "$DR")" ]; then
 else
   printf '%s\n' "$DR_GOT"; echo "split-run       FAIL (want the output in $DR; issue #531)"; fail=1
 fi
-if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx, onnxruntime, wasmtime" > /dev/null 2>&1; then  # onnx_check.py, loaded for its model, imports all four
   OD="target/ci-531"; rm -rf "$OD"; mkdir -p "$OD"
   "$PY" -c "import sys, numpy as np, onnx; sys.path.insert(0, 'scripts'); import onnx_check; from onnx import TensorProto; onnx.save(onnx_check.model_gemm_tanh(np.random.default_rng(531), [12, 32, 32, 4], np.float64, TensorProto.DOUBLE), sys.argv[1])" "$OD/net.onnx"
   if OX=$("$PY" scripts/dyne_split_onnx.py "$OD/net.onnx" --devices 2 --bin "$DSR" 2>&1) \
@@ -1764,9 +1764,9 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
     printf '%s\n' "$OX" "${OXA:-}"; echo "split-run-onnx  FAIL (issue #531)"; fail=1
   fi
 elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
-  echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
+  echo "split-run-onnx  FAIL (needs: pip install numpy onnx onnxruntime wasmtime)"; fail=1
 else
-  echo "split-run-onnx  SKIP (numpy or onnx not installed)"
+  echo "split-run-onnx  SKIP (numpy, onnx, onnxruntime or wasmtime not installed)"
 fi
 
 echo "== [81] G2: stokes's trained A2 model, against stokes and split (issue #528) =="

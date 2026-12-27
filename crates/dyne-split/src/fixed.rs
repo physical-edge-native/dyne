@@ -315,7 +315,7 @@ pub fn dense_bound(net: &Network, q: Q, input_magnitude: f64) -> SplitResult<f64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dense::{infer, DenseLayer};
+    use crate::dense::{infer, Arithmetic, DenseLayer};
     use crate::error::ErrorCode;
     use std::vec;
 
@@ -340,7 +340,7 @@ mod tests {
                 bias: numbers(seed + 50 + l as u64, widths[l]),
             })
             .collect();
-        Network { layers, weights_f32: false, clip: None }
+        Network { layers, weights_f32: false, clip: None, arithmetic: Arithmetic::MLP_CORE }
     }
 
     #[test]

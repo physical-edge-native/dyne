@@ -7,9 +7,10 @@
 //! fast.
 //!
 //! - **Numbers.** Tensors of 32-bit and 64-bit floating point and of 64-bit integers (for the target shape of
-//!   `Reshape`). Values are kept as `f64`; after every node the result of a 32-bit model is rounded to 32 bits, so
-//!   later nodes see what a 32-bit runtime would give them. Sums run in increasing index order. `tanh` and `exp`
-//!   come from pure-Rust `libm`, so the same input gives the same bits on every platform.
+//!   `Reshape`). A 32-bit tensor is computed in 32-bit arithmetic, a 64-bit one in 64 bits ([`crate::num::Format`]:
+//!   single IEEE operations, no fused multiply-add). Sums start from zero and add one product at a time in
+//!   increasing index order. `tanh`, `exp` and `sigmoid` are Dyne's own ([`crate::num`]), so the same input gives
+//!   the same bits on every platform.
 //! - **Forms.** `Add`, `Sub`, `Mul`, `Div` with the usual broadcasting of shapes; `MatMul` of tensors of one or two
 //!   dimensions; `Gemm` with `alpha`, `beta`, `transA`, `transB` and an optional third input; `Relu`, `Tanh`,
 //!   `Sigmoid`, `Elu`, `LeakyRelu` element by element; `Clip` with its limits as inputs or as attributes;
@@ -30,6 +31,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult};
+use crate::num::Format;
 use crate::onnx_ops;
 
 /// The type of a tensor's elements.
@@ -278,6 +280,8 @@ pub(crate) enum Attr {
     Tensor(Tensor),
     Floats(Vec<f64>),
     Ints(Vec<i64>),
+    /// A text (ONNX `STRING`), such as `auto_pad` of `Conv`.
+    Str(String),
     Other,
 }
 
@@ -318,6 +322,7 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     let mut p = Pb::new(bytes);
     let mut name = String::new();
     let (mut f, mut i, mut t) = (None, None, None);
+    let mut st = None;
     let (mut fs, mut is) = (Vec::new(), Vec::new());
     let (mut kind, mut other) = (0u64, false);
     while let Some((field, val)) = p.next()? {
@@ -325,11 +330,12 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
             (1, Val::Bytes(b)) => name = text(b),
             (2, Val::Fixed32(v)) => f = Some(f64::from(f32::from_bits(v))),
             (3, Val::Varint(v)) => i = Some(v as i64),
+            (4, Val::Bytes(b)) => st = Some(text(b)),
             (5, Val::Bytes(b)) => t = Some(Tensor::from_bytes(b)?),
             (7, v) => floats32(v, &mut fs)?,
             (8, v) => ints(v, &mut is)?,
             (20, Val::Varint(v)) => kind = v,
-            (4 | 6 | 9 | 10 | 11, _) => other = true,
+            (6 | 9 | 10 | 11, _) => other = true,
             _ => {}
         }
     }
@@ -337,10 +343,11 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     let attr = match kind {
         1 => Attr::Float(f.unwrap_or(0.0)),
         2 => Attr::Int(i.unwrap_or(0)),
+        3 => Attr::Str(st.unwrap_or_default()),
         4 => t.map_or(Attr::Other, Attr::Tensor),
         6 => Attr::Floats(fs),
         7 => Attr::Ints(is),
-        0 if !other => match (f, i, t) {
+        0 if !other && st.is_none() => match (f, i, t) {
             (Some(v), None, None) => Attr::Float(v),
             (None, Some(v), None) => Attr::Int(v),
             (None, None, Some(v)) => Attr::Tensor(v),
@@ -400,6 +407,12 @@ impl Model {
     /// ([`onnx_ops::Coverage::require_model_supported`]).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Model> {
         onnx_ops::scan_bytes(bytes)?.require_model_supported()?;
+        Model::parse(bytes)
+    }
+
+    /// Reads a model without asking whether its operators can be run here ([`crate::opgraph`] reads more
+    /// operators than [`Model::run`] evaluates, and checks them itself).
+    pub(crate) fn parse(bytes: &[u8]) -> SplitResult<Model> {
         let mut p = Pb::new(bytes);
         let mut graph: Option<&[u8]> = None;
         while let Some((field, val)) = p.next()? {
@@ -543,28 +556,38 @@ fn broadcast_index(dims: &[usize], out: &[usize]) -> Vec<usize> {
     index
 }
 
-fn binary(n: &Node, args: &[Option<&Tensor>], f: impl Fn(f64, f64) -> f64) -> SplitResult<Tensor> {
+/// The number format of a tensor type (a tensor of whole numbers is never computed with).
+fn format_of(dtype: Dtype) -> Format {
+    match dtype {
+        Dtype::F32 => Format::F32,
+        _ => Format::F64,
+    }
+}
+
+fn binary(n: &Node, args: &[Option<&Tensor>], f: impl Fn(Format, f64, f64) -> f64) -> SplitResult<Tensor> {
     let (a, b) = (float_arg(n, args, 0)?, float_arg(n, args, 1)?);
     let dtype = same_type(n, a, b)?;
     let dims = broadcast_shape(n, &a.dims, &b.dims)?;
     let (ia, ib) = (broadcast_index(&a.dims, &dims), broadcast_index(&b.dims, &dims));
-    let data = ia.iter().zip(&ib).map(|(&i, &j)| f(a.data[i], b.data[j])).collect();
+    let fmt = format_of(dtype);
+    let data = ia.iter().zip(&ib).map(|(&i, &j)| f(fmt, a.data[i], b.data[j])).collect();
     Tensor::new(dtype, dims, data)
 }
 
-fn unary(n: &Node, args: &[Option<&Tensor>], f: impl Fn(f64) -> f64) -> SplitResult<Tensor> {
+fn unary(n: &Node, args: &[Option<&Tensor>], f: impl Fn(Format, f64) -> f64) -> SplitResult<Tensor> {
     let a = float_arg(n, args, 0)?;
-    Tensor::new(a.dtype, a.dims.clone(), a.data.iter().map(|&x| f(x)).collect())
+    let fmt = format_of(a.dtype);
+    Tensor::new(a.dtype, a.dims.clone(), a.data.iter().map(|&x| f(fmt, x)).collect())
 }
 
 /// `a` (rows × inner) times `b` (inner × cols), each sum in increasing index order.
-fn multiply(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
+fn multiply(fmt: Format, a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(rows * cols);
     for i in 0..rows {
         for j in 0..cols {
             let mut sum = 0.0;
             for k in 0..inner {
-                sum += a[i * inner + k] * b[k * cols + j];
+                sum = fmt.add(sum, fmt.mul(a[i * inner + k], b[k * cols + j]));
             }
             out.push(sum);
         }
@@ -606,7 +629,7 @@ fn matmul(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
     if b.dims.len() == 2 {
         dims.push(cb);
     }
-    Tensor::new(dtype, dims, multiply(&a.data, &b.data, ra, ia, cb))
+    Tensor::new(dtype, dims, multiply(format_of(dtype), &a.data, &b.data, ra, ia, cb))
 }
 
 fn gemm(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
@@ -621,9 +644,11 @@ fn gemm(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
     if inner != inner_b {
         return Err(bad(&n.at(), format!("shapes {:?} and {:?} cannot be multiplied", a.dims, b.dims)));
     }
-    let mut data = multiply(&am, &bm, rows, inner, cols);
+    let fmt = format_of(dtype);
+    let (alpha, beta) = (fmt.round(alpha), fmt.round(beta));
+    let mut data = multiply(fmt, &am, &bm, rows, inner, cols);
     for v in &mut data {
-        *v *= alpha;
+        *v = fmt.mul(*v, alpha);
     }
     let dims = vec![rows, cols];
     if let Some(c) = args.get(2).copied().flatten() {
@@ -634,7 +659,7 @@ fn gemm(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
             return Err(bad(&n.at(), format!("its third input of shape {:?} does not broadcast to {dims:?}", c.dims)));
         }
         for (v, &i) in data.iter_mut().zip(&broadcast_index(&c.dims, &dims)) {
-            *v += beta * c.data[i];
+            *v = fmt.add(*v, fmt.mul(beta, c.data[i]));
         }
     }
     Tensor::new(dtype, dims, data)
@@ -657,7 +682,7 @@ fn clip(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
         hi = scalar(n, t, "the upper limit")?;
     }
     // as ONNX defines it: min(max(x, lo), hi)
-    unary(n, args, |x| if x < lo { lo.min(hi) } else if x > hi { hi } else { x })
+    unary(n, args, |_, x| if x < lo { lo.min(hi) } else if x > hi { hi } else { x })
 }
 
 fn reshape(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
@@ -720,22 +745,22 @@ fn constant(n: &Node) -> SplitResult<Tensor> {
 
 fn eval(n: &Node, args: &[Option<&Tensor>]) -> SplitResult<Tensor> {
     match n.op.as_str() {
-        "Add" => binary(n, args, |a, b| a + b),
-        "Sub" => binary(n, args, |a, b| a - b),
-        "Mul" => binary(n, args, |a, b| a * b),
-        "Div" => binary(n, args, |a, b| a / b),
+        "Add" => binary(n, args, |f, a, b| f.add(a, b)),
+        "Sub" => binary(n, args, |f, a, b| f.sub(a, b)),
+        "Mul" => binary(n, args, |f, a, b| f.mul(a, b)),
+        "Div" => binary(n, args, |f, a, b| f.div(a, b)),
         "MatMul" => matmul(n, args),
         "Gemm" => gemm(n, args),
-        "Relu" => unary(n, args, |x| if x > 0.0 { x } else if x.is_nan() { x } else { 0.0 }),
-        "Tanh" => unary(n, args, libm::tanh),
-        "Sigmoid" => unary(n, args, |x| 1.0 / (1.0 + libm::exp(-x))),
+        "Relu" => unary(n, args, |_, x| if x > 0.0 { x } else if x.is_nan() { x } else { 0.0 }),
+        "Tanh" => unary(n, args, |f, x| f.tanh(x)),
+        "Sigmoid" => unary(n, args, |f, x| f.sigmoid(x)),
         "Elu" => {
             let alpha = n.float("alpha", 1.0)?;
-            unary(n, args, |x| if x < 0.0 { alpha * (libm::exp(x) - 1.0) } else { x })
+            unary(n, args, |f, x| if x < 0.0 { f.mul(f.round(alpha), f.sub(f.exp(x), 1.0)) } else { x })
         }
         "LeakyRelu" => {
             let alpha = n.float("alpha", 0.01)?;
-            unary(n, args, |x| if x < 0.0 { alpha * x } else { x })
+            unary(n, args, |f, x| if x < 0.0 { f.mul(f.round(alpha), x) } else { x })
         }
         "Clip" => clip(n, args),
         "Identity" => arg(n, args, 0).cloned(),
@@ -869,13 +894,14 @@ mod tests {
         assert_eq!(m.inputs, ["x"]);
         let x = [1.0f32, 2.0, 3.0];
         let out = m.run(&[f32s(&[1, 3], &x)]).unwrap();
+        // the same computation written in f32: the sum in order, alpha and beta of 1, Dyne's tanh rounded to 32 bits
         let row = |w: [f32; 3], b: f32| {
-            let mut s = 0.0f64;
+            let mut s = 0.0f32;
             for k in 0..3 {
-                s += f64::from(x[k]) * f64::from(w[k]);
+                s += x[k] * w[k];
             }
-            let h = f64::from((s + f64::from(b)) as f32);
-            f64::from(libm::tanh(h) as f32)
+            let h = s * 1.0 + 1.0 * b;
+            f64::from(crate::num::tanh(f64::from(h)) as f32)
         };
         assert_eq!(out[0].dims, [1, 2]);
         assert_eq!(out[0].data, [row([0.5, -1.0, 2.0], 0.1), row([1.5, 0.25, -0.75], -0.2)]);

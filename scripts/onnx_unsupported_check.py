@@ -39,6 +39,9 @@ def main():
     ap.add_argument('--ops-bin', default=None)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    for name in os.listdir(a.out):  # outputs of an earlier run in the same directory
+        if name.endswith('.dynm'):
+            os.remove(os.path.join(a.out, name))
     ok = True
 
     def report(name, passed, detail=''):
