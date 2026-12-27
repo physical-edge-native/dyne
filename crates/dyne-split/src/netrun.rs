@@ -28,7 +28,7 @@ use std::vec::Vec;
 
 use dyne_core::net::VirtNet;
 
-use crate::exec::{ExecError, Run, VertexModel};
+use crate::exec::{ExchangeTable, ExecError, Measured, Run, VertexModel};
 use crate::{Problem, Split};
 
 /// The virtual network for a run: loss, latency, jitter, resend timeout and seed.
@@ -87,40 +87,63 @@ enum Event {
 }
 
 /// Runs `model` on `problem` split by `split` for `steps` steps, every message between devices going through a
-/// virtual network built from `net`. Gives the same [`Run`] as [`crate::exec::run`].
+/// virtual network built from `net`. Gives the same [`Run`] as [`crate::exec::run`]. The exchange is that of
+/// [`ExchangeTable::from_split`].
 pub fn run_virtnet<M: VertexModel>(problem: &Problem, split: &Split, model: &M, steps: u64, net: &NetOptions) -> Result<NetRun, ExecError> {
+    let table = ExchangeTable::from_split(problem, split)?;
+    Ok(run_virtnet_table(problem, &table, model, steps, net)?.0)
+}
+
+/// [`run_virtnet`] following an exchange table (issue #561, REQ-EXC-2): each device sends exactly the table's
+/// flows, each at its period and phase, keeps the last value it received of every vertex, and updates a vertex only
+/// in the last step of each of its intervals. Also returns what was sent per flow (a message sent again after a
+/// loss counts once). Gives the same values as [`crate::exec::run_table`].
+pub fn run_virtnet_table<M: VertexModel>(
+    problem: &Problem,
+    table: &ExchangeTable,
+    model: &M,
+    steps: u64,
+    net: &NetOptions,
+) -> Result<(NetRun, Vec<Measured>), ExecError> {
     let n = problem.len();
-    if split.device.len() != n {
+    if table.part.len() != n || table.interval.len() != n || table.part.iter().any(|&p| p >= table.parts) || table.interval.contains(&0) {
         return Err(ExecError::Malformed);
     }
-    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    if table.flows.iter().any(|f| {
+        f.period_steps == 0 || f.phase_steps >= f.period_steps || f.from >= table.parts || f.to >= table.parts || f.units.iter().any(|&v| v >= n || table.part[v] != f.from)
+    }) {
+        return Err(ExecError::Malformed);
+    }
+    let nd = table.parts;
     let mut mine: Vec<Vec<usize>> = vec![Vec::new(); nd];
-    for (v, &d) in split.device.iter().enumerate() {
+    for (v, &d) in table.part.iter().enumerate() {
         mine[d].push(v);
     }
-    // sends[d][to]: the vertices of d that device `to` needs (increasing, without repeats)
-    let mut sends: Vec<BTreeMap<usize, Vec<usize>>> = vec![BTreeMap::new(); nd];
-    for (to, ins) in problem.inputs.iter().enumerate() {
-        for &from in ins {
-            let (df, dt) = (split.device[from], split.device[to]);
-            if df != dt {
-                sends[df].entry(dt).or_default().push(from);
-            }
-        }
+    // the flows out of and into every device (indices into the table)
+    let mut out_flows: Vec<Vec<usize>> = vec![Vec::new(); nd];
+    let mut in_flows: Vec<Vec<usize>> = vec![Vec::new(); nd];
+    for (k, f) in table.flows.iter().enumerate() {
+        out_flows[f.from].push(k);
+        in_flows[f.to].push(k);
     }
-    for s in sends.iter_mut() {
-        for vs in s.values_mut() {
-            vs.sort_unstable();
-            vs.dedup();
-        }
-    }
-    let mut sources = vec![0usize; nd];
-    for s in &sends {
-        for &to in s.keys() {
-            sources[to] += 1;
-        }
-    }
-    let bytes: u64 = sends.iter().flat_map(|s| s.values()).flat_map(|vs| vs.iter().map(|&v| problem.vertices[v].out_bytes)).sum();
+    let due = |k: usize, step: u64| step % table.flows[k].period_steps == table.flows[k].phase_steps;
+    let mut measured: Vec<Measured> = table
+        .flows
+        .iter()
+        .map(|f| Measured {
+            interface: f.interface,
+            from: f.from,
+            to: f.to,
+            bytes_per_exchange: table.flow_bytes(problem, f),
+            values_per_exchange: f.units.len() as u64,
+            exchanges: 0,
+            period_steps: f.period_steps,
+            bytes: 0,
+        })
+        .collect();
+    let mut bytes_per_step = vec![0u64; steps as usize];
+    // the last value each device received of every vertex
+    let mut ghost: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nd];
 
     let mut vnet = VirtNet::new(net.loss, net.latency_us, net.jitter_us, net.partitions.clone(), net.seed);
     let mut state: Vec<BTreeMap<usize, M::State>> = mine.iter().map(|vs| vs.iter().map(|&v| (v, model.init(v))).collect()).collect();
@@ -147,9 +170,16 @@ pub fn run_virtnet<M: VertexModel>(problem: &Problem, split: &Split, model: &M, 
         ($d:expr, $s:expr, $t:expr) => {{
             let (d, s, t) = ($d, $s, $t);
             if s < steps {
-                for (&to, vs) in &sends[d] {
-                    let values: Vec<(usize, f64)> = vs.iter().map(|&v| (v, model.value(v, &state[d][&v]))).collect();
+                for &k in &out_flows[d] {
+                    if !due(k, s) {
+                        continue;
+                    }
+                    let to = table.flows[k].to;
+                    let values: Vec<(usize, f64)> = table.flows[k].units.iter().map(|&v| (v, model.value(v, &state[d][&v]))).collect();
                     outbox.insert((d, to, s), values);
+                    measured[k].exchanges += 1;
+                    measured[k].bytes += measured[k].bytes_per_exchange;
+                    bytes_per_step[s as usize] += measured[k].bytes_per_exchange;
                     push(&mut queue, &mut events, t, Event::Send { from: d, to, step: s });
                 }
             }
@@ -164,16 +194,24 @@ pub fn run_virtnet<M: VertexModel>(problem: &Problem, split: &Split, model: &M, 
             let (d, t) = ($d, $t);
             while done[d] < steps {
                 let s = done[d];
-                let ready = sources[d] == 0 || inbox[d].get(&s).is_some_and(|(got, _)| *got == sources[d]);
+                let sources = in_flows[d].iter().filter(|&&k| due(k, s)).count();
+                let ready = sources == 0 || inbox[d].get(&s).is_some_and(|(got, _)| *got == sources);
                 if !ready {
                     break;
                 }
-                let mail = inbox[d].remove(&s).map(|(_, m)| m).unwrap_or_default();
-                let own = &state[d];
+                if let Some((_, m)) = inbox[d].remove(&s) {
+                    ghost[d].extend(m);
+                }
+                let (own, mail) = (&state[d], &ghost[d]);
                 let mut next = BTreeMap::new();
                 for &v in &mine[d] {
+                    if (s + 1) % table.interval[v] != 0 {
+                        next.insert(v, own[&v].clone());
+                        continue;
+                    }
                     let ins = &problem.inputs[v];
                     let bad = core::cell::Cell::new(None);
+                    let missing = core::cell::Cell::new(None);
                     let input = |u: usize| -> f64 {
                         if !ins.contains(&u) {
                             bad.set(Some(u));
@@ -181,12 +219,21 @@ pub fn run_virtnet<M: VertexModel>(problem: &Problem, split: &Split, model: &M, 
                         }
                         match own.get(&u) {
                             Some(st) => model.value(u, st),
-                            None => mail[&u],
+                            None => match mail.get(&u) {
+                                Some(&x) => x,
+                                None => {
+                                    missing.set(Some(u));
+                                    f64::NAN
+                                }
+                            },
                         }
                     };
                     next.insert(v, model.update(v, s, &own[&v], &input));
                     if let Some(u) = bad.get() {
                         err.get_or_insert(ExecError::NotAnInput { vertex: v, input: u });
+                    }
+                    if let Some(u) = missing.get() {
+                        err.get_or_insert(ExecError::MissingValue { vertex: v, input: u });
                     }
                 }
                 state[d] = next;
@@ -238,7 +285,7 @@ pub fn run_virtnet<M: VertexModel>(problem: &Problem, split: &Split, model: &M, 
             values[v] = model.value(v, s);
         }
     }
-    Ok(NetRun { run: Run { values, bytes_per_step: vec![bytes; steps as usize] }, stats })
+    Ok((NetRun { run: Run { values, bytes_per_step }, stats }, measured))
 }
 
 #[cfg(test)]

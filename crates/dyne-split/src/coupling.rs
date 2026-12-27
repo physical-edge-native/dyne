@@ -471,6 +471,10 @@ impl CouplingGraph {
         pairs.iter().copied().filter(|&(a, b)| pairs.binary_search(&(b, a)).is_err()).collect()
     }
 
+    /// (For a grid, the control with only the links between neighbours along the axes is
+    /// `template::equations::grid_links`; this one keeps every coupling the graph has, a wide stencil's far and
+    /// diagonal ones included.)
+    ///
     /// The graph with its attributes taken away, as a control for checking that a split uses the structure: every
     /// coupling goes both ways, has strength 1 (factor 1), kind `Info` and span 1, and every field reaches 1 hop.
     /// Units, bytes, time scales and everything else stay. A split of this graph that equals the split of the

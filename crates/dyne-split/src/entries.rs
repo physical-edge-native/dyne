@@ -488,6 +488,68 @@ mod tests {
         assert_eq!(vertex_model_analysed(&p, &Chain { n: 4, square: true }, &d).unwrap().1.method, "declared");
     }
 
+    /// Explicit heat on a chain with r = 1/4, written by hand.
+    struct HandHeat(usize);
+
+    impl crate::exec::VertexModel for HandHeat {
+        type State = f64;
+        fn init(&self, v: usize) -> f64 {
+            if v == self.0 / 2 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        fn value(&self, _v: usize, s: &f64) -> f64 {
+            *s
+        }
+        fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+            let mut sum = 0.0;
+            if v > 0 {
+                sum += input(v - 1) - own;
+            }
+            if v + 1 < self.0 {
+                sum += input(v + 1) - own;
+            }
+            own + 0.25 * sum
+        }
+    }
+
+    #[test]
+    fn a_hand_written_heat_with_everything_declared_is_the_built_in_graph() {
+        // the built-in: 40 points, dx = 1/20 m, dt = 1 ms, alpha = 5/8 m²/s: r = 1/4
+        let inst = ProblemInstance::new(&[40], r(1, 20), r(1, 1000)).with("alpha", r(5, 8));
+        let built = builtin("heat", &inst).unwrap().graph;
+        assert_eq!(built.coupling(0, 1).unwrap().strength(), r(1, 4));
+
+        // the same step as a vertex model: its problem, and what its author declares
+        let mut p = Problem::default();
+        for v in 0..40 {
+            let inputs = if v == 0 || v == 39 { 1.0 } else { 2.0 };
+            p.add(crate::Vertex { ops: 2.0 + 2.0 * inputs, memory: 8, out_bytes: 8, raw_owner: None });
+        }
+        for v in 0..39 {
+            p.need(v, v + 1);
+            p.need(v + 1, v);
+        }
+        let mut d = Declared::new();
+        d.field.conserved = Some("heat".to_string());
+        d.rate_hz = Rational::from_int(1000);
+        d.kind = Kind::Flux;
+        d.timescale_s = Timescale::Seconds(r(1, 250)); // dx² / alpha
+        let pos = |v: usize| Some([v as f64 * 0.05, 0.0, 0.0]);
+        d.pos = Some(&pos);
+        // the strength is not declared: it is measured on the model, and comes out as exactly 1/4
+        let (hand, analysis) = vertex_model_analysed(&p, &HandHeat(40), &d).unwrap();
+        assert_eq!(analysis.method, "central_difference");
+        assert_eq!(dcg::sha256_hex(&hand), dcg::sha256_hex(&built));
+        assert_eq!(dcg::canonical(&hand), dcg::canonical(&built));
+        // declared instead of measured: the same graph
+        let quarter = |_: usize, _: usize| r(1, 4);
+        d.strength = Some(&quarter);
+        assert_eq!(dcg::sha256_hex(&vertex_model(&p, &d).unwrap()), dcg::sha256_hex(&built));
+    }
+
     #[test]
     fn vertex_model_entry_declares_flux() {
         let v = crate::Vertex { ops: 6.0, memory: 8, out_bytes: 8, raw_owner: None };

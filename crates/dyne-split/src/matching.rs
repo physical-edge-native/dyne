@@ -1396,7 +1396,8 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     if !exhaustive_done {
         // improve the three best, each with a third of the budget
         let e = ctx.demand.edges.len().max(1) as u64;
-        let total = settings.refine_limit.min(2_000_000_000 / e);
+        // bounded work: an evaluation visits every edge once
+        let total = settings.refine_limit.min(300_000_000 / e).max(64);
         let top = cands.len().min(3);
         let mut improved: Vec<Candidate> = Vec::new();
         for c in cands.iter().take(top) {
@@ -1440,7 +1441,7 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
     let (ctx, cands) = match settings.parts {
         Parts::All => run(all)?,
         Parts::Auto => {
-            // the k fastest devices for every k (lower number first among equals); the best objective wins, fewer
+            // the k fastest devices for several k (lower number first among equals); the best objective wins, fewer
             // devices on ties
             let mut by_speed = all.clone();
             by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
@@ -1448,7 +1449,15 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
             let mut first_err: Option<MatchError> = None;
             let mut auto = settings.clone();
             auto.parts = Parts::All;
-            for k in 1..=nd {
+            // every count up to 8, then counts growing by half, then all devices
+            let mut counts: Vec<usize> = Vec::new();
+            let mut k = 1;
+            while k < nd {
+                counts.push(k);
+                k = if k < 8 { k + 1 } else { k + k / 2 };
+            }
+            counts.push(nd);
+            for k in counts {
                 let mut used = by_speed[..k].to_vec();
                 used.sort_unstable();
                 let r = context(demand, supply, &auto, used).and_then(|c| search(&c, &auto).map(|s| (c, s)));

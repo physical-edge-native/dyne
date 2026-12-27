@@ -195,5 +195,61 @@ fn print_example() {
     p.write(&dir).unwrap();
     assert_eq!(std::fs::read_to_string(dir.join("plan.json")).unwrap(), p.plan.to_json());
     assert!(dir.join("resource.yaml").exists() && dir.join("parts/part-0003.json").exists());
+    // the file reads back as the same plan; another version is refused
+    let text = std::fs::read_to_string(dir.join("plan.json")).unwrap();
+    let back = dyne_split::plan::PartitionPlan::from_json(&text).unwrap();
+    assert_eq!(back, p.plan);
+    assert_eq!(back.to_json(), text);
+    let e = dyne_split::plan::PartitionPlan::from_json(&text.replacen("\"version\":1", "\"version\":2", 1)).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_PLAN_VERSION");
+    let poisson = split(&equations::poisson(), &[8, 8], ROOM).plan;
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&poisson.to_json()).unwrap(), poisson);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Heat on a grid, vertex by vertex: the explicit step the template describes.
+struct Heat<'a> {
+    problem: &'a dyne_split::Problem,
+}
+
+impl dyne_split::exec::VertexModel for Heat<'_> {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        if v % 13 == 5 {
+            40.0
+        } else {
+            20.0
+        }
+    }
+    fn value(&self, _v: usize, s: &f64) -> f64 {
+        *s
+    }
+    fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+        let mut x = *own;
+        for &u in &self.problem.inputs[v] {
+            x += 0.2 * (input(u) - *own);
+        }
+        x
+    }
+}
+
+#[test]
+fn a_plan_runs_bit_exact_and_exchanges_what_it_says() {
+    use dyne_split::pipeline::run_partitioned;
+    for yaml in [ROOM, TWO_GROUPS] {
+        let p = split(&equations::heat(), &[16, 8], yaml);
+        let problem = p.demand.problem();
+        let model = Heat { problem: &problem };
+        let out = run_partitioned(&p, &model, 60, None).unwrap();
+        assert!(out.bit_exact && out.exchange_matches_plan);
+        assert!(!out.expected_exchange.is_empty());
+        let net = dyne_split::netrun::NetOptions::new(0.1, 500, 300);
+        let lossy = run_partitioned(&p, &model, 60, Some(&net)).unwrap();
+        assert!(lossy.bit_exact && lossy.exchange_matches_plan);
+    }
+    // a field solved by iteration is not advanced this way
+    let p = split(&equations::poisson(), &[8, 8], ROOM);
+    let problem = p.demand.problem();
+    let e = run_partitioned(&p, &Heat { problem: &problem }, 1, None).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED");
 }

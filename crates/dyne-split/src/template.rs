@@ -1045,6 +1045,17 @@ pub mod equations {
         }
     }
 
+    /// The grid's links and nothing else: every point coupled to its neighbours along the axes, both ways, with
+    /// strength 1, kind `Info`, no time scale, reach 1 hop, no conserved quantity, no stability condition. No
+    /// coefficients. It carries no information about an equation: a control to compare a split with, to see that
+    /// the split of a real equation uses more than the grid's connectivity.
+    pub fn grid_links() -> Template {
+        let one = Formula::constant(Rational::ONE);
+        let mut f = field("grid links", both_ways(|_| one.clone(), |_| None, 1, 8));
+        f.kind = Kind::Info;
+        Template::single(f)
+    }
+
     /// Explicit heat conduction (isotropic). Coefficient `alpha` (m²/s). Strength `alpha dt / dx²`, time scale
     /// `dx² / alpha`, flux couplings, reach 1 hop, stable when `alpha dt / dx² <= 1 / (2 d)`.
     pub fn heat() -> Template {
@@ -1519,6 +1530,19 @@ mod tests {
         let full = rebuild(&heat(), &a, &old, &c).unwrap();
         assert!(full.full);
         assert_eq!(full.result, instantiate(&heat(), &c).unwrap());
+    }
+
+    #[test]
+    fn grid_links_carry_no_equation() {
+        let g = instantiate(&grid_links(), &box2d()).unwrap().graph;
+        assert_eq!(g.couplings().len(), 164);
+        assert!(g.couplings().iter().all(|c| c.kind == Kind::Info && c.strength() == Rational::ONE && c.span == 1 && c.timescale_s == Timescale::Inf));
+        assert_eq!((g.fields()[0].reach, g.fields()[0].solve, g.fields()[0].conserved.clone()), (Reach::Finite { hops: 1 }, Solve::Explicit, None));
+        // the same links as heat's, other attributes
+        let heat_g = instantiate(&heat(), &box2d().with("alpha", r(1, 2))).unwrap().graph;
+        let pairs = |g: &CouplingGraph| g.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>();
+        assert_eq!(pairs(&g), pairs(&heat_g));
+        assert_ne!(dcg::sha256_hex(&g), dcg::sha256_hex(&heat_g));
     }
 
     #[test]
