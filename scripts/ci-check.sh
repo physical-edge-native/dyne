@@ -386,6 +386,11 @@
 #      directory, reads it in a stream, splits it over two devices and runs it, and counts every allocation: the
 #      peak must stay under 32 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
 #      device. Release build; the model is generated, nothing is downloaded.
+#  95. the export helpers and the reference from ONNX Runtime (python/dyne_export, issue #561): the rule
+#      |got - expected| <= 1e-4 * (1 + |expected|) on written examples, the operator table, and, with onnx and
+#      onnxruntime installed (required when REQUIRE_ONNX=1), the export of a model made in the test (fixed shapes,
+#      weights in a separate file, check against the original, the record) and dyne-onnx-run against a reference
+#      made by ONNX Runtime with graph optimisations off. Nothing is downloaded.
 set -euo pipefail
 
 EXE=""
@@ -1964,6 +1969,21 @@ if LM_GOT=$(cargo test -q --release -p dyne-split --test dense_stream_memory -- 
   echo "onnx-large       PASS ($(printf '%s\n' "$LM_GOT" | grep '^memory-large:' | head -1))"
 else
   printf '%s\n' "$LM_GOT"; echo "onnx-large       FAIL (issue #561)"; fail=1
+fi
+
+echo "== [95] export helpers and the reference from ONNX Runtime (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne-onnx-run
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if DE_GOT=$(cd python && "$PY" -m unittest tests/test_dyne_export.py 2>&1) \
+     && DE_REF=$(cd python && "$PY" -m dyne_export.reference selftest --out ../target/ci-561-reference --run-bin "../target/release/dyne-onnx-run${EXE}" ${REQUIRE_ONNX:+--require-ort} 2>&1); then
+    echo "dyne-export      PASS ($(printf '%s\n' "$DE_GOT" | grep -E '^(Ran|OK)' | tr '\n' ' '); $(printf '%s\n' "$DE_REF" | sed -n 2p))"
+  else
+    printf '%s\n%s\n' "${DE_GOT:-}" "${DE_REF:-}"; echo "dyne-export      FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "dyne-export      FAIL (needs: pip install numpy onnx onnxruntime)"; fail=1
+else
+  echo "dyne-export      SKIP (numpy not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
