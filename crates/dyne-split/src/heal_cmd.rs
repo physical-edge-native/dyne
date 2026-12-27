@@ -32,6 +32,8 @@
 //!   - {step: 100, lose_messages: 20, network: radio}         # to_device: b may be added; misses are counted per network
 //!   - {step: 50, heartbeat: b, pos: [3, 0, 1], zone: hall}   # a heartbeat that says where the device is
 //!   - {step: 60, observe_strength: 0.25, network: radio}
+//!   - {after_iteration: 10, stop_global_actor: true}        # a problem solved by iteration (poisson): the global
+//!                                                           # component answers in the first 10 iterations only
 //! ```
 //!
 //! A path in it is relative to the file. A run with the mock clock is deterministic.
@@ -270,10 +272,12 @@ struct Runtime {
     events: Vec<Event>,
     /// `(step, unit or part, is part, fault)`.
     faults: Vec<(u64, usize, bool, Fault)>,
+    /// An iterated solve: the global component's actor stops after so many iterations.
+    global_until: Option<u64>,
 }
 
 fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, SplitError> {
-    let mut rt = Runtime { mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new() };
+    let mut rt = Runtime { mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), global_until: None };
     let Some(path) = path else { return Ok(rt) };
     let place = path.display().to_string();
     let root = yaml(path)?;
@@ -315,6 +319,10 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     for e in key(&root, "events").map(items).unwrap_or(&[]) {
         let at = std::format!("{place} line {}", e.line);
         let name = |k: &str| key(e, k).and_then(text).map(str::to_string);
+        if key(e, "stop_global_actor").and_then(text) == Some("true") {
+            rt.global_until = Some(number::<u64>(e, "after_iteration", &at)?.ok_or_else(|| bad(&at, "stop_global_actor needs after_iteration"))?);
+            continue;
+        }
         let step = number::<u64>(e, "step", &at)?;
         let at_ns = seconds_ns(e, "at_s", &at)?;
         if step.is_none() && at_ns.is_none() {
@@ -473,6 +481,12 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
     let plan = PartitionPlan::from_json(&plan_text)?;
+    if let Ok(text) = read(&dir.join("problem.toml")) {
+        let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+        if file.kind == "poisson" {
+            return run_iterated(dir, &plan, &file, args);
+        }
+    }
     let (input, stepper, model, file_steps) = model_of(dir)?;
     let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
@@ -594,6 +608,66 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         let equal = reference.iter().zip(&state).all(|(a, b)| a.to_bits() == b.to_bits());
         text += &std::format!("equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
     }
+    Ok(text)
+}
+
+/// A problem solved by iteration (`poisson`) under `dyne run --runtime`: the plan's iteration, in which the
+/// global component's actor can stop after a number of iterations (`{after_iteration: K, stop_global_actor:
+/// true}`). The parts then go on with their exchange and sweeps alone, without the correction, and the run
+/// reports `W_DEGRADED`; it still converges, in more iterations.
+///
+/// The statistics hold `values`, `values_sha256`, `iterations`, `sweeps`, `converged`, `residual_norm` (the
+/// largest residual magnitude at every check), `parts[] = {id, sweeps}`, `global_lost_after`, and `status[]`
+/// and `degraded[]` as the other runs have them, counted in iterations.
+fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs) -> Result<String, SplitError> {
+    if file.instance.boundary != crate::template::Boundary::Fixed {
+        return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
+    }
+    let mut heal = HealSettings::default();
+    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
+    let demand = Demand::from_graph(&graph);
+    let rhs = crate::solvers::poisson_rhs(file);
+    let has_global = plan.global.is_some();
+    if rt.global_until.is_some() && !has_global {
+        return Err(bad("runtime: stop_global_actor", "the plan has no global component"));
+    }
+    let options = crate::global::GlobalOptions { use_global: has_global, global_until: rt.global_until };
+    let solved = crate::global::solve_plan_with(&demand, plan, &rhs, &options)?;
+    let sha = crate::sha256::sha256_hex(&solved.values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    let lost = solved.global_lost_after;
+    let message = lost.map(|k| std::format!("running with reduced accuracy from iteration {k}: the global component's actor is lost; the parts go on without its correction"));
+    if let Some(path) = &args.stats {
+        let s = |x: &str| Json::Str(x.to_string()).to_json();
+        let list = |v: Vec<String>| std::format!("[{}]", v.join(","));
+        let mut out = String::from("{");
+        out += &std::format!("\"values_sha256\":{},\"values\":{},", s(&sha), list(solved.values.iter().map(|x| number_json(*x)).collect()));
+        out += &std::format!("\"iterations\":{},\"sweeps\":{},\"converged\":{},", solved.iterations, solved.sweeps, solved.converged);
+        out += &std::format!("\"residual_norm\":{},", list(solved.residual_history.iter().map(|x| number_json(*x)).collect()));
+        out += &std::format!("\"parts\":{},", list(solved.sweeps_per_part.iter().enumerate().map(|(p, n)| std::format!("{{\"id\":{p},\"sweeps\":{n}}}")).collect()));
+        out += &std::format!("\"global_lost_after\":{},", lost.map_or("null".to_string(), |k| k.to_string()));
+        match (&message, lost) {
+            (Some(m), Some(k)) => {
+                out += &std::format!("\"degraded\":[{{\"from_iteration\":{k},\"until_iteration\":null,\"reason\":\"no_global\"}}],");
+                out += &std::format!("\"status\":[{{\"code\":\"W_DEGRADED\",\"iteration\":{k},\"message\":{}}}]}}\n", s(m));
+            }
+            _ => out += "\"degraded\":[],\"status\":[]}\n",
+        }
+        crate::error::write_file_atomic(path, out.as_bytes())?;
+    }
+    if let (Some(m), Some(k)) = (&message, lost) {
+        std::eprintln!("{{\"code\":\"W_DEGRADED\",\"message\":{},\"details\":{{\"iteration\":{k}}}}}", Json::Str(m.clone()).to_json());
+    }
+    let mut text = std::format!(
+        "solved by iteration{}: {} sweeps, residual within the plan's tolerance: {}\n",
+        if has_global { " with the global component" } else { "" },
+        solved.iterations,
+        if solved.converged { "yes" } else { "NO" }
+    );
+    if let Some(k) = lost {
+        text += &std::format!("the global component's actor stopped after iteration {k}; the parts went on without its correction\n");
+    }
+    text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", plan.parts.len(), args.steps.unwrap_or(file.steps));
     Ok(text)
 }
 
