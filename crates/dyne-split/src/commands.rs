@@ -252,7 +252,7 @@ impl PartitionSettings {
             "balance_tolerance" => {
                 let r = number("a number from 0 to 1")?;
                 match (u64::try_from(r.num()), u64::try_from(r.den())) {
-                    (Ok(n), Ok(d)) if r <= Rational::ONE => self.matcher.balance_margin = (n, d),
+                    (Ok(n), Ok(d)) if r <= Rational::ONE => self.matcher.balance_tolerance = (n, d),
                     _ => return Err(SplitError::bad_input(place, format!("a number from 0 to 1, not {value:?}"))),
                 }
             }
