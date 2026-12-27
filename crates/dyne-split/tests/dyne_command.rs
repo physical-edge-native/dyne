@@ -172,6 +172,10 @@ fn a_network_a_graph_and_a_poisson_problem() {
     let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
     std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
     fails(&["verify", s(&from_graph)], "E_PLAN_VERSION");
+    // and `dyne run` on a rewritten plan of another version stops with the same error, before anything runs
+    let rewritten = read(&net.join("plan.json")).replacen("\"version\":1", "\"version\":2", 1);
+    std::fs::write(net.join("plan.json"), rewritten).unwrap();
+    assert!(fails(&["run", s(&net)], "E_PLAN_VERSION").contains("\"version\":2"));
 
     // the Poisson equation: a global component, solved by iteration
     let poisson = dir.join("poisson.toml");
