@@ -43,12 +43,15 @@ pub mod boards_sim;
 pub mod build;
 pub mod central;
 pub mod coupling;
+pub mod dcg;
 pub mod exec;
 pub mod instructions;
+pub mod json;
 pub mod measures;
 pub mod partition;
 pub mod placement;
 pub mod rational;
+pub mod sha256;
 pub mod solver_choice;
 pub mod structure;
 #[cfg(feature = "std")]

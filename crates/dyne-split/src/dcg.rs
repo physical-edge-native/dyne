@@ -1,0 +1,433 @@
+//! The coupling graph as a file (`.dcg`), its canonical bytes and its content hash (issue #561).
+//!
+//! A `.dcg` file is JSON with a fixed layout: the keys in a fixed order, units by `id`, couplings by `(src, dst)`,
+//! fields by `id`, one unit, coupling or field per line, no other white space. [`to_text`] writes it and
+//! [`from_text`] reads it; writing what was read gives the same bytes. Exact numbers are strings `"n/d"`:
+//!
+//! ```json
+//! {"version":1,
+//! "fields":[
+//! {"id":0,"reach":{"kind":"finite","hops":1},"solve":"explicit","conserved":"heat","label":"temperature"}
+//! ],
+//! "units":[
+//! {"id":0,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.0,0.0,0.0],"group":null,"sensor":null},
+//! {"id":1,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.05,0.0,0.0],"group":null,"sensor":null}
+//! ],
+//! "couplings":[
+//! {"src":0,"dst":1,"strength":"1/5","base":"1/5","factor":"1/1","timescale_s":"1/200","kind":"flux","bytes":8,"raw":false,"span":1},
+//! {"src":1,"dst":0,"strength":"1/5","base":"1/5","factor":"1/1","timescale_s":"1/200","kind":"flux","bytes":8,"raw":false,"span":1}
+//! ]}
+//! ```
+//!
+//! `reach` is `{"kind":"finite","hops":N}`, `{"kind":"decaying","length":"n/d"}` or `{"kind":"global"}`;
+//! `timescale_s` is `"n/d"` or `"inf"`; `kind` is `flux`, `constraint` or `info`.
+//!
+//! The reader is more forgiving than the writer: keys may come in any order, lists in any order; a number may be
+//! written as a JSON number or a decimal string (`0.2` is read as exactly `1/5`); `pin`, `pos`, `group`, `sensor`,
+//! `conserved`, `label`, `raw` (false), `span` (1), `solve` (explicit), `base` and `factor` may be left out. Of
+//! `strength`, `base` and `factor`, `strength` alone means `base = strength`, `factor = 1`; when all are given they
+//! must agree. An unknown key is an error.
+//!
+//! The **content hash** ([`sha256_hex`]) is the SHA-256 of [`canonical`]: the same text without the fields'
+//! `label`s, because a name shown to people is not part of the graph. So the hash does not depend on the order in
+//! which the graph was built or on the names.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use crate::coupling::{Coupling, CouplingGraph, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
+use crate::json::{self, Value};
+use crate::rational::Rational;
+
+/// The file format's version.
+pub const VERSION: u64 = 1;
+
+fn write_opt_str(out: &mut String, s: &Option<String>) {
+    match s {
+        Some(s) => json::write_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+fn write(g: &CouplingGraph, labels: bool) -> String {
+    let mut o = String::new();
+    // write! to a String cannot fail
+    let _ = write!(o, "{{\"version\":{VERSION},\n\"fields\":[");
+    for (i, f) in g.fields().iter().enumerate() {
+        o.push_str(if i == 0 { "\n" } else { ",\n" });
+        let _ = write!(o, "{{\"id\":{},\"reach\":", f.id);
+        match f.reach {
+            Reach::Finite { hops } => {
+                let _ = write!(o, "{{\"kind\":\"finite\",\"hops\":{hops}}}");
+            }
+            Reach::Decaying { length } => {
+                let _ = write!(o, "{{\"kind\":\"decaying\",\"length\":\"{length}\"}}");
+            }
+            Reach::Global => o.push_str("{\"kind\":\"global\"}"),
+        }
+        let _ = write!(o, ",\"solve\":\"{}\",\"conserved\":", f.solve.name());
+        write_opt_str(&mut o, &f.conserved);
+        if labels && !f.label.is_empty() {
+            o.push_str(",\"label\":");
+            json::write_str(&mut o, &f.label);
+        }
+        o.push('}');
+    }
+    o.push_str("\n],\n\"units\":[");
+    for (i, u) in g.units().iter().enumerate() {
+        o.push_str(if i == 0 { "\n" } else { ",\n" });
+        let _ = write!(
+            o,
+            "{{\"id\":{},\"field\":{},\"compute\":{},\"memory\":{},\"rate_hz\":\"{}\",\"pin\":",
+            u.id, u.field, u.compute, u.memory, u.rate_hz
+        );
+        write_opt_str(&mut o, &u.pin);
+        match u.pos {
+            // {:?} of an f64 is its shortest text that reads back to the same bits, the same on every platform
+            Some(p) => {
+                let _ = write!(o, ",\"pos\":[{:?},{:?},{:?}]", p[0], p[1], p[2]);
+            }
+            None => o.push_str(",\"pos\":null"),
+        }
+        match u.group {
+            Some(gr) => {
+                let _ = write!(o, ",\"group\":{gr}");
+            }
+            None => o.push_str(",\"group\":null"),
+        }
+        o.push_str(",\"sensor\":");
+        write_opt_str(&mut o, &u.sensor);
+        o.push('}');
+    }
+    o.push_str("\n],\n\"couplings\":[");
+    for (i, c) in g.couplings().iter().enumerate() {
+        o.push_str(if i == 0 { "\n" } else { ",\n" });
+        let _ = write!(
+            o,
+            "{{\"src\":{},\"dst\":{},\"strength\":\"{}\",\"base\":\"{}\",\"factor\":\"{}\",\"timescale_s\":",
+            c.src,
+            c.dst,
+            c.strength(),
+            c.base,
+            c.factor
+        );
+        match c.timescale_s {
+            Timescale::Seconds(t) => {
+                let _ = write!(o, "\"{t}\"");
+            }
+            Timescale::Inf => o.push_str("\"inf\""),
+        }
+        let _ = write!(o, ",\"kind\":\"{}\",\"bytes\":{},\"raw\":{},\"span\":{}}}", c.kind.name(), c.bytes, c.raw, c.span);
+    }
+    o.push_str("\n]}\n");
+    o
+}
+
+/// The `.dcg` text of a graph (with the fields' labels).
+pub fn to_text(g: &CouplingGraph) -> String {
+    write(g, true)
+}
+
+/// The canonical bytes of a graph's content: [`to_text`] without labels.
+pub fn canonical(g: &CouplingGraph) -> String {
+    write(g, false)
+}
+
+/// The content hash: SHA-256 of [`canonical`], as 64 hexadecimal digits.
+pub fn sha256_hex(g: &CouplingGraph) -> String {
+    crate::sha256::sha256_hex(canonical(g).as_bytes())
+}
+
+fn bad<T>(place: &str, reason: impl Into<String>) -> Result<T, GraphError> {
+    Err(GraphError::new(place, reason))
+}
+
+/// The members of an object, after checking that every key is one of `known`.
+fn members<'a>(v: &'a Value, place: &str, known: &[&str]) -> Result<&'a [(String, Value)], GraphError> {
+    let Value::Obj(m) = v else { return bad(place, "expected an object") };
+    for (k, _) in m {
+        if !known.contains(&k.as_str()) {
+            return bad(place, format!("unknown key \"{k}\""));
+        }
+    }
+    Ok(m)
+}
+
+fn need<'a>(v: &'a Value, place: &str, key: &str) -> Result<&'a Value, GraphError> {
+    match v.get(key) {
+        Some(x) => Ok(x),
+        None => bad(place, format!("the key \"{key}\" is missing")),
+    }
+}
+
+fn int(v: &Value, place: &str, key: &str) -> Result<u64, GraphError> {
+    match need(v, place, key)?.as_u64() {
+        Some(n) => Ok(n),
+        None => bad(place, format!("\"{key}\" must be a whole number that fits in 64 bits")),
+    }
+}
+
+fn rational_of(x: &Value, place: &str, key: &str) -> Result<Rational, GraphError> {
+    let r = match x {
+        Value::Str(s) => Rational::parse(s),
+        Value::Num(s) => Rational::parse(s),
+        _ => None,
+    };
+    match r {
+        Some(r) => Ok(r),
+        None => bad(place, format!("\"{key}\" must be a non-negative exact number: \"n/d\" or a decimal")),
+    }
+}
+
+fn opt_str(v: &Value, place: &str, key: &str) -> Result<Option<String>, GraphError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => bad(place, format!("\"{key}\" must be a string or null")),
+    }
+}
+
+fn field_of(v: &Value, i: usize) -> Result<Field, GraphError> {
+    let place = format!("fields[{i}]");
+    members(v, &place, &["id", "reach", "solve", "conserved", "label"])?;
+    let id = int(v, &place, "id")?;
+    let Ok(id) = u32::try_from(id) else { return bad(&place, "\"id\" must fit in 32 bits") };
+    let rv = need(v, &place, "reach")?;
+    let rplace = format!("{place}.reach");
+    let reach = match rv.get("kind").and_then(Value::as_str) {
+        Some("finite") => {
+            members(rv, &rplace, &["kind", "hops"])?;
+            match u32::try_from(int(rv, &rplace, "hops")?) {
+                Ok(hops) => Reach::Finite { hops },
+                Err(_) => return bad(&rplace, "\"hops\" must fit in 32 bits"),
+            }
+        }
+        Some("decaying") => {
+            members(rv, &rplace, &["kind", "length"])?;
+            Reach::Decaying { length: rational_of(need(rv, &rplace, "length")?, &rplace, "length")? }
+        }
+        Some("global") => {
+            members(rv, &rplace, &["kind"])?;
+            Reach::Global
+        }
+        _ => return bad(&rplace, "\"kind\" must be \"finite\", \"decaying\" or \"global\""),
+    };
+    let solve = match v.get("solve") {
+        None => Solve::Explicit,
+        Some(s) => match s.as_str().and_then(Solve::from_name) {
+            Some(s) => s,
+            None => return bad(&place, "\"solve\" must be \"explicit\" or \"iterative\""),
+        },
+    };
+    Ok(Field { id, reach, solve, conserved: opt_str(v, &place, "conserved")?, label: opt_str(v, &place, "label")?.unwrap_or_default() })
+}
+
+fn unit_of(v: &Value, i: usize) -> Result<Unit, GraphError> {
+    let place = format!("units[{i}]");
+    members(v, &place, &["id", "field", "compute", "memory", "rate_hz", "pin", "pos", "group", "sensor"])?;
+    let Ok(field) = u32::try_from(int(v, &place, "field")?) else { return bad(&place, "\"field\" must fit in 32 bits") };
+    let pos = match v.get("pos") {
+        None | Some(Value::Null) => None,
+        Some(Value::Arr(a)) if a.len() == 3 => {
+            let mut p = [0.0f64; 3];
+            for (k, x) in a.iter().enumerate() {
+                let Value::Num(s) = x else { return bad(&place, "\"pos\" must be three numbers") };
+                match s.parse::<f64>() {
+                    Ok(f) if f.is_finite() => p[k] = f,
+                    _ => return bad(&place, "\"pos\" must be three finite numbers"),
+                }
+            }
+            Some(p)
+        }
+        Some(_) => return bad(&place, "\"pos\" must be three numbers or null"),
+    };
+    let group = match v.get("group") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(int(v, &place, "group")?),
+    };
+    Ok(Unit {
+        id: int(v, &place, "id")?,
+        field,
+        compute: int(v, &place, "compute")?,
+        memory: int(v, &place, "memory")?,
+        rate_hz: rational_of(need(v, &place, "rate_hz")?, &place, "rate_hz")?,
+        pin: opt_str(v, &place, "pin")?,
+        pos,
+        group,
+        sensor: opt_str(v, &place, "sensor")?,
+    })
+}
+
+fn coupling_of(v: &Value, i: usize) -> Result<Coupling, GraphError> {
+    let place = format!("couplings[{i}]");
+    members(v, &place, &["src", "dst", "strength", "base", "factor", "timescale_s", "kind", "bytes", "raw", "span"])?;
+    let get = |key: &str| v.get(key).map(|x| rational_of(x, &place, key)).transpose();
+    let (strength, base, factor) = (get("strength")?, get("base")?, get("factor")?);
+    let (base, factor) = match (strength, base, factor) {
+        (Some(s), None, None) => (s, Rational::ONE),
+        (s, Some(b), f) => {
+            let f = f.unwrap_or(Rational::ONE);
+            if s.is_some() && b.checked_mul(f) != s {
+                return bad(&place, "\"strength\" is not \"base\" times \"factor\"");
+            }
+            (b, f)
+        }
+        (Some(_), None, Some(_)) => return bad(&place, "\"factor\" needs \"base\""),
+        (None, None, _) => return bad(&place, "the key \"strength\" is missing"),
+    };
+    let tv = need(v, &place, "timescale_s")?;
+    let timescale_s = if tv.as_str() == Some("inf") { Timescale::Inf } else { Timescale::Seconds(rational_of(tv, &place, "timescale_s")?) };
+    let Some(kind) = need(v, &place, "kind")?.as_str().and_then(Kind::from_name) else {
+        return bad(&place, "\"kind\" must be \"flux\", \"constraint\" or \"info\"");
+    };
+    let raw = match v.get("raw") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return bad(&place, "\"raw\" must be true or false"),
+    };
+    let span = match v.get("span") {
+        None => 1,
+        Some(_) => match u32::try_from(int(v, &place, "span")?) {
+            Ok(s) => s,
+            Err(_) => return bad(&place, "\"span\" must fit in 32 bits"),
+        },
+    };
+    Ok(Coupling { src: int(v, &place, "src")?, dst: int(v, &place, "dst")?, base, factor, timescale_s, kind, bytes: int(v, &place, "bytes")?, raw, span })
+}
+
+/// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
+pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
+    let v = match json::parse(text) {
+        Ok(v) => v,
+        Err(e) => return bad(&format!("line {}", e.line), e.reason),
+    };
+    members(&v, "the graph", &["version", "fields", "units", "couplings"])?;
+    let version = int(&v, "the graph", "version")?;
+    if version != VERSION {
+        return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
+    }
+    let list = |key: &str| match need(&v, "the graph", key)?.as_arr() {
+        Some(a) => Ok(a),
+        None => bad(key, "expected a list"),
+    };
+    let fields = list("fields")?.iter().enumerate().map(|(i, x)| field_of(x, i)).collect::<Result<Vec<_>, _>>()?;
+    let units = list("units")?.iter().enumerate().map(|(i, x)| unit_of(x, i)).collect::<Result<Vec<_>, _>>()?;
+    let couplings = list("couplings")?.iter().enumerate().map(|(i, x)| coupling_of(x, i)).collect::<Result<Vec<_>, _>>()?;
+    CouplingGraph::new(fields, units, couplings)
+}
+
+/// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too.
+#[cfg(feature = "std")]
+pub fn read_file(path: &std::path::Path) -> Result<CouplingGraph, GraphError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => from_text(&text),
+        Err(e) => bad(&format!("{}", path.display()), format!("cannot read the file: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn r(n: u128, d: u128) -> Rational {
+        Rational::new(n, d).unwrap()
+    }
+
+    fn sample() -> (Vec<Field>, Vec<Unit>, Vec<Coupling>) {
+        let mut heat = Field::new(0, Reach::Finite { hops: 1 });
+        heat.conserved = Some("heat".into());
+        heat.label = "temperature \"T\"".into();
+        let mut p = Field::new(1, Reach::Global);
+        p.solve = Solve::Iterative;
+        let d = Field::new(2, Reach::Decaying { length: r(7, 2) });
+        let mut units: Vec<Unit> = (0..4).map(|i| Unit::new(i, (i / 2) as u32, 6 + i, 8, r(1000, 1))).collect();
+        units[0].pin = Some("mcu-0".into());
+        units[0].sensor = Some("distance".into());
+        units[1].pos = Some([0.05, -0.0, 1.0e-7]);
+        units[2].group = Some(3);
+        units[3].group = Some(3);
+        units.push(Unit::new(4, 2, 1, 1, r(1, 3)));
+        let mut c = vec![
+            Coupling::new(0, 1, r(1, 5), Timescale::Seconds(r(1, 200)), Kind::Flux, 8),
+            Coupling::new(1, 0, r(1, 5), Timescale::Seconds(r(1, 200)), Kind::Flux, 8),
+            Coupling::new(2, 3, Rational::ONE, Timescale::Inf, Kind::Constraint, 4),
+            Coupling::new(1, 2, r(1, 3), Timescale::Inf, Kind::Info, 8),
+        ];
+        c[0].factor = r(1, 2);
+        c[0].raw = true;
+        c[3].span = 2;
+        (vec![heat, p, d], units, c)
+    }
+
+    #[test]
+    fn round_trip_is_byte_identical() {
+        let (f, u, c) = sample();
+        let g = CouplingGraph::new(f, u, c).unwrap();
+        let text = to_text(&g);
+        let back = from_text(&text).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(to_text(&back), text);
+        assert_eq!(canonical(&back), canonical(&g));
+        assert!(text.contains("\"strength\":\"1/10\",\"base\":\"1/5\",\"factor\":\"1/2\""));
+        assert!(text.contains("\"pos\":[0.05,-0.0,1e-7]"));
+    }
+
+    #[test]
+    fn hash_ignores_registration_order_and_labels() {
+        let (f, u, c) = sample();
+        let g = CouplingGraph::new(f.clone(), u.clone(), c.clone()).unwrap();
+        let (mut f2, mut u2, mut c2) = (f, u, c);
+        f2.reverse();
+        u2.reverse();
+        c2.rotate_left(2);
+        f2[0].label = "another name".into();
+        let g2 = CouplingGraph::new(f2, u2, c2).unwrap();
+        assert_eq!(sha256_hex(&g), sha256_hex(&g2));
+        assert_ne!(to_text(&g), to_text(&g2));
+        assert!(!canonical(&g).contains("label"));
+    }
+
+    #[test]
+    fn hash_sees_every_attribute() {
+        let (f, u, c) = sample();
+        let h = sha256_hex(&CouplingGraph::new(f.clone(), u.clone(), c.clone()).unwrap());
+        let mut c2 = c.clone();
+        c2[1].bytes = 4;
+        assert_ne!(h, sha256_hex(&CouplingGraph::new(f.clone(), u.clone(), c2).unwrap()));
+        let mut u2 = u.clone();
+        u2[4].memory = 2;
+        assert_ne!(h, sha256_hex(&CouplingGraph::new(f.clone(), u2, c.clone()).unwrap()));
+        let mut f2 = f;
+        f2[1].reach = Reach::Finite { hops: 1 };
+        assert_ne!(h, sha256_hex(&CouplingGraph::new(f2, u, c).unwrap()));
+    }
+
+    #[test]
+    fn the_reader_is_forgiving_about_form_and_strict_about_content() {
+        let text = r#"{
+            "couplings": [ {"dst": 0, "src": 1, "strength": 0.2, "timescale_s": "inf", "kind": "info", "bytes": 8} ],
+            "units": [ {"id": 1, "field": 0, "compute": 1, "memory": 8, "rate_hz": 1000},
+                       {"id": 0, "field": 0, "compute": 1, "memory": 8, "rate_hz": "1000/1"} ],
+            "fields": [ {"id": 0, "reach": {"kind": "finite", "hops": 1}} ],
+            "version": 1 }"#;
+        let g = from_text(text).unwrap();
+        assert_eq!(g.coupling(1, 0).unwrap().strength(), r(1, 5));
+        assert_eq!(g.coupling(1, 0).unwrap().span, 1);
+        // the same graph, written canonically, reads back to the same hash
+        assert_eq!(sha256_hex(&from_text(&to_text(&g)).unwrap()), sha256_hex(&g));
+
+        let e = from_text(&text.replace("\"bytes\": 8", "\"bytes\": 8, \"colour\": 1")).unwrap_err();
+        assert_eq!((e.code, e.place.as_str()), ("E_BAD_INPUT", "couplings[0]"));
+        assert!(from_text(&text.replace("\"version\": 1", "\"version\": 2")).is_err());
+        assert!(from_text(&text.replace("0.2", "-0.2")).is_err());
+        assert!(from_text(&text.replace("\"strength\": 0.2", "\"strength\": 0.2, \"base\": 0.3")).is_err());
+        assert!(from_text(&text.replace("\"kind\": \"info\"", "\"kind\": \"heat\"")).is_err());
+        assert!(from_text(&text.replace("\"id\": 1", "\"id\": 2")).is_err());
+        assert!(from_text("{").unwrap_err().place.starts_with("line "));
+    }
+}
