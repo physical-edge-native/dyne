@@ -201,9 +201,9 @@ fn failures_are_structured_and_leave_nothing() {
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
     // modes that are not implemented
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
-    fails(&["replay", "record.bin"], "E_MODE_UNSUPPORTED");
+    // a record that is not there
+    fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
     for args in [
         vec![],
@@ -554,5 +554,104 @@ fn the_statistics_of_a_run_as_a_file() {
     assert_eq!(read(&dir.join("again.json")), json);
     ok(&["run", s(&out), "--steps", "7", "--stats", s(&dir.join("plain.json"))]);
     assert_eq!(read(&dir.join("plain.json")), json.replace("\"equal_to_single\":true", "\"equal_to_single\":null"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_coverage_list_has_one_line_form() {
+    // the smallest ONNX file that names operators: a model (field 7: graph) of nodes (field 1) with an operator
+    // type (field 4) each
+    let node = |op: &str| {
+        let mut n = vec![0x22, op.len() as u8];
+        n.extend_from_slice(op.as_bytes());
+        let mut wrapped = vec![0x0a, n.len() as u8];
+        wrapped.extend(n);
+        wrapped
+    };
+    let graph: Vec<u8> = ["Gemm", "Frobnicate", "Gemm", "Relu"].iter().flat_map(|op| node(op)).collect();
+    let mut model = vec![0x3a, graph.len() as u8];
+    model.extend(graph);
+    let dir = scratch("coverage");
+    let path = dir.join("model.onnx");
+    std::fs::write(&path, &model).unwrap();
+    let text = ok(&["onnx-coverage", s(&path)]);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    // per operator, sorted by name: name, count, the word, and the two tasks
+    assert_eq!(lines[0], "Frobnicate\t1\tunsupported\tinference:no\ttraining:no");
+    assert_eq!(lines[1], "Gemm\t2\tsupported\tinference:yes\ttraining:yes");
+    let relu: Vec<&str> = lines[2].split('\t').collect();
+    assert_eq!(relu[..4], ["Relu", "1", "supported", "inference:yes"]);
+    assert!(relu[4] == "training:yes" || relu[4] == "training:no");
+    for line in &lines[..3] {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 5);
+        assert_eq!(cols[2] == "supported", cols[3] == "inference:yes");
+    }
+    // the shares: per task on a line of their own, and the last line as it has always been
+    let trained = lines[..3].iter().filter(|l| l.ends_with("training:yes")).count();
+    assert_eq!(lines[3], format!("supported for inference: 2 of 3 kinds; for training: {trained} of 3 kinds"));
+    assert_eq!(lines[4], "supported kinds: 2/3");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_realtime_mode_goes_to_the_matcher() {
+    let dir = scratch("realtime");
+    // slow diffusion: a coupling's time scale (0.25 s) is long against the generated network's latency
+    let slow = dir.join("slow.toml");
+    std::fs::write(&slow, HEAT.replace("alpha = 0.5", "alpha = 0.01")).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "-o", s(&out)]);
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains("\"mode\":\"realtime\""), "{plan}");
+    assert!(!plan.contains("\"mode\":\"exact\""));
+    ok(&["verify", s(&out)]);
+    // the option and the setting are the same thing, and the exact plan of the same input is another plan
+    let by_setting = dir.join("by-setting");
+    ok(&["partition", s(&slow), "--devices", "3", "--set", "mode=realtime", "-o", s(&by_setting)]);
+    assert_eq!(read(&by_setting.join("plan.json")), plan);
+    let exact = dir.join("exact");
+    ok(&["partition", s(&slow), "--devices", "3", "-o", s(&exact)]);
+    assert!(read(&exact.join("plan.json")).contains("\"mode\":\"exact\""));
+    // a deadline is the realtime mode's setting: it changes the configuration there, and is refused in exact mode
+    let config = |plan: &str| plan.split("\"config_sha256\":\"").nth(1).unwrap()[..64].to_string();
+    let with_deadline = dir.join("deadline");
+    ok(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--set", "deadline_s=0.5", "-o", s(&with_deadline)]);
+    assert_ne!(config(&read(&with_deadline.join("plan.json"))), config(&plan));
+    let none = dir.join("none");
+    assert!(fails(&["partition", s(&slow), "--devices", "3", "--set", "deadline_s=0.5", "-o", s(&none)], "E_MODE_UNSUPPORTED").contains("deadline_s"));
+    // the matcher's own rules stop a split that cannot hold in real time: fast diffusion against the same network
+    let fast = dir.join("fast.toml");
+    std::fs::write(&fast, HEAT).unwrap();
+    let err = fails(&["partition", s(&fast), "--devices", "3", "--mode", "realtime", "-o", s(&none)], "E_INFEASIBLE_LATENCY");
+    assert!(err.contains("\"timescale_s\""), "{err}");
+    assert!(!none.exists());
+    // the run: messages arrive after the network's latency, and the final state is compared by a tolerance.
+    // This problem changes too fast for it: one step late at every interface is outside the tolerance, and
+    // the command says so
+    let err = fails(&["run", s(&out), "--verify-single"], "E_MODE_UNSUPPORTED");
+    assert!(err.contains("\"mode\":\"realtime\"") && err.contains("within the tolerance 1e-5: NO"), "{err}");
+    let unchecked = ok(&["run", s(&out)]);
+    assert!(unchecked.contains("within the tolerance 1e-5: NO"), "{unchecked}");
+    // a problem that changes a thousand times more slowly stays within it
+    let slower = dir.join("slower.toml");
+    std::fs::write(&slower, HEAT.replace("alpha = 0.5", "alpha = 0.00001")).unwrap();
+    let out_slower = dir.join("out-slower");
+    ok(&["partition", s(&slower), "--devices", "3", "--mode", "realtime", "-o", s(&out_slower)]);
+    let report = ok(&["run", s(&out_slower), "--verify-single"]);
+    assert!(report.contains("mode realtime: "), "{report}");
+    assert!(report.contains(" late, 0 lost, "), "{report}");
+    assert!(report.trim_end().ends_with(": yes"), "{report}");
+    let difference: f64 = report.split("from one device: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(difference > 0.0 && difference <= 1e-5, "{report}");
+    // late values make it another result than the exact plan's run, and the same one every time
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    let exact_slower = dir.join("exact-slower");
+    ok(&["partition", s(&slower), "--devices", "3", "-o", s(&exact_slower)]);
+    assert_ne!(sha(&report), sha(&ok(&["run", s(&exact_slower)])));
+    assert_eq!(ok(&["run", s(&out_slower), "--verify-single"]), report);
+    // another kind of input has no realtime run here
+    fails(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--task", "train", "-o", s(&none)], "E_MODE_UNSUPPORTED");
     std::fs::remove_dir_all(&dir).unwrap();
 }

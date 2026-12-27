@@ -95,3 +95,45 @@ fn a_voxel_file_that_does_not_fit_stops() {
     assert!(p.graph().is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn decimals_are_exact_and_no_path_enters_the_plan() {
+    use dyne_split::commands::{partition, Input, PartitionSettings};
+    use dyne_split::device_map::DeviceMapInput;
+    use dyne_split::rational::Rational;
+    // a decimal of the problem file is the fraction it writes, not the nearest binary number
+    let cells = room();
+    let p = parse(&problem("room.vox", &sha256_hex(&cells))).unwrap();
+    assert_eq!(p.instance.dt, Rational::new(1, 1000).unwrap());
+    assert_eq!(p.instance.spacing, Rational::new(1, 20).unwrap());
+    let tenth = parse(&problem("room.vox", &sha256_hex(&cells)).replace("dt = 0.001", "dt = 0.1")).unwrap();
+    assert_eq!(tenth.instance.dt, Rational::new(1, 10).unwrap());
+    assert_ne!(Rational::new(1, 10).unwrap(), Rational::new(3602879701896397, 36028797018963968).unwrap());
+
+    // the same problem and the same cells under other names and in another directory: the same plan, byte for
+    // byte, and no name of a file in it
+    let plan_of = |dir_name: &str, toml: &str, vox: &str| {
+        let dir = scratch(dir_name);
+        std::fs::write(dir.join(vox), &cells).unwrap();
+        // the path to the cells differs, so the problem file's text differs; the plan may not
+        std::fs::write(dir.join(toml), problem(vox, &sha256_hex(&cells))).unwrap();
+        let input = Input::read(&dir.join(toml)).unwrap();
+        let plan = partition(&input, &DeviceMapInput::from_nodes(2).unwrap(), &PartitionSettings::default()).unwrap().plan.to_json();
+        std::fs::remove_dir_all(&dir).unwrap();
+        plan
+    };
+    let (a, b) = (plan_of("here", "problem.toml", "room.vox"), plan_of("elsewhere", "kitchen.toml", "walls.bin"));
+    assert_eq!(a, b);
+    for word in ["room.vox", "walls.bin", "problem.toml", "kitchen.toml", "dyne-voxel-test"] {
+        assert!(!a.contains(word), "{word}");
+    }
+    // the cells do enter it, through their hash in the instance's hash
+    let mut closed = cells.clone();
+    closed[4 + 8 * 2] = 1;
+    let dir = scratch("closed");
+    std::fs::write(dir.join("room.vox"), &closed).unwrap();
+    std::fs::write(dir.join("problem.toml"), problem("room.vox", &sha256_hex(&closed))).unwrap();
+    let c = partition(&Input::read(&dir.join("problem.toml")).unwrap(), &DeviceMapInput::from_nodes(2).unwrap(), &PartitionSettings::default()).unwrap().plan.to_json();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_ne!(a, c);
+}

@@ -63,9 +63,15 @@ pub mod fixed;
 pub mod fixed_run;
 pub mod flow_run;
 #[cfg(feature = "std")]
+pub mod flow_turn;
+#[cfg(feature = "std")]
 pub mod global;
 #[cfg(feature = "std")]
 pub mod heal;
+#[cfg(feature = "std")]
+pub mod heal_cmd;
+#[cfg(feature = "std")]
+pub mod heal_run;
 pub mod instructions;
 pub mod json;
 #[cfg(feature = "std")]
@@ -82,6 +88,8 @@ pub mod placement;
 pub mod problem_file;
 pub mod rational;
 pub mod realtime_run;
+#[cfg(feature = "std")]
+pub mod record;
 pub mod resource;
 pub mod sha256;
 #[cfg(feature = "std")]
@@ -106,6 +114,10 @@ pub mod onnx_ops;
 pub mod ops;
 #[cfg(feature = "std")]
 pub mod onnx_run;
+#[cfg(feature = "std")]
+pub mod opcoupling;
+#[cfg(feature = "std")]
+pub mod optrain;
 #[cfg(feature = "std")]
 pub mod opgraph;
 #[cfg(feature = "std")]

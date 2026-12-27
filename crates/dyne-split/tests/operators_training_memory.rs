@@ -1,0 +1,84 @@
+//! What a model of operators keeps while it is trained (issue #561): the units' memory of a training step.
+//!
+//! The models are built in the tests; the expected bytes are counted by hand.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+mod common;
+
+use common::*;
+use dyne_split::coupling::Rational;
+use dyne_split::opcoupling::{coupling_graph, Options};
+use dyne_split::opgraph::OpGraph;
+use dyne_split::optrain::{training_coupling, training_memory};
+use dyne_split::train::Optimizer;
+
+fn hz() -> Rational {
+    Rational::new(10, 1).unwrap()
+}
+
+fn small_network() -> OpGraph {
+    // 1 x 8 x 8 input, two convolutions 3 x 3 with padding 1 and 4 channels, Relu, Flatten, a dense layer of 3 rows;
+    // 32-bit numbers
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
+    let pad = ints_attr("pads", &[1, 1, 1, 1]);
+    let nodes = [
+        node("Conv", &["x", "w1", "b1"], "c1", &[pad.clone()]),
+        node("Relu", &["c1"], "r1", &[]),
+        node("Conv", &["r1", "w2", "b2"], "c2", &[pad.clone()]),
+        node("Relu", &["c2"], "r2", &[]),
+        node("Flatten", &["r2"], "f", &[]),
+        node("Gemm", &["f", "w3", "b3"], "y", &[int_attr("transB", 1)]),
+    ];
+    let constants = [w("w1", &[4, 1, 3, 3], 1), w("b1", &[4], 2), w("w2", &[4, 4, 3, 3], 3), w("b2", &[4], 4), w("w3", &[3, 256], 5), w("b3", &[3], 6)];
+    OpGraph::from_onnx(&model(&nodes, &constants, &[1, 1, 8, 8], false), &[]).unwrap()
+}
+
+#[test]
+fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state() {
+    let g = small_network();
+    let inference = coupling_graph(&g, &Options::new(hz())).unwrap();
+    let memory = |c: &dyne_split::opcoupling::OpCoupling, u: usize| c.graph.units()[u].memory;
+    // inference: an input keeps its value (4 bytes); a convolution's output keeps its sum and its Relu (8); a
+    // dense row keeps its value and its own 256 weights and bias (4 + 4 * 257)
+    assert_eq!([memory(&inference, 0), memory(&inference, 64), memory(&inference, 320), memory(&inference, 576)], [4, 8, 8, 1032]);
+    for (optimizer, state) in [(Optimizer::Sgd, 0u64), (Optimizer::Momentum, 1), (Optimizer::Adam, 2)] {
+        let t = training_coupling(&g, &Options::new(hz()), optimizer).unwrap();
+        // training: one error term per kept value; a row's weights with their gradients and the optimizer's state
+        assert_eq!([memory(&t, 0), memory(&t, 64), memory(&t, 320)], [4 + 4, 8 + 8, 8 + 8], "{optimizer:?}");
+        assert_eq!(memory(&t, 576), 4 + 4 + 4 * 257 * (2 + state), "{optimizer:?}");
+        // the kernels and the convolutions' biases are shared blocks: kept once per part, with gradient and state
+        let shared: Vec<(&str, u64)> = t.shared.iter().map(|s| (s.name.as_str(), s.bytes)).collect();
+        let k = 2 + state;
+        assert_eq!(shared, [("w1", 4 * 36 * k), ("b1", 4 * 4 * k), ("w2", 4 * 144 * k), ("b2", 4 * 4 * k)], "{optimizer:?}");
+        // the work is the training step's, and nothing else of the graph changed
+        let mut train = Options::new(hz());
+        train.train = true;
+        let work = coupling_graph(&g, &train).unwrap();
+        assert_eq!(t.graph.couplings(), work.graph.couplings());
+        assert!(t.graph.units().iter().zip(work.graph.units()).all(|(a, b)| a.compute == b.compute && a.memory > b.memory));
+        // the whole model, by kind: 959 weights; 64 inputs, 4 x 256 results of the convolutions and their Relu, 3 outputs
+        let m = training_memory(&g, optimizer);
+        assert_eq!((m.weights, m.gradients, m.optimizer_state), (4 * 959, 4 * 959, 4 * 959 * state));
+        assert_eq!((m.activations, m.backward_pass), (4 * 1091, 4 * 1091));
+        // on one part, the units and every shared block once are exactly that
+        let one_part = vec![0usize; t.graph.units().len()];
+        assert_eq!(t.part_memory(&one_part, 1), [m.total()]);
+        // on two parts that both read a kernel, each keeps the kernel, its gradient and its state
+        let halves: Vec<usize> = (0..t.graph.units().len()).map(|u| u % 2).collect();
+        let two = t.part_memory(&halves, 2);
+        assert_eq!(two[0] + two[1], m.total() + 4 * (36 + 4 + 144 + 4) * k);
+    }
+}
+
+#[test]
+fn a_shared_kernel_is_kept_with_gradient_and_state_by_every_part_that_reads_it() {
+    // a convolution in 64-bit numbers: 4 inputs, 3 outputs, a kernel of 2 shared by the outputs
+    let bytes = model(&[node("Conv", &["x", "w"], "y", &[])], &[tensor("w", &[1, 1, 1, 2], &[0.5, -0.25], true)], &[1, 1, 1, 4], true);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let t = training_coupling(&g, &Options::new(hz()), Optimizer::Adam).unwrap();
+    assert!(t.graph.units().iter().all(|u| u.memory == 16));
+    assert_eq!((t.shared[0].bytes, t.shared[0].trainable), (16 * 4, true));
+    assert_eq!(training_memory(&g, Optimizer::Adam).total(), 16 * 4 + 7 * 16);
+    assert_eq!(t.part_memory(&[0, 0, 1, 1, 0, 1, 1], 2), [3 * 16 + 64, 4 * 16 + 64]);
+}

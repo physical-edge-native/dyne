@@ -31,10 +31,14 @@ use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult, UnsupportedOp};
 
-/// The ONNX operators (default domain) that Dyne's importer supports, sorted.
+/// The ONNX operators (default domain) that Dyne reads, splits and runs, sorted: the dense layers and
+/// activations that [`crate::dense`] and `scripts/onnx_import.py` take, and the operators of [`crate::opgraph`]
+/// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
-    "Add", "Clip", "Constant", "Div", "Elu", "Flatten", "Gemm", "Identity", "LeakyRelu", "MatMul", "Mul", "Relu",
-    "Reshape", "Sigmoid", "Sub", "Tanh",
+    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu", "Erf",
+    "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu",
+    "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu", "Reshape", "ScatterND", "Sigmoid",
+    "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose", "Unsqueeze",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -68,21 +72,42 @@ pub struct ValueInfo {
 /// `Clip` has no gradient outside its limits and is accepted at a network's output only: inference only.
 pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Add", true, true),
+    ("AveragePool", true, true),
+    ("BatchNormalization", true, true),
+    ("Cast", true, true),
     ("Clip", true, false),
+    ("Concat", true, true),
     ("Constant", true, true),
+    ("Conv", true, true),
     ("Div", true, true),
     ("Elu", true, true),
+    ("Erf", true, true),
     ("Flatten", true, true),
+    ("Gather", true, true),
+    ("Gelu", true, true),
     ("Gemm", true, true),
+    ("GlobalAveragePool", true, true),
     ("Identity", true, true),
+    ("LayerNormalization", true, true),
     ("LeakyRelu", true, true),
     ("MatMul", true, true),
+    ("MaxPool", true, true),
     ("Mul", true, true),
+    ("Pow", true, true),
+    ("ReduceMean", true, true),
+    ("ReduceSum", true, true),
     ("Relu", true, true),
     ("Reshape", true, true),
+    ("ScatterND", true, true),
     ("Sigmoid", true, true),
+    ("Slice", true, true),
+    ("Softmax", true, true),
+    ("Sqrt", true, true),
+    ("Squeeze", true, true),
     ("Sub", true, true),
     ("Tanh", true, true),
+    ("Transpose", true, true),
+    ("Unsqueeze", true, true),
 ];
 
 fn entry(domain: &str, op: &str) -> Option<&'static (&'static str, bool, bool)> {
@@ -663,7 +688,7 @@ mod tests {
     fn the_supported_list_is_sorted() {
         assert!(SUPPORTED_OPS.windows(2).all(|w| w[0] < w[1]));
         assert!(is_supported("", "Gemm") && is_supported("ai.onnx", "Tanh"));
-        assert!(!is_supported("", "Conv") && !is_supported("com.example", "Gemm"));
+        assert!(!is_supported("", "Loop") && !is_supported("com.example", "Gemm"));
     }
 
     #[test]
@@ -679,21 +704,21 @@ mod tests {
     fn every_unsupported_operator_is_listed_with_its_count_and_first_node() {
         let nodes = [
             node("Gemm", "l0"),
-            node("Softmax", "sm_a"),
-            node("Conv", "conv_a"),
-            node("Softmax", "sm_b"),
-            node("Conv", ""),
+            node("Resize", "sm_a"),
+            node("Loop", "conv_a"),
+            node("Resize", "sm_b"),
+            node("Loop", ""),
             node_in("com.example", "Gemm", "custom", &[]),
-            node("Softmax", "sm_c"),
+            node("Resize", "sm_c"),
         ];
         let e = scan_bytes(&model_of(&graph_of(&nodes))).unwrap().require_supported().unwrap_err();
         assert_eq!(e.code, ErrorCode::UnsupportedOp);
         assert_eq!(
             e.to_json(),
-            "{\"code\":\"E_UNSUPPORTED_OP\",\"message\":\"the model uses 3 unsupported ONNX operators: Conv, \
-             Softmax, com.example::Gemm\",\"details\":{\"ops\":[\
-             {\"count\":2,\"first_node\":\"conv_a\",\"first_node_index\":2,\"op\":\"Conv\"},\
-             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"Softmax\"},\
+            "{\"code\":\"E_UNSUPPORTED_OP\",\"message\":\"the model uses 3 unsupported ONNX operators: Loop, \
+             Resize, com.example::Gemm\",\"details\":{\"ops\":[\
+             {\"count\":2,\"first_node\":\"conv_a\",\"first_node_index\":2,\"op\":\"Loop\"},\
+             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"Resize\"},\
              {\"count\":1,\"first_node\":\"custom\",\"first_node_index\":5,\"op\":\"com.example::Gemm\"}]}}"
         );
         // the same nodes in another order give the same operators and counts
@@ -706,18 +731,21 @@ mod tests {
 
     #[test]
     fn coverage_is_given_for_inference_and_for_training() {
-        let m = model_of(&graph_of(&[node("Gemm", "l0"), node("Clip", "c0"), node("Conv", "v0"), node("Gemm", "l1")]));
+        let m = model_of(&graph_of(&[node("Gemm", "l0"), node("Clip", "c0"), node("Loop", "v0"), node("Gemm", "l1")]));
         let c = scan_bytes(&m).unwrap();
         assert_eq!(
             c.to_text_by_task(),
-            "Clip\t1\tinference:yes\ttraining:no\nConv\t1\tinference:no\ttraining:no\nGemm\t2\tinference:yes\ttraining:yes\n\
+            "Clip\t1\tinference:yes\ttraining:no\nGemm\t2\tinference:yes\ttraining:yes\nLoop\t1\tinference:no\ttraining:no\n\
              supported for inference: 2 of 3 kinds; for training: 1 of 3 kinds\n"
         );
-        assert!(is_trainable("", "Gemm") && !is_trainable("", "Clip") && !is_trainable("", "Conv") && !is_trainable("com.example", "Gemm"));
+        assert!(is_trainable("", "Gemm") && !is_trainable("", "Clip") && !is_trainable("", "Loop") && !is_trainable("com.example", "Gemm"));
         // the table is sorted, and the list of supported names is its inference column
         assert!(OPERATORS.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(OPERATORS.iter().filter(|e| e.1).map(|e| e.0).collect::<Vec<_>>(), SUPPORTED_OPS);
         assert!(OPERATORS.iter().all(|e| e.1 || !e.2), "training without inference");
+        // the operators of the graph form are the same table
+        let graph_form: Vec<(&str, bool, bool)> = crate::opgraph::OPERATORS.iter().map(|o| (o.op, o.infer, o.train)).collect();
+        assert_eq!(graph_form, OPERATORS);
     }
 
     #[test]
@@ -817,7 +845,7 @@ mod tests {
         assert_eq!(code(declared(Some(17), input_of(1, None), 1)), dynamic);
 
         // an unsupported operator is reported before the declarations
-        let mut g = field(1, &node("Conv", "c0"));
+        let mut g = field(1, &node("Loop", "c0"));
         g.extend(field(11, &input_of(10, None)));
         assert_eq!(code(field(7, &g)).unwrap_err().0, ErrorCode::UnsupportedOp);
     }

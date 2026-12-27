@@ -54,10 +54,18 @@ fn devices(yaml: &str) -> DeviceMapInput {
 fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
     let settings = PartitionSettings::default();
     let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &HealSettings::default()).unwrap();
-    // the plan itself is the ordinary one, with the fallback plans named
+    // two devices have a fallback plan each but none for a second loss
+    let allow = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
+    // the plan itself is the ordinary one, with where its states are saved and the fallback plans named
     let plain = partition(&heat(), &devices(THREE), &settings).unwrap();
-    assert_eq!(prepared.partitioned.plan.parts, plain.plan.parts);
+    let mut parts = prepared.partitioned.plan.parts.clone();
+    assert!(parts.iter().all(|p| p.checkpoint_on.len() == 1));
+    parts.iter_mut().for_each(|p| p.checkpoint_on.clear());
+    assert_eq!(parts, plain.plan.parts);
     assert_eq!(prepared.partitioned.plan.interfaces, plain.plan.interfaces);
+    // a plan without self-healing has none of its keys
+    let text = plain.plan.to_json();
+    assert!(!text.contains("checkpoint_on") && !text.contains("suspended") && !text.contains("recovery") && text.contains("\"fallbacks\":[]"));
     let named: Vec<(String, String)> = ["a", "b", "c"].iter().map(|d| (d.to_string(), format!("fallback/without-{d}.json"))).collect();
     assert_eq!(prepared.partitioned.plan.fallbacks, named);
     assert!(prepared.single_points.is_empty());
@@ -79,7 +87,7 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
             rest[0],
             rest[1]
         );
-        let fresh = partition(&heat(), &devices(&yaml), &settings).unwrap();
+        let fresh = partition_with_fallbacks(&heat(), &devices(&yaml), &settings, &allow).unwrap().partitioned;
         assert_eq!(plan.parts, fresh.plan.parts, "without {}", f.failed_device);
         assert_eq!(plan.interfaces, fresh.plan.interfaces, "without {}", f.failed_device);
     }
@@ -181,4 +189,34 @@ fn the_fallback_plans_are_written_with_the_plan() {
     }
     assert_eq!(fallback_path("room a/1"), "fallback/without-room%20a%2f1.json");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_plan_file_carries_what_was_prepared() {
+    let settings = PartitionSettings::default();
+    let one = devices("networks:\n  - {id: cable, kind: wired, devices: [x, y]}\ndevices:\n  - {id: x, class: cpu}\n  - {id: y, class: mcu, memory_bytes: 256}\n");
+    // y alone cannot hold the problem, so x has no fallback plan
+    let heal = HealSettings { allow_no_fallback: true, recovery: Some(Recovery::Reconstruct), ..HealSettings::default() };
+    let mut settings_auto = settings.clone();
+    settings_auto.matcher.parts = dyne_split::matching::Parts::Auto;
+    let prepared = partition_with_fallbacks(&heat(), &one, &settings_auto, &heal).unwrap();
+    let plan = &prepared.partitioned.plan;
+    assert_eq!(prepared.single_points.len(), 1);
+    assert_eq!(prepared.single_points[0].device, "x");
+    assert_eq!(plan.single_points.len(), 1);
+    assert_eq!(plan.guarantees.recovery.as_deref(), Some("approximate"));
+    let text = plan.to_json();
+    assert!(text.contains("\"guarantees\":{") && text.contains("\"recovery\":\"approximate\""), "{text}");
+    assert!(text.contains("{\"failed_device\":\"x\",\"plan\":null,\"reason\":"), "{text}");
+    assert!(text.contains("{\"failed_device\":\"y\",\"plan\":\"fallback/without-y.json\"}"), "{text}");
+    let read = dyne_split::plan::PartitionPlan::from_json(&text).unwrap();
+    assert_eq!(&read, plan);
+    assert_eq!(read.to_json(), text);
+    // going back to saves: the devices that hold them are in the parts
+    let rollback = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &rollback).unwrap();
+    let text = prepared.partitioned.plan.to_json();
+    assert!(text.contains("\"checkpoint_on\":[\"b\"]") && text.contains("\"checkpoint_on\":[\"a\"]"), "{text}");
+    assert!(!text.contains("recovery"));
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&text).unwrap(), prepared.partitioned.plan);
 }

@@ -16,8 +16,8 @@
 //!   mean of the squared differences, then `(x - mean) / sqrt(var + epsilon) * scale + bias`.
 //! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.
 //!
-//! No sum is reordered and no product is fused with an addition. `exp`, `tanh` and `erf` are the functions of
-//! [`math`], the same on every device. Every single result is rounded to the model's [`Format`].
+//! No sum is reordered and no product is fused with an addition. `exp`, `tanh`, `erf` and `sigmoid` are Dyne's
+//! own ([`crate::num`]), the same on every device. Every single operation is done in the model's [`Format`].
 //!
 //! **Backward.** The loss is the mean of the squared errors over all elements of all outputs; output element
 //! `o` starts with `2 * (y - target) / count`. The nodes are visited from the last to the first, the output
@@ -47,23 +47,8 @@ use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult};
 use crate::onnx_run::{Dtype, Tensor};
-use crate::opgraph::{Binary, Format, Kind, Op, OpGraph, Unary};
-
-/// The functions every device uses, so that the same input gives the same bits everywhere (pure Rust).
-pub mod math {
-    pub fn exp(x: f64) -> f64 {
-        libm::exp(x)
-    }
-    pub fn tanh(x: f64) -> f64 {
-        libm::tanh(x)
-    }
-    pub fn erf(x: f64) -> f64 {
-        libm::erf(x)
-    }
-    pub fn sigmoid(x: f64) -> f64 {
-        1.0 / (1.0 + libm::exp(-x))
-    }
-}
+use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS};
+use crate::ops::{Operator, Values};
 
 const FREE: u32 = u32::MAX;
 const SQRT_2: f64 = core::f64::consts::SQRT_2;
@@ -88,11 +73,11 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
                 0.0
             }
         }
-        Unary::Tanh => f.r(math::tanh(x)),
-        Unary::Sigmoid => f.r(math::sigmoid(x)),
+        Unary::Tanh => f.tanh(x),
+        Unary::Sigmoid => f.sigmoid(x),
         Unary::Elu(alpha) => {
             if x < 0.0 {
-                f.m(alpha, f.s(f.r(math::exp(x)), 1.0))
+                f.m(alpha, f.s(f.exp(x), 1.0))
             } else {
                 x
             }
@@ -104,13 +89,13 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
                 x
             }
         }
-        Unary::Erf => f.r(math::erf(x)),
-        Unary::Gelu { tanh: false } => f.m(f.m(0.5, x), f.a(1.0, f.r(math::erf(f.d(x, f.r(SQRT_2)))))),
+        Unary::Erf => f.erf(x),
+        Unary::Gelu { tanh: false } => f.m(f.m(0.5, x), f.a(1.0, f.erf(f.d(x, f.r(SQRT_2))))),
         Unary::Gelu { tanh: true } => {
             let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
-            f.m(f.m(0.5, x), f.a(1.0, f.r(math::tanh(u))))
+            f.m(f.m(0.5, x), f.a(1.0, f.tanh(u)))
         }
-        Unary::Sqrt => f.r(libm::sqrt(x)),
+        Unary::Sqrt => f.sqrt(x),
         // as ONNX defines it: min(max(x, lo), hi)
         Unary::Clip(lo, hi) => {
             if x < lo {
@@ -152,15 +137,15 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
                 f.m(g, alpha)
             }
         }
-        Unary::Erf => f.m(g, f.m(f.r(TWO_OVER_SQRT_PI), f.r(math::exp(f.r(-f.m(x, x)))))),
+        Unary::Erf => f.m(g, f.m(f.r(TWO_OVER_SQRT_PI), f.exp(f.r(-f.m(x, x))))),
         Unary::Gelu { tanh: false } => {
-            let cdf = f.m(0.5, f.a(1.0, f.r(math::erf(f.d(x, f.r(SQRT_2))))));
-            let pdf = f.m(f.r(INV_SQRT_2PI), f.r(math::exp(f.m(-0.5, f.m(x, x)))));
+            let cdf = f.m(0.5, f.a(1.0, f.erf(f.d(x, f.r(SQRT_2)))));
+            let pdf = f.m(f.r(INV_SQRT_2PI), f.exp(f.m(-0.5, f.m(x, x))));
             f.m(g, f.a(cdf, f.m(x, pdf)))
         }
         Unary::Gelu { tanh: true } => {
             let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
-            let t = f.r(math::tanh(u));
+            let t = f.tanh(u);
             let du = f.m(f.r(SQRT_2_OVER_PI), f.a(1.0, f.m(f.m(3.0, f.r(GELU_CUBIC)), f.m(x, x))));
             f.m(g, f.a(f.m(0.5, f.a(1.0, t)), f.m(f.m(f.m(0.5, x), f.s(1.0, f.m(t, t))), du)))
         }
@@ -226,12 +211,22 @@ impl Split {
     }
 }
 
+/// The operands of one node given from outside, for [`NodeOperator`]: element `e` of the node's operand number
+/// `k` is `x.get(k, e)`; reads and terms are reported instead of being looked up or added.
+struct Outside<'g> {
+    operands: Vec<usize>,
+    x: &'g dyn Values,
+    visit: Option<&'g mut dyn FnMut(usize, usize)>,
+    emit: Option<&'g mut dyn FnMut(usize, usize, f64)>,
+}
+
 struct State<'g> {
     g: &'g OpGraph,
     f: Format,
     val: Vec<Cow<'g, [f64]>>,
     grad: Vec<Vec<f64>>,
     split: Option<Split>,
+    outside: Option<Outside<'g>>,
     /// two numbers of the row last computed for (node, first element of the row, device)
     row: Option<((usize, usize, u32), (f64, f64))>,
     err: Option<SplitError>,
@@ -240,6 +235,13 @@ struct State<'g> {
 impl<'g> State<'g> {
     #[inline]
     fn rd(&mut self, d: u32, v: usize, e: usize) -> f64 {
+        if let Some(o) = &mut self.outside {
+            let k = o.operands.iter().position(|&x| x == v).expect("an operand");
+            if let Some(visit) = &mut o.visit {
+                visit(k, e);
+            }
+            return o.x.get(k, e);
+        }
         let (rv, re) = self.g.root(v, e);
         if let Some(s) = &mut self.split {
             s.read(d, rv, re);
@@ -249,6 +251,9 @@ impl<'g> State<'g> {
 
     #[inline]
     fn pk(&self, v: usize, e: usize) -> f64 {
+        if let Some(o) = &self.outside {
+            return o.x.get(o.operands.iter().position(|&x| x == v).expect("an operand"), e);
+        }
         let (rv, re) = self.g.root(v, e);
         self.val[rv][re]
     }
@@ -256,6 +261,13 @@ impl<'g> State<'g> {
     /// Gives term `t`, computed on device `d`, to element `e` of value `v`.
     #[inline]
     fn put(&mut self, d: u32, v: usize, e: usize, t: f64) {
+        if let Some(o) = &mut self.outside {
+            let k = o.operands.iter().position(|&x| x == v).expect("an operand");
+            if let Some(emit) = &mut o.emit {
+                emit(k, e, t);
+            }
+            return;
+        }
         let (rv, re) = self.g.root(v, e);
         let Some(slot) = self.grad[rv].get_mut(re) else { return };
         *slot = self.f.a(*slot, t);
@@ -297,7 +309,7 @@ impl<'g> State<'g> {
             let dv = f.s(self.rd(d, x, b + o as usize), mean);
             squares = f.a(squares, f.m(dv, dv));
         }
-        let sd = f.r(libm::sqrt(f.a(f.d(squares, n), eps)));
+        let sd = f.sqrt(f.a(f.d(squares, n), eps));
         self.row = Some(((k, b, d), (mean, sd)));
         (mean, sd)
     }
@@ -320,7 +332,7 @@ impl<'g> State<'g> {
         let mut sum = 0.0;
         for &o in offs {
             let v = self.rd(d, x, b + o as usize);
-            sum = f.a(sum, f.r(math::exp(f.s(v, largest))));
+            sum = f.a(sum, f.exp(f.s(v, largest)));
         }
         self.row = Some(((k, b, d), (largest, sum)));
         (largest, sum)
@@ -422,7 +434,7 @@ impl<'g> State<'g> {
             }
             Op::Softmax { x, base, offs } => {
                 let (largest, sum) = self.soft_row(k, d, *x, base[i] as usize, offs);
-                f.d(f.r(math::exp(f.s(self.rd(d, *x, i), largest))), sum)
+                f.d(f.exp(f.s(self.rd(d, *x, i), largest)), sum)
             }
             Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
                 let (mean, sd) = self.norm_row(k, d, *x, base[i] as usize, offs, *eps);
@@ -454,18 +466,18 @@ impl<'g> State<'g> {
             Op::BatchNorm { x, scale, bias, mean, var, eps } => {
                 let xd = &g.values[*x].dims;
                 let c = i / xd[2..].iter().product::<usize>() % xd[1];
-                let sd = f.r(libm::sqrt(f.a(self.rd(d, *var, c), *eps)));
+                let sd = f.sqrt(f.a(self.rd(d, *var, c), *eps));
                 let y = f.m(f.d(f.s(self.rd(d, *x, i), self.rd(d, *mean, c)), sd), self.rd(d, *scale, c));
                 f.a(y, self.rd(d, *bias, c))
             }
         }
     }
 
-    /// Output element `i` of node `k`, on device `d`, gives its terms to what it read; `gi` is its gradient.
-    fn backward(&mut self, k: usize, i: usize, d: u32, gi: f64) {
+    /// Output element `i` of node `k`, on device `d`, gives its terms to what it read; `y` is its value and `gi`
+    /// its gradient.
+    fn backward(&mut self, k: usize, i: usize, d: u32, y: f64, gi: f64) {
         let g = self.g;
         let f = self.f;
-        let out = g.nodes[k].out;
         match &g.nodes[k].op {
             Op::Conv { x, w, b, group, win } => {
                 let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
@@ -530,13 +542,15 @@ impl<'g> State<'g> {
                 }
             }
             Op::Softmax { x, base, offs } => {
-                // the slope of result i by input j is y[i] * ((i == j) - y[j])
+                // the slope of result i by input j is y[i] * ((i == j) - y[j]); the device computes y[j] again
+                // from the row it read, which gives the bits of the forward computation
                 let b = base[i] as usize;
-                let yi = self.val[out][i];
+                let (largest, sum) = self.soft_row(k, d, *x, b, offs);
                 for &o in offs {
                     let j = b + o as usize;
+                    let yj = f.d(f.exp(f.s(self.pk(*x, j), largest)), sum);
                     let same = if j == i { 1.0 } else { 0.0 };
-                    let t = f.m(gi, f.m(yi, f.s(same, self.val[out][j])));
+                    let t = f.m(gi, f.m(y, f.s(same, yj)));
                     self.put(d, *x, j, t);
                 }
             }
@@ -574,12 +588,12 @@ impl<'g> State<'g> {
                 }
             }
             Op::Unary { x, f: kind } => {
-                let t = unary_term(f, *kind, self.pk(*x, i), self.val[out][i], gi);
+                let t = unary_term(f, *kind, self.pk(*x, i), y, gi);
                 self.put(d, *x, i, t);
             }
             Op::Binary { a, b, f: kind, ia, ib } => {
                 let (ae, be) = (ia[i] as usize, ib[i] as usize);
-                let (av, bv, y) = (self.pk(*a, ae), self.pk(*b, be), self.val[out][i]);
+                let (av, bv) = (self.pk(*a, ae), self.pk(*b, be));
                 let (ta, tb) = match kind {
                     Binary::Add => (gi, gi),
                     Binary::Sub => (gi, f.r(-gi)),
@@ -593,7 +607,7 @@ impl<'g> State<'g> {
             Op::BatchNorm { x, scale, bias, mean, var, eps } => {
                 let xd = &g.values[*x].dims;
                 let c = i / xd[2..].iter().product::<usize>() % xd[1];
-                let sd = f.r(libm::sqrt(f.a(self.pk(*var, c), *eps)));
+                let sd = f.sqrt(f.a(self.pk(*var, c), *eps));
                 let normal = f.d(f.s(self.pk(*x, i), self.pk(*mean, c)), sd);
                 let sv = self.pk(*scale, c);
                 self.put(d, *scale, c, f.m(gi, normal));
@@ -720,7 +734,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usiz
             Some(Split { nd, words, bytes, owner, held, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd] })
         }
     };
-    Ok(State { g, f, val, grad, split, row: None, err: None })
+    Ok(State { g, f, val, grad, split, outside: None, row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -737,7 +751,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, row: None, err: None };
+    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, outside: None, row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -843,6 +857,12 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     if count == 0 {
         return Err(bad("outputs", "the model has no output element"));
     }
+    // as in `crate::train`: a model with a Clip can be run and cannot be trained
+    let clips: Vec<&crate::opgraph::OpNode> = g.nodes.iter().filter(|n| matches!(n.op, Op::Unary { f: Unary::Clip(..), .. })).collect();
+    if let Some(first) = clips.first() {
+        let index = g.nodes.iter().position(|n| core::ptr::eq(n, *first)).unwrap_or(0) as u64;
+        return Err(SplitError::unsupported_op([crate::error::UnsupportedOp { op: "Clip".into(), count: clips.len() as u64, first_node: first.name.clone(), first_node_index: index }]));
+    }
     st.run_forward()?;
     let mut loss = 0.0;
     for (&v, t) in g.outputs.iter().zip(targets) {
@@ -857,12 +877,12 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     for (k, node) in g.nodes.iter().enumerate().rev() {
         let out = node.out;
         for i in 0..g.values[out].len() {
-            let gi = st.grad[out][i];
+            let (y, gi) = (st.val[out][i], st.grad[out][i]);
             let d = match &st.split {
                 None => 0,
                 Some(s) => s.owner[out][i],
             };
-            st.backward(k, i, d, gi);
+            st.backward(k, i, d, y, gi);
         }
     }
     let dtype = if f == Format::F32 { Dtype::F32 } else { Dtype::F64 };
@@ -930,4 +950,155 @@ pub fn sgd_step_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor],
     }
     let memory_bytes = memory(g, &s);
     Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes })
+}
+
+struct Zeros;
+
+impl Values for Zeros {
+    fn get(&self, _input: usize, _element: usize) -> f64 {
+        0.0
+    }
+}
+
+/// One node of a graph as an [`Operator`] ([`crate::ops`]): its inputs are the node's operands
+/// ([`Op::operands`], in that order, each in its own shape), its output the node's value. The forward and the
+/// backward computation are the ones the runs of this module use.
+pub struct NodeOperator<'g> {
+    pub graph: &'g OpGraph,
+    /// The node's index in [`OpGraph::nodes`].
+    pub node: usize,
+}
+
+impl NodeOperator<'_> {
+    /// Calls `visit(input, element)` for everything output element `out` reads, in the order it reads, an
+    /// element as often as it is read (for a `Conv` and a `MatMul`: the two factors of each product in turn).
+    pub fn reads_in_order(&self, out: usize, visit: &mut dyn FnMut(usize, usize)) {
+        let lookup = matches!(self.graph.nodes[self.node].op, Op::Lookup { .. });
+        let mut all = |k: usize, e: usize| {
+            if !(lookup && k == 0) {
+                visit(k, e);
+            }
+        };
+        let mut st = self.state(self.graph.format, &Zeros, Some(&mut all), None);
+        st.forward(self.node, out, 0);
+    }
+
+    fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
+        let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
+        State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), row: None, err: None }
+    }
+}
+
+impl Operator for NodeOperator<'_> {
+    fn op_type(&self) -> &'static str {
+        let name = &self.graph.nodes[self.node].onnx_op;
+        OPERATORS.iter().find(|o| o.op == name).map_or("", |o| o.op)
+    }
+
+    fn output_shape(&self, shapes: &[&[usize]]) -> SplitResult<Vec<usize>> {
+        let node = &self.graph.nodes[self.node];
+        let operands = node.op.operands();
+        if shapes.len() != operands.len() || operands.iter().zip(shapes).any(|(&v, s)| self.graph.values[v].dims != *s) {
+            return Err(bad(&format!("node {}", node.name), format!("shapes {shapes:?} are not the shapes of its operands")));
+        }
+        Ok(self.graph.values[node.out].dims.clone())
+    }
+
+    /// For a `Gather` by indices given at run time, only the index is named: which element of the table is read
+    /// depends on its value.
+    fn reads(&self, _shapes: &[&[usize]], out: usize, visit: &mut dyn FnMut(usize, usize)) {
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        let lookup = matches!(self.graph.nodes[self.node].op, Op::Lookup { .. });
+        let mut once = |k: usize, e: usize| {
+            if !seen.contains(&(k, e)) && !(lookup && k == 0) {
+                seen.push((k, e));
+                visit(k, e);
+            }
+        };
+        let mut st = self.state(self.graph.format, &Zeros, Some(&mut once), None);
+        st.forward(self.node, out, 0);
+    }
+
+    fn forward(&self, n: Format, _shapes: &[&[usize]], out: usize, x: &dyn Values) -> f64 {
+        self.state(n, x, None, None).forward(self.node, out, 0)
+    }
+
+    fn backward(&self, n: Format, _shapes: &[&[usize]], out: usize, y: f64, g: f64, x: &dyn Values, emit: &mut dyn FnMut(usize, usize, f64)) {
+        self.state(n, x, None, Some(emit)).backward(self.node, out, 0, y, g);
+    }
+
+    fn cost(&self, _shapes: &[&[usize]], out: usize) -> (u64, u64) {
+        cost(self.graph, self.node, out)
+    }
+}
+
+/// The elements output element `i` of node `k` reads, each once, in the order it reads them, as
+/// (value, element) of values that are not views ([`OpGraph::root`]).
+pub fn reads(g: &OpGraph, k: usize, i: usize) -> Vec<(usize, usize)> {
+    let operands = g.nodes[k].op.operands();
+    let mut out = Vec::new();
+    NodeOperator { graph: g, node: k }.reads(&[], i, &mut |input, e| {
+        let r = g.root(operands[input], e);
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    });
+    out
+}
+
+/// The work of output element `i` of node `k`: `(forward, backward)`, counting one multiply-add 2, one other
+/// operation on an element 1 and one function (`exp`, `tanh`, `erf`, `sigmoid`, a power) 20.
+pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
+    match &g.nodes[k].op {
+        Op::Conv { w, b, win, .. } => {
+            let mut taps = 0u64;
+            win.taps(i % win.out_len(), |_, _| taps += 1);
+            let terms = taps * g.values[*w].dims[1] as u64;
+            let bias = u64::from(b.is_some());
+            (2 * terms + bias, 4 * terms + bias)
+        }
+        Op::MatMul { inner, c, alpha, beta, .. } => {
+            let extra = u64::from(*alpha != 1.0) + c.as_ref().map_or(0, |_| 1 + u64::from(*beta != 1.0));
+            (2 * *inner as u64 + extra, 4 * *inner as u64 + extra)
+        }
+        Op::Pool { max, win, .. } => {
+            let mut taps = 0u64;
+            win.taps(i % win.out_len(), |_, _| taps += 1);
+            if *max {
+                (taps, taps + 1)
+            } else {
+                (taps + 1, taps + 1)
+            }
+        }
+        Op::Reduce { offs, mean, .. } => (offs.len() as u64 + u64::from(*mean), offs.len() as u64 + u64::from(*mean)),
+        // per element: the largest of the row, exp(x - largest) of every element added, its own exp and a division
+        Op::Softmax { offs, .. } => {
+            let n = offs.len() as u64;
+            (n + 22 * n + 22, n * (22 + 4))
+        }
+        Op::LayerNorm { offs, bias, .. } => {
+            let n = offs.len() as u64;
+            (n + 1 + 3 * n + 3 + 3 + u64::from(bias.is_some()), 4 * n + 6 + 7 * n)
+        }
+        Op::ScatterAdd { start, .. } => {
+            let n = u64::from(start[i + 1] - start[i]);
+            (n, n + 1)
+        }
+        Op::Lookup { .. } => (0, 1),
+        Op::Unary { f, .. } => match f {
+            Unary::Relu | Unary::Clip(..) | Unary::LeakyRelu(_) | Unary::Sqrt => (1, 2),
+            Unary::Tanh | Unary::Sigmoid => (20, 4),
+            Unary::Elu(_) => (22, 3),
+            Unary::Erf => (20, 25),
+            Unary::Gelu { tanh: false } => (24, 50),
+            Unary::Gelu { tanh: true } => (28, 36),
+        },
+        Op::Binary { f, .. } => match f {
+            Binary::Add | Binary::Sub => (1, 2),
+            Binary::Mul => (1, 4),
+            Binary::Div => (1, 5),
+            Binary::Pow => (20, 46),
+        },
+        Op::BatchNorm { .. } => (6, 9),
+    }
 }
