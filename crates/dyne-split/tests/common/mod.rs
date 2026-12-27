@@ -56,6 +56,24 @@ pub fn int_tensor(name: &str, dims: &[usize], values: &[i64]) -> Vec<u8> {
     t
 }
 
+/// A tensor of 32-bit floating point whose values are in a separate file: `length` bytes at `offset` of
+/// `location`, a path relative to the model's directory.
+pub fn external_tensor(name: &str, dims: &[usize], location: &str, offset: u64, length: u64) -> Vec<u8> {
+    let mut t = Vec::new();
+    for &d in dims {
+        t.extend(int_field(1, d as u64));
+    }
+    t.extend(int_field(2, 1));
+    t.extend(bytes_field(8, name.as_bytes()));
+    for (key, value) in [("location", location.to_string()), ("offset", offset.to_string()), ("length", length.to_string())] {
+        let mut entry = bytes_field(1, key.as_bytes());
+        entry.extend(bytes_field(2, value.as_bytes()));
+        t.extend(bytes_field(13, &entry));
+    }
+    t.extend(int_field(14, 1));
+    t
+}
+
 pub fn int_attr(name: &str, v: i64) -> Vec<u8> {
     let mut a = bytes_field(1, name.as_bytes());
     a.extend(int_field(3, v as u64));

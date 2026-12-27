@@ -180,7 +180,16 @@ impl Tensor {
     /// Reads a tensor in ONNX's serialised form (a `TensorProto`, as in the `input_0.pb` and `output_0.pb` files of
     /// the ONNX project's test data).
     pub fn from_bytes(bytes: &[u8]) -> SplitResult<Tensor> {
+        Tensor::from_bytes_in(bytes, None)
+    }
+
+    /// [`Tensor::from_bytes`] for a tensor of a model file in directory `dir`: values the model keeps in a
+    /// separate file (ONNX's external data: `location`, `offset`, `length`) are read from that file, which must
+    /// be named by a relative path that stays inside `dir`.
+    pub fn from_bytes_in(bytes: &[u8], dir: Option<&std::path::Path>) -> SplitResult<Tensor> {
         let mut p = Pb::new(bytes);
+        let (mut location, mut offset, mut length) = (None, 0u64, None);
+        let loaded: Vec<u8>;
         let (mut dims, mut data_type, mut name) = (Vec::new(), 0u64, String::new());
         let (mut f32s, mut f64s, mut i64s) = (Vec::new(), Vec::new(), Vec::new());
         let mut raw: Option<&[u8]> = None;
@@ -194,6 +203,25 @@ impl Tensor {
                 (8, Val::Bytes(b)) => name = text(b),
                 (9, Val::Bytes(b)) => raw = Some(b),
                 (10, v) => floats64(v, &mut f64s)?,
+                (13, Val::Bytes(entry)) => {
+                    external = true;
+                    // a key and a value, both texts
+                    let (mut key, mut value) = (String::new(), String::new());
+                    let mut q = Pb::new(entry);
+                    while let Some((field, val)) = q.next()? {
+                        match (field, val) {
+                            (1, Val::Bytes(b)) => key = text(b),
+                            (2, Val::Bytes(b)) => value = text(b),
+                            _ => {}
+                        }
+                    }
+                    match key.as_str() {
+                        "location" => location = Some(value),
+                        "offset" => offset = value.parse().map_err(|_| bad("tensor", format!("external data offset {value}")))?,
+                        "length" => length = Some(value.parse::<u64>().map_err(|_| bad("tensor", format!("external data length {value}")))?),
+                        _ => {}
+                    }
+                }
                 (13, _) => external = true,
                 (14, Val::Varint(v)) => external |= v == 1,
                 _ => {}
@@ -201,7 +229,26 @@ impl Tensor {
         }
         let at = if name.is_empty() { "tensor".to_string() } else { format!("tensor {name}") };
         if external {
-            return Err(bad(&at, "its values are in a separate file, which is not read here"));
+            let (Some(dir), Some(location)) = (dir, location) else {
+                return Err(bad(&at, "its values are in a separate file, which is not read here"));
+            };
+            use std::io::{Read, Seek, SeekFrom};
+            let relative = std::path::Path::new(&location);
+            if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                return Err(bad(&at, format!("its values are in {location}: only a file below the model's directory is read")));
+            }
+            let path = dir.join(relative);
+            let mut file = std::fs::File::open(&path).map_err(|e| SplitError::io(&path, &e))?;
+            let size = file.metadata().map_err(|e| SplitError::io(&path, &e))?.len();
+            let length = length.unwrap_or(size.saturating_sub(offset));
+            if offset.checked_add(length).map_or(true, |end| end > size) {
+                return Err(bad(&at, format!("{length} bytes at offset {offset} of {location}, which has {size} bytes")));
+            }
+            file.seek(SeekFrom::Start(offset)).map_err(|e| SplitError::io(&path, &e))?;
+            let mut buffer = vec![0u8; length as usize];
+            file.read_exact(&mut buffer).map_err(|e| SplitError::io(&path, &e))?;
+            loaded = buffer;
+            raw = Some(&loaded);
         }
         let (dtype, width, label) = match data_type {
             1 => (Dtype::F32, 4, "FLOAT"),
@@ -415,6 +462,11 @@ impl Model {
     /// Reads a model without asking whether its operators can be run here ([`crate::opgraph`] reads more
     /// operators than [`Model::run`] evaluates, and checks them itself).
     pub(crate) fn parse(bytes: &[u8]) -> SplitResult<Model> {
+        Model::parse_in(bytes, None)
+    }
+
+    /// [`Model::parse`] of a file in directory `dir`, where the weights kept in separate files are looked for.
+    pub(crate) fn parse_in(bytes: &[u8], dir: Option<&std::path::Path>) -> SplitResult<Model> {
         let mut p = Pb::new(bytes);
         let mut graph: Option<&[u8]> = None;
         let mut opset = 1i64;
@@ -447,7 +499,7 @@ impl Model {
             match (field, val) {
                 (1, Val::Bytes(b)) => nodes.push(node(b)?),
                 (5, Val::Bytes(b)) => {
-                    let t = Tensor::from_bytes(b)?;
+                    let t = Tensor::from_bytes_in(b, dir)?;
                     constants.insert(t.name.clone(), t);
                 }
                 (11, Val::Bytes(b)) => inputs.push(value_name(b)?),
@@ -462,7 +514,9 @@ impl Model {
     /// [`Model::from_bytes`] of a file.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> SplitResult<Model> {
         let path = path.as_ref();
-        Model::from_bytes(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?)
+        let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+        onnx_ops::scan_bytes(&bytes)?.require_model_supported()?;
+        Model::parse_in(&bytes, path.parent())
     }
 
     /// Evaluates the model. `inputs[k]` is the value of the model's input `self.inputs[k]`; the result holds the

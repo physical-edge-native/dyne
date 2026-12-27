@@ -397,6 +397,10 @@ impl OpGraph {
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
     /// on them (`Gather` and `ScatterND` of computed values, shapes, axes) stop with `E_DYNAMIC_SHAPE`.
     pub fn from_onnx(bytes: &[u8], input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+        OpGraph::from_onnx_in(bytes, None, input_shapes)
+    }
+
+    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let coverage = onnx_ops::scan_bytes(bytes)?;
         let unsupported: Vec<UnsupportedOp> = coverage
             .ops
@@ -411,7 +415,7 @@ impl OpGraph {
         if !(onnx_ops::OPSET_MIN..=onnx_ops::OPSET_MAX).contains(&version) {
             return Err(SplitError::unsupported_opset(version, onnx_ops::OPSET_MIN, onnx_ops::OPSET_MAX));
         }
-        let model = Model::parse(bytes)?;
+        let model = Model::parse_in(bytes, dir)?;
         // one format for all floating-point numbers of the model
         let mut formats: Vec<Format> = Vec::new();
         let mut note = |f: Format| {
@@ -518,10 +522,11 @@ impl OpGraph {
         Ok(b.g)
     }
 
-    /// [`OpGraph::from_onnx`] of a file.
+    /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
+    /// from the model's directory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let path = path.as_ref();
-        OpGraph::from_onnx(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, input_shapes)
+        OpGraph::from_onnx_in(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, path.parent(), input_shapes)
     }
 
     /// Whether any element of `v` is given at run time or computed (not stored in the model).
