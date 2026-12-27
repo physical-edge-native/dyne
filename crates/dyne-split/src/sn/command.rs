@@ -1,0 +1,317 @@
+//! `dyne partition <input> --ai-mode structure-native`: the conversion as a command (issue #561).
+//!
+//! ```text
+//! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
+//!      [--places NXxNYxNZ] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
+//!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
+//!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
+//!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
+//!      [--target kind=wave,c=C,dt=T,spacing=S] [--recurrent] [--allow-unverified]
+//! ```
+//!
+//! **Inputs.** A network (`.dynm`) with as many outputs as inputs: its places are the grid `--places` names
+//! (x fastest), which is required. A `heat` problem (`.toml`): the original model is one explicit step of the
+//! solver, read off by running the single-device solver on unit inputs; the places, their positions and their
+//! couplings are the problem's coupling graph.
+//!
+//! **The output directory** holds `plan.json` ([`Converted::plan_json`]), a description and a weights file per
+//! part, `global.json` (unless the global model was forbidden), `neighbors.json`, `resource.yaml`, `device.yaml`,
+//! `graph.dcg` (the places' coupling graph the split was made from) and a copy of the input.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::path::Path;
+use std::prelude::v1::*;
+use std::{format, vec};
+
+use crate::commands::Input;
+use crate::device_map::DeviceMapInput;
+use crate::error::{SplitError, SplitResult, StagedDir};
+use crate::num::Format;
+use crate::rational::Rational;
+use crate::sn::{convert, Converted, Data, Distribution, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
+
+/// The options of the conversion that take a value, and its flag.
+pub const OPTIONS: [&str; 14] =
+    ["--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const FLAGS: [&str; 1] = ["--recurrent"];
+
+/// The options as text for the usage line.
+pub const USAGE: &str = "[--places NXxNYxNZ] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+
+fn bad(option: &str, reason: impl Into<String>) -> SplitError {
+    SplitError::bad_input(option, reason)
+}
+
+fn whole<T: core::str::FromStr>(option: &str, value: &str) -> SplitResult<T> {
+    value.parse::<T>().map_err(|_| bad(option, format!("a whole number, not {value:?}")))
+}
+
+/// `key=value` pairs separated by commas.
+fn pairs<'a>(option: &str, value: &'a str, keys: &[&str]) -> SplitResult<Vec<(&'a str, &'a str)>> {
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (k, v) = item.split_once('=').ok_or_else(|| bad(option, format!("KEY=VALUE pairs separated by commas, not {item:?}")))?;
+        let (k, v) = (k.trim(), v.trim());
+        if !keys.contains(&k) {
+            return Err(bad(option, format!("{k:?} is not one of {}", keys.join(", "))));
+        }
+        if out.iter().any(|(seen, _)| *seen == k) {
+            return Err(bad(option, format!("{k} is given twice")));
+        }
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+/// `--places 8x8` or `--places 8x8x2`: the grid of the places.
+pub fn grid_shape(value: &str) -> SplitResult<[usize; 3]> {
+    let dims: Vec<&str> = value.split('x').collect();
+    if dims.is_empty() || dims.len() > 3 {
+        return Err(bad("--places", format!("one to three whole numbers joined by x, not {value:?}")));
+    }
+    let mut shape = [1usize; 3];
+    for (k, d) in dims.iter().enumerate() {
+        shape[k] = d.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| bad("--places", format!("one to three whole numbers above 0 joined by x, not {value:?}")))?;
+    }
+    Ok(shape)
+}
+
+/// `--data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]`.
+pub fn data_gen(value: &str) -> SplitResult<Data> {
+    let (mut seed, mut count, mut held_out, mut distribution) = (0u64, None, None, Distribution::Normal);
+    for (k, v) in pairs("--data-gen", value, &["seed", "count", "held_out", "distribution"])? {
+        match k {
+            "seed" => seed = whole("--data-gen seed", v)?,
+            "count" => count = Some(whole::<usize>("--data-gen count", v)?),
+            "held_out" => held_out = Some(whole::<usize>("--data-gen held_out", v)?),
+            _ => distribution = Distribution::from_name(v).ok_or_else(|| bad("--data-gen distribution", format!("normal or uniform, not {v:?}")))?,
+        }
+    }
+    let count = count.ok_or_else(|| bad("--data-gen", "count is required"))?;
+    Ok(Data::Generated { seed, count, held_out: held_out.unwrap_or((count / 8).max(1)), distribution })
+}
+
+/// `--target kind=wave,c=2,dt=1,spacing=1`.
+pub fn target(value: &str) -> SplitResult<Target> {
+    let (mut kind, mut c, mut dt, mut spacing) = (None, None, None, None);
+    for (k, v) in pairs("--target", value, &["kind", "c", "dt", "spacing"])? {
+        let number = || Rational::parse(v).ok_or_else(|| bad("--target", format!("{k} is a number, not {v:?}")));
+        match k {
+            "kind" => kind = Some(v.to_string()),
+            "c" => c = Some(number()?),
+            "dt" => dt = Some(number()?),
+            _ => spacing = Some(number()?),
+        }
+    }
+    match (kind, c, dt, spacing) {
+        (Some(kind), Some(c), Some(dt), Some(spacing)) => Ok(Target { kind, c, dt, spacing }),
+        _ => Err(bad("--target", "kind, c, dt and spacing are all required")),
+    }
+}
+
+/// What the command line gives besides the input and the device map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arguments {
+    pub settings: Settings,
+    /// `--places`.
+    pub places: Option<[usize; 3]>,
+    /// The path of `--data`, read by [`partition`] once the number of places is known.
+    pub data_file: Option<String>,
+}
+
+/// Reads the conversion's options: `option(name)` gives the value of an option that was given, `flag(name)`
+/// whether a flag was. `E_BAD_INPUT` names the option that is wrong.
+pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) -> bool) -> SplitResult<Arguments> {
+    let mut s = Settings::default();
+    if let Some(v) = option("--neighbors") {
+        s.neighbors = Neighbors::parse(&v)?;
+    }
+    if let Some(v) = option("--halo") {
+        s.halo = whole("--halo", &v)?;
+    }
+    if let Some(v) = option("--rounds") {
+        s.rounds = whole("--rounds", &v)?;
+    }
+    if let Some(v) = option("--metric-threshold") {
+        s.metric_threshold = Rational::parse(&v).ok_or_else(|| bad("--metric-threshold", format!("a number, not {v:?}")))?;
+    }
+    if let Some(v) = option("--max-steps") {
+        s.max_steps = whole("--max-steps", &v)?;
+    }
+    if let Some(v) = option("--summary-dim") {
+        s.summary_dim = whole("--summary-dim", &v)?;
+    }
+    if let Some(v) = option("--seed") {
+        s.seed = whole("--seed", &v)?;
+    }
+    if let Some(v) = option("--global") {
+        s.global = match v.as_str() {
+            "require" => GlobalSetting::Required,
+            "forbid" => GlobalSetting::Forbid,
+            _ => return Err(bad("--global", format!("require or forbid, not {v:?}"))),
+        };
+    }
+    if let Some(v) = option("--direct-conversion") {
+        s.direct_conversion = match v.as_str() {
+            "allow" => true,
+            "forbid" => false,
+            _ => return Err(bad("--direct-conversion", format!("allow or forbid, not {v:?}"))),
+        };
+    }
+    if let Some(v) = option("--share-weights") {
+        s.share_weights = Some(match v.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(bad("--share-weights", format!("true or false, not {v:?}"))),
+        });
+    }
+    if let Some(v) = option("--target") {
+        s.target = Some(target(&v)?);
+    }
+    let data_file = option("--data");
+    if let Some(v) = option("--data-gen") {
+        if data_file.is_some() {
+            return Err(bad("--data-gen", "--data and --data-gen: give one of the two"));
+        }
+        s.data = data_gen(&v)?;
+    }
+    s.recurrent = flag("--recurrent");
+    s.allow_unverified = flag("--allow-unverified");
+    let places = option("--places").map(|v| grid_shape(&v)).transpose()?;
+    Ok(Arguments { settings: s, places, data_file })
+}
+
+/// One explicit step of the built-in heat solver as a linear model: the single-device solver run for one step on
+/// zero (the constant term: what the fixed boundary adds) and on each unit input.
+pub fn heat_step(instance: &crate::template::ProblemInstance) -> SplitResult<LinearModel> {
+    let n: usize = instance.grid.iter().map(|&g| g as usize).product();
+    let step = |x: &[f64]| -> SplitResult<Vec<f64>> {
+        let mut states = crate::builtin_run::run_builtin_single("heat", instance, x, 1)?;
+        states.pop().ok_or_else(|| SplitError::bad_input("problem", "the solver gave no state"))
+    };
+    let constant = step(&vec![0.0; n])?;
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut x = vec![0.0; n];
+    for j in 0..n {
+        x[j] = 1.0;
+        let y = step(&x)?;
+        x[j] = 0.0;
+        for i in 0..n {
+            let a = y[i] - constant[i];
+            if a != 0.0 {
+                rows[i].push((j, a));
+            }
+        }
+    }
+    Ok(LinearModel { format: Format::F64, rows, constant })
+}
+
+/// The original model and the places of an input (see the module's description). `E_MODE_UNSUPPORTED` for an
+/// input that has neither.
+pub fn original(input: &Input, grid: Option<[usize; 3]>) -> SplitResult<(Original, Places, &'static str)> {
+    match input {
+        Input::Network { bytes } => {
+            let net = crate::dense::Network::from_mlp(&*crate::commands::load_network(bytes, "model")?)?;
+            let shape = grid.ok_or_else(|| bad("--places", "a network's places are not in its file: give the grid of the places, for example --places 8x8"))?;
+            Ok((Original::Network(net), Places::grid(shape, 1.0)?, "neural"))
+        }
+        Input::Problem { file, .. } if file.kind == "heat" => {
+            if grid.is_some() {
+                return Err(bad("--places", "a problem's places are its grid; --places is for a network"));
+            }
+            let graph = file.graph().map_err(SplitError::from)?.graph;
+            Ok((Original::Linear(heat_step(&file.instance)?), Places::from_coupling_graph(&graph)?, "classical"))
+        }
+        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the heat solver or a network; the equation {:?} is not converted", file.kind))),
+        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm) or a heat problem (.toml)")),
+    }
+}
+
+/// `dyne partition --ai-mode structure-native`, without writing anything. `base` is the directory `--data` is
+/// relative to.
+pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
+    let (model, places, solver) = original(input, arguments.places)?;
+    let mut settings = arguments.settings.clone();
+    settings.matcher = matcher.clone();
+    settings.solver = solver.to_string();
+    if let Some(path) = &arguments.data_file {
+        let text = std::fs::read_to_string(path).map_err(|e| SplitError::io(Path::new(path), &e))?;
+        settings.data = Data::from_text(&text, places.len())?;
+    }
+    convert(&model, &places, devices, &settings)
+}
+
+/// Writes the output directory (see the module's description), all of it or nothing.
+pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, converted: &Converted) -> SplitResult<()> {
+    let staged = StagedDir::begin(dir)?;
+    staged.write("plan.json", converted.plan_json().as_bytes())?;
+    for (name, text) in &converted.artifacts {
+        staged.write(name, text.as_bytes())?;
+    }
+    staged.write("resource.yaml", converted.resource_yaml.as_bytes())?;
+    staged.write("device.yaml", devices.yaml.as_bytes())?;
+    staged.write("graph.dcg", crate::dcg::to_text(&converted.coupling).as_bytes())?;
+    match input {
+        Input::Problem { text, .. } => staged.write("problem.toml", text.as_bytes())?,
+        Input::Network { bytes } => staged.write("model.dynm", bytes)?,
+        _ => {}
+    }
+    staged.commit()
+}
+
+/// What `dyne partition` prints for a conversion.
+pub fn summary(dir: &Path, c: &Converted) -> String {
+    let mut text = format!(
+        "{}: kind {}, {} small models, {} neighbour pairs, global model: {}\n",
+        dir.display(),
+        c.kind.name(),
+        c.plan.parts.len(),
+        c.plan.interfaces.len(),
+        c.plan.global.as_ref().map_or("none".to_string(), |g| format!("on {}", g.device))
+    );
+    text += &format!(
+        "{}: {} = {:?} on the data set aside (threshold {}), {} training steps\n",
+        if c.direct { "weights cut out of the Jacobian" } else { "weights trained" },
+        c.equivalence.metric,
+        c.equivalence.value,
+        c.equivalence.threshold.text(),
+        c.equivalence.steps
+    );
+    for p in &c.plan.parts {
+        let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
+        text += &format!("part {} on {}: {units} places\n", p.id, p.device);
+    }
+    text
+}
+
+/// The one call from the command line's `partition`: `None` when the conversion was not asked for (and then an
+/// option of the conversion is refused with `E_BAD_INPUT`); otherwise the conversion is made, its output
+/// directory written, its warnings printed on the standard error output, and the text to print returned.
+/// `options` are the options with their values and `flags` the flags that were given.
+pub fn from_command_line(
+    options: &[(&str, &str)],
+    flags: &[&str],
+    input: &Input,
+    devices: &DeviceMapInput,
+    settings: &crate::commands::PartitionSettings,
+    out: &Path,
+) -> SplitResult<Option<String>> {
+    if settings.ai_mode != "structure-native" {
+        return match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| OPTIONS.contains(k) || FLAGS.contains(k)) {
+            Some(k) => Err(bad(k, "an option of --ai-mode structure-native")),
+            None => Ok(None),
+        };
+    }
+    if settings.mode != "exact" || settings.task != "infer" {
+        return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
+    }
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    let arguments = arguments(&option, &|name| flags.contains(&name))?;
+    let converted = partition(input, devices, &arguments, &settings.matcher)?;
+    write_output(out, input, devices, &converted)?;
+    for w in crate::commands::plan_warnings(&converted.plan).iter().chain(&converted.warnings) {
+        std::eprintln!("{}", w.to_json());
+    }
+    Ok(Some(summary(out, &converted)))
+}

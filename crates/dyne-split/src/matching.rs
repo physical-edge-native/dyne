@@ -74,6 +74,20 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 }
 
 /// A rational as 64.64 fixed point, rounded down, saturating.
+/// `r` in units of 2^-96, rounded down (saturating): for joules per bit and watts.
+fn scaled96(r: Ratio) -> u128 {
+    let whole = r.num() / r.den();
+    if whole >= 1 << 31 {
+        return u128::MAX;
+    }
+    let (mut rest, mut den) = (r.num() % r.den(), r.den());
+    while rest > (u128::MAX >> 96) {
+        rest >>= 1;
+        den >>= 1;
+    }
+    (whole << 96) | ((rest << 96) / den.max(1))
+}
+
 fn fixed(r: Ratio) -> u128 {
     let whole = r.num() / r.den();
     if whole > u64::MAX as u128 {
@@ -168,6 +182,11 @@ pub struct SupplyDevice {
     pub cloud: bool,
     /// The kinds of sensors it can read.
     pub sensors: Vec<String>,
+    /// Its kind and its number format, for the plan's `parts[].target`.
+    pub class: crate::device_map::DeviceClass,
+    pub numeric: crate::device_map::Numeric,
+    /// The zone it is in (a room's name), if stated.
+    pub zone: Option<String>,
     /// Its position in metres, if known.
     pub pos: Option<[f64; 3]>,
     /// `false`: observed as not answering; it gets no part.
@@ -207,7 +226,7 @@ impl Supply {
     /// The device map `--nodes N` stands for: `n` identical devices on one wired network.
     pub fn uniform(n: usize, flops: u64, memory_bytes: u64, capacity_bps: u64, latency_ns: u64) -> Supply {
         let devices = (0..n)
-            .map(|i| SupplyDevice { id: format!("node{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), pos: None, alive: true })
+            .map(|i| SupplyDevice { id: format!("node{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), class: crate::device_map::DeviceClass::Cpu, numeric: crate::device_map::Numeric::F64, zone: None, pos: None, alive: true })
             .collect();
         let networks = vec![SupplyNetwork {
             id: "lan".to_string(),
@@ -316,6 +335,15 @@ pub struct Settings {
     /// Realtime mode: the deadline of one step of every device, in seconds; `None`: one over the fastest update
     /// rate of the units on the device (REQ-SP-5).
     pub deadline_s: Option<Ratio>,
+    /// How the devices of a network share its bandwidth (REQ-MAP-7): per pair on a wired network and shared on
+    /// a wireless one by default. The partition entries build the device graph with it.
+    pub sharing: crate::device_graph::Sharing,
+    /// The most power the communication may take, in watts (REQ-MAP-6): a split whose interfaces together need
+    /// more is not taken (`E_INFEASIBLE_POWER` if none is left). `None`: no limit.
+    pub power_budget_w: Option<Ratio>,
+    /// When positive, the communication's power times this weight is added to the step time (exact mode, in
+    /// seconds) or to the error estimate (realtime mode) before splits are compared. 0 by default.
+    pub energy_weight: Ratio,
     /// The share of a device's memory a part may use, as `(numerator, denominator)`; 9/10 by default (REQ-SP-5).
     pub memory_share: (u64, u64),
     /// The most assignments, or choices of run ends per order, that are tried one by one.
@@ -332,7 +360,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
+        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, sharing: crate::device_graph::Sharing { wired: crate::device_graph::Share::PerPair, wireless: crate::device_graph::Share::Shared }, power_budget_w: None, energy_weight: Ratio::ZERO, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
     }
 }
 
@@ -368,7 +396,8 @@ fn fraction(key: &str, value: &str) -> Result<(u64, u64), SplitError> {
 impl Settings {
     /// Sets one setting from text, as a command line or a configuration file gives it: `parts` (`all` or `auto`),
     /// `mode` (`exact` or `realtime`), `balance_tolerance`, `memory_share` and `deadline_s` (a number such as
-    /// `0.10` or `1/10`, kept exactly; `deadline_s` also `none`), `latency_factor` (a whole number). An unknown
+    /// `0.10` or `1/10`, kept exactly; `deadline_s` also `none`), `power_budget_w` (watts, or `none`), `energy_weight`, `latency_factor` (a whole number), `sharing`
+    /// (`wired=pair|shared,wireless=pair|shared`). An unknown
     /// key or a value that cannot be read is `E_BAD_INPUT`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), SplitError> {
         match key {
@@ -397,6 +426,19 @@ impl Settings {
                     Some(ratio(n as u128, d as u128))
                 }
             }
+            "sharing" => self.sharing = crate::device_graph::Sharing::parse(value)?,
+            "power_budget_w" => {
+                self.power_budget_w = if value.trim() == "none" {
+                    None
+                } else {
+                    let (n, d) = fraction(key, value)?;
+                    Some(ratio(n as u128, d as u128))
+                }
+            }
+            "energy_weight" => {
+                let (n, d) = fraction(key, value)?;
+                self.energy_weight = ratio(n as u128, d as u128);
+            }
             "latency_factor" => self.latency_factor = value.trim().parse().map_err(|_| bad_input("settings.latency_factor", format!("\"{value}\" is not a whole number")))?,
             "balance_tolerance" => self.balance_tolerance = fraction(key, value)?,
             "memory_share" => self.memory_share = fraction(key, value)?,
@@ -412,6 +454,16 @@ impl Settings {
         let mut realtime = String::new();
         if self.mode == Mode::Realtime || self.deadline_s.is_some() || self.latency_factor != 10 {
             realtime = format!(",\"deadline_s\":{},\"latency_factor\":{}", self.deadline_s.map_or("null".to_string(), |d| format!("\"{}\"", d.text())), self.latency_factor);
+        }
+        if self.power_budget_w.is_some() || !self.energy_weight.is_zero() {
+            realtime.push_str(&format!(
+                ",\"energy_weight\":\"{}\",\"power_budget_w\":{}",
+                self.energy_weight.text(),
+                self.power_budget_w.map_or("null".to_string(), |b| format!("\"{}\"", b.text()))
+            ));
+        }
+        if self.sharing != crate::device_graph::Sharing::default() {
+            realtime.push_str(&format!(",\"sharing\":\"{}\"", self.sharing.canonical()));
         }
         format!(
             "{{\"balance_tolerance\":\"{}/{}\",\"exhaustive_limit\":{},\"memory_share\":\"{}/{}\",\"mode\":\"{}\",\"parts\":\"{}\",\"refine_limit\":{}{}}}",
@@ -452,6 +504,10 @@ pub struct Objective {
     /// 10^9), largest first: when no split is within the tolerance, whatever the reason, the split whose list is
     /// smallest, compared entry by entry, is taken (the largest deviation first, then the second largest, ...).
     pub deviations: Vec<u128>,
+    /// 0 unless the setting `energy_weight` is positive. Then: the step time in attoseconds (exact mode) or the
+    /// error estimate (realtime mode, as `e_cut`) plus the weight times the communication's power, which is what
+    /// the splits are compared by; rounded to that unit.
+    pub weighted: u128,
     /// Realtime mode: the estimated error of cutting, the sum over the cut edges of `strength * latency /
     /// timescale_s` with the latency between the two devices in nanoseconds; 64.64 fixed point. 0 in exact mode.
     pub e_cut: u128,
@@ -683,6 +739,11 @@ struct Ctx<'a> {
     /// time scale, 64.64 fixed point) and the longest latency in nanoseconds over which it may be cut
     realtime: bool,
     deadline: Option<Ratio>,
+    /// joules per bit on the path between two devices, in units of 2^-96, row-major; the power budget in the
+    /// same units of watts, and the energy weight as 64.64 fixed point
+    pair_energy: Vec<u128>,
+    power_budget: Option<(u128, Ratio)>,
+    energy_weight: u128,
     edge_e: Vec<u128>,
     edge_max_lat: Vec<u128>,
     /// the latency of the path between two devices in nanoseconds, row-major (0 without a path)
@@ -1001,6 +1062,35 @@ impl<'a> Ctx<'a> {
             }
         }
         let _ = &net_bytes;
+        // the communication's power: bits per second of every pair of devices times the joules per bit of
+        // their path (REQ-MAP-6), in units of 2^-96 W
+        let mut weighted = 0u128;
+        if self.power_budget.is_some() || self.energy_weight > 0 {
+            let step = self.step_rate;
+            let mut power = 0u128;
+            for a in 0..nd {
+                for b in a + 1..nd {
+                    let r = rated[a * nd + b] + rated[b * nd + a];
+                    if r > 0 {
+                        let bits = r.saturating_mul(8).saturating_mul(step.num()) / (self.interval_lcm as u128 * step.den()).max(1);
+                        power = power.saturating_add(bits.saturating_mul(self.pair_energy[a * nd + b]));
+                    }
+                }
+            }
+            if let Some((limit, budget)) = self.power_budget {
+                if power > limit {
+                    // shown in nanowatts, rounded up
+                    let nw = (power >> 66).saturating_mul(1_000_000_000).div_ceil(1 << 30);
+                    return Err(SplitError::infeasible_power(ratio(nw, 1_000_000_000).text(), budget.text()));
+                }
+            }
+            if self.energy_weight > 0 {
+                // weight (64.64) times power (2^-96 W), as 64.64
+                let wp = mul_wide(self.energy_weight, power);
+                let wp = (wp.0 << 32) | (wp.1 >> 96);
+                weighted = if self.realtime { e_cut.saturating_add(wp) } else { t.saturating_add(mul_wide(wp, AS_PER_S).0 << 64 | mul_wide(wp, AS_PER_S).1 >> 64) };
+            }
+        }
         let deviations = if excess > 0 {
             rels.sort_unstable_by(|a, b| b.cmp(a));
             rels
@@ -1008,7 +1098,7 @@ impl<'a> Ctx<'a> {
             Vec::new()
         };
         Ok(Eval {
-            objective: Objective { excess, deviations, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
+            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -1633,6 +1723,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         }
     }
+    let mut pair_energy = vec![0u128; nd_all * nd_all];
+    for a in 0..nd_all {
+        for b in 0..nd_all {
+            if let (true, Some(path)) = (a != b, &supply.paths[a][b]) {
+                pair_energy[a * nd_all + b] = path.networks.iter().map(|&n| scaled96(supply.networks[n].energy_j_per_bit)).fold(0u128, |x, y| x.saturating_add(y));
+            }
+        }
+    }
     let k = settings.latency_factor.max(1) as u128;
     let (edge_e, edge_max_lat): (Vec<u128>, Vec<u128>) = if realtime {
         demand
@@ -1854,6 +1952,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         step_rate,
         realtime,
         deadline: settings.deadline_s,
+        pair_energy,
+        power_budget: settings.power_budget_w.map(|b| (scaled96(b), b)),
+        energy_weight: fixed(settings.energy_weight),
         edge_e,
         edge_max_lat,
         pair_lat,
@@ -2642,6 +2743,9 @@ impl Supply {
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
                 sensors: d.sensors.clone(),
+                class: d.class,
+                numeric: d.numeric,
+                zone: d.zone.clone(),
                 pos: None,
                 alive: d.alive,
             })

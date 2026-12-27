@@ -127,6 +127,24 @@ impl Places {
         Ok(Places { pos, edges: Vec::new(), boundary: vec![false; n] })
     }
 
+    /// The places of a coupling graph: one place per unit (units numbered from 0 without gaps), at the unit's
+    /// position if it has one, coupled where the graph has a coupling either way. `E_BAD_INPUT` for an empty
+    /// graph or unit numbers with gaps.
+    pub fn from_coupling_graph(graph: &crate::coupling::CouplingGraph) -> SplitResult<Places> {
+        let n = graph.len();
+        if n == 0 || graph.units().iter().enumerate().any(|(k, u)| u.id != k as u64) {
+            return Err(bad("units", "the graph needs units numbered from 0 without gaps"));
+        }
+        let edges: Vec<(usize, usize)> = graph.couplings().iter().filter(|c| c.src != c.dst).map(|c| (c.src as usize, c.dst as usize)).collect();
+        let mut places = Places::from_edges(n, &edges)?;
+        for (k, u) in graph.units().iter().enumerate() {
+            if let Some(p) = u.pos {
+                places.pos[k] = p;
+            }
+        }
+        Ok(places)
+    }
+
     fn check(&self) -> SplitResult<()> {
         let n = self.len();
         if n == 0 {

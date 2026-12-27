@@ -201,7 +201,8 @@ fn failures_are_structured_and_leave_nothing() {
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
     // modes that are not implemented
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    // the conversion is made for the exact mode only
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
@@ -375,6 +376,8 @@ fn the_settings_and_flags_of_partition() {
         &["--allow-unverified"],
         &["--allow-suspended"],
         &["--input-shape", "1,3,8,8"],
+        &["--fallback", "auto"],
+        &["--fallback", "forbid"],
     ]
     .iter()
     .enumerate()
@@ -414,6 +417,7 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "deadline_s=0"],
         &["--set", "power_budget_w=-1"],
         &["--set", "sharing=wired=sometimes"],
+        &["--fallback", "maybe"],
         &["--task", "learn"],
         &["--train-guarantee", "deterministic"],
         &["--task", "train", "--train-guarantee", "roughly"],
@@ -425,9 +429,7 @@ fn the_settings_and_flags_of_partition() {
     // read and checked, and not implemented: said so, never ignored
     for (extra, named) in [
         (&["--set", "deadline_s=0.01"][..], "deadline_s"),
-        (&["--set", "power_budget_w=1.5"], "power_budget_w"),
-        (&["--set", "energy_weight=0.5"], "energy_weight"),
-        (&["--set", "sharing=wired=shared,wireless=shared"], "sharing"),
+        // (the settings `sharing`, `power_budget_w` and `energy_weight` are used by the matcher now)
         // training is split for a network; a physics problem has no training step
         (&["--task", "train"], "train"),
         (&["--task", "train", "--train-guarantee", "deterministic"], "train"),
@@ -450,6 +452,13 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     .unwrap();
     let out = dir.join("out");
     ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    // the plan says what each part is generated for, and the bound of the fixed-point run with its assumptions
+    let plan = read(&out.join("plan.json"));
+    for target in ["{\"class\":\"mcu\",\"numeric\":\"q15.16\"}", "{\"class\":\"mcu\",\"numeric\":\"f64\"}", "{\"class\":\"mcu\",\"numeric\":\"q7.24\"}"] {
+        assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
+    }
+    assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
+    assert!(plan.contains("\"magnitude\":\"1/1\"}"), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
@@ -469,6 +478,7 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     // the same problem on boards that all compute in 64-bit floating point is the bit-exact run, with other values
     let floating = dir.join("floating");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&floating)]);
+    assert!(!read(&floating.join("plan.json")).contains("\"fixed_point\""));
     let plain = ok(&["run", s(&floating), "--verify-single"]);
     assert!(plain.trim_end().ends_with("equal to one device bit for bit: yes"), "{plain}");
     assert_ne!(sha(&plain), sha(&report));
@@ -676,6 +686,7 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     // the output is a plan for training, with what the last step sent both ways, and it verifies
     let plan = read(&out.join("plan.json"));
     assert!(plan.contains("\"task\":\"train\""));
+    assert!(plan.contains("\"training\":\"bit_exact\""));
     assert!(plan.contains("\"forward_bytes\":") && plan.contains("\"backward_bytes\":"), "{plan}");
     assert_eq!(text.matches(" bytes of gradient terms backward in the last step").count(), plan.matches("\"backward_bytes\":").count());
     ok(&["verify", s(&out)]);

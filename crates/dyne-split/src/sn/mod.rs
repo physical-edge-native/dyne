@@ -36,11 +36,13 @@ use std::prelude::v1::*;
 use std::{format, vec};
 
 pub mod check;
+pub mod command;
 pub mod data;
 pub mod direct;
 pub mod model;
 pub mod neighbors;
 pub mod places;
+pub mod replace;
 pub mod stability;
 pub mod train;
 
@@ -193,6 +195,9 @@ pub struct Settings {
     pub allow_unverified: bool,
     /// How often the model runs, for the plan's traffic (1 Hz by default).
     pub rate_hz: Rational,
+    /// What the plan calls the parts' solver: `neural` (the default), or `classical` when the original is a
+    /// classical solver's step and the small models compute that step.
+    pub solver: String,
     /// The partitioner's settings.
     pub matcher: crate::matching::Settings,
     /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
@@ -221,6 +226,7 @@ impl Default for Settings {
             recurrent: false,
             allow_unverified: false,
             rate_hz: Rational::ONE,
+            solver: "neural".to_string(),
             matcher: crate::matching::Settings::default(),
             assignment: None,
         }
@@ -329,6 +335,8 @@ pub struct Converted {
     pub kind: PlanKind,
     pub conditions: Conditions,
     pub model: Model,
+    /// The coupling graph of the places that the partitioner split (the output's `graph.dcg`).
+    pub coupling: CouplingGraph,
     /// The place graph within the halo, and the neighbours decided from it and the devices.
     pub graph: PlaceGraph,
     pub decided: Decided,
@@ -354,6 +362,11 @@ pub struct Converted {
     pub degraded: Vec<usize>,
     /// `W_DEGRADED` while [`Converted::degraded`] is not empty.
     pub warnings: Vec<Warning>,
+    /// The settings the conversion was made with.
+    pub settings: Settings,
+    /// `Some(n)` when the weights were trained or cut out on a domain of `n` places and then laid over this one
+    /// ([`Converted::deploy`]); the measure in [`Converted::equivalence`] is then the one reached on that domain.
+    pub deployed_from_places: Option<usize>,
 }
 
 fn num(v: f64) -> J {
@@ -532,40 +545,31 @@ fn task_metric_error(metric: &str, value: f64, threshold: Rational, steps: u64) 
     )
 }
 
-/// Converts `original` into small models and a global model over the devices of `devices`.
-///
-/// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
-/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
-/// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
-/// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
-/// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
-pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
-    let n = original.places()?;
-    if places.len() != n {
-        return Err(SplitError::bad_input("places", format!("{} places for a model of {n} inputs and outputs", places.len())));
-    }
-    if settings.halo == 0 || settings.rounds == 0 {
-        return Err(SplitError::bad_input(if settings.halo == 0 { "halo" } else { "rounds" }, "at least 1"));
-    }
-    if settings.hidden == 0 || settings.batch == 0 {
-        return Err(SplitError::bad_input(if settings.hidden == 0 { "hidden" } else { "batch" }, "at least 1"));
-    }
-    let format = original.format();
-    // how far the model reads in one step, against how far its target travels
-    if let Some(target) = &settings.target {
-        let required = target.required_reach()?;
-        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
-        if reach < required {
-            return Err(SplitError::receptive_field(reach, required));
-        }
-    }
+/// The places split over the devices, and their neighbours.
+struct Layout {
+    graph: PlaceGraph,
+    coupling: CouplingGraph,
+    part: crate::plan::Partitioned,
+    part_of_place: Vec<usize>,
+    device_of_part: Vec<String>,
+    by_hand: bool,
+    decided: Decided,
+    resource: Resource,
+}
+
+/// Steps 1 to 3 of the conversion: the place graph, the split by the partitioner (or by hand), the neighbours.
+fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Layout> {
+    let n = places.len();
     let base = places.graph(&settings.neighbors)?;
     let graph = base.within(settings.halo);
     let resource = devices.resource()?;
     // the split: by the partitioner, or given by hand
     let coupling = place_coupling_graph(places, &graph, format, settings.hidden, settings.rate_hz)?;
     let notes = vec![format!("structure conversion: one unit per place, places connected by the rule {} within a halo of {}", settings.neighbors.text(), settings.halo)];
-    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, ..PlanOptions::default() };
+    if !["neural", "classical", "hybrid"].contains(&settings.solver.as_str()) {
+        return Err(SplitError::bad_input("solver", format!("neural, classical or hybrid, not {:?}", settings.solver)));
+    }
+    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, ..PlanOptions::default() };
     let mut matcher = settings.matcher.clone();
     if settings.assignment.is_some() {
         matcher.explain = false;
@@ -610,6 +614,38 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         part.plan.analysis.notes.push("the parts were given by hand, not found by matching".to_string());
     }
     let decided = neighbors::decide(&graph, &part_of_place, &device_of_part, &resource)?;
+    Ok(Layout { graph, coupling, part, part_of_place, device_of_part, by_hand, decided, resource })
+}
+
+/// Converts `original` into small models and a global model over the devices of `devices`.
+///
+/// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
+/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
+/// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
+/// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
+/// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
+pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
+    let n = original.places()?;
+    if places.len() != n {
+        return Err(SplitError::bad_input("places", format!("{} places for a model of {n} inputs and outputs", places.len())));
+    }
+    if settings.halo == 0 || settings.rounds == 0 {
+        return Err(SplitError::bad_input(if settings.halo == 0 { "halo" } else { "rounds" }, "at least 1"));
+    }
+    if settings.hidden == 0 || settings.batch == 0 {
+        return Err(SplitError::bad_input(if settings.hidden == 0 { "hidden" } else { "batch" }, "at least 1"));
+    }
+    let format = original.format();
+    // how far the model reads in one step, against how far its target travels
+    if let Some(target) = &settings.target {
+        let required = target.required_reach()?;
+        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
+        if reach < required {
+            return Err(SplitError::receptive_field(reach, required));
+        }
+    }
+    let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings)?;
+    let parts = device_of_part.len();
     // the data, for training and for the measure
     let samples = data::samples(&settings.data, n)?;
     // the weights
@@ -707,6 +743,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         kind: PlanKind::Distributed,
         conditions: Conditions { device_mapping: false, matching: !by_hand, neighbor_only: false, global_model: false },
         model,
+        coupling,
         graph,
         decided,
         device_of_part,
@@ -720,6 +757,8 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         resource_yaml: resource.to_yaml(),
         degraded: Vec::new(),
         warnings: Vec::new(),
+        settings: settings.clone(),
+        deployed_from_places: None,
     };
     out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
     Ok(out)
@@ -840,6 +879,9 @@ impl Converted {
                 per_step: "each_step".to_string(),
                 bytes_per_part: g.dim as u64 * bytes,
                 links,
+                artifact: Some("global.json".to_string()),
+                artifact_sha256: self.model.global_text().map(|t| sha256_hex(t.as_bytes())),
+                form: Some("size_free".to_string()),
             });
             self.global_form = Some("size_free".to_string());
             global_ok = true;
@@ -913,6 +955,15 @@ impl Converted {
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;
         self.plan.guarantees.equivalence_tolerance = None;
+        let e = &self.equivalence;
+        self.plan.guarantees.task_metric = Some(crate::plan::TaskMetric {
+            metric: e.metric.clone(),
+            value: format!("{:?}", e.value),
+            threshold: e.threshold,
+            data_sha256: e.data_sha256.clone(),
+            seed: e.seed,
+            steps: e.steps,
+        });
         // the structure, the conditions and the kind
         let pairs: Vec<(usize, usize)> = self.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
         self.structure = check::check(&self.model, &pairs, self.summary_limit);
@@ -935,6 +986,9 @@ impl Converted {
         self.conditions.global_model = global_ok && self.structure.global_reads_summaries_only;
         self.conditions.neighbor_only = self.structure.neighbor_only(self.model.global.is_some());
         self.kind = PlanKind::of(&self.conditions, true, self.plan.global.is_some());
+        self.plan.kind = self.kind.name().to_string();
+        let c = &self.conditions;
+        self.plan.structure_native = crate::plan::StructureNative { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model };
         Ok(())
     }
 
@@ -959,6 +1013,63 @@ impl Converted {
         Ok(true)
     }
 
+    /// Lays the weights over a domain of another size: the same shared weights at every place of `places`, split
+    /// over `devices` and with neighbours decided as in [`convert`], with the settings of this conversion. Nothing
+    /// is trained and no weight changes: every small model's weights file has the hash it had. The global model
+    /// is used as it is, because its form does not depend on the number of parts (`size_free`, recorded in the
+    /// plan). The values from outside the domain are zero. The measure the plan records is the one reached where
+    /// the weights were made ([`Converted::deployed_from_places`] says where); it was not measured on the new
+    /// domain, which has no original model here.
+    ///
+    /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places.
+    pub fn deploy(&self, places: &Places, devices: &DeviceMapInput) -> SplitResult<Converted> {
+        if !self.model.local.is_shared() {
+            return Err(SplitError::bad_input("weights", "weights kept per place cannot be laid over another domain; convert with shared weights"));
+        }
+        let mut settings = self.settings.clone();
+        settings.assignment = None;
+        let format = self.model.format;
+        let Layout { graph, coupling, part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, &settings)?;
+        let parts = device_of_part.len();
+        let model = Model {
+            format,
+            places: places.clone(),
+            part_of_place,
+            parts,
+            neighbors: decided.place.clone(),
+            outside: vec![0.0; places.len()],
+            local: self.model.local.clone(),
+            rounds: self.model.rounds,
+            summary: self.model.summary.clone(),
+            global: self.model.global.clone(),
+        };
+        let mut out = Converted {
+            plan: part.plan,
+            kind: PlanKind::Distributed,
+            conditions: Conditions { device_mapping: false, matching: !by_hand, neighbor_only: false, global_model: false },
+            model,
+            coupling,
+            graph,
+            decided,
+            device_of_part,
+            equivalence: self.equivalence.clone(),
+            structure: self.structure.clone(),
+            sharing: self.sharing.clone(),
+            direct: self.direct,
+            global_form: None,
+            summary_limit: self.summary_limit,
+            artifacts: Vec::new(),
+            resource_yaml: resource.to_yaml(),
+            degraded: Vec::new(),
+            warnings: Vec::new(),
+            settings: settings.clone(),
+            deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
+        };
+        out.plan.guarantees.stability = self.plan.guarantees.stability.clone();
+        out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+        Ok(out)
+    }
+
     /// Runs the model as it stands: [`Model::run`], except that the global model reads the summaries of the
     /// parts it reaches only, and the parts it does not reach ([`Converted::degraded`]) get a correction of zero.
     pub fn run(&self, x: &[f64]) -> SplitResult<Run> {
@@ -981,23 +1092,15 @@ impl Converted {
         self.model.run_with(x, &corrections)
     }
 
-    /// The plan as canonical JSON: [`PartitionPlan::json`] with `kind`, `structure_native` (the four conditions),
-    /// the measure under `guarantees.equivalence`, the weight sharing, and the global model's file and form.
+    /// The plan as canonical JSON: [`PartitionPlan::json`] (which holds `kind`, `structure_native` with the four
+    /// conditions, the measure under `guarantees.equivalence`, and the global model's file and form) with one
+    /// more key, `weights`: how the weights are shared and the hash of each part's weights.
     pub fn plan_json(&self) -> String {
         let J::Obj(mut top) = self.plan.json() else { unreachable!("a plan is an object") };
-        top.retain(|(k, _)| !matches!(*k, "kind" | "structure_native" | "weights"));
-        let c = &self.conditions;
-        let at = top.iter().position(|(k, _)| *k == "mode").map_or(0, |p| p + 1);
-        top.insert(at, ("kind", J::Str(self.kind.name().to_string())));
+        top.retain(|(k, _)| *k != "weights");
+        let at = top.iter().position(|(k, _)| *k == "structure_native").map_or(0, |p| p + 1);
         top.insert(
-            at + 1,
-            (
-                "structure_native",
-                J::Obj(vec![("device_mapping", J::Bool(c.device_mapping)), ("matching", J::Bool(c.matching)), ("neighbor_only", J::Bool(c.neighbor_only)), ("global_model", J::Bool(c.global_model))]),
-            ),
-        );
-        top.insert(
-            at + 2,
+            at,
             (
                 "weights",
                 J::Obj(vec![
@@ -1005,39 +1108,11 @@ impl Converted {
                     ("reason", J::Str(self.sharing.reason.clone())),
                     ("form", self.sharing.form.clone().map_or(J::Null, J::Str)),
                     ("direct_conversion", J::Bool(self.direct)),
+                    ("deployed_from_places", self.deployed_from_places.map_or(J::Null, |n| J::Num(n as u128))),
                     ("sha256", J::Arr(self.sharing.weights_sha256.iter().map(|s| J::Str(s.clone())).collect())),
                 ]),
             ),
         );
-        for (k, v) in top.iter_mut() {
-            match (*k, v) {
-                ("guarantees", J::Obj(g)) => {
-                    let e = &self.equivalence;
-                    let eq = J::Obj(vec![
-                        ("kind", J::Str(e.kind.clone())),
-                        ("metric", J::Str(e.metric.clone())),
-                        ("value", J::Str(format!("{:?}", e.value))),
-                        ("threshold", J::Str(e.threshold.text())),
-                        ("data_sha256", J::Str(e.data_sha256.clone())),
-                        ("seed", J::Num(u128::from(e.seed))),
-                        ("steps", J::Num(u128::from(e.steps))),
-                    ]);
-                    for (gk, gv) in g.iter_mut() {
-                        if *gk == "equivalence" {
-                            *gv = eq.clone();
-                        }
-                    }
-                }
-                ("global", J::Obj(g)) => {
-                    if let Some(text) = self.model.global_text() {
-                        g.push(("artifact", J::Str("global.json".to_string())));
-                        g.push(("artifact_sha256", J::Str(sha256_hex(text.as_bytes()))));
-                        g.push(("form", self.global_form.clone().map_or(J::Null, J::Str)));
-                    }
-                }
-                _ => {}
-            }
-        }
         let mut s = J::Obj(top).text();
         s.push('\n');
         s

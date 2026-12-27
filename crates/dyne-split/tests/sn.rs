@@ -107,6 +107,8 @@ fn a_local_linear_model_is_converted_without_training_and_meets_the_four_conditi
     assert!(c.sharing.shared);
     assert_eq!(c.sharing.reason, "same_stencil");
     assert!(c.sharing.weights_sha256.windows(2).all(|w| w[0] == w[1]));
+    // the plan reads back as it was written
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
     // the plan says all of it
     let json = c.plan_json();
     assert!(json.contains("\"kind\":\"structure_native\""));
@@ -393,4 +395,42 @@ fn a_model_fed_its_own_output_needs_a_gain_shown_to_be_below_one() {
     let c = sn::convert(&heat, &places, &devices, &Settings { allow_unverified: true, ..s }).unwrap();
     assert_eq!(c.plan.guarantees.stability.status, "unverified");
     assert!(c.plan_json().contains("\"status\":\"unverified\""));
+}
+
+#[test]
+fn shared_weights_are_laid_over_a_larger_domain_as_they_are() {
+    let small_places = Places::grid([6, 6, 1], 1.0).unwrap();
+    let original = Original::Linear(heat_step(6, 6, 0.2, Format::F32));
+    let devices = DeviceMapInput::from_nodes(4).unwrap();
+    let small = sn::convert(&original, &small_places, &devices, &settings()).unwrap();
+    assert!(small.sharing.shared);
+    let large_places = Places::grid([20, 20, 1], 1.0).unwrap();
+    let large = small.deploy(&large_places, &devices).unwrap();
+    // no weight changed: every small model of both domains has the same weights file
+    assert_eq!(large.model.local, small.model.local);
+    assert!(large.sharing.weights_sha256.iter().all(|h| h == &small.sharing.weights_sha256[0]));
+    assert_eq!(large.deployed_from_places, Some(36));
+    assert_eq!(large.plan.global.as_ref().unwrap().form.as_deref(), Some("size_free"));
+    assert!(large.plan_json().contains("\"deployed_from_places\":36"));
+    assert_eq!(large.kind, PlanKind::StructureNative);
+    // the 6 x 6 input laid into the 20 x 20 domain at (7, 9), the corrections held at the same value: inside the
+    // window, one place away from its edge, the outputs have the same bits
+    let x: Vec<f64> = (0..36).map(|i| ((i * 7 % 11) as f64 - 5.0) * 0.125).collect();
+    let mut wide = vec![0.0; 400];
+    for y in 0..6 {
+        for xx in 0..6 {
+            wide[(7 + xx) + 20 * (9 + y)] = x[xx + 6 * y];
+        }
+    }
+    let a = small.model.run_with(&x, &[0.25; 4]).unwrap().outputs;
+    let b = large.model.run_with(&wide, &[0.25; 4]).unwrap().outputs;
+    for y in 1..5 {
+        for xx in 1..5 {
+            assert_eq!(a[xx + 6 * y].to_bits(), b[(7 + xx) + 20 * (9 + y)].to_bits(), "({xx}, {y})");
+        }
+    }
+    // weights kept per place belong to their places
+    let per_place = sn::convert(&original, &small_places, &devices, &Settings { share_weights: Some(false), ..settings() }).unwrap();
+    assert!(!per_place.sharing.shared);
+    assert_eq!(per_place.deploy(&large_places, &devices).unwrap_err().code.as_str(), "E_BAD_INPUT");
 }

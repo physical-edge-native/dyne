@@ -50,7 +50,7 @@ fn the_plan_has_the_keys_of_the_instructions_in_order_and_is_the_same_bytes_ever
         let i = text[at..].find(k).unwrap_or_else(|| panic!("{k} missing or out of order in {text}"));
         at += i;
     }
-    assert!(text.contains(r#"{"id":0,"device":"node0","units":[[0,31]],"memory_bytes":516,"compute":3200000,"solver":"classical","artifact":"parts/part-0000.json","#), "{text}");
+    assert!(text.contains(r#"{"id":0,"device":"node0","units":[[0,31]],"memory_bytes":516,"compute":3200000,"solver":"classical","target":{"class":"cpu","numeric":"f64"},"artifact":"parts/part-0000.json","#), "{text}");
     assert!(text.contains(r#""kind":"flux","owner":0,"variables":1,"bytes":4,"rate_hz":"1000/1","link":["node0","node1"],"networks":["lan"],"exchange":{"halo_width":1,"period_steps":1,"per_step":1,"direction":"both","#), "{text}");
     assert!(text.contains(r#""conservation":[{"quantity":"heat","method":"shared_flux"}]"#));
     assert!(text.ends_with("}\n") && !text.contains(' ') || text.contains("\"text\""));
@@ -146,4 +146,40 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
     assert_eq!(p.traffic.total.raw_sensor, ratio(0, 1));
     assert_eq!(p.traffic.total.centralized_baseline, ratio(100_000, 1));
     assert_eq!(p.traffic.networks[0].1.centralized_baseline, ratio(100_000, 1));
+}
+
+/// Every part says what it is generated for; a plan for training says which guarantee holds; a run on fixed-point
+/// devices records its bound; the sharing of a network's bandwidth is a setting (REQ-MAP-3, REQ-TASK-3, REQ-MAP-7).
+#[test]
+fn the_plan_records_targets_the_training_guarantee_and_the_fixed_point_bound() {
+    use dyne_split::device_map::Numeric;
+    let d = chain(64, false, false);
+    let mut s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    s.devices[0].numeric = Numeric::Fixed { int_bits: 15, frac_bits: 16 };
+    s.devices[1].numeric = Numeric::Fixed { int_bits: 7, frac_bits: 24 };
+    let settings = Settings::default();
+    let m = match_split(&d, &s, &settings).unwrap();
+    let plain = build_plan(&d, &s, &settings, &m, &PlanOptions::default()).unwrap().plan;
+    assert_eq!(plain.parts[0].target, ("cpu".to_string(), "q15.16".to_string()));
+    assert_eq!(plain.parts[1].target, ("cpu".to_string(), "q7.24".to_string()));
+    assert_eq!((plain.guarantees.training.clone(), plain.guarantees.fixed_point.clone()), (None, None));
+    assert!(!plain.to_json().contains("\"training\"") && !plain.to_json().contains("fixed_point"));
+    // 300 steps of 5 operations in q15.16: 1500 * 2^-17
+    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), task: "train".to_string(), ..PlanOptions::default() };
+    let p = build_plan(&d, &s, &settings, &m, &o).unwrap().plan;
+    let f = p.guarantees.fixed_point.clone().unwrap();
+    assert_eq!((f.format.as_str(), f.steps, f.operations, f.bound, f.magnitude), ("q15.16", 300, 5, ratio(1500, 1 << 17), ratio(4, 1)));
+    assert_eq!(p.guarantees.training.as_deref(), Some("bit_exact"));
+    assert_eq!(PartitionPlan::from_json(&p.to_json()).unwrap(), p);
+    // a floating-point model keeps its own type on every device
+    let o = PlanOptions { model_dtype: Some(Numeric::F32), fixed_point_run: Some((300, 5, ratio(4, 1))), train_guarantee: Some("deterministic".to_string()), task: "train".to_string(), ..PlanOptions::default() };
+    let p = build_plan(&d, &s, &settings, &m, &o).unwrap().plan;
+    assert!(p.parts.iter().all(|x| x.target.1 == "f32"));
+    assert_eq!((p.guarantees.fixed_point.clone(), p.guarantees.training.as_deref()), (None, Some("deterministic")));
+
+    let mut shared = Settings::default();
+    let before = shared.canonical();
+    shared.set("sharing", "wired=shared").unwrap();
+    assert!(shared.canonical().contains("\"sharing\":\"wired=shared,wireless=shared\"") && !before.contains("sharing"));
+    assert!(shared.set("sharing", "wired=sometimes").is_err());
 }
