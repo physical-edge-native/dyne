@@ -749,6 +749,8 @@ impl Converted {
                     if_reversed: None,
                     training: None,
                     power_w: Rational::ZERO,
+                    latency_s: Rational::ZERO,
+                    transfer_s: Rational::ZERO,
                 },
             };
             i.id = k;

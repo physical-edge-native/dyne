@@ -183,3 +183,17 @@ fn the_plan_records_targets_the_training_guarantee_and_the_fixed_point_bound() {
     assert!(shared.canonical().contains("\"sharing\":\"wired=shared,wireless=shared\"") && !before.contains("sharing"));
     assert!(shared.set("sharing", "wired=sometimes").is_err());
 }
+
+/// An interface says how long one exchange is on the way: the latency and the transfer time of every network it
+/// passes (REQ-MAP-2).
+#[test]
+fn an_interface_records_its_latency_and_transfer_time() {
+    let d = chain(64, false, false);
+    // 2 Mbit/s and 5 ms: 4 bytes each way are 64 bits
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let p = plan(&d, &s).plan;
+    assert_eq!((p.interfaces[0].latency_s, p.interfaces[0].transfer_s), (ratio(5, 1000), ratio(64, 2_000_000)));
+    let text = p.to_json();
+    assert!(text.contains(r#""latency_s":"1/200","transfer_s":"1/31250""#), "{text}");
+    assert_eq!(PartitionPlan::from_json(&text).unwrap(), p);
+}

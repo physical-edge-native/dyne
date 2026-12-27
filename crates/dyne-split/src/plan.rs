@@ -248,6 +248,11 @@ pub struct PlanInterface {
     pub training: Option<(u64, u64)>,
     /// The power of the communication in watts (REQ-MAP-6).
     pub power_w: Ratio,
+    /// The time one exchange takes on the way (REQ-MAP-2): the latency of every network passed, and the bytes of
+    /// both directions over every network's bandwidth, in seconds. An interface between devices that share no
+    /// network passes several.
+    pub latency_s: Ratio,
+    pub transfer_s: Ratio,
 }
 
 /// One network's load.
@@ -630,6 +635,9 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         let energy = i.networks.iter().fold(Ratio::ZERO, |e, &n| e.checked_add(supply.networks[n].energy_j_per_bit).unwrap_or(e));
         let per_second = ratio(i.bytes() as u128 * 8 * step.num(), step.den() * period as u128);
         let power_w = per_second.checked_mul(energy).unwrap_or(Ratio::ZERO);
+        let add = |x: Ratio, y: Ratio| x.checked_add(y).unwrap_or(x);
+        let latency_s = i.networks.iter().fold(Ratio::ZERO, |l, &n| add(l, ratio(supply.networks[n].latency_ns as u128, 1_000_000_000)));
+        let transfer_s = i.networks.iter().fold(Ratio::ZERO, |t, &n| add(t, ratio(i.bytes() as u128 * 8, supply.networks[n].capacity_bps.max(1) as u128)));
         interfaces.push(PlanInterface {
             id: i.id,
             a: i.a,
@@ -658,6 +666,8 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             },
             training: None,
             power_w,
+            latency_s,
+            transfer_s,
         });
     }
     // the global component
@@ -1307,6 +1317,8 @@ impl PartitionPlan {
                         ]),
                     ),
                     ("power_w", J::s(i.power_w.text())),
+                    ("latency_s", J::s(i.latency_s.text())),
+                    ("transfer_s", J::s(i.transfer_s.text())),
                     // after the keys of the instructions' section 8, so that their order stays as written
                     ("forward_bytes", i.training.map_or(J::Null, |t| J::Num(t.0 as u128))),
                     ("backward_bytes", i.training.map_or(J::Null, |t| J::Num(t.1 as u128))),
@@ -1924,6 +1936,8 @@ impl PartitionPlan {
                 if_reversed,
                 training,
                 power_w: rational(i, "interfaces[]", "power_w")?,
+                latency_s: rational(i, "interfaces[]", "latency_s")?,
+                transfer_s: rational(i, "interfaces[]", "transfer_s")?,
             });
         }
         if interfaces.iter().enumerate().any(|(k, i)| i.id != k) {
