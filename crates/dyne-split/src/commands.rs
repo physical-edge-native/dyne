@@ -392,6 +392,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         let mut part = crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?)?;
         part.plan.task = "train".to_string();
         part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
+        // the network's own data type wins over the devices' number formats, as for inference
+        let dtype = if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 };
+        for p in part.plan.parts.iter_mut() {
+            p.target.1 = dtype.name();
+        }
         return Ok(part);
     }
     match input {

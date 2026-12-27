@@ -452,6 +452,13 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     .unwrap();
     let out = dir.join("out");
     ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    // the plan says what each part is generated for, and the bound of the fixed-point run with its assumptions
+    let plan = read(&out.join("plan.json"));
+    for target in ["{\"class\":\"mcu\",\"numeric\":\"q15.16\"}", "{\"class\":\"mcu\",\"numeric\":\"f64\"}", "{\"class\":\"mcu\",\"numeric\":\"q7.24\"}"] {
+        assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
+    }
+    assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
+    assert!(plan.contains("\"magnitude\":\"1/1\"}"), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
@@ -471,6 +478,7 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     // the same problem on boards that all compute in 64-bit floating point is the bit-exact run, with other values
     let floating = dir.join("floating");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&floating)]);
+    assert!(!read(&floating.join("plan.json")).contains("\"fixed_point\""));
     let plain = ok(&["run", s(&floating), "--verify-single"]);
     assert!(plain.trim_end().ends_with("equal to one device bit for bit: yes"), "{plain}");
     assert_ne!(sha(&plain), sha(&report));
@@ -678,6 +686,7 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     // the output is a plan for training, with what the last step sent both ways, and it verifies
     let plan = read(&out.join("plan.json"));
     assert!(plan.contains("\"task\":\"train\""));
+    assert!(plan.contains("\"training\":\"bit_exact\""));
     assert!(plan.contains("\"forward_bytes\":") && plan.contains("\"backward_bytes\":"), "{plan}");
     assert_eq!(text.matches(" bytes of gradient terms backward in the last step").count(), plan.matches("\"backward_bytes\":").count());
     ok(&["verify", s(&out)]);
