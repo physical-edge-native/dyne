@@ -781,7 +781,6 @@ fn orders(ctx: &Ctx) -> Vec<(String, Vec<usize>)> {
     if nb >= 3 && nb <= 200_000 {
         let mut marks: Vec<usize> = Vec::new();
         let mut dists: Vec<Vec<usize>> = Vec::new();
-        let d0 = bfs(&ctx.block_nb, 0);
         let far = |d: &[usize]| -> usize {
             let mut best = 0;
             for (i, &x) in d.iter().enumerate() {
@@ -791,8 +790,25 @@ fn orders(ctx: &Ctx) -> Vec<(String, Vec<usize>)> {
             }
             best
         };
-        marks.push(far(&d0));
-        dists.push(bfs(&ctx.block_nb, marks[0]));
+        // when the graph is small enough to afford it: the blocks that are farthest from some other block (the
+        // largest eccentricity; on a box these are its corners), lowest numbers first, at most eight
+        let edges: usize = ctx.block_nb.iter().map(|v| v.len()).sum();
+        if (nb as u128) * (nb + edges) as u128 <= 60_000_000 {
+            let all: Vec<Vec<usize>> = (0..nb).map(|b| bfs(&ctx.block_nb, b)).collect();
+            let ecc: Vec<usize> = all.iter().map(|d| d.iter().copied().filter(|&x| x != usize::MAX).max().unwrap_or(0)).collect();
+            let top = ecc.iter().copied().max().unwrap_or(0);
+            for b in 0..nb {
+                if ecc[b] == top && top > 0 && marks.len() < 8 {
+                    marks.push(b);
+                    dists.push(all[b].clone());
+                }
+            }
+        }
+        if marks.is_empty() {
+            let d0 = bfs(&ctx.block_nb, 0);
+            marks.push(far(&d0));
+            dists.push(bfs(&ctx.block_nb, marks[0]));
+        }
         while marks.len() < 4 {
             // the block farthest from all marks so far (largest smallest distance; lowest number on ties)
             let mut best: Option<(usize, usize)> = None;
@@ -866,15 +882,15 @@ fn device_chain(ctx: &Ctx) -> Vec<usize> {
 
 /// Run ends along `order` for `devs` so that each run's compute is in proportion to its device's speed (every run
 /// keeps at least one block). Returns the first block position of each run after the first.
-fn proportional_cuts(ctx: &Ctx, order: &[usize], devs: &[usize]) -> Vec<usize> {
+fn proportional_cuts(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Vec<usize> {
     let total: u128 = order.iter().map(|&b| ctx.block_compute[b] as u128).sum::<u128>().max(1);
-    let speed: u128 = devs.iter().map(|&d| ctx.supply.devices[d].flops.max(1) as u128).sum();
+    let speed: u128 = devs.iter().map(|&d| weight[d]).sum();
     let mut cuts = Vec::with_capacity(devs.len() - 1);
     let mut acc_speed = 0u128;
     let mut pos = 0usize;
     let mut acc = 0u128;
     for (k, &d) in devs.iter().enumerate().take(devs.len() - 1) {
-        acc_speed += ctx.supply.devices[d].flops.max(1) as u128;
+        acc_speed += weight[d];
         // the first position where the compute so far reaches the share, rounded to the nearer side
         let target = total * acc_speed; // compared against acc * speed
         while pos < order.len() {
@@ -927,7 +943,7 @@ fn choose_capped(n: u64, k: u64, limit: u64) -> u64 {
 }
 
 /// The best assignment into consecutive runs along `order`, one per device of `devs` in that order.
-fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize]) -> Option<(Vec<usize>, Objective)> {
+fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Option<(Vec<usize>, Objective)> {
     let (n, k) = (order.len(), devs.len());
     if k > n {
         return None;
@@ -967,7 +983,7 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize]) -> Option<(Vec<usize>, 
             }
         }
     }
-    let cuts = proportional_cuts(ctx, order, devs);
+    let cuts = proportional_cuts(ctx, order, devs, weight);
     consider(&cuts, &mut best);
     best
 }
@@ -979,7 +995,15 @@ fn ctx_limit(ctx: &Ctx) -> u64 {
 }
 
 /// Recursive halving of the device chain and of the blocks (see the module documentation).
-fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize]) -> Option<Vec<usize>> {
+///
+/// At each level the chain of devices is cut where the path between neighbours is the most expensive (nearest the
+/// middle on ties; `later` takes the later of equal places). The blocks are cut along one of the orders, either
+/// way round, in proportion to the two halves' `weight`. The order and the way round are those with the smallest
+/// cost of what then has to travel: the bytes between the two halves times the cheapest path between their
+/// devices, plus the bytes between each half and the blocks outside times the cheapest path to those blocks'
+/// devices. So a half goes next to the blocks whose devices it reaches cheaply. `only` restricts the choice to
+/// one order.
+fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool) -> Option<Vec<usize>> {
     let nb = ctx.blocks.len();
     if chain.len() > nb {
         return None;
@@ -996,10 +1020,24 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize]) -> Option
             p
         })
         .collect();
+    // the cheapest path between two sets of devices
+    let reach = |x: &[usize], y: &[usize]| -> u128 {
+        let mut best = u128::MAX;
+        for &a in x {
+            for &b in y {
+                best = best.min(if a == b { 0 } else { hop_cost(ctx.supply, a, b) });
+            }
+        }
+        best.min(u128::MAX >> 40)
+    };
+    // the devices every block may still go to: groups[group_of[b]]
+    let mut groups: Vec<Vec<usize>> = vec![chain.to_vec()];
+    let mut group_of = vec![0usize; nb];
     // 0: outside the set being halved, 1: left, 2: right
     let mut side = vec![0u8; nb];
-    let mut stack: Vec<(Vec<usize>, Vec<usize>)> = vec![((0..nb).collect(), chain.to_vec())];
-    while let Some((set, devs)) = stack.pop() {
+    let mut stack: Vec<(Vec<usize>, usize)> = vec![((0..nb).collect(), 0)];
+    while let Some((set, gid)) = stack.pop() {
+        let devs = groups[gid].clone();
         if devs.len() == 1 {
             for &b in &set {
                 assign[b] = devs[0];
@@ -1012,61 +1050,89 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize]) -> Option
         for i in 1..devs.len() {
             let (ci, ck) = (hop_cost(ctx.supply, devs[i - 1], devs[i]), hop_cost(ctx.supply, devs[k - 1], devs[k]));
             let (di, dk) = ((2 * i).abs_diff(mid2), (2 * k).abs_diff(mid2));
-            if ci > ck || (ci == ck && di < dk) {
+            // equally expensive and equally near the middle: the earlier place, or the later one when asked
+            if ci > ck || (ci == ck && (di < dk || (later && di == dk))) {
                 k = i;
             }
         }
         let (left, right) = devs.split_at(k);
-        let speed = |ds: &[usize]| -> u128 { ds.iter().map(|&d| ctx.supply.devices[d].flops.max(1) as u128).sum() };
+        let speed = |ds: &[usize]| -> u128 { ds.iter().map(|&d| weight[d]).sum() };
         let (sl, sr) = (speed(left), speed(right));
         let total: u128 = set.iter().map(|&b| ctx.block_compute[b] as u128).sum::<u128>().max(1);
-        // along every order: the prefix whose compute is nearest the left half's share; keep the fewest bytes across
+        let between = reach(left, right);
+        // the cheapest path from each half to every outside group, worked out when first needed
+        let mut to_group: BTreeMap<(u8, usize), u128> = BTreeMap::new();
         let mut best: Option<(u128, Vec<usize>, Vec<usize>)> = None;
-        for p in &pos {
+        for (oi, p) in pos.iter().enumerate() {
+            if only.is_some_and(|o| o != oi) {
+                continue;
+            }
             let mut sorted = set.clone();
             sorted.sort_by_key(|&b| p[b]);
-            let mut acc = 0u128;
-            let mut cut = 0;
-            while cut < sorted.len() {
-                let c = ctx.block_compute[sorted[cut]] as u128;
-                if (2 * acc + c) * (sl + sr) > 2 * total * sl {
-                    break;
+            for backwards in [false, true] {
+                if backwards {
+                    sorted.reverse();
                 }
-                acc += c;
-                cut += 1;
-            }
-            let cut = cut.clamp(left.len(), sorted.len() - right.len());
-            let (l, r) = sorted.split_at(cut);
-            for &b in l {
-                side[b] = 1;
-            }
-            for &b in r {
-                side[b] = 2;
-            }
-            // bytes across: each unit once per side that reads it
-            let mut across = 0u128;
-            for &b in &set {
-                for &u in &ctx.blocks[b] {
-                    let mut sent = 0u64;
-                    for e in &ctx.demand.edges[ctx.edge_start[u]..ctx.edge_start[u + 1]] {
-                        let other = side[ctx.block_of[e.dst]];
-                        if other != 0 && other != side[b] {
-                            sent = sent.max(e.bytes);
+                // the prefix whose compute is nearest the left half's share
+                let mut acc = 0u128;
+                let mut cut = 0;
+                while cut < sorted.len() {
+                    let c = ctx.block_compute[sorted[cut]] as u128;
+                    if (2 * acc + c) * (sl + sr) > 2 * total * sl {
+                        break;
+                    }
+                    acc += c;
+                    cut += 1;
+                }
+                let cut = cut.clamp(left.len(), sorted.len() - right.len());
+                let (l, r) = sorted.split_at(cut);
+                for &b in l {
+                    side[b] = 1;
+                }
+                for &b in r {
+                    side[b] = 2;
+                }
+                let mut cost = 0u128;
+                for &b in &set {
+                    for &u in &ctx.blocks[b] {
+                        for e in &ctx.demand.edges[ctx.edge_start[u]..ctx.edge_start[u + 1]] {
+                            let ob = ctx.block_of[e.dst];
+                            if ob == b {
+                                continue;
+                            }
+                            let per_byte = match side[ob] {
+                                0 => {
+                                    let g = group_of[ob];
+                                    *to_group.entry((side[b], g)).or_insert_with(|| reach(if side[b] == 1 { left } else { right }, &groups[g]))
+                                }
+                                x if x != side[b] => between,
+                                _ => 0,
+                            };
+                            // counted from both ends when the edges go both ways, which is the same for every choice
+                            cost = cost.saturating_add((e.bytes as u128).saturating_mul(per_byte));
                         }
                     }
-                    across += sent as u128;
                 }
-            }
-            for &b in &set {
-                side[b] = 0;
-            }
-            if best.as_ref().is_none_or(|(a, _, _)| across < *a) {
-                best = Some((across, l.to_vec(), r.to_vec()));
+                for &b in &set {
+                    side[b] = 0;
+                }
+                if best.as_ref().is_none_or(|(c, _, _)| cost < *c) {
+                    best = Some((cost, l.to_vec(), r.to_vec()));
+                }
             }
         }
         let (_, l, r) = best?;
-        stack.push((r, right.to_vec()));
-        stack.push((l, left.to_vec()));
+        let (gl, gr) = (groups.len(), groups.len() + 1);
+        groups.push(left.to_vec());
+        groups.push(right.to_vec());
+        for &b in &l {
+            group_of[b] = gl;
+        }
+        for &b in &r {
+            group_of[b] = gr;
+        }
+        stack.push((r, gr));
+        stack.push((l, gl));
     }
     Some(assign)
 }
@@ -1357,28 +1423,78 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     if ctx.used != chain {
         dev_orders.push(("devices in map order", ctx.used.clone()));
     }
-    if ctx.used.len() <= nb {
+    let nd = ctx.supply.devices.len();
+    // every candidate built with the given shares of the compute per device
+    let build = |weight: &[u128], sized: &str, cands: &mut Vec<Candidate>| {
         for (oname, order) in &orders {
             let mut rev = order.clone();
             rev.reverse();
             for (way, o) in [("", order), (", backwards", &rev)] {
                 for (dname, devs) in &dev_orders {
-                    if let Some((a, obj)) = best_runs(ctx, o, devs) {
+                    if let Some((a, obj)) = best_runs(ctx, o, devs, weight) {
                         if pinned_ok(&a) {
-                            add(format!("consecutive runs by {oname}{way}, {dname}"), a, obj, &mut cands);
+                            add(format!("consecutive runs by {oname}{way}, {dname}, {sized}"), a, obj, cands);
                         }
                     }
                 }
             }
         }
         for (dname, devs) in &dev_orders {
-            if let Some(a) = bisect(ctx, &orders, devs) {
-                if pinned_ok(&a) {
-                    if let Some(o) = ctx.key(&a) {
-                        add(format!("recursive halving, {dname}"), a, o, &mut cands);
+            // halving along the order with the fewest bytes across at each level, and along each order alone
+            for only in core::iter::once(None).chain((0..orders.len()).map(Some)) {
+                for later in [false, true] {
+                    if let Some(a) = bisect(ctx, &orders, devs, weight, only, later) {
+                        if pinned_ok(&a) {
+                            if let Some(o) = ctx.key(&a) {
+                                let along = only.map_or("the order with the fewest bytes across".to_string(), |k| orders[k].0.clone());
+                                let side = if later { ", device chain cut at the later of equal places" } else { "" };
+                                add(format!("recursive halving by {along}{side}, {dname}, {sized}"), a, o, cands);
+                            }
+                        }
                     }
                 }
             }
+        }
+    };
+    if !exhaustive_done && ctx.used.len() <= nb {
+        let mut weight = vec![1u128; nd];
+        for &d in &ctx.used {
+            weight[d] = ctx.supply.devices[d].flops.max(1) as u128;
+        }
+        build(&weight, "sized to the devices' speeds", &mut cands);
+        // then sized to what each device has left of the step after its communication: from the best candidate so
+        // far, the time T* at which the devices' remaining times, times their speeds, add up to the whole compute
+        let total: u128 = ctx.block_compute.iter().map(|&c| c as u128).sum();
+        for round in 1..=3 {
+            let best = cands.iter().min_by(|x, y| x.objective.cmp(&y.objective).then_with(|| x.assign.cmp(&y.assign)));
+            let Some(best) = best else { break };
+            let Some(ev) = ctx.eval(&best.assign) else { break };
+            // communication time of each device in nanoseconds
+            let comm: Vec<u128> = (0..nd).map(|d| (ev.transfer_as[d] + ev.latency_as[d]) / AS_PER_NS).collect();
+            let flops = |d: usize| ctx.supply.devices[d].flops.max(1) as u128;
+            // compute done by time t (ns): sum of flops * (t - comm) / 1e9
+            let done = |t: u128| -> u128 { ctx.used.iter().map(|&d| flops(d) * t.saturating_sub(comm[d]) / 1_000_000_000).sum() };
+            let (mut lo, mut hi) = (0u128, 1u128);
+            while done(hi) < total && hi < u128::MAX >> 70 {
+                hi *= 2;
+            }
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if done(mid) >= total {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let mut next = vec![1u128; nd];
+            for &d in &ctx.used {
+                next[d] = (flops(d) * lo.saturating_sub(comm[d]) / 1_000_000).max(1);
+            }
+            if next == weight {
+                break;
+            }
+            weight = next;
+            build(&weight, &format!("sized to the time left after communication (round {round})"), &mut cands);
         }
     }
     let sort = |cands: &mut Vec<Candidate>| {
@@ -1416,7 +1532,8 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     }
     if cands.is_empty() {
         // say why: the first reason found for the simplest candidate
-        let a = match bisect(ctx, &orders, &chain) {
+        let flat = vec![1u128; ctx.supply.devices.len()];
+        let a = match bisect(ctx, &orders, &chain, &flat, None, false) {
             Some(a) => a,
             None => vec![ctx.used[0]; nb],
         };
@@ -1899,4 +2016,34 @@ impl Demand {
         }
         Ok(out)
     }
+}
+
+/// The objective of a given assignment (`device[u]`: the device of unit `u`), by the same evaluation the matcher
+/// uses, or the hard rule it breaks. For checking a split from elsewhere, and for comparing splits by hand.
+pub fn evaluate_assignment(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize]) -> Result<Objective, SplitError> {
+    if device.len() != demand.units.len() || device.iter().any(|&d| d >= supply.devices.len()) {
+        return Err(bad_input("assignment", "one device of the device map per unit is expected".to_string()));
+    }
+    let mut used: Vec<usize> = device.to_vec();
+    used.sort_unstable();
+    used.dedup();
+    let ctx = context(demand, supply, settings, used)?;
+    let mut of_block = vec![usize::MAX; ctx.blocks.len()];
+    for (u, &d) in device.iter().enumerate() {
+        let b = ctx.block_of[u];
+        if of_block[b] != usize::MAX && of_block[b] != d {
+            return Err(SplitError::plan_invalid("REQ-SP-1", format!("unit {u}"), "units that must share a device are on different devices"));
+        }
+        of_block[b] = d;
+    }
+    ctx.eval_why(&of_block).map(|e| e.objective)
+}
+
+/// Every candidate the search built for all devices of the map, best first: how it was built, its objective and
+/// its assignment (device per unit). For looking at what the matcher weighed.
+pub fn candidates(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Vec<(String, Objective, Vec<usize>)>, SplitError> {
+    let all: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    let ctx = context(demand, supply, settings, all)?;
+    let cands = search(&ctx, settings)?;
+    Ok(cands.into_iter().map(|c| (c.label, c.objective, ctx.block_of.iter().map(|&b| c.assign[b]).collect())).collect())
 }
