@@ -38,6 +38,16 @@
 //! every JSON reader reads exactly; `--floats decimal` writes readable decimals, which need a correctly rounding
 //! reader on the board.
 //!
+//! **The device map** (issue #561). `--devices` takes a `device.yaml`, or a whole number as the shorthand that
+//! generates the device map of that many identical devices on one wired network. The number of devices in `--split`
+//! (`rect:PXxPY`, `rows:N`, `greedy:N`, a list of speeds) is the same shorthand when `--devices` is not given, and
+//! must agree with the device map when it is (`E_BAD_INPUT` otherwise). `--split best` takes its devices and links
+//! for the cost model from a written device map; with the shorthand, and without `--devices` (4 devices, as before
+//! the device map existed), it keeps its placeholder figures. The device map the plan was made for is written to
+//! `DIR/device.yaml` (the text given, or the generated one) with its canonical `DIR/resource.yaml`. Errors of the
+//! device map are one line of JSON on the standard error output (exit status 1). The splits themselves are the
+//! fixed forms above; a split matched against the device map is `dyne-split-run --split match` for now.
+//!
 //! Writes `DIR/cfg_idx<i>.json` (publish to `dyne/cfg/<node id>` of the board that runs device `i`) and
 //! `DIR/expected.txt` (one line per device: `idx <i> crc32 0x........ vertices <n> links <ids>`). Without `--peers`
 //! the addresses are placeholders `<idx i>` to be replaced. Exits 2 if the firmware cannot carry the plan
@@ -49,6 +59,8 @@ use std::process::exit;
 use dyne_split::board::{board_configs, mlp_board_configs, wave_board_configs, Floats, HeatGrid, MlpNet, WaveGrid};
 use dyne_split::boards_sim::run_boards;
 use dyne_split::build::{mlp_rows, rectangles};
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::error::{write_file_atomic, SplitError};
 use dyne_split::netrun::NetOptions;
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::Split;
@@ -72,7 +84,7 @@ fn main() {
     let (mut model, mut dynm, mut seed) =
         ("heat".to_string(), "crates/split-actor/models/test-67-48-48-8.dynm".to_string(), 1u64);
     let mut floats = Floats::Exact;
-    let (mut devices_n, mut check_wasm, mut net_opt) = (4usize, None::<String>, "0.1,2000,2000".to_string());
+    let (mut devices_arg, mut check_wasm, mut net_opt) = (None::<String>, None::<String>, "0.1,2000,2000".to_string());
     let (mut nu2, mut h_wave, mut gauss) = (0.25f64, 0.025f64, "0.3,0.6,0.08,1.0".to_string());
     while let Some(k) = a.next() {
         let v = a.next().unwrap_or_else(|| die(&format!("{k} needs a value")));
@@ -91,7 +103,7 @@ fn main() {
             "--nu2" => nu2 = v.parse().unwrap_or_else(|_| die("bad --nu2")),
             "--h" => h_wave = v.parse().unwrap_or_else(|_| die("bad --h")),
             "--gauss" => gauss = v,
-            "--devices" => devices_n = v.parse().unwrap_or_else(|_| die("bad --devices")),
+            "--devices" => devices_arg = Some(v),
             "--check-wasm" => check_wasm = Some(v),
             "--net" => net_opt = v,
             "--input-seed" => seed = v.parse().unwrap_or_else(|_| die("bad --input-seed")),
@@ -106,6 +118,11 @@ fn main() {
         }
     }
     let out = out.unwrap_or_else(|| die("--out DIR is required"));
+    // the device map (issue #561): a device.yaml, or a whole number as the shorthand that generates one
+    let given = devices_arg.as_deref().map(|v| DeviceMapInput::from_arg(Some(v)).unwrap_or_else(|e| e.exit()));
+    let given_resource = given.as_ref().map(|m| m.resource().unwrap_or_else(|e| e.exit()));
+    // --split best without --devices keeps its 4 equal devices (see the note at the top)
+    let devices_n = given.as_ref().map_or(4, |m| m.map.devices.len());
     let g: Vec<usize> = nums(&grid, 'x');
     let h: Vec<usize> = nums(&hot, ',');
     let t: Vec<f64> = nums(&temps, ',');
@@ -157,7 +174,11 @@ fn main() {
         d
     };
     let s = if split == "best" {
-        let d = equal(devices_n);
+        // a written device map gives the cost model its devices and links; the shorthand keeps the placeholders
+        let d = match (&given, &given_resource) {
+            (Some(m), Some(r)) if m.generated_from_nodes.is_none() => r.graph().to_devices(),
+            _ => equal(devices_n),
+        };
         let mut cands: Vec<(String, Split)> = Vec::new();
         match &net {
             None => {
@@ -217,6 +238,21 @@ fn main() {
         }
     };
     let nd = s.device.iter().max().map_or(0, |m| m + 1);
+    // The split's number of devices and the device map must agree. Without --devices, the number in --split
+    // (rect:PXxPY, rows:N, greedy:N, a list of speeds) is the shorthand that generates the map.
+    let (map, resource) = match (given, given_resource) {
+        (Some(m), Some(r)) => {
+            if m.map.devices.len() != nd {
+                SplitError::bad_input("--devices", format!("the device map has {} devices and --split {split} uses {nd}", m.map.devices.len())).exit()
+            }
+            (m, r)
+        }
+        _ => {
+            let m = DeviceMapInput::from_nodes(nd).unwrap_or_else(|e| e.exit());
+            let r = m.resource().unwrap_or_else(|e| e.exit());
+            (m, r)
+        }
+    };
     let peers: Vec<String> = match peers {
         Some(p) => p.split(',').map(|x| x.trim().to_string()).collect(),
         None => (0..nd).map(|i| format!("<idx {i}>")).collect(),
@@ -269,6 +305,9 @@ fn main() {
         checked = Some(line);
     }
     std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+    // what the plan was made for: the device map as given or generated, and its canonical resource.yaml
+    write_file_atomic(format!("{out}/device.yaml"), map.yaml.as_bytes()).unwrap_or_else(|e| e.exit());
+    write_file_atomic(format!("{out}/resource.yaml"), resource.to_yaml().as_bytes()).unwrap_or_else(|e| e.exit());
     let mut expected = String::new();
     for b in &boards {
         std::fs::write(format!("{out}/cfg_idx{}.json", b.idx), &b.json).unwrap_or_else(|e| die(&format!("{e}")));
