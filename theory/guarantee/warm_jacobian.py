@@ -26,8 +26,14 @@ TABLE = os.path.join(HERE, 'warm_jacobian.txt')
 POINTS = 65
 # (a, k, b) and the simulator's measured limit r_obs from #520
 CASES = [((31, 3, 31), 0.5572), ((30, 4, 31), 0.5426), ((30, 5, 30), 0.5297), ((28, 8, 29), 0.5132)]
-# the fresh-start linearisation's radius at r = 0.50 (#555), for comparison
 TOL = 0.005
+# #520's instability test: max|u| above 10 times its initial maximum (1); such a row's matrix is not used
+DIVERGED = 10.0
+
+
+# the slow mode's exact one-step factor under the explicit update, 1 - 4 r sin^2(pi h / 2), for reference
+def slow_factor(r):
+    return 1.0 - 4.0 * r * np.sin(np.pi / (POINTS - 1) / 2.0) ** 2
 
 
 def reduce_line(line):
@@ -36,6 +42,8 @@ def reduce_line(line):
     assert f[0] == 'wjac', line[:40]
     a, k, b, r, w = f[1], f[2], f[3], f[4], f[5]
     max_u, change = float(f[6]), float(f[7])
+    if not (max_u <= DIVERGED):
+        return f'wrho {a} {k} {b} {r} {w} {max_u:.3e} {change:.3e} diverged'
     jac = np.array([float(x) for x in f[8:]]).reshape(POINTS, POINTS)
     ev = np.linalg.eigvals(jac)
     top = ev[np.argmax(np.abs(ev))]
@@ -50,16 +58,19 @@ def load(path):
         if not line.startswith('wrho '):
             continue
         f = line.split()
-        rows[(int(f[1]), int(f[2]), int(f[3]), f[4])] = (float(f[6]), float(f[7]), float(f[8]), float(f[9]),
-                                                          float(f[10]))
+        rho = float('inf') if f[8] == 'diverged' else float(f[8])
+        rows[(int(f[1]), int(f[2]), int(f[3]), f[4])] = (float(f[6]), float(f[7]), rho)
     return rows
 
 
 def crossing(rs, rhos):
-    """The first r where rho reaches 1, interpolated linearly; None if it stays below or starts above."""
+    """The first r where rho reaches 1, interpolated linearly (a diverged row counts as reaching 1 at its r);
+    None if it stays below or starts above."""
     if rhos[0] >= 1.0:
         return None
     for i in range(1, len(rs)):
+        if rhos[i] == float('inf'):
+            return rs[i]
         if rhos[i] >= 1.0:
             return rs[i - 1] + (1.0 - rhos[i - 1]) * (rs[i] - rs[i - 1]) / (rhos[i] - rhos[i - 1])
     return None
@@ -98,7 +109,9 @@ def main():
             h2 = h2 and abs(cr - obs) <= TOL
             res = f'{cr - obs:+.4f}'
             crs = f'{cr:.4f}'
-        print(f'L{a} | F{k} | L{b}  {crs:>8}  {obs:.4f}  {res:>8}  ' + ' '.join(f'{x:.4f}' for x in rhos))
+        print(f'L{a} | F{k} | L{b}  {crs:>8}  {obs:.4f}  {res:>8}  '
+              + ' '.join('div.  ' if x == float('inf') else f'{x:.4f}' for x in rhos))
+    print('slow mode\'s exact factor          ' + ' '.join(f'{slow_factor(float(r)):.4f}' for r in rs))
     for (a, k, b), _ in CASES:
         r0 = rs[0]
         mu, ch = rows[(a, k, b, r0)][0], rows[(a, k, b, r0)][1]
