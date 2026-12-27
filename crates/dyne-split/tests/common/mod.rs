@@ -181,6 +181,57 @@ pub fn model_with(nodes: &[Vec<u8>], constants: &[Vec<u8>], inputs: &[Input<'_>]
     m
 }
 
+/// [`model_with`] that also declares the shapes of values in between (`value_info`), as ONNX's shape inference
+/// writes them.
+pub fn model_declaring(nodes: &[Vec<u8>], constants: &[Vec<u8>], inputs: &[Input<'_>], outputs: &[&str], values: &[(&str, &[usize])], wide: bool, opset: u64) -> Vec<u8> {
+    let whole = model_with(nodes, constants, inputs, outputs, wide, opset);
+    // the graph is the first field (7); append the declarations to it and write the model again
+    let mut graph = Vec::new();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < whole.len() {
+        let start = i;
+        let (mut tag, mut shift) = (0u64, 0);
+        loop {
+            tag |= u64::from(whole[i] & 0x7f) << shift;
+            shift += 7;
+            i += 1;
+            if whole[i - 1] & 0x80 == 0 {
+                break;
+            }
+        }
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            len |= usize::from(whole[i] & 0x7f) << shift;
+            shift += 7;
+            i += 1;
+            if whole[i - 1] & 0x80 == 0 {
+                break;
+            }
+        }
+        if tag >> 3 == 7 {
+            graph = whole[i..i + len].to_vec();
+        } else {
+            rest.extend_from_slice(&whole[start..i + len]);
+        }
+        i += len;
+    }
+    for (name, dims) in values {
+        let mut shape = Vec::new();
+        for &d in *dims {
+            shape.extend(bytes_field(1, &int_field(1, d as u64)));
+        }
+        let mut t = int_field(1, if wide { 11 } else { 1 });
+        t.extend(bytes_field(2, &shape));
+        let mut v = bytes_field(1, name.as_bytes());
+        v.extend(bytes_field(2, &bytes_field(1, &t)));
+        graph.extend(bytes_field(13, &v));
+    }
+    let mut m = bytes_field(7, &graph);
+    m.extend(rest);
+    m
+}
+
 /// A model with one floating-point input `x` of the given shape and one output `y`, operator set 20.
 pub fn model(nodes: &[Vec<u8>], constants: &[Vec<u8>], x_dims: &[usize], wide: bool) -> Vec<u8> {
     let dims: Vec<Option<usize>> = x_dims.iter().map(|&d| Some(d)).collect();

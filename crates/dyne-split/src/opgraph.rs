@@ -343,6 +343,10 @@ pub enum Op {
     /// `Resize` by interpolation: output element `i` is the sum of `weight * x[element]` over
     /// `taps[start[i]..start[i + 1]]`, in this order; the weights are fixed when the model is read.
     Interpolate { x: ValueId, start: Vec<u32>, taps: Vec<(u32, f64)> },
+    /// Output number `output` of fallback block `block` ([`OpGraph::fallback`]): nodes without an implementation
+    /// of Dyne's own, run as a whole by ONNX Runtime from the values `inputs` (the block's inputs, in its
+    /// order). It has no backward computation.
+    Fallback { block: usize, inputs: Vec<ValueId>, output: usize },
     /// `Einsum`: output element `i` is the sum, over the positions `terms` of the summed labels in row-major
     /// order, of the product of one element of every operand: operand `k` reads element
     /// `out_part[k][i] + sum_part[k][t]`.
@@ -374,6 +378,7 @@ impl Op {
             Op::Einsum { operands, .. } => operands.clone(),
             Op::ConvTranspose { x, w, b, .. } => [Some(*x), Some(*w), *b].into_iter().flatten().collect(),
             Op::Interpolate { x, .. } => vec![*x],
+            Op::Fallback { inputs, .. } => inputs.clone(),
             Op::BatchNorm { x, scale, bias, mean, var, .. } => vec![*x, *scale, *bias, *mean, *var],
         }
     }
@@ -414,6 +419,8 @@ pub struct OpGraph {
     pub outputs: Vec<ValueId>,
     /// The parameters: the constants a training step updates, in the order of the file.
     pub params: Vec<ValueId>,
+    /// The fallback blocks the model was read with ([`OpGraph::from_onnx_with_fallback`]); empty otherwise.
+    pub fallback: Vec<crate::fallback::FallbackBlock>,
 }
 
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
@@ -474,19 +481,30 @@ impl OpGraph {
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
     /// on them (`Gather` and `ScatterND` of computed values, shapes, axes) stop with `E_DYNAMIC_SHAPE`.
     pub fn from_onnx(bytes: &[u8], input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
-        OpGraph::from_onnx_in(bytes, None, input_shapes)
+        OpGraph::from_onnx_in(bytes, None, input_shapes, &[])
     }
 
-    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+    /// [`OpGraph::from_onnx`] for a model with operators Dyne does not implement: `blocks` are its fallback
+    /// blocks ([`crate::fallback::find`] or [`crate::fallback::require`] of the same bytes). Every output of a
+    /// block becomes a node [`Op::Fallback`] whose elements are points; its shape is the one the file declares
+    /// for it (`E_DYNAMIC_SHAPE` if it declares none). An operator that is neither read here nor in a block
+    /// still stops with `E_UNSUPPORTED_OP`. `dir`: the model's directory, for weights in separate files.
+    pub fn from_onnx_with_fallback(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock]) -> SplitResult<OpGraph> {
+        OpGraph::from_onnx_in(bytes, dir, input_shapes, blocks)
+    }
+
+    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock]) -> SplitResult<OpGraph> {
         let coverage = onnx_ops::scan_bytes(bytes)?;
-        let unsupported: Vec<UnsupportedOp> = coverage
-            .ops
-            .iter()
-            .filter(|o| !reads("", &o.op))
-            .map(|o| UnsupportedOp { op: o.op.clone(), count: o.count, first_node: o.first_node.clone(), first_node_index: o.first_node_index })
-            .collect();
-        if !unsupported.is_empty() {
-            return Err(SplitError::unsupported_op(unsupported));
+        if blocks.is_empty() {
+            let unsupported: Vec<UnsupportedOp> = coverage
+                .ops
+                .iter()
+                .filter(|o| !reads("", &o.op))
+                .map(|o| UnsupportedOp { op: o.op.clone(), count: o.count, first_node: o.first_node.clone(), first_node_index: o.first_node_index })
+                .collect();
+            if !unsupported.is_empty() {
+                return Err(SplitError::unsupported_op(unsupported));
+            }
         }
         let version = coverage.opset.unwrap_or(1);
         if !(onnx_ops::OPSET_MIN..=onnx_ops::OPSET_MAX).contains(&version) {
@@ -529,7 +547,7 @@ impl OpGraph {
             [f] => f,
             _ => return Err(SplitError::mode_unsupported("exact", "the model mixes 32-bit and 64-bit floating point: an exact split needs one number format on all devices")),
         };
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
         for n in &model.nodes {
             for name in &n.inputs {
                 *b.readers.entry(name.clone()).or_insert(0) += 1;
@@ -572,8 +590,76 @@ impl OpGraph {
                 b.g.params.push(v);
             }
         }
-        for n in &model.nodes {
-            b.node(n)?;
+        // with blocks: a node outside every block that is not read here stops the model, all such listed
+        let mut block_of: Vec<Option<usize>> = vec![None; model.nodes.len()];
+        for (k, block) in blocks.iter().enumerate() {
+            for &node in &block.nodes {
+                *block_of.get_mut(node).ok_or_else(|| bad("fallback", format!("a block names node {node} and the model has {}", model.nodes.len())))? = Some(k);
+            }
+        }
+        if !blocks.is_empty() {
+            let mut unsupported: Vec<UnsupportedOp> = Vec::new();
+            for (k, n) in model.nodes.iter().enumerate() {
+                if block_of[k].is_none() && !reads("", &n.op) {
+                    match unsupported.iter_mut().find(|u| u.op == n.op) {
+                        Some(u) => u.count += 1,
+                        None => unsupported.push(UnsupportedOp { op: n.op.clone(), count: 1, first_node: n.name.clone(), first_node_index: k as u64 }),
+                    }
+                }
+            }
+            if !unsupported.is_empty() {
+                unsupported.sort_by(|a, b| a.op.cmp(&b.op));
+                return Err(SplitError::unsupported_op(unsupported));
+            }
+            b.g.fallback = blocks.to_vec();
+        }
+        let declared = if blocks.is_empty() { BTreeMap::new() } else { declared_values(bytes)? };
+        // the nodes in the order of the file, a block where its last node is; a node of Dyne's own may read a
+        // block's output before the block's last node comes, so what cannot be read yet waits
+        enum Item {
+            Node(usize),
+            Block(usize),
+        }
+        let mut waiting: Vec<Item> = Vec::new();
+        for k in 0..model.nodes.len() {
+            match block_of[k] {
+                None => waiting.push(Item::Node(k)),
+                Some(blk) if blocks[blk].nodes.iter().max() == Some(&k) => waiting.push(Item::Block(blk)),
+                Some(_) => {}
+            }
+        }
+        while !waiting.is_empty() {
+            let mut later: Vec<Item> = Vec::new();
+            let before = waiting.len();
+            for item in waiting {
+                let ready = |names: &[String]| names.iter().all(|s| s.is_empty() || b.names.contains_key(s));
+                match item {
+                    Item::Node(k) if blocks.is_empty() || ready(&model.nodes[k].inputs) => b.node(&model.nodes[k])?,
+                    Item::Block(blk) if ready(&blocks[blk].inputs) => {
+                        let block = &blocks[blk];
+                        let inputs: Vec<ValueId> = block.inputs.iter().map(|name| b.names[name]).collect();
+                        for (output, name) in block.outputs.iter().enumerate() {
+                            let info: &onnx_ops::ValueInfo = declared.get(name).ok_or_else(|| SplitError::dynamic_shape(name.clone()))?;
+                            let dims: Vec<usize> = match &info.shape {
+                                Some(dims) if dims.iter().all(|d| d.is_some()) => dims.iter().map(|d| d.unwrap() as usize).collect(),
+                                _ => return Err(SplitError::dynamic_shape(name.clone())),
+                            };
+                            let int = match info.elem_type {
+                                1 | 11 => false,
+                                7 => true,
+                                other => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(other), format!("output {name} of a fallback block"))),
+                            };
+                            let out = b.push(name, dims, int, Kind::Node(b.g.nodes.len()));
+                            b.g.nodes.push(OpNode { name: block.node_names.first().cloned().unwrap_or_default(), onnx_op: block.operators.join("+"), op: Op::Fallback { block: blk, inputs: inputs.clone(), output }, out });
+                        }
+                    }
+                    other => later.push(other),
+                }
+            }
+            if later.len() == before {
+                return Err(bad("ONNX model", "some nodes read values that are never computed"));
+            }
+            waiting = later;
         }
         for name in &model.outputs {
             let v = *b.names.get(name).ok_or_else(|| bad("ONNX model", format!("the output {name} is not computed")))?;
@@ -611,7 +697,7 @@ impl OpGraph {
     /// from the model's directory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let path = path.as_ref();
-        OpGraph::from_onnx_in(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, path.parent(), input_shapes)
+        OpGraph::from_onnx_in(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, path.parent(), input_shapes, &[])
     }
 
     /// Whether any element of `v` is given at run time or computed (not stored in the model).
@@ -637,6 +723,25 @@ impl OpGraph {
             _ => None,
         }
     }
+}
+
+/// The values a model declares with a type and a shape: its inputs, its outputs and the values in between that
+/// it lists (`GraphProto.input` = 11, `output` = 12, `value_info` = 13), by name.
+fn declared_values(bytes: &[u8]) -> SplitResult<BTreeMap<String, onnx_ops::ValueInfo>> {
+    use crate::onnx_run::{Pb, Val};
+    let mut out = BTreeMap::new();
+    let mut p = Pb::new(bytes);
+    while let Some((field, val)) = p.next()? {
+        let (7, Val::Bytes(graph)) = (field, val) else { continue };
+        let mut g = Pb::new(graph);
+        while let Some((field, val)) = g.next()? {
+            if let (11..=13, Val::Bytes(v)) = (field, val) {
+                let info = onnx_ops::value_info(v)?;
+                out.insert(info.name.clone(), info);
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---- reading an ONNX model ----
@@ -2045,7 +2150,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
     // `all_stored`: every operand is taken as stored. For a single node that is no loss, and it lets an
     // operator whose output's shape depends on an operand's values (Range) be evaluated.
     let build = |all_stored: bool| -> SplitResult<(Builder, Vec<Tensor>)> {
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
         let mut given: Vec<Tensor> = Vec::new();
         for (name, t) in n.inputs.iter().zip(args) {
             let Some(t) = t else { continue };

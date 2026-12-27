@@ -49,6 +49,7 @@ use std::vec::Vec;
 use crate::error::{SplitError, SplitResult};
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS};
+use crate::fallback::Runner;
 use crate::ops::{Operator, Values};
 
 const FREE: u32 = u32::MAX;
@@ -251,6 +252,9 @@ struct State<'g> {
     grad: Vec<Vec<f64>>,
     split: Option<Split>,
     outside: Option<Outside<'g>>,
+    /// what runs fallback blocks, and which blocks have been run
+    runner: Option<&'g dyn Runner>,
+    ran: Vec<bool>,
     /// two numbers of the row last computed for (node, first element of the row, device)
     row: Option<((usize, usize, u32), (f64, f64))>,
     err: Option<SplitError>,
@@ -517,6 +521,16 @@ impl<'g> State<'g> {
                 }
                 acc
             }
+            // a block is run as a whole (`run_forward`); here it only says what an output element reads:
+            // everything the block is given
+            Op::Fallback { inputs, .. } => {
+                for &v in inputs {
+                    for e in 0..g.values[v].len() {
+                        self.rd(d, v, e);
+                    }
+                }
+                f64::NAN
+            }
             Op::Einsum { operands, out_part, sum_part } => {
                 let mut acc = 0.0;
                 for t in 0..sum_part[0].len() {
@@ -705,6 +719,8 @@ impl<'g> State<'g> {
                     self.put(d, *x, e as usize, f.m(weight, gi));
                 }
             }
+            // a training step with a block is refused before it starts
+            Op::Fallback { .. } => {}
             Op::Einsum { operands, out_part, sum_part } => {
                 // each operand's element gets the gradient times the product of the other operands' elements,
                 // multiplied from the left
@@ -763,6 +779,17 @@ impl<'g> State<'g> {
         for (k, node) in g.nodes.iter().enumerate() {
             let out = node.out;
             let elementwise = node.op.is_elementwise();
+            if let Op::Fallback { block, inputs, .. } = &node.op {
+                self.run_block(*block, inputs)?;
+                // every element of a block's outputs reads all of the block's inputs: what is sent for it
+                if self.split.is_some() {
+                    for i in 0..g.values[out].len() {
+                        let d = self.split.as_ref().expect("a split").owner[out][i];
+                        self.forward(k, i, d);
+                    }
+                }
+                continue;
+            }
             for i in 0..g.values[out].len() {
                 let d = match &self.split {
                     None => 0,
@@ -781,6 +808,49 @@ impl<'g> State<'g> {
             }
         }
         Ok(())
+    }
+
+    /// Runs fallback block `block` once, from the values `inputs`, and stores all of its outputs.
+    fn run_block(&mut self, block: usize, inputs: &[usize]) -> SplitResult<()> {
+        let g = self.g;
+        if self.ran.get(block).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let description = &g.fallback[block];
+        let given: Vec<Tensor> = inputs.iter().map(|&v| self.tensor_of(v)).collect();
+        let results = match self.runner {
+            Some(r) => r.run(description, &given)?,
+            None => crate::fallback::NoRunner.run(description, &given)?,
+        };
+        if results.len() != description.outputs.len() {
+            return Err(bad("fallback", format!("the runner gave {} values for a block of {} outputs", results.len(), description.outputs.len())));
+        }
+        for node in &g.nodes {
+            let Op::Fallback { block: b, output, .. } = &node.op else { continue };
+            if *b != block {
+                continue;
+            }
+            let (t, value) = (&results[*output], &g.values[node.out]);
+            if t.dims != value.dims || (t.dtype == Dtype::I64) != value.int {
+                return Err(bad("fallback", format!("output {} of a block has shape {:?} ({:?}) and the model declares {:?}", value.name, t.dims, t.dtype, value.dims)));
+            }
+            self.val[node.out] = Cow::Owned(if value.int { t.data.clone() } else { t.data.iter().map(|&x| self.f.r(x)).collect() });
+        }
+        if self.ran.len() <= block {
+            self.ran.resize(block + 1, false);
+        }
+        self.ran[block] = true;
+        Ok(())
+    }
+
+    fn tensor_of(&self, v: usize) -> Tensor {
+        let value = &self.g.values[v];
+        let dtype = match (value.int, self.f) {
+            (true, _) => Dtype::I64,
+            (false, Format::F32) => Dtype::F32,
+            (false, Format::F64) => Dtype::F64,
+        };
+        Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: (0..value.len()).map(|e| self.pk(v, e)).collect() }
     }
 
     fn outputs(&self) -> Vec<Tensor> {
@@ -857,7 +927,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usiz
             Some(Split { nd, words, bytes, owner, held, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd] })
         }
     };
-    Ok(State { g, f, val, grad, split, outside: None, row: None, err: None })
+    Ok(State { g, f, val, grad, split, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -874,7 +944,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, outside: None, row: None, err: None };
+    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -884,7 +954,13 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
 
 /// Runs the model on one device: one tensor per model output.
 pub fn infer(g: &OpGraph, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
+    infer_with(g, inputs, &crate::fallback::NoRunner)
+}
+
+/// [`infer`] of a model with fallback blocks ([`OpGraph::from_onnx_with_fallback`]): `runner` runs them.
+pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<Vec<Tensor>> {
     let mut st = prepare(g, inputs, None, false)?;
+    st.runner = Some(runner);
     st.run_forward()?;
     Ok(st.outputs())
 }
@@ -926,7 +1002,27 @@ fn memory(g: &OpGraph, s: &Split) -> Vec<u64> {
 /// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
 /// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
 pub fn infer_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor]) -> SplitResult<SplitRun> {
+    infer_split_with(g, device_of_point, inputs, &crate::fallback::NoRunner)
+}
+
+/// [`infer_split`] of a model with fallback blocks: `runner` runs them. All points of one block must be on one
+/// device (a block is not cut); with a block the result equals one device as far as the runner repeats itself,
+/// not by construction.
+pub fn infer_split_with(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<SplitRun> {
     let mut st = prepare(g, inputs, Some(device_of_point), false)?;
+    st.runner = Some(runner);
+    if let Some(s) = &st.split {
+        let mut device_of_block: Vec<Option<u32>> = vec![None; g.fallback.len()];
+        for node in &g.nodes {
+            if let Op::Fallback { block, .. } = &node.op {
+                for &d in &s.owner[node.out] {
+                    if *device_of_block[*block].get_or_insert(d) != d {
+                        return Err(bad("device_of_point", format!("the points of fallback block {block} are on several devices: a block is not cut")));
+                    }
+                }
+            }
+        }
+    }
     st.run_forward()?;
     let outputs = st.outputs();
     let s = st.split.expect("a split");
@@ -979,6 +1075,10 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     let count: usize = g.outputs.iter().map(|&v| g.values[v].len()).sum();
     if count == 0 {
         return Err(bad("outputs", "the model has no output element"));
+    }
+    // a part run by ONNX Runtime cannot be trained
+    if let Some(block) = g.fallback.first() {
+        return Err(crate::fallback::no_device(block, "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
     // as in `crate::train`: a model with a Clip can be run and cannot be trained
     let clips: Vec<&crate::opgraph::OpNode> = g.nodes.iter().filter(|n| matches!(n.op, Op::Unary { f: Unary::Clip(..), .. })).collect();
@@ -1108,7 +1208,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 
@@ -1228,6 +1328,8 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Binary::Equal => (1, 0),
         },
         Op::Where { .. } => (1, 1),
+        // counted for the block as a whole (`crate::opcoupling`)
+        Op::Fallback { .. } => (0, 0),
         Op::ConvTranspose { w, b, group, win, .. } => {
             let mut taps = 0u64;
             win.sources(i % win.in_len(), |_, _| taps += 1);
