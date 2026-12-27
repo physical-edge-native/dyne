@@ -614,6 +614,8 @@ mod tests {
         }
         let mut d = Declared::new();
         d.field.conserved = Some("heat".to_string());
+        // the built-in heat runs in flux form; declared like it, the graph is the same graph
+        d.field.form = crate::coupling::ExchangeForm::Flux;
         d.rate_hz = Rational::from_int(1000);
         d.kind = Kind::Flux;
         d.timescale_s = Timescale::Seconds(r(1, 250)); // dx² / alpha
@@ -624,6 +626,10 @@ mod tests {
         assert_eq!(analysis.method, "central_difference");
         assert_eq!(dcg::sha256_hex(&hand), dcg::sha256_hex(&built));
         assert_eq!(dcg::canonical(&hand), dcg::canonical(&built));
+        // declared for a run that exchanges values: another graph, since a plan would count other bytes
+        let mut as_values = d.clone();
+        as_values.field.form = crate::coupling::ExchangeForm::Values;
+        assert_ne!(dcg::sha256_hex(&vertex_model_analysed(&p, &HandHeat(40), &as_values).unwrap().0), dcg::sha256_hex(&built));
         // declared instead of measured: the same graph
         let quarter = |_: usize, _: usize| r(1, 4);
         d.strength = Some(&quarter);

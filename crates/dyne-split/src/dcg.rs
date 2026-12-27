@@ -7,7 +7,7 @@
 //! ```json
 //! {"version":1,
 //! "fields":[
-//! {"id":0,"reach":{"kind":"finite","hops":1},"solve":"explicit","conserved":"heat","label":"temperature"}
+//! {"id":0,"reach":{"kind":"finite","hops":1},"solve":"explicit","conserved":"heat","form":"flux","label":"temperature"}
 //! ],
 //! "units":[
 //! {"id":0,"field":0,"compute":6,"memory":8,"rate_hz":"1000/1","pin":null,"pos":[0.0,0.0,0.0],"group":null,"sensor":null},
@@ -24,13 +24,14 @@
 //!
 //! The reader is more forgiving than the writer: keys may come in any order, lists in any order; a number may be
 //! written as a JSON number or a decimal string (`0.2` is read as exactly `1/5`); `pin`, `pos`, `group`, `sensor`,
-//! `conserved`, `label`, `raw` (false), `span` (1), `solve` (explicit), `base` and `factor` may be left out. Of
+//! `conserved`, `label`, `form` (values), `raw` (false), `span` (1), `solve` (explicit), `base` and `factor` may be left out. Of
 //! `strength`, `base` and `factor`, `strength` alone means `base = strength`, `factor = 1`; when all are given they
 //! must agree. An unknown key is an error.
 //!
 //! The **content hash** ([`sha256_hex`]) is the SHA-256 of [`canonical`]: the same text without the fields'
-//! `label`s and `form`s (`"form":"flux"` says that the field's run exchanges fluxes; left out for values), because
-//! a name shown to people and the way a run exchanges are not part of the graph. So the hash does not depend on the order in
+//! `label`s, because a name shown to people is not part of the graph. A field's `form` (`"values"` or `"flux"`: what
+//! its run sends over an interface) is part of it: a plan counts an interface's bytes by it, and what changes a
+//! plan must be covered by the hash the plan records. A file without the key means `"values"`. So the hash does not depend on the order in
 //! which the graph was built or on the names.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
@@ -72,12 +73,10 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         }
         let _ = write!(o, ",\"solve\":\"{}\",\"conserved\":", f.solve.name());
         write_opt_str(&mut o, &f.conserved);
+        let _ = write!(o, ",\"form\":\"{}\"", f.form.name());
         if labels && !f.label.is_empty() {
             o.push_str(",\"label\":");
             json::write_str(&mut o, &f.label);
-        }
-        if labels && f.form == ExchangeForm::Flux {
-            o.push_str(",\"form\":\"flux\"");
         }
         o.push('}');
     }
@@ -401,8 +400,8 @@ mod tests {
         let g2 = CouplingGraph::new(f2, u2, c2).unwrap();
         assert_eq!(sha256_hex(&g), sha256_hex(&g2));
         assert_ne!(to_text(&g), to_text(&g2));
-        assert!(!canonical(&g).contains("label") && !canonical(&g).contains("form"));
-        assert!(to_text(&g).contains("\"form\":\"flux\""));
+        assert!(!canonical(&g).contains("label"));
+        assert!(canonical(&g).contains("\"form\":\"flux\"") && canonical(&g).contains("\"form\":\"values\""));
     }
 
     #[test]
@@ -438,6 +437,9 @@ mod tests {
         let mut u2 = u.clone();
         u2[4].memory = 2;
         assert_ne!(h, sha256_hex(&CouplingGraph::new(f.clone(), u2, c.clone()).unwrap()));
+        let mut f3 = f.clone();
+        f3[0].form = ExchangeForm::Values;
+        assert_ne!(h, sha256_hex(&CouplingGraph::new(f3, u.clone(), c.clone()).unwrap()));
         let mut f2 = f;
         f2[1].reach = Reach::Finite { hops: 1 };
         assert_ne!(h, sha256_hex(&CouplingGraph::new(f2, u, c).unwrap()));

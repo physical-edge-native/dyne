@@ -232,10 +232,9 @@ pub struct Field {
     /// A name to show to a person. It is **not** part of the graph's content: it does not enter the canonical
     /// bytes or the hash, and nothing may be decided on it.
     pub label: String,
-    /// What the field's run sends over an interface. It says how the entry's solver exchanges, not what depends
-    /// on what, so like the label it is **not** part of the graph's content (canonical bytes and hash): the same
-    /// equation written for a run in another form is the same graph. A plan reads it to count an interface's bytes
-    /// and records it as `exchange.form`.
+    /// What the field's run sends over an interface. A plan counts an interface's bytes by it and records it as
+    /// `exchange.form`, so it is part of the graph's content (canonical bytes and hash): the same graph always
+    /// gives the same plan. A graph given without it means `Values`.
     pub form: ExchangeForm,
 }
 
