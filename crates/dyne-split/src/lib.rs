@@ -56,6 +56,8 @@ pub mod error;
 pub mod exec;
 #[cfg(feature = "std")]
 pub mod fixed;
+#[cfg(feature = "std")]
+pub mod fixed_run;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
