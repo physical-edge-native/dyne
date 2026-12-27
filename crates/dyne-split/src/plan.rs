@@ -1096,7 +1096,18 @@ fn decisions(
             ),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    if !m.ruled_out_devices.is_empty() {
+        let ids: Vec<String> = m.ruled_out_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-MAP-10".to_string(),
+            source: vec!["device".to_string(), "equation".to_string()],
+            evidence: vec![("ruled_out_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: every unit has a coupling that is too fast for the way to a device in the cloud.", ids.join(", ")),
+        });
+    }
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,

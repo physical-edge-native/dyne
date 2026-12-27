@@ -687,6 +687,8 @@ pub struct Matching {
     pub unused_devices: Vec<usize>,
     /// Those of `unused_devices` that no network joins to the devices in use.
     pub unreachable_devices: Vec<usize>,
+    /// Those of `unused_devices` on which the mandatory rules allow no unit (the cloud rule, REQ-MAP-10).
+    pub ruled_out_devices: Vec<usize>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
     /// The denominator of [`Objective::t_exact`].
@@ -749,6 +751,11 @@ struct Ctx<'a> {
     block_pin: Vec<Option<usize>>,
     block_sensors: Vec<Vec<String>>,
     block_devices: Vec<Option<Vec<usize>>>,
+    /// for a cloud device: the latency in nanoseconds of the way to the nearest device that is not in the
+    /// cloud (0 for any other device); and for every block the longest such latency it tolerates: the smallest
+    /// `timescale_s / latency_factor` over all edges of its units, cut or not
+    cloud_lat: Vec<u128>,
+    block_tolerates: Vec<u128>,
     /// when units and devices have positions: for every block and device, the sum of the distances from the
     /// block's units to the device in micrometres, row-major over all devices
     block_dist: Option<Vec<u128>>,
@@ -795,6 +802,10 @@ struct Eval {
 impl<'a> Ctx<'a> {
     fn allowed(&self, block: usize, dev: usize) -> bool {
         if self.block_pin[block].is_some_and(|p| p != dev) {
+            return false;
+        }
+        // the cloud: only what is slow against the way there (REQ-MAP-10)
+        if self.cloud_lat[dev] > self.block_tolerates[block] {
             return false;
         }
         match &self.block_devices[block] {
@@ -1898,6 +1909,23 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
         }
     }
+    let mut cloud_lat = vec![0u128; nd_all];
+    let mut block_tolerates = vec![u128::MAX; nb];
+    if used.iter().any(|&d| supply.devices[d].cloud) {
+        for &c in used.iter().filter(|&&d| supply.devices[d].cloud) {
+            let ways = used.iter().filter(|&&d| !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|&d| pair_lat[c * nd_all + d]);
+            cloud_lat[c] = ways.min().unwrap_or(0);
+        }
+        for e in &demand.edges {
+            if let Timescale::Seconds(t) = e.timescale_s {
+                let tolerates = t.num().saturating_mul(1_000_000_000) / (t.den().saturating_mul(k)).max(1);
+                for u in [e.src, e.dst] {
+                    let b = block_of[u];
+                    block_tolerates[b] = block_tolerates[b].min(tolerates);
+                }
+            }
+        }
+    }
     let block_dist = if demand.units.iter().any(|u| u.pos.is_some()) && used.iter().any(|&d| supply.devices[d].pos.is_some()) {
         let mut dist = vec![0u128; nb * nd_all];
         for (b, us) in blocks.iter().enumerate() {
@@ -2025,6 +2053,8 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_pin,
         block_sensors,
         block_devices,
+        cloud_lat,
+        block_tolerates,
         block_dist,
         block_nb,
         edge_fixed,
@@ -2388,6 +2418,18 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
 
 /// [`match_split`] with the devices `all` only.
 fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
+    // a device on which the mandatory rules allow no unit at all (a cloud device when every coupling is too fast
+    // for the way to it) is not used: recorded, not an error
+    {
+        let probe = context(demand, supply, settings, all.clone(), false)?;
+        let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d))).collect();
+        if usable.len() < all.len() && !usable.is_empty() {
+            drop(probe);
+            let mut m = match_within(demand, supply, settings, usable.clone())?;
+            m.ruled_out_devices = all.iter().copied().filter(|d| !usable.contains(d)).collect();
+            return Ok(m);
+        }
+    }
     let nd = all.len();
     let realtime = settings.mode == Mode::Realtime;
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
@@ -2856,6 +2898,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         alternatives,
         unused_devices,
         unreachable_devices: Vec::new(),
+        ruled_out_devices: Vec::new(),
         global_fields,
         t_denominator: ctx.t_den,
         balance_tolerance: ctx.balance.map(|(n, d)| (n as u64, d as u64)),

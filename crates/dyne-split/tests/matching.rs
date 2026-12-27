@@ -552,3 +552,27 @@ fn equal_splits_are_told_apart_by_the_distance_to_the_devices() {
     s.devices[1].pos = None;
     assert_eq!(match_split(&d, &s, &Settings::default()).unwrap().device, vec![0, 0, 0, 0, 1, 1, 1, 1]);
 }
+
+/// A device in the cloud holds only units whose couplings are all slow against the way to it; when no unit is,
+/// it is left out and recorded, without an error (REQ-MAP-10).
+#[test]
+fn the_cloud_holds_only_what_is_slow_against_the_way_to_it() {
+    let dev = |i: usize, cloud: bool| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let net = |id: &str, latency_ns: u64| SupplyNetwork { id: id.to_string(), wireless: false, capacity_bps: 100_000_000, latency_ns, energy_j_per_bit: ratio(1, 1_000_000_000) };
+    // two devices on site 1 ms apart; the cloud is 50 ms from the second
+    let s = Supply::from_networks(vec![dev(0, false), dev(1, false), dev(2, true)], vec![net("site", 1_000_000), net("wan", 50_000_000)], &[vec![0, 1], vec![1, 2]]);
+    // edges 0-1 ... 5-6 act within 0.1 s (less than 10 x 50 ms), edges 6-7 ... 10-11 within 10 s
+    let mut timescale = [(1, 10); 11];
+    for t in timescale.iter_mut().skip(6) {
+        *t = (10, 1);
+    }
+    let d = timed_chain(12, &timescale, &[(1, 1); 11]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.parts.len(), 3);
+    let in_cloud: Vec<usize> = (0..12).filter(|&u| m.device[u] == 2).collect();
+    assert!(!in_cloud.is_empty() && in_cloud.iter().all(|&u| u >= 7), "{in_cloud:?}");
+    // every coupling fast: nothing may go to the cloud, the two devices on site share the model
+    let fast = timed_chain(12, &[(1, 10); 11], &[(1, 1); 11]);
+    let m = match_split(&fast, &s, &Settings::default()).unwrap();
+    assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![2], vec![2]));
+}
