@@ -135,6 +135,9 @@ pub struct PlanPart {
     /// `None` for a graph given directly: it has no update rule, so only the plan is written (REQ-IR-6).
     pub artifact: Option<String>,
     pub artifact_sha256: Option<String>,
+    /// The devices that keep copies of this part's state for going back after a loss, nearest first
+    /// ([`crate::heal`]). Written only when there are any.
+    pub checkpoint_on: Vec<String>,
 }
 
 /// Which way values go on an interface.
@@ -304,7 +307,8 @@ impl Default for Stability {
 /// The plan's guarantees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
-    /// `bit_exact` in exact mode.
+    /// `bit_exact` in exact mode; `tolerance` in realtime mode, with the relative L2 error allowed against one
+    /// device in `equivalence_tolerance` and no reference (REQ-EX-2).
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
     /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
@@ -313,6 +317,9 @@ pub struct Guarantees {
     pub equivalence_tolerance: Option<Ratio>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
+    /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
+    /// ([`crate::heal::Recovery::Reconstruct`]). Written only when set.
+    pub recovery: Option<String>,
 }
 
 /// The reasons of one decision (REQ-SP-8).
@@ -358,6 +365,12 @@ pub struct PartitionPlan {
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
     pub fallbacks: Vec<(String, String)>,
+    /// Devices whose loss leaves no valid plan, with the reason (single points of failure; [`crate::heal`]).
+    /// Written among `fallbacks` with `plan: null`.
+    pub single_points: Vec<(String, String)>,
+    /// Units no alive, reachable device can take: the unit, the reason in a word and in a sentence. They are in
+    /// no part. Written only when there are any.
+    pub suspended: Vec<(u64, String, String)>,
     pub decisions: Vec<Decision>,
     pub seed: Option<u64>,
 }
@@ -440,6 +453,8 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2); 1/100000 by default.
+    pub realtime_tolerance: Ratio,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -463,6 +478,7 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            realtime_tolerance: ratio(1, 100_000),
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -725,6 +741,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             solver: options.solver.clone(),
             artifact: options.artifacts.then(|| format!("parts/part-{:04}.json", p.id)),
             artifact_sha256: None,
+            checkpoint_on: Vec::new(),
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
@@ -750,12 +767,14 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
+    let realtime = settings.mode == crate::matching::Mode::Realtime;
     let guarantees = Guarantees {
-        equivalence: "bit_exact".to_string(),
-        equivalence_reference: global.as_ref().map(|_| "two_level_single_device".to_string()),
-        equivalence_tolerance: global.as_ref().map(|_| options.tolerance),
+        equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
+        equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
+        equivalence_tolerance: if realtime { Some(options.realtime_tolerance) } else { global.as_ref().map(|_| options.tolerance) },
         conservation,
         stability: options.stability.clone(),
+        recovery: None,
     };
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
     let mut analysis = options.analysis.clone();
@@ -768,8 +787,8 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,
         input: options.input.clone(),
-        mode: "exact".to_string(),
-        kind: structure_native.kind(true).to_string(),
+        mode: if realtime { "realtime" } else { "exact" }.to_string(),
+        kind: structure_native.kind(!realtime).to_string(),
         structure_native,
         task: options.task.clone(),
         traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row() },
@@ -782,6 +801,8 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         global,
         guarantees,
         fallbacks: Vec::new(),
+        single_points: Vec::new(),
+        suspended: Vec::new(),
         decisions,
         seed: None,
     };
@@ -947,18 +968,32 @@ fn decisions(
     if let Some(c) = m.capacity_dependent {
         evidence.push(("same_split_without_memory_limits".to_string(), (!c).to_string()));
     }
+    let realtime = settings.mode == crate::matching::Mode::Realtime;
+    if realtime {
+        // strength * latency in nanoseconds / time scale, summed over the cut edges
+        evidence.push(("error_estimate_ns".to_string(), fixed_text(m.objective.e_cut)));
+    }
     out.push(Decision {
         interface: None,
         rule: "REQ-SP-7".to_string(),
         source: source.clone(),
         evidence,
         alternatives: alternatives.clone(),
-        text: format!(
-            "{} parts on {} devices: the estimated step time is {} s, the smallest among the candidates tried.",
-            m.parts.len(),
-            supply.devices.len(),
-            seconds(m.objective.t_as)
-        ),
+        text: if realtime {
+            format!(
+                "{} parts on {} devices: among the candidates that keep the deadlines, the latency rule and the bandwidths, the estimated error of cutting is the smallest; the estimated step time is {} s.",
+                m.parts.len(),
+                supply.devices.len(),
+                seconds(m.objective.t_as)
+            )
+        } else {
+            format!(
+                "{} parts on {} devices: the estimated step time is {} s, the smallest among the candidates tried.",
+                m.parts.len(),
+                supply.devices.len(),
+                seconds(m.objective.t_as)
+            )
+        },
     });
     if m.objective.excess > 0 {
         let (n, d) = m.balance_tolerance.unwrap_or((1, 10));
@@ -996,15 +1031,26 @@ fn decisions(
             ),
         });
     }
-    if !m.unused_devices.is_empty() {
-        let ids: Vec<String> = m.unused_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    if !spare.is_empty() {
         out.push(Decision {
             interface: None,
             rule: "REQ-SP-7".to_string(),
             source: vec!["device".to_string()],
-            evidence: vec![("unused_devices".to_string(), ids.join(","))],
+            evidence: vec![("unused_devices".to_string(), spare.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: using them would not shorten the step.", ids.join(", ")),
+            text: format!("Devices {} get no part: using them would not shorten the step.", spare.join(", ")),
+        });
+    }
+    if !m.unreachable_devices.is_empty() {
+        let ids: Vec<String> = m.unreachable_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-7".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("unreachable_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: no network joins them to the devices in use, the group with the largest sum of speeds.", ids.join(", ")),
         });
     }
     for (pi, i) in interfaces.iter().zip(&m.interfaces) {
@@ -1168,7 +1214,7 @@ impl PartitionPlan {
             .parts
             .iter()
             .map(|p| {
-                J::Obj(vec![
+                let mut keys = vec![
                     ("id", J::Num(p.id as u128)),
                     ("device", J::s(p.device.clone())),
                     ("units", ranges_json(&p.units)),
@@ -1177,7 +1223,11 @@ impl PartitionPlan {
                     ("solver", J::s(p.solver.clone())),
                     ("artifact", J::opt(&p.artifact)),
                     ("artifact_sha256", J::opt(&p.artifact_sha256)),
-                ])
+                ];
+                if !p.checkpoint_on.is_empty() {
+                    keys.push(("checkpoint_on", J::Arr(p.checkpoint_on.iter().map(|d| J::s(d.clone())).collect())));
+                }
+                J::Obj(keys)
             })
             .collect();
         let interfaces = self
@@ -1255,7 +1305,7 @@ impl PartitionPlan {
             ]),
         };
         let st = &self.guarantees.stability;
-        let guarantees = J::Obj(vec![
+        let mut guarantees = vec![
             (
                 "equivalence",
                 match (&self.guarantees.equivalence_reference, self.guarantees.equivalence_tolerance) {
@@ -1264,6 +1314,7 @@ impl PartitionPlan {
                         ("reference", J::s(r.clone())),
                         ("tolerance_to_plain_single_device", J::s(t.text())),
                     ]),
+                    (None, Some(t)) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))]),
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
                 },
             ),
@@ -1272,8 +1323,14 @@ impl PartitionPlan {
                 J::Arr(self.guarantees.conservation.iter().map(|c| J::Obj(vec![("quantity", J::s(c.quantity.clone())), ("method", J::s(c.method.clone()))])).collect()),
             ),
             ("stability", J::Obj(vec![("status", J::s(st.status.clone())), ("method", J::s(st.method.clone())), ("evidence", pairs(&st.evidence))])),
-        ]);
-        let fallbacks = self.fallbacks.iter().map(|(d, p)| J::Obj(vec![("failed_device", J::s(d.clone())), ("plan", J::s(p.clone()))])).collect();
+        ];
+        if let Some(r) = &self.guarantees.recovery {
+            guarantees.push(("recovery", J::s(r.clone())));
+        }
+        let guarantees = J::Obj(guarantees);
+        let mut fallbacks: Vec<J> = self.fallbacks.iter().map(|(d, p)| J::Obj(vec![("failed_device", J::s(d.clone())), ("plan", J::s(p.clone()))])).collect();
+        // a device without a fallback plan: no plan, and why
+        fallbacks.extend(self.single_points.iter().map(|(d, r)| J::Obj(vec![("failed_device", J::s(d.clone())), ("plan", J::Null), ("reason", J::s(r.clone()))])));
         let decisions = self
             .decisions
             .iter()
@@ -1288,7 +1345,7 @@ impl PartitionPlan {
                 ])
             })
             .collect();
-        J::Obj(vec![
+        let mut keys = vec![
             ("version", J::Num(self.version as u128)),
             ("input", input),
             ("mode", J::s(self.mode.clone())),
@@ -1320,7 +1377,13 @@ impl PartitionPlan {
             ("fallbacks", J::Arr(fallbacks)),
             ("decisions", J::Arr(decisions)),
             ("seed", self.seed.map_or(J::Null, |s| J::Num(s as u128))),
-        ])
+        ];
+        if !self.suspended.is_empty() {
+            let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
+            let list = self.suspended.iter().map(|(u, r, t)| J::Obj(vec![("unit", J::Num(*u as u128)), ("reason", J::s(r.clone())), ("text", J::s(t.clone()))])).collect();
+            keys.insert(at, ("suspended", J::Arr(list)));
+        }
+        J::Obj(keys)
     }
 
     /// The canonical bytes of `plan.json`: one line, a line end at the end.
@@ -1609,11 +1672,7 @@ pub fn partition_graph_with_weights(
     if graph.blocks().is_empty() {
         return partition_graph(graph, devices, settings, provenance, options);
     }
-    let mut couplings = graph.couplings().to_vec();
-    for (k, block) in graph.blocks().iter().enumerate() {
-        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
-    }
-    let plain = crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?;
+    let plain = crate::blocks::expand(graph, weight)?;
     let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
     p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
     Ok(p)
@@ -1704,6 +1763,13 @@ impl PartitionPlan {
             }
             Ok(Some(x.as_str().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a string or null is expected".to_string()))?.to_string()))
         }
+        /// A string of a key that may be missing (or null).
+        fn opt_key(v: &Value, place: &str, key: &'static str) -> Result<Option<String>, SplitError> {
+            match v.get(key) {
+                None => Ok(None),
+                Some(_) => opt_text(v, place, key),
+            }
+        }
         fn list<'a>(v: &'a Value, place: &str, key: &'static str) -> Result<&'a [Value], SplitError> {
             get(v, place, key)?.as_arr().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a list is expected".to_string()))
         }
@@ -1753,6 +1819,10 @@ impl PartitionPlan {
                 solver: text_of(p, "parts[]", "solver")?,
                 artifact: opt_text(p, "parts[]", "artifact")?,
                 artifact_sha256: opt_text(p, "parts[]", "artifact_sha256")?,
+                checkpoint_on: match p.get("checkpoint_on") {
+                    None => Vec::new(),
+                    Some(_) => strings(p, "parts[]", "checkpoint_on")?,
+                },
             });
         }
         if parts.iter().enumerate().any(|(k, p)| p.id != k) {
@@ -1872,6 +1942,7 @@ impl PartitionPlan {
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "reference")?),
             },
             equivalence_tolerance: match eq.get("tolerance_to_plain_single_device") {
+                None if eq.get("tolerance").is_some() => Some(rational(eq, "guarantees.equivalence", "tolerance")?),
                 None => None,
                 Some(_) => Some(rational(eq, "guarantees.equivalence", "tolerance_to_plain_single_device")?),
             },
@@ -1881,8 +1952,22 @@ impl PartitionPlan {
                 method: text_of(st, "guarantees.stability", "method")?,
                 evidence: pairs(st, "guarantees.stability", "evidence", "name", "value")?,
             },
+            recovery: opt_key(gu, "guarantees", "recovery")?,
         };
-        let fallbacks = pairs(&root, "", "fallbacks", "failed_device", "plan")?;
+        let (mut fallbacks, mut single_points) = (Vec::new(), Vec::new());
+        for f in list(&root, "", "fallbacks")? {
+            let device = text_of(f, "fallbacks[]", "failed_device")?;
+            match opt_text(f, "fallbacks[]", "plan")? {
+                Some(plan) => fallbacks.push((device, plan)),
+                None => single_points.push((device, opt_key(f, "fallbacks[]", "reason")?.unwrap_or_default())),
+            }
+        }
+        let mut suspended = Vec::new();
+        if root.get("suspended").is_some() {
+            for x in list(&root, "", "suspended")? {
+                suspended.push((num(x, "suspended[]", "unit")?, text_of(x, "suspended[]", "reason")?, text_of(x, "suspended[]", "text")?));
+            }
+        }
         let mut decisions = Vec::new();
         for d in list(&root, "", "decisions")? {
             let i = get(d, "decisions[]", "interface")?;
@@ -1930,6 +2015,8 @@ impl PartitionPlan {
             global,
             guarantees,
             fallbacks,
+            single_points,
+            suspended,
             decisions,
             seed: if seed.is_null() { None } else { Some(seed.as_u64().ok_or_else(|| bad("seed", "a whole number or null"))?) },
         })

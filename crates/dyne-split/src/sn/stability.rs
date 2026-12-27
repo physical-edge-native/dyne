@@ -1,0 +1,253 @@
+//! The stability of a network that is applied again and again, by a certified bound of its gain (issue #561).
+//!
+//! When a network's output becomes its next input (`recurrent = true`), its repeated application cannot grow
+//! if the network is a contraction. For a feed-forward network **without branches** whose activations have
+//! slope at most 1, the product of the layers' spectral norms bounds the network's gain. This module computes an
+//! upper bound of each spectral norm that is certain, not an estimate: `sqrt(‖W‖₁ × ‖W‖∞)` (largest absolute
+//! column sum times largest absolute row sum), every step rounded **up** on a grid of `2^-40` in whole-number
+//! arithmetic, and records it as a rational.
+//!
+//! - product below 1: `verified` (the small-gain argument);
+//! - product 1 or more: `unverified`. That does not say the network is unstable: the bound may simply be loose.
+//!
+//! The method is not used for a network with residual connections, attention or normalisation, nor for an
+//! activation whose slope can exceed 1: the product of norms does not bound those.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::prelude::v1::*;
+use std::{format, vec};
+
+use mlp_core::{ACT_ELU, ACT_LEAKY_RELU, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH};
+
+use crate::dense::Network;
+use crate::error::{SplitError, SplitResult};
+use crate::plan::Stability;
+use crate::rational::Rational;
+use crate::sn::model::{Local, Model, Weights};
+
+/// The grid of the bounds: multiples of `2^-GRID_BITS`.
+pub const GRID_BITS: u32 = 40;
+
+/// The certified bounds of a network's gain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gain {
+    /// An upper bound of each layer's spectral norm.
+    pub layers: Vec<Rational>,
+    /// An upper bound of their product.
+    pub product: Rational,
+}
+
+impl Gain {
+    /// Whether the bound proves a contraction.
+    pub fn below_one(&self) -> bool {
+        self.product < Rational::ONE
+    }
+}
+
+/// `|x|` rounded up to the grid, as a count of grid steps. `None` if it does not fit.
+fn up(x: f64) -> Option<u128> {
+    let a = x.abs();
+    if !a.is_finite() || a >= 1e15 {
+        return None;
+    }
+    let scaled = a * (1u64 << GRID_BITS) as f64; // exact: a power of two
+    let floor = scaled.floor();
+    Some(floor as u128 + u128::from(floor < scaled))
+}
+
+fn isqrt_up(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            break;
+        }
+        x = y;
+    }
+    x + u128::from(x * x < n)
+}
+
+/// An upper bound, in grid steps, of the spectral norm of the matrix with the absolute row sums `rows` and the
+/// absolute column sums `cols` (both in grid steps, rounded up).
+fn norm_bound(rows: &[u128], cols: &[u128]) -> Option<u128> {
+    let inf = rows.iter().copied().max().unwrap_or(0);
+    let one = cols.iter().copied().max().unwrap_or(0);
+    // sqrt(one * inf) in grid steps: both factors carry the grid once, and so does the root of their product
+    Some(isqrt_up(one.checked_mul(inf)?))
+}
+
+fn rational(steps: u128) -> Rational {
+    Rational::new(steps, 1u128 << GRID_BITS).expect("the grid is not zero")
+}
+
+/// `a × b` in grid steps, rounded up.
+fn mul_up(a: u128, b: u128) -> Option<u128> {
+    let p = a.checked_mul(b)?;
+    Some((p >> GRID_BITS) + u128::from(p & ((1u128 << GRID_BITS) - 1) != 0))
+}
+
+/// The certified gain of a dense network, or why the method does not apply to it.
+pub fn gain(net: &Network) -> Result<Gain, String> {
+    let mut layers = Vec::with_capacity(net.layers.len());
+    let mut product = 1u128 << GRID_BITS;
+    for (k, l) in net.layers.iter().enumerate() {
+        if ![ACT_NONE, ACT_TANH, ACT_RELU, ACT_SIGMOID, ACT_LEAKY_RELU, ACT_ELU].contains(&l.act) {
+            return Err(format!("layer {k}: the slope of activation {} is not known to be at most 1", l.act));
+        }
+        let too_large = || format!("layer {k}: a weight is not finite or too large for the bound");
+        let mut rows = vec![0u128; l.n_out];
+        let mut cols = vec![0u128; l.n_in];
+        for i in 0..l.n_out {
+            for j in 0..l.n_in {
+                let w = up(l.w[i * l.n_in + j]).ok_or_else(too_large)?;
+                rows[i] += w;
+                cols[j] += w;
+            }
+        }
+        let b = norm_bound(&rows, &cols).ok_or_else(too_large)?;
+        product = mul_up(product, b).ok_or_else(too_large)?;
+        layers.push(rational(b));
+    }
+    Ok(Gain { layers, product: rational(product) })
+}
+
+/// The certified gain of a converted model with linear weights: the whole model is one matrix. A model with
+/// network weights sums over its neighbours and feeds the place's own value past `phi`; those are branches, so
+/// the method does not apply.
+pub fn model_gain(model: &Model) -> Result<Gain, String> {
+    let n = model.len();
+    let ulp = f64::EPSILON;
+    let mut rows = vec![0u128; n];
+    let mut cols = vec![0u128; n];
+    let too_large = || "a weight is not finite or too large for the bound".to_string();
+    for i in 0..n {
+        let w = match model.local.of_checked(i) {
+            Some(Weights::Linear(w)) => w,
+            _ => return Err("the small models are networks that sum over their neighbours: the product of spectral norms does not bound a network with branches".to_string()),
+        };
+        // the coefficient of the place's own value: `own` plus every neighbour's own-term, with the rounding of
+        // that sum added to the bound
+        let mut diag = w.own;
+        let mut magnitude = w.own.abs();
+        for &j in &model.neighbors[i] {
+            let rel = model.places.relative(i, j);
+            if let Some(t) = w.terms.iter().find(|t| t.rel.iter().zip(&rel).all(|(a, b)| a == b)) {
+                diag += t.own;
+                magnitude += t.own.abs();
+                let c = up(t.neighbor).ok_or_else(too_large)?;
+                rows[i] += c;
+                cols[j] += c;
+            }
+        }
+        let d = up(diag.abs() + (model.neighbors[i].len() + 1) as f64 * ulp * magnitude).ok_or_else(too_large)?;
+        rows[i] += d;
+        cols[i] += d;
+    }
+    let one = norm_bound(&rows, &cols).ok_or_else(too_large)?;
+    let mut product = 1u128 << GRID_BITS;
+    for _ in 0..model.rounds {
+        product = mul_up(product, one).ok_or_else(too_large)?;
+    }
+    Ok(Gain { layers: vec![rational(one); model.rounds as usize], product: rational(product) })
+}
+
+impl Local {
+    fn of_checked(&self, place: usize) -> Option<&Weights> {
+        match self {
+            Local::Shared(w) => Some(w),
+            Local::PerPlace(list) => list.get(place),
+        }
+    }
+}
+
+/// The stability record of a network applied repeatedly: `verified` with the method `small_gain` when the
+/// certified product is below 1; otherwise `unverified`, with the product (when the method applies) or the
+/// reason it does not.
+pub fn record(gain: &Result<Gain, String>) -> Stability {
+    match gain {
+        Ok(g) => {
+            let mut evidence: Vec<(String, String)> = g.layers.iter().enumerate().map(|(k, b)| (format!("layer {k}: upper bound of the spectral norm"), b.text())).collect();
+            evidence.push(("gain_product".to_string(), g.product.text()));
+            evidence.push(("limit (must be below)".to_string(), "1".to_string()));
+            if !g.below_one() {
+                evidence.push(("note".to_string(), "the bound is 1 or more: not verified, which does not mean unstable".to_string()));
+            }
+            Stability { status: if g.below_one() { "verified" } else { "unverified" }.to_string(), method: "small_gain".to_string(), evidence }
+        }
+        Err(reason) => Stability { status: "unverified".to_string(), method: "small_gain".to_string(), evidence: vec![("not_applicable".to_string(), reason.clone())] },
+    }
+}
+
+/// `E_STABILITY_UNVERIFIED` for a record that is not `verified`, unless unverified results are allowed.
+pub fn require(stability: &Stability, allow_unverified: bool) -> SplitResult<()> {
+    if stability.status == "verified" || allow_unverified {
+        return Ok(());
+    }
+    let reason = stability
+        .evidence
+        .iter()
+        .find(|(k, _)| k == "gain_product" || k == "not_applicable")
+        .map_or_else(|| "the gain could not be bounded".to_string(), |(k, v)| if k == "gain_product" { format!("the certified bound of the gain is {v}, which is not below 1 (this does not mean the network is unstable)") } else { v.clone() });
+    Err(SplitError::stability_unverified(reason))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::num::Format;
+    use crate::sn::model::{layer, network};
+
+    fn scaled_identity(n: usize, s: f64, act: u32) -> crate::dense::DenseLayer {
+        let mut l = layer(n, n, act);
+        for i in 0..n {
+            l.w[i * n + i] = s;
+        }
+        l
+    }
+
+    #[test]
+    fn the_bound_is_certain_and_tight_for_scaled_identities() {
+        let net = |s: f64| network(Format::F32, vec![scaled_identity(8, 1.0, ACT_RELU), scaled_identity(8, f64::from(s as f32), ACT_RELU)]);
+        let g = gain(&net(0.8)).unwrap();
+        assert_eq!(g.layers[0], Rational::ONE);
+        let lo = Rational::parse("0.8").unwrap();
+        let hi = Rational::parse("0.8000008").unwrap();
+        assert!(g.product >= lo && g.product <= hi, "{}", g.product.text());
+        assert!(g.below_one());
+        let s = record(&Ok(g));
+        assert_eq!((s.status.as_str(), s.method.as_str()), ("verified", "small_gain"));
+        assert!(require(&s, false).is_ok());
+        let g = gain(&net(1.5)).unwrap();
+        assert_eq!(g.product, Rational::parse("1.5").unwrap());
+        let s = record(&Ok(g));
+        assert_eq!(s.status, "unverified");
+        assert_eq!(require(&s, false).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
+        assert!(require(&s, true).is_ok());
+    }
+
+    #[test]
+    fn the_bound_is_never_below_the_true_norm() {
+        // [[3, 4], [0, 0]] has spectral norm 5; rows 7 and 0, columns 3 and 4: sqrt(4 * 7) = 5.29...
+        let mut l = layer(2, 2, ACT_NONE);
+        l.w = vec![3.0, 4.0, 0.0, 0.0];
+        let g = gain(&network(Format::F64, vec![l])).unwrap();
+        assert!(g.product >= Rational::from_int(5));
+        assert!(g.product.to_f64() < 5.2916 && g.product.to_f64() >= 28f64.sqrt());
+        // a value just above a grid point is rounded up, never down
+        assert_eq!(up(1.0 + f64::EPSILON), Some((1u128 << GRID_BITS) + 1));
+        assert_eq!(isqrt_up(10), 4);
+        assert_eq!(isqrt_up(16), 4);
+    }
+
+    #[test]
+    fn an_activation_of_unknown_slope_is_not_bounded() {
+        let net = network(Format::F64, vec![scaled_identity(2, 0.5, 99)]);
+        let s = record(&gain(&net));
+        assert_eq!(s.status, "unverified");
+        assert!(s.evidence[0].1.contains("slope"));
+    }
+}
