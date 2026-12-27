@@ -365,6 +365,11 @@
 #      unstable at every r measured). The result is pinned: a change that flips either fails here.
 #
 # Usage (from the repository root):  bash scripts/ci-check.sh
+#  90. unsupported ONNX operators stop with a structured error (issue #561): scripts/onnx_unsupported_check.py runs
+#      scripts/onnx_import.py on a model with three unsupported operators and wants exit status 1, one line of JSON
+#      on standard error with the code E_UNSUPPORTED_OP that lists every operator with its count and first node, and
+#      no output file; the check itself is Rust (dyne-onnx-ops, crates/dyne-split/src/onnx_ops.rs). Needs numpy and
+#      onnx; required when REQUIRE_ONNX=1 (CI).
 set -euo pipefail
 
 EXE=""
@@ -1884,6 +1889,22 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
   echo "measured-jac    FAIL (numpy is required here)"; fail=1
 else
   echo "measured-jac    SKIP (numpy not installed)"
+fi
+
+echo "== [90] unsupported ONNX operators stop with a structured error (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne-onnx-ops
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  UO="target/ci-561-onnx"; rm -rf "$UO"; mkdir -p "$UO"
+  if UO_GOT=$("$PY" scripts/onnx_unsupported_check.py --out "$UO" --ops-bin "target/release/dyne-onnx-ops${EXE}" 2>&1) \
+     && ! printf '%s\n' "$UO_GOT" | grep -q '^FAIL'; then
+    echo "onnx-unsupported PASS (E_UNSUPPORTED_OP as JSON, every operator listed, no partial output)"
+  else
+    printf '%s\n' "$UO_GOT"; echo "onnx-unsupported FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "onnx-unsupported FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "onnx-unsupported SKIP (numpy or onnx not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

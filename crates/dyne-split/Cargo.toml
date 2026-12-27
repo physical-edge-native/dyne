@@ -43,3 +43,7 @@ required-features = ["std"]
 [[bin]]
 name = "dyne-resource"
 required-features = ["std"]
+
+[[bin]]
+name = "dyne-onnx-ops"
+required-features = ["std"]

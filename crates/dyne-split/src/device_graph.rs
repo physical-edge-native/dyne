@@ -24,13 +24,12 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::device_map::{
-    decimal, DeviceClass, Location, MapError, NetworkKind, Numeric, Signed, E_INFEASIBLE_BANDWIDTH, E_TOPOLOGY_DISCONNECTED,
-};
+use crate::device_map::{bad_input, decimal, DeviceClass, Location, NetworkKind, Numeric, Signed};
+use crate::error::{ErrorCode, Json, SplitError};
 use crate::rational::Rational;
 use crate::resource::Resource;
 
@@ -83,15 +82,18 @@ impl Route {
     }
 }
 
-/// What is sent from one device to another, for [`DeviceGraph::loads`].
+/// What one interface of a split sends from one device to another, for [`DeviceGraph::loads`]. An interface
+/// that exchanges both ways is two transfers with the same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Flow {
+pub struct Transfer {
+    /// The interface's number in the partition plan (named when a network cannot carry it).
+    pub interface: u64,
     pub from: usize,
     pub to: usize,
     pub bits_per_s: Rational,
 }
 
-/// The load of one network under a set of flows.
+/// The load of one network under a set of transfers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkLoad {
     /// Everything that crosses the network, in bits per second (the plan's `networks[].load_bps`).
@@ -125,14 +127,14 @@ struct Cost {
     networks: Vec<usize>,
 }
 
-fn too_large() -> MapError {
-    MapError::bad_input("networks", None, "the networks' bandwidths and latencies add up to numbers that do not fit exact 128-bit fractions")
+fn too_large() -> SplitError {
+    bad_input("networks", None, "the networks' bandwidths and latencies add up to numbers that do not fit exact 128-bit fractions")
 }
 
 impl DeviceGraph {
     /// The graph of a resource's current state. `E_BAD_INPUT` if the sums along a path do not fit exact 128-bit
     /// fractions (a [`Resource`] is checked for this when it is made, so [`Resource::graph`] cannot fail).
-    pub fn new(resource: &Resource) -> Result<DeviceGraph, MapError> {
+    pub fn new(resource: &Resource) -> Result<DeviceGraph, SplitError> {
         let index = |id: &str| resource.devices.iter().position(|d| d.id == id).expect("a resource's networks name its devices");
         let networks: Vec<GraphNetwork> = resource
             .networks
@@ -210,7 +212,7 @@ impl DeviceGraph {
 
     /// The best path from `src` to every device (the order of the module's description): Dijkstra's algorithm
     /// with the whole path in the label, so that ties are settled the same way everywhere.
-    fn shortest(&self, src: usize, per_bit: &[Option<Rational>]) -> Result<Vec<Option<Cost>>, MapError> {
+    fn shortest(&self, src: usize, per_bit: &[Option<Rational>]) -> Result<Vec<Option<Cost>>, SplitError> {
         let n = self.devices.len();
         let mut best: Vec<Option<Cost>> = vec![None; n];
         let mut done = vec![false; n];
@@ -380,27 +382,17 @@ impl DeviceGraph {
         out
     }
 
-    fn disconnected(&self, a: usize, b: usize) -> MapError {
-        let groups: Vec<String> = self
-            .components()
-            .iter()
-            .map(|g| g.iter().map(|&d| self.devices[d].id.as_str()).collect::<Vec<_>>().join(","))
-            .collect();
-        MapError::new(
-            E_TOPOLOGY_DISCONNECTED,
-            format!("devices `{}` and `{}` cannot reach each other over the networks of the device map", self.devices[a].id, self.devices[b].id),
-        )
-        .with("a", self.devices[a].id.clone())
-        .with("b", self.devices[b].id.clone())
-        .with("components", groups.join(" | "))
+    /// `E_TOPOLOGY_DISCONNECTED` with the groups of devices that can reach each other.
+    fn disconnected(&self) -> SplitError {
+        SplitError::topology_disconnected(self.components().iter().map(|g| g.iter().map(|&d| self.devices[d].id.as_str()).collect::<Vec<_>>()))
     }
 
     /// `E_TOPOLOGY_DISCONNECTED` unless every device of `used` can reach every other.
-    pub fn require_connected(&self, used: &[usize]) -> Result<(), MapError> {
+    pub fn require_connected(&self, used: &[usize]) -> Result<(), SplitError> {
         for (i, &a) in used.iter().enumerate() {
             for &b in &used[i + 1..] {
                 if self.route(a, b).is_none() {
-                    return Err(self.disconnected(a.min(b), a.max(b)));
+                    return Err(self.disconnected());
                 }
             }
         }
@@ -409,12 +401,12 @@ impl DeviceGraph {
 
     /// The load of every network (by index) when each flow follows its recorded path. A flow between devices that
     /// cannot reach each other is an error (`E_TOPOLOGY_DISCONNECTED`).
-    pub fn loads(&self, flows: &[Flow]) -> Result<Vec<NetworkLoad>, MapError> {
+    pub fn loads(&self, flows: &[Transfer]) -> Result<Vec<NetworkLoad>, SplitError> {
         let mut total = vec![Rational::ZERO; self.networks.len()];
         // wired networks: the load of each pair of devices
         let mut pairs: BTreeMap<(usize, usize, usize), Rational> = BTreeMap::new();
         for f in flows {
-            let r = self.route(f.from, f.to).ok_or_else(|| self.disconnected(f.from.min(f.to), f.from.max(f.to)))?;
+            let r = self.route(f.from, f.to).ok_or_else(|| self.disconnected())?;
             for (h, &k) in r.networks.iter().enumerate() {
                 total[k] = total[k].checked_add(f.bits_per_s).ok_or_else(too_large)?;
                 if self.networks[k].kind == NetworkKind::Wired {
@@ -443,25 +435,39 @@ impl DeviceGraph {
     }
 
     /// [`DeviceGraph::loads`], and `E_INFEASIBLE_BANDWIDTH` for the first network (by index) whose binding load
-    /// exceeds its capacity.
-    pub fn require_bandwidth(&self, flows: &[Flow]) -> Result<Vec<NetworkLoad>, MapError> {
+    /// exceeds its capacity. The details name the network, the needed and the offered bandwidth (a whole number, or
+    /// a fraction as text), every interface that crosses the network (`interfaces`) and the first of them
+    /// (`interface`).
+    pub fn require_bandwidth(&self, flows: &[Transfer]) -> Result<Vec<NetworkLoad>, SplitError> {
         let loads = self.loads(flows)?;
         for (k, l) in loads.iter().enumerate() {
             if l.binding_bps > l.capacity_bps {
                 let net = &self.networks[k];
-                return Err(MapError::new(
-                    E_INFEASIBLE_BANDWIDTH,
+                let mut interfaces: Vec<u64> =
+                    flows.iter().filter(|f| self.route(f.from, f.to).is_some_and(|r| r.networks.contains(&k))).map(|f| f.interface).collect();
+                interfaces.sort_unstable();
+                interfaces.dedup();
+                let bps = |r: Rational| match u64::try_from(r.num()) {
+                    Ok(n) if r.den() == 1 => Json::UInt(n),
+                    _ => Json::Str(r.text()),
+                };
+                return Err(SplitError::new(
+                    ErrorCode::InfeasibleBandwidth,
                     format!(
-                        "network `{}` would carry {} bit/s and has an effective bandwidth of {} bit/s",
+                        "network {} would carry {} bit/s and offers {} ({})",
                         net.id,
                         decimal(l.binding_bps),
-                        decimal(l.capacity_bps)
+                        decimal(l.capacity_bps),
+                        if net.kind == NetworkKind::Wireless { "wireless: all its devices share it" } else { "wired: the busiest pair of devices" }
                     ),
-                )
-                .with("network", net.id.clone())
-                .with("kind", net.kind.name().to_string())
-                .with("needed_bps", decimal(l.binding_bps))
-                .with("capacity_bps", decimal(l.capacity_bps)));
+                    Json::object([
+                        ("interface", interfaces.first().map_or(Json::Null, |&i| Json::UInt(i))),
+                        ("interfaces", Json::uints(interfaces)),
+                        ("network", Json::Str(net.id.clone())),
+                        ("required_bps", bps(l.binding_bps)),
+                        ("network_bps", bps(l.capacity_bps)),
+                    ]),
+                ));
             }
         }
         Ok(loads)

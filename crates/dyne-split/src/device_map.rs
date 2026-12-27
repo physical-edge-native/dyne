@@ -16,92 +16,21 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::error::SplitError;
 use crate::rational::Rational;
 use crate::sha256::sha256_hex;
 use crate::yaml::{self, Node, Value};
 
-/// The input has a wrong form (`details`: where and why).
-pub const E_BAD_INPUT: &str = "E_BAD_INPUT";
-/// No device map was given.
-pub const E_NO_DEVICE_MAP: &str = "E_NO_DEVICE_MAP";
-/// The devices are not connected (`details`: the connected components).
-pub const E_TOPOLOGY_DISCONNECTED: &str = "E_TOPOLOGY_DISCONNECTED";
-/// A network's bandwidth is not enough (`details`: the network, the needed and the available bandwidth).
-pub const E_INFEASIBLE_BANDWIDTH: &str = "E_INFEASIBLE_BANDWIDTH";
-
-/// A structured error of the device map, with the codes of section 16 of the instructions. It carries the same
-/// three fields as the JSON form `{ "code", "message", "details" }`; the crate-wide error type takes it over once
-/// that is merged.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapError {
-    pub code: &'static str,
-    pub message: String,
-    /// Key and value pairs, in a fixed order.
-    pub details: Vec<(String, String)>,
-}
-
-impl MapError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> MapError {
-        MapError { code, message: message.into(), details: Vec::new() }
-    }
-
-    /// Adds one detail.
-    pub fn with(mut self, key: &str, value: impl Into<String>) -> MapError {
-        self.details.push((key.to_string(), value.into()));
-        self
-    }
-
-    /// `E_BAD_INPUT` at `place` (for example `devices[2].flops`), with the line if it is known.
-    pub fn bad_input(place: &str, line: Option<usize>, reason: impl Into<String>) -> MapError {
-        let reason = reason.into();
-        let at = match line {
-            Some(l) => format!("{place} (line {l})"),
-            None => place.to_string(),
-        };
-        let mut e = MapError::new(E_BAD_INPUT, format!("{at}: {reason}")).with("place", place);
-        if let Some(l) = line {
-            e = e.with("line", l.to_string());
-        }
-        e.with("reason", reason)
-    }
-
-    /// The error as one line of JSON, `{"code":…,"message":…,"details":{…}}` (section 16 of the instructions).
-    pub fn to_json(&self) -> String {
-        let mut s = format!("{{\"code\":{},\"message\":{},\"details\":{{", json_string(self.code), json_string(&self.message));
-        for (i, (k, v)) in self.details.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&json_string(k));
-            s.push(':');
-            s.push_str(&json_string(v));
-        }
-        s.push_str("}}");
-        s
-    }
-}
-
-impl core::fmt::Display for MapError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-fn json_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+/// `E_BAD_INPUT` at `place` (a key such as `devices[2].flops`; empty for the text as a whole), with the line if
+/// it is known. The error's `location` reads `devices[2].flops (line 17)`.
+pub(crate) fn bad_input(place: &str, line: Option<usize>, reason: impl Into<String>) -> SplitError {
+    let location = match (place.is_empty(), line) {
+        (false, Some(l)) => format!("{place} (line {l})"),
+        (false, None) => place.to_string(),
+        (true, Some(l)) => format!("line {l}"),
+        (true, None) => "the device map".to_string(),
+    };
+    SplitError::bad_input(location, reason)
 }
 
 /// How a network carries data, which decides how its bandwidth is shared (REQ-MAP-7).
@@ -357,10 +286,10 @@ pub(crate) struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
-    pub(crate) fn new(node: &'a Node, place: &str) -> Result<Fields<'a>, MapError> {
+    pub(crate) fn new(node: &'a Node, place: &str) -> Result<Fields<'a>, SplitError> {
         match &node.value {
             Value::Map(entries) => Ok(Fields { place: place.to_string(), line: node.line, entries, used: alloc::vec![false; entries.len()] }),
-            _ => Err(MapError::bad_input(place, Some(node.line), "expected a mapping (`key: value` lines)")),
+            _ => Err(bad_input(place, Some(node.line), "expected a mapping (`key: value` lines)")),
         }
     }
 
@@ -380,57 +309,57 @@ impl<'a> Fields<'a> {
         (node.value != Value::Null).then_some(node)
     }
 
-    fn required(&mut self, key: &str) -> Result<&'a Node, MapError> {
+    fn required(&mut self, key: &str) -> Result<&'a Node, SplitError> {
         let line = self.line;
-        self.get(key).ok_or_else(|| MapError::bad_input(&self.at(key), Some(line), "this item is required"))
+        self.get(key).ok_or_else(|| bad_input(&self.at(key), Some(line), "this item is required"))
     }
 
     /// A scalar as text (quoted or not).
-    pub(crate) fn string(&mut self, key: &str) -> Result<Option<String>, MapError> {
+    pub(crate) fn string(&mut self, key: &str) -> Result<Option<String>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
         match &node.value {
             Value::Scalar { text, .. } if !text.is_empty() && !text.chars().any(char::is_control) => Ok(Some(text.clone())),
-            _ => Err(MapError::bad_input(&self.at(key), Some(node.line), "expected a non-empty text")),
+            _ => Err(bad_input(&self.at(key), Some(node.line), "expected a non-empty text")),
         }
     }
 
-    pub(crate) fn required_string(&mut self, key: &str) -> Result<String, MapError> {
+    pub(crate) fn required_string(&mut self, key: &str) -> Result<String, SplitError> {
         self.required(key)?;
         Ok(self.string(key)?.expect("present"))
     }
 
     /// One of a fixed set of words.
-    pub(crate) fn word<T>(&mut self, key: &str, from: impl Fn(&str) -> Option<T>, allowed: &str) -> Result<Option<T>, MapError> {
+    pub(crate) fn word<T>(&mut self, key: &str, from: impl Fn(&str) -> Option<T>, allowed: &str) -> Result<Option<T>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
         let v = match &node.value {
             Value::Scalar { text, .. } => from(text),
             _ => None,
         };
-        v.map(Some).ok_or_else(|| MapError::bad_input(&self.at(key), Some(node.line), format!("expected {allowed}")))
+        v.map(Some).ok_or_else(|| bad_input(&self.at(key), Some(node.line), format!("expected {allowed}")))
     }
 
     /// A non-negative exact number.
-    pub(crate) fn number(&mut self, key: &str) -> Result<Option<Rational>, MapError> {
+    pub(crate) fn number(&mut self, key: &str) -> Result<Option<Rational>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
         let v = match &node.value {
             Value::Scalar { text, quoted: false } => Rational::parse(text),
             _ => None,
         };
         v.map(Some).ok_or_else(|| {
-            MapError::bad_input(&self.at(key), Some(node.line), "expected a non-negative number (`42`, `0.005`, `5.0e-8` or `1/3`) that fits 128 bits")
+            bad_input(&self.at(key), Some(node.line), "expected a non-negative number (`42`, `0.005`, `5.0e-8` or `1/3`) that fits 128 bits")
         })
     }
 
-    pub(crate) fn integer(&mut self, key: &str) -> Result<Option<u64>, MapError> {
+    pub(crate) fn integer(&mut self, key: &str) -> Result<Option<u64>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
         let v = match &node.value {
             Value::Scalar { text, quoted: false } => Rational::parse(text).filter(|r| r.den() == 1).and_then(|r| u64::try_from(r.num()).ok()),
             _ => None,
         };
-        v.map(Some).ok_or_else(|| MapError::bad_input(&self.at(key), Some(node.line), "expected a whole number"))
+        v.map(Some).ok_or_else(|| bad_input(&self.at(key), Some(node.line), "expected a whole number"))
     }
 
-    pub(crate) fn boolean(&mut self, key: &str) -> Result<Option<bool>, MapError> {
+    pub(crate) fn boolean(&mut self, key: &str) -> Result<Option<bool>, SplitError> {
         self.word(key, |s| match s {
             "true" => Some(true),
             "false" => Some(false),
@@ -439,25 +368,25 @@ impl<'a> Fields<'a> {
     }
 
     /// A list of texts (a flow or block sequence).
-    pub(crate) fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>, MapError> {
+    pub(crate) fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
         let Value::Seq(items) = &node.value else {
-            return Err(MapError::bad_input(&self.at(key), Some(node.line), "expected a list (`[a, b]`)"));
+            return Err(bad_input(&self.at(key), Some(node.line), "expected a list (`[a, b]`)"));
         };
         let mut out = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             match &item.value {
                 Value::Scalar { text, .. } if !text.is_empty() && !text.chars().any(char::is_control) => out.push(text.clone()),
-                _ => return Err(MapError::bad_input(&format!("{}[{i}]", self.at(key)), Some(item.line), "expected a non-empty text")),
+                _ => return Err(bad_input(&format!("{}[{i}]", self.at(key)), Some(item.line), "expected a non-empty text")),
             }
         }
         Ok(Some(out))
     }
 
     /// Three numbers with signs.
-    pub(crate) fn position(&mut self, key: &str) -> Result<Option<[Signed; 3]>, MapError> {
+    pub(crate) fn position(&mut self, key: &str) -> Result<Option<[Signed; 3]>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
-        let bad = || MapError::bad_input(&self.at(key), Some(node.line), "expected three numbers in metres (`[x, y, z]`)");
+        let bad = || bad_input(&self.at(key), Some(node.line), "expected three numbers in metres (`[x, y, z]`)");
         let Value::Seq(items) = &node.value else { return Err(bad()) };
         if items.len() != 3 {
             return Err(bad());
@@ -473,28 +402,28 @@ impl<'a> Fields<'a> {
     }
 
     /// A list of mappings.
-    pub(crate) fn maps(&mut self, key: &str) -> Result<Vec<&'a Node>, MapError> {
+    pub(crate) fn maps(&mut self, key: &str) -> Result<Vec<&'a Node>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(Vec::new()) };
         match &node.value {
             Value::Seq(items) => Ok(items.iter().collect()),
-            _ => Err(MapError::bad_input(&self.at(key), Some(node.line), "expected a list of entries (`- id: …`)")),
+            _ => Err(bad_input(&self.at(key), Some(node.line), "expected a list of entries (`- id: …`)")),
         }
     }
 
     /// An error for the first key that was never asked for.
-    pub(crate) fn finish(self) -> Result<(), MapError> {
+    pub(crate) fn finish(self) -> Result<(), SplitError> {
         match self.used.iter().position(|u| !u) {
             Some(i) => {
                 let key = &self.entries[i].0;
-                Err(MapError::bad_input(&self.at(key), Some(self.entries[i].1.line), format!("unknown key `{key}`")))
+                Err(bad_input(&self.at(key), Some(self.entries[i].1.line), format!("unknown key `{key}`")))
             }
             None => Ok(()),
         }
     }
 }
 
-pub(crate) fn yaml_error(e: yaml::YamlError) -> MapError {
-    MapError::bad_input("", Some(e.line), e.reason)
+pub(crate) fn yaml_error(e: yaml::YamlError) -> SplitError {
+    bad_input("", Some(e.line), e.reason)
 }
 
 /// The version of the `device.yaml` and `resource.yaml` formats this crate reads and writes.
@@ -504,17 +433,17 @@ impl DeviceMap {
     /// Reads the text of a `device.yaml`. `E_BAD_INPUT` with the place, the line and the reason if the text is
     /// not the part of YAML Dyne reads (see `yaml.rs`), a key is unknown, a value has the wrong type or range, an id
     /// is given twice, or a network names a device that is not declared. A missing `version` is read as 1.
-    pub fn parse(text: &str) -> Result<DeviceMap, MapError> {
+    pub fn parse(text: &str) -> Result<DeviceMap, SplitError> {
         let root = yaml::parse(text).map_err(yaml_error)?;
         if root.value == Value::Null {
-            return Err(MapError::bad_input("", None, "the device map is empty"));
+            return Err(bad_input("", None, "the device map is empty"));
         }
         let mut top = Fields::new(&root, "")?;
         let version = match top.integer("version")? {
             None => FORMAT_VERSION,
             Some(v) if v == FORMAT_VERSION as u64 => FORMAT_VERSION,
             Some(v) => {
-                return Err(MapError::bad_input("version", None, format!("version {v} is not supported (supported: {FORMAT_VERSION})")))
+                return Err(bad_input("version", None, format!("version {v} is not supported (supported: {FORMAT_VERSION})")))
             }
         };
         let mut devices: Vec<DeviceDecl> = Vec::new();
@@ -523,17 +452,17 @@ impl DeviceMap {
             let mut f = Fields::new(node, &place)?;
             let id = f.required_string("id")?;
             if devices.iter().any(|d| d.id == id) {
-                return Err(MapError::bad_input(&format!("{place}.id"), Some(node.line), format!("the device id `{id}` is given twice")));
+                return Err(bad_input(&format!("{place}.id"), Some(node.line), format!("the device id `{id}` is given twice")));
             }
             f.required("class")?;
             let class = f.word("class", DeviceClass::from_name, "`gpu`, `cpu` or `mcu`")?.expect("present");
             let flops = f.number("flops")?;
             if flops.is_some_and(|x| x.is_zero()) {
-                return Err(MapError::bad_input(&format!("{place}.flops"), Some(node.line), "must be positive"));
+                return Err(bad_input(&format!("{place}.flops"), Some(node.line), "must be positive"));
             }
             let memory_bytes = f.integer("memory_bytes")?;
             if memory_bytes == Some(0) {
-                return Err(MapError::bad_input(&format!("{place}.memory_bytes"), Some(node.line), "must be positive"));
+                return Err(bad_input(&format!("{place}.memory_bytes"), Some(node.line), "must be positive"));
             }
             let d = DeviceDecl {
                 id,
@@ -551,7 +480,7 @@ impl DeviceMap {
             devices.push(d);
         }
         if devices.is_empty() {
-            return Err(MapError::bad_input("devices", None, "a device map needs at least one device"));
+            return Err(bad_input("devices", None, "a device map needs at least one device"));
         }
         let mut networks: Vec<NetworkDecl> = Vec::new();
         for (i, node) in top.maps("networks")?.into_iter().enumerate() {
@@ -559,7 +488,7 @@ impl DeviceMap {
             let mut f = Fields::new(node, &place)?;
             let id = f.required_string("id")?;
             if networks.iter().any(|n| n.id == id) {
-                return Err(MapError::bad_input(&format!("{place}.id"), Some(node.line), format!("the network id `{id}` is given twice")));
+                return Err(bad_input(&format!("{place}.id"), Some(node.line), format!("the network id `{id}` is given twice")));
             }
             f.required("kind")?;
             let kind = f.word("kind", NetworkKind::from_name, "`wireless` or `wired`")?.expect("present");
@@ -574,17 +503,17 @@ impl DeviceMap {
             };
             f.finish()?;
             if n.bandwidth_bps.is_some_and(|x| x.is_zero()) {
-                return Err(MapError::bad_input(&format!("{place}.bandwidth_bps"), Some(node.line), "must be positive"));
+                return Err(bad_input(&format!("{place}.bandwidth_bps"), Some(node.line), "must be positive"));
             }
             if n.strength.is_some_and(|x| x > Rational::ONE) {
-                return Err(MapError::bad_input(&format!("{place}.strength"), Some(node.line), "must be between 0 and 1"));
+                return Err(bad_input(&format!("{place}.strength"), Some(node.line), "must be between 0 and 1"));
             }
             for (k, d) in n.devices.iter().enumerate() {
                 if !devices.iter().any(|x| x.id == *d) {
-                    return Err(MapError::bad_input(&format!("{place}.devices[{k}]"), Some(node.line), format!("`{d}` is not a declared device")));
+                    return Err(bad_input(&format!("{place}.devices[{k}]"), Some(node.line), format!("`{d}` is not a declared device")));
                 }
                 if n.devices[..k].contains(d) {
-                    return Err(MapError::bad_input(&format!("{place}.devices[{k}]"), Some(node.line), format!("`{d}` is listed twice")));
+                    return Err(bad_input(&format!("{place}.devices[{k}]"), Some(node.line), format!("`{d}` is listed twice")));
                 }
             }
             networks.push(n);
@@ -595,9 +524,9 @@ impl DeviceMap {
 
     /// What `--nodes n` stands for: `n` identical devices (`node-0000`, …; class `cpu`, every other item blank)
     /// on one wired network `wired-0` (every item blank). `E_BAD_INPUT` if `n` is zero.
-    pub fn identical(n: usize) -> Result<DeviceMap, MapError> {
+    pub fn identical(n: usize) -> Result<DeviceMap, SplitError> {
         if n == 0 {
-            return Err(MapError::bad_input("nodes", None, "the number of devices must be at least 1"));
+            return Err(bad_input("nodes", None, "the number of devices must be at least 1"));
         }
         let ids: Vec<String> = (0..n).map(|i| format!("node-{i:04}")).collect();
         let devices = ids
@@ -696,13 +625,13 @@ pub struct DeviceMapInput {
 
 impl DeviceMapInput {
     /// From the text of the user's `device.yaml`.
-    pub fn from_yaml(text: &str) -> Result<DeviceMapInput, MapError> {
+    pub fn from_yaml(text: &str) -> Result<DeviceMapInput, SplitError> {
         let map = DeviceMap::parse(text)?;
         Ok(DeviceMapInput { map, yaml: text.to_string(), device_yaml_sha256: sha256_hex(text.as_bytes()), generated_from_nodes: None })
     }
 
     /// From a bare number of devices (`--nodes N`; for `--parts NxMxK`, the product).
-    pub fn from_nodes(n: usize) -> Result<DeviceMapInput, MapError> {
+    pub fn from_nodes(n: usize) -> Result<DeviceMapInput, SplitError> {
         let map = DeviceMap::identical(n)?;
         let yaml = map.to_yaml();
         let device_yaml_sha256 = sha256_hex(yaml.as_bytes());
@@ -712,12 +641,12 @@ impl DeviceMapInput {
     /// The rule of REQ-MAP-1 for a command's arguments: the device map if one is given; else the map generated
     /// from the number of devices; else `E_NO_DEVICE_MAP`. If both are given, the device map is used and the number
     /// must equal its number of devices (`E_BAD_INPUT` otherwise).
-    pub fn resolve(device_yaml: Option<&str>, nodes: Option<usize>) -> Result<DeviceMapInput, MapError> {
+    pub fn resolve(device_yaml: Option<&str>, nodes: Option<usize>) -> Result<DeviceMapInput, SplitError> {
         match (device_yaml, nodes) {
             (Some(text), nodes) => {
                 let input = DeviceMapInput::from_yaml(text)?;
                 match nodes {
-                    Some(n) if n != input.map.devices.len() => Err(MapError::bad_input(
+                    Some(n) if n != input.map.devices.len() => Err(bad_input(
                         "nodes",
                         None,
                         format!("{n} devices were asked for but the device map has {}", input.map.devices.len()),
@@ -726,10 +655,7 @@ impl DeviceMapInput {
                 }
             }
             (None, Some(n)) => DeviceMapInput::from_nodes(n),
-            (None, None) => Err(MapError::new(
-                E_NO_DEVICE_MAP,
-                "no device map was given: pass a device.yaml (or a number of devices, which generates one)",
-            )),
+            (None, None) => Err(SplitError::no_device_map()),
         }
     }
 }

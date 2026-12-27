@@ -19,9 +19,10 @@ use alloc::vec::Vec;
 
 use crate::device_graph::{DeviceGraph, Route};
 use crate::device_map::{
-    decimal, yaml_error, yaml_list, yaml_str, DeviceClass, DeviceMap, Fields, Location, MapError, NetworkKind, Numeric, Signed,
+    bad_input, decimal, yaml_error, yaml_list, yaml_str, DeviceClass, DeviceMap, Fields, Location, NetworkKind, Numeric, Signed,
     FORMAT_VERSION,
 };
+use crate::error::SplitError;
 use crate::rational::Rational;
 use crate::sha256::sha256_hex;
 use crate::yaml;
@@ -172,7 +173,7 @@ fn opt_str(s: &Option<String>) -> String {
 
 impl Resource {
     /// Fills the blanks and orders the entries. `E_BAD_INPUT` if the numbers do not fit exact 128-bit fractions.
-    pub fn from_device_map(map: &DeviceMap) -> Result<Resource, MapError> {
+    pub fn from_device_map(map: &DeviceMap) -> Result<Resource, SplitError> {
         let mut networks: Vec<ResourceNetwork> = map
             .networks
             .iter()
@@ -229,39 +230,39 @@ impl Resource {
     }
 
     /// Everything [`Resource::graph`] and [`Resource::to_yaml`] rely on.
-    fn validate(&self) -> Result<(), MapError> {
+    fn validate(&self) -> Result<(), SplitError> {
         let sorted = |ids: Vec<&String>| ids.windows(2).all(|w| w[0] < w[1]);
         if !sorted(self.networks.iter().map(|n| &n.id).collect()) || !sorted(self.devices.iter().map(|d| &d.id).collect()) {
-            return Err(MapError::bad_input("", None, "networks and devices must be in increasing order of id, without repeats"));
+            return Err(bad_input("", None, "networks and devices must be in increasing order of id, without repeats"));
         }
         if self.devices.is_empty() {
-            return Err(MapError::bad_input("devices", None, "a device map needs at least one device"));
+            return Err(bad_input("devices", None, "a device map needs at least one device"));
         }
         for d in &self.devices {
             let place = format!("devices[{}]", d.id);
             if d.flops.is_zero() || d.memory_bytes == 0 {
-                return Err(MapError::bad_input(&place, None, "flops and memory_bytes must be positive"));
+                return Err(bad_input(&place, None, "flops and memory_bytes must be positive"));
             }
             if !sorted(d.sensors.iter().collect()) {
-                return Err(MapError::bad_input(&format!("{place}.sensors"), None, "must be in increasing order, without repeats"));
+                return Err(bad_input(&format!("{place}.sensors"), None, "must be in increasing order, without repeats"));
             }
         }
         for n in &self.networks {
             let place = format!("networks[{}]", n.id);
             if !sorted(n.devices.iter().collect()) {
-                return Err(MapError::bad_input(&format!("{place}.devices"), None, "must be in increasing order, without repeats"));
+                return Err(bad_input(&format!("{place}.devices"), None, "must be in increasing order, without repeats"));
             }
             if let Some(d) = n.devices.iter().find(|d| !self.devices.iter().any(|x| x.id == **d)) {
-                return Err(MapError::bad_input(&format!("{place}.devices"), None, format!("`{d}` is not a declared device")));
+                return Err(bad_input(&format!("{place}.devices"), None, format!("`{d}` is not a declared device")));
             }
             if n.bandwidth_bps.is_zero() {
-                return Err(MapError::bad_input(&format!("{place}.bandwidth_bps"), None, "must be positive"));
+                return Err(bad_input(&format!("{place}.bandwidth_bps"), None, "must be positive"));
             }
             if n.strength > Rational::ONE || n.observed_strength.is_some_and(|s| s > Rational::ONE) {
-                return Err(MapError::bad_input(&format!("{place}.strength"), None, "must be between 0 and 1"));
+                return Err(bad_input(&format!("{place}.strength"), None, "must be between 0 and 1"));
             }
             if n.bandwidth_bps.checked_mul(n.observed_strength.unwrap_or(n.strength)).is_none() {
-                return Err(MapError::bad_input(&place, None, "bandwidth_bps × strength does not fit an exact 128-bit fraction"));
+                return Err(bad_input(&place, None, "bandwidth_bps × strength does not fit an exact 128-bit fraction"));
             }
         }
         DeviceGraph::new(self).map(|_| ())
@@ -355,21 +356,21 @@ impl Resource {
 
     /// Reads a `resource.yaml` back. `E_BAD_INPUT` if it is not canonical: writing it again must give the same
     /// bytes, derived facts included.
-    pub fn parse(text: &str) -> Result<Resource, MapError> {
+    pub fn parse(text: &str) -> Result<Resource, SplitError> {
         let root = yaml::parse(text).map_err(yaml_error)?;
         let mut top = Fields::new(&root, "")?;
         let version = top.integer("version")?;
         if version != Some(FORMAT_VERSION as u64) {
-            return Err(MapError::bad_input("version", None, format!("expected version {FORMAT_VERSION}")));
+            return Err(bad_input("version", None, format!("expected version {FORMAT_VERSION}")));
         }
-        let revision = top.integer("revision")?.ok_or_else(|| MapError::bad_input("revision", None, "this item is required"))?;
-        fn need<T>(v: Option<T>, place: &str, key: &str) -> Result<T, MapError> {
-            v.ok_or_else(|| MapError::bad_input(&format!("{place}.{key}"), None, "this item is required"))
+        let revision = top.integer("revision")?.ok_or_else(|| bad_input("revision", None, "this item is required"))?;
+        fn need<T>(v: Option<T>, place: &str, key: &str) -> Result<T, SplitError> {
+            v.ok_or_else(|| bad_input(&format!("{place}.{key}"), None, "this item is required"))
         }
-        fn marks(found: Vec<String>, known: &[&'static str], place: &str) -> Result<Vec<&'static str>, MapError> {
+        fn marks(found: Vec<String>, known: &[&'static str], place: &str) -> Result<Vec<&'static str>, SplitError> {
             found
                 .iter()
-                .map(|f| known.iter().copied().find(|k| k == f).ok_or_else(|| MapError::bad_input(place, None, format!("`{f}` is not an item with a default"))))
+                .map(|f| known.iter().copied().find(|k| k == f).ok_or_else(|| bad_input(place, None, format!("`{f}` is not an item with a default"))))
                 .collect()
         }
         let mut networks = Vec::new();
@@ -407,7 +408,7 @@ impl Resource {
                     o.finish()?;
                     v
                 }
-                None => return Err(MapError::bad_input(&format!("{place}.observed"), None, "this item is required")),
+                None => return Err(bad_input(&format!("{place}.observed"), None, "this item is required")),
             };
             let d = ResourceDevice {
                 id: f.required_string("id")?,
@@ -434,18 +435,18 @@ impl Resource {
         let r = Resource { version: FORMAT_VERSION, revision, networks, devices };
         r.validate()?;
         if r.to_yaml() != text {
-            return Err(MapError::bad_input("", None, "the text is not the canonical resource.yaml of its content (a derived fact or the layout differs)"));
+            return Err(bad_input("", None, "the text is not the canonical resource.yaml of its content (a derived fact or the layout differs)"));
         }
         Ok(r)
     }
 
-    fn device_mut(&mut self, device: &str) -> Result<&mut ResourceDevice, MapError> {
-        self.devices.iter_mut().find(|d| d.id == device).ok_or_else(|| MapError::bad_input("device", None, format!("`{device}` is not a device of the resource")))
+    fn device_mut(&mut self, device: &str) -> Result<&mut ResourceDevice, SplitError> {
+        self.devices.iter_mut().find(|d| d.id == device).ok_or_else(|| bad_input("device", None, format!("`{device}` is not a device of the resource")))
     }
 
     /// Records that a device stopped answering (`false`) or came back (`true`). Raises the revision if this changes
     /// the state, and says whether it did. `E_BAD_INPUT` if there is no such device.
-    pub fn set_alive(&mut self, device: &str, alive: bool) -> Result<bool, MapError> {
+    pub fn set_alive(&mut self, device: &str, alive: bool) -> Result<bool, SplitError> {
         let d = self.device_mut(device)?;
         if d.observed.alive == alive {
             return Ok(false);
@@ -457,14 +458,14 @@ impl Resource {
 
     /// Records a heartbeat's arrival time. Does not raise the revision by itself (only a change of `alive` does),
     /// so that a healthy system does not rewrite its plan at every heartbeat.
-    pub fn heartbeat(&mut self, device: &str, at_s: Rational) -> Result<(), MapError> {
+    pub fn heartbeat(&mut self, device: &str, at_s: Rational) -> Result<(), SplitError> {
         self.device_mut(device)?.observed.last_heartbeat_s = Some(at_s);
         Ok(())
     }
 
     /// Records where a device was observed. Raises the revision if this changes the state. (Whether a move is
     /// large enough to record is the caller's rule.)
-    pub fn set_observed_position(&mut self, device: &str, pos: Option<[Signed; 3]>, zone: Option<String>) -> Result<bool, MapError> {
+    pub fn set_observed_position(&mut self, device: &str, pos: Option<[Signed; 3]>, zone: Option<String>) -> Result<bool, SplitError> {
         let d = self.device_mut(device)?;
         if d.observed.pos == pos && d.observed.zone == zone {
             return Ok(false);
@@ -476,12 +477,12 @@ impl Resource {
     }
 
     /// Records an observed strength of a network (0 to 1). Raises the revision if it changes the state.
-    pub fn set_observed_strength(&mut self, network: &str, strength: Rational) -> Result<bool, MapError> {
+    pub fn set_observed_strength(&mut self, network: &str, strength: Rational) -> Result<bool, SplitError> {
         let i = self
             .networks
             .iter()
             .position(|n| n.id == network)
-            .ok_or_else(|| MapError::bad_input("network", None, format!("`{network}` is not a network of the resource")))?;
+            .ok_or_else(|| bad_input("network", None, format!("`{network}` is not a network of the resource")))?;
         if self.networks[i].observed_strength == Some(strength) {
             return Ok(false);
         }
@@ -497,26 +498,17 @@ impl Resource {
 
 /// `dyne resource device.yaml -o resource.yaml` as a function: the text of a `device.yaml` in, the canonical text
 /// of `resource.yaml` out.
-pub fn device_yaml_to_resource_yaml(device_yaml: &str) -> Result<String, MapError> {
+pub fn device_yaml_to_resource_yaml(device_yaml: &str) -> Result<String, SplitError> {
     Ok(Resource::from_device_map(&DeviceMap::parse(device_yaml)?)?.to_yaml())
 }
 
 /// `dyne resource device.yaml -o resource.yaml` on files: reads `device_yaml`, writes the canonical text to `out`
-/// and returns the resource. On any failure nothing is left at `out`: the text goes to a temporary file next to it
-/// first and is moved into place when complete. A file that cannot be read or written is `E_BAD_INPUT` with the
-/// path.
+/// and returns the resource. On any failure nothing is left at `out` ([`crate::error::write_file_atomic`]). A file
+/// that cannot be read or written is `E_BAD_INPUT` with the path.
 #[cfg(feature = "std")]
-pub fn write_resource_file(device_yaml: &std::path::Path, out: &std::path::Path) -> Result<Resource, MapError> {
-    let io = |path: &std::path::Path, what: &str, e: std::io::Error| MapError::bad_input(&path.display().to_string(), None, format!("cannot {what}: {e}"));
-    let text = std::fs::read_to_string(device_yaml).map_err(|e| io(device_yaml, "read the device map", e))?;
+pub fn write_resource_file(device_yaml: &std::path::Path, out: &std::path::Path) -> Result<Resource, SplitError> {
+    let text = std::fs::read_to_string(device_yaml).map_err(|e| SplitError::io(device_yaml, &e))?;
     let resource = Resource::from_device_map(&DeviceMap::parse(&text)?)?;
-    let mut name = out.file_name().ok_or_else(|| MapError::bad_input(&out.display().to_string(), None, "not a file name"))?.to_os_string();
-    name.push(".tmp");
-    let tmp = out.with_file_name(name);
-    let written = std::fs::write(&tmp, resource.to_yaml()).and_then(|()| std::fs::rename(&tmp, out));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io(out, "write resource.yaml", e));
-    }
+    crate::error::write_file_atomic(out, resource.to_yaml().as_bytes())?;
     Ok(resource)
 }

@@ -19,7 +19,8 @@ from this file.
 | Hop count and path | `DeviceGraph::hops(a, b)`, `route(a, b)` | `Route { devices, networks }` |
 | Path to the cloud | `DeviceGraph::cloud_of(a)`, `cloud_route(a)` | |
 | Observed state, revision | `Observed`, `ResourceNetwork::observed_strength`, `Resource::revision` | |
-| Load of a network, shared or per pair | `DeviceGraph::loads(flows)`, `NetworkLoad` | |
+| Load of a network, shared or per pair | `DeviceGraph::loads(transfers)`, `Transfer`, `NetworkLoad` | A `Transfer` is one direction of one interface |
+| Errors | `error::SplitError` (agent C's) | `E_BAD_INPUT` locations read `devices[2].flops (line 17)`; `E_INFEASIBLE_BANDWIDTH` from `require_bandwidth` adds `interfaces` (all that cross the network) to the contract's `interface`, `network`, `required_bps`, `network_bps` |
 | `dyne resource device.yaml -o resource.yaml` | `resource::write_resource_file`, binary `dyne-resource` | Own binary until the commands are unified |
 
 **Existing types.** `dyne_split::Devices`, `Device` and `Link` (the cost model of `evaluate` and `check`) are kept
@@ -120,4 +121,5 @@ are padded to four digits so that their order by bytes is their order by number.
 
 - `crates/dyne-split/src/lib.rs`: the `pub mod` lines of `device_graph`, `device_map`, `resource`, `sha256`, `yaml`.
 - `crates/dyne-split/Cargo.toml`: the `[[bin]]` entry of `dyne-resource`.
+- Nothing was added to `rational.rs` or `error.rs`.
 - `crates/dyne-split/src/sha256.rs` and `yaml.rs` are new and shared (the coupling graph's hash uses `sha256`).

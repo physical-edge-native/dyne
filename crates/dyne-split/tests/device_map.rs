@@ -3,11 +3,9 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use dyne_split::device_graph::{DeviceGraph, Flow};
-use dyne_split::device_map::{
-    decimal, DeviceClass, DeviceMap, DeviceMapInput, Location, NetworkKind, Numeric, Signed, E_BAD_INPUT, E_INFEASIBLE_BANDWIDTH,
-    E_NO_DEVICE_MAP, E_TOPOLOGY_DISCONNECTED,
-};
+use dyne_split::device_graph::{DeviceGraph, Transfer};
+use dyne_split::device_map::{decimal, DeviceClass, DeviceMap, DeviceMapInput, Location, NetworkKind, Numeric, Signed};
+use dyne_split::error::{ErrorCode, Json};
 use dyne_split::rational::Rational;
 use dyne_split::resource::{class_defaults, device_yaml_to_resource_yaml, network_defaults, Resource};
 use dyne_split::sha256::sha256_hex;
@@ -260,7 +258,7 @@ networks:
     // a changed derived fact or a changed layout is not the canonical text
     for edited in [text.replace("effective_bps: 1500000", "effective_bps: 1600000"), text.replace("hops: 2", "hops: 1"), text.replace("bridges: [gateway]", "bridges:  [gateway]")] {
         assert_ne!(edited, text);
-        assert_eq!(Resource::parse(&edited).unwrap_err().code, E_BAD_INPUT);
+        assert_eq!(Resource::parse(&edited).unwrap_err().code, ErrorCode::BadInput);
     }
     // a changed input changes the hash
     let weaker = HALL.replace("strength: 0.75", "strength: 0.5");
@@ -270,8 +268,7 @@ networks:
 #[test]
 fn without_a_device_map_nothing_is_split_and_a_number_of_devices_only_generates_one() {
     let e = DeviceMapInput::resolve(None, None).unwrap_err();
-    assert_eq!(e.code, E_NO_DEVICE_MAP);
-    assert!(e.details.is_empty());
+    assert_eq!(e.code, ErrorCode::NoDeviceMap);
     assert!(e.to_json().starts_with("{\"code\":\"E_NO_DEVICE_MAP\",\"message\":\""));
     assert!(e.to_json().ends_with("\"details\":{}}"));
 
@@ -297,10 +294,10 @@ fn without_a_device_map_nothing_is_split_and_a_number_of_devices_only_generates_
     let twelve = Resource::from_device_map(&DeviceMap::identical(12).unwrap()).unwrap();
     assert_eq!(twelve.devices[10].id, "node-0010");
 
-    assert_eq!(DeviceMapInput::resolve(None, Some(0)).unwrap_err().code, E_BAD_INPUT);
+    assert_eq!(DeviceMapInput::resolve(None, Some(0)).unwrap_err().code, ErrorCode::BadInput);
     // both given: the device map is used, and the number must agree with it
     assert_eq!(DeviceMapInput::resolve(Some(HALL), Some(5)).unwrap().generated_from_nodes, None);
-    assert_eq!(DeviceMapInput::resolve(Some(HALL), Some(4)).unwrap_err().code, E_BAD_INPUT);
+    assert_eq!(DeviceMapInput::resolve(Some(HALL), Some(4)).unwrap_err().code, ErrorCode::BadInput);
 }
 
 #[test]
@@ -384,8 +381,8 @@ fn two_groups_joined_by_one_thin_network() {
     assert_eq!(g.latency_s(d("a0"), d("b2")), Some(r("0.03")));
 
     // radio networks are shared: everything that crosses one adds up against its bandwidth
-    let flow = |from: &str, to: &str, bps: u64| Flow { from: d(from), to: d(to), bits_per_s: Rational::from_int(bps) };
-    let flows = [flow("a0", "b2", 20_000), flow("b1", "a1", 20_000), flow("a0", "a1", 300_000)];
+    let flow = |interface: u64, from: &str, to: &str, bps: u64| Transfer { interface, from: d(from), to: d(to), bits_per_s: Rational::from_int(bps) };
+    let flows = [flow(0, "a0", "b2", 20_000), flow(0, "b2", "a0", 0), flow(1, "b1", "a1", 20_000), flow(2, "a0", "a1", 300_000)];
     let loads = g.require_bandwidth(&flows).unwrap();
     assert_eq!(loads[n("thin")].load_bps, r("40000"));
     assert_eq!(loads[n("thin")].binding_bps, r("40000"));
@@ -394,10 +391,13 @@ fn two_groups_joined_by_one_thin_network() {
     assert_eq!(loads[n("room-b")].load_bps, r("40000"));
     // one more flow over the thin network and it is too much
     let mut more = flows.to_vec();
-    more.push(flow("a2", "b0", 10_001));
+    more.push(flow(7, "a2", "b0", 10_001));
     let e = g.require_bandwidth(&more).unwrap_err();
-    assert_eq!(e.code, E_INFEASIBLE_BANDWIDTH);
-    assert_eq!(e.details, [("network", "thin"), ("kind", "wireless"), ("needed_bps", "50001"), ("capacity_bps", "50000")].map(|(k, v)| (k.to_string(), v.to_string())));
+    assert_eq!(e.code, ErrorCode::InfeasibleBandwidth);
+    assert_eq!(
+        e.details.to_json(),
+        "{\"interface\":0,\"interfaces\":[0,1,7],\"network\":\"thin\",\"network_bps\":50000,\"required_bps\":50001}"
+    );
     // the same flows in another order give the same loads
     more.reverse();
     assert_eq!(g.loads(&more).unwrap(), g.loads(&{ let mut m = more.clone(); m.reverse(); m }).unwrap());
@@ -407,9 +407,9 @@ fn two_groups_joined_by_one_thin_network() {
     let g = Resource::from_device_map(&DeviceMap::parse(&wired).unwrap()).unwrap().graph();
     let (d, n) = (|id: &str| g.device(id).unwrap(), |id: &str| g.network(id).unwrap());
     let flows = [
-        Flow { from: d("a2"), to: d("b0"), bits_per_s: r("40000") },
-        Flow { from: d("b0"), to: d("a2"), bits_per_s: r("5000") },
-        Flow { from: d("a1"), to: d("b0"), bits_per_s: r("30000") },
+        Transfer { interface: 0, from: d("a2"), to: d("b0"), bits_per_s: r("40000") },
+        Transfer { interface: 0, from: d("b0"), to: d("a2"), bits_per_s: r("5000") },
+        Transfer { interface: 1, from: d("a1"), to: d("b0"), bits_per_s: r("30000") },
     ];
     let loads = g.require_bandwidth(&flows).unwrap();
     assert_eq!((loads[n("thin")].load_bps, loads[n("thin")].binding_bps), (r("75000"), r("45000")));
@@ -477,9 +477,9 @@ devices:
     assert_eq!(g.transfer_s(0, 2, 1), None);
     g.require_connected(&[0, 1]).unwrap();
     let e = g.require_connected(&[1, 0, 3]).unwrap_err();
-    assert_eq!(e.code, E_TOPOLOGY_DISCONNECTED);
-    assert_eq!(e.details[2], ("components".to_string(), "a,b | c | d".to_string()));
-    assert_eq!(g.loads(&[Flow { from: 0, to: 3, bits_per_s: Rational::ONE }]).unwrap_err().code, E_TOPOLOGY_DISCONNECTED);
+    assert_eq!(e.code, ErrorCode::TopologyDisconnected);
+    assert_eq!(e.details.to_json(), "{\"components\":[[\"a\",\"b\"],[\"c\"],[\"d\"]]}");
+    assert_eq!(g.loads(&[Transfer { interface: 0, from: 0, to: 3, bits_per_s: Rational::ONE }]).unwrap_err().code, ErrorCode::TopologyDisconnected);
     assert!(res.to_yaml().contains("  - {a: a, b: c, hops: null, devices: [], networks: []}\n"));
     assert!(res.to_yaml().contains("  - {device: a, cloud: null, hops: null, devices: [], networks: []}\n"));
     assert_eq!(Resource::parse(&res.to_yaml()).unwrap(), res);
@@ -518,7 +518,7 @@ fn observed_changes_go_into_the_resource_and_raise_the_revision() {
     assert_eq!(res.revision, 4);
     assert_eq!(res.graph().networks[0].effective_bps, r("1000000"));
     assert_eq!(res.networks[0].strength, r("0.75"));
-    assert_eq!(res.set_observed_strength("hall-radio", r("1.5")).unwrap_err().code, E_BAD_INPUT);
+    assert_eq!(res.set_observed_strength("hall-radio", r("1.5")).unwrap_err().code, ErrorCode::BadInput);
     assert_eq!(res.revision, 4);
 
     // a board is seen elsewhere
@@ -529,7 +529,7 @@ fn observed_changes_go_into_the_resource_and_raise_the_revision() {
     assert_eq!((g.devices[b0].pos, g.devices[b0].zone.as_deref()), (Some(pos), Some("hall-b")));
     assert_eq!(res.devices[0].zone.as_deref(), Some("hall-a"));
     assert_eq!(Resource::parse(&res.to_yaml()).unwrap(), res);
-    assert_eq!(res.set_alive("nobody", false).unwrap_err().code, E_BAD_INPUT);
+    assert_eq!(res.set_alive("nobody", false).unwrap_err().code, ErrorCode::BadInput);
 }
 
 #[test]
@@ -554,14 +554,21 @@ fn a_wrong_device_map_is_refused_with_the_place_and_the_reason() {
     ];
     for (text, place, reason) in cases {
         let e = DeviceMap::parse(text).expect_err(text);
-        assert_eq!(e.code, E_BAD_INPUT, "{text}");
-        assert_eq!(e.details[0], ("place".to_string(), place.to_string()), "{text}: {e}");
-        assert!(e.details.last().unwrap().1.contains(reason), "{text}: {e}");
+        assert_eq!(e.code, ErrorCode::BadInput, "{text}");
+        let (Some(Json::Str(location)), Some(Json::Str(why))) = (e.details.get("location"), e.details.get("reason")) else {
+            panic!("{text}: {e}");
+        };
+        // the location is the place, followed by the line where it is known
+        let at = if place.is_empty() { "the device map" } else { place };
+        assert!(location == at || location.starts_with(&format!("{at} (line ")), "{text}: {e}");
+        assert!(why.contains(reason), "{text}: {e}");
     }
     // a text that is not YAML Dyne reads: the line is named
     let e = DeviceMap::parse("devices:\n  - id: a\n\tclass: cpu\n").unwrap_err();
-    assert_eq!((e.code, e.details[1].clone()), (E_BAD_INPUT, ("line".to_string(), "3".to_string())));
-    assert_eq!(e.to_json(), "{\"code\":\"E_BAD_INPUT\",\"message\":\" (line 3): a tab in the indentation (use spaces)\",\"details\":{\"place\":\"\",\"line\":\"3\",\"reason\":\"a tab in the indentation (use spaces)\"}}");
+    assert_eq!(
+        e.to_json(),
+        "{\"code\":\"E_BAD_INPUT\",\"message\":\"bad input at line 3: a tab in the indentation (use spaces)\",\"details\":{\"location\":\"line 3\",\"reason\":\"a tab in the indentation (use spaces)\"}}"
+    );
     // a single device and no network is a device map
     let g: DeviceGraph = Resource::from_device_map(&DeviceMap::parse("devices:\n  - {id: only, class: cpu}\n").unwrap()).unwrap().graph();
     assert_eq!((g.len(), g.networks.len(), g.hops(0, 0)), (1, 0, Some(0)));
@@ -587,7 +594,7 @@ fn the_command_writes_the_file_or_nothing() {
     let o = run(&[input.as_os_str(), "-o".as_ref(), out.as_os_str()]);
     assert_eq!(o.status.code(), Some(1));
     let err = String::from_utf8(o.stderr).unwrap();
-    assert!(err.starts_with("{\"code\":\"E_BAD_INPUT\",\"message\":\"devices[4].class (line "), "{err}");
+    assert!(err.starts_with("{\"code\":\"E_BAD_INPUT\",\"message\":\"bad input at devices[4].class (line "), "{err}");
     assert!(err.trim_end().ends_with("}}") && err.trim_end().lines().count() == 1, "{err}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 

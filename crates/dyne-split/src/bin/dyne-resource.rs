@@ -10,29 +10,29 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use dyne_split::device_map::{MapError, E_NO_DEVICE_MAP};
+use dyne_split::error::SplitError;
 use dyne_split::resource::write_resource_file;
 
-fn run() -> Result<(), MapError> {
+fn run() -> Result<(), SplitError> {
     let (mut input, mut out): (Option<PathBuf>, Option<PathBuf>) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "-o" | "--output" => match args.next() {
                 Some(p) => out = Some(p.into()),
-                None => return Err(MapError::bad_input("-o", None, "expected a file name after -o")),
+                None => return Err(SplitError::bad_input("-o", "expected a file name after -o")),
             },
             "-h" | "--help" => {
                 println!("usage: dyne-resource <device.yaml> -o <resource.yaml>");
                 return Ok(());
             }
-            _ if a.starts_with('-') => return Err(MapError::bad_input(&a, None, "unknown option (usage: dyne-resource <device.yaml> -o <resource.yaml>)")),
+            _ if a.starts_with('-') => return Err(SplitError::bad_input(a.as_str(), "unknown option (usage: dyne-resource <device.yaml> -o <resource.yaml>)")),
             _ if input.is_none() => input = Some(a.into()),
-            _ => return Err(MapError::bad_input(&a, None, "more than one device map was given")),
+            _ => return Err(SplitError::bad_input(a.as_str(), "more than one device map was given")),
         }
     }
-    let input = input.ok_or_else(|| MapError::new(E_NO_DEVICE_MAP, "no device map was given (usage: dyne-resource <device.yaml> -o <resource.yaml>)"))?;
-    let out = out.ok_or_else(|| MapError::bad_input("-o", None, "the output file is required (-o resource.yaml)"))?;
+    let input = input.ok_or_else(SplitError::no_device_map)?;
+    let out = out.ok_or_else(|| SplitError::bad_input("-o", "the output file is required (-o resource.yaml)"))?;
     write_resource_file(&input, &out).map(|_| ())
 }
 
@@ -40,8 +40,8 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{}", e.to_json());
-            ExitCode::FAILURE
+            e.report();
+            ExitCode::from(dyne_split::error::EXIT_FAILURE as u8)
         }
     }
 }
