@@ -1065,6 +1065,21 @@ impl PartitionPlan {
                 return Err(invalid("REQ-EXC-1", format!("interfaces[{k}].exchange.period_steps"), "the period is at least one step".to_string()));
             }
         }
+        // units of one group share a part (REQ-SP-1)
+        let mut part_of_group: alloc::collections::BTreeMap<u64, (usize, usize)> = Default::default();
+        for (u, x) in demand.units.iter().enumerate() {
+            if let Some(g) = x.group {
+                match part_of_group.get(&g) {
+                    Some(&(first, p)) if p != part[u] => {
+                        return Err(invalid("REQ-SP-1", format!("parts[{}].units", part[u]), format!("units {first} and {u} of group {g} are in parts {p} and {}", part[u])));
+                    }
+                    Some(_) => {}
+                    None => {
+                        part_of_group.insert(g, (u, part[u]));
+                    }
+                }
+            }
+        }
         // per (interface, direction): unit -> smallest span of its cut edges; and the kinds of edges
         struct Dir {
             units: alloc::collections::BTreeMap<usize, u32>,
@@ -1094,7 +1109,7 @@ impl PartitionPlan {
             let allowed = if dir == 0 { i.exchange.direction.a_to_b() } else { i.exchange.direction.b_to_a() };
             if !allowed {
                 return Err(invalid(
-                    "REQ-EXC-2",
+                    "REQ-EXC-1",
                     format!("interfaces[{k}].exchange.direction"),
                     format!("the setting is one way ({}) but edge ({}, {}) goes the other way", i.exchange.direction.name(), e.src, e.dst),
                 ));
@@ -1103,7 +1118,7 @@ impl PartitionPlan {
             let need = is.max(id);
             if need % i.exchange.period_steps != 0 {
                 return Err(invalid(
-                    "REQ-EXC-2",
+                    "REQ-EXC-1",
                     format!("interfaces[{k}].exchange.period_steps"),
                     format!("a period of {} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", i.exchange.period_steps, e.src, e.dst),
                 ));
@@ -1124,7 +1139,7 @@ impl PartitionPlan {
                 // the halo the plan gives decides what is sent: only units within it
                 if let Some((&u, &span)) = d.units.iter().find(|&(_, &span)| span > i.exchange.halo_width) {
                     return Err(invalid(
-                        "REQ-EXC-2",
+                        "REQ-EXC-1",
                         format!("interfaces[{k}].exchange.halo_width"),
                         format!("a halo of {} is narrower than the reach of an edge from unit {u}, which lies {span} behind the border", i.exchange.halo_width),
                     ));
@@ -1132,7 +1147,7 @@ impl PartitionPlan {
                 let period = i.exchange.period_steps;
                 if period > 1 && d.fast_to_slow && d.slow_to_fast {
                     return Err(invalid(
-                        "REQ-EXC-2",
+                        "REQ-EXC-1",
                         format!("interfaces[{k}].exchange.period_steps"),
                         "edges from faster to slower units and from slower to faster ones share a direction: the period must be 1".to_string(),
                     ));

@@ -172,6 +172,19 @@ fn a_plan_that_contradicts_the_graph_is_refused_and_the_runtime_sends_nothing_th
     let e = bad.verify(&d).unwrap_err();
     assert_eq!(e.code.as_str(), "E_PLAN_INVALID");
     assert!(e.message.contains("halo") || e.to_json().contains("halo_width"), "{}", e.to_json());
+    assert!(e.details.to_json().contains("REQ-EXC-1") && e.details.to_json().contains("interfaces[0]"), "{}", e.to_json());
+    // units of one group in two parts
+    let mut grouped = chain(32, false, false);
+    grouped.units[15].group = Some(9);
+    grouped.units[16].group = Some(9);
+    let kept = make(&grouped, &s);
+    kept.verify(&grouped).unwrap();
+    let mut cut = kept.clone();
+    cut.parts[0].units = vec![(0, 15)];
+    cut.parts[1].units = vec![(16, 31)];
+    let e2 = cut.verify(&grouped).unwrap_err();
+    assert_eq!(e2.code.as_str(), "E_PLAN_INVALID");
+    assert!(e2.details.to_json().contains("REQ-SP-1"), "{}", e2.to_json());
     // one way although edges go both ways
     let mut bad = good.clone();
     bad.interfaces[0].exchange.direction = Flow::AToB;
