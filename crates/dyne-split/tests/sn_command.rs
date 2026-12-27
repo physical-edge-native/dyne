@@ -67,6 +67,11 @@ fn a_heat_problem_is_converted_by_the_command_and_its_output_is_complete() {
     for d in [&out, &other] {
         run(&["verify", s(d)]).unwrap();
     }
+    // without a threshold the value is recorded and nothing fails on it
+    let free = dir.join("free");
+    let text = main(&with(&["--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"], &free)).unwrap();
+    assert!(text.contains("(threshold none), 2 training steps"), "{text}");
+    assert!(std::fs::read_to_string(free.join("plan.json")).unwrap().contains("\"threshold\":null"));
     // a threshold out of reach of one training step
     let e = main(&with(&["--direct-conversion", "forbid", "--max-steps", "1", "--metric-threshold", "0.999999999"], &dir.join("no"))).unwrap_err();
     assert_eq!(e.code.as_str(), "E_TASK_METRIC");
