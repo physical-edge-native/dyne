@@ -188,6 +188,19 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     Ok(prepared.partitioned)
 }
 
+/// `dyne partition` without fallback plans: the ordinary split, except that with `--allow-suspended` a graph
+/// given directly leaves out the units no device can take ([`crate::suspend`]) in place of the usual error.
+pub fn partition_plain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
+    match input {
+        Input::Graph { graph } if settings.allow_suspended => {
+            let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings);
+            let suspend = crate::heal::Suspend { graph, split: &split_graph };
+            Ok(crate::heal::partition_observed(devices, &devices.resource()?, &|d| crate::commands::partition(input, d, settings), Some(&suspend))?.0)
+        }
+        _ => crate::commands::partition(input, devices, settings),
+    }
+}
+
 // ---- dyne verify --plan -----------------------------------------------------------------------------------------
 
 /// `dyne verify out/ --plan <file>`: checks a fallback plan of an output directory. `E_PLAN_INVALID` naming what
@@ -389,7 +402,7 @@ fn number_json(x: f64) -> String {
 
 /// The statistics of a run as JSON, on one line.
 ///
-/// Keys: `steps`, `steps_computed`, `final_sha256`, `final_values`, `step_sha256` (one per step: the hash of the
+/// Keys: `steps`, `steps_computed`, `values_sha256`, `values` (the same names as the plain run's statistics), `step_sha256` (one per step: the hash of the
 /// state after it), `step_max` (one per step: the largest value after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, devices, plan}` (`device`: the device the cause names; `devices`: the devices that run the plan from `step` on, each of which switched at that step; `plan`:
 /// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
@@ -401,8 +414,8 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     let list = |v: Vec<String>| std::format!("[{}]", v.join(","));
     let mut out = String::from("{");
     out += &std::format!("\"steps\":{},\"steps_computed\":{},", stats.steps, stats.steps_computed);
-    out += &std::format!("\"final_sha256\":{},", s(&crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
-    out += &std::format!("\"final_values\":{},", list(state.iter().map(|x| number_json(*x)).collect()));
+    out += &std::format!("\"values_sha256\":{},", s(&crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
+    out += &std::format!("\"values\":{},", list(state.iter().map(|x| number_json(*x)).collect()));
     out += &std::format!("\"step_sha256\":{},", list(record.steps.iter().map(|st| s(&st.state_sha256)).collect()));
     out += &std::format!("\"step_max\":{},", list(record.steps.iter().map(|st| number_json(st.largest)).collect()));
     let switches = stats.switches.iter().enumerate().map(|(k, w)| {
@@ -478,6 +491,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let single = if args.verify_single && dir.join("problem.toml").exists() { Some(()) } else { None };
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    // a graph given directly can leave units out while running
+    if let Input::Graph { graph } = &input {
+        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
+    }
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
     run.keeper().set_source(std::boxed::Box::new(move || {

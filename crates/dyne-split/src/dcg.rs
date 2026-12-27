@@ -119,6 +119,11 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         write_opt_str(&mut o, &u.sensor);
         o.push_str(",\"zone\":");
         write_opt_str(&mut o, &u.zone);
+        // only when set: a graph without such units keeps the bytes and the hash it always had
+        if u.requires.is_some() {
+            o.push_str(",\"requires\":");
+            write_opt_str(&mut o, &u.requires);
+        }
         o.push('}');
     }
     o.push_str("\n],\n\"couplings\":[");
@@ -269,7 +274,7 @@ fn field_of(v: &Value, i: usize) -> Result<Field, GraphError> {
 
 fn unit_of(v: &Value, i: usize) -> Result<Unit, GraphError> {
     let place = format!("units[{i}]");
-    members(v, &place, &["id", "field", "compute", "memory", "rate_hz", "pin", "pos", "group", "sensor", "zone"])?;
+    members(v, &place, &["id", "field", "compute", "memory", "rate_hz", "pin", "pos", "group", "sensor", "zone", "requires"])?;
     let Ok(field) = u32::try_from(int(v, &place, "field")?) else { return bad(&place, "\"field\" must fit in 32 bits") };
     let pos = match v.get("pos") {
         None | Some(Value::Null) => None,
@@ -301,6 +306,7 @@ fn unit_of(v: &Value, i: usize) -> Result<Unit, GraphError> {
         group,
         sensor: opt_str(v, &place, "sensor")?,
         zone: opt_str(v, &place, "zone")?,
+        requires: opt_str(v, &place, "requires")?,
     })
 }
 

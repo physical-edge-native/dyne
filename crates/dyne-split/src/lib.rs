@@ -84,6 +84,8 @@ pub mod num;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
+#[cfg(feature = "std")]
+pub mod traffic;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;
@@ -98,6 +100,8 @@ pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;
 pub mod structure;
+#[cfg(feature = "std")]
+pub mod suspend;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
