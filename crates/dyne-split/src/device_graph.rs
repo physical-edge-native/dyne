@@ -17,8 +17,11 @@
 //! one slow network can therefore lead around it over faster ones; [`DeviceGraph::direct`] still says that the two
 //! can talk directly.
 //!
-//! **Sharing.** Devices on a wireless network share its bandwidth: everything that crosses it adds up against its
-//! effective bandwidth. A wired network gives each pair of devices its bandwidth ([`DeviceGraph::loads`]).
+//! **Sharing.** By default devices on a wireless network share its bandwidth: everything that crosses it adds up
+//! against its effective bandwidth; a wired network gives each pair of devices its bandwidth
+//! ([`DeviceGraph::loads`]). [`Sharing`] is the setting that changes this per kind of network
+//! ([`DeviceGraph::new_with`], [`Resource::graph_with`]); each network of the graph says how it is used
+//! ([`GraphNetwork::shared`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -54,11 +57,73 @@ pub struct GraphDevice {
     pub networks: Vec<usize>,
 }
 
+/// How the devices of a network use its bandwidth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// Each pair of devices has the bandwidth to itself.
+    PerPair,
+    /// Everything that crosses the network adds up against its bandwidth.
+    Shared,
+}
+
+/// The sharing model: a setting, not part of the device map. The default is the instructions' (REQ-MAP-7): a
+/// wired network gives each pair of devices its bandwidth, the devices of a wireless network share it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sharing {
+    pub wired: Share,
+    pub wireless: Share,
+}
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Sharing { wired: Share::PerPair, wireless: Share::Shared }
+    }
+}
+
+impl Sharing {
+    /// How a network of this kind is used.
+    pub fn of(&self, kind: NetworkKind) -> Share {
+        match kind {
+            NetworkKind::Wired => self.wired,
+            NetworkKind::Wireless => self.wireless,
+        }
+    }
+
+    /// Reads `wired=pair|shared,wireless=pair|shared` (either part may be left out and keeps its default).
+    pub fn parse(text: &str) -> Result<Sharing, SplitError> {
+        let mut s = Sharing::default();
+        for item in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let bad = || bad_input("sharing", None, format!("expected `wired=pair|shared` or `wireless=pair|shared`, not `{item}`"));
+            let (kind, share) = item.split_once('=').ok_or_else(bad)?;
+            let share = match share.trim() {
+                "pair" => Share::PerPair,
+                "shared" => Share::Shared,
+                _ => return Err(bad()),
+            };
+            match kind.trim() {
+                "wired" => s.wired = share,
+                "wireless" => s.wireless = share,
+                _ => return Err(bad()),
+            }
+        }
+        Ok(s)
+    }
+
+    /// The canonical text, read back by [`Sharing::parse`]: `wired=pair,wireless=shared` for the default.
+    pub fn canonical(&self) -> String {
+        let name = |s: Share| if s == Share::Shared { "shared" } else { "pair" };
+        format!("wired={},wireless={}", name(self.wired), name(self.wireless))
+    }
+}
+
 /// A network of the graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphNetwork {
     pub id: String,
     pub kind: NetworkKind,
+    /// Whether everything that crosses the network adds up against its bandwidth ([`Sharing`]); `false`: each pair
+    /// of devices has the bandwidth to itself.
+    pub shared: bool,
     /// `bandwidth × strength`, in bits per second.
     pub effective_bps: Rational,
     pub latency_s: Rational,
@@ -100,8 +165,8 @@ pub struct NetworkLoad {
     pub load_bps: Rational,
     /// The network's effective bandwidth (the plan's `networks[].capacity_bps`).
     pub capacity_bps: Rational,
-    /// What is held against the capacity: `load_bps` on a wireless network; on a wired one, the largest load of
-    /// one pair of devices, both directions together.
+    /// What is held against the capacity: `load_bps` on a shared network (a wireless one by default); otherwise
+    /// the largest load of one pair of devices, both directions together.
     pub binding_bps: Rational,
 }
 
@@ -135,6 +200,11 @@ impl DeviceGraph {
     /// The graph of a resource's current state. `E_BAD_INPUT` if the sums along a path do not fit exact 128-bit
     /// fractions (a [`Resource`] is checked for this when it is made, so [`Resource::graph`] cannot fail).
     pub fn new(resource: &Resource) -> Result<DeviceGraph, SplitError> {
+        DeviceGraph::new_with(resource, &Sharing::default())
+    }
+
+    /// [`DeviceGraph::new`] with a sharing model other than the default.
+    pub fn new_with(resource: &Resource, sharing: &Sharing) -> Result<DeviceGraph, SplitError> {
         let index = |id: &str| resource.devices.iter().position(|d| d.id == id).expect("a resource's networks name its devices");
         let networks: Vec<GraphNetwork> = resource
             .networks
@@ -145,6 +215,7 @@ impl DeviceGraph {
                 GraphNetwork {
                     id: n.id.clone(),
                     kind: n.kind,
+                    shared: sharing.of(n.kind) == Share::Shared,
                     effective_bps: n.effective_bps(),
                     latency_s: n.latency_s,
                     energy_j_per_bit: n.energy_j_per_bit,
@@ -274,6 +345,35 @@ impl DeviceGraph {
     /// The index of the device with this id.
     pub fn device(&self, id: &str) -> Option<usize> {
         self.devices.iter().position(|d| d.id == id)
+    }
+
+    /// A device's position in metres as floating-point numbers (the observed position if there is one, else the
+    /// stated one), for distances. Not for a decision that must be exact.
+    pub fn position(&self, device: usize) -> Option<[f64; 3]> {
+        self.devices[device].pos.map(|p| [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+    }
+
+    /// The square of the distance in metres between a device and a point, exactly (positions are exact numbers):
+    /// `None` if the device has no position or the number does not fit. Squares compare like distances, so the
+    /// nearest device needs no square root.
+    pub fn distance_squared(&self, device: usize, point: [Signed; 3]) -> Option<Rational> {
+        let p = self.devices[device].pos?;
+        let mut sum = Rational::ZERO;
+        for a in 0..3 {
+            // |x - y| for signed exact numbers
+            let d = if p[a].negative == point[a].negative {
+                if p[a].abs >= point[a].abs { p[a].abs.checked_sub(point[a].abs)? } else { point[a].abs.checked_sub(p[a].abs)? }
+            } else {
+                p[a].abs.checked_add(point[a].abs)?
+            };
+            sum = sum.checked_add(d.checked_mul(d)?)?;
+        }
+        Some(sum)
+    }
+
+    /// The devices that can read a sensor of this kind and are alive, in increasing order.
+    pub fn with_sensor(&self, kind: &str) -> Vec<usize> {
+        (0..self.devices.len()).filter(|&d| self.devices[d].alive && self.devices[d].sensors.iter().any(|s| s == kind)).collect()
     }
 
     /// The index of the network with this id.
@@ -409,7 +509,7 @@ impl DeviceGraph {
             let r = self.route(f.from, f.to).ok_or_else(|| self.disconnected())?;
             for (h, &k) in r.networks.iter().enumerate() {
                 total[k] = total[k].checked_add(f.bits_per_s).ok_or_else(too_large)?;
-                if self.networks[k].kind == NetworkKind::Wired {
+                if !self.networks[k].shared {
                     let (u, v) = (r.devices[h], r.devices[h + 1]);
                     let e = pairs.entry((k, u.min(v), u.max(v))).or_insert(Rational::ZERO);
                     *e = e.checked_add(f.bits_per_s).ok_or_else(too_large)?;
@@ -423,7 +523,7 @@ impl DeviceGraph {
             .map(|(net, &load_bps)| NetworkLoad {
                 load_bps,
                 capacity_bps: net.effective_bps,
-                binding_bps: if net.kind == NetworkKind::Wireless { load_bps } else { Rational::ZERO },
+                binding_bps: if net.shared { load_bps } else { Rational::ZERO },
             })
             .collect();
         for (&(k, _, _), &load) in &pairs {
@@ -458,7 +558,7 @@ impl DeviceGraph {
                         net.id,
                         decimal(l.binding_bps),
                         decimal(l.capacity_bps),
-                        if net.kind == NetworkKind::Wireless { "wireless: all its devices share it" } else { "wired: the busiest pair of devices" }
+                        if net.shared { "all its devices share it" } else { "the busiest pair of devices" }
                     ),
                     Json::object([
                         ("interface", interfaces.first().map_or(Json::Null, |&i| Json::UInt(i))),

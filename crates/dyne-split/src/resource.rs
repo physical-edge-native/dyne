@@ -274,6 +274,11 @@ impl Resource {
         DeviceGraph::new(self).expect("checked when the resource was made or changed")
     }
 
+    /// [`Resource::graph`] with a sharing model other than the default (REQ-MAP-7's setting).
+    pub fn graph_with(&self, sharing: &crate::device_graph::Sharing) -> DeviceGraph {
+        DeviceGraph::new_with(self, sharing).expect("checked when the resource was made or changed")
+    }
+
     /// The canonical text of `resource.yaml`.
     pub fn to_yaml(&self) -> String {
         let g = self.graph();

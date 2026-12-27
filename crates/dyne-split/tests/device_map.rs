@@ -693,3 +693,79 @@ fn a_tool_with_its_own_number_of_devices_checks_it_against_the_map() {
     // nothing at all
     assert_eq!(DeviceMapInput::for_count(None, None, None).unwrap_err().code, ErrorCode::NoDeviceMap);
 }
+
+#[test]
+fn networks_differ_and_the_sharing_model_is_a_setting() {
+    use dyne_split::device_graph::{Share, Sharing};
+    // three networks that differ in every figure: a strong cable, a weak radio link, a slow serial line
+    let text = "\
+networks:
+  - {id: cable, kind: wired, bandwidth_bps: 50000000, strength: 1, latency_s: 0.0005, energy_j_per_bit: 2e-9, devices: [hub, pc]}
+  - {id: radio, kind: wireless, bandwidth_bps: 4000000, strength: 0.25, latency_s: 0.006, energy_j_per_bit: 6e-8, devices: [hub, s0, s1]}
+  - {id: serial, kind: wired, bandwidth_bps: 115200, latency_s: 0.002, energy_j_per_bit: 1e-8, devices: [s1, tail]}
+devices:
+  - {id: hub, class: cpu, pos: [0, 0, 1]}
+  - {id: pc, class: cpu, pos: [4, 0, 1], sensors: [camera]}
+  - {id: s0, class: mcu, pos: [-1, 2, 0.5], sensors: [temperature]}
+  - {id: s1, class: mcu, pos: [1, 2, 0.5], sensors: [temperature, distance]}
+  - {id: tail, class: mcu}
+";
+    let res = Resource::from_device_map(&DeviceMap::parse(text).unwrap()).unwrap();
+    let g = res.graph();
+    let d = |id: &str| g.device(id).unwrap();
+    let n = |id: &str| g.network(id).unwrap();
+    // each network keeps its own figures; the path pc -> tail adds them up over cable, radio and serial
+    assert_eq!(g.networks[n("radio")].effective_bps, r("1000000"));
+    let route = g.route(d("pc"), d("tail")).unwrap();
+    assert_eq!(route.networks, vec![n("cable"), n("radio"), n("serial")]);
+    assert_eq!(route.devices, vec![d("pc"), d("hub"), d("s1"), d("tail")]);
+    assert_eq!(g.latency_s(d("pc"), d("tail")), Some(r("0.0085")));
+    assert_eq!(g.energy_j_per_bit(d("pc"), d("tail")), Some(r("7.2e-8")));
+    // 1440 bytes = 11520 bits: 11520/5e7 + 11520/1e6 + 11520/115200
+    let t = r("0.0002304").checked_add(r("0.01152")).unwrap().checked_add(r("0.1")).unwrap();
+    assert_eq!(g.transfer_s(d("pc"), d("tail"), 1440), Some(t));
+
+    // the default sharing: the radio is shared, the cables are per pair
+    assert_eq!((g.networks[n("radio")].shared, g.networks[n("cable")].shared, g.networks[n("serial")].shared), (true, false, false));
+    let transfer = |interface: u64, from: &str, to: &str, bps: u64| Transfer { interface, from: d(from), to: d(to), bits_per_s: Rational::from_int(bps) };
+    let flows = [transfer(0, "s0", "hub", 400_000), transfer(1, "s1", "hub", 400_000), transfer(2, "s0", "s1", 300_000)];
+    let shared = g.loads(&flows).unwrap();
+    assert_eq!((shared[n("radio")].load_bps, shared[n("radio")].binding_bps), (r("1100000"), r("1100000")));
+    assert_eq!(g.require_bandwidth(&flows).unwrap_err().code, ErrorCode::InfeasibleBandwidth);
+
+    // the setting: every pair on the radio has its bandwidth to itself; the same flows now fit
+    let per_pair = Sharing::parse("wireless=pair").unwrap();
+    assert_eq!(per_pair, Sharing { wired: Share::PerPair, wireless: Share::PerPair });
+    let gp = res.graph_with(&per_pair);
+    assert!(!gp.networks[n("radio")].shared);
+    let loads = gp.require_bandwidth(&flows).unwrap();
+    assert_eq!((loads[n("radio")].load_bps, loads[n("radio")].binding_bps), (r("1100000"), r("400000")));
+    // and the other way: a cable that is one shared medium
+    let bus = Sharing::parse("wired=shared, wireless=shared").unwrap();
+    let gb = res.graph_with(&bus);
+    assert!(gb.networks[n("serial")].shared && gb.networks[n("cable")].shared);
+    // the paths do not depend on the sharing model; only who is held against the bandwidth does
+    assert_eq!(gb.route(d("pc"), d("tail")), g.route(d("pc"), d("tail")));
+    assert_eq!(Sharing::default().canonical(), "wired=pair,wireless=shared");
+    assert_eq!(Sharing::parse(&bus.canonical()).unwrap(), bus);
+    assert_eq!(Sharing::parse("").unwrap(), Sharing::default());
+    for bad in ["wireless", "radio=shared", "wired=half"] {
+        assert_eq!(Sharing::parse(bad).unwrap_err().code, ErrorCode::BadInput, "{bad}");
+    }
+    // the matcher's view of the devices takes the sharing from the graph
+    let supply = dyne_split::matching::Supply::from_device_graph(&gp);
+    assert!(supply.networks.iter().all(|net| !net.wireless));
+    assert!(dyne_split::matching::Supply::from_device_graph(&g).networks[n("radio")].wireless);
+
+    // positions and sensors, for placing units near devices
+    assert_eq!(g.position(d("s0")), Some([-1.0, 2.0, 0.5]));
+    assert_eq!(g.position(d("tail")), None);
+    let point = [Signed::parse("0.5").unwrap(), Signed::parse("2").unwrap(), Signed::parse("0.5").unwrap()];
+    assert_eq!(g.distance_squared(d("s0"), point), Some(r("2.25")));
+    assert_eq!(g.distance_squared(d("s1"), point), Some(r("0.25")));
+    assert_eq!(g.distance_squared(d("hub"), point), Some(r("4.5")));
+    assert_eq!(g.distance_squared(d("tail"), point), None);
+    assert_eq!(g.with_sensor("temperature"), vec![d("s0"), d("s1")]);
+    assert_eq!(g.with_sensor("camera"), vec![d("pc")]);
+    assert!(g.with_sensor("pressure").is_empty());
+}

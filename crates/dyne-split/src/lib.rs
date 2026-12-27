@@ -54,6 +54,8 @@ pub mod dcg;
 pub mod entries;
 pub mod error;
 pub mod exec;
+#[cfg(feature = "std")]
+pub mod fixed;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
@@ -63,6 +65,7 @@ pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
 pub mod measures;
+pub mod num;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
@@ -86,6 +89,8 @@ pub mod mlp_model;
 pub mod netrun;
 #[cfg(feature = "std")]
 pub mod onnx_ops;
+#[cfg(feature = "std")]
+pub mod ops;
 #[cfg(feature = "std")]
 pub mod onnx_run;
 #[cfg(feature = "std")]

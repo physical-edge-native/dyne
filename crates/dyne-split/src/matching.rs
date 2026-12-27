@@ -2268,7 +2268,8 @@ impl Supply {
             .iter()
             .map(|n| SupplyNetwork {
                 id: n.id.clone(),
-                wireless: n.kind == crate::device_map::NetworkKind::Wireless,
+                // whether the network's users share its bandwidth: wireless by default, by the graph's sharing model
+                wireless: n.shared,
                 capacity_bps: whole(n.effective_bps),
                 latency_ns: (n.latency_s.num().saturating_mul(1_000_000_000) / n.latency_s.den()).min(u64::MAX as u128) as u64,
                 energy_j_per_bit: n.energy_j_per_bit,
