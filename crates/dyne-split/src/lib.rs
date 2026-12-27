@@ -72,6 +72,7 @@ pub mod plan;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;
+pub mod realtime_run;
 pub mod resource;
 pub mod sha256;
 pub mod solver_choice;
@@ -81,6 +82,7 @@ pub mod structure;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
+pub mod transport_run;
 #[cfg(feature = "std")]
 pub mod train;
 #[cfg(feature = "std")]

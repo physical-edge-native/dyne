@@ -1,0 +1,121 @@
+//! The built-in solvers with late and lost messages: the real-time mode goes on with the latest value that has
+//! arrived and stays within a tolerance of the single-device run; the exact mode sends again and keeps the bits
+//! (issue #561).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::builtin_run::{run_builtin, run_builtin_single};
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::entries::builtin_template;
+use dyne_split::exec::ExchangeTable;
+use dyne_split::matching::Settings;
+use dyne_split::plan::{partition_instance, PlanOptions};
+use dyne_split::rational::Rational;
+use dyne_split::realtime_run::{run_builtin_realtime, run_builtin_resending, RealtimeOptions, TOLERANCE, TOLERANCE_FIXED_POINT};
+use dyne_split::template::ProblemInstance;
+
+fn r(n: u128, d: u128) -> Rational {
+    Rational::new(n, d).unwrap()
+}
+
+fn table(kind: &str, inst: &ProblemInstance, n: usize) -> ExchangeTable {
+    let ids: Vec<String> = (0..n).map(|i| format!("pc-{i}")).collect();
+    let mut y = format!("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [{}]\ndevices:\n", ids.join(", "));
+    for id in ids {
+        y.push_str(&format!("  - id: {id}\n    class: cpu\n"));
+    }
+    let map = DeviceMapInput::from_yaml(&y).unwrap();
+    let part = partition_instance(&builtin_template(kind).unwrap(), inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    part.plan.exchange_table(&part.demand).unwrap()
+}
+
+/// A smooth bump: the kind of state a late value changes only a little.
+fn bump(nx: usize, ny: usize) -> Vec<f64> {
+    (0..nx * ny)
+        .map(|i| {
+            let (x, y) = ((i % nx) as f64 - (nx as f64 - 1.0) / 2.0, (i / nx) as f64 - (ny as f64 - 1.0) / 2.0);
+            1.0 + (-(x * x + y * y) / 18.0).exp()
+        })
+        .collect()
+}
+
+fn problems() -> Vec<(&'static str, ProblemInstance, Vec<f64>)> {
+    vec![
+        ("heat", ProblemInstance::new(&[16, 12], r(1, 20), r(1, 1000)).with("alpha", r(5, 256)), bump(16, 12)),
+        ("wave", ProblemInstance::new(&[16, 12], r(1, 20), r(1, 1000)).with("c", r(2, 1)), bump(16, 12)),
+        ("lbm", ProblemInstance::new(&[6, 6, 4], r(1, 1), r(1, 1)).with("tau", r(3, 5)), (0..144).map(|i| 1.0 + 0.001 * (i % 7) as f64).collect()),
+    ]
+}
+
+#[test]
+fn messages_in_time_give_the_exact_run() {
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let exact = run_builtin(kind, &inst, &initial, Some(&t), 30).unwrap();
+        let in_time = |_: usize, s: u64| Some(s);
+        let run = run_builtin_realtime(kind, &inst, &initial, &t, 30, &RealtimeOptions { tolerance: TOLERANCE, arrival: &in_time }).unwrap();
+        assert!(run.states.iter().flatten().zip(exact.states.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()), "{kind}");
+        assert_eq!((run.worst_error, run.within), (0.0, true), "{kind}");
+        assert!(run.deliveries.iter().all(|d| d.late == 0 && d.lost == 0 && d.stale_steps == 0));
+        assert!(run.deliveries.iter().any(|d| d.sent == 30));
+    }
+}
+
+#[test]
+fn late_and_lost_messages_stay_within_a_tolerance_and_are_counted() {
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let reference = run_builtin_single(kind, &inst, &initial, 40).unwrap();
+        // every third message of every exchange is one step late, every seventh is lost
+        let arrival = |_: usize, s: u64| if s % 7 == 6 { None } else if s % 3 == 2 { Some(s + 1) } else { Some(s) };
+        let run = run_builtin_realtime(kind, &inst, &initial, &t, 40, &RealtimeOptions { tolerance: TOLERANCE_FIXED_POINT, arrival: &arrival }).unwrap();
+        // no part waited: every step has a state; it is not the exact one, and it is close
+        assert_eq!(run.states.len(), 40);
+        assert!(run.worst_error > 0.0, "{kind}: a late value changes the result");
+        assert!(run.within, "{kind}: worst error {} against {}", run.worst_error, run.tolerance);
+        assert_ne!(run.states[39], reference[39]);
+        for d in run.deliveries.iter().filter(|d| d.sent > 0) {
+            assert_eq!((d.sent, d.lost), (40, 5), "{kind}");
+            assert_eq!(d.late, 12, "{kind}");
+            // a late or lost message leaves its step without a fresh value
+            assert_eq!(d.stale_steps, 17, "{kind}");
+            assert!(d.longest_stale_run >= 1 && d.longest_stale_run <= 2);
+        }
+        // the same run again gives the same bits (the mode is deterministic for a given arrival table)
+        let again = run_builtin_realtime(kind, &inst, &initial, &t, 40, &RealtimeOptions { tolerance: TOLERANCE_FIXED_POINT, arrival: &arrival }).unwrap();
+        assert_eq!(again, run);
+        // a tolerance the run does not meet is reported, not hidden
+        let strict = run_builtin_realtime(kind, &inst, &initial, &t, 40, &RealtimeOptions { tolerance: 1e-15, arrival: &arrival }).unwrap();
+        assert!(!strict.within);
+        // nothing ever arrives: the parts go on with what they had at the start
+        let never = |_: usize, _: u64| None;
+        let cut_off = run_builtin_realtime(kind, &inst, &initial, &t, 40, &RealtimeOptions { tolerance: TOLERANCE, arrival: &never }).unwrap();
+        assert!(cut_off.worst_error > run.worst_error, "{kind}");
+        assert!(cut_off.deliveries.iter().filter(|d| d.sent > 0).all(|d| d.longest_stale_run == 40));
+    }
+    let (kind, inst, initial) = problems().remove(0);
+    let t = table(kind, &inst, 2);
+    let early = |_: usize, s: u64| Some(s.saturating_sub(1));
+    let e = run_builtin_realtime(kind, &inst, &initial, &t, 5, &RealtimeOptions { tolerance: TOLERANCE, arrival: &early }).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_BAD_INPUT");
+}
+
+#[test]
+fn the_exact_mode_sends_again_and_keeps_the_bits() {
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let exact = run_builtin(kind, &inst, &initial, Some(&t), 20).unwrap();
+        // the first send of every fourth step is lost, and of step 9 the first three sends
+        let lost = |_: usize, step: u64, attempt: u64| (step % 4 == 3 && attempt == 0) || (step == 9 && attempt < 3);
+        let (run, resends) = run_builtin_resending(kind, &inst, &initial, &t, 20, &lost, 10).unwrap();
+        assert_eq!(run, exact, "{kind}");
+        for (s, m) in resends.iter().zip(&exact.measured) {
+            if m.exchanges > 0 {
+                assert_eq!((s.delivered, s.resent, s.longest_miss_run), (20, 5 + 3, 3), "{kind}");
+            }
+        }
+        // a message that never arrives stops the exact mode
+        let dead = |_: usize, step: u64, _: u64| step == 5;
+        assert_eq!(run_builtin_resending(kind, &inst, &initial, &t, 20, &dead, 10).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
+    }
+}
