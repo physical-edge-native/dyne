@@ -1512,3 +1512,34 @@ impl Builder {
         Ok(())
     }
 }
+
+/// The result of one node for given operands: what [`crate::onnx_run::Model::run`] calls for the operators it
+/// does not evaluate itself, so that an operator has one definition. Operands of whole numbers are taken as
+/// stored (axes, shapes, indices); the others as given at run time.
+pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], opset: i64) -> SplitResult<crate::onnx_run::Tensor> {
+    use crate::onnx_run::Tensor;
+    let format = match args.iter().flatten().find(|t| t.dtype != Dtype::I64).map(|t| t.dtype) {
+        Some(Dtype::F64) => Format::F64,
+        _ => Format::F32,
+    };
+    let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+    let mut given: Vec<Tensor> = Vec::new();
+    for (name, t) in n.inputs.iter().zip(args) {
+        let Some(t) = t else { continue };
+        if b.names.contains_key(name) {
+            continue;
+        }
+        if t.dtype == Dtype::I64 {
+            b.push(name, t.dims.clone(), true, Kind::Const { data: t.data.clone(), param: false });
+        } else {
+            let v = b.push(name, t.dims.clone(), false, Kind::Input);
+            b.g.inputs.push(v);
+            given.push((*t).clone());
+        }
+    }
+    b.node(n)?;
+    let out = *b.names.get(&n.outputs[0]).ok_or_else(|| bad(&n.at(), "the node has no output"))?;
+    b.g.outputs.push(out);
+    let mut result = crate::oprun::infer(&b.g, &given)?;
+    Ok(result.remove(0))
+}

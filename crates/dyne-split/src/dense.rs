@@ -727,7 +727,7 @@ mod tests {
             ErrorCode::BadInput
         );
         // an operator Dyne does not support at all keeps its own code
-        assert_eq!(code(&[node("Conv", &["x", "w"], "y", &[])], &[w.clone()]), ErrorCode::UnsupportedOp);
+        assert_eq!(code(&[node("Loop", &["x", "w"], "y", &[])], &[w.clone()]), ErrorCode::UnsupportedOp);
     }
 
     #[test]

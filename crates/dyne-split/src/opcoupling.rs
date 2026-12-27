@@ -1,0 +1,374 @@
+//! The coupling graph of a model of operators: convolutions, attention, graph networks (issue #561).
+//!
+//! [`coupling_graph`] turns an [`OpGraph`] into the form the partitioner takes ([`CouplingGraph`]), edge by
+//! edge. It extends what [`crate::entries::dense_network`] does for dense layers:
+//!
+//! - **Units.** A unit is one point of the model ([`OpGraph::point_ranges`]: an element of an input or of the
+//!   output of an operator that reads several elements), or a group of points ([`Grain`]). The results of
+//!   element-by-element operators are no units: each belongs to the point it is computed from (the first operand
+//!   that is not stored in the model) and adds its work and its bytes to that point's unit.
+//! - **Couplings.** From every point an element reads to the point that reads it: for a convolution, from each
+//!   input element inside the kernel's window; for a `Softmax`, from every element of its row (so the row of a
+//!   token is coupled to every token it attends to); for a `ScatterND` with addition, from every update added
+//!   to the element. The strength is the magnitude of the stored weight the value is multiplied by (`|W|`, as
+//!   for dense layers, also when it is zero), and 1 for a value that is read without a stored weight; several
+//!   readings between the same two units add up. The kind is `Info`. `bytes` is the size of the distinct values
+//!   the receiving unit reads from the sending unit.
+//! - **Work** (`compute`): one multiply-add counts 2, one other operation on an element 1, one function (`exp`,
+//!   `tanh`, `erf`, `sigmoid`) 20 ([`crate::oprun::cost`]); with `train`, the backward computation is added.
+//! - **Memory.** A unit keeps its values and the stored numbers only it reads (a dense row's weights). A stored
+//!   tensor with elements that several points read (a convolution's kernel) is a shared block ([`SharedParams`]): a part keeps it
+//!   once if it has any unit that reads it ([`OpCoupling::part_memory`]); it is not in the units' `memory`.
+//! - **Graph networks.** The list of edges is stored in the model (a model that computes it is refused when it is
+//!   read, `E_DYNAMIC_SHAPE`). With [`Grain::Along`] over the axis of the nodes, a unit is (round, node): the
+//!   rows of one node at one operator; all units of one node, in every round, get the same constraint group, so
+//!   a node stays on one device. With [`Grain::Element`], the elements of a node's sum share a group.
+//! - **Attention.** With [`Grain::Along`] over the axis of the tokens, a unit is (operator, token): the row of
+//!   the `Softmax` of token `i` is in the unit of token `i` and has a coupling from every token.
+//!
+//! This is the edge-by-edge form, for models small enough to list every edge. Reshape, Transpose and the other
+//! operators that only move elements make no unit and no coupling of their own.
+//!
+//! Needs the `std` feature (on by default).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::format;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+use crate::coupling::{Coupling, CouplingGraph, Field, Kind as CouplingKind, Reach, Timescale, Unit, UnitId};
+use crate::error::{SplitError, SplitResult};
+use crate::opgraph::{Kind, Op, OpGraph, ValueId};
+use crate::oprun::{cost, NodeOperator};
+use crate::rational::Rational;
+
+/// What a unit is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grain {
+    /// One unit per point.
+    Element,
+    /// One unit per operator and position along an axis of the model's inputs (a token, a node of a graph): an
+    /// input element's position is its index along `axis`; a point has the position of the first element it
+    /// reads that has one (a sum of a `ScatterND`: its own row); the points of one operator with the same
+    /// position are one unit. Points without a position (computed from stored numbers only, or from inputs with
+    /// fewer axes) are one unit per operator.
+    Along { axis: usize },
+}
+
+/// The settings of [`coupling_graph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    /// How often the model is run, per second.
+    pub rate_hz: Rational,
+    pub grain: Grain,
+    /// Whether the work counts a training step (forward and backward) instead of inference.
+    pub train: bool,
+}
+
+impl Options {
+    /// One unit per point, inference.
+    pub fn new(rate_hz: Rational) -> Options {
+        Options { rate_hz, grain: Grain::Element, train: false }
+    }
+}
+
+/// A stored tensor that several units read: a part keeps it once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedParams {
+    pub value: ValueId,
+    pub name: String,
+    /// Its size in the model's format.
+    pub bytes: u64,
+    /// The units that read it, increasing.
+    pub units: Vec<UnitId>,
+}
+
+/// The coupling graph of a model and how its units map to the model's points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpCoupling {
+    pub graph: CouplingGraph,
+    /// The unit of every point.
+    pub unit_of_point: Vec<UnitId>,
+    pub shared: Vec<SharedParams>,
+}
+
+impl OpCoupling {
+    /// The device of every point, for [`crate::oprun::infer_split`], from the device of every unit.
+    pub fn device_of_point(&self, device_of_unit: &[usize]) -> SplitResult<Vec<usize>> {
+        if device_of_unit.len() != self.graph.units().len() {
+            return Err(SplitError::bad_input("device_of_unit", format!("{} entries for a graph of {} units", device_of_unit.len(), self.graph.units().len())));
+        }
+        Ok(self.unit_of_point.iter().map(|&u| device_of_unit[u as usize]).collect())
+    }
+
+    /// The bytes each of `parts` parts keeps: its units' memory, and every shared block once if one of its units
+    /// reads it.
+    pub fn part_memory(&self, part_of_unit: &[usize], parts: usize) -> Vec<u64> {
+        let mut out = vec![0u64; parts];
+        for u in self.graph.units() {
+            out[part_of_unit[u.id as usize]] += u.memory;
+        }
+        for s in &self.shared {
+            let readers: BTreeSet<usize> = s.units.iter().map(|&u| part_of_unit[u as usize]).collect();
+            for p in readers {
+                out[p] += s.bytes;
+            }
+        }
+        out
+    }
+}
+
+const NONE: u32 = u32::MAX;
+
+fn graph_error(e: crate::coupling::GraphError) -> SplitError {
+    SplitError::bad_input(e.place, e.reason)
+}
+
+/// The coupling graph of `g`. See the module documentation.
+pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
+    let ranges = g.point_ranges();
+    let points = ranges.last().map_or(0, |r| r.first + r.len);
+    let bytes_of = |v: ValueId| if g.values[v].int { 8 } else { g.format.bytes() };
+    let scatter = g.nodes.iter().any(|n| matches!(n.op, Op::ScatterAdd { .. }));
+
+    // home[v][e]: the point an element of a given or computed value belongs to
+    // label[v][e]: its position along the axis (Grain::Along)
+    let mut home: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
+    let mut label: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
+    let along = match options.grain {
+        Grain::Element => None,
+        Grain::Along { axis } => Some(axis),
+    };
+    let mut range_of_value: BTreeMap<ValueId, usize> = BTreeMap::new();
+    for (r, range) in ranges.iter().enumerate() {
+        range_of_value.insert(range.value, r);
+        home[range.value] = (0..range.len).map(|p| (range.first + p) as u32).collect();
+        if range.node.is_none() {
+            let dims = &g.values[range.value].dims;
+            label[range.value] = match along {
+                Some(axis) if axis < dims.len() => {
+                    let stride: usize = dims[axis + 1..].iter().product();
+                    (0..range.len).map(|p| (p / stride % dims[axis]) as u32).collect()
+                }
+                _ => vec![NONE; range.len],
+            };
+        }
+    }
+    // what every element reads: (value, element, strength); and the work of every element
+    struct Edge {
+        strength: Rational,
+        sources: BTreeSet<(usize, usize)>,
+    }
+    let mut point_compute = vec![0u64; points];
+    let mut point_memory = vec![0u64; points];
+    // per stored value: which elements are read, and the points that read any of it
+    // (per element: NONE, the one point that reads it, or MANY)
+    const MANY: u32 = u32::MAX - 1;
+    let mut read: Vec<Vec<u32>> = g.values.iter().map(|v| if matches!(v.kind, Kind::Const { .. }) { vec![NONE; v.len()] } else { Vec::new() }).collect();
+    let mut readers: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); g.values.len()];
+    let mut reads_of_point: Vec<Vec<(u32, usize, usize, Rational)>> = Vec::new(); // (dst point, value, element, strength)
+    for range in &ranges {
+        if range.node.is_none() {
+            for p in 0..range.len {
+                point_memory[range.first + p] += bytes_of(range.value);
+            }
+        }
+    }
+    for (k, node) in g.nodes.iter().enumerate() {
+        let out = node.out;
+        let len = g.values[out].len();
+        let operands = node.op.operands();
+        let operator = NodeOperator { graph: g, node: k };
+        let paired = matches!(node.op, Op::Conv { .. } | Op::MatMul { .. });
+        let elementwise = node.op.is_elementwise();
+        if elementwise {
+            home[out] = vec![NONE; len];
+        }
+        label[out] = vec![NONE; len];
+        let mut edges: Vec<(u32, usize, usize, Rational)> = Vec::new();
+        for i in 0..len {
+            let mut raw: Vec<(usize, usize)> = Vec::new();
+            operator.reads_in_order(i, &mut |input, e| raw.push(g.root(operands[input], e)));
+            let stored = |(v, e): (usize, usize)| match &g.values[v].kind {
+                Kind::Const { data, .. } => Some(data[e]),
+                _ => None,
+            };
+            // the point this element belongs to, and its position
+            let first_variable = raw.iter().copied().find(|&r| stored(r).is_none());
+            let point = if elementwise {
+                let h = first_variable.map_or(NONE, |(v, e)| home[v][e]);
+                home[out][i] = h;
+                h
+            } else {
+                home[out][i]
+            };
+            label[out][i] = match &node.op {
+                Op::ScatterAdd { .. } if along.is_some() => {
+                    let dims = &g.values[out].dims;
+                    (i / dims[1..].iter().product::<usize>()) as u32
+                }
+                _ => raw.iter().map(|&(v, e)| label[v].get(e).copied().unwrap_or(NONE)).find(|&l| l != NONE).unwrap_or(NONE),
+            };
+            if point == NONE {
+                continue;
+            }
+            let (forward, backward) = cost(g, k, i);
+            point_compute[point as usize] += forward + if options.train { backward } else { 0 };
+            point_memory[point as usize] += bytes_of(out);
+            // the weight a value is multiplied by: its partner in a product of a Conv or a MatMul
+            let mut strengths: Vec<((usize, usize), Option<f64>)> = Vec::new();
+            if paired {
+                for pair in raw.chunks(2) {
+                    match pair {
+                        [a, b] => match (stored(*a), stored(*b)) {
+                            (None, w) => {
+                                strengths.push((*a, w));
+                                if w.is_none() {
+                                    strengths.push((*b, None));
+                                }
+                            }
+                            (w, None) => strengths.push((*b, w)),
+                            (Some(_), Some(_)) => {}
+                        },
+                        // the bias, or the third operand of a Gemm
+                        [a] if stored(*a).is_none() => strengths.push((*a, None)),
+                        _ => {}
+                    }
+                }
+            } else {
+                strengths.extend(raw.iter().filter(|&&r| stored(r).is_none()).map(|&r| (r, None)));
+            }
+            for ((v, e), w) in strengths {
+                if home[v].get(e).copied().unwrap_or(NONE) == NONE {
+                    continue;
+                }
+                let strength = match w {
+                    None => Rational::ONE,
+                    Some(w) => Rational::from_f64_abs(w).ok_or_else(|| SplitError::bad_input(format!("node {}", node.name), "a weight is not finite or is not an exact rational of 128 bits"))?,
+                };
+                edges.push((point, v, e, strength));
+            }
+            for &r in &raw {
+                if stored(r).is_some() {
+                    let slot = &mut read[r.0][r.1];
+                    *slot = if *slot == NONE || *slot == point { point } else { MANY };
+                    readers[r.0].insert(point);
+                }
+            }
+        }
+        reads_of_point.push(edges);
+    }
+
+    // units: per point, or per (range, position)
+    let mut unit_of_point: Vec<UnitId> = vec![0; points];
+    let mut unit_field: Vec<u32> = Vec::new();
+    let mut unit_label: Vec<u32> = Vec::new();
+    for (r, range) in ranges.iter().enumerate() {
+        match along {
+            None => {
+                for p in 0..range.len {
+                    unit_of_point[range.first + p] = unit_field.len() as u64;
+                    unit_field.push(r as u32);
+                    unit_label.push(match range.node.map(|k| &g.nodes[k].op) {
+                        Some(Op::ScatterAdd { .. }) => (p / g.values[range.value].dims[1..].iter().product::<usize>()) as u32,
+                        _ => NONE,
+                    });
+                }
+            }
+            Some(_) => {
+                let mut by_label: BTreeMap<u32, u64> = BTreeMap::new();
+                for p in 0..range.len {
+                    let l = label[range.value][p];
+                    let unit = *by_label.entry(l).or_insert_with(|| {
+                        unit_field.push(r as u32);
+                        unit_label.push(l);
+                        unit_field.len() as u64 - 1
+                    });
+                    unit_of_point[range.first + p] = unit;
+                }
+            }
+        }
+    }
+    let n_units = unit_field.len();
+    let mut compute = vec![0u64; n_units];
+    let mut memory = vec![0u64; n_units];
+    for p in 0..points {
+        compute[unit_of_point[p] as usize] += point_compute[p];
+        memory[unit_of_point[p] as usize] += point_memory[p];
+    }
+
+    // stored numbers: a tensor whose every element is read by one point only (a dense layer's rows), or that one
+    // unit alone reads, is in the memory of the units that read it; any other is a shared block
+    let mut shared = Vec::new();
+    for (v, value) in g.values.iter().enumerate() {
+        let units: BTreeSet<UnitId> = readers[v].iter().map(|&p| unit_of_point[p as usize]).collect();
+        let bytes = bytes_of(v);
+        if units.is_empty() {
+            continue;
+        }
+        if units.len() == 1 {
+            memory[*units.first().expect("one unit") as usize] += bytes * read[v].iter().filter(|&&p| p != NONE).count() as u64;
+        } else if read[v].iter().all(|&p| p != MANY) {
+            for &p in read[v].iter().filter(|&&p| p != NONE) {
+                memory[unit_of_point[p as usize] as usize] += bytes;
+            }
+        } else {
+            shared.push(SharedParams { value: v, name: value.name.clone(), bytes: bytes * value.len() as u64, units: units.into_iter().collect() });
+        }
+    }
+
+    // couplings between units
+    let mut edges: BTreeMap<(UnitId, UnitId), Edge> = BTreeMap::new();
+    for (point, v, e, strength) in reads_of_point.into_iter().flatten() {
+        let (src, dst) = (unit_of_point[home[v][e] as usize], unit_of_point[point as usize]);
+        if src == dst {
+            continue;
+        }
+        let edge = edges.entry((src, dst)).or_insert_with(|| Edge { strength: Rational::ZERO, sources: BTreeSet::new() });
+        edge.strength = edge.strength.checked_add(strength).ok_or_else(|| SplitError::bad_input(format!("coupling ({src}, {dst})"), "the sum of the weights' magnitudes does not fit an exact rational of 128 bits"))?;
+        edge.sources.insert((v, e));
+    }
+    let couplings: Vec<Coupling> = edges
+        .into_iter()
+        .map(|((src, dst), edge)| {
+            let bytes: u64 = edge.sources.iter().map(|&(v, _)| bytes_of(v)).sum();
+            Coupling::new(src, dst, edge.strength, Timescale::Inf, CouplingKind::Info, bytes)
+        })
+        .collect();
+
+    let fields: Vec<Field> = ranges
+        .iter()
+        .enumerate()
+        .map(|(r, range)| {
+            let mut f = Field::new(r as u32, Reach::Finite { hops: 1 });
+            f.label = match range.node {
+                None => format!("input {}", g.values[range.value].name),
+                Some(k) => format!("{} {}", g.nodes[k].onnx_op, g.nodes[k].name),
+            };
+            f
+        })
+        .collect();
+    let grouped = scatter;
+    let units: Vec<Unit> = (0..n_units)
+        .map(|u| {
+            let mut unit = Unit::new(u as u64, unit_field[u], compute[u], memory[u], options.rate_hz);
+            if grouped && unit_label[u] != NONE {
+                unit.group = Some(u64::from(unit_label[u]));
+            }
+            unit
+        })
+        .collect();
+    let graph = CouplingGraph::new(fields, units, couplings).map_err(graph_error)?;
+    Ok(OpCoupling { graph, unit_of_point, shared })
+}
+
+/// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
+/// part of unit `p` in a plan is the device of point `p` for [`crate::oprun::infer_split`] and
+/// [`crate::oprun::sgd_step_split`]. Stored tensors that several units read (a convolution's kernel) are not in
+/// the units' memory; [`coupling_graph`] also returns them.
+pub fn point_graph(g: &OpGraph, rate_hz: Rational) -> SplitResult<CouplingGraph> {
+    Ok(coupling_graph(g, &Options::new(rate_hz))?.graph)
+}

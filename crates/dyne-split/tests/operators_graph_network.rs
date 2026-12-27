@@ -39,37 +39,6 @@ fn a_scatter_adds_in_the_order_of_the_edges() {
     check_split(&g, &[x], &[t]);
 }
 
-/// A graph network: 5 nodes with 4 numbers each, 7 directed edges stored in the model, 2 rounds. In each round
-/// every edge computes a message from its two ends, the messages are added at the receiving node in the order of
-/// the edges, and every node is updated from its value and its sum. `x` is `[5, 4]`, `y` is `[5, 2]`.
-fn graph_network(wide: bool) -> Vec<u8> {
-    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.7).collect::<Vec<_>>(), wide);
-    let (src, dst) = ([0i64, 1, 2, 3, 4, 0, 2], [1i64, 2, 0, 0, 3, 3, 3]);
-    let mut constants = vec![int_tensor("src", &[7], &src), int_tensor("dst", &[7], &dst), int_tensor("at", &[7, 1], &dst), tensor("zero", &[5, 4], &[0.0; 20], wide), w("wr", &[4, 2], 90)];
-    let mut nodes = Vec::new();
-    let mut h = "x".to_string();
-    for round in 0..2u64 {
-        let n = |s: &str| format!("{s}{round}");
-        constants.extend([w(&n("wm"), &[8, 4], 10 + round), w(&n("bm"), &[4], 20 + round), w(&n("wu"), &[8, 4], 30 + round), w(&n("bu"), &[4], 40 + round)]);
-        nodes.extend([
-            node("Gather", &[&h, "src"], &n("from"), &[int_attr("axis", 0)]),
-            node("Gather", &[&h, "dst"], &n("to"), &[int_attr("axis", 0)]),
-            node("Concat", &[&n("from"), &n("to")], &n("ends"), &[int_attr("axis", 1)]),
-            node("MatMul", &[&n("ends"), &n("wm")], &n("m0"), &[]),
-            node("Add", &[&n("m0"), &n("bm")], &n("m1"), &[]),
-            node("Tanh", &[&n("m1")], &n("msg"), &[]),
-            node("ScatterND", &["zero", "at", &n("msg")], &n("sum"), &[str_attr("reduction", "add")]),
-            node("Concat", &[&h, &n("sum")], &n("both"), &[int_attr("axis", 1)]),
-            node("MatMul", &[&n("both"), &n("wu")], &n("u0"), &[]),
-            node("Add", &[&n("u0"), &n("bu")], &n("u1"), &[]),
-            node("Tanh", &[&n("u1")], &n("h"), &[]),
-        ]);
-        h = n("h");
-    }
-    nodes.push(node("MatMul", &[&h, "wr"], "y", &[]));
-    model(&nodes, &constants, &[5, 4], wide)
-}
-
 #[test]
 fn a_graph_network_split_has_the_bits_of_one_device() {
     for wide in [true, false] {
