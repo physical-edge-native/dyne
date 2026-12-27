@@ -28,7 +28,7 @@ use std::vec::Vec;
 
 use crate::coupling::CouplingGraph;
 use crate::error::{SplitError, SplitResult};
-use crate::opcoupling::{coupling_graph, OpCoupling, Options};
+use crate::opcoupling::{coupling_graph, coupling_graph_with_blocks, OpCoupling, Options};
 use crate::opgraph::OpGraph;
 use crate::train::{Optimizer, TrainingMemory};
 
@@ -36,9 +36,19 @@ use crate::train::{Optimizer, TrainingMemory};
 /// memory of training in the units and in the shared blocks. See the module documentation. `options.train` is
 /// taken as set.
 pub fn training_coupling(g: &OpGraph, options: &Options, optimizer: Optimizer) -> SplitResult<OpCoupling> {
+    with_training_memory(g, options, optimizer, false)
+}
+
+/// [`training_coupling`] with the convolutions' couplings held as blocks
+/// ([`crate::opcoupling::coupling_graph_with_blocks`]).
+pub fn training_coupling_with_blocks(g: &OpGraph, options: &Options, optimizer: Optimizer) -> SplitResult<OpCoupling> {
+    with_training_memory(g, options, optimizer, true)
+}
+
+fn with_training_memory(g: &OpGraph, options: &Options, optimizer: Optimizer, blocks: bool) -> SplitResult<OpCoupling> {
     let mut options = options.clone();
     options.train = true;
-    let mut c = coupling_graph(g, &options)?;
+    let mut c = if blocks { coupling_graph_with_blocks(g, &options) } else { coupling_graph(g, &options) }?;
     let b = g.format.bytes();
     let per_param = 1 + optimizer.state_per_weight();
     let mut units = c.graph.units().to_vec();
@@ -51,7 +61,7 @@ pub fn training_coupling(g: &OpGraph, options: &Options, optimizer: Optimizer) -
             s.bytes *= 1 + per_param;
         }
     }
-    c.graph = CouplingGraph::new(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec()).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
+    c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     Ok(c)
 }
 
