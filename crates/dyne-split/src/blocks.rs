@@ -1,0 +1,342 @@
+//! Couplings held as blocks: all the edges between two ranges of units in one record (issue #561).
+//!
+//! A dense layer of 1024 rows reading 1024 units is a million couplings; a large model has billions. A [`Block`]
+//! stands for all of them at once: every unit of a range of receiving units reads every unit of a range of sending
+//! units (also where the weight is zero). It holds what a split needs without the weights themselves: the two
+//! ranges, the kind, the bytes of one value, the time scale, a reference to the weights (where they are stored,
+//! their shape, type and SHA-256), and for each receiving unit the sum of the magnitudes of its weights.
+//!
+//! - [`dense_blocks`] makes the blocks of a dense network, one per layer.
+//! - [`Block::canonical`] is the block's canonical text, the form in which a graph with blocks is hashed: it
+//!   contains the SHA-256 of the weights, so two models with the same shape and different weights have different
+//!   hashes, and it leaves out where the weights are stored (a path is not part of the model).
+//! - [`Block::couplings`] writes a block out as single couplings, given a way to read the weights, for the parts
+//!   of Dyne that still work edge by edge and for checking the two forms against each other.
+//! - An interface's data is counted as for single couplings: by the distinct sending units ([`Block::cut`]).
+//!
+//! The weights are identified by the SHA-256 of their values as [`weights_sha256`] lays them out: row by row for
+//! the receiving units, each value in the model's format, little-endian. That is independent of how a file
+//! happens to store the matrix (ONNX stores a `MatMul` matrix the other way round).
+//!
+//! Needs the `std` feature (on by default).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::format;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use crate::coupling::{Coupling, Kind, Timescale, UnitId};
+use crate::dense::Network;
+use crate::error::{SplitError, SplitResult};
+use crate::num::Format;
+use crate::rational::Rational;
+use crate::sha256::Sha256;
+
+/// Where a block's weights are, and what they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightRef {
+    /// The file that stores them (empty: they are only in memory). Not part of the canonical text.
+    pub file: String,
+    /// The byte position of the first value in the file. Not part of the canonical text.
+    pub offset: u64,
+    /// `[receiving units, sending units]`.
+    pub shape: [u64; 2],
+    /// The values' format.
+    pub dtype: Format,
+    /// The SHA-256 of the values ([`weights_sha256`]), as 64 hexadecimal digits.
+    pub sha256: String,
+}
+
+/// All the couplings from a range of sending units to a range of receiving units.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    /// The sending units: `src_first .. src_first + src_count`.
+    pub src_first: UnitId,
+    pub src_count: u64,
+    /// The receiving units: `dst_first .. dst_first + dst_count`.
+    pub dst_first: UnitId,
+    pub dst_count: u64,
+    pub kind: Kind,
+    /// Bytes of one value sent.
+    pub bytes: u64,
+    pub timescale_s: Timescale,
+    pub weights: WeightRef,
+    /// For each receiving unit, in order: the sum of the magnitudes of its weights, exactly.
+    pub row_abs_sum: Vec<Rational>,
+}
+
+/// The SHA-256 of a matrix of weights: `rows` receiving units by `cols` sending units, `weight(row, col)` read row
+/// by row, each value written in `dtype` (4 or 8 bytes, little-endian).
+pub fn weights_sha256(rows: u64, cols: u64, dtype: Format, weight: &dyn Fn(u64, u64) -> f64) -> String {
+    let mut h = Sha256::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * cols as usize);
+    for r in 0..rows {
+        buf.clear();
+        for c in 0..cols {
+            let v = weight(r, c);
+            match dtype {
+                Format::F32 => buf.extend_from_slice(&(v as f32).to_le_bytes()),
+                Format::F64 => buf.extend_from_slice(&v.to_le_bytes()),
+            }
+        }
+        h.update(&buf);
+    }
+    h.finish_hex()
+}
+
+fn timescale_text(t: &Timescale) -> String {
+    match t {
+        Timescale::Seconds(r) => r.text(),
+        Timescale::Inf => "inf".to_string(),
+    }
+}
+
+impl Block {
+    /// A block for `weight(row, col)`: the weight from sending unit `src_first + col` to receiving unit
+    /// `dst_first + row`. Reads every weight once, for the hash and the row sums. A weight that is not finite, or
+    /// a row whose sum of magnitudes is not an exact rational of 128 bits, is `E_BAD_INPUT`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        src_first: UnitId,
+        src_count: u64,
+        dst_first: UnitId,
+        dst_count: u64,
+        kind: Kind,
+        bytes: u64,
+        timescale_s: Timescale,
+        dtype: Format,
+        weight: &dyn Fn(u64, u64) -> f64,
+    ) -> SplitResult<Block> {
+        if src_count == 0 || dst_count == 0 {
+            return Err(SplitError::bad_input("block", "a block needs at least one sending and one receiving unit"));
+        }
+        let overlap = src_first < dst_first + dst_count && dst_first < src_first + src_count;
+        if overlap {
+            return Err(SplitError::bad_input("block", "the sending and the receiving range overlap: a unit would read itself"));
+        }
+        let mut row_abs_sum = Vec::with_capacity(dst_count as usize);
+        for r in 0..dst_count {
+            let mut sum = Rational::ZERO;
+            for c in 0..src_count {
+                let at = || format!("block weight[{r}][{c}]");
+                let w = Rational::from_f64_abs(weight(r, c)).ok_or_else(|| SplitError::bad_input(at(), "the weight is not finite or is not an exact rational of 128 bits"))?;
+                sum = sum.checked_add(w).ok_or_else(|| SplitError::bad_input(at(), "the sum of the row's magnitudes is not an exact rational of 128 bits"))?;
+            }
+            row_abs_sum.push(sum);
+        }
+        let sha256 = weights_sha256(dst_count, src_count, dtype, weight);
+        Ok(Block {
+            src_first,
+            src_count,
+            dst_first,
+            dst_count,
+            kind,
+            bytes,
+            timescale_s,
+            weights: WeightRef { file: String::new(), offset: 0, shape: [dst_count, src_count], dtype, sha256 },
+            row_abs_sum,
+        })
+    }
+
+    /// How many couplings the block stands for.
+    pub fn edges(&self) -> u128 {
+        self.src_count as u128 * self.dst_count as u128
+    }
+
+    /// The block's canonical text: one line of JSON with the keys in this order, without the weights' location.
+    pub fn canonical(&self) -> String {
+        let sums: Vec<String> = self.row_abs_sum.iter().map(|r| format!("\"{}\"", r.text())).collect();
+        format!(
+            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]}}",
+            self.src_first,
+            self.src_count,
+            self.dst_first,
+            self.dst_count,
+            self.kind.name(),
+            self.bytes,
+            timescale_text(&self.timescale_s),
+            self.weights.shape[0],
+            self.weights.shape[1],
+            self.weights.dtype.name(),
+            self.weights.sha256,
+            sums.join(",")
+        )
+    }
+
+    /// The block as single couplings, sorted by `(src, dst)`: one for every pair, with the strength `|weight|`
+    /// (zero weights included, as the block includes them). `weight(row, col)` must be the weights the block was
+    /// made from: their hash is checked first (`E_BAD_INPUT` if it differs).
+    pub fn couplings(&self, weight: &dyn Fn(u64, u64) -> f64) -> SplitResult<Vec<Coupling>> {
+        if weights_sha256(self.dst_count, self.src_count, self.weights.dtype, weight) != self.weights.sha256 {
+            return Err(SplitError::bad_input("block weights", "the weights given are not the block's: their SHA-256 differs"));
+        }
+        let mut out = Vec::with_capacity(self.edges() as usize);
+        for c in 0..self.src_count {
+            for r in 0..self.dst_count {
+                let s = Rational::from_f64_abs(weight(r, c)).ok_or_else(|| SplitError::bad_input(format!("block weight[{r}][{c}]"), "the weight is not an exact rational of 128 bits"))?;
+                out.push(Coupling::new(self.src_first + c, self.dst_first + r, s, self.timescale_s.clone(), self.kind, self.bytes));
+            }
+        }
+        Ok(out)
+    }
+
+    /// What crosses a cut of the block, for an assignment `part(unit)`: for every ordered pair of parts
+    /// `(from, to)`, the number of distinct sending units of `from` that some receiving unit of `to` reads. Since
+    /// every receiving unit reads every sending unit, that is the number of sending units in `from` whenever `to`
+    /// holds a receiving unit. The bytes of that direction are the count times [`Block::bytes`]. The result is
+    /// sorted by `(from, to)`.
+    pub fn cut(&self, part: &dyn Fn(UnitId) -> usize) -> Vec<((usize, usize), u64)> {
+        let mut senders: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+        for u in self.src_first..self.src_first + self.src_count {
+            *senders.entry(part(u)).or_insert(0) += 1;
+        }
+        let mut receivers: Vec<usize> = (self.dst_first..self.dst_first + self.dst_count).map(part).collect();
+        receivers.sort_unstable();
+        receivers.dedup();
+        let mut out = Vec::new();
+        for (&from, &count) in &senders {
+            for &to in &receivers {
+                if from != to {
+                    out.push(((from, to), count));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The blocks of a dense network, one per layer: layer `l`'s rows (units `offset[l + 1]..`) read all units of the
+/// layer below. Units are numbered as [`crate::build::mlp`] numbers them. A value sent is one value of the
+/// network's format; the couplings carry information and have no time scale.
+pub fn dense_blocks(net: &Network) -> SplitResult<Vec<Block>> {
+    net.check()?;
+    let off = crate::build::mlp_offsets(&net.widths());
+    let dtype = if net.weights_f32 { Format::F32 } else { Format::F64 };
+    let mut out = Vec::with_capacity(net.layers.len());
+    for (l, ly) in net.layers.iter().enumerate() {
+        out.push(Block::new(
+            off[l] as u64,
+            ly.n_in as u64,
+            off[l + 1] as u64,
+            ly.n_out as u64,
+            Kind::Info,
+            net.arithmetic.format.bytes(),
+            Timescale::Inf,
+            dtype,
+            &|r, c| ly.w[r as usize * ly.n_in + c as usize],
+        )?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dense::{Arithmetic, DenseLayer};
+    use crate::error::ErrorCode;
+    use std::vec;
+
+    fn numbers(seed: u64, n: usize) -> Vec<f64> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                f64::from((((s >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0) as f32)
+            })
+            .collect()
+    }
+
+    fn network(widths: &[usize], seed: u64) -> Network {
+        let layers = (1..widths.len())
+            .map(|l| DenseLayer { n_in: widths[l - 1], n_out: widths[l], act: 0, w: numbers(seed + l as u64, widths[l - 1] * widths[l]), bias: numbers(seed + 50 + l as u64, widths[l]) })
+            .collect();
+        Network { layers, weights_f32: true, clip: None, arithmetic: Arithmetic::of(Format::F32) }
+    }
+
+    #[test]
+    fn a_block_stands_for_every_coupling_between_its_ranges() {
+        let mut net = network(&[3, 4, 2], 1);
+        net.layers[0].w[5] = 0.0; // a zero weight is still an edge of the block
+        let blocks = dense_blocks(&net).unwrap();
+        assert_eq!(blocks.len(), 2);
+        let b = &blocks[0];
+        assert_eq!((b.src_first, b.src_count, b.dst_first, b.dst_count, b.bytes, b.edges()), (0, 3, 3, 4, 4, 12));
+        assert_eq!((blocks[1].src_first, blocks[1].dst_first, blocks[1].weights.shape), (3, 7, [2, 4]));
+        // the row sums are the exact sums of the magnitudes
+        let ly = &net.layers[0];
+        for r in 0..4 {
+            let mut sum = Rational::ZERO;
+            for c in 0..3 {
+                sum = sum.checked_add(Rational::from_f64_abs(ly.w[r * 3 + c]).unwrap()).unwrap();
+            }
+            assert_eq!(b.row_abs_sum[r], sum);
+        }
+        // written out: 12 couplings in (src, dst) order with the weights' magnitudes, the same as the graph built edge by edge
+        let weight = |r: u64, c: u64| ly.w[r as usize * 3 + c as usize];
+        let edges = b.couplings(&weight).unwrap();
+        assert_eq!(edges.len(), 12);
+        assert!(edges.windows(2).all(|w| (w[0].src, w[0].dst) < (w[1].src, w[1].dst)));
+        let zero = edges.iter().find(|e| (e.src, e.dst) == (2, 4)).unwrap();
+        assert!(zero.strength().is_zero());
+        assert_eq!(edges[0].strength(), Rational::from_f64_abs(ly.w[0]).unwrap());
+        assert_eq!((edges[0].bytes, edges[0].kind), (4, Kind::Info));
+        // other weights are refused: the block is tied to its weights by their hash
+        assert_eq!(b.couplings(&|r, c| weight(r, c) + 1.0).unwrap_err().code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn the_canonical_text_follows_the_weights_and_not_their_location() {
+        let net = network(&[3, 4, 2], 1);
+        let b = dense_blocks(&net).unwrap().remove(0);
+        let text = b.canonical();
+        assert!(text.starts_with("{\"src\":[0,3],\"dst\":[3,4],\"kind\":\"info\",\"bytes\":4,\"timescale_s\":\"inf\",\"weights\":{\"shape\":[4,3],\"dtype\":\"f32\",\"sha256\":\""), "{text}");
+        assert_eq!(b.weights.sha256.len(), 64);
+        // the hash is that of the 32-bit values row by row
+        let raw: Vec<u8> = net.layers[0].w.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
+        assert_eq!(b.weights.sha256, crate::sha256::sha256_hex(&raw));
+        // where the weights are stored does not change the text
+        let mut moved = b.clone();
+        moved.weights.file = "model.onnx".to_string();
+        moved.weights.offset = 4096;
+        assert_eq!(moved.canonical(), text);
+        // one weight changed: another hash, another text
+        let mut other = net.clone();
+        other.layers[0].w[0] = f64::from(0.5f32);
+        assert_ne!(dense_blocks(&other).unwrap()[0].canonical(), text);
+        // the same weights counted as 64-bit values hash differently
+        let mut wide = net.clone();
+        wide.weights_f32 = false;
+        assert_ne!(dense_blocks(&wide).unwrap()[0].weights.sha256, b.weights.sha256);
+    }
+
+    #[test]
+    fn a_cut_counts_distinct_sending_units() {
+        let net = network(&[3, 4, 2], 1);
+        let b = dense_blocks(&net).unwrap().remove(0);
+        // inputs 0, 1 and rows 3, 4 on part 0; input 2 and rows 5, 6 on part 1
+        let part = |u: UnitId| usize::from(u == 2 || u >= 5);
+        assert_eq!(b.cut(&part), vec![((0, 1), 2), ((1, 0), 1)]);
+        // the same from the block written out edge by edge: distinct sources per direction
+        let ly = &net.layers[0];
+        let edges = b.couplings(&|r, c| ly.w[r as usize * 3 + c as usize]).unwrap();
+        let mut seen: std::collections::BTreeSet<(usize, usize, u64)> = Default::default();
+        for e in &edges {
+            if part(e.src) != part(e.dst) {
+                seen.insert((part(e.src), part(e.dst), e.src));
+            }
+        }
+        assert_eq!(seen.iter().filter(|x| (x.0, x.1) == (0, 1)).count(), 2);
+        assert_eq!(seen.iter().filter(|x| (x.0, x.1) == (1, 0)).count(), 1);
+        // everything on one part: nothing crosses
+        assert!(b.cut(&|_| 0).is_empty());
+    }
+
+    #[test]
+    fn what_is_not_a_block_stops() {
+        let w = |_: u64, _: u64| 1.0;
+        assert_eq!(Block::new(0, 0, 3, 4, Kind::Info, 8, Timescale::Inf, Format::F64, &w).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(Block::new(0, 4, 3, 4, Kind::Info, 8, Timescale::Inf, Format::F64, &w).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(Block::new(0, 3, 3, 4, Kind::Info, 8, Timescale::Inf, Format::F64, &|_, _| f64::NAN).unwrap_err().code, ErrorCode::BadInput);
+    }
+}
