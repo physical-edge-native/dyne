@@ -59,8 +59,9 @@ Choices marked *provisional* wait for the maintainer.
   state and step.
 - The run is a simulation in one process. Nothing here was measured on boards; real delays, real radio loss and
   the cost of sending a save are outside it.
-- Suspended units (units no alive device can take) are not placed yet: the plan has the key, the split does not
-  fill it.
+- Suspended units cover units pinned to a device and units that need a sensor (with their constraint groups and
+  raw-data couplings), for a coupling graph given directly. Units that miss a deadline or need the cloud are not
+  suspended yet, and `dyne verify` does not read a plan with suspended units yet.
 - The loss of the global component's device is tracked (`W_DEGRADED` from the notice to the switch), but the run
   has no global component to go on without.
 - In the realtime mode a lost message is counted; the receiver's use of the last value is not simulated here.
