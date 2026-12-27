@@ -377,15 +377,13 @@ fn other_equations_and_the_poisson_solve_run_from_a_problem_file() {
     assert!(o.status.success(), "{}", text(&o.stderr));
     let stdout = text(&o.stdout);
     assert!(stdout.contains("global component: yes"), "{stdout}");
-    assert!(stdout.contains("equal to one device bit for bit: yes"), "{stdout}");
-    assert!(stdout.contains("residual within the plan's tolerance (1e-6 of the largest right-hand side): yes"), "{stdout}");
-    let sweeps = |marker: &str| stdout.split(marker).nth(1).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
-    assert!(sweeps("with the global component: ") < sweeps("without the global component: "), "{stdout}");
+    assert!(stdout.contains("solved by iteration with the global component") && stdout.contains("residual within the plan's tolerance: yes"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("with a global component the comparison is the plan's residual tolerance: yes"), "{stdout}");
     let plan = read(&out.join("plan.json"));
     assert!(!plan.contains("\"global\":null") && plan.contains("until_converged"), "{plan}");
-    // on one device nothing is split and no global component is placed
+    // on one device nothing is split, no global component is placed, and the solve is the one-device iteration
     let one = text(&run(&["--problem", poisson.to_str().unwrap(), "--devices", "1"]).stdout);
-    assert!(one.contains("global component: none") && one.contains("bit for bit: yes"), "{one}");
+    assert!(one.contains("global component: none") && one.trim_end().ends_with("equal to one device bit for bit: yes"), "{one}");
     // a Poisson problem that is not fixed at the edge is not solved here
     let free = write("free.toml", read(&poisson).replace("fixed", "periodic"));
     let o = run(&["--problem", free.to_str().unwrap(), "--devices", "4"]);

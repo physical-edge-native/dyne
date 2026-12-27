@@ -73,7 +73,7 @@ fn every_explicit_equation_is_bit_exact_under_a_matched_split() {
         file("one_way_pair", g, "", "alpha = 0.5\nalpha_source = 0.05\ngamma = 2", ""),
         file("heat", "[30]", "", "alpha = 0.5", ""),
         file("fourth_order", "[30]", "", "kappa = 0.00000005", ""),
-        file("heat", "[6, 5, 4]", "", "alpha = 0.5", ""),
+        file("heat", "[6, 5, 4]", "", "alpha = 0.3125", ""),
         file("fourth_order", "[6, 6, 5]", "", "kappa = 0.00000002", ""),
         file("advection_upwind", "[6, 5, 4]", "", "", "[flow]\nvelocity = [5, -5, 5]\n"),
     ];

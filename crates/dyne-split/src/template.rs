@@ -170,6 +170,10 @@ pub struct FieldTemplate {
     pub conserved: Option<String>,
     /// All must hold, at the strictest place.
     pub stability: Vec<Stability>,
+    /// The step is stable for every time step, so there is nothing to check (a field solved by iteration to a
+    /// fixed point, links that carry no equation). Without conditions and without this, the stability of a field
+    /// cannot be verified.
+    pub unconditional: bool,
     pub solve: Solve,
     pub in_solid: InSolid,
     /// The field is updated every `every` steps (1: each step). A slow field coupled one way into a fast one is
@@ -280,7 +284,8 @@ impl Template {
             o.push_str(&st.join(","));
             let _ = write!(
                 o,
-                "],\"solve\":\"{}\",\"in_solid\":\"{}\",\"every\":{},\"compute_base\":{},\"compute_per_input\":{},\"memory\":{}}}",
+                "],\"unconditional\":{},\"solve\":\"{}\",\"in_solid\":\"{}\",\"every\":{},\"compute_base\":{},\"compute_per_input\":{},\"memory\":{}}}",
+                f.unconditional,
                 f.solve.name(),
                 match f.in_solid {
                     InSolid::Absent => "absent",
@@ -1003,6 +1008,45 @@ pub fn stability(template: &Template, instance: &ProblemInstance) -> Result<Vec<
     Ok(out)
 }
 
+/// The stability check before a split or a run (REQ-ST-2, REQ-ST-3): every condition of every field, at its
+/// strictest place.
+///
+/// - A condition that does not hold stops with `E_UNSTABLE`, naming the condition, the value and the limit (the
+///   first such condition in field order).
+/// - A field with no condition that is not marked [`FieldTemplate::unconditional`] cannot be verified: it stops
+///   with `E_STABILITY_UNVERIFIED` unless `allow_unverified` is set.
+///
+/// Returns the evidence to record (exact values; the wave equation's in the squared form `(c dt / dx)²` against
+/// `1 / d`) and whether the whole template counts as verified. A condition that is necessary but not sufficient
+/// (the lattice Boltzmann relaxation time) is evidence, with its flag, and does not stop the run when it holds.
+pub fn check_stability(template: &Template, instance: &ProblemInstance, allow_unverified: bool) -> Result<StabilityCheck, crate::error::SplitError> {
+    use crate::error::SplitError;
+    let evidence = stability(template, instance)?;
+    if let Some(e) = evidence.iter().find(|e| !e.holds) {
+        let relation = if e.above { ">" } else { "<=" };
+        return Err(SplitError::unstable(format!("{} {relation} {}", e.quantity, e.limit), e.value.text(), e.limit.text()));
+    }
+    let mut verified = true;
+    for (i, f) in template.fields.iter().enumerate() {
+        if !evidence.iter().any(|e| e.field == i as u32) && !f.unconditional {
+            verified = false;
+            if !allow_unverified {
+                return Err(SplitError::stability_unverified(format!("field {i} has no stability condition and is not marked as stable for every time step")));
+            }
+        }
+    }
+    Ok(StabilityCheck { evidence, verified })
+}
+
+/// The result of [`check_stability`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StabilityCheck {
+    pub evidence: Vec<StabilityEvidence>,
+    /// Every field has conditions that hold, or needs none. `false` only when `allow_unverified` let a field
+    /// without conditions through.
+    pub verified: bool,
+}
+
 /// The templates of Dyne's built-in solvers and of the equations a split is checked against.
 ///
 /// Every template is written for three dimensions; on a grid of fewer, the entries along the missing axes are left
@@ -1036,6 +1080,7 @@ pub mod equations {
             reach: Reach::Finite { hops: 1 },
             conserved: None,
             stability: Vec::new(),
+            unconditional: false,
             solve: Solve::Explicit,
             in_solid: InSolid::Absent,
             every: 1,
@@ -1053,6 +1098,7 @@ pub mod equations {
         let one = Formula::constant(Rational::ONE);
         let mut f = field("grid links", both_ways(|_| one.clone(), |_| None, 1, 8));
         f.kind = Kind::Info;
+        f.unconditional = true;
         Template::single(f)
     }
 
@@ -1112,18 +1158,19 @@ pub mod equations {
 
     /// The lattice Boltzmann method (BGK; nine directions in 2D, nineteen in 3D). Coefficient `tau` (the
     /// relaxation time in steps). A neighbour's populations move in whole (strength 1) within one step (time
-    /// scale `dt`): three populations (five in 3D counted as three per face here; 24 bytes) across a face, one
-    /// (8 bytes) across an edge. Flux couplings, reach 1 hop. `tau > 1/2` is necessary, not sufficient.
+    /// scale `dt`). A coupling carries what the solver sends for a unit: all nineteen populations of the cell
+    /// (152 bytes), across a face and across an edge alike. Flux couplings, reach 1 hop. `tau > 1/2` is
+    /// necessary, not sufficient.
     pub fn lbm() -> Template {
         let one = Formula::constant(Rational::ONE);
         let dt = Some(Formula::of(&[("dt", 1)]));
-        let mut stencil = both_ways(|_| one.clone(), |_| dt.clone(), 1, 24);
+        let mut stencil = both_ways(|_| one.clone(), |_| dt.clone(), 1, 152);
         for (a, b) in [(0, 1), (0, 2), (1, 2)] {
             for (sa, sb) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
                 let mut off = [0; 3];
                 off[a] = sa;
                 off[b] = sb;
-                stencil.push(StencilEntry::new(off, one.clone(), dt.clone(), 8));
+                stencil.push(StencilEntry::new(off, one.clone(), dt.clone(), 152));
             }
         }
         let mut f = field("lattice Boltzmann", stencil);
@@ -1199,6 +1246,7 @@ pub mod equations {
         let mut f = field("Poisson", both_ways(|_| s.clone(), |_| Some(Formula::of(&[("dt", 1)])), 1, 8));
         f.reach = Reach::Global;
         f.solve = Solve::Iterative;
+        f.unconditional = true;
         Template::single(f)
     }
 
@@ -1336,8 +1384,8 @@ mod tests {
         let l = instantiate(&lbm(), &inst).unwrap();
         // an inner point of the nine-direction lattice reads its 8 neighbours
         assert_eq!(l.graph.in_edges(9).count(), 8);
-        assert_eq!(l.graph.coupling(0, 9).unwrap().bytes, 8);
-        assert_eq!(l.graph.coupling(1, 9).unwrap().bytes, 24);
+        assert_eq!(l.graph.coupling(0, 9).unwrap().bytes, 152);
+        assert_eq!(l.graph.coupling(1, 9).unwrap().bytes, 152);
         assert!(l.graph.couplings().iter().all(|c| c.kind == Kind::Flux));
         let st = &stability(&lbm(), &inst).unwrap()[0];
         assert!(st.holds && st.necessary_only && st.above);
@@ -1543,6 +1591,38 @@ mod tests {
         let pairs = |g: &CouplingGraph| g.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>();
         assert_eq!(pairs(&g), pairs(&heat_g));
         assert_ne!(dcg::sha256_hex(&g), dcg::sha256_hex(&heat_g));
+    }
+
+    #[test]
+    fn unstable_and_unverifiable_problems_stop() {
+        // r = 1/5 on a 2D grid: holds
+        let ok = check_stability(&heat(), &box2d().with("alpha", r(1, 2)), false).unwrap();
+        assert!(ok.verified && ok.evidence.len() == 1);
+        // r = 2/5 > 1/4
+        let e = check_stability(&heat(), &box2d().with("alpha", r(1, 1)), false).unwrap_err();
+        assert_eq!(e.code.as_str(), "E_UNSTABLE");
+        let text = e.to_json();
+        assert!(text.contains("alpha dt / dx^2") && text.contains("2/5") && text.contains("1/4"), "{text}");
+        // the strictest place decides
+        let mut hot = box2d().with("alpha", r(1, 2));
+        let mut values = vec![r(1, 2); 48];
+        values[20] = r(1, 1);
+        hot.coefficients.get_mut("alpha").unwrap().values = Some(values);
+        assert_eq!(check_stability(&heat(), &hot, false).unwrap_err().code.as_str(), "E_UNSTABLE");
+        // the wave equation in the squared form: (c dt / dx)² = 16/25 against 1/2
+        let e = check_stability(&wave(), &box2d().with("c", Rational::from_int(40)), false).unwrap_err();
+        assert!(e.to_json().contains("16/25") && e.to_json().contains("1/2"));
+        // the relaxation time at its limit; above it the condition is recorded as necessary only
+        assert_eq!(check_stability(&lbm(), &box2d().with("tau", r(1, 2)), false).unwrap_err().code.as_str(), "E_UNSTABLE");
+        let l = check_stability(&lbm(), &box2d().with("tau", r(3, 5)), false).unwrap();
+        assert!(l.verified && l.evidence[0].necessary_only);
+        // nothing to check for an iterated field; a field without conditions cannot be verified
+        assert!(check_stability(&poisson(), &box2d(), false).unwrap().verified);
+        let mut bare = heat();
+        bare.fields[0].stability.clear();
+        let inst = box2d().with("alpha", r(1, 2));
+        assert_eq!(check_stability(&bare, &inst, false).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
+        assert!(!check_stability(&bare, &inst, true).unwrap().verified);
     }
 
     #[test]

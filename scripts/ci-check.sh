@@ -377,6 +377,9 @@
 #      scripts/onnx_node_check.py runs dyne-onnx-run (crates/dyne-split/src/onnx_run.rs) on every node case of a
 #      supported operator that the onnx package builds; none may fail, and the plain 32-bit cases of Gemm, MatMul,
 #      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
+#  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
+#      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
+#      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
 set -euo pipefail
 
 EXE=""
@@ -1934,6 +1937,18 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "onnx-node-cases  FAIL (needs: pip install numpy onnx)"; fail=1
 else
   echo "onnx-node-cases  SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [93] the one command dyne and its Python package (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ]; then
+  if DY_GOT=$(DYNE_BIN="target/release/dyne${EXE}" "$PY" -m unittest python/tests/test_dyne.py 2>&1); then
+    echo "dyne-python      PASS (the Python package gives the command's bytes; errors carry the command's code)"
+  else
+    printf '%s\n' "$DY_GOT"; echo "dyne-python      FAIL (issue #561)"; fail=1
+  fi
+else
+  echo "dyne-python      SKIP (no Python 3.8 or later)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

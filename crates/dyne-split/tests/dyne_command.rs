@@ -1,0 +1,232 @@
+//! The one command `dyne` (issue #561, requirements REQ-IN-1 and REQ-IN-2): every subcommand through the binary,
+//! and the same bytes from the library functions.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use dyne_split::commands::{self, Input, PartitionSettings, RunSettings};
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::error::ErrorCode;
+
+const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm");
+
+const HEAT: &str = "\
+[problem]
+kind = \"heat\"
+grid = [18, 12]
+spacing = 0.05
+dt = 0.001
+steps = 40
+
+[coefficients]
+alpha = 0.5
+";
+
+const MAP: &str = "\
+networks:
+  - {id: cable, kind: wired, devices: [big, mid, small]}
+devices:
+  - {id: big, class: cpu}
+  - {id: mid, class: cpu, flops: 4000000000}
+  - {id: small, class: mcu, flops: 2000000000}
+";
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-command-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn dyne(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+fn ok(args: &[&str]) -> String {
+    let o = dyne(args);
+    assert!(o.status.success(), "dyne {args:?}: {}", text(&o.stderr));
+    text(&o.stdout)
+}
+
+/// The command fails with exit status 1 and one line of JSON of the given code.
+fn fails(args: &[&str], code: &str) -> String {
+    let o = dyne(args);
+    assert_eq!(o.status.code(), Some(1), "dyne {args:?}");
+    assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
+    let err = text(&o.stderr);
+    assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+    assert!(err.starts_with(&format!("{{\"code\":\"{code}\",\"message\":\"")) && err.trim_end().ends_with("}}"), "dyne {args:?}: {err}");
+    err
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+#[test]
+fn a_problem_goes_from_file_to_plan_to_a_checked_run() {
+    let dir = scratch("problem");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, MAP).unwrap();
+
+    let printed = ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    assert!(printed.contains("3 parts") && printed.contains("part 0 on "), "{printed}");
+    let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["device.yaml", "graph.dcg", "parts", "plan.json", "problem.toml", "resource.yaml"]);
+    assert_eq!(read(&out.join("device.yaml")), MAP);
+    assert_eq!(read(&out.join("problem.toml")), HEAT);
+
+    // the library gives the same bytes as the command
+    let input = Input::read(&heat).unwrap();
+    let devices = DeviceMapInput::from_yaml(MAP).unwrap();
+    let part = commands::partition(&input, &devices, &PartitionSettings::default()).unwrap();
+    assert_eq!(part.plan.to_json(), read(&out.join("plan.json")));
+    assert_eq!(part.resource_yaml, read(&out.join("resource.yaml")));
+    let again = dir.join("again");
+    commands::write_output(&again, &input, &devices, &part).unwrap();
+    for name in ["plan.json", "graph.dcg", "resource.yaml", "parts/part-0000.json"] {
+        assert_eq!(read(&again.join(name)), read(&out.join(name)), "{name}");
+    }
+    // and `analyze` writes the graph the plan was made from
+    let graph = dir.join("graph.dcg");
+    ok(&["analyze", s(&heat), "-o", s(&graph)]);
+    assert_eq!(read(&graph), read(&out.join("graph.dcg")));
+
+    assert!(ok(&["verify", s(&out)]).contains("3 parts"));
+    let ran = ok(&["run", s(&out), "--verify-single"]);
+    assert!(ran.contains("ran 40 steps") && ran.trim_end().ends_with("equal to one device bit for bit: yes"), "{ran}");
+    // the library's run: the same lines, and the values behind the hash
+    let report = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
+    assert_eq!(report.text, ran);
+    assert_eq!((report.steps, report.values.len(), report.equal_to_single), (40, 18 * 12, Some(true)));
+    // every interface exchanged once per step, both ways, as the plan's settings say
+    assert!(!report.measured.is_empty() && report.measured.iter().all(|m| m.4 == 40));
+    // fewer steps on request; without --verify-single nothing is compared
+    let short = ok(&["run", s(&out), "--steps", "7"]);
+    assert!(short.contains("ran 7 steps") && !short.contains("one device"), "{short}");
+
+    // a plan that no longer fits its graph is refused by verify and by run
+    let plan = read(&out.join("plan.json"));
+    std::fs::write(out.join("plan.json"), plan.replacen("\"halo_width\":1", "\"halo_width\":0", 1)).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("halo_width"));
+    fails(&["run", s(&out)], "E_PLAN_INVALID");
+    // so is a description that is not the file the plan names
+    std::fs::write(out.join("plan.json"), &plan).unwrap();
+    ok(&["verify", s(&out)]);
+    std::fs::write(out.join("parts").join("part-0001.json"), "{}").unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("parts[1].artifact_sha256"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_network_a_graph_and_a_poisson_problem() {
+    let dir = scratch("inputs");
+    // a network: one inference, equal to one device and to the library that trained it
+    let net = dir.join("net");
+    ok(&["partition", MODEL, "--nodes", "3", "-o", s(&net)]);
+    assert!(net.join("model.dynm").exists());
+    // the shorthand's generated device map is written, and it is what --devices 3 gives too
+    assert_eq!(read(&net.join("device.yaml")), DeviceMapInput::from_nodes(3).unwrap().yaml);
+    let net2 = dir.join("net2");
+    ok(&["partition", MODEL, "--devices", "3", "-o", s(&net2)]);
+    assert_eq!(read(&net2.join("plan.json")), read(&net.join("plan.json")));
+    let ran = ok(&["run", s(&net), "--verify-single"]);
+    assert!(ran.contains("one inference (3 steps)") && ran.trim_end().ends_with("bit for bit: yes"), "{ran}");
+    assert_ne!(ok(&["run", s(&net), "--input-seed", "2"]), ok(&["run", s(&net)]));
+    fails(&["run", s(&net), "--steps", "5"], "E_BAD_INPUT");
+
+    // a coupling graph given directly: the plan alone, verified, not runnable
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let (graph, from_graph) = (dir.join("g.dcg"), dir.join("from-graph"));
+    ok(&["analyze", s(&heat), "-o", s(&graph)]);
+    ok(&["partition", s(&graph), "--devices", "2", "-o", s(&from_graph)]);
+    assert!(!from_graph.join("parts").exists() && !from_graph.join("problem.toml").exists());
+    assert!(read(&from_graph.join("plan.json")).contains("\"status\":\"not_applicable\""));
+    ok(&["verify", s(&from_graph)]);
+    assert!(fails(&["run", s(&from_graph)], "E_MODE_UNSUPPORTED").contains("no arithmetic"));
+    // the command and the library's call for a graph given directly write the same plan, byte for byte
+    let g = dyne_split::dcg::read_file(&graph).unwrap();
+    let direct = dyne_split::plan::partition_graph(
+        &g,
+        &DeviceMapInput::from_nodes(2).unwrap(),
+        &dyne_split::matching::Settings::default(),
+        &dyne_split::plan::Provenance::direct(),
+        &dyne_split::plan::PlanOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(read(&from_graph.join("plan.json")), direct.plan.to_json());
+    // a plan of a version this code does not read is refused as such
+    let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
+    std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
+    fails(&["verify", s(&from_graph)], "E_PLAN_VERSION");
+
+    // the Poisson equation: a global component, solved by iteration
+    let poisson = dir.join("poisson.toml");
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [10, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let solved = dir.join("poisson");
+    assert!(ok(&["partition", s(&poisson), "--devices", "4", "-o", s(&solved)]).contains("global component: yes"));
+    let ran = ok(&["run", s(&solved), "--verify-single"]);
+    assert!(ran.contains("with the global component") && ran.contains("residual within the plan's tolerance: yes"), "{ran}");
+    // on one device there is no global component, and the solve is the one-device iteration to the bit
+    let alone = dir.join("alone");
+    assert!(ok(&["partition", s(&poisson), "--devices", "1", "-o", s(&alone)]).contains("global component: none"));
+    assert!(ok(&["run", s(&alone), "--verify-single"]).trim_end().ends_with("equal to one device bit for bit: yes"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn failures_are_structured_and_leave_nothing() {
+    let dir = scratch("failures");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let out = dir.join("out");
+    // no device map: nothing is split, whatever else is given
+    fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
+    fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
+    // modes that are not implemented
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    fails(&["replay", "record.bin"], "E_MODE_UNSUPPORTED");
+    // wrong command lines and inputs
+    for args in [
+        vec![],
+        vec!["frobnicate"],
+        vec!["partition", s(&heat), "--devices", "2"],
+        vec!["partition", s(&heat), "--devices", "2", "--mode", "fast", "-o", s(&out)],
+        vec!["partition", s(&heat), "--devices", "2", "--nodes", "2", "-o", s(&out)],
+        vec!["partition", s(&heat), "--nodes", "two", "-o", s(&out)],
+        vec!["partition", s(&heat), "--devices", "2", "--colour", "red", "-o", s(&out)],
+        vec!["partition", "notes.txt", "--devices", "2", "-o", s(&out)],
+        vec!["partition", s(&dir.join("missing.toml")), "--devices", "2", "-o", s(&out)],
+        vec!["analyze", s(&heat)],
+        vec!["verify", s(&heat), "--steps", "3"],
+        vec!["run", s(&dir.join("nowhere"))],
+        vec!["run"],
+    ] {
+        fails(&args, "E_BAD_INPUT");
+    }
+    assert!(!out.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    // the library returns the same errors as values
+    assert_eq!(commands::main(&["partition".to_string(), s(&heat).to_string(), "-o".to_string(), s(&out).to_string()]).unwrap_err().code, ErrorCode::NoDeviceMap);
+    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), format!("{}\n", commands::USAGE));
+    // the resource command is the library's converter
+    let (map, res) = (dir.join("device.yaml"), dir.join("resource.yaml"));
+    std::fs::write(&map, MAP).unwrap();
+    assert!(ok(&["resource", s(&map), "-o", s(&res)]).contains("3 devices, 1 networks"));
+    assert_eq!(read(&res), dyne_split::resource::device_yaml_to_resource_yaml(MAP).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

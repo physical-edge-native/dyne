@@ -1408,7 +1408,8 @@ pub fn partition_instance(
 ) -> Result<Partitioned, SplitError> {
     let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
-    let evidence = crate::template::stability(template, instance).map_err(graph_error)?;
+    // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
+    let evidence = crate::template::check_stability(template, instance, true)?.evidence;
     let mut stability = Stability::default();
     if !evidence.is_empty() {
         let all = evidence.iter().all(|e| e.holds);

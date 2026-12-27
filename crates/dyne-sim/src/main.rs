@@ -1630,7 +1630,23 @@ impl Sim {
 // ---------- 分割・検証 ----------
 
 fn main() {
+    // A wrong command line (an unknown option, a value that does not parse, an index out of range) ends the
+    // argument reading with a panic. While the arguments are read, such a stop is reported as the structured error
+    // E_BAD_INPUT: one line of JSON on the standard error output, exit status 1 (issue #561). After that, the
+    // default behaviour is back: a panic in a run is a fault of the program, not of the input.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        let reason = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "the command line could not be read".to_string());
+        eprintln!("{}", dyne_split::error::SplitError::bad_input("command line", reason).to_json());
+        std::process::exit(1);
+    }));
     let cfg = parse_args();
+    std::panic::set_hook(default_hook);
     let wasm = std::fs::read(&cfg.wasm).expect("read wasm");
     let engine = wasmi::Engine::default();
     let module = wasmi::Module::new(&engine, &wasm[..]).expect("compile wasm");
