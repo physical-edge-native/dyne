@@ -201,7 +201,8 @@ fn failures_are_structured_and_leave_nothing() {
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
     // modes that are not implemented
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    // the conversion is made for the exact mode only
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
@@ -375,6 +376,8 @@ fn the_settings_and_flags_of_partition() {
         &["--allow-unverified"],
         &["--allow-suspended"],
         &["--input-shape", "1,3,8,8"],
+        &["--fallback", "auto"],
+        &["--fallback", "forbid"],
     ]
     .iter()
     .enumerate()
@@ -414,6 +417,7 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "deadline_s=0"],
         &["--set", "power_budget_w=-1"],
         &["--set", "sharing=wired=sometimes"],
+        &["--fallback", "maybe"],
         &["--task", "learn"],
         &["--train-guarantee", "deterministic"],
         &["--task", "train", "--train-guarantee", "roughly"],
