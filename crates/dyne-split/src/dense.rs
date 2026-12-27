@@ -11,6 +11,11 @@
 //! sum is never divided: `z = 0; z += w[i][j] * a[j]` for `j` increasing, then `z += bias[i]`, then the
 //! activation, the order of `mlp-core`'s inference.
 //!
+//! **The numbers** ([`Arithmetic`]). A network read from ONNX is computed in its own format on every device and on
+//! one: a model of 32-bit weights in 32-bit arithmetic, a 64-bit one in 64 bits, each operation a single IEEE
+//! operation, with Dyne's own `exp`, `tanh` and `sigmoid` ([`crate::num`]). A network loaded from an `mlp-core`
+//! model keeps `mlp-core`'s rule (64-bit sums, its functions), so that it has the bits of `mlp-core`'s inference.
+//!
 //! **Units.** As in [`crate::build::mlp`] and [`crate::entries::dense_network`]: the inputs first, then the rows of
 //! layer 1, of layer 2 and so on.
 //!
@@ -36,6 +41,7 @@ use std::vec::Vec;
 use mlp_core::{activate, clip_value, Mlp, ACT_ELU, ACT_LEAKY_RELU, ACT_MAX, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LEAKY_RELU_ALPHA};
 
 use crate::error::{SplitError, SplitResult};
+use crate::num::Format;
 use crate::onnx_run::{Dtype, Model, Tensor};
 
 /// One dense layer: `outputs = activation(w * inputs + bias)`.
@@ -50,6 +56,101 @@ pub struct DenseLayer {
     pub bias: Vec<f64>,
 }
 
+/// Which implementation of the mathematical functions a network is computed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Functions {
+    /// Dyne's own `exp`, `tanh` and `sigmoid` ([`crate::num`]): the rule for a model that is split exactly.
+    Dyne,
+    /// The functions `mlp-core` uses (the `libm` crate's), with `mlp-core`'s formulas: for a network loaded from
+    /// a `.dynm` model, so that it keeps the bits of `mlp-core`'s inference.
+    MlpCore,
+}
+
+/// How a network's numbers are computed: the number format, the same on every device and on one device, and the
+/// implementation of the functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arithmetic {
+    pub format: Format,
+    pub functions: Functions,
+}
+
+impl Arithmetic {
+    /// The arithmetic of `mlp-core`: sums in 64 bits (weights stored in 32 bits are widened), its functions.
+    pub const MLP_CORE: Arithmetic = Arithmetic { format: Format::F64, functions: Functions::MlpCore };
+
+    /// The rule of an exactly split model: everything in `format`, Dyne's own functions.
+    pub const fn of(format: Format) -> Arithmetic {
+        Arithmetic { format, functions: Functions::Dyne }
+    }
+
+    /// The activation `act` (`mlp_core::ACT_*`) of the sum `z`.
+    pub fn activate(&self, act: u32, z: f64) -> f64 {
+        let n = self.format;
+        match self.functions {
+            Functions::MlpCore => activate(act, z),
+            Functions::Dyne => match act {
+                ACT_TANH => n.tanh(z),
+                ACT_RELU => {
+                    if z > 0.0 {
+                        z
+                    } else {
+                        0.0
+                    }
+                }
+                ACT_SIGMOID => n.sigmoid(z),
+                ACT_ELU => {
+                    if z > 0.0 {
+                        z
+                    } else {
+                        n.sub(n.exp(z), 1.0)
+                    }
+                }
+                ACT_LEAKY_RELU => {
+                    if z > 0.0 {
+                        z
+                    } else {
+                        n.mul(n.round(LEAKY_RELU_ALPHA), z)
+                    }
+                }
+                _ => z,
+            },
+        }
+    }
+
+    /// The derivative of activation `act` where the sum before it is `z` and the value after it is `a`,
+    /// computed in the format. At exactly 0, `Relu` and `LeakyRelu` take the negative side's slope.
+    pub fn derivative(&self, act: u32, z: f64, a: f64) -> f64 {
+        let n = self.format;
+        match act {
+            ACT_TANH => n.sub(1.0, n.mul(a, a)),
+            ACT_RELU => {
+                if z > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            ACT_SIGMOID => n.mul(a, n.sub(1.0, a)),
+            // for z <= 0 the value is exp(z) - 1, whose derivative exp(z) is the value plus 1
+            ACT_ELU => {
+                if z > 0.0 {
+                    1.0
+                } else {
+                    n.add(a, 1.0)
+                }
+            }
+            ACT_LEAKY_RELU => {
+                if z > 0.0 {
+                    1.0
+                } else {
+                    n.round(LEAKY_RELU_ALPHA)
+                }
+            }
+            _ => 1.0,
+        }
+    }
+}
+
 /// A dense network, or values of the same shape (the gradient of every parameter).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Network {
@@ -60,6 +161,9 @@ pub struct Network {
     pub weights_f32: bool,
     /// The limits `(low, high)` the outputs are clipped to, if any.
     pub clip: Option<(f64, f64)>,
+    /// How the network is computed. From an ONNX file: the model's own format (a model of 32-bit weights in 32
+    /// bits, on every device and on one) with Dyne's functions. From an `mlp-core` model: `mlp-core`'s rule.
+    pub arithmetic: Arithmetic,
 }
 
 impl Network {
@@ -81,7 +185,7 @@ impl Network {
             });
         }
         let weights_f32 = layers.iter().all(|l| l.w.iter().chain(&l.bias).all(|&v| f64::from(v as f32).to_bits() == v.to_bits()));
-        let net = Network { layers, weights_f32, clip: m.clip() };
+        let net = Network { layers, weights_f32, clip: m.clip(), arithmetic: Arithmetic::MLP_CORE };
         net.check()?;
         Ok(net)
     }
@@ -146,6 +250,7 @@ impl Network {
         Network {
             weights_f32: false,
             clip: None,
+            arithmetic: self.arithmetic,
             layers: self
                 .layers
                 .iter()
@@ -290,7 +395,7 @@ impl Network {
         if used != chained {
             return Err(bad("ONNX model", format!("{} nodes are not on the way from the input to the output", chained - used)));
         }
-        let net = Network { layers, weights_f32: all_f32, clip: None };
+        let net = Network { layers, weights_f32: all_f32, clip: None, arithmetic: Arithmetic::of(if all_f32 { Format::F32 } else { Format::F64 }) };
         net.check()?;
         Ok(net)
     }
@@ -326,17 +431,18 @@ fn check_inputs(net: &Network, inputs: &[Vec<f64>]) -> SplitResult<()> {
 pub fn infer(net: &Network, inputs: &[Vec<f64>]) -> SplitResult<Vec<Vec<f64>>> {
     check_inputs(net, inputs)?;
     let mut out = Vec::with_capacity(inputs.len());
+    let n = net.arithmetic.format;
     for x in inputs {
-        let mut a = x.clone();
+        let mut a: Vec<f64> = x.iter().map(|&v| n.round(v)).collect();
         for ly in &net.layers {
             let mut next = Vec::with_capacity(ly.n_out);
             for i in 0..ly.n_out {
                 let mut acc = 0.0f64;
                 for (w, v) in ly.w[i * ly.n_in..(i + 1) * ly.n_in].iter().zip(&a) {
-                    acc += *w * *v;
+                    acc = n.add(acc, n.mul(*w, *v));
                 }
-                acc += ly.bias[i];
-                next.push(activate(ly.act, acc));
+                acc = n.add(acc, ly.bias[i]);
+                next.push(net.arithmetic.activate(ly.act, acc));
             }
             a = next;
         }
@@ -357,11 +463,12 @@ pub struct SplitRun {
     pub outputs: Vec<Vec<f64>>,
     /// The number of devices: one more than the largest device number of the assignment.
     pub devices: usize,
-    /// `bytes[a * devices + b]`: bytes of unit values device `a` sent to device `b` over the whole batch (8 per
-    /// value; a value goes once per input vector to each device that has a row reading it).
+    /// `bytes[a * devices + b]`: bytes of unit values device `a` sent to device `b` over the whole batch (one
+    /// value of the format each, 4 or 8 bytes; a value goes once per input vector to each device that has a row reading it).
     pub bytes: Vec<u64>,
     /// `memory_bytes[d]`: what device `d` keeps: its rows' weights and biases at [`Network::bytes_per_weight`]
-    /// each, 8 bytes for each input unit it holds, and 8 bytes for each value it receives.
+    /// each, and one value of the format (4 or 8 bytes) for each input unit it holds and for each value it
+    /// receives.
     pub memory_bytes: Vec<u64>,
 }
 
@@ -380,8 +487,9 @@ pub fn infer_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64>])
     // the devices with a row in each layer, and what each device keeps
     let mut readers: Vec<Vec<usize>> = Vec::with_capacity(nl);
     let mut memory_bytes = vec![0u64; nd];
+    let n = net.arithmetic.format;
     for &d in &device_of_unit[..widths[0]] {
-        memory_bytes[d] += 8;
+        memory_bytes[d] += n.bytes();
     }
     for (l, ly) in net.layers.iter().enumerate() {
         let mut r: Vec<usize> = device_of_unit[off[l + 1]..off[l + 2]].to_vec();
@@ -393,7 +501,7 @@ pub fn infer_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64>])
         for j in 0..ly.n_in {
             for &d in &r {
                 if d != device_of_unit[off[l] + j] {
-                    memory_bytes[d] += 8;
+                    memory_bytes[d] += n.bytes();
                 }
             }
         }
@@ -405,7 +513,7 @@ pub fn infer_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64>])
         // held[d][j]: the value of unit j of the current layer as device d holds it (None: it does not hold it)
         let mut held: Vec<Vec<Option<f64>>> = vec![vec![None; widths[0]]; nd];
         for (j, &v) in x.iter().enumerate() {
-            held[device_of_unit[j]][j] = Some(v);
+            held[device_of_unit[j]][j] = Some(n.round(v));
         }
         for (l, ly) in net.layers.iter().enumerate() {
             // every unit of the layer below goes once to each other device with a row of this layer
@@ -415,7 +523,7 @@ pub fn infer_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64>])
                 for &r in &readers[l] {
                     if r != owner {
                         held[r][j] = v;
-                        bytes[owner * nd + r] += 8;
+                        bytes[owner * nd + r] += n.bytes();
                     }
                 }
             }
@@ -426,10 +534,10 @@ pub fn infer_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64>])
                 for (j, w) in ly.w[i * ly.n_in..(i + 1) * ly.n_in].iter().enumerate() {
                     // a device reads only what it holds
                     let v = held[d][j].ok_or_else(|| bad("run", format!("device {d} does not hold unit {} that its row needs", off[l] + j)))?;
-                    acc += *w * v;
+                    acc = n.add(acc, n.mul(*w, v));
                 }
-                acc += ly.bias[i];
-                next[d][i] = Some(activate(ly.act, acc));
+                acc = n.add(acc, ly.bias[i]);
+                next[d][i] = Some(net.arithmetic.activate(ly.act, acc));
             }
             held = next;
         }
@@ -620,6 +728,39 @@ mod tests {
         );
         // an operator Dyne does not support at all keeps its own code
         assert_eq!(code(&[node("Conv", &["x", "w"], "y", &[])], &[w.clone()]), ErrorCode::UnsupportedOp);
+    }
+
+    #[test]
+    fn a_model_of_32_bit_weights_is_computed_in_32_bits() {
+        // 3 -> 2 with tanh, stored in 32 bits
+        let (w, b) = (numbers(11, 6, true), numbers(12, 2, true));
+        let m = model(
+            &[node("Gemm", &["x", "w", "b"], "h", &[int_attr("transB", 1)]), node("Tanh", &["h"], "y", &[])],
+            &[tensor("w", &[2, 3], &w, false), tensor("b", &[2], &b, false)],
+            3,
+            false,
+        );
+        let net = Network::from_onnx(&m).unwrap();
+        assert_eq!(net.arithmetic, Arithmetic::of(Format::F32));
+        let x = numbers(13, 3, true);
+        let got = infer(&net, &[x.clone()]).unwrap();
+        // the same loop written in f32, with Dyne's tanh of the 32-bit sum rounded to 32 bits
+        for i in 0..2 {
+            let mut acc = 0.0f32;
+            for j in 0..3 {
+                acc += w[i * 3 + j] as f32 * x[j] as f32;
+            }
+            acc += b[i] as f32;
+            assert_eq!(got[0][i].to_bits(), f64::from(crate::num::tanh(f64::from(acc)) as f32).to_bits());
+        }
+        // split over two devices: the same bits, 4 bytes a value
+        let split = infer_split(&net, &[0, 1, 0, 1, 0], &[x.clone()]).unwrap();
+        assert!(same_bits(&split.outputs, &got));
+        assert_eq!(split.bytes.iter().sum::<u64>() % 4, 0);
+        // computed in 64 bits the result is another number
+        let mut wide = net.clone();
+        wide.arithmetic = Arithmetic::of(Format::F64);
+        assert!(!same_bits(&infer(&wide, &[x]).unwrap(), &got));
     }
 
     #[test]

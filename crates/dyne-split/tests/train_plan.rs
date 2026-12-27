@@ -9,6 +9,7 @@ use dyne_split::error::ErrorCode;
 use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_graph, PlanOptions, Provenance};
 use dyne_split::rational::Rational;
+use dyne_split::dense::Arithmetic;
 use dyne_split::train::{sgd_step, sgd_step_on_plan, training_graph, training_unit_memory, DenseLayer, Network};
 
 /// Deterministic numbers in (-1, 1).
@@ -33,7 +34,7 @@ fn network(widths: &[usize]) -> Network {
             bias: numbers(100 + l as u64, widths[l]),
         })
         .collect();
-    Network { layers, weights_f32: false, clip: None }
+    Network { layers, weights_f32: false, clip: None, arithmetic: Arithmetic::MLP_CORE }
 }
 
 fn two_devices(memory_bytes: u64) -> DeviceMapInput {
