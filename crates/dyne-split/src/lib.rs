@@ -59,6 +59,7 @@ pub mod flow_run;
 pub mod global;
 pub mod instructions;
 pub mod json;
+pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
 pub mod measures;

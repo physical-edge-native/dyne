@@ -75,6 +75,95 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
+/// A running SHA-256, for data that is produced piece by piece and is too large to hold as one slice (the state
+/// of a large run). Feeding the same bytes in any pieces gives the digest of [`sha256`].
+#[derive(Clone)]
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    fill: usize,
+    len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], buf: [0; 64], fill: 0, len: 0 }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if self.fill > 0 {
+            let take = (64 - self.fill).min(data.len());
+            self.buf[self.fill..self.fill + take].copy_from_slice(&data[..take]);
+            self.fill += take;
+            data = &data[take..];
+            if self.fill < 64 {
+                return;
+            }
+            let block = self.buf;
+            compress(&mut self.h, &block);
+            self.fill = 0;
+        }
+        let mut chunks = data.chunks_exact(64);
+        for block in &mut chunks {
+            compress(&mut self.h, block);
+        }
+        let rest = chunks.remainder();
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.fill = rest.len();
+    }
+
+    /// The digest as 64 lower-case hexadecimal digits.
+    pub fn finish_hex(mut self) -> String {
+        let bits = self.len.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.fill].copy_from_slice(&self.buf[..self.fill]);
+        tail[self.fill] = 0x80;
+        let n = if self.fill < 56 { 64 } else { 128 };
+        tail[n - 8..n].copy_from_slice(&bits.to_be_bytes());
+        for block in tail[..n].chunks_exact(64) {
+            compress(&mut self.h, block);
+        }
+        let mut s = String::with_capacity(64);
+        for x in self.h {
+            for b in x.to_be_bytes() {
+                s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+                s.push(char::from_digit((b & 15) as u32, 16).unwrap());
+            }
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    use super::*;
+
+    #[test]
+    fn pieces_give_the_digest_of_the_whole() {
+        let data: alloc::vec::Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+        for cut in [0usize, 1, 55, 56, 63, 64, 65, 119, 128, 999, 1000] {
+            for piece in [1usize, 7, 64, 100] {
+                let mut h = Sha256::new();
+                h.update(&data[..cut]);
+                for c in data[cut..].chunks(piece) {
+                    h.update(c);
+                }
+                assert_eq!(h.finish_hex(), sha256_hex(&data));
+            }
+            let mut h = Sha256::new();
+            h.update(&data[..cut]);
+            assert_eq!(h.finish_hex(), sha256_hex(&data[..cut]));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
