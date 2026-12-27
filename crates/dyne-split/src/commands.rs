@@ -159,7 +159,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N --artifact FILE";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -737,6 +737,16 @@ fn exec_error(e: crate::exec::ExecError) -> SplitError {
 /// `dyne run out/`: runs the plan of an output directory. See the module's description for what runs and what
 /// `verify_single` compares. A comparison that does not hold is reported in the result, not as an error.
 pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    // a part whose solver was replaced by a network (`dyne replace --solver`): the mixed run
+    if let Some(r) = crate::sn::replace::run_dir(dir, settings.steps, settings.verify_single)? {
+        let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
+        let measured = r
+            .sent
+            .iter()
+            .map(|&(from, to, values)| (plan.interfaces.iter().find(|i| (i.a, i.b) == (from.min(to), from.max(to))).map_or(usize::MAX, |i| i.id), from, to, 8 * values, r.steps))
+            .collect();
+        return Ok(RunReport { values_sha256: digest(&r.values), values: r.values, steps: r.steps, measured, equal_to_single: r.equal_to_single, text: r.text });
+    }
     let out = read_output(dir)?;
     let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
     let model = if problem_path.exists() {
@@ -1437,7 +1447,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
@@ -1607,9 +1617,18 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             crate::heal_cmd::replay(&one("record")?, option("--compare").map(Path::new), option("--stats").map(Path::new))
         }
         "replace" => {
-            allowed(&["--part", "--artifact"])?;
+            allowed(&["--part", "--artifact", "--solver", "--allow-unverified"])?;
             let part = number("--part")?.ok_or_else(|| SplitError::bad_input("--part", "the part's number is required"))? as usize;
-            let artifact = option("--artifact").ok_or_else(|| SplitError::bad_input("--artifact", "the new description's file is required"))?;
+            // a network in place of a part's solver (sn::replace), or a new description of the part (heal_cmd)
+            match (option("--solver"), option("--artifact")) {
+                (Some(_), Some(_)) => return Err(SplitError::bad_input("command line", "--solver and --artifact: give one of the two")),
+                (Some(solver), None) => return crate::sn::replace::replace(&one("output directory")?, part, Path::new(solver), set.contains(&"--allow-unverified")),
+                _ => {}
+            }
+            if set.contains(&"--allow-unverified") {
+                return Err(SplitError::bad_input("--allow-unverified", "it goes with --solver"));
+            }
+            let artifact = option("--artifact").ok_or_else(|| SplitError::bad_input("--artifact", "the new description's file (or --solver, a network in place of the part's solver) is required"))?;
             crate::heal_cmd::replace(&one("output directory")?, part, Path::new(artifact))
         }
         "--help" | "-h" | "help" => Ok(format!("{USAGE}\n")),
