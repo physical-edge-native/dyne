@@ -166,6 +166,20 @@ impl Status {
     }
 }
 
+impl Status {
+    /// The same as one word without blanks, for a column of a table: `own_training`, `own_inference`,
+    /// `decomposed`, `fallback`, `impossible`.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Status::OwnTraining => "own_training",
+            Status::OwnInference => "own_inference",
+            Status::Decomposed => "decomposed",
+            Status::Fallback => "fallback",
+            Status::Impossible => "impossible",
+        }
+    }
+}
+
 /// The status of `op` of `domain` (the default domain is written `""` or `ai.onnx`).
 pub fn status(domain: &str, op: &str) -> Status {
     let default_domain = domain.is_empty() || domain == "ai.onnx";
