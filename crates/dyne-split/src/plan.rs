@@ -385,6 +385,9 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
+    /// stops with `E_STABILITY_UNVERIFIED`.
+    pub allow_unverified: bool,
 }
 
 impl Default for PlanOptions {
@@ -403,6 +406,7 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            allow_unverified: false,
         }
     }
 }
@@ -1451,7 +1455,7 @@ pub fn partition_instance(
     let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
     // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
-    let evidence = crate::template::check_stability(template, instance, true)?.evidence;
+    let evidence = crate::template::check_stability(template, instance, options.allow_unverified)?.evidence;
     let mut stability = Stability::default();
     if !evidence.is_empty() {
         let all = evidence.iter().all(|e| e.holds);
