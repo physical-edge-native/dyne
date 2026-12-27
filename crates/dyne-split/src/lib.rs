@@ -61,6 +61,7 @@ pub mod rational;
 pub mod resource;
 pub mod sha256;
 pub mod solver_choice;
+pub(crate) mod yaml;
 pub mod structure;
 pub mod template;
 #[cfg(feature = "std")]

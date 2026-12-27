@@ -13,17 +13,24 @@
 //! devices that are on two or more networks. Among all paths, the recorded one has the smallest transfer time per
 //! bit (the sum of `1 / effective bandwidth` over the networks it crosses); ties go to the smaller summed latency,
 //! then the fewer hops, then the sequence of device indices that is smaller in dictionary order, then the same for
-//! the networks. A network of effective bandwidth zero carries nothing.
+//! the networks. A network of effective bandwidth zero carries nothing. The recorded path between two devices on
+//! one slow network can therefore lead around it over faster ones; [`DeviceGraph::direct`] still says that the two
+//! can talk directly.
 //!
 //! **Sharing.** Devices on a wireless network share its bandwidth: everything that crosses it adds up against its
 //! effective bandwidth. A wired network gives each pair of devices its bandwidth ([`DeviceGraph::loads`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use alloc::string::String;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::device_map::{DeviceClass, Location, MapError, NetworkKind, Numeric, Signed};
+use crate::device_map::{
+    decimal, DeviceClass, Location, MapError, NetworkKind, Numeric, Signed, E_INFEASIBLE_BANDWIDTH, E_TOPOLOGY_DISCONNECTED,
+};
 use crate::rational::Rational;
 use crate::resource::Resource;
 
@@ -103,13 +110,155 @@ pub struct DeviceGraph {
     pub networks: Vec<GraphNetwork>,
     /// `routes[a * n + b]`, `None` if `b` cannot be reached from `a`.
     routes: Vec<Option<Route>>,
+    /// Per device, the cloud device it reaches best.
+    cloud: Vec<Option<usize>>,
+}
+
+/// What a path costs, in the order paths are compared.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Cost {
+    /// Seconds per bit: the sum of `1 / effective bandwidth`.
+    bit_s: Rational,
+    latency_s: Rational,
+    hops: usize,
+    devices: Vec<usize>,
+    networks: Vec<usize>,
+}
+
+fn too_large() -> MapError {
+    MapError::bad_input("networks", None, "the networks' bandwidths and latencies add up to numbers that do not fit exact 128-bit fractions")
 }
 
 impl DeviceGraph {
-    /// The graph of a resource's current state.
-    pub fn new(resource: &Resource) -> DeviceGraph {
-        let _ = resource;
-        todo!("561")
+    /// The graph of a resource's current state. `E_BAD_INPUT` if the sums along a path do not fit exact 128-bit
+    /// fractions (a [`Resource`] is checked for this when it is made, so [`Resource::graph`] cannot fail).
+    pub fn new(resource: &Resource) -> Result<DeviceGraph, MapError> {
+        let index = |id: &str| resource.devices.iter().position(|d| d.id == id).expect("a resource's networks name its devices");
+        let networks: Vec<GraphNetwork> = resource
+            .networks
+            .iter()
+            .map(|n| {
+                let mut devices: Vec<usize> = n.devices.iter().map(|d| index(d)).filter(|&i| resource.devices[i].observed.alive).collect();
+                devices.sort_unstable();
+                GraphNetwork {
+                    id: n.id.clone(),
+                    kind: n.kind,
+                    effective_bps: n.effective_bps(),
+                    latency_s: n.latency_s,
+                    energy_j_per_bit: n.energy_j_per_bit,
+                    devices,
+                }
+            })
+            .collect();
+        let devices: Vec<GraphDevice> = resource
+            .devices
+            .iter()
+            .map(|d| GraphDevice {
+                id: d.id.clone(),
+                class: d.class,
+                flops: d.flops,
+                memory_bytes: d.memory_bytes,
+                fpu: d.fpu,
+                numeric: d.numeric,
+                pos: d.observed.pos.or(d.pos),
+                zone: d.observed.zone.clone().or_else(|| d.zone.clone()),
+                sensors: d.sensors.clone(),
+                location: d.location,
+                alive: d.observed.alive,
+                networks: (0..resource.networks.len()).filter(|&k| resource.networks[k].devices.contains(&d.id)).collect(),
+            })
+            .collect();
+        let n = devices.len();
+        let mut g = DeviceGraph { devices, networks, routes: vec![None; n * n], cloud: vec![None; n] };
+        // seconds per bit of each network; None: it carries nothing
+        let mut per_bit = Vec::with_capacity(g.networks.len());
+        for net in &g.networks {
+            per_bit.push(if net.effective_bps.is_zero() { None } else { Some(Rational::ONE.checked_div(net.effective_bps).ok_or_else(too_large)?) });
+        }
+        for a in 0..n {
+            let best = g.shortest(a, &per_bit)?;
+            for (b, cost) in best.into_iter().enumerate().skip(a) {
+                if let Some(c) = cost {
+                    let back = Route { devices: c.devices.iter().rev().copied().collect(), networks: c.networks.iter().rev().copied().collect() };
+                    g.routes[b * n + a] = Some(back);
+                    g.routes[a * n + b] = Some(Route { devices: c.devices, networks: c.networks });
+                }
+            }
+        }
+        for a in 0..n {
+            if g.devices[a].location == Location::Cloud || !g.devices[a].alive {
+                continue;
+            }
+            let mut best: Option<((Rational, Rational, usize), usize)> = None;
+            for c in (0..n).filter(|&c| g.devices[c].location == Location::Cloud && g.devices[c].alive) {
+                if let Some(r) = g.route(a, c) {
+                    let key = (g.sum(r, |k| per_bit[k].expect("a network on a path carries data")).ok_or_else(too_large)?,
+                        g.sum(r, |k| g.networks[k].latency_s).ok_or_else(too_large)?, r.hops());
+                    if best.as_ref().is_none_or(|(b, _)| key < *b) {
+                        best = Some((key, c));
+                    }
+                }
+            }
+            g.cloud[a] = best.map(|(_, c)| c);
+        }
+        // the sums the accessors return must fit too
+        for r in g.routes.iter().flatten() {
+            g.sum(r, |k| g.networks[k].energy_j_per_bit).ok_or_else(too_large)?;
+        }
+        Ok(g)
+    }
+
+    /// The best path from `src` to every device (the order of the module's description): Dijkstra's algorithm
+    /// with the whole path in the label, so that ties are settled the same way everywhere.
+    fn shortest(&self, src: usize, per_bit: &[Option<Rational>]) -> Result<Vec<Option<Cost>>, MapError> {
+        let n = self.devices.len();
+        let mut best: Vec<Option<Cost>> = vec![None; n];
+        let mut done = vec![false; n];
+        best[src] = Some(Cost { bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
+        if !self.devices[src].alive {
+            return Ok(best);
+        }
+        loop {
+            let mut u = None;
+            for v in 0..n {
+                if !done[v] && best[v].is_some() && u.is_none_or(|u: usize| best[v] < best[u]) {
+                    u = Some(v);
+                }
+            }
+            let Some(u) = u else { break };
+            done[u] = true;
+            let from = best[u].clone().expect("a chosen device has a label");
+            for &k in &self.devices[u].networks {
+                let Some(bit) = per_bit[k] else { continue };
+                let net = &self.networks[k];
+                let bit_s = from.bit_s.checked_add(bit).ok_or_else(too_large)?;
+                let latency_s = from.latency_s.checked_add(net.latency_s).ok_or_else(too_large)?;
+                for &v in &net.devices {
+                    if done[v] {
+                        continue;
+                    }
+                    // compare before building the candidate's lists
+                    let head = (&bit_s, &latency_s, &(from.hops + 1));
+                    if let Some(old) = &best[v] {
+                        if head > (&old.bit_s, &old.latency_s, &old.hops) {
+                            continue;
+                        }
+                    }
+                    let mut cand = Cost { bit_s, latency_s, hops: from.hops + 1, devices: from.devices.clone(), networks: from.networks.clone() };
+                    cand.devices.push(v);
+                    cand.networks.push(k);
+                    if best[v].as_ref().is_none_or(|old| cand < *old) {
+                        best[v] = Some(cand);
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// The sum of a per-network number over the networks of a path.
+    fn sum(&self, r: &Route, f: impl Fn(usize) -> Rational) -> Option<Rational> {
+        r.networks.iter().try_fold(Rational::ZERO, |s, &k| s.checked_add(f(k)))
     }
 
     pub fn len(&self) -> usize {
@@ -130,20 +279,46 @@ impl DeviceGraph {
         self.networks.iter().position(|n| n.id == id)
     }
 
-    /// The network over which `a` and `b` talk directly (the best one if they share several), if any.
+    /// The network over which `a` and `b` talk directly, if any. If they share several, the one with the largest
+    /// effective bandwidth, then the smallest latency, then the smallest index.
     pub fn direct(&self, a: usize, b: usize) -> Option<usize> {
-        let _ = (a, b);
-        todo!("561")
+        if a == b {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        for &k in &self.devices[a].networks {
+            let net = &self.networks[k];
+            if net.effective_bps.is_zero() || !net.devices.contains(&a) || !net.devices.contains(&b) {
+                continue;
+            }
+            let better = best.is_none_or(|o| {
+                let old = &self.networks[o];
+                net.effective_bps > old.effective_bps || (net.effective_bps == old.effective_bps && net.latency_s < old.latency_s)
+            });
+            if better {
+                best = Some(k);
+            }
+        }
+        best
     }
 
     /// Every pair `(a, b, network)` with `a < b` that can talk directly, in increasing order.
     pub fn direct_pairs(&self) -> Vec<(usize, usize, usize)> {
-        todo!("561")
+        let n = self.devices.len();
+        let mut out = Vec::new();
+        for a in 0..n {
+            for b in a + 1..n {
+                if let Some(k) = self.direct(a, b) {
+                    out.push((a, b, k));
+                }
+            }
+        }
+        out
     }
 
     /// The devices that are on two or more networks, in increasing order.
     pub fn bridges(&self) -> Vec<usize> {
-        todo!("561")
+        (0..self.devices.len()).filter(|&d| self.devices[d].networks.len() >= 2).collect()
     }
 
     /// The recorded path from `a` to `b`; `None` if there is none. The path from `b` to `a` is the same one in
@@ -158,62 +333,173 @@ impl DeviceGraph {
     }
 
     /// Seconds to move `bytes` from `a` to `b`, latency not included: the sum of `bytes × 8 / effective bandwidth`
-    /// over the networks of the path.
+    /// over the networks of the path. `None` if there is no path (or the number does not fit 128 bits).
     pub fn transfer_s(&self, a: usize, b: usize, bytes: u64) -> Option<Rational> {
-        let _ = (a, b, bytes);
-        todo!("561")
+        let bits = Rational::new(bytes as u128 * 8, 1)?;
+        let r = self.route(a, b)?;
+        r.networks.iter().try_fold(Rational::ZERO, |s, &k| s.checked_add(bits.checked_div(self.networks[k].effective_bps)?))
     }
 
     /// The summed latency of the networks of the path from `a` to `b`, in seconds.
     pub fn latency_s(&self, a: usize, b: usize) -> Option<Rational> {
-        let _ = (a, b);
-        todo!("561")
+        self.sum(self.route(a, b)?, |k| self.networks[k].latency_s)
     }
 
     /// The summed energy per bit of the networks of the path from `a` to `b`, in joules.
     pub fn energy_j_per_bit(&self, a: usize, b: usize) -> Option<Rational> {
-        let _ = (a, b);
-        todo!("561")
+        self.sum(self.route(a, b)?, |k| self.networks[k].energy_j_per_bit)
     }
 
-    /// The path from a device to the cloud device that is best to reach from it (the order of the module's
-    /// description; ties go to the smaller index). `None` for a device that is itself in the cloud, when there
-    /// is no cloud device, or when none can be reached.
+    /// The cloud device that is best to reach from `a` (smallest transfer time per bit, then latency, then hops,
+    /// then index). `None` for a device that is itself in the cloud, when there is no cloud device, or when none can
+    /// be reached.
+    pub fn cloud_of(&self, a: usize) -> Option<usize> {
+        self.cloud[a]
+    }
+
+    /// The path from `a` to [`DeviceGraph::cloud_of`]`(a)`.
     pub fn cloud_route(&self, a: usize) -> Option<&Route> {
-        let _ = a;
-        todo!("561")
+        self.route(a, self.cloud[a]?)
     }
 
     /// The groups of alive devices that can reach each other, each in increasing order, ordered by their first
     /// device.
     pub fn components(&self) -> Vec<Vec<usize>> {
-        todo!("561")
+        let n = self.devices.len();
+        let mut seen = vec![false; n];
+        let mut out = Vec::new();
+        for a in (0..n).filter(|&a| self.devices[a].alive) {
+            if !seen[a] {
+                let group: Vec<usize> = (a..n).filter(|&b| self.route(a, b).is_some()).collect();
+                for &b in &group {
+                    seen[b] = true;
+                }
+                out.push(group);
+            }
+        }
+        out
+    }
+
+    fn disconnected(&self, a: usize, b: usize) -> MapError {
+        let groups: Vec<String> = self
+            .components()
+            .iter()
+            .map(|g| g.iter().map(|&d| self.devices[d].id.as_str()).collect::<Vec<_>>().join(","))
+            .collect();
+        MapError::new(
+            E_TOPOLOGY_DISCONNECTED,
+            format!("devices `{}` and `{}` cannot reach each other over the networks of the device map", self.devices[a].id, self.devices[b].id),
+        )
+        .with("a", self.devices[a].id.clone())
+        .with("b", self.devices[b].id.clone())
+        .with("components", groups.join(" | "))
     }
 
     /// `E_TOPOLOGY_DISCONNECTED` unless every device of `used` can reach every other.
     pub fn require_connected(&self, used: &[usize]) -> Result<(), MapError> {
-        let _ = used;
-        todo!("561")
+        for (i, &a) in used.iter().enumerate() {
+            for &b in &used[i + 1..] {
+                if self.route(a, b).is_none() {
+                    return Err(self.disconnected(a.min(b), a.max(b)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The load of every network (by index) when each flow follows its recorded path. A flow between devices that
     /// cannot reach each other is an error (`E_TOPOLOGY_DISCONNECTED`).
     pub fn loads(&self, flows: &[Flow]) -> Result<Vec<NetworkLoad>, MapError> {
-        let _ = flows;
-        todo!("561")
+        let mut total = vec![Rational::ZERO; self.networks.len()];
+        // wired networks: the load of each pair of devices
+        let mut pairs: BTreeMap<(usize, usize, usize), Rational> = BTreeMap::new();
+        for f in flows {
+            let r = self.route(f.from, f.to).ok_or_else(|| self.disconnected(f.from.min(f.to), f.from.max(f.to)))?;
+            for (h, &k) in r.networks.iter().enumerate() {
+                total[k] = total[k].checked_add(f.bits_per_s).ok_or_else(too_large)?;
+                if self.networks[k].kind == NetworkKind::Wired {
+                    let (u, v) = (r.devices[h], r.devices[h + 1]);
+                    let e = pairs.entry((k, u.min(v), u.max(v))).or_insert(Rational::ZERO);
+                    *e = e.checked_add(f.bits_per_s).ok_or_else(too_large)?;
+                }
+            }
+        }
+        let mut out: Vec<NetworkLoad> = self
+            .networks
+            .iter()
+            .zip(&total)
+            .map(|(net, &load_bps)| NetworkLoad {
+                load_bps,
+                capacity_bps: net.effective_bps,
+                binding_bps: if net.kind == NetworkKind::Wireless { load_bps } else { Rational::ZERO },
+            })
+            .collect();
+        for (&(k, _, _), &load) in &pairs {
+            if load > out[k].binding_bps {
+                out[k].binding_bps = load;
+            }
+        }
+        Ok(out)
     }
 
-    /// `E_INFEASIBLE_BANDWIDTH` for the first network (by index) whose binding load exceeds its capacity.
+    /// [`DeviceGraph::loads`], and `E_INFEASIBLE_BANDWIDTH` for the first network (by index) whose binding load
+    /// exceeds its capacity.
     pub fn require_bandwidth(&self, flows: &[Flow]) -> Result<Vec<NetworkLoad>, MapError> {
-        let _ = flows;
-        todo!("561")
+        let loads = self.loads(flows)?;
+        for (k, l) in loads.iter().enumerate() {
+            if l.binding_bps > l.capacity_bps {
+                let net = &self.networks[k];
+                return Err(MapError::new(
+                    E_INFEASIBLE_BANDWIDTH,
+                    format!(
+                        "network `{}` would carry {} bit/s and has an effective bandwidth of {} bit/s",
+                        net.id,
+                        decimal(l.binding_bps),
+                        decimal(l.capacity_bps)
+                    ),
+                )
+                .with("network", net.id.clone())
+                .with("kind", net.kind.name().to_string())
+                .with("needed_bps", decimal(l.binding_bps))
+                .with("capacity_bps", decimal(l.capacity_bps)));
+            }
+        }
+        Ok(loads)
     }
 
     /// The same devices in the crate's older cost model ([`crate::Devices`], floating point): one
-    /// [`crate::Device`] per device and one [`crate::Link`] per pair that can talk directly, with the network's
-    /// effective bandwidth, latency and energy. For [`crate::evaluate`] and [`crate::check`]; decisions of the
-    /// new matcher use the exact numbers of this graph.
+    /// [`crate::Device`] per device (in the same order) and one [`crate::Link`] per pair that can talk directly,
+    /// with the network's effective bandwidth, latency and energy. The device map says nothing about a device's
+    /// energy per operation, power budget or owner, so those are 0, none and domain 0; `central` is a device in the
+    /// cloud. For [`crate::evaluate`] and [`crate::check`]; decisions of the matcher use this graph's exact numbers.
     pub fn to_devices(&self) -> crate::Devices {
-        todo!("561")
+        let devices = self
+            .devices
+            .iter()
+            .map(|d| crate::Device {
+                ops_per_s: d.flops.to_f64(),
+                memory: d.memory_bytes,
+                joules_per_op: 0.0,
+                power_w: None,
+                domain: 0,
+                central: d.location == Location::Cloud,
+            })
+            .collect();
+        let links = self
+            .direct_pairs()
+            .into_iter()
+            .map(|(a, b, k)| {
+                let net = &self.networks[k];
+                crate::Link {
+                    a,
+                    b,
+                    bytes_per_s: net.effective_bps.to_f64() / 8.0,
+                    latency_s: net.latency_s.to_f64(),
+                    loss: 0.0,
+                    joules_per_bit: net.energy_j_per_bit.to_f64(),
+                }
+            })
+            .collect();
+        crate::Devices { devices, links }
     }
 }
