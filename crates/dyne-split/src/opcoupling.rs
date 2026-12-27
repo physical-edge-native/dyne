@@ -84,6 +84,8 @@ pub struct SharedParams {
     pub bytes: u64,
     /// The units that read it, increasing.
     pub units: Vec<UnitId>,
+    /// Whether a training step updates it ([`OpGraph::params`]).
+    pub trainable: bool,
 }
 
 /// The coupling graph of a model and how its units map to the model's points.
@@ -93,6 +95,14 @@ pub struct OpCoupling {
     /// The unit of every point.
     pub unit_of_point: Vec<UnitId>,
     pub shared: Vec<SharedParams>,
+    /// Per unit: how many of the values it keeps are numbers of the model's format (not indices). Training keeps
+    /// one error term for each ([`crate::optrain`]).
+    pub unit_values: Vec<u64>,
+    /// Per unit: how many of the stored numbers in its memory a training step updates.
+    pub unit_params: Vec<u64>,
+    /// For every block of the graph: its first receiving unit and the stored value that holds its weights (a
+    /// convolution's kernel). Empty unless the graph was made by [`coupling_graph_with_blocks`].
+    pub block_kernels: Vec<(UnitId, ValueId)>,
 }
 
 impl OpCoupling {
@@ -102,6 +112,25 @@ impl OpCoupling {
             return Err(SplitError::bad_input("device_of_unit", format!("{} entries for a graph of {} units", device_of_unit.len(), self.graph.units().len())));
         }
         Ok(self.unit_of_point.iter().map(|&u| device_of_unit[u as usize]).collect())
+    }
+
+    /// The graph with its blocks written out as single couplings, with the weights of `g` (the model the graph
+    /// was made from): the edge-by-edge graph of [`coupling_graph`].
+    pub fn expanded(&self, g: &OpGraph) -> SplitResult<CouplingGraph> {
+        let kernels: Vec<&[f64]> = self
+            .graph
+            .blocks()
+            .iter()
+            .map(|b| {
+                let value = self.block_kernels.iter().find(|k| k.0 == b.dst_first).map(|k| k.1);
+                match value.map(|v| &g.values[v].kind) {
+                    Some(Kind::Const { data, .. }) => Ok(&data[..]),
+                    _ => Err(SplitError::bad_input("blocks", "a block of the graph has no stored kernel in this model")),
+                }
+            })
+            .collect::<SplitResult<_>>()?;
+        let columns: Vec<u64> = self.graph.blocks().iter().map(|b| b.weights.shape[1]).collect();
+        crate::blocks::expand(&self.graph, &|block, row, col| kernels[block].get((row * columns[block] + col) as usize).copied().unwrap_or(f64::NAN))
     }
 
     /// The bytes each of `parts` parts keeps: its units' memory, and every shared block once if one of its units
@@ -129,6 +158,21 @@ fn graph_error(e: crate::coupling::GraphError) -> SplitError {
 
 /// The coupling graph of `g`. See the module documentation.
 pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
+    build(g, options, false)
+}
+
+/// [`coupling_graph`] with a convolution's couplings held as one block per sample
+/// ([`crate::blocks::Block::conv`]) instead of one coupling per pair of elements, so that a model of
+/// convolutions is not listed edge by edge. That is done with [`Grain::Element`] for a convolution whose input
+/// lies in the units in its own order (an input of the model or the result of a node, possibly through
+/// element-by-element operators) and whose kernel and bias are stored; any other convolution, and every other
+/// operator, stays edge by edge. Units, work and memory are those of [`coupling_graph`]; the graph has another
+/// hash, and [`OpCoupling::expanded`] writes it out as the edge-by-edge graph.
+pub fn coupling_graph_with_blocks(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
+    build(g, options, true)
+}
+
+fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupling> {
     let ranges = g.point_ranges();
     let points = ranges.last().map_or(0, |r| r.first + r.len);
     let bytes_of = |v: ValueId| if g.values[v].int { 8 } else { g.format.bytes() };
@@ -164,16 +208,20 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
     }
     let mut point_compute = vec![0u64; points];
     let mut point_memory = vec![0u64; points];
+    let mut point_values = vec![0u64; points];
     // per stored value: which elements are read, and the points that read any of it
     // (per element: NONE, the one point that reads it, or MANY)
     const MANY: u32 = u32::MAX - 1;
     let mut read: Vec<Vec<u32>> = g.values.iter().map(|v| if matches!(v.kind, Kind::Const { .. }) { vec![NONE; v.len()] } else { Vec::new() }).collect();
     let mut readers: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); g.values.len()];
     let mut reads_of_point: Vec<Vec<(u32, usize, usize, Rational)>> = Vec::new(); // (dst point, value, element, strength)
+    let mut blocks: Vec<crate::blocks::Block> = Vec::new();
+    let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
     for range in &ranges {
         if range.node.is_none() {
             for p in 0..range.len {
                 point_memory[range.first + p] += bytes_of(range.value);
+                point_values[range.first + p] += u64::from(!g.values[range.value].int);
             }
         }
     }
@@ -218,6 +266,7 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
             let (forward, backward) = cost(g, k, i);
             point_compute[point as usize] += forward + if options.train { backward } else { 0 };
             point_memory[point as usize] += bytes_of(out);
+            point_values[point as usize] += u64::from(!g.values[out].int);
             // the weight a value is multiplied by: its partner in a product of a Conv or a MatMul
             let mut strengths: Vec<((usize, usize), Option<f64>)> = Vec::new();
             if paired {
@@ -259,6 +308,52 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
                 }
             }
         }
+        // a convolution as blocks, one per sample: its couplings from the input leave the list of edges
+        if let (true, None, Op::Conv { x, w, b, group, win }) = (as_blocks, along, &node.op) {
+            let kernel = match &g.values[*w].kind {
+                Kind::Const { data, .. } => Some(data),
+                _ => None,
+            };
+            let bias_stored = b.is_none_or(|b| matches!(g.values[b].kind, Kind::Const { .. }));
+            let xd = &g.values[*x].dims;
+            let (samples, channels, in_len) = (xd[0], xd[1], win.in_len());
+            let out_channels = g.values[out].dims[1];
+            // where the input's elements live: one run of points per sample, in the input's own order
+            let source = |e: usize| {
+                let (v, at) = g.root(*x, e);
+                (v, home[v].get(at).copied().unwrap_or(NONE))
+            };
+            let per_sample = channels * in_len;
+            let in_order = (0..samples).all(|n| {
+                let (v0, first) = source(n * per_sample);
+                first != NONE && (0..per_sample).all(|e| source(n * per_sample + e) == (v0, first + e as u32))
+            });
+            if let (Some(kernel), true, true) = (kernel, bias_stored, in_order) {
+                let as_u64 = |v: &[usize]| v.iter().map(|&x| x as u64).collect::<Vec<u64>>();
+                let window = crate::blocks::ConvWindow {
+                    in_channels: channels as u64,
+                    out_channels: out_channels as u64,
+                    group: *group as u64,
+                    in_spatial: as_u64(&win.in_spatial),
+                    out_spatial: as_u64(&win.out_spatial),
+                    kernel: as_u64(&win.kernel),
+                    strides: as_u64(&win.strides),
+                    pads: as_u64(&win.pads),
+                    dilations: as_u64(&win.dilations),
+                };
+                let columns = (channels / group * win.kernel_len()) as u64;
+                let out_first = ranges[range_of_value[&out]].first;
+                let from_input: BTreeSet<usize> = (0..g.values[*x].len()).map(|e| g.root(*x, e).0).collect();
+                for n in 0..samples {
+                    let src_first = u64::from(source(n * per_sample).1);
+                    let dst_first = (out_first + n * out_channels * win.out_len()) as u64;
+                    let block = crate::blocks::Block::conv(src_first, dst_first, CouplingKind::Info, g.format.bytes(), Timescale::Inf, g.format, window.clone(), &|row, col| kernel[(row * columns + col) as usize])?;
+                    blocks.push(block);
+                    block_kernels.push((dst_first, *w));
+                }
+                edges.retain(|edge| !from_input.contains(&edge.1));
+            }
+        }
         reads_of_point.push(edges);
     }
 
@@ -295,9 +390,12 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
     let n_units = unit_field.len();
     let mut compute = vec![0u64; n_units];
     let mut memory = vec![0u64; n_units];
+    let mut unit_values = vec![0u64; n_units];
+    let mut unit_params = vec![0u64; n_units];
     for p in 0..points {
         compute[unit_of_point[p] as usize] += point_compute[p];
         memory[unit_of_point[p] as usize] += point_memory[p];
+        unit_values[unit_of_point[p] as usize] += point_values[p];
     }
 
     // stored numbers: a tensor whose every element is read by one point only (a dense layer's rows), or that one
@@ -309,14 +407,19 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
         if units.is_empty() {
             continue;
         }
+        let trainable = g.params.contains(&v);
         if units.len() == 1 {
-            memory[*units.first().expect("one unit") as usize] += bytes * read[v].iter().filter(|&&p| p != NONE).count() as u64;
+            let u = *units.first().expect("one unit") as usize;
+            let kept = read[v].iter().filter(|&&p| p != NONE).count() as u64;
+            memory[u] += bytes * kept;
+            unit_params[u] += if trainable { kept } else { 0 };
         } else if read[v].iter().all(|&p| p != MANY) {
             for &p in read[v].iter().filter(|&&p| p != NONE) {
                 memory[unit_of_point[p as usize] as usize] += bytes;
+                unit_params[unit_of_point[p as usize] as usize] += u64::from(trainable);
             }
         } else {
-            shared.push(SharedParams { value: v, name: value.name.clone(), bytes: bytes * value.len() as u64, units: units.into_iter().collect() });
+            shared.push(SharedParams { value: v, name: value.name.clone(), bytes: bytes * value.len() as u64, units: units.into_iter().collect(), trainable });
         }
     }
 
@@ -361,8 +464,8 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
             unit
         })
         .collect();
-    let graph = CouplingGraph::new(fields, units, couplings).map_err(graph_error)?;
-    Ok(OpCoupling { graph, unit_of_point, shared })
+    let graph = if blocks.is_empty() { CouplingGraph::new(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings, blocks) }.map_err(graph_error)?;
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
