@@ -114,6 +114,17 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     assert!(up.to_json().contains(r#""order":[{"kind":"parts","first":0,"then":1}]"#));
     assert_eq!(PartitionPlan::from_json(&up.to_json()).unwrap(), up);
     assert_eq!(run_and_check(&d, &up, 50), [(0, 1, 1, 8, 50)]);
+    // the both-ways exchange prepared for a flow that turns round: the planned value down, one value back
+    assert_eq!(up.interfaces[0].if_reversed, Some((8, 8)));
+    assert!(up.to_json().contains(r#""if_reversed":{"direction":"both","bytes_a_to_b":8,"bytes_b_to_a":8}"#));
+    let both = up.exchange_table_both_ways(&d).unwrap();
+    assert_eq!(both.flows.iter().map(|f| (f.from, f.to, f.units.clone())).collect::<Vec<_>>(), [(0, 1, vec![15]), (1, 0, vec![16])]);
+    // a training step's traffic recorded on the interface
+    let mut trained = up.clone();
+    trained.set_training(&[(0, 1, 32, 64)]).unwrap();
+    assert_eq!((trained.interfaces[0].training, trained.interfaces[0].bytes, trained.interfaces[0].exchange.direction), (Some((32, 64)), 96, Flow::Both));
+    assert!(trained.to_json().contains(r#""forward_bytes":32,"backward_bytes":64"#));
+    assert_eq!(PartitionPlan::from_json(&trained.to_json()).unwrap(), trained);
     // a ring whose values go round one way: the one-way interfaces form a cycle, so no order of parts
     let mut ring = chain(12, true, false);
     ring.edges.push(edge(11, 0, Kind::Flux, 1));
