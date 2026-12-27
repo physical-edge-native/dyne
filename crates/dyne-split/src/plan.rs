@@ -385,6 +385,10 @@ pub struct PartitionPlan {
     /// one-way interfaces do form a cycle (a flow that circulates) the list is empty and only each interface's
     /// `direction` holds. Parts that are neither upstream nor downstream of each other are simply not paired.
     pub part_order: Vec<(usize, usize)>,
+    /// The exchanges that follow one another within one step: 1, or for a model whose fields are computed one
+    /// after the other (the layers of a network) the most cut links between them on any path. The latency
+    /// counts this many times in the step time.
+    pub rounds: u64,
     pub global: Option<PlanGlobal>,
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
@@ -863,6 +867,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         networks,
         order: m.order.iter().map(|&(a, b)| (field_id(a), field_id(b))).collect(),
         part_order: parts_in_order,
+        rounds: m.objective.rounds,
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1466,6 +1471,7 @@ impl PartitionPlan {
                 ]),
             ),
             ("order", J::Arr(order)),
+            ("rounds", J::Num(self.rounds as u128)),
             ("global", global),
             ("guarantees", guarantees),
             ("fallbacks", J::Arr(fallbacks)),
@@ -2140,6 +2146,10 @@ impl PartitionPlan {
             networks,
             order,
             part_order,
+            rounds: match root.get("rounds") {
+                None => 1,
+                Some(_) => num(&root, "", "rounds")?,
+            },
             global,
             guarantees,
             fallbacks,

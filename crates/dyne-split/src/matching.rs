@@ -548,6 +548,10 @@ pub struct Objective {
     /// After the third tie rule, when units and devices have positions: the sum of the distances from every
     /// unit to its device, in micrometres. 0 without positions.
     pub distance: u128,
+    /// The exchanges that follow one another within a step: for fields computed one after the other (the layers
+    /// of a network), the most cut links between fields on any path through them, at least 1. The latency in
+    /// `T` counts this many times. It decides nothing by itself (it is already in `T`); it is the plan's `rounds`.
+    pub rounds: u64,
 }
 
 /// `a * b` as 256 bits (high, low).
@@ -756,6 +760,12 @@ struct Ctx<'a> {
     /// `timescale_s / latency_factor` over all edges of its units, cut or not
     cloud_lat: Vec<u128>,
     block_tolerates: Vec<u128>,
+    /// fields computed one after the other: the links `(before, after)` between them, the fields in an order
+    /// that follows the links, and for every edge the link it belongs to (`u32::MAX`: none). Empty without such
+    /// links or when they form a cycle.
+    links: Vec<(usize, usize)>,
+    link_order: Vec<usize>,
+    edge_link: Vec<u32>,
     /// when units and devices have positions: for every block and device, the sum of the distances from the
     /// block's units to the device in micrometres, row-major over all devices
     block_dist: Option<Vec<u128>>,
@@ -885,6 +895,8 @@ impl<'a> Ctx<'a> {
         // values sent: each unit once to every other device that reads it
         let mut pair = vec![0u64; nd * nd];
         let mut cut_sb: u128 = 0;
+        // which links between fields computed one after the other are cut
+        let mut link_cut: Vec<bool> = vec![false; self.links.len()];
         // realtime mode: the error estimate, and the first cut edge that is too fast for its latency
         let mut e_cut: u128 = 0;
         let mut late: Option<usize> = None;
@@ -903,6 +915,11 @@ impl<'a> Ctx<'a> {
                 let dd = dev_of_block[self.block_of[e.dst]];
                 if dd != ds {
                     cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
+                    if let Some(&k) = self.edge_link.get(i) {
+                        if k != u32::MAX {
+                            link_cut[k as usize] = true;
+                        }
+                    }
                     if self.realtime {
                         let lat = self.pair_lat[ds * nd + dd];
                         if lat > self.edge_max_lat[i] && late.is_none() {
@@ -1037,6 +1054,19 @@ impl<'a> Ctx<'a> {
         // every p-th step counts 1/p of its bytes; a device pays every wired network on the path of each of its
         // interfaces, and once, with all the traffic on it, every wireless network that one of them passes.
         // (The bandwidth of a wireless network is not a limit in exact mode: the step only gets longer.)
+        // the exchanges that follow one another within a step: the most cut links on a path through the fields
+        let mut rounds: u64 = 1;
+        if !self.links.is_empty() {
+            let mut chain = vec![0u64; self.demand.fields.len()];
+            for &f in &self.link_order {
+                for (k, &(x, y)) in self.links.iter().enumerate() {
+                    if x == f {
+                        chain[y] = chain[y].max(chain[f] + link_cut[k] as u64);
+                        rounds = rounds.max(chain[y]);
+                    }
+                }
+            }
+        }
         let lcm = self.interval_lcm as u128;
         let mut transfer = vec![0u128; nd];
         let mut latency = vec![0u128; nd];
@@ -1064,6 +1094,8 @@ impl<'a> Ctx<'a> {
                 }
                 lat_ns = lat_ns.max(lat);
             }
+            // one latency for each exchange that follows another within the step
+            lat_ns *= rounds as u128;
             for (n, &u) in uses.iter().enumerate() {
                 if u {
                     exact[a] = add_wide(exact[a], mul_wide(net_rated[n] * 8, self.den_net[n]));
@@ -1147,7 +1179,7 @@ impl<'a> Ctx<'a> {
             Vec::new()
         };
         Ok(Eval {
-            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation, distance },
+            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation, distance, rounds },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -1909,6 +1941,47 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
         }
     }
+    // one-way couplings between fields, and an order of the fields that follows them
+    let nf = demand.fields.len();
+    let mut between: alloc::collections::BTreeSet<(usize, usize)> = Default::default();
+    if nf > 1 {
+        for e in &demand.edges {
+            let (fs, fd) = (demand.units[e.src].field, demand.units[e.dst].field);
+            if fs != fd {
+                between.insert((fs, fd));
+            }
+        }
+    }
+    let mut links: Vec<(usize, usize)> = between.iter().copied().filter(|&(x, y)| !between.contains(&(y, x))).collect();
+    let mut link_order: Vec<usize> = Vec::new();
+    {
+        let mut waits = vec![0usize; nf];
+        for &(_, y) in &links {
+            waits[y] += 1;
+        }
+        let mut ready: Vec<usize> = (0..nf).filter(|&f| waits[f] == 0).collect();
+        while let Some(f) = ready.pop() {
+            link_order.push(f);
+            for &(x, y) in &links {
+                if x == f {
+                    waits[y] -= 1;
+                    if waits[y] == 0 {
+                        ready.push(y);
+                    }
+                }
+            }
+        }
+        if link_order.len() != nf {
+            // a cycle: no order, one exchange per step
+            links.clear();
+            link_order.clear();
+        }
+    }
+    let edge_link: Vec<u32> = if links.is_empty() {
+        Vec::new()
+    } else {
+        demand.edges.iter().map(|e| links.binary_search(&(demand.units[e.src].field, demand.units[e.dst].field)).map_or(u32::MAX, |k| k as u32)).collect()
+    };
     let mut cloud_lat = vec![0u128; nd_all];
     let mut block_tolerates = vec![u128::MAX; nb];
     if used.iter().any(|&d| supply.devices[d].cloud) {
@@ -2055,6 +2128,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_devices,
         cloud_lat,
         block_tolerates,
+        links,
+        link_order,
+        edge_link,
         block_dist,
         block_nb,
         edge_fixed,

@@ -113,6 +113,8 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
     let text = p.to_json();
     assert!(text.contains(r#""mode":"exact","kind":"exact_partition","structure_native":{"device_mapping":true,"matching":true,"neighbor_only":true,"global_model":false},"task":"infer","#), "{text}");
     assert!(text.contains(r#""traffic":{"networks":[{"id":"lan","raw_sensor":"0/1","interface":"8000/1","summary":"0/1","centralized_baseline":"0/1"}],"total":{"raw_sensor":"0/1","interface":"8000/1","summary":"0/1","centralized_baseline":"0/1"}},"order":"#), "{text}");
+    // one exchange per step: the fields are not computed one after the other
+    assert!(p.rounds == 1 && text.contains(r#""rounds":1,"global":null"#), "{text}");
     assert_eq!(PartitionPlan::from_json(&text).unwrap(), p);
     p.verify(&d).unwrap();
     let mut wrong = p.clone();

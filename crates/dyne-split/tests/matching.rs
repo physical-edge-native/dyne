@@ -576,3 +576,30 @@ fn the_cloud_holds_only_what_is_slow_against_the_way_to_it() {
     let m = match_split(&fast, &s, &Settings::default()).unwrap();
     assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![2], vec![2]));
 }
+
+/// Fields computed one after the other (the layers of a network): every cut link on a path needs its own
+/// exchange within the step, so the latency counts once per such exchange (24.1 item 16).
+#[test]
+fn layers_cut_one_after_the_other_pay_the_latency_once_per_cut() {
+    // three layers of four units, each unit reading every unit of the layer before
+    let mut d = Demand { units: (0..12).map(|u| unit(u / 4)).collect(), edges: vec![], fields: vec![field("layer 0"), field("layer 1"), field("layer 2")] };
+    for layer in 0..2 {
+        for a in 0..4 {
+            for b in 0..4 {
+                d.edges.push(edge(layer * 4 + a, (layer + 1) * 4 + b, Kind::Info, (1, 1)));
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    let s = wired(3);
+    let auto = Settings { parts: Parts::Auto, ..Settings::default() };
+    let one = evaluate_assignment(&d, &s, &auto, &[0; 12]).unwrap();
+    let two = evaluate_assignment(&d, &s, &auto, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]).unwrap();
+    let three = evaluate_assignment(&d, &s, &auto, &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]).unwrap();
+    assert_eq!((one.rounds, two.rounds, three.rounds), (1, 1, 2));
+    // the middle device: 4 units of compute 10 at 20 MHz, 16 values of 4 bytes each way... and 1 ms of latency twice
+    let transfer_and_compute = |o: &Objective, rounds: u128| o.t_as - rounds * 1_000_000_000_000_000;
+    assert!(transfer_and_compute(&three, 2) < 1_000_000_000_000_000 && transfer_and_compute(&two, 1) < 1_000_000_000_000_000);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.objective.rounds, 2);
+}
