@@ -181,7 +181,8 @@ impl Input {
         match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
             "toml" => {
                 let text = read_text(path)?;
-                let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+                // read_file also loads the voxel file of the shape, when the problem names one
+                let file = crate::problem_file::read_file(path).map_err(SplitError::from)?;
                 Ok(Input::Problem { file, text })
             }
             "dynm" => {
