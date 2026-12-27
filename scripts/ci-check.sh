@@ -149,7 +149,7 @@
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
 #      devices gives mlp-core's output bits on row and greedy splits of the network.
-#      dyne-split-plan --split best --check-wasm (issue #409) runs the heat, wave (#411) and network plans on simulated boards
+#      dyne-split-plan --split best --devices 4 --check-wasm (issue #409; --devices since #561) runs the heat, wave (#411) and network plans on simulated boards
 #      (split-actor.wasm over a lossy network) before writing them, and refuses a plan for another build (exit 3).
 #      dyne-split-plan --split multilevel:9 (issue #453) keeps all 9 boards within node-esp32's 4 neighbours, checked on
 #      simulated boards.
@@ -316,10 +316,11 @@
 #      bit with the direct and the relayed halo schedules (L-H1), the relayed one within 4 neighbours (L-H2), the
 #      traffic and the memory per device (L-H3, L-H4). Fixed-seed weights until stokes's trained model arrives.
 #  80. from a trained network to a split run in one command (issue #531, G5): dyne-split-run on
-#      crates/split-actor/models/test-67-48-48-8.dynm over 3 devices prints exactly
-#      crates/dyne-split/examples/dyne_split_run.txt, every split bit-exact; and scripts/dyne_split_onnx.py runs an
-#      ONNX network built with onnx_check.py's helper through the same path, every split bit-exact (needs numpy and
-#      onnx; required when REQUIRE_ONNX=1, CI).
+#      crates/split-actor/models/test-67-48-48-8.dynm over 3 devices (the shorthand that generates a device map) prints
+#      exactly crates/dyne-split/examples/dyne_split_run.txt, the split matched against that map, bit-exact; and
+#      scripts/dyne_split_onnx.py runs an ONNX network built with onnx_check.py's helper through the same path, the
+#      matched split and with --split all the four older forms, bit-exact (needs numpy and onnx; required when
+#      REQUIRE_ONNX=1, CI). Issue #561 made the matched split the default.
 #  81. G2 (issue #528) with stokes's trained A2 heat model: the example g2_a2_handoff prints exactly
 #      crates/dyne-native/examples/g2_a2_handoff.txt: the handoff files (crates/dyne-native/tests/data/a2-heat/, from
 #      stokes 80b5c0f, the corrected handoff with the fitted scales, #545) match their SHA-256, dyne's one step equals
@@ -1180,12 +1181,12 @@ if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --s
   SAW=crates/split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm
   SAWM=crates/split-actor/target-mlp/wasm32-unknown-unknown/release/split_actor.wasm
   rm -rf "$PL-best" "$PL-wrong" "$PL-mlpbest" "$PL-wave"
-  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL-best" --split best --check-wasm "$SAW" > "$PL-best.log" 2>&1 \
+  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL-best" --split best --devices 4 --check-wasm "$SAW" > "$PL-best.log" 2>&1 \
      && grep -q '^split best: .*bit-exact with one device: yes' "$PL-best.log" \
      && grep -q '^# checked on simulated boards: every board reports its expected checksum' "$PL-best/expected.txt" \
-     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlpbest" --split best --check-wasm "$SAWM" > "$PL-mlpbest.log" 2>&1 \
+     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlpbest" --split best --devices 4 --check-wasm "$SAWM" > "$PL-mlpbest.log" 2>&1 \
      && grep -q '^# checked on simulated boards' "$PL-mlpbest/expected.txt" \
-     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model wave --out "$PL-wave" --split best --check-wasm "$SAW" > "$PL-wave.log" 2>&1 \
+     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model wave --out "$PL-wave" --split best --devices 4 --check-wasm "$SAW" > "$PL-wave.log" 2>&1 \
      && grep -q '^# checked on simulated boards' "$PL-wave/expected.txt" && [ "$(grep -c '^idx .* crc32 0x' "$PL-wave/expected.txt")" -eq 4 ]; then
     set +e
     cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-wrong" --split rows:3 --check-wasm "$SAW" > "$PL-wrong.log" 2>&1
@@ -1755,10 +1756,12 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
   OD="target/ci-531"; rm -rf "$OD"; mkdir -p "$OD"
   "$PY" -c "import sys, numpy as np, onnx; sys.path.insert(0, 'scripts'); import onnx_check; from onnx import TensorProto; onnx.save(onnx_check.model_gemm_tanh(np.random.default_rng(531), [12, 32, 32, 4], np.float64, TensorProto.DOUBLE), sys.argv[1])" "$OD/net.onnx"
   if OX=$("$PY" scripts/dyne_split_onnx.py "$OD/net.onnx" --devices 2 --bin "$DSR" 2>&1) \
-     && [ "$(printf '%s\n' "$OX" | grep -c 'bit for bit: yes$')" = "4" ]; then
-    echo "split-run-onnx  PASS (an ONNX network to a split run in one command, every split bit-exact)"
+     && [ "$(printf '%s\n' "$OX" | grep -c '^  matched against the device map .*bit for bit: yes$')" = "1" ] \
+     && OXA=$("$PY" scripts/dyne_split_onnx.py "$OD/net.onnx" --devices 2 --split all --bin "$DSR" 2>&1) \
+     && [ "$(printf '%s\n' "$OXA" | grep -c 'bit for bit: yes$')" = "4" ]; then
+    echo "split-run-onnx  PASS (an ONNX network to a split run in one command: the matched split and the four baselines, bit-exact)"
   else
-    printf '%s\n' "$OX"; echo "split-run-onnx  FAIL (issue #531)"; fail=1
+    printf '%s\n' "$OX" "${OXA:-}"; echo "split-run-onnx  FAIL (issue #531)"; fail=1
   fi
 elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
