@@ -546,16 +546,20 @@ impl Model {
             // in `crate::oprun`
             // (a MatMul of more than two dimensions is among the latter)
             let stacked = n.op == "MatMul" && args.iter().flatten().any(|t| t.dims.len() > 2);
-            let mut out = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { eval(n, &args)? } else { crate::opgraph::eval_single(n, &args, self.opset)? };
-            if out.dtype == Dtype::F32 {
-                for v in &mut out.data {
-                    *v = f64::from(*v as f32);
-                }
-            }
             let name = n.outputs.first().filter(|s| !s.is_empty());
             let name = name.ok_or_else(|| bad(&n.at(), "the node has no output"))?;
-            out.name = name.clone();
-            values.insert(name.as_str(), out);
+            let outs = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { vec![eval(n, &args)?] } else { crate::opgraph::eval_single(n, &args, self.opset)? };
+            // one tensor per named output, in the node's order
+            let names = core::iter::once(name).chain(n.outputs[1..].iter().filter(|s| !s.is_empty()));
+            for (name, mut out) in names.zip(outs) {
+                if out.dtype == Dtype::F32 {
+                    for v in &mut out.data {
+                        *v = f64::from(*v as f32);
+                    }
+                }
+                out.name = name.clone();
+                values.insert(name.as_str(), out);
+            }
         }
         let mut result = Vec::with_capacity(self.outputs.len());
         for name in &self.outputs {

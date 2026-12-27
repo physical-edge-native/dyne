@@ -177,6 +177,8 @@ pub struct Window {
     pub strides: Vec<usize>,
     /// The padding before the first element of each dimension.
     pub pads: Vec<usize>,
+    /// The padding after the last element of each dimension.
+    pub pads_end: Vec<usize>,
     pub dilations: Vec<usize>,
     pub in_spatial: Vec<usize>,
     pub out_spatial: Vec<usize>,
@@ -192,6 +194,22 @@ impl Window {
     }
     pub fn out_len(&self) -> usize {
         self.out_spatial.iter().product()
+    }
+
+    /// The number of kernel positions of output position `out` that lie inside the input or its padding: what an
+    /// average that counts the padding divides by (a last window can reach beyond the padding when the output
+    /// size was rounded up).
+    pub fn cells(&self, out: usize) -> usize {
+        let rank = self.kernel.len();
+        let mut rest = out;
+        let mut cells = 1;
+        for k in (0..rank).rev() {
+            let start = rest % self.out_spatial[k] * self.strides[k];
+            rest /= self.out_spatial[k];
+            let padded = self.pads[k] + self.in_spatial[k] + self.pads_end[k];
+            cells *= (0..self.kernel[k]).filter(|&c| start + c * self.dilations[k] < padded).count();
+        }
+        cells
     }
 
     /// Calls `f(kernel position, input position)` for every position of the kernel that lies inside the input,
@@ -732,9 +750,14 @@ impl Builder {
     /// Adds a computing node; if all it reads is stored in the model and none of it is a parameter, its result
     /// is computed now and stored as a constant.
     fn compute(&mut self, n: &Node, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
+        self.compute_as(n, &n.outputs[0], op, dims)
+    }
+
+    /// [`Builder::compute`] for a value named `name` (an extra output of the node, or a step inside it).
+    fn compute_as(&mut self, n: &Node, name: &str, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
         let operands = op.operands();
         let variable = operands.iter().any(|&v| self.g.is_variable(v));
-        let out = self.push(&n.outputs[0], dims, false, Kind::Node(self.g.nodes.len()));
+        let out = self.push(name, dims, false, Kind::Node(self.g.nodes.len()));
         self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out });
         if !variable {
             let uses_param = operands.iter().any(|&v| {
@@ -801,7 +824,7 @@ impl Builder {
             }
             out_spatial.push(out);
         }
-        Ok(Window { kernel, strides, pads: begin, dilations, in_spatial: in_spatial.to_vec(), out_spatial })
+        Ok(Window { kernel, strides, pads: begin, pads_end: end, dilations, in_spatial: in_spatial.to_vec(), out_spatial })
     }
 
     fn binary(&mut self, n: &Node, f: Binary) -> SplitResult<()> {
@@ -1314,7 +1337,7 @@ impl Builder {
                     if rank > 3 {
                         return Err(bad(&at, "more than three spatial dimensions"));
                     }
-                    Window { kernel: xd[2..].to_vec(), strides: vec![1; rank], pads: vec![0; rank], dilations: vec![1; rank], in_spatial: xd[2..].to_vec(), out_spatial: vec![1; rank] }
+                    Window { kernel: xd[2..].to_vec(), strides: vec![1; rank], pads: vec![0; rank], pads_end: vec![0; rank], dilations: vec![1; rank], in_spatial: xd[2..].to_vec(), out_spatial: vec![1; rank] }
                 } else {
                     let kernel = sizes(&at, "kernel size", ints_attr(n, "kernel_shape")?.ok_or_else(|| bad(&at, "pooling needs kernel_shape"))?, 1)?;
                     self.window(n, &xd[2..], kernel, true)?
@@ -1349,10 +1372,19 @@ impl Builder {
                 axes.sort_unstable();
                 axes.dedup();
                 let keep = n.int("keepdims", 1)? != 0;
+                let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
+                if d.iter().product::<usize>() == 0 {
+                    // a tensor without elements: a sum over nothing is 0; a mean over nothing has no value
+                    if n.op == "ReduceMean" && dims.iter().product::<usize>() > 0 {
+                        return Err(bad(&at, format!("the mean over no element (input of shape {d:?})")));
+                    }
+                    let count = dims.iter().product();
+                    self.push(&out_name, dims, false, Kind::Const { data: vec![0.0; count], param: false });
+                    return Ok(());
+                }
                 let (offs, all_base) = rows_over(&d, &axes);
                 // the output elements in row-major order are the rows in increasing order of their first element
                 let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
-                let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
                 self.compute(n, Op::Reduce { x, base, offs, mean: n.op == "ReduceMean" }, dims)?;
                 Ok(())
             }
@@ -1388,10 +1420,29 @@ impl Builder {
                     }
                 }
                 let ps = broadcast_index(self.dims(scale), &d);
-                if n.outputs.len() > 1 && n.outputs[1..].iter().any(|s| !s.is_empty()) {
-                    return Err(bad(&at, "the outputs for the mean and the deviation are not read"));
-                }
                 let eps = self.g.format.r(n.float("epsilon", f64::from(1e-5f32))?);
+                // the optional outputs: the mean of every row, and 1 / sqrt(variance + epsilon), with the
+                // normalised axes kept as 1; computed by nodes of their own, from the same sums
+                let extra = |k: usize| n.outputs.get(k).filter(|s| !s.is_empty()).cloned();
+                if extra(1).is_some() || extra(2).is_some() {
+                    let row_base: Vec<u32> = (0..base.len() as u32).filter(|&e| base[e as usize] == e).collect();
+                    let kept: Vec<usize> = (0..d.len()).map(|k| if k >= axis { 1 } else { d[k] }).collect();
+                    let step = |s: &str| format!("{}.{s}", n.outputs[0]);
+                    let mean = self.compute_as(n, &extra(1).unwrap_or_else(|| step("mean")), Op::Reduce { x, base: row_base.clone(), offs: offs.clone(), mean: true }, kept.clone())?;
+                    if let Some(name) = extra(2) {
+                        let (ia, ib) = (broadcast_index(&d, &d), broadcast_index(&kept, &d));
+                        let diff = self.compute_as(n, &step("difference"), Op::Binary { a: x, b: mean, f: Binary::Sub, ia: ia.clone(), ib }, d.clone())?;
+                        let square = self.compute_as(n, &step("square"), Op::Binary { a: diff, b: diff, f: Binary::Mul, ia: ia.clone(), ib: ia }, d.clone())?;
+                        let var = self.compute_as(n, &step("variance"), Op::Reduce { x: square, base: row_base, offs: offs.clone(), mean: true }, kept.clone())?;
+                        let one_to_one: Vec<u32> = (0..kept.iter().product::<usize>() as u32).collect();
+                        let zeros = vec![0u32; one_to_one.len()];
+                        let eps_v = self.push("", vec![], false, Kind::Const { data: vec![eps], param: false });
+                        let one = self.push("", vec![], false, Kind::Const { data: vec![1.0], param: false });
+                        let shifted = self.compute_as(n, &step("shifted"), Op::Binary { a: var, b: eps_v, f: Binary::Add, ia: one_to_one.clone(), ib: zeros.clone() }, kept.clone())?;
+                        let sd = self.compute_as(n, &step("deviation"), Op::Unary { x: shifted, f: Unary::Sqrt }, kept.clone())?;
+                        self.compute_as(n, &name, Op::Binary { a: one, b: sd, f: Binary::Div, ia: zeros, ib: one_to_one }, kept)?;
+                    }
+                }
                 self.compute(n, Op::LayerNorm { x, scale, bias, base, offs, ps, eps }, d)?;
                 Ok(())
             }
@@ -1521,8 +1572,22 @@ impl Builder {
 /// The result of one node for given operands: what [`crate::onnx_run::Model::run`] calls for the operators it
 /// does not evaluate itself, so that an operator has one definition. Operands of whole numbers are taken as
 /// stored (axes, shapes, indices); the others as given at run time.
-pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], opset: i64) -> SplitResult<crate::onnx_run::Tensor> {
+pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], opset: i64) -> SplitResult<Vec<crate::onnx_run::Tensor>> {
     use crate::onnx_run::Tensor;
+    // a Cast of values given at run time, between the number types read here: the same numbers in the other
+    // type (to 32 bits: rounded; to whole numbers: towards zero). Inside a split model there is one format, so
+    // there a Cast between the floating-point types changes nothing (see `Builder::node`).
+    if n.op == "Cast" {
+        if let Some(Some(t)) = args.first() {
+            let (dtype, data): (Dtype, Vec<f64>) = match n.int("to", 0)? {
+                1 => (Dtype::F32, t.data.iter().map(|&v| Format::F32.round(v)).collect()),
+                11 => (Dtype::F64, t.data.clone()),
+                7 => (Dtype::I64, t.data.iter().map(|v| v.trunc()).collect()),
+                other => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(other as u64), n.at())),
+            };
+            return Ok(vec![Tensor::new(dtype, t.dims.clone(), data)?]);
+        }
+    }
     let format = match args.iter().flatten().find(|t| t.dtype != Dtype::I64).map(|t| t.dtype) {
         Some(Dtype::F64) => Format::F64,
         _ => Format::F32,
@@ -1543,8 +1608,10 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
         }
     }
     b.node(n)?;
-    let out = *b.names.get(&n.outputs[0]).ok_or_else(|| bad(&n.at(), "the node has no output"))?;
-    b.g.outputs.push(out);
-    let mut result = crate::oprun::infer(&b.g, &given)?;
-    Ok(result.remove(0))
+    // every named output, in the node's order (the first is required)
+    for name in n.outputs.iter().filter(|s| !s.is_empty()) {
+        let out = *b.names.get(name).ok_or_else(|| bad(&n.at(), format!("its output {name} is not computed")))?;
+        b.g.outputs.push(out);
+    }
+    crate::oprun::infer(&b.g, &given)
 }

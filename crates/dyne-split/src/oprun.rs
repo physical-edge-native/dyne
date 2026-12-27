@@ -11,7 +11,8 @@
 //!   the bias.
 //! - `MatMul`, `Gemm`: over the inner index; `Gemm` then multiplies by `alpha` (if not 1) and adds `beta * C`.
 //! - `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `ReduceSum`: over the window or the reduced axes in
-//!   row-major order, then one division. `MaxPool`: the first largest element of the window.
+//!   row-major order, then one division (an average by the elements inside the input, or, if it counts the
+//!   padding, by the kernel's positions inside the input and its padding). `MaxPool`: the first largest element of the window.
 //! - `Softmax`: `exp(x - max)` divided by the sum of these over the row. `LayerNormalization`: the mean, then the
 //!   mean of the squared differences, then `(x - mean) / sqrt(var + epsilon) * scale + bias`.
 //! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.
@@ -417,7 +418,7 @@ impl<'g> State<'g> {
                         acc = f.a(acc, self.rd(d, *x, xb + at));
                         count += 1;
                     });
-                    f.d(acc, if *include_pad { win.kernel_len() } else { count } as f64)
+                    f.d(acc, if *include_pad { win.cells(sp) } else { count } as f64)
                 }
             }
             Op::Reduce { x, base, offs, mean } => {
@@ -530,7 +531,7 @@ impl<'g> State<'g> {
                 } else {
                     let mut count = 0usize;
                     win.taps(sp, |_, _| count += 1);
-                    let t = f.d(gi, if *include_pad { win.kernel_len() } else { count } as f64);
+                    let t = f.d(gi, if *include_pad { win.cells(sp) } else { count } as f64);
                     win.taps(sp, |_, at| self.put(d, *x, xb + at, t));
                 }
             }
