@@ -216,7 +216,16 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
 
 /// Writes the output directory of `dyne partition` (see the module's description), all of it or nothing.
 pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned) -> Result<(), SplitError> {
+    write_output_with(dir, input, devices, part, &[])
+}
+
+/// [`write_output`] with more files (`(relative path, content)`: the fallback plans), in the same all-or-nothing
+/// step.
+pub fn write_output_with(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)]) -> Result<(), SplitError> {
     let staged = StagedDir::begin(dir)?;
+    for (name, text) in more {
+        staged.write(name, text.as_bytes())?;
+    }
     staged.write("plan.json", part.plan.to_json().as_bytes())?;
     if !matches!(input, Input::Graph { .. }) {
         for (name, text) in &part.artifacts {

@@ -1383,7 +1383,8 @@ pub fn partition_graph(
     provenance: &Provenance,
     options: &PlanOptions,
 ) -> Result<Partitioned, SplitError> {
-    let resource = crate::resource::Resource::from_device_map(&devices.map)?;
+    // the observed state if the split is made again while running, else the map with its blanks filled
+    let resource = devices.resource()?;
     let resource_yaml = resource.to_yaml();
     let supply = Supply::from_device_graph(&resource.graph());
     let mut demand = Demand::from_graph(graph);
