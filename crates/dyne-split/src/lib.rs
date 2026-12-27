@@ -106,6 +106,8 @@ pub mod ops;
 #[cfg(feature = "std")]
 pub mod onnx_run;
 #[cfg(feature = "std")]
+pub mod opcoupling;
+#[cfg(feature = "std")]
 pub mod opgraph;
 #[cfg(feature = "std")]
 pub mod oprun;

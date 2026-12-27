@@ -66,9 +66,9 @@ def main():
         x = helper.make_tensor_value_info('x', TensorProto.DOUBLE, [1, 4])
         y = helper.make_tensor_value_info('y', TensorProto.DOUBLE, [1, 4])
         nodes = {
-            'sm0': helper.make_node('Softmax', ['x'], ['a'], name='sm0'),
-            'erf': helper.make_node('Erf', ['a'], ['b']),  # no name
-            'sm1': helper.make_node('Softmax', ['b'], ['c'], name='sm1'),
+            'sm0': helper.make_node('LSTM', ['x'], ['a'], name='sm0'),
+            'erf': helper.make_node('Einsum', ['a'], ['b']),  # no name
+            'sm1': helper.make_node('LSTM', ['b'], ['c'], name='sm1'),
             'relu': helper.make_node('Relu', ['c'], ['d'], name='relu0'),
             'sin': helper.make_node('Sin', ['d'], ['y'], name='sin0'),
         }
@@ -93,7 +93,7 @@ def main():
     report('unsupported model: code E_UNSUPPORTED_OP', err.get('code') == 'E_UNSUPPORTED_OP', str(err.get('code')))
     ops = err.get('details', {}).get('ops', [])
     got = [(o.get('op'), o.get('count'), o.get('first_node'), o.get('first_node_index')) for o in ops]
-    want = [('Erf', 1, '', 1), ('Sin', 1, 'sin0', 4), ('Softmax', 2, 'sm0', 0)]
+    want = [('Einsum', 1, '', 1), ('LSTM', 2, 'sm0', 0), ('Sin', 1, 'sin0', 4)]
     report('unsupported model: every operator with its count and first node', got == want, str(got))
     left = sorted(f for f in os.listdir(a.out) if not f.endswith('.onnx') and f != 'supported.dynm')
     report('unsupported model: no output file', left == [], str(left))
@@ -152,8 +152,9 @@ def main():
                                     'dyne-onnx-ops' + ('.exe' if os.name == 'nt' else ''))
     rs = subprocess.run([exe, '--supported'], stdout=subprocess.PIPE)
     rust = rs.stdout.decode('utf-8').split()
-    report('the importer accepts exactly the operators that dyne-onnx-ops supports',
-           rs.returncode == 0 and rust == sorted(onnx_import.SUPPORTED_OPS), ' '.join(rust))
+    # dyne-onnx-ops also lists the operators that only the graph form reads (convolution, attention, ...)
+    report('dyne-onnx-ops supports every operator the importer accepts',
+           rs.returncode == 0 and set(onnx_import.SUPPORTED_OPS) <= set(rust), ' '.join(rust))
 
     sys.exit(0 if ok else 1)
 

@@ -397,6 +397,10 @@ impl OpGraph {
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
     /// on them (`Gather` and `ScatterND` of computed values, shapes, axes) stop with `E_DYNAMIC_SHAPE`.
     pub fn from_onnx(bytes: &[u8], input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+        OpGraph::from_onnx_in(bytes, None, input_shapes)
+    }
+
+    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let coverage = onnx_ops::scan_bytes(bytes)?;
         let unsupported: Vec<UnsupportedOp> = coverage
             .ops
@@ -411,7 +415,7 @@ impl OpGraph {
         if !(onnx_ops::OPSET_MIN..=onnx_ops::OPSET_MAX).contains(&version) {
             return Err(SplitError::unsupported_opset(version, onnx_ops::OPSET_MIN, onnx_ops::OPSET_MAX));
         }
-        let model = Model::parse(bytes)?;
+        let model = Model::parse_in(bytes, dir)?;
         // one format for all floating-point numbers of the model
         let mut formats: Vec<Format> = Vec::new();
         let mut note = |f: Format| {
@@ -518,10 +522,11 @@ impl OpGraph {
         Ok(b.g)
     }
 
-    /// [`OpGraph::from_onnx`] of a file.
+    /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
+    /// from the model's directory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         let path = path.as_ref();
-        OpGraph::from_onnx(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, input_shapes)
+        OpGraph::from_onnx_in(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, path.parent(), input_shapes)
     }
 
     /// Whether any element of `v` is given at run time or computed (not stored in the model).
@@ -1511,4 +1516,35 @@ impl Builder {
         self.compute(n, Op::BatchNorm { x, scale, bias, mean, var, eps }, xd)?;
         Ok(())
     }
+}
+
+/// The result of one node for given operands: what [`crate::onnx_run::Model::run`] calls for the operators it
+/// does not evaluate itself, so that an operator has one definition. Operands of whole numbers are taken as
+/// stored (axes, shapes, indices); the others as given at run time.
+pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], opset: i64) -> SplitResult<crate::onnx_run::Tensor> {
+    use crate::onnx_run::Tensor;
+    let format = match args.iter().flatten().find(|t| t.dtype != Dtype::I64).map(|t| t.dtype) {
+        Some(Dtype::F64) => Format::F64,
+        _ => Format::F32,
+    };
+    let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+    let mut given: Vec<Tensor> = Vec::new();
+    for (name, t) in n.inputs.iter().zip(args) {
+        let Some(t) = t else { continue };
+        if b.names.contains_key(name) {
+            continue;
+        }
+        if t.dtype == Dtype::I64 {
+            b.push(name, t.dims.clone(), true, Kind::Const { data: t.data.clone(), param: false });
+        } else {
+            let v = b.push(name, t.dims.clone(), false, Kind::Input);
+            b.g.inputs.push(v);
+            given.push((*t).clone());
+        }
+    }
+    b.node(n)?;
+    let out = *b.names.get(&n.outputs[0]).ok_or_else(|| bad(&n.at(), "the node has no output"))?;
+    b.g.outputs.push(out);
+    let mut result = crate::oprun::infer(&b.g, &given)?;
+    Ok(result.remove(0))
 }
