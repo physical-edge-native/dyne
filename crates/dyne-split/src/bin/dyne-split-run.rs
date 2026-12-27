@@ -47,7 +47,8 @@
 //!
 //! **`--from-graph FILE.dcg`** takes a coupling graph from a file (`dyne_split::dcg`) in place of a network. A device
 //! map is still required. The graph is matched against the device map and the parts are printed; nothing is run,
-//! because a graph file says what depends on what, not how a unit is computed.
+//! because a graph file says what depends on what, not how a unit is computed. For the same reason `--out` gets
+//! the plan without per-device descriptions, and the plan records stability as `not_applicable`.
 //!
 //! **`--out DIR`** writes `device.yaml` (the text given, or the generated one), the canonical `resource.yaml`, and
 //! for a matched split (`--split match`, `--from-graph`) the partition plan `plan.json` and its parts' descriptions. The directory appears only if
@@ -311,7 +312,15 @@ fn main() {
                 map.record(staged, &resource)?;
             }
             let notes = vec![format!("coupling graph read from a file; its attributes are as the file declares them")];
-            let m = matched_plan(&cg, &map, "classical", notes, staged.as_ref())?.matching;
+            // A graph given directly has no update rule: the output is the plan alone, without per-device
+            // descriptions, and stability does not apply to it.
+            let stability = dyne_split::plan::Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
+            let provenance = Provenance { notes, stability, ..Provenance::default() };
+            let part = partition_graph(&cg, &map, &Settings::default(), &provenance, &PlanOptions::default())?;
+            if let Some(staged) = &staged {
+                staged.write("plan.json", part.plan.to_json().as_bytes())?;
+            }
+            let m = part.matching;
             println!("graph {file}: {} units, {} couplings; {n} devices of the device map; matched ({}):", cg.len(), cg.couplings().len(), m.label);
             for (i, part) in m.parts.iter().enumerate() {
                 let units = m.part.iter().filter(|&&p| p == i).count();

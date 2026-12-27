@@ -276,7 +276,7 @@ fn without_a_device_map_nothing_is_split_and_a_number_of_devices_only_generates_
     assert_eq!(input.generated_from_nodes, Some(3));
     assert_eq!(
         input.yaml,
-        "version: 1\nnetworks:\n  - id: wired-0\n    kind: wired\n    devices: [node-0000, node-0001, node-0002]\ndevices:\n  - id: node-0000\n    class: cpu\n  - id: node-0001\n    class: cpu\n  - id: node-0002\n    class: cpu\n"
+        "version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [node0, node1, node2]\ndevices:\n  - id: node0\n    class: cpu\n  - id: node1\n    class: cpu\n  - id: node2\n    class: cpu\n"
     );
     assert_eq!(input.device_yaml_sha256, sha256_hex(input.yaml.as_bytes()));
     // the generated text is a device.yaml like any other: reading it gives the same map and the same resource
@@ -290,9 +290,22 @@ fn without_a_device_map_nothing_is_split_and_a_number_of_devices_only_generates_
     assert!(g.devices.iter().all(|d| d == &dyne_split::device_graph::GraphDevice { id: d.id.clone(), ..g.devices[0].clone() }));
     assert_eq!(g.direct_pairs().len(), 3);
     assert!(g.bridges().is_empty());
-    // the order of the ids is the order of the numbers, also past ten devices
+    // the order of the devices is the order of their numbers, also past ten devices
     let twelve = Resource::from_device_map(&DeviceMap::identical(12).unwrap()).unwrap();
-    assert_eq!(twelve.devices[10].id, "node-0010");
+    let ids: Vec<&str> = twelve.devices.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["node0", "node1", "node2", "node3", "node4", "node5", "node6", "node7", "node8", "node9", "node10", "node11"]);
+    assert_eq!(Resource::parse(&twelve.to_yaml()).unwrap(), twelve);
+    // the same map written by hand, in another order, is the same resource
+    let by_hand = "devices:\n  - {id: node10, class: cpu}\n  - {id: node2, class: cpu}\n  - {id: node1, class: cpu}\nnetworks:\n  - {id: lan, kind: wired, devices: [node10, node1, node2]}\n";
+    let r = Resource::from_device_map(&DeviceMap::parse(by_hand).unwrap()).unwrap();
+    assert_eq!(r.devices.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["node1", "node2", "node10"]);
+    assert_eq!(r.networks[0].devices, ["node1", "node2", "node10"]);
+    use dyne_split::device_map::id_order;
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    for (a, b, want) in [("a2", "a10", Less), ("a10", "a9", Greater), ("a", "a0", Less), ("a01", "a1", Less), ("x9y2", "x9y10", Less), ("b", "a10", Greater), ("m-3", "m-3", Equal), ("7", "a", Less), ("a007b", "a7c", Less)] {
+        assert_eq!(id_order(a, b), want, "{a} {b}");
+        assert_eq!(id_order(b, a), want.reverse(), "{b} {a}");
+    }
 
     assert_eq!(DeviceMapInput::resolve(None, Some(0)).unwrap_err().code, ErrorCode::BadInput);
     // both given: the device map is used, and the number must agree with it
