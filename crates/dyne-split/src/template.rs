@@ -614,23 +614,10 @@ fn offset_of(e: &StencilEntry, inst: &ProblemInstance) -> Option<[i32; 3]> {
     Some(off)
 }
 
-/// Builds the coupling graph of `template` for `instance`.
-///
-/// Units: field after field in template order; within a field the grid points in order (x fastest), leaving out
-/// solid points of a field that is `Absent` in solids. A unit's position is the origin plus its grid index times
-/// the spacing; its rate is `1 / (dt * every)`.
-///
-/// Couplings: for every unit and every stencil entry, the source at the entry's offset, if that point is in the
-/// grid (wrapped when periodic) and has a unit. For a field `Absent` in solids, a coupling that would pass through
-/// a solid point on its straight way (a wide stencil across a thin wall) is not made. A coupling whose strength
-/// is exactly zero at that place is not made: the value is not read.
-pub fn instantiate(template: &Template, instance: &ProblemInstance) -> Result<Instantiated, GraphError> {
-    check_instance(template, instance)?;
-    let ctx = Ctx { inst: instance, dims: instance.dims(), ndim: Rational::from_int(instance.grid.len() as u64) };
-    let n = instance.points();
-    let mut notes: Vec<String> = Vec::new();
-
-    // units
+/// The units' numbers: field after field, grid points with x fastest, none for a solid point of a field that is
+/// absent in solids. Returns the map and the number of units.
+fn number_units(template: &Template, ctx: &Ctx<'_>) -> (Vec<Vec<Option<u64>>>, u64) {
+    let n = ctx.inst.points();
     let mut unit_of: Vec<Vec<Option<u64>>> = Vec::with_capacity(template.fields.len());
     let mut next = 0u64;
     for f in &template.fields {
@@ -643,7 +630,19 @@ pub fn instantiate(template: &Template, instance: &ProblemInstance) -> Result<In
         }
         unit_of.push(map);
     }
+    (unit_of, next)
+}
 
+/// The couplings into the units at the grid points `only` marks (all points when `None`), with what the shape and
+/// the coefficients removed there.
+fn couple(
+    template: &Template,
+    instance: &ProblemInstance,
+    ctx: &Ctx<'_>,
+    unit_of: &[Vec<Option<u64>>],
+    only: Option<&[bool]>,
+    notes: &mut Vec<String>,
+) -> Result<(Vec<Coupling>, Vec<FieldProvenance>), GraphError> {
     // couplings
     struct Job<'a> {
         from: usize,
@@ -662,7 +661,6 @@ pub fn instantiate(template: &Template, instance: &ProblemInstance) -> Result<In
         jobs.push(Job { from: l.from, to: l.to, entry: &l.entry, kind: l.kind, place: format!("links[{k}]") });
     }
     let mut couplings: Vec<Coupling> = Vec::new();
-    let mut inputs = vec![0u64; next as usize];
     let mut prov: Vec<FieldProvenance> = (0..template.fields.len())
         .map(|i| FieldProvenance { field: i as u32, possible: 0, made: 0, removed_by_geometry: 0, removed_by_coefficient: 0 })
         .collect();
@@ -702,6 +700,9 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                     let c = [x, y, z];
                     let Some(sc) = ctx.shifted(c, off, 1) else { continue };
                     let (dp, sp) = (ctx.index(c), ctx.index(sc));
+                    if only.is_some_and(|o| !o[dp]) {
+                        continue;
+                    }
                     if dp == sp && job.from == job.to {
                         continue; // a periodic grid of one point along the offset: the unit itself
                     }
@@ -748,14 +749,30 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                         return bad("couplings", "too many couplings");
                     }
                     couplings.push(Coupling { src, dst, base: b, factor, timescale_s: time, kind: job.kind, bytes: e.bytes, raw: false, span });
-                    inputs[dst as usize] += 1;
                     prov[job.to].made += 1;
                 }
             }
         }
     }
     // two entries (or an entry and a link) that give the same (src, dst) are refused by CouplingGraph::new
+    Ok((couplings, prov))
+}
 
+/// The graph from the unit numbering and the couplings.
+fn finish(
+    template: &Template,
+    instance: &ProblemInstance,
+    ctx: &Ctx<'_>,
+    unit_of: Vec<Vec<Option<u64>>>,
+    next: u64,
+    couplings: Vec<Coupling>,
+    prov: Vec<FieldProvenance>,
+    notes: Vec<String>,
+) -> Result<Instantiated, GraphError> {
+    let mut inputs = vec![0u64; next as usize];
+    for c in &couplings {
+        inputs[c.dst as usize] += 1;
+    }
     let mut units: Vec<Unit> = Vec::with_capacity(next as usize);
     let mut fields: Vec<Field> = Vec::with_capacity(template.fields.len());
     let dx = instance.spacing.to_f64();
@@ -786,6 +803,146 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
         provenance: prov,
         unit_of,
         notes,
+    })
+}
+
+/// Builds the coupling graph of `template` for `instance`.
+///
+/// Units: field after field in template order; within a field the grid points in order (x fastest), leaving out
+/// solid points of a field that is `Absent` in solids. A unit's position is the origin plus its grid index times
+/// the spacing; its rate is `1 / (dt * every)`.
+///
+/// Couplings: for every unit and every stencil entry, the source at the entry's offset, if that point is in the
+/// grid (wrapped when periodic) and has a unit. For a field `Absent` in solids, a coupling that would pass through
+/// a solid point on its straight way (a wide stencil across a thin wall) is not made. A coupling whose strength
+/// is exactly zero at that place is not made: the value is not read.
+pub fn instantiate(template: &Template, instance: &ProblemInstance) -> Result<Instantiated, GraphError> {
+    check_instance(template, instance)?;
+    let ctx = Ctx { inst: instance, dims: instance.dims(), ndim: Rational::from_int(instance.grid.len() as u64) };
+    let mut notes: Vec<String> = Vec::new();
+    let (unit_of, next) = number_units(template, &ctx);
+    let (couplings, prov) = couple(template, instance, &ctx, &unit_of, None, &mut notes)?;
+    finish(template, instance, &ctx, unit_of, next, couplings, prov, notes)
+}
+
+/// The result of [`rebuild`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rebuilt {
+    /// The graph for the new instance: equal to what [`instantiate`] gives for it.
+    pub result: Instantiated,
+    /// `true` when something other than the shape or a coefficient's values changed (the grid, the spacing, the
+    /// time step, the boundary, the flow, a reference value), so everything was built again.
+    pub full: bool,
+    /// Grid points whose solid flag or coefficient value changed.
+    pub changed_points: u64,
+    /// Grid points whose couplings were computed again (the changed points and those a stencil away).
+    pub recomputed_points: u64,
+    /// Couplings taken over from the old graph without computing them again.
+    pub reused_couplings: u64,
+}
+
+/// Builds the graph for `new_instance` from the graph `old` of `old_instance`, computing again only where the
+/// shape (a door opened, furniture moved) or a coefficient's value changed: the couplings into the grid points
+/// within one stencil of a changed point. Everything else is taken over from `old`. The result equals
+/// [`instantiate`]`(template, new_instance)`; unit numbers are counted again, because they have no gaps.
+pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instantiated, new_instance: &ProblemInstance) -> Result<Rebuilt, GraphError> {
+    check_instance(template, new_instance)?;
+    let n = new_instance.points();
+    let same_frame = old_instance.grid == new_instance.grid
+        && old_instance.spacing == new_instance.spacing
+        && old_instance.dt == new_instance.dt
+        && old_instance.boundary == new_instance.boundary
+        && old_instance.flow_negative == new_instance.flow_negative
+        && old_instance.origin == new_instance.origin
+        && old_instance.coefficients.len() == new_instance.coefficients.len()
+        && old_instance.coefficients.iter().zip(&new_instance.coefficients).all(|((an, a), (bn, b))| an == bn && a.reference == b.reference)
+        && old.template_sha256 == template.sha256_hex()
+        && old.unit_of.len() == template.fields.len()
+        && old.unit_of.iter().all(|m| m.len() == n);
+    if !same_frame {
+        let result = instantiate(template, new_instance)?;
+        return Ok(Rebuilt { result, full: true, changed_points: n as u64, recomputed_points: n as u64, reused_couplings: 0 });
+    }
+    let ctx = Ctx { inst: new_instance, dims: new_instance.dims(), ndim: Rational::from_int(new_instance.grid.len() as u64) };
+    let old_ctx = Ctx { inst: old_instance, dims: ctx.dims, ndim: ctx.ndim };
+    // where something changed
+    let mut changed = vec![false; n];
+    for (p, c) in changed.iter_mut().enumerate() {
+        *c = ctx.solid(p) != old_ctx.solid(p)
+            || old_instance.coefficients.values().zip(new_instance.coefficients.values()).any(|(a, b)| match (&a.values, &b.values) {
+                (None, None) => false,
+                (Some(x), Some(y)) => x[p] != y[p],
+                (Some(x), None) => x[p] != b.reference,
+                (None, Some(y)) => y[p] != a.reference,
+            });
+    }
+    // the grid points a stencil away from a change
+    let radius = template.fields.iter().flat_map(|f| f.stencil.iter()).chain(template.links.iter().map(|l| &l.entry)).map(|e| e.span()).max().unwrap_or(0) as i32;
+    let mut affected = vec![false; n];
+    for z in 0..ctx.dims[2] {
+        for y in 0..ctx.dims[1] {
+            for x in 0..ctx.dims[0] {
+                if !changed[ctx.index([x, y, z])] {
+                    continue;
+                }
+                for dz in -radius..=radius {
+                    for dy in -radius..=radius {
+                        for dx in -radius..=radius {
+                            if let Some(q) = ctx.shifted([x, y, z], [dx, dy, dz], 1) {
+                                affected[ctx.index(q)] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut notes = old.notes.clone();
+    let (unit_of, next) = number_units(template, &ctx);
+    let (mut couplings, added) = couple(template, new_instance, &ctx, &unit_of, Some(&affected), &mut notes)?;
+    let (_, taken) = couple(template, old_instance, &old_ctx, &old.unit_of, Some(&affected), &mut Vec::new())?;
+    // the old couplings into the other points, with the new unit numbers
+    let mut place = vec![(0usize, 0usize); old.graph.len()];
+    for (f, map) in old.unit_of.iter().enumerate() {
+        for (p, u) in map.iter().enumerate() {
+            if let Some(u) = u {
+                place[*u as usize] = (f, p);
+            }
+        }
+    }
+    let mut reused = 0u64;
+    for c in old.graph.couplings() {
+        let (df, dp) = place[c.dst as usize];
+        if affected[dp] {
+            continue;
+        }
+        let (sf, sp) = place[c.src as usize];
+        let (Some(dst), Some(src)) = (unit_of[df][dp], unit_of[sf][sp]) else {
+            return bad("rebuild", "the old graph does not belong to the old instance");
+        };
+        couplings.push(Coupling { src, dst, ..c.clone() });
+        reused += 1;
+    }
+    let mut prov = old.provenance.clone();
+    for ((p, a), t) in prov.iter_mut().zip(&added).zip(&taken) {
+        let swap = |old: u64, plus: u64, minus: u64| (old + plus).checked_sub(minus);
+        let (Some(possible), Some(made), Some(geometry), Some(coefficient)) = (
+            swap(p.possible, a.possible, t.possible),
+            swap(p.made, a.made, t.made),
+            swap(p.removed_by_geometry, a.removed_by_geometry, t.removed_by_geometry),
+            swap(p.removed_by_coefficient, a.removed_by_coefficient, t.removed_by_coefficient),
+        ) else {
+            return bad("rebuild", "the old graph does not belong to the old instance");
+        };
+        *p = FieldProvenance { field: p.field, possible, made, removed_by_geometry: geometry, removed_by_coefficient: coefficient };
+    }
+    let result = finish(template, new_instance, &ctx, unit_of, next, couplings, prov, notes)?;
+    Ok(Rebuilt {
+        result,
+        full: false,
+        changed_points: changed.iter().filter(|&&c| c).count() as u64,
+        recomputed_points: affected.iter().filter(|&&a| a).count() as u64,
+        reused_couplings: reused,
     })
 }
 
@@ -1295,6 +1452,54 @@ mod tests {
         let fo = instantiate(&fourth_order(), &fo_inst).unwrap();
         let (a, b) = (fo.unit_of[0][3].unwrap(), fo.unit_of[0][5].unwrap());
         assert!(fo.graph.coupling(a, b).is_none() && fo.graph.coupling(b, a).is_none());
+    }
+
+    #[test]
+    fn opening_a_door_rebuilds_only_around_it() {
+        // a 24 x 10 room with a wall at x = 12, closed, then with a door at y = 4
+        let base = ProblemInstance::new(&[24, 10], r(1, 20), r(1, 1000)).with("alpha", r(1, 2));
+        let mut closed = base.clone();
+        closed.solid = Some((0..240).map(|p| p % 24 == 12).collect());
+        let mut open = closed.clone();
+        open.solid.as_mut().unwrap()[12 + 24 * 4] = false;
+        for template in [heat(), fourth_order(), one_way_pair(2)] {
+            let inst = |i: &ProblemInstance| i.clone().with("kappa", Rational::parse("0.00000005").unwrap()).with("alpha_source", r(1, 20)).with("gamma", r(2, 1));
+            let (closed, open) = (inst(&closed), inst(&open));
+            let old = instantiate(&template, &closed).unwrap();
+            let re = rebuild(&template, &closed, &old, &open).unwrap();
+            let fresh = instantiate(&template, &open).unwrap();
+            assert_eq!(re.result, fresh);
+            assert_eq!(dcg::to_text(&re.result.graph), dcg::to_text(&fresh.graph));
+            assert!(!re.full);
+            assert_eq!(re.changed_points, 1);
+            assert!(re.recomputed_points <= 25 && re.reused_couplings > 0);
+            assert_eq!(re.result.template_sha256, old.template_sha256);
+            assert_ne!(re.result.instance_sha256, old.instance_sha256);
+            // and back
+            let back = rebuild(&template, &open, &re.result, &closed).unwrap();
+            assert_eq!(back.result, old);
+        }
+    }
+
+    #[test]
+    fn a_changed_coefficient_rebuilds_only_around_it_and_a_changed_grid_everything() {
+        let mut a = box2d().with("alpha", r(1, 2));
+        a.coefficients.get_mut("alpha").unwrap().values = Some(vec![r(1, 2); 48]);
+        let mut b = a.clone();
+        b.coefficients.get_mut("alpha").unwrap().values.as_mut().unwrap()[20] = r(1, 20);
+        let old = instantiate(&heat(), &a).unwrap();
+        let re = rebuild(&heat(), &a, &old, &b).unwrap();
+        assert_eq!(re.result, instantiate(&heat(), &b).unwrap());
+        assert_eq!((re.full, re.changed_points, re.recomputed_points), (false, 1, 9));
+        // nothing changed: nothing computed
+        let same = rebuild(&heat(), &a, &old, &a).unwrap();
+        assert_eq!((same.result == old, same.recomputed_points, same.reused_couplings), (true, 0, 164));
+        // another time step: everything
+        let mut c = a.clone();
+        c.dt = r(1, 2000);
+        let full = rebuild(&heat(), &a, &old, &c).unwrap();
+        assert!(full.full);
+        assert_eq!(full.result, instantiate(&heat(), &c).unwrap());
     }
 
     #[test]

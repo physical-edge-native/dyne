@@ -22,6 +22,7 @@ Written by an AI assistant (Claude Code), 2026-12-27. Branch `561-coupling-graph
 | REQ-IR-1 | `entries.rs`: `builtin`, `vertex_model`, `dense_network` and `mlp`, `mjcf` | `entries::tests` |
 | REQ-TPL-1, 2, 3 | `template.rs`: `FieldTemplate`, `Template`, `ProblemInstance`, `instantiate` | `template::tests` (factor per coupling, separate hashes, the display name changes nothing) |
 | REQ-TPL-4, first two rules | `instantiate` | `template::tests::solids_part_the_room_and_openings_join_it` |
+| REQ-TPL-4, third rule | `template::rebuild`: computes again only the couplings within one stencil of a changed place; the result equals `instantiate` | `opening_a_door_rebuilds_only_around_it`, `a_changed_coefficient_rebuilds_only_around_it_and_a_changed_grid_everything` |
 | REQ-AN-3 | `template::equations::{heat, wave, vibration, lbm}` | `heat_has_the_analytic_attributes`, `wave_vibration_and_lbm`, `coefficients_that_vary_give_a_factor_per_coupling` |
 | REQ-AN-4 | `entries::dense_network` | `dense_network_follows_the_weights` |
 | REQ-AN-5 | `entries::mjcf` | `mjcf_gives_joints_tree_and_groups` |
@@ -36,8 +37,6 @@ and `entries::mlp`, which need `std`.
 ## Not in
 
 - REQ-IR-6, the command-line flag `--from-graph`: the reader is here; the flag belongs to the commands.
-- REQ-TPL-4, third rule (rebuild only the places that changed when the shape changes): `instantiate` rebuilds the
-  whole graph. The template's hash does not change, so an analysis kept per template can be reused.
 - REQ-AN-2, the automatic Jacobian of a `VertexModel` (dual numbers or fixed differences): not done. Without a
   declared strength the entry uses the problem's own couplings if it has them, else 1.
 - REQ-IN-4 with a coefficient per place from a file, and REQ-IN-7 (shape from a voxel file): refused with
