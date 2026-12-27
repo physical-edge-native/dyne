@@ -73,6 +73,8 @@ pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
 #[cfg(feature = "std")]
+pub mod train;
+#[cfg(feature = "std")]
 pub mod mlp_model;
 #[cfg(feature = "std")]
 pub mod netrun;

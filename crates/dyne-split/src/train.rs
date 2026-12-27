@@ -1,0 +1,625 @@
+//! One exact training step of a dense network, on one device and split over several (issue #561).
+//!
+//! [`sgd_step`] takes one step of stochastic gradient descent on a fixed batch: the loss is the mean of the squared
+//! errors over all outputs of all samples, the learning rate is an argument. [`sgd_step_split`] takes the same step
+//! with the network's units spread over devices, each device computing only with its own weights and with what
+//! other devices send it. The gradient of every parameter and every updated weight are the same bits in both,
+//! whatever the assignment, also when one layer is divided between devices.
+//!
+//! **Units.** As in [`crate::build::mlp`]: the inputs first, then the rows of layer 1, of layer 2 and so on; a row
+//! is one output of a layer with its weights and its bias, and belongs to one device.
+//!
+//! **The step, operation by operation** (this order is the definition; the split keeps it):
+//!
+//! 1. Forward, sample by sample: for row `i` of a layer, `z = 0; z += w[i][j] * a[j]` for `j` increasing, then
+//!    `z += bias[i]`, then `a[i] = activation(z)`: the order of `mlp-core`'s inference.
+//! 2. The error of output `o` of a sample: `e = 2 * (a[o] - target[o]) / (samples * outputs)`.
+//! 3. Backward, layer by layer from the last: `delta[i] = e[i] * activation'(z[i])`; for a unit `j` of the layer
+//!    below, `e[j] = 0; e[j] += w[i][j] * delta[i]` for `i` increasing.
+//! 4. Gradients, summed over the samples in order, starting from 0: `g_w[i][j] += delta[i] * a[j]`,
+//!    `g_bias[i] += delta[i]`.
+//! 5. Update: `w -= rate * g`.
+//!
+//! **What a split sends.** Forward, a device sends each of its units' values once to every other device that has a
+//! row reading it (as in inference). Backward, the device of row `i` sends the product `w[i][j] * delta[i]` to the
+//! device of unit `j` when that is another device; the receiver adds its own and the received products in
+//! increasing `i`. The operands and the order of every sum are those of one device, hence the same bits. The sum
+//! over `i` in step 3 is the only one whose terms can lie on several devices.
+//! [`SplitStep::forward_bytes`] and [`SplitStep::backward_bytes`] count the two directions apart, 8 bytes a value,
+//! for the whole batch.
+//!
+//! **Limits.** 64-bit arithmetic throughout; the weights of a model stored in 32 bits are widened once and the
+//! updated weights are 64-bit. The derivative of `Relu` and `LeakyRelu` at exactly 0 is that of the negative
+//! side (0 and 0.01), the usual convention. A network whose output is clipped cannot be trained here
+//! (`E_MODE_UNSUPPORTED`). The split step runs its devices one after another in one process; it shows what each
+//! device computes and sends, not how long that takes.
+//!
+//! Needs the `std` feature (on by default).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::collections::BTreeMap;
+use std::format;
+use std::vec;
+use std::vec::Vec;
+
+use mlp_core::{activate, Mlp, ACT_ELU, ACT_LEAKY_RELU, ACT_MAX, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LEAKY_RELU_ALPHA};
+
+use crate::error::{SplitError, SplitResult};
+
+/// One dense layer: `outputs = activation(w * inputs + bias)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DenseLayer {
+    pub n_in: usize,
+    pub n_out: usize,
+    /// The activation, as `mlp-core` numbers it (`mlp_core::ACT_*`).
+    pub act: u32,
+    /// `w[i * n_in + j]`: the weight from input `j` to output `i`.
+    pub w: Vec<f64>,
+    pub bias: Vec<f64>,
+}
+
+/// A dense network, or values of the same shape (the gradient of every parameter).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Network {
+    pub layers: Vec<DenseLayer>,
+}
+
+impl Network {
+    /// The network of a loaded `mlp-core` model (a `.dynm` file). A model whose output is clipped is refused.
+    pub fn from_mlp(m: &Mlp) -> SplitResult<Network> {
+        if !m.is_ready() {
+            return Err(SplitError::bad_input("network", "the model is not loaded"));
+        }
+        if m.clip().is_some() {
+            return Err(SplitError::mode_unsupported("exact", "a network whose output is clipped cannot be trained: the clip has no gradient outside its limits"));
+        }
+        let mut layers = Vec::with_capacity(m.n_layers());
+        for l in 0..m.n_layers() {
+            let ly = m.layer(l);
+            let b_off = ly.w_off + ly.n_in * ly.n_out;
+            layers.push(DenseLayer {
+                n_in: ly.n_in,
+                n_out: ly.n_out,
+                act: ly.act,
+                w: (0..ly.n_in * ly.n_out).map(|k| m.param(ly.w_off + k)).collect(),
+                bias: (0..ly.n_out).map(|k| m.param(b_off + k)).collect(),
+            });
+        }
+        let net = Network { layers };
+        net.check()?;
+        Ok(net)
+    }
+
+    /// The layer widths, inputs first: the argument of [`crate::build::mlp`].
+    pub fn widths(&self) -> Vec<usize> {
+        let mut w = vec![self.layers.first().map_or(0, |l| l.n_in)];
+        w.extend(self.layers.iter().map(|l| l.n_out));
+        w
+    }
+
+    /// The number of units: the inputs and every row.
+    pub fn units(&self) -> usize {
+        self.widths().iter().sum()
+    }
+
+    /// Whether every weight and bias has the same bits as in `other`.
+    pub fn same_bits(&self, other: &Network) -> bool {
+        self.layers.len() == other.layers.len()
+            && self.layers.iter().zip(&other.layers).all(|(a, b)| {
+                let same = |x: &[f64], y: &[f64]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+                a.n_in == b.n_in && a.n_out == b.n_out && a.act == b.act && same(&a.w, &b.w) && same(&a.bias, &b.bias)
+            })
+    }
+
+    fn check(&self) -> SplitResult<()> {
+        if self.layers.is_empty() {
+            return Err(SplitError::bad_input("network", "the network has no layer"));
+        }
+        for (l, ly) in self.layers.iter().enumerate() {
+            let at = format!("network.layers[{l}]");
+            if ly.n_in == 0 || ly.n_out == 0 || ly.w.len() != ly.n_in * ly.n_out || ly.bias.len() != ly.n_out {
+                return Err(SplitError::bad_input(at, format!("{} inputs and {} outputs do not fit {} weights and {} biases", ly.n_in, ly.n_out, ly.w.len(), ly.bias.len())));
+            }
+            if ly.act > ACT_MAX {
+                return Err(SplitError::bad_input(at, format!("activation {} is not known", ly.act)));
+            }
+            if l > 0 && self.layers[l - 1].n_out != ly.n_in {
+                return Err(SplitError::bad_input(at, format!("{} inputs after a layer of {} outputs", ly.n_in, self.layers[l - 1].n_out)));
+            }
+        }
+        Ok(())
+    }
+
+    fn zeros_like(&self) -> Network {
+        Network {
+            layers: self
+                .layers
+                .iter()
+                .map(|l| DenseLayer { n_in: l.n_in, n_out: l.n_out, act: l.act, w: vec![0.0; l.w.len()], bias: vec![0.0; l.bias.len()] })
+                .collect(),
+        }
+    }
+}
+
+/// The derivative of activation `act` where the sum before it is `z` and the value after it is `a`.
+fn derivative(act: u32, z: f64, a: f64) -> f64 {
+    match act {
+        ACT_NONE => 1.0,
+        ACT_TANH => 1.0 - a * a,
+        ACT_RELU => {
+            if z > 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        ACT_SIGMOID => a * (1.0 - a),
+        // for z <= 0 the value is exp(z) - 1, whose derivative exp(z) is the value plus 1
+        ACT_ELU => {
+            if z > 0.0 {
+                1.0
+            } else {
+                a + 1.0
+            }
+        }
+        ACT_LEAKY_RELU => {
+            if z > 0.0 {
+                1.0
+            } else {
+                LEAKY_RELU_ALPHA
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+/// The result of one training step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    /// The gradient of the loss by every weight and bias, in the shape of the network.
+    pub gradients: Network,
+    /// The network after `w -= rate * gradient`.
+    pub updated: Network,
+    /// The loss before the step: the mean of the squared errors (summed sample by sample, output by output).
+    pub loss: f64,
+}
+
+fn check_batch(net: &Network, inputs: &[Vec<f64>], targets: &[Vec<f64>], rate: f64) -> SplitResult<()> {
+    net.check()?;
+    let (n_in, n_out) = (net.layers[0].n_in, net.layers[net.layers.len() - 1].n_out);
+    if inputs.is_empty() || inputs.len() != targets.len() {
+        return Err(SplitError::bad_input("batch", format!("{} inputs and {} targets: a batch needs at least one sample and as many targets as inputs", inputs.len(), targets.len())));
+    }
+    for (s, (x, t)) in inputs.iter().zip(targets).enumerate() {
+        if x.len() != n_in || t.len() != n_out {
+            return Err(SplitError::bad_input(format!("batch[{s}]"), format!("{} input values and {} target values for a network of {n_in} inputs and {n_out} outputs", x.len(), t.len())));
+        }
+    }
+    if !rate.is_finite() {
+        return Err(SplitError::bad_input("rate", "the learning rate must be a finite number"));
+    }
+    Ok(())
+}
+
+fn update(net: &Network, gradients: &Network, rate: f64) -> Network {
+    let mut out = net.clone();
+    for (ly, g) in out.layers.iter_mut().zip(&gradients.layers) {
+        for (w, gw) in ly.w.iter_mut().zip(&g.w) {
+            *w -= rate * *gw;
+        }
+        for (b, gb) in ly.bias.iter_mut().zip(&g.bias) {
+            *b -= rate * *gb;
+        }
+    }
+    out
+}
+
+/// One step of stochastic gradient descent on one device: `inputs[s]` and `targets[s]` are sample `s` of the batch.
+/// The order of the operations is in the module documentation.
+pub fn sgd_step(net: &Network, inputs: &[Vec<f64>], targets: &[Vec<f64>], rate: f64) -> SplitResult<Step> {
+    check_batch(net, inputs, targets, rate)?;
+    let nl = net.layers.len();
+    let n_out = net.layers[nl - 1].n_out;
+    let scale = (inputs.len() * n_out) as f64;
+    let mut gradients = net.zeros_like();
+    let mut loss = 0.0;
+    for (x, t) in inputs.iter().zip(targets) {
+        // forward: a[0] the inputs, a[l + 1] and z[l] the values and sums of layer l
+        let mut a: Vec<Vec<f64>> = vec![x.clone()];
+        let mut z: Vec<Vec<f64>> = Vec::with_capacity(nl);
+        for ly in &net.layers {
+            let below = &a[a.len() - 1];
+            let mut zs = Vec::with_capacity(ly.n_out);
+            let mut vs = Vec::with_capacity(ly.n_out);
+            for i in 0..ly.n_out {
+                let mut acc = 0.0f64;
+                for j in 0..ly.n_in {
+                    acc += ly.w[i * ly.n_in + j] * below[j];
+                }
+                acc += ly.bias[i];
+                zs.push(acc);
+                vs.push(activate(ly.act, acc));
+            }
+            z.push(zs);
+            a.push(vs);
+        }
+        let mut e: Vec<f64> = Vec::with_capacity(n_out);
+        for o in 0..n_out {
+            let d = a[nl][o] - t[o];
+            loss += d * d;
+            e.push(2.0 * d / scale);
+        }
+        // backward
+        for l in (0..nl).rev() {
+            let ly = &net.layers[l];
+            let delta: Vec<f64> = (0..ly.n_out).map(|i| e[i] * derivative(ly.act, z[l][i], a[l + 1][i])).collect();
+            let g = &mut gradients.layers[l];
+            for i in 0..ly.n_out {
+                for j in 0..ly.n_in {
+                    g.w[i * ly.n_in + j] += delta[i] * a[l][j];
+                }
+                g.bias[i] += delta[i];
+            }
+            if l > 0 {
+                let mut below = vec![0.0f64; ly.n_in];
+                for (j, ej) in below.iter_mut().enumerate() {
+                    for i in 0..ly.n_out {
+                        *ej += ly.w[i * ly.n_in + j] * delta[i];
+                    }
+                }
+                e = below;
+            }
+        }
+    }
+    let updated = update(net, &gradients, rate);
+    Ok(Step { gradients, updated, loss: loss / scale })
+}
+
+/// The result of one training step of a split network.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitStep {
+    pub step: Step,
+    /// The number of devices: one more than the largest device number of the assignment.
+    pub devices: usize,
+    /// `forward_bytes[a * devices + b]`: bytes of unit values device `a` sent to device `b` during the step (8 per
+    /// value; a value goes once per sample to each device that reads it).
+    pub forward_bytes: Vec<u64>,
+    /// `backward_bytes[a * devices + b]`: bytes of gradient terms device `a` sent to device `b` (8 per product
+    /// `w[i][j] * delta[i]`; one per sample for every weight whose row and whose input unit are on different
+    /// devices). No term is sent towards the network's inputs: they have no error to compute.
+    pub backward_bytes: Vec<u64>,
+}
+
+impl SplitStep {
+    /// The interfaces of the step: for every pair of devices `a < b` that exchanged anything, the bytes of forward
+    /// values and of backward gradient terms, both directions added. Every such interface carries both, so its
+    /// direction is "both".
+    pub fn interfaces(&self) -> Vec<TrainInterface> {
+        let nd = self.devices;
+        let mut out = Vec::new();
+        for a in 0..nd {
+            for b in a + 1..nd {
+                let forward = self.forward_bytes[a * nd + b] + self.forward_bytes[b * nd + a];
+                let backward = self.backward_bytes[a * nd + b] + self.backward_bytes[b * nd + a];
+                if forward + backward > 0 {
+                    out.push(TrainInterface { a, b, forward_bytes: forward, backward_bytes: backward });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What two devices exchange in one training step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrainInterface {
+    pub a: usize,
+    pub b: usize,
+    /// Bytes of unit values, both ways.
+    pub forward_bytes: u64,
+    /// Bytes of gradient terms, both ways.
+    pub backward_bytes: u64,
+}
+
+/// What one device holds during a split step: its rows' weights, and for the current sample the values it
+/// computed or received.
+struct Device {
+    /// values of units, own or received, by unit number
+    value: BTreeMap<usize, f64>,
+    /// sums before the activation, of own rows
+    z: BTreeMap<usize, f64>,
+    /// delta of own rows
+    delta: BTreeMap<usize, f64>,
+    /// received gradient terms: (row unit i, input unit j) -> w[i][j] * delta[i]
+    term: BTreeMap<(usize, usize), f64>,
+}
+
+/// The same step as [`sgd_step`] with the units spread over devices: `device_of_unit[u]` is the device of unit `u`
+/// (inputs first, then the rows layer by layer, as [`crate::build::mlp`] numbers them). Gradients and updated
+/// weights have the bits of [`sgd_step`] for every assignment; the result also counts what the devices sent each
+/// other. See the module documentation.
+pub fn sgd_step_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64>], targets: &[Vec<f64>], rate: f64) -> SplitResult<SplitStep> {
+    check_batch(net, inputs, targets, rate)?;
+    let widths = net.widths();
+    let off = crate::build::mlp_offsets(&widths);
+    if device_of_unit.len() != net.units() {
+        return Err(SplitError::bad_input("device_of_unit", format!("{} entries for a network of {} units", device_of_unit.len(), net.units())));
+    }
+    let nd = device_of_unit.iter().max().map_or(1, |&d| d + 1);
+    let nl = net.layers.len();
+    let n_out = net.layers[nl - 1].n_out;
+    let scale = (inputs.len() * n_out) as f64;
+    // every device accumulates the gradients of its own rows; they are gathered at the end
+    let mut gradients = net.zeros_like();
+    let mut loss = 0.0;
+    let mut forward_bytes = vec![0u64; nd * nd];
+    let mut backward_bytes = vec![0u64; nd * nd];
+    let dev = |u: usize| device_of_unit[u];
+    for (x, t) in inputs.iter().zip(targets) {
+        let mut devices: Vec<Device> =
+            (0..nd).map(|_| Device { value: BTreeMap::new(), z: BTreeMap::new(), delta: BTreeMap::new(), term: BTreeMap::new() }).collect();
+        // the inputs are held by their devices
+        for (j, &v) in x.iter().enumerate() {
+            devices[dev(j)].value.insert(j, v);
+        }
+        // forward, layer by layer
+        for (l, ly) in net.layers.iter().enumerate() {
+            // messages: the owner of each unit of the layer below sends its value once to every other device with a
+            // row of this layer (every row reads every unit below)
+            let readers: Vec<usize> = {
+                let mut r: Vec<usize> = (0..ly.n_out).map(|i| dev(off[l + 1] + i)).collect();
+                r.sort_unstable();
+                r.dedup();
+                r
+            };
+            for j in 0..ly.n_in {
+                let u = off[l] + j;
+                let owner = dev(u);
+                let v = devices[owner].value[&u];
+                for &r in &readers {
+                    if r != owner {
+                        devices[r].value.insert(u, v);
+                        forward_bytes[owner * nd + r] += 8;
+                    }
+                }
+            }
+            // every device computes its own rows from its own weights and the values it holds
+            for d in 0..nd {
+                for i in 0..ly.n_out {
+                    let u = off[l + 1] + i;
+                    if dev(u) != d {
+                        continue;
+                    }
+                    let mut acc = 0.0f64;
+                    for j in 0..ly.n_in {
+                        acc += ly.w[i * ly.n_in + j] * devices[d].value[&(off[l] + j)];
+                    }
+                    acc += ly.bias[i];
+                    devices[d].z.insert(u, acc);
+                    devices[d].value.insert(u, activate(ly.act, acc));
+                }
+            }
+        }
+        // the error of each output, on the output's device
+        let mut e: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nd];
+        for o in 0..n_out {
+            let u = off[nl] + o;
+            let d = devices[dev(u)].value[&u] - t[o];
+            loss += d * d;
+            e[dev(u)].insert(u, 2.0 * d / scale);
+        }
+        // backward, layer by layer
+        for l in (0..nl).rev() {
+            let ly = &net.layers[l];
+            for d in 0..nd {
+                for i in 0..ly.n_out {
+                    let u = off[l + 1] + i;
+                    if dev(u) != d {
+                        continue;
+                    }
+                    let delta = e[d][&u] * derivative(ly.act, devices[d].z[&u], devices[d].value[&u]);
+                    devices[d].delta.insert(u, delta);
+                    // the row's own gradients, with the values of the layer below that the device holds
+                    let g = &mut gradients.layers[l];
+                    for j in 0..ly.n_in {
+                        g.w[i * ly.n_in + j] += delta * devices[d].value[&(off[l] + j)];
+                    }
+                    g.bias[i] += delta;
+                }
+            }
+            if l == 0 {
+                break;
+            }
+            // messages: the device of row i sends w[i][j] * delta[i] to the device of unit j, if another
+            for i in 0..ly.n_out {
+                let ui = off[l + 1] + i;
+                let di = dev(ui);
+                let delta = devices[di].delta[&ui];
+                for j in 0..ly.n_in {
+                    let uj = off[l] + j;
+                    let dj = dev(uj);
+                    if dj != di {
+                        devices[dj].term.insert((ui, uj), ly.w[i * ly.n_in + j] * delta);
+                        backward_bytes[di * nd + dj] += 8;
+                    }
+                }
+            }
+            // every device adds, for its own units of the layer below, its own and the received terms in increasing i
+            let mut below: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nd];
+            for j in 0..ly.n_in {
+                let uj = off[l] + j;
+                let dj = dev(uj);
+                let mut ej = 0.0f64;
+                for i in 0..ly.n_out {
+                    let ui = off[l + 1] + i;
+                    ej += if dev(ui) == dj { ly.w[i * ly.n_in + j] * devices[dj].delta[&ui] } else { devices[dj].term[&(ui, uj)] };
+                }
+                below[dj].insert(uj, ej);
+            }
+            e = below;
+        }
+    }
+    let updated = update(net, &gradients, rate);
+    Ok(SplitStep { step: Step { gradients, updated, loss: loss / scale }, devices: nd, forward_bytes, backward_bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+
+    /// Deterministic numbers in (-1, 1) from a seed (a 64-bit linear congruential generator).
+    fn numbers(seed: u64, n: usize) -> Vec<f64> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn network(widths: &[usize], acts: &[u32], seed: u64) -> Network {
+        let layers = (1..widths.len())
+            .map(|l| DenseLayer {
+                n_in: widths[l - 1],
+                n_out: widths[l],
+                act: acts[l - 1],
+                w: numbers(seed + l as u64, widths[l - 1] * widths[l]),
+                bias: numbers(seed + 100 + l as u64, widths[l]),
+            })
+            .collect();
+        Network { layers }
+    }
+
+    fn batch(n: usize, n_in: usize, n_out: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        ((0..n).map(|s| numbers(seed + s as u64, n_in)).collect(), (0..n).map(|s| numbers(seed + 1000 + s as u64, n_out)).collect())
+    }
+
+    fn loss(net: &Network, x: &[Vec<f64>], t: &[Vec<f64>]) -> f64 {
+        sgd_step(net, x, t, 0.0).unwrap().loss
+    }
+
+    #[test]
+    fn the_gradient_is_the_slope_of_the_loss() {
+        // smooth activations, so that a central difference is close
+        let net = network(&[3, 5, 4, 2], &[ACT_TANH, ACT_SIGMOID, ACT_NONE], 7);
+        let (x, t) = batch(6, 3, 2, 11);
+        let step = sgd_step(&net, &x, &t, 0.01).unwrap();
+        let h = 1e-6;
+        for l in 0..net.layers.len() {
+            for k in 0..net.layers[l].w.len() + net.layers[l].bias.len() {
+                let nw = net.layers[l].w.len();
+                let bump = |delta: f64| {
+                    let mut n = net.clone();
+                    if k < nw {
+                        n.layers[l].w[k] += delta;
+                    } else {
+                        n.layers[l].bias[k - nw] += delta;
+                    }
+                    loss(&n, &x, &t)
+                };
+                let slope = (bump(h) - bump(-h)) / (2.0 * h);
+                let g = if k < nw { step.gradients.layers[l].w[k] } else { step.gradients.layers[l].bias[k - nw] };
+                assert!((slope - g).abs() <= 1e-8 + 1e-6 * g.abs(), "layer {l} parameter {k}: slope {slope}, gradient {g}");
+            }
+        }
+        // the update is w - rate * g, to the bit
+        let l0 = &net.layers[0];
+        assert_eq!(step.updated.layers[0].w[3].to_bits(), (l0.w[3] - 0.01 * step.gradients.layers[0].w[3]).to_bits());
+        // a step lowers the loss
+        assert!(loss(&step.updated, &x, &t) < step.loss);
+    }
+
+    #[test]
+    fn a_split_step_has_the_bits_of_one_device() {
+        let acts = [ACT_RELU, ACT_TANH, ACT_LEAKY_RELU, ACT_ELU, ACT_SIGMOID, ACT_RELU, ACT_NONE];
+        for (case, widths) in [vec![4usize, 8, 2], vec![3, 7, 5, 4], vec![2, 1, 1], vec![5, 6, 6, 6, 3]].into_iter().enumerate() {
+            let net = network(&widths, &acts[case..case + widths.len() - 1], 20 + case as u64);
+            let (x, t) = batch(16, widths[0], widths[widths.len() - 1], 30 + case as u64);
+            let single = sgd_step(&net, &x, &t, 0.01).unwrap();
+            let units = net.units();
+            let off = crate::build::mlp_offsets(&widths);
+            let mut assignments: Vec<Vec<usize>> = vec![
+                vec![0; units],
+                // two devices: every layer cut in the middle, the inputs on device 0
+                crate::build::mlp_rows(&widths, 2.min(*widths[1..].iter().min().unwrap()), 0).device,
+                // whole layers alternating between two devices
+                (0..units).map(|u| (0..widths.len()).find(|&l| u < off[l + 1]).unwrap() % 2).collect(),
+                // one unit per device
+                (0..units).collect(),
+            ];
+            // scattered over three devices, twice
+            for seed in [1u64, 2] {
+                assignments.push(numbers(seed, units).iter().map(|v| ((v + 1.0) * 1.5) as usize % 3).collect());
+            }
+            for assign in &assignments {
+                let split = sgd_step_split(&net, assign, &x, &t, 0.01).unwrap();
+                assert!(split.step.gradients.same_bits(&single.gradients), "gradients differ, case {case}, assignment {assign:?}");
+                assert!(split.step.updated.same_bits(&single.updated), "weights differ, case {case}, assignment {assign:?}");
+                assert_eq!(split.step.loss.to_bits(), single.loss.to_bits());
+            }
+            // on one device nothing is sent
+            let one = sgd_step_split(&net, &assignments[0], &x, &t, 0.01).unwrap();
+            assert!(one.interfaces().is_empty());
+        }
+    }
+
+    #[test]
+    fn what_a_split_sends_is_counted_apart() {
+        // 2 inputs, 2 hidden rows, 1 output; the hidden layer cut: units 0, 1 (inputs), 2 (row) on device 0, units 3 (row), 4 (output) on device 1
+        let net = network(&[2, 2, 1], &[ACT_TANH, ACT_NONE], 5);
+        let (x, t) = batch(3, 2, 1, 6);
+        let s = sgd_step_split(&net, &[0, 0, 0, 1, 1], &x, &t, 0.1).unwrap();
+        // forward per sample: the two inputs to device 1 (row 3 reads them) and unit 2 to device 1 (the output reads it): 3 values
+        // backward per sample: the output's term for unit 2 goes to device 0 (1 product); terms towards inputs are not sent
+        assert_eq!(s.interfaces(), [TrainInterface { a: 0, b: 1, forward_bytes: 3 * 3 * 8, backward_bytes: 3 * 8 }]);
+        assert_eq!((s.forward_bytes[1], s.forward_bytes[2]), (72, 0));
+        assert_eq!((s.backward_bytes[1], s.backward_bytes[2]), (0, 24));
+    }
+
+    #[test]
+    fn what_cannot_be_trained_stops_with_a_code() {
+        let net = network(&[2, 2, 1], &[ACT_TANH, ACT_NONE], 5);
+        let (x, t) = batch(2, 2, 1, 6);
+        assert_eq!(sgd_step(&net, &x, &t[..1], 0.1).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(sgd_step(&net, &[], &[], 0.1).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(sgd_step(&net, &x, &t, f64::NAN).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(sgd_step_split(&net, &[0, 0, 1], &x, &t, 0.1).unwrap_err().code, ErrorCode::BadInput);
+        let mut broken = net.clone();
+        broken.layers[1].n_in = 3;
+        assert_eq!(sgd_step(&broken, &x, &t, 0.1).unwrap_err().code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn a_stored_model_becomes_a_network() {
+        // a .dynm file of one layer 2 -> 1 with tanh and 64-bit weights, written by hand
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend(b"DYNM");
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        for v in [2u32, 1, 3, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        for v in [1u32, 2, 1, ACT_TANH] {
+            bytes.extend(v.to_le_bytes());
+        }
+        for v in [0.5f64, -0.25, 0.125] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let mut m = std::boxed::Box::new(mlp_core::new_mlp());
+        m.load_buf_mut()[..bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(m.model_load(bytes.len()), mlp_core::LOAD_OK);
+        let net = Network::from_mlp(&m).unwrap();
+        assert_eq!(net.layers, [DenseLayer { n_in: 2, n_out: 1, act: ACT_TANH, w: vec![0.5, -0.25], bias: vec![0.125] }]);
+        // its forward pass is the model's inference, to the bit
+        let x = [0.3, -0.7];
+        let mut y = [0.0];
+        m.eval_point(&x, &mut y);
+        let target = y[0] - 1.0;
+        let step = sgd_step(&net, &[x.to_vec()], &[vec![target]], 0.0).unwrap();
+        // loss = (y - target)^2 / 1 = 1 exactly only if the forward value has the model's bits
+        assert_eq!(step.loss.to_bits(), ((y[0] - target) * (y[0] - target)).to_bits());
+    }
+}
