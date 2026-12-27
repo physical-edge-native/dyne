@@ -43,6 +43,7 @@ pub mod boards_sim;
 pub mod build;
 pub mod central;
 pub mod coupling;
+pub mod error;
 pub mod exec;
 pub mod instructions;
 pub mod measures;
