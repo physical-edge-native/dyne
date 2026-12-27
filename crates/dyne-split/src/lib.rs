@@ -54,6 +54,7 @@ pub mod rational;
 pub mod sha256;
 pub mod solver_choice;
 pub mod structure;
+pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
 #[cfg(feature = "std")]
