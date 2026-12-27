@@ -76,7 +76,9 @@
 //! | `parts` | `all` or `auto` | `all` | every device gets a part, or the objective also decides how many devices are used |
 //! | `balance_tolerance` | a number such as `0.2` or `1/5` | `0.1` | how far a device's compute may be from its share by speed |
 //! | `sharing` | `wired=per_pair\|shared,wireless=per_pair\|shared` | `wired=per_pair,wireless=shared` | whether everything that crosses a network adds up against its bandwidth |
-//! | `deadline_s` | seconds | each device's own (its fastest unit's period) | the time one step may take |
+//! | `mode` | `exact` or `realtime` | `exact` | the same as `--mode` |
+//! | `deadline_s` | seconds, or `none` | each device's own (its fastest unit's period) | realtime mode: the time one step may take |
+//! | `latency_factor` | a whole number | `10` | realtime mode: how many times the network's latency a cut edge's timescale must be |
 //! | `power_budget_w` | watts | none | the most power the exchange may take |
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
 //!
@@ -93,8 +95,9 @@
 //!
 //! The settings are the matcher's ([`crate::matching::Settings::set`], which also has `memory_share`).
 //!
-//! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `--mode realtime`,
-//! `--ai-mode structure-native`, the settings `sharing` (other than the default), `deadline_s`,
+//! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `dyne run` on a plan
+//! of the mode `realtime`, `deadline_s` in the exact mode (it is the realtime mode's setting),
+//! `--ai-mode structure-native`, the settings `sharing` (other than the default),
 //! `power_budget_w` and a positive `energy_weight`, and `replay`. `--allow-suspended` and `--input-shape` are
 //! read and checked; a split that would need them stops with the error it stops with without them.
 //!
@@ -222,7 +225,7 @@ pub fn analyze(input: &Path, out: &Path) -> Result<CouplingGraph, SplitError> {
 /// The settings of `dyne partition` besides the input and the device map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionSettings {
-    /// `exact` (the only mode implemented) or `realtime`.
+    /// `exact` or `realtime` (the same as the matcher's setting `mode`).
     pub mode: String,
     /// `exact` (the only one implemented) or `structure-native`.
     pub ai_mode: String,
@@ -314,7 +317,7 @@ impl PartitionSettings {
     }
 
     /// What is read but not implemented: stops instead of giving a plan that ignores it.
-    fn refuse_unimplemented(&self) -> Result<(), SplitError> {
+    fn refuse_unimplemented(&self, realtime: bool) -> Result<(), SplitError> {
         match self.task.as_str() {
             "infer" => {
                 if let Some(g) = &self.train_guarantee {
@@ -337,8 +340,8 @@ impl PartitionSettings {
             return unsupported("sharing");
         }
         // the matcher has the deadline now and uses it in realtime mode only
-        if self.deadline_s.is_some() || (self.matcher.deadline_s.is_some() && self.matcher.mode != crate::matching::Mode::Realtime) {
-            return unsupported("deadline_s");
+        if self.deadline_s.is_some() || (self.matcher.deadline_s.is_some() && !realtime) {
+            return Err(SplitError::mode_unsupported("setting deadline_s", "the deadline is the realtime mode's setting (--mode realtime); the exact mode has no use for it"));
         }
         if self.power_budget_w.is_some() {
             return unsupported("power_budget_w");
@@ -352,15 +355,19 @@ impl PartitionSettings {
 
 /// `dyne partition`, without writing anything: the input matched against the device map, and its plan.
 ///
-/// `E_MODE_UNSUPPORTED` for `realtime` and `structure-native`, `E_BAD_INPUT` for another word.
+/// In the mode `realtime` the matcher takes, among the splits that keep every cut edge slow against the network's
+/// latency, every part within its deadline and the traffic within the networks, the one with the smallest
+/// estimated error of cutting ([`crate::matching::Mode::Realtime`]); the plan then says `mode: realtime` and its
+/// equivalence is a tolerance. `E_MODE_UNSUPPORTED` for `structure-native`, `E_BAD_INPUT` for another word.
 pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
+    // the mode is the matcher's setting; `--mode realtime` and `--set mode=realtime` are the same thing
+    let mut matcher = settings.matcher.clone();
     match settings.mode.as_str() {
         "exact" => {}
-        "realtime" => {
-            return Err(SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every device advances in step, and the result equals one device bit for bit"))
-        }
+        "realtime" => matcher.mode = crate::matching::Mode::Realtime,
         other => return Err(SplitError::bad_input("--mode", format!("exact or realtime, not {other:?}"))),
     }
+    let realtime = matcher.mode == crate::matching::Mode::Realtime;
     match settings.ai_mode.as_str() {
         "exact" => {}
         "structure-native" => {
@@ -368,8 +375,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         }
         other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
     }
-    settings.refuse_unimplemented()?;
+    settings.refuse_unimplemented(realtime)?;
     let with = |solver: &str| PlanOptions { solver: solver.to_string(), allow_unverified: settings.allow_unverified, ..PlanOptions::default() };
+    if settings.task == "train" && realtime {
+        return Err(SplitError::mode_unsupported("realtime", "a split for training is made in the exact mode"));
+    }
     if settings.task == "train" {
         // counted for training (REQ-TASK-1): memory for gradients, optimizer state and kept activations, traffic
         // both ways, work forward and backward
@@ -377,25 +387,25 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
             return Err(SplitError::mode_unsupported("task train", "training is split for a network (a .dynm file); this input has no training step"));
         };
         let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
-        return crate::train::partition_for_training(&net, devices, &settings.matcher, Rational::ONE, settings.batch, settings.optimizer()?);
+        return crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?);
     }
     match input {
         // the template's fields say the form their run exchanges in (flux for heat, wave and vibration), and the plan
         // is counted in it; `run` checks the plan's form before it runs
-        Input::Problem { file, .. } => partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &with("classical")),
+        Input::Problem { file, .. } => partition_instance(&file.template(), &file.instance, devices, &matcher, &with("classical")),
         Input::Network { bytes } => {
             let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
             let net = dense_of(bytes, "model")?;
             let weight = |block: usize, row: u64, col: u64| net.weight(block, row as usize, col as usize);
-            crate::plan::partition_graph_with_weights(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"), &weight)
+            crate::plan::partition_graph_with_weights(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"), &weight)
         }
         Input::Body { .. } => {
             let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
-            partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
+            partition_graph(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
         }
         // a graph given directly: the plan alone, no stability, and nothing in the plan that says how it came here,
         // so that the command and a call of `partition_graph` with `Provenance::direct()` give the same bytes
-        Input::Graph { graph } => partition_graph(graph, devices, &settings.matcher, &Provenance::direct(), &PlanOptions { allow_unverified: settings.allow_unverified, ..PlanOptions::default() }),
+        Input::Graph { graph } => partition_graph(graph, devices, &matcher, &Provenance::direct(), &PlanOptions { allow_unverified: settings.allow_unverified, ..PlanOptions::default() }),
     }
 }
 
@@ -651,6 +661,9 @@ fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, fixed: &[(String, Q)], settings: &RunSettings) -> Result<RunReport, SplitError> {
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
+    if plan.mode != "exact" {
+        return Err(SplitError::mode_unsupported(plan.mode.clone(), "this command runs plans of the exact mode; the run of a realtime plan is not wired into it yet"));
+    }
     let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?) };
     let table = out.plan.exchange_table(&out.demand)?;
     let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect::<Vec<_>>();
