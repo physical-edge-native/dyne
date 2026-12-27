@@ -361,6 +361,11 @@ pub struct Converted {
     pub degraded: Vec<usize>,
     /// `W_DEGRADED` while [`Converted::degraded`] is not empty.
     pub warnings: Vec<Warning>,
+    /// The settings the conversion was made with.
+    pub settings: Settings,
+    /// `Some(n)` when the weights were trained or cut out on a domain of `n` places and then laid over this one
+    /// ([`Converted::deploy`]); the measure in [`Converted::equivalence`] is then the one reached on that domain.
+    pub deployed_from_places: Option<usize>,
 }
 
 fn num(v: f64) -> J {
@@ -539,33 +544,21 @@ fn task_metric_error(metric: &str, value: f64, threshold: Rational, steps: u64) 
     )
 }
 
-/// Converts `original` into small models and a global model over the devices of `devices`.
-///
-/// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
-/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
-/// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
-/// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
-/// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
-pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
-    let n = original.places()?;
-    if places.len() != n {
-        return Err(SplitError::bad_input("places", format!("{} places for a model of {n} inputs and outputs", places.len())));
-    }
-    if settings.halo == 0 || settings.rounds == 0 {
-        return Err(SplitError::bad_input(if settings.halo == 0 { "halo" } else { "rounds" }, "at least 1"));
-    }
-    if settings.hidden == 0 || settings.batch == 0 {
-        return Err(SplitError::bad_input(if settings.hidden == 0 { "hidden" } else { "batch" }, "at least 1"));
-    }
-    let format = original.format();
-    // how far the model reads in one step, against how far its target travels
-    if let Some(target) = &settings.target {
-        let required = target.required_reach()?;
-        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
-        if reach < required {
-            return Err(SplitError::receptive_field(reach, required));
-        }
-    }
+/// The places split over the devices, and their neighbours.
+struct Layout {
+    graph: PlaceGraph,
+    coupling: CouplingGraph,
+    part: crate::plan::Partitioned,
+    part_of_place: Vec<usize>,
+    device_of_part: Vec<String>,
+    by_hand: bool,
+    decided: Decided,
+    resource: Resource,
+}
+
+/// Steps 1 to 3 of the conversion: the place graph, the split by the partitioner (or by hand), the neighbours.
+fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Layout> {
+    let n = places.len();
     let base = places.graph(&settings.neighbors)?;
     let graph = base.within(settings.halo);
     let resource = devices.resource()?;
@@ -620,6 +613,38 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         part.plan.analysis.notes.push("the parts were given by hand, not found by matching".to_string());
     }
     let decided = neighbors::decide(&graph, &part_of_place, &device_of_part, &resource)?;
+    Ok(Layout { graph, coupling, part, part_of_place, device_of_part, by_hand, decided, resource })
+}
+
+/// Converts `original` into small models and a global model over the devices of `devices`.
+///
+/// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
+/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
+/// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
+/// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
+/// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
+pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
+    let n = original.places()?;
+    if places.len() != n {
+        return Err(SplitError::bad_input("places", format!("{} places for a model of {n} inputs and outputs", places.len())));
+    }
+    if settings.halo == 0 || settings.rounds == 0 {
+        return Err(SplitError::bad_input(if settings.halo == 0 { "halo" } else { "rounds" }, "at least 1"));
+    }
+    if settings.hidden == 0 || settings.batch == 0 {
+        return Err(SplitError::bad_input(if settings.hidden == 0 { "hidden" } else { "batch" }, "at least 1"));
+    }
+    let format = original.format();
+    // how far the model reads in one step, against how far its target travels
+    if let Some(target) = &settings.target {
+        let required = target.required_reach()?;
+        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
+        if reach < required {
+            return Err(SplitError::receptive_field(reach, required));
+        }
+    }
+    let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings)?;
+    let parts = device_of_part.len();
     // the data, for training and for the measure
     let samples = data::samples(&settings.data, n)?;
     // the weights
@@ -731,6 +756,8 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         resource_yaml: resource.to_yaml(),
         degraded: Vec::new(),
         warnings: Vec::new(),
+        settings: settings.clone(),
+        deployed_from_places: None,
     };
     out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
     Ok(out)
@@ -985,6 +1012,63 @@ impl Converted {
         Ok(true)
     }
 
+    /// Lays the weights over a domain of another size: the same shared weights at every place of `places`, split
+    /// over `devices` and with neighbours decided as in [`convert`], with the settings of this conversion. Nothing
+    /// is trained and no weight changes: every small model's weights file has the hash it had. The global model
+    /// is used as it is, because its form does not depend on the number of parts (`size_free`, recorded in the
+    /// plan). The values from outside the domain are zero. The measure the plan records is the one reached where
+    /// the weights were made ([`Converted::deployed_from_places`] says where); it was not measured on the new
+    /// domain, which has no original model here.
+    ///
+    /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places.
+    pub fn deploy(&self, places: &Places, devices: &DeviceMapInput) -> SplitResult<Converted> {
+        if !self.model.local.is_shared() {
+            return Err(SplitError::bad_input("weights", "weights kept per place cannot be laid over another domain; convert with shared weights"));
+        }
+        let mut settings = self.settings.clone();
+        settings.assignment = None;
+        let format = self.model.format;
+        let Layout { graph, coupling, part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, &settings)?;
+        let parts = device_of_part.len();
+        let model = Model {
+            format,
+            places: places.clone(),
+            part_of_place,
+            parts,
+            neighbors: decided.place.clone(),
+            outside: vec![0.0; places.len()],
+            local: self.model.local.clone(),
+            rounds: self.model.rounds,
+            summary: self.model.summary.clone(),
+            global: self.model.global.clone(),
+        };
+        let mut out = Converted {
+            plan: part.plan,
+            kind: PlanKind::Distributed,
+            conditions: Conditions { device_mapping: false, matching: !by_hand, neighbor_only: false, global_model: false },
+            model,
+            coupling,
+            graph,
+            decided,
+            device_of_part,
+            equivalence: self.equivalence.clone(),
+            structure: self.structure.clone(),
+            sharing: self.sharing.clone(),
+            direct: self.direct,
+            global_form: None,
+            summary_limit: self.summary_limit,
+            artifacts: Vec::new(),
+            resource_yaml: resource.to_yaml(),
+            degraded: Vec::new(),
+            warnings: Vec::new(),
+            settings: settings.clone(),
+            deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
+        };
+        out.plan.guarantees.stability = self.plan.guarantees.stability.clone();
+        out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+        Ok(out)
+    }
+
     /// Runs the model as it stands: [`Model::run`], except that the global model reads the summaries of the
     /// parts it reaches only, and the parts it does not reach ([`Converted::degraded`]) get a correction of zero.
     pub fn run(&self, x: &[f64]) -> SplitResult<Run> {
@@ -1023,6 +1107,7 @@ impl Converted {
                     ("reason", J::Str(self.sharing.reason.clone())),
                     ("form", self.sharing.form.clone().map_or(J::Null, J::Str)),
                     ("direct_conversion", J::Bool(self.direct)),
+                    ("deployed_from_places", self.deployed_from_places.map_or(J::Null, |n| J::Num(n as u128))),
                     ("sha256", J::Arr(self.sharing.weights_sha256.iter().map(|s| J::Str(s.clone())).collect())),
                 ]),
             ),
