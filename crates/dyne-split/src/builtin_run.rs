@@ -15,9 +15,11 @@
 //! ```
 //!
 //! with `k = alpha dt / dx²` (heat), `(c dt / dx)²` (wave) or `k dt² / m` (vibration); in the first step of wave
-//! and vibration, from rest, `k / 2`. A unit adds the fluxes of its faces in a fixed order, axis by axis, the
-//! lower face first: `acc = 0; acc -= F(lower, v); acc += F(v, upper); ...`, then `u + acc` (heat) or
-//! `(2u - u_prev) + acc` (wave, vibration; `u + acc` in the first step). What one side gains the other loses, to
+//! and vibration, from rest, `k / 2`. A unit adds the fluxes of its faces, each with the sign seen from the unit,
+//! in a fixed order, axis by axis, the lower face first: `((west + east) + south) + north` in 2D, with
+//! `west = -F(lower, v)`, `east = F(v, upper)` and 0.0 for a face that is not there; then `u + acc` (heat) or
+//! `(2u - u_prev) + acc` (wave, vibration; `u + acc` in the first step). For heat in 2D with insulated edges this
+//! is, operation for operation, the step of `dyne_native::heat2d_k`, Dyne's flux-form heat solver. What one side gains the other loses, to
 //! the bit. At the grid's edge: no face (`insulated`), a face to the value 0 (`fixed`), or the face to the far
 //! side (`periodic`).
 //!
@@ -280,17 +282,18 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
             for a in 0..ndim {
                 let mut off = [0i32; 3];
                 off[a] = -1;
-                match grid.nb(v, off) {
-                    Nb::Unit(w) => acc -= ks * (u - cur[w]),
-                    Nb::None if fixed => acc -= ks * (u - 0.0),
-                    _ => {}
-                }
+                let low = match grid.nb(v, off) {
+                    Nb::Unit(w) => -(ks * (u - cur[w])),
+                    Nb::None if fixed => -(ks * (u - 0.0)),
+                    _ => 0.0,
+                };
                 off[a] = 1;
-                match grid.nb(v, off) {
-                    Nb::Unit(w) => acc += ks * (cur[w] - u),
-                    Nb::None if fixed => acc += ks * (0.0 - u),
-                    _ => {}
-                }
+                let high = match grid.nb(v, off) {
+                    Nb::Unit(w) => ks * (cur[w] - u),
+                    Nb::None if fixed => ks * (0.0 - u),
+                    _ => 0.0,
+                };
+                acc = if a == 0 { low + high } else { (acc + low) + high };
             }
             next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
         }
@@ -448,16 +451,17 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, initial: &[f64]
             let u = cur[v];
             let mut acc = 0.0f64;
             for a in 0..ndim {
-                match lower[v][a] {
-                    Nb::Unit(w) => acc -= face(w, v, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => acc -= ks * (u - 0.0),
-                    _ => {}
-                }
-                match upper[v][a] {
-                    Nb::Unit(w) => acc += face(v, w, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => acc += ks * (0.0 - u),
-                    _ => {}
-                }
+                let low = match lower[v][a] {
+                    Nb::Unit(w) => -face(w, v, v),
+                    Nb::None if inst.boundary == Boundary::Fixed => -(ks * (u - 0.0)),
+                    _ => 0.0,
+                };
+                let high = match upper[v][a] {
+                    Nb::Unit(w) => face(v, w, v),
+                    Nb::None if inst.boundary == Boundary::Fixed => ks * (0.0 - u),
+                    _ => 0.0,
+                };
+                acc = if a == 0 { low + high } else { (acc + low) + high };
             }
             next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
         }
