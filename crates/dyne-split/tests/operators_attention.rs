@@ -385,3 +385,84 @@ fn a_cast_in_the_evaluator_changes_the_type() {
     assert_eq!(e.code, ErrorCode::UnsupportedDtype);
     assert!(e.to_json().contains("FLOAT16"));
 }
+
+/// Attention over 4 tokens with a mask given at run time: the tokens and the mask are whole numbers; a token
+/// whose mask is 0 is not attended to. Uses `Shape`, `Equal`, `Expand`, `Where` and a `Cast` of the mask.
+fn masked_attention(wide: bool) -> Vec<u8> {
+    let nodes = [
+        node("Gather", &["table", "tokens"], "emb", &[]),
+        node("Transpose", &["emb"], "emb_t", &[ints_attr("perm", &[0, 2, 1])]),
+        node("MatMul", &["emb", "emb_t"], "scores", &[]),
+        node("Unsqueeze", &["mask", "axis1"], "mask_row", &[]),
+        node("Equal", &["mask_row", "zero"], "off", &[]),
+        node("Shape", &["scores"], "shape", &[]),
+        node("Expand", &["off", "shape"], "off_all", &[]),
+        node("Where", &["off_all", "lowest", "scores"], "masked", &[]),
+        node("Softmax", &["masked"], "att", &[int_attr("axis", -1)]),
+        node("MatMul", &["att", "emb"], "mixed", &[]),
+        node("Cast", &["mask"], "mask_f", &[int_attr("to", if wide { 11 } else { 1 })]),
+        node("Unsqueeze", &["mask_f", "axis2"], "mask_col", &[]),
+        node("Mul", &["mixed", "mask_col"], "y", &[]),
+    ];
+    let lowest = if wide { f64::MIN } else { f64::from(f32::MIN) };
+    let constants = [
+        tensor("table", &[6, 8], &numbers(1, 48), wide),
+        int_tensor("axis1", &[1], &[1]),
+        int_tensor("axis2", &[1], &[2]),
+        int_tensor("zero", &[], &[0]),
+    ];
+    let constant = node("Constant", &[], "lowest", &[tensor_attr("value", &tensor("", &[], &[lowest], wide))]);
+    let mut all = vec![constant];
+    all.extend(nodes);
+    let inputs = [Input { name: "tokens", int: true, dims: &[Some(1), Some(4)] }, Input { name: "mask", int: true, dims: &[Some(1), Some(4)] }];
+    model_with(&all, &constants, &inputs, &["y"], wide, 17)
+}
+
+#[test]
+fn attention_with_a_mask_given_at_run_time() {
+    let ints = |v: &[f64]| Tensor::new(Dtype::I64, vec![1, 4], v.to_vec()).unwrap();
+    for wide in [true, false] {
+        let g = OpGraph::from_onnx(&masked_attention(wide), &[]).unwrap();
+        // Shape and Expand make no node; Equal, Where and the Cast of the mask are element by element
+        let ops: Vec<&str> = g.nodes.iter().map(|n| n.onnx_op.as_str()).collect();
+        assert_eq!(ops, ["Gather", "MatMul", "Equal", "Where", "Softmax", "MatMul", "Cast", "Mul"]);
+        assert_eq!(g.points(), 4 + 4 + 16 + 16 + 32);
+        let (tokens, mask) = (ints(&[3.0, 0.0, 5.0, 3.0]), ints(&[1.0, 1.0, 0.0, 1.0]));
+        let t = input(&[1, 4, 8], 2, wide);
+        let y = check_split(&g, &[tokens.clone(), mask.clone()], &[t.clone()]);
+        // the row of the masked token is zero; the others are not
+        assert!(y[0].data[16..24].iter().all(|&v| v == 0.0) && y[0].data[..16].iter().all(|&v| v != 0.0));
+        // with the mask, token 2 (row 5 of the table) is attended to by nobody and its own output is zero:
+        // its row of the table has a gradient of exactly zero; without the mask it has one
+        let step = sgd_step(&g, &[tokens.clone(), mask.clone()], &[t.clone()], 0.1).unwrap();
+        assert!(step.gradients[0].data[40..48].iter().all(|&v| v == 0.0));
+        assert!(step.gradients[0].data[24..32].iter().any(|&v| v != 0.0));
+        let open = sgd_step(&g, &[tokens.clone(), ints(&[1.0; 4])], &[t.clone()], 0.1).unwrap();
+        assert!(open.gradients[0].data[40..48].iter().any(|&v| v != 0.0));
+        if wide {
+            check_gradients(&g, &[tokens.clone(), mask.clone()], &[t.clone()], 1e-6, 1e-6);
+        }
+        // the evaluator runs the same file node by node, to the same bits
+        let by_node = dyne_split::onnx_run::Model::from_bytes(&masked_attention(wide)).unwrap().run(&[tokens, mask]).unwrap();
+        assert!(same_bits(&by_node, &y));
+    }
+}
+
+#[test]
+fn a_stored_condition_only_chooses_elements() {
+    // Where with a condition computed from stored numbers: no node; Shape with a range; Expand of a row
+    let nodes = [
+        node("Shape", &["x"], "s", &[int_attr("start", 1)]),
+        node("Expand", &["row", "s"], "rows", &[]),
+        node("Equal", &["rows", "two"], "is_two", &[]),
+        node("Where", &["is_two", "x", "minus"], "y", &[]),
+    ];
+    let constants = [int_tensor("row", &[3], &[1, 2, 2]), int_tensor("two", &[], &[2]), tensor("minus", &[1], &[-1.0], true)];
+    let g = OpGraph::from_onnx(&model(&nodes, &constants, &[2, 3], true), &[]).unwrap();
+    assert!(g.nodes.is_empty());
+    let x = Tensor::new(Dtype::F64, vec![2, 3], (1..=6).map(f64::from).collect()).unwrap();
+    assert_eq!(infer(&g, &[x]).unwrap()[0].data, [-1.0, 2.0, 3.0, -1.0, 5.0, 6.0]);
+    // a condition of floating-point numbers is refused
+    let bad = model(&[node("Where", &["x", "x", "x"], "y", &[])], &[], &[2, 3], true);
+    assert_eq!(OpGraph::from_onnx(&bad, &[]).unwrap_err().code, ErrorCode::BadInput);
+}
