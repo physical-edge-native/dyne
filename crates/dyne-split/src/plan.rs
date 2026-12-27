@@ -1443,6 +1443,33 @@ pub fn partition_graph(
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
 }
 
+/// [`partition_graph`] for a graph that holds couplings as blocks ([`crate::blocks::Block`]): every block is
+/// written out as single couplings with `weight(block, row, column)` (the weight from the block's sending unit
+/// `column` to its receiving unit `row`; checked against the block's SHA-256), the resulting graph is split, and
+/// the plan records the hash of the graph as given, with its blocks. A graph without blocks goes to
+/// [`partition_graph`] unchanged. The matcher still works edge by edge here, so this is for models whose
+/// couplings fit in memory.
+pub fn partition_graph_with_weights(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+    weight: &dyn Fn(usize, u64, u64) -> f64,
+) -> Result<Partitioned, SplitError> {
+    if graph.blocks().is_empty() {
+        return partition_graph(graph, devices, settings, provenance, options);
+    }
+    let mut couplings = graph.couplings().to_vec();
+    for (k, block) in graph.blocks().iter().enumerate() {
+        couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
+    }
+    let plain = crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?;
+    let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
+    p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
+    Ok(p)
+}
+
 /// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
 /// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
 /// are recorded, not enforced, at this stage).
