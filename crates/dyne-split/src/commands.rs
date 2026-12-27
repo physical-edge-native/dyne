@@ -317,7 +317,8 @@ impl PartitionSettings {
         if self.sharing != Sharing::default() {
             return unsupported("sharing");
         }
-        if self.deadline_s.is_some() {
+        // the matcher has the deadline now and uses it in realtime mode only
+        if self.deadline_s.is_some() || (self.matcher.deadline_s.is_some() && self.matcher.mode != crate::matching::Mode::Realtime) {
             return unsupported("deadline_s");
         }
         if self.power_budget_w.is_some() {
