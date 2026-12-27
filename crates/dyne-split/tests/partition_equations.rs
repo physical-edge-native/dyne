@@ -274,3 +274,28 @@ fn a_graph_given_directly_gives_the_plan_only_and_spare_devices_stay_unused() {
     assert_eq!(p.plan.parts.len(), 3);
     assert!(p.plan.decisions.iter().any(|d| d.evidence.iter().any(|(k, v)| k == "unused_devices" && v == "mcu-3")));
 }
+
+#[test]
+fn a_wall_in_the_box_is_named_as_a_source_of_the_decisions() {
+    // a wall across the middle of a 16 by 8 box with a door of two cells
+    let mut inst = instance(&[16, 8]);
+    let mut solid = vec![false; 16 * 8];
+    for y in 0..8 {
+        if y != 3 && y != 4 {
+            solid[y * 16 + 8] = true;
+        }
+    }
+    inst.solid = Some(solid);
+    let two = ROOM.replace(", mcu-2, mcu-3]", "]").replace("  - id: mcu-2\n    class: mcu\n    flops: 20000\n  - id: mcu-3\n    class: mcu\n    flops: 20000\n", "");
+    let devices = DeviceMapInput::from_yaml(&two).unwrap();
+    let p = partition_instance(&equations::heat(), &inst, &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert!(!p.plan.interfaces.is_empty());
+    let d = p.plan.decisions.iter().find(|d| d.interface == Some(0) && d.rule == "REQ-SP-7").unwrap();
+    assert!(d.source.contains(&"geometry".to_string()), "{:?}", d.source);
+    assert!(d.evidence.iter().any(|(k, _)| k.contains("removed by the shape")));
+    // the same box without the wall does not name it, and only the instance's hash differs
+    let open = partition_instance(&equations::heat(), &instance(&[16, 8]), &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert!(open.plan.decisions.iter().all(|d| !d.source.contains(&"geometry".to_string())));
+    assert_eq!(open.plan.input.template_sha256, p.plan.input.template_sha256);
+    assert_ne!(open.plan.input.instance_sha256, p.plan.input.instance_sha256);
+}

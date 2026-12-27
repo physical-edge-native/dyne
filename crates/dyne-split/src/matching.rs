@@ -403,6 +403,10 @@ pub struct Direction {
     /// Bytes of one exchange this way: a flux per cut face that this side owns, plus a value per distinct unit
     /// whose value the other side needs (the owner's units on its own faces are not sent).
     pub bytes: u64,
+    /// The units on the other side that read those values, in increasing order, and the bytes their own values
+    /// would take if the dependence turned round (a flow that reverses): one value per reading unit.
+    pub readers: Vec<usize>,
+    pub reader_bytes: u64,
     /// The farthest a sent unit lies behind the border, in units (the halo width the receiver needs).
     pub halo_width: u32,
     /// Steps between exchanges this way.
@@ -1881,6 +1885,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         flux_bytes: [u64; 2],
         values: [BTreeMap<usize, u64>; 2],
         pair_period: BTreeMap<(usize, usize), u64>,
+        readers: [BTreeMap<usize, u64>; 2],
         // a face read from both sides, and faces read from one side only, by the direction of the reading
         two_way_face: bool,
         one_way_face: [bool; 2],
@@ -1922,6 +1927,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             flux_bytes: [0, 0],
             values: [BTreeMap::new(), BTreeMap::new()],
             pair_period: BTreeMap::new(),
+            readers: [BTreeMap::new(), BTreeMap::new()],
             two_way_face: false,
             one_way_face: [false, false],
             period: [None, None],
@@ -1954,6 +1960,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let (is, id) = (ctx.interval[e.src], ctx.interval[e.dst]);
         let p = is.max(id);
         a.period[dir] = Some(a.period[dir].map_or(p, |q| gcd(q as u128, p as u128) as u64));
+        let rd = a.readers[dir].entry(e.dst).or_insert(0);
+        *rd = (*rd).max(e.bytes);
         let pp = a.pair_period.entry((demand.units[e.src].field, demand.units[e.dst].field)).or_insert(p);
         *pp = gcd(*pp as u128, p as u128) as u64;
         a.fast_to_slow[dir] |= is < id;
@@ -1991,6 +1999,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             let period_steps = if mixed { 1 } else { x.period[k].unwrap_or(1) };
             Direction {
                 units: m.keys().copied().collect(),
+                readers: x.readers[k].keys().copied().collect(),
+                reader_bytes: x.readers[k].values().sum(),
                 bytes: x.flux_bytes[k] + x.values[k].values().sum::<u64>(),
                 halo_width: m.values().map(|v| v.1).max().unwrap_or(0),
                 period_steps,

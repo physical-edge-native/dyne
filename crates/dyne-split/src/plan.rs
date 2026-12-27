@@ -234,6 +234,15 @@ pub struct PlanInterface {
     /// sending units, field of the receiving units, period)`, field numbers. `exchange.period_steps` is the
     /// shortest of them. In `plan.json` it is `exchange.field_periods`.
     pub field_periods: Vec<(u64, u64, u64)>,
+    /// For an interface whose values go one way: the bytes of the both-ways exchange to switch to when the
+    /// dependence turns round at run time (a flow that reverses, REQ-FLOW-3), as (a to b, b to a): the planned
+    /// direction as it is, and back one value per unit that reads across. `None` for a both-ways interface. In
+    /// `plan.json` it is `exchange.if_reversed`.
+    pub if_reversed: Option<(u64, u64)>,
+    /// One training step's traffic over the interface, when the plan is for training (REQ-AI-2): bytes of unit
+    /// values and bytes of gradient terms, each both ways together. `None` for a plan that is not for training.
+    /// In `plan.json` they are `forward_bytes` and `backward_bytes`.
+    pub training: Option<(u64, u64)>,
     /// The power of the communication in watts (REQ-MAP-6).
     pub power_w: Ratio,
 }
@@ -371,6 +380,9 @@ pub struct PlanOptions {
     pub summary_value_bytes: u64,
     /// Write a description per part ([`PlanFiles::artifacts`]). Off for a graph given directly (REQ-IR-6).
     pub artifacts: bool,
+    /// Per field (by position): the couplings an empty box of the same size would have, and how many of them the
+    /// shape (solid cells) and zero coefficients took away. Empty when not known (no template).
+    pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
 }
@@ -389,6 +401,7 @@ impl Default for PlanOptions {
             summary_value_bytes: 8,
             flux_form: false,
             artifacts: true,
+            shape: Vec::new(),
             notable_ratio: 2,
         }
     }
@@ -541,6 +554,12 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
                 form: if i.kind == Kind::Flux && i.fields.iter().any(|&f| demand.fields[f].flux_form) { Form::Flux } else { Form::Values },
             },
             field_periods: i.field_periods.iter().map(|&(a, b, p)| (field_id(a), field_id(b), p)).collect(),
+            if_reversed: match direction {
+                Flow::AToB => Some((i.a_to_b.bytes, i.a_to_b.reader_bytes)),
+                Flow::BToA => Some((i.b_to_a.reader_bytes, i.b_to_a.bytes)),
+                Flow::Both => None,
+            },
+            training: None,
             power_w,
         });
     }
@@ -875,6 +894,18 @@ fn decisions(
                 coefficient_note = format!(" Its coefficient factor is as low as {}, at most 1/{k} of the mean.", lo.text());
             }
         }
+        // the share of couplings the shape removed, for the fields that meet here (known per field, not per
+        // interface); `geometry` is named when the shape removed any
+        for &f in &info.fields {
+            if let Some(&(possible, by_shape, by_coefficient)) = options.shape.get(f) {
+                evidence.push((format!("field {f}: couplings possible in an empty box"), possible.to_string()));
+                evidence.push((format!("field {f}: couplings removed by the shape"), by_shape.to_string()));
+                evidence.push((format!("field {f}: couplings removed by zero coefficients"), by_coefficient.to_string()));
+                if by_shape > 0 && !source.contains(&"geometry".to_string()) {
+                    source.push("geometry".to_string());
+                }
+            }
+        }
         if m.device_dependent == Some(true) {
             source.push("device".to_string());
         }
@@ -1031,6 +1062,10 @@ impl PartitionPlan {
                             ("bytes_b_to_a", J::Num(i.exchange.bytes_b_to_a as u128)),
                             ("form", J::s(i.exchange.form.name())),
                             (
+                                "if_reversed",
+                                i.if_reversed.map_or(J::Null, |(ab, ba)| J::Obj(vec![("direction", J::s("both")), ("bytes_a_to_b", J::Num(ab as u128)), ("bytes_b_to_a", J::Num(ba as u128))])),
+                            ),
+                            (
                                 "field_periods",
                                 J::Arr(
                                     i.field_periods
@@ -1042,6 +1077,9 @@ impl PartitionPlan {
                         ]),
                     ),
                     ("power_w", J::s(i.power_w.text())),
+                    // after the keys of the instructions' section 8, so that their order stays as written
+                    ("forward_bytes", i.training.map_or(J::Null, |t| J::Num(t.0 as u128))),
+                    ("backward_bytes", i.training.map_or(J::Null, |t| J::Num(t.1 as u128))),
                 ])
             })
             .collect();
@@ -1418,7 +1456,9 @@ pub fn partition_instance(
         stability,
         given_directly: false,
     };
-    partition_graph(&made.graph, devices, settings, &provenance, options)
+    let mut options = options.clone();
+    options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
+    partition_graph(&made.graph, devices, settings, &provenance, &options)
 }
 
 impl Partitioned {
@@ -1552,6 +1592,14 @@ impl PartitionPlan {
             for fp in list(x, place, "field_periods")? {
                 field_periods.push((num(fp, "interfaces[].exchange.field_periods[]", "from_field")?, num(fp, "interfaces[].exchange.field_periods[]", "to_field")?, num(fp, "interfaces[].exchange.field_periods[]", "period_steps")?));
             }
+            let rev = get(x, place, "if_reversed")?;
+            let if_reversed = if rev.is_null() { None } else { Some((num(rev, "interfaces[].exchange.if_reversed", "bytes_a_to_b")?, num(rev, "interfaces[].exchange.if_reversed", "bytes_b_to_a")?)) };
+            let (fwd, bwd) = (get(i, "interfaces[]", "forward_bytes")?, get(i, "interfaces[]", "backward_bytes")?);
+            let training = match (fwd.as_u64(), bwd.as_u64()) {
+                (Some(f), Some(b)) => Some((f, b)),
+                _ if fwd.is_null() && bwd.is_null() => None,
+                _ => return Err(bad("interfaces[].forward_bytes", "both forward_bytes and backward_bytes, or both null")),
+            };
             let owner = get(i, "interfaces[]", "owner")?;
             interfaces.push(PlanInterface {
                 id: num(i, "interfaces[]", "id")? as usize,
@@ -1566,6 +1614,8 @@ impl PartitionPlan {
                 networks: strings(i, "interfaces[]", "networks")?,
                 exchange,
                 field_periods,
+                if_reversed,
+                training,
                 power_w: rational(i, "interfaces[]", "power_w")?,
             });
         }
@@ -1690,5 +1740,48 @@ impl PartitionPlan {
             return Err(unsupported("its exchange is not one value per reading neighbour per step"));
         }
         Ok(split)
+    }
+}
+
+impl PartitionPlan {
+    /// Records one training step's traffic on the plan's interfaces (REQ-AI-2): for each pair of parts, the bytes
+    /// of unit values and of gradient terms, each both ways together. An interface's `bytes` then holds their sum,
+    /// and its direction is both (the gradient goes back). A pair of parts that has no interface in the plan is
+    /// `E_PLAN_INVALID`.
+    pub fn set_training(&mut self, traffic: &[(usize, usize, u64, u64)]) -> Result<(), SplitError> {
+        for &(a, b, forward, backward) in traffic {
+            let (a, b) = (a.min(b), a.max(b));
+            let Some(i) = self.interfaces.iter_mut().find(|i| (i.a, i.b) == (a, b)) else {
+                return Err(SplitError::plan_invalid("REQ-AI-2", "interfaces", format!("parts {a} and {b} exchange in training and have no interface")));
+            };
+            i.training = Some((forward, backward));
+            i.bytes = forward + backward;
+            i.exchange.direction = Flow::Both;
+            i.if_reversed = None;
+        }
+        Ok(())
+    }
+
+    /// The exchange table with every one-way interface switched to both ways (REQ-FLOW-3): besides the planned
+    /// flows, each unit that reads across a one-way interface sends its own value back, at the same period. What
+    /// a run switches to, at the same step on both sides, when the dependence across an interface turns round.
+    pub fn exchange_table_both_ways(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
+        let mut table = self.exchange_table(demand)?;
+        let mut extra: alloc::collections::BTreeMap<(usize, usize, usize, u64), alloc::collections::BTreeSet<usize>> = Default::default();
+        for f in &table.flows {
+            if self.interfaces[f.interface].exchange.direction == Flow::Both {
+                continue;
+            }
+            for e in &demand.edges {
+                if table.part[e.src] == f.from && table.part[e.dst] == f.to && f.units.binary_search(&e.src).is_ok() {
+                    extra.entry((f.interface, f.to, f.from, f.period_steps)).or_default().insert(e.dst);
+                }
+            }
+        }
+        for ((interface, from, to, period), units) in extra {
+            table.flows.push(crate::exec::Flow { interface, from, to, units: units.into_iter().collect(), period_steps: period, phase_steps: 0 });
+        }
+        table.flows.sort_by_key(|f| (f.from, f.to));
+        Ok(table)
     }
 }
