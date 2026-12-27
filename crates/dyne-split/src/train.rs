@@ -28,6 +28,11 @@
 //! [`SplitStep::forward_bytes`] and [`SplitStep::backward_bytes`] count the two directions apart, 8 bytes a value,
 //! for the whole batch.
 //!
+//! **Memory and plans.** [`training_unit_memory`] says what a unit keeps during a step (weights, gradient sums
+//! and the intermediate results of the backward pass); [`training_graph`] is the coupling graph with those
+//! figures, so that a split respects them; [`sgd_step_on_plan`] takes the step on a plan's split and writes what
+//! was sent into the plan.
+//!
 //! **Limits.** 64-bit arithmetic throughout; the weights of a model stored in 32 bits are widened once and the
 //! updated weights are 64-bit. The derivative of `Relu` and `LeakyRelu` at exactly 0 is that of the negative
 //! side (0 and 0.01), the usual convention. A network whose output is clipped cannot be trained here: the
@@ -378,6 +383,73 @@ pub fn sgd_step_split(net: &Network, device_of_unit: &[usize], inputs: &[Vec<f64
     }
     let updated = update(net, &gradients, rate);
     Ok(SplitStep { step: Step { gradients, updated, loss: loss / scale }, devices: nd, forward_bytes, backward_bytes })
+}
+
+/// What every unit keeps during a training step, in bytes, in unit order (inputs first, then the rows layer by
+/// layer): the weights **and** the intermediate results kept for the backward pass.
+///
+/// - An input unit: 8, its value for the current sample.
+/// - A row with `n_in` inputs, below a layer of `n_above` rows (0 for the last layer):
+///   - its weights and bias in 64 bits, `8 * (n_in + 1)` (a model stored in 32 bits is widened for the step);
+///   - the gradient sums of its weights and bias, `8 * (n_in + 1)`, kept from the first sample to the update;
+///   - for the current sample its sum, its value and its delta, `24`;
+///   - the gradient terms it may be sent from the layer above, `8 * n_above`: the largest case, every row above
+///     on another device.
+///
+/// The step goes through the batch sample by sample ([`sgd_step_split`]), so nothing here grows with the size
+/// of the batch. Values a device receives from the layer below are not in this figure: the matcher adds them from
+/// the graph's couplings, as for inference.
+pub fn training_unit_memory(net: &Network) -> Vec<u64> {
+    let mut out = vec![8u64; net.layers.first().map_or(0, |l| l.n_in)];
+    for (l, ly) in net.layers.iter().enumerate() {
+        let n_above = net.layers.get(l + 1).map_or(0, |a| a.n_out) as u64;
+        let row = 16 * (ly.n_in as u64 + 1) + 24 + 8 * n_above;
+        out.extend(core::iter::repeat_n(row, ly.n_out));
+    }
+    out
+}
+
+/// The coupling graph of the network for a split that must hold a training step: the graph of
+/// [`crate::entries::dense_network`] with every unit's memory replaced by [`training_unit_memory`]. Splitting
+/// this graph over a device map keeps each device's weights and intermediate results within its memory, or stops
+/// with `E_INFEASIBLE_MEMORY`.
+pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational) -> SplitResult<crate::coupling::CouplingGraph> {
+    net.check()?;
+    let inference = crate::entries::dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), rate_hz)?;
+    let memory = training_unit_memory(net);
+    let mut units = inference.units().to_vec();
+    for u in units.iter_mut() {
+        u.memory = memory[u.id as usize];
+    }
+    Ok(crate::coupling::CouplingGraph::new(inference.fields().to_vec(), units, inference.couplings().to_vec())?)
+}
+
+/// One training step on the split a plan describes: [`sgd_step_split`] with the plan's assignment of units to
+/// devices, after which the plan's interfaces carry what the step sent (forward values and backward gradient
+/// terms apart, direction both; `PartitionPlan::set_training`). `partitioned` is the result of
+/// [`crate::plan::partition_graph`] for [`training_graph`] of the same network.
+pub fn sgd_step_on_plan(
+    net: &Network,
+    partitioned: &mut crate::plan::Partitioned,
+    inputs: &[Vec<f64>],
+    targets: &[Vec<f64>],
+    rate: f64,
+) -> SplitResult<SplitStep> {
+    let device = &partitioned.matching.device;
+    let part = &partitioned.matching.part;
+    if device.len() != net.units() || part.len() != net.units() {
+        return Err(SplitError::plan_invalid("REQ-AI-2", "parts", format!("the plan is for {} units and the network has {}", device.len(), net.units())));
+    }
+    let step = sgd_step_split(net, device, inputs, targets, rate)?;
+    // devices to parts: every unit of a device is in one part
+    let mut part_of_device = vec![usize::MAX; step.devices];
+    for (u, &d) in device.iter().enumerate() {
+        part_of_device[d] = part[u];
+    }
+    let traffic: Vec<(usize, usize, u64, u64)> =
+        step.interfaces().iter().map(|i| (part_of_device[i.a], part_of_device[i.b], i.forward_bytes, i.backward_bytes)).collect();
+    partitioned.plan.set_training(&traffic)?;
+    Ok(step)
 }
 
 #[cfg(test)]

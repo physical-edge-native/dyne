@@ -385,6 +385,9 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
+    /// stops with `E_STABILITY_UNVERIFIED`.
+    pub allow_unverified: bool,
 }
 
 impl Default for PlanOptions {
@@ -403,6 +406,7 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            allow_unverified: false,
         }
     }
 }
@@ -837,17 +841,36 @@ fn decisions(
     });
     if m.objective.excess > 0 {
         let (n, d) = m.balance_margin.unwrap_or((1, 10));
+        // which rule stands in the way: memory, units that must share a device, fixed units or sensors; with none
+        // of them, the units themselves are too coarse for the shares
+        let bound = demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some() || u.group.is_some());
+        let memory = m.capacity_dependent == Some(true);
+        let (source, why) = if memory || bound {
+            let mut source = Vec::new();
+            if bound {
+                source.push("equation".to_string());
+            }
+            if memory || !bound {
+                source.push("capacity".to_string());
+            }
+            (source, "No split that keeps the mandatory rules (memory, units that must share a device, fixed units, sensors) leaves")
+        } else {
+            (
+                vec!["equation".to_string(), "device".to_string()],
+                "The units are too coarse for the devices' shares: no way of dividing them leaves",
+            )
+        };
         out.push(Decision {
             interface: None,
             rule: "W_IMBALANCE".to_string(),
-            source: vec!["capacity".to_string()],
+            source,
             evidence: vec![
                 ("balance_margin".to_string(), format!("{n}/{d}")),
                 ("largest_relative_deviation_per_1e9".to_string(), m.objective.excess.to_string()),
             ],
             alternatives: Vec::new(),
             text: format!(
-                "No split that keeps the mandatory rules (memory, units that must share a device, fixed units, sensors) leaves every device within {n}/{d} of its share of the compute by speed; the split with the smallest largest deviation ({} parts per 10^9) was taken.",
+                "{why} every device within {n}/{d} of its share of the compute by speed; the split with the smallest largest deviation ({} parts per 10^9) was taken.",
                 m.objective.excess
             ),
         });
@@ -1432,7 +1455,7 @@ pub fn partition_instance(
     let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
     // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
-    let evidence = crate::template::check_stability(template, instance, true)?.evidence;
+    let evidence = crate::template::check_stability(template, instance, options.allow_unverified)?.evidence;
     let mut stability = Stability::default();
     if !evidence.is_empty() {
         let all = evidence.iter().all(|e| e.holds);

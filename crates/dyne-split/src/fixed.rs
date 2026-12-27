@@ -1,387 +1,461 @@
-//! Fixed-point arithmetic for a device whose map names a fixed-point format, with a worked-out bound of the
-//! conversion's error (issue #561; requirement REQ-MAP-3 of the maintainer's instructions).
+//! Fixed-point arithmetic for devices that ask for it, and a bound on how far it is from 64-bit floating point
+//! (issue #561).
 //!
-//! A device computes in 64-bit floating point unless its `numeric` is a fixed-point format `q<I>.<F>`
-//! ([`crate::device_map::Numeric::Fixed`]): a signed number with `I` bits before and `F` bits after the binary
-//! point, kept as a whole number of quanta `q = 2^-F`. [`Format`] converts and multiplies with rounding to the
-//! nearest quantum (a tie goes away from zero); a value outside the format is an error, never clipped.
+//! A device whose numeric format is `q<m>.<n>` ([`crate::device_map::Numeric::Fixed`]) computes with integers:
+//! the integer `k` stands for `k / 2^n`, and magnitudes stay below `2^m`. Integers behave the same on every
+//! device, so two devices of the same format agree bit for bit. Against a run in 64-bit floating point the
+//! results differ, and this module says by how much at most.
 //!
-//! # What is converted
+//! **The arithmetic** ([`Q`]):
+//! - converting a number rounds to the nearest representable value (a tie away from zero): the error is at most
+//!   half a unit, `2^-(n+1)` ([`Q::half_unit`]);
+//! - a sum is exact;
+//! - a product is the exact integer product rounded to the nearest unit (a tie upwards): the error is at most
+//!   half a unit;
+//! - a result of magnitude `2^m` or more, or a number that is not finite, stops with `E_BAD_INPUT` naming the
+//!   format: nothing wraps round silently.
 //!
-//! The explicit diffusion step (the built-in `heat`): `u' = u + r × Σ (neighbour − u)` over a unit's faces, with
-//! `r = alpha dt / dx²`. [`MixedDiffusion`] is that step as a [`VertexModel`] in which every unit computes in the
-//! number format of its device: a unit on a fixed-point device keeps `u` as quanta, converts what it receives to
-//! quanta, and computes `u + round(r̂ × Σ)` in whole numbers, with `r̂` the nearest quantum to `r`; a unit on a
-//! floating-point device computes the same formula in `f64`. Values travel as `f64` (a fixed-point value is exactly
-//! an `f64` here: formats wider than 52 bits are refused).
+//! **The bounds.** Both are upper bounds on `|fixed − exact|` for every value, where "exact" is the same
+//! computation in real numbers; the 64-bit run is within its own rounding of that, many orders below a unit of any
+//! format usable here.
 //!
-//! The wave equation and the other steps are not converted: their errors are not damped from step to step, so
-//! the bound below does not hold for them, and running them without a bound is refused
-//! ([`MixedDiffusion::new`] stops with `E_MODE_UNSUPPORTED`).
+//! - *A linear update* `u' = Σ_k c_k · u_k` (one step of an explicit solver), [`linear_step_bound`]. With the
+//!   coefficients as converted `c'_k`, a bound `U` on the magnitude of the exact values and `E` the error of the
+//!   values going in: `E' ≤ L · E + ε`, where `L = Σ_k |c'_k|` and
+//!   `ε = Σ_k (|c_k − c'_k| · U + 2^-(n+1))`. [`LinearBound::after`] applies it for a number of steps, starting
+//!   from the conversion of the initial values. With `L ≤ 1` (a stable diffusion step) the bound grows by `ε` a
+//!   step.
+//! - *A dense network*, [`dense_bound`]: layer by layer, for row `i`,
+//!   `e_i ≤ Σ_j (|w'_ij| · e_j + |w_ij − w'_ij| · A_j + 2^-(n+1)) + |b_i − b'_i|`, where `A_j` bounds the
+//!   magnitude of the exact value of unit `j` (`A_i = Σ_j |w_ij| · A_j + |b_i|` for the sum). `Relu` and no
+//!   activation leave `e` as it is; `LeakyRelu` adds the conversion of its slope and one product's rounding; an
+//!   output clip adds the conversion of its limits. `Tanh`, `Sigmoid` and `Elu` have no fixed-point form here: a
+//!   network that uses them stops with `E_UNSUPPORTED_OP` naming the activation.
 //!
-//! # The bound
+//! The bounds are computed in 64-bit floating point in a fixed order and then enlarged by one part in 2^40, so
+//! that the rounding of the bound's own computation cannot make it too small; the same inputs give the same
+//! bound on every platform. [`infer_fixed`] and [`linear_step`] are the fixed-point computations themselves, used
+//! by the tests to check the bounds against 64-bit runs.
 //!
-//! Compare the mixed run with the same step computed in `f64` on every unit, from the same initial values. Let
-//! `e` be the largest difference between the two over all units after some step, `f` the largest number of faces
-//! of a unit (2 per dimension), `U` the largest magnitude of an initial value (the exact step never exceeds it: for
-//! `r × f ≤ 1`, the stability condition, a new value is a weighted mean of old ones and of the boundary value 0),
-//! and `Û = U + e` a bound on the mixed run's magnitudes. For a unit on a fixed-point device, one step changes the
-//! difference to
-//!
-//! ```text
-//! (1 − r f)(û − u) + r Σ (n̂b − nb)        at most e in magnitude, because r f ≤ 1
-//!   + r Σ (round(n̂b) − n̂b)                at most r f q/2 ≤ q/2: converting what was received
-//!   + (r̂ − r) Σ̂                           at most q/2 × 2 f Û: the coefficient's own rounding
-//!   + round(r̂ Σ̂) − r̂ Σ̂                    at most q/2: rounding the product
-//! ```
-//!
-//! and for a unit on a floating-point device only the first line applies. So `e` grows by at most
-//! `q/2 × (2 + 2 f Û)` per step, starting from `q/2` (converting the initial value). With `B` the bound after `N`
-//! steps and `Û = U + B`:
-//!
-//! ```text
-//! B = q/2 + N q (1 + f (U + B))      ⇒      B = (q/2 + N q (1 + f U)) / (1 − N q f)
-//! ```
-//!
-//! which needs `N q f < 1` (otherwise the format is too coarse for that many steps and no bound is given). Both
-//! runs also round in `f64`; each step adds at most `(f + 2) × 2^-52 × (U + B)` to the difference, and
-//! [`error_bound`] adds that for `N` steps. The bound is on the largest absolute difference of any unit.
-//! `crates/dyne-split/tests/fixed_point.rs` measures the real difference on several problems and checks that it is
-//! within the bound.
+//! Needs the `std` feature (on by default).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use alloc::format;
-use alloc::vec::Vec;
+use std::format;
+use std::string::{String, ToString};
+use std::vec::Vec;
 
+use mlp_core::{ACT_ELU, ACT_LEAKY_RELU, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LEAKY_RELU_ALPHA};
+
+use crate::dense::Network;
 use crate::device_map::Numeric;
-use crate::error::SplitError;
-use crate::exec::VertexModel;
-use crate::problem_file::ProblemFile;
-use crate::template::Boundary;
+use crate::error::{SplitError, SplitResult, UnsupportedOp};
 
 /// A signed fixed-point format `q<int_bits>.<frac_bits>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Format {
+pub struct Q {
     pub int_bits: u8,
     pub frac_bits: u8,
 }
 
-impl Format {
-    /// The format of a device's `numeric`, if it is a fixed-point one. `E_MODE_UNSUPPORTED` for a format wider than
-    /// 52 bits besides the sign: its values would not all be `f64` numbers, which this module relies on.
-    pub fn of(numeric: Numeric) -> Result<Option<Format>, SplitError> {
+/// One part in 2^40 more: covers the rounding of a bound's own computation.
+fn enlarged(x: f64) -> f64 {
+    x * (1.0 + 1.0 / (1u64 << 40) as f64)
+}
+
+impl Q {
+    /// The format, if it has at least one fractional bit and at most 62 bits besides the sign.
+    pub fn new(int_bits: u8, frac_bits: u8) -> SplitResult<Q> {
+        if frac_bits == 0 || int_bits as u32 + frac_bits as u32 > 62 {
+            return Err(SplitError::bad_input("numeric", format!("q{int_bits}.{frac_bits}: a fixed-point format needs 1 to 62 bits besides the sign, at least one of them after the point")));
+        }
+        Ok(Q { int_bits, frac_bits })
+    }
+
+    /// The format of a device's `numeric`, if that is a fixed-point one (`None` for floating point).
+    pub fn of(numeric: &Numeric) -> SplitResult<Option<Q>> {
         match numeric {
-            Numeric::Fixed { int_bits, frac_bits } => {
-                if int_bits as u32 + frac_bits as u32 > 52 {
-                    return Err(SplitError::mode_unsupported(
-                        "exact",
-                        format!("the fixed-point format q{int_bits}.{frac_bits} is wider than 52 bits; this arithmetic handles formats whose values are all 64-bit floating-point numbers"),
-                    ));
-                }
-                Ok(Some(Format { int_bits, frac_bits }))
-            }
+            Numeric::Fixed { int_bits, frac_bits } => Q::new(*int_bits, *frac_bits).map(Some),
             _ => Ok(None),
         }
     }
 
-    /// The quantum `2^-frac_bits`.
-    pub fn quantum(&self) -> f64 {
+    /// The format's name, `q<int_bits>.<frac_bits>`.
+    pub fn name(&self) -> String {
+        format!("q{}.{}", self.int_bits, self.frac_bits)
+    }
+
+    /// The value of the integer 1: `2^-frac_bits`.
+    pub fn unit(&self) -> f64 {
         1.0 / (1u64 << self.frac_bits) as f64
     }
 
-    /// The largest number of quanta the format holds (the smallest is its negative).
-    pub fn max_raw(&self) -> i64 {
-        (1i64 << (self.int_bits as u32 + self.frac_bits as u32)) - 1
+    /// Half a unit, `2^-(frac_bits + 1)`: the largest error of a conversion or of a product.
+    pub fn half_unit(&self) -> f64 {
+        self.unit() / 2.0
     }
 
-    /// The nearest representable value to `x`, in quanta; a tie goes away from zero. `None` if `x` is not finite
-    /// or outside the format.
-    pub fn raw(&self, x: f64) -> Option<i64> {
+    fn limit(&self) -> i128 {
+        1i128 << (self.int_bits as u32 + self.frac_bits as u32)
+    }
+
+    fn in_range(&self, k: i128, what: &str) -> SplitResult<i64> {
+        if k.abs() >= self.limit() {
+            return Err(SplitError::bad_input(format!("numeric {}", self.name()), format!("{what} is outside the format's range of ±2^{}", self.int_bits)));
+        }
+        Ok(k as i64)
+    }
+
+    /// The nearest representable value to `x` (a tie away from zero).
+    pub fn to_fixed(&self, x: f64) -> SplitResult<i64> {
         if !x.is_finite() {
-            return None;
+            return Err(SplitError::bad_input(format!("numeric {}", self.name()), "a value is not a finite number"));
         }
-        // x × 2^F is exact in f64 (a power of two) unless it overflows, which the range check catches
-        let scaled = x * (1u64 << self.frac_bits) as f64;
-        if scaled.abs() > self.max_raw() as f64 + 0.5 {
-            return None;
+        // scaling by a power of two is exact, and so is rounding to a whole number
+        let scaled = (x * (1u64 << self.frac_bits) as f64).round();
+        if scaled.abs() >= self.limit() as f64 {
+            return Err(SplitError::bad_input(format!("numeric {}", self.name()), format!("the value {x} is outside the format's range of ±2^{}", self.int_bits)));
         }
-        let r = round_half_away(scaled);
-        (r.abs() <= self.max_raw()).then_some(r)
+        Ok(scaled as i64)
     }
 
-    /// The value of `raw` quanta, exactly.
-    pub fn value(&self, raw: i64) -> f64 {
-        raw as f64 * self.quantum()
+    /// The number the integer `k` stands for (exact for magnitudes below 2^53 units).
+    pub fn to_f64(&self, k: i64) -> f64 {
+        k as f64 / (1u64 << self.frac_bits) as f64
     }
 
-    /// `a × b` for two numbers in quanta, rounded to the nearest quantum (a tie away from zero). `None` if the
-    /// result is outside the format.
-    pub fn mul(&self, a: i64, b: i64) -> Option<i64> {
-        let p = a as i128 * b as i128;
-        let half = 1i128 << (self.frac_bits.max(1) - 1);
-        let r = if self.frac_bits == 0 {
-            p
-        } else if p >= 0 {
-            (p + half) >> self.frac_bits
-        } else {
-            -((-p + half) >> self.frac_bits)
-        };
-        i64::try_from(r).ok().filter(|r| r.abs() <= self.max_raw())
+    /// `a + b`, exact.
+    pub fn add(&self, a: i64, b: i64) -> SplitResult<i64> {
+        self.in_range(a as i128 + b as i128, "a sum")
+    }
+
+    /// `a * b` rounded to the nearest unit (a tie upwards).
+    pub fn mul(&self, a: i64, b: i64) -> SplitResult<i64> {
+        let n = self.frac_bits as u32;
+        let product = a as i128 * b as i128;
+        // adding half a unit and shifting right rounds to the nearest (the shift rounds downwards)
+        self.in_range((product + (1i128 << (n - 1))) >> n, "a product")
     }
 }
 
-/// `x` rounded to the nearest whole number, a tie away from zero (`x` is finite and well inside `i64`).
-fn round_half_away(x: f64) -> i64 {
-    let t = x as i64; // towards zero
-    let frac = x - t as f64;
-    if frac >= 0.5 {
-        t + 1
-    } else if frac <= -0.5 {
-        t - 1
-    } else {
-        t
-    }
+/// The bound of a linear update's error: see the module documentation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearBound {
+    /// `E_0`: the error of the initial values (one conversion).
+    pub start: f64,
+    /// `L`: the sum of the converted coefficients' magnitudes.
+    pub gain: f64,
+    /// `ε`: what one step adds.
+    pub per_step: f64,
 }
 
-/// The bound of the module's description on the largest absolute difference between the mixed run and the `f64`
-/// run after `steps` steps: `quantum` the coarsest quantum among the fixed-point devices, `faces` the largest
-/// number of faces of a unit, `largest` the largest magnitude of an initial value. `None` when
-/// `steps × quantum × faces ≥ 1`: no bound of this kind exists then.
-pub fn error_bound(quantum: f64, faces: u32, largest: f64, steps: u64) -> Option<f64> {
-    let (n, f) = (steps as f64, faces as f64);
-    let growth = n * quantum * f;
-    if !(growth < 1.0) || !largest.is_finite() {
-        return None;
-    }
-    let b = (quantum / 2.0 + n * quantum * (1.0 + f * largest)) / (1.0 - growth);
-    // the two runs' own rounding in f64
-    let floating = n * (f + 2.0) * f64::EPSILON * (largest + b);
-    Some(b + floating)
-}
-
-/// The explicit diffusion step with every unit in its device's number format. See the module's description.
-#[derive(Clone, Debug)]
-pub struct MixedDiffusion {
-    dims: [usize; 3],
-    ndim: usize,
-    grid: Vec<u32>,
-    boundary: Boundary,
-    initial: crate::problem_file::Initial,
-    /// `r = alpha dt / dx²` as the nearest `f64`.
-    r: f64,
-    /// Per unit: its device's fixed-point format, or `None` for `f64`.
-    format: Vec<Option<Format>>,
-}
-
-impl MixedDiffusion {
-    /// The step of the problem `file` with `format[unit]` the fixed-point format of the unit's device (`None`:
-    /// 64-bit floating point).
-    ///
-    /// `E_MODE_UNSUPPORTED` for an equation other than `heat`, a coefficient per place or solid cells (they have no
-    /// fixed-point arithmetic here), and for a coefficient or an initial value outside a device's format;
-    /// `E_BAD_INPUT` for a wrong number of formats.
-    pub fn new(file: &ProblemFile, format: Vec<Option<Format>>) -> Result<MixedDiffusion, SplitError> {
-        let no = |why: &str| SplitError::mode_unsupported("exact", format!("a device with a fixed-point number format cannot run this problem ({why})"));
-        if file.kind != "heat" {
-            return Err(no(&format!("only the explicit heat step is converted to fixed point, with a bound of the error; \"{}\" has no such bound", file.kind)));
+impl LinearBound {
+    /// The bound after `steps` steps: `E_s = L · E_(s-1) + ε` from `E_0`.
+    pub fn after(&self, steps: u64) -> f64 {
+        if self.gain <= 1.0 {
+            // no growth through the gain: E_0 + steps * ε bounds the recurrence
+            return enlarged(self.start + steps as f64 * self.per_step);
         }
-        let inst = &file.instance;
-        if inst.solid.is_some() {
-            return Err(no("solid cells"));
-        }
-        let c = inst.coefficients.get("alpha").ok_or_else(|| SplitError::bad_input("coefficients.alpha", "this coefficient is required"))?;
-        if c.values.is_some() {
-            return Err(no("a coefficient given per place"));
-        }
-        let r = c
-            .reference
-            .checked_mul(inst.dt)
-            .and_then(|x| x.checked_div(inst.spacing))
-            .and_then(|x| x.checked_div(inst.spacing))
-            .ok_or_else(|| SplitError::bad_input("problem", "the step's coefficient does not fit an exact 128-bit fraction"))?
-            .to_f64();
-        let g = |a: usize| inst.grid.get(a).copied().unwrap_or(1) as usize;
-        let dims = [g(0), g(1), g(2)];
-        if format.len() != dims[0] * dims[1] * dims[2] {
-            return Err(SplitError::bad_input("formats", format!("{} formats for {} units", format.len(), dims[0] * dims[1] * dims[2])));
-        }
-        let m = MixedDiffusion { dims, ndim: inst.grid.len(), grid: inst.grid.clone(), boundary: inst.boundary, initial: file.initial, r, format };
-        for (v, f) in m.format.iter().enumerate() {
-            if let Some(f) = f {
-                if f.raw(r).is_none() || f.raw(m.start(v)).is_none() {
-                    return Err(no(&format!("the coefficient {r} or an initial value does not fit q{}.{}", f.int_bits, f.frac_bits)));
-                }
+        let mut e = self.start;
+        for _ in 0..steps {
+            e = enlarged(self.gain * e + self.per_step);
+            if !e.is_finite() {
+                return f64::INFINITY;
             }
         }
-        Ok(m)
+        e
     }
+}
 
-    fn coords(&self, v: usize) -> [usize; 3] {
-        [v % self.dims[0], v / self.dims[0] % self.dims[1], v / (self.dims[0] * self.dims[1])]
+/// The bound for the update `u' = Σ_k coefficients[k] · u_k` in format `q`, when the exact values never exceed
+/// `magnitude` in size.
+pub fn linear_step_bound(q: Q, coefficients: &[f64], magnitude: f64) -> SplitResult<LinearBound> {
+    if !(magnitude.is_finite() && magnitude >= 0.0) {
+        return Err(SplitError::bad_input("magnitude", "the bound on the values' size must be a finite number that is not negative"));
     }
-
-    /// The initial value of unit `v` as the problem gives it.
-    fn start(&self, v: usize) -> f64 {
-        self.initial.value(&self.grid, self.coords(v))
+    let (mut gain, mut per_step) = (0.0f64, 0.0f64);
+    for &c in coefficients {
+        let converted = q.to_f64(q.to_fixed(c)?);
+        gain += converted.abs();
+        per_step += (c - converted).abs() * magnitude + q.half_unit();
     }
+    Ok(LinearBound { start: q.half_unit(), gain, per_step: enlarged(per_step) })
+}
 
-    /// The largest number of faces of a unit: two per dimension.
-    pub fn faces(&self) -> u32 {
-        2 * self.ndim as u32
+/// One linear update in fixed point: `Σ_k coefficients[k] * values[k]`, each product rounded, the sum exact.
+pub fn linear_step(q: Q, coefficients: &[i64], values: &[i64]) -> SplitResult<i64> {
+    let mut acc = 0i64;
+    for (&c, &v) in coefficients.iter().zip(values) {
+        acc = q.add(acc, q.mul(c, v)?)?;
     }
+    Ok(acc)
+}
 
-    /// The largest magnitude of an initial value.
-    pub fn largest_initial(&self) -> f64 {
-        (0..self.format.len()).map(|v| self.start(v).abs()).fold(0.0, f64::max)
+fn activation_name(act: u32) -> &'static str {
+    match act {
+        ACT_TANH => "Tanh",
+        ACT_SIGMOID => "Sigmoid",
+        ACT_ELU => "Elu",
+        _ => "an unknown activation",
     }
+}
 
-    /// The coarsest quantum among the units' formats; `None` if every unit computes in floating point.
-    pub fn coarsest_quantum(&self) -> Option<f64> {
-        self.format.iter().flatten().map(Format::quantum).fold(None, |m: Option<f64>, q| Some(m.map_or(q, |m| m.max(q))))
-    }
-
-    /// [`error_bound`] for this problem after `steps` steps; `Some(0.0)` if no unit is in fixed point.
-    pub fn error_bound(&self, steps: u64) -> Option<f64> {
-        match self.coarsest_quantum() {
-            None => Some(0.0),
-            Some(q) => error_bound(q, self.faces(), self.largest_initial(), steps),
+/// Stops if the network uses an activation that has no fixed-point form here.
+fn require_fixed_activations(net: &Network) -> SplitResult<()> {
+    let mut bad: Vec<UnsupportedOp> = Vec::new();
+    for (l, ly) in net.layers.iter().enumerate() {
+        if ![ACT_NONE, ACT_RELU, ACT_LEAKY_RELU].contains(&ly.act) {
+            let name = activation_name(ly.act);
+            match bad.iter_mut().find(|b| b.op == name) {
+                Some(b) => b.count += 1,
+                None => bad.push(UnsupportedOp { op: name.to_string(), count: 1, first_node: format!("the activation of layer {}", l + 1), first_node_index: l as u64 }),
+            }
         }
     }
-
-    /// The same problem with every unit in floating point: the run the bound compares with.
-    pub fn floating(&self) -> MixedDiffusion {
-        MixedDiffusion { format: alloc::vec![None; self.format.len()], ..self.clone() }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(SplitError::unsupported_op(bad))
     }
+}
 
-    /// The neighbours of `v` in a fixed order (axis by axis, the lower one first): `Some(unit)`, or `None` for a
-    /// face that is not there (insulated) with `outside` saying whether a fixed boundary value 0 stands there.
-    fn neighbours(&self, v: usize) -> Vec<Neighbour> {
-        let c = self.coords(v);
-        let stride = [1, self.dims[0], self.dims[0] * self.dims[1]];
-        let mut out = Vec::with_capacity(2 * self.ndim);
-        for a in 0..self.ndim {
-            let n = self.dims[a];
-            for up in [false, true] {
-                let at_edge = if up { c[a] + 1 == n } else { c[a] == 0 };
-                out.push(if !at_edge {
-                    Neighbour::Unit(if up { v + stride[a] } else { v - stride[a] })
-                } else {
-                    match self.boundary {
-                        Boundary::Insulated => Neighbour::None,
-                        Boundary::Fixed => Neighbour::Zero,
-                        Boundary::Periodic if n == 1 => Neighbour::None,
-                        Boundary::Periodic => Neighbour::Unit(if up { v - (n - 1) * stride[a] } else { v + (n - 1) * stride[a] }),
-                    }
+/// Runs the network in format `q`: inputs, weights, biases, the slope of `LeakyRelu` and the clip's limits are
+/// converted once; a row is the exact sum of its rounded products and its bias, in the order of [`crate::dense::infer`].
+/// The outputs are given as the numbers the integers stand for.
+pub fn infer_fixed(net: &Network, q: Q, inputs: &[Vec<f64>]) -> SplitResult<Vec<Vec<f64>>> {
+    net.check()?;
+    require_fixed_activations(net)?;
+    let mut weights: Vec<(Vec<i64>, Vec<i64>)> = Vec::with_capacity(net.layers.len());
+    for ly in &net.layers {
+        let w = ly.w.iter().map(|&v| q.to_fixed(v)).collect::<SplitResult<Vec<i64>>>()?;
+        let b = ly.bias.iter().map(|&v| q.to_fixed(v)).collect::<SplitResult<Vec<i64>>>()?;
+        weights.push((w, b));
+    }
+    let slope = q.to_fixed(LEAKY_RELU_ALPHA)?;
+    let clip = match net.clip {
+        Some((lo, hi)) => Some((q.to_fixed(lo)?, q.to_fixed(hi)?)),
+        None => None,
+    };
+    let n_in = net.layers[0].n_in;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (s, x) in inputs.iter().enumerate() {
+        if x.len() != n_in {
+            return Err(SplitError::bad_input(format!("inputs[{s}]"), format!("{} values for a network of {n_in} inputs", x.len())));
+        }
+        let mut a = x.iter().map(|&v| q.to_fixed(v)).collect::<SplitResult<Vec<i64>>>()?;
+        for (ly, (w, b)) in net.layers.iter().zip(&weights) {
+            let mut next = Vec::with_capacity(ly.n_out);
+            for i in 0..ly.n_out {
+                let mut acc = 0i64;
+                for j in 0..ly.n_in {
+                    acc = q.add(acc, q.mul(w[i * ly.n_in + j], a[j])?)?;
+                }
+                acc = q.add(acc, b[i])?;
+                next.push(match ly.act {
+                    ACT_RELU => acc.max(0),
+                    ACT_LEAKY_RELU if acc <= 0 => q.mul(slope, acc)?,
+                    _ => acc,
                 });
             }
+            a = next;
         }
-        out
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Neighbour {
-    Unit(usize),
-    /// No face: nothing flows.
-    None,
-    /// The fixed boundary value 0.
-    Zero,
-}
-
-impl VertexModel for MixedDiffusion {
-    /// The value; for a unit in fixed point it is always a whole number of quanta.
-    type State = f64;
-
-    fn init(&self, v: usize) -> f64 {
-        match self.format[v] {
-            Some(f) => f.value(f.raw(self.start(v)).expect("checked when the model was made")),
-            None => self.start(v),
-        }
-    }
-
-    fn value(&self, _v: usize, s: &f64) -> f64 {
-        *s
-    }
-
-    fn update(&self, v: usize, _step: u64, u: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
-        let u = *u;
-        match self.format[v] {
-            None => {
-                let mut sum = 0.0;
-                for nb in self.neighbours(v) {
-                    match nb {
-                        Neighbour::Unit(w) => sum += input(w) - u,
-                        Neighbour::Zero => sum += 0.0 - u,
-                        Neighbour::None => {}
-                    }
-                }
-                u + self.r * sum
-            }
-            Some(f) => {
-                // whole numbers of quanta throughout; what was received is converted first. A value outside the
-                // format cannot arise within the bound's assumptions; if it does, the step fails loudly.
-                let own = f.raw(u).expect("a fixed-point unit holds a value of its format");
-                let mut sum: i64 = 0;
-                for nb in self.neighbours(v) {
-                    match nb {
-                        Neighbour::Unit(w) => sum += f.raw(input(w)).expect("a received value outside the fixed-point format") - own,
-                        Neighbour::Zero => sum -= own,
-                        Neighbour::None => {}
-                    }
-                }
-                let r = f.raw(self.r).expect("checked when the model was made");
-                let change = f.mul(r, sum).expect("a product outside the fixed-point format");
-                f.value(own + change)
+        if let Some((lo, hi)) = clip {
+            for y in a.iter_mut() {
+                *y = (*y).clamp(lo.min(hi), hi);
             }
         }
+        out.push(a.iter().map(|&k| q.to_f64(k)).collect());
     }
+    Ok(out)
+}
+
+/// The largest `|fixed − exact|` any output of the network can have in format `q`, for inputs of size at most
+/// `input_magnitude`. See the module documentation for the rule.
+pub fn dense_bound(net: &Network, q: Q, input_magnitude: f64) -> SplitResult<f64> {
+    net.check()?;
+    require_fixed_activations(net)?;
+    if !(input_magnitude.is_finite() && input_magnitude >= 0.0) {
+        return Err(SplitError::bad_input("input_magnitude", "the bound on the inputs' size must be a finite number that is not negative"));
+    }
+    let h = q.half_unit();
+    let converted = |v: f64| -> SplitResult<f64> { Ok(q.to_f64(q.to_fixed(v)?)) };
+    let slope_error = (LEAKY_RELU_ALPHA - converted(LEAKY_RELU_ALPHA)?).abs();
+    // per unit of the current layer: the error bound and the bound of the exact value's size
+    let mut e: Vec<f64> = std::vec![h; net.layers[0].n_in];
+    let mut size: Vec<f64> = std::vec![input_magnitude; net.layers[0].n_in];
+    for ly in &net.layers {
+        let (mut e_next, mut size_next) = (Vec::with_capacity(ly.n_out), Vec::with_capacity(ly.n_out));
+        for i in 0..ly.n_out {
+            let (mut ei, mut ai) = (0.0f64, 0.0f64);
+            for j in 0..ly.n_in {
+                let w = ly.w[i * ly.n_in + j];
+                let wc = converted(w)?;
+                ei += wc.abs() * e[j] + (w - wc).abs() * size[j] + h;
+                ai += w.abs() * size[j];
+            }
+            ei += (ly.bias[i] - converted(ly.bias[i])?).abs();
+            ai += ly.bias[i].abs();
+            if ly.act == ACT_LEAKY_RELU {
+                // the slope's conversion on a value of size at most `ai`, and one more rounded product
+                ei += slope_error * ai + h;
+            }
+            e_next.push(enlarged(ei));
+            size_next.push(enlarged(ai));
+        }
+        e = e_next;
+        size = size_next;
+    }
+    let mut worst = e.iter().fold(0.0f64, |m, &v| m.max(v));
+    if net.clip.is_some() {
+        worst += h;
+    }
+    Ok(enlarged(worst))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dense::{infer, DenseLayer};
+    use crate::error::ErrorCode;
+    use std::vec;
 
-    #[test]
-    fn conversion_and_products_round_to_the_nearest_quantum() {
-        let q = Format { int_bits: 15, frac_bits: 16 };
-        assert_eq!(q.quantum(), 1.0 / 65536.0);
-        assert_eq!(q.raw(1.0), Some(65536));
-        assert_eq!(q.raw(-0.5), Some(-32768));
-        // a tie goes away from zero; below a tie, towards the nearer one
-        assert_eq!(q.raw(1.5 / 65536.0), Some(2));
-        assert_eq!(q.raw(-1.5 / 65536.0), Some(-2));
-        assert_eq!(q.raw(1.49 / 65536.0), Some(1));
-        assert_eq!(q.value(q.raw(0.2).unwrap()), 13107.0 / 65536.0);
-        assert!((q.value(q.raw(0.2).unwrap()) - 0.2).abs() <= q.quantum() / 2.0);
-        // the ends of the format
-        assert_eq!(q.raw(32767.99998), Some(q.max_raw()));
-        assert_eq!(q.raw(32768.0), None);
-        assert_eq!(q.raw(-40000.0), None);
-        assert_eq!(q.raw(f64::NAN), None);
-        // 0.5 × 0.25 = 0.125 exactly; 3 quanta × 0.5 = 1.5 quanta, a tie: 2
-        assert_eq!(q.mul(q.raw(0.5).unwrap(), q.raw(0.25).unwrap()), q.raw(0.125));
-        assert_eq!(q.mul(3, 32768), Some(2));
-        assert_eq!(q.mul(-3, 32768), Some(-2));
-        assert_eq!(q.mul(q.raw(30000.0).unwrap(), q.raw(2.0).unwrap()), None);
-        // formats and what is refused
-        assert_eq!(Format::of(Numeric::F64).unwrap(), None);
-        assert_eq!(Format::of(Numeric::Fixed { int_bits: 7, frac_bits: 24 }).unwrap(), Some(Format { int_bits: 7, frac_bits: 24 }));
-        assert_eq!(Format::of(Numeric::Fixed { int_bits: 31, frac_bits: 32 }).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
+    /// Deterministic numbers in (-1, 1).
+    fn numbers(seed: u64, n: usize) -> Vec<f64> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn network(widths: &[usize], acts: &[u32], seed: u64) -> Network {
+        let layers = (1..widths.len())
+            .map(|l| DenseLayer {
+                n_in: widths[l - 1],
+                n_out: widths[l],
+                act: acts[l - 1],
+                w: numbers(seed + l as u64, widths[l - 1] * widths[l]),
+                bias: numbers(seed + 50 + l as u64, widths[l]),
+            })
+            .collect();
+        Network { layers, weights_f32: false, clip: None }
     }
 
     #[test]
-    fn the_bound_grows_with_the_steps_and_ends_where_the_format_is_too_coarse() {
-        let q = 1.0 / 65536.0;
-        let b10 = error_bound(q, 4, 1.0, 10).unwrap();
-        let b100 = error_bound(q, 4, 1.0, 100).unwrap();
-        assert!(b10 > q / 2.0 && b100 > b10);
-        // by hand for 100 steps: (q/2 + 100 q (1 + 4)) / (1 − 400 q), plus the floating-point term
-        let by_hand = (q / 2.0 + 100.0 * q * 5.0) / (1.0 - 400.0 * q);
-        assert!(b100 >= by_hand && b100 < by_hand * 1.000001);
-        assert_eq!(error_bound(q, 4, 1.0, 0).map(|b| b >= q / 2.0), Some(true));
-        // 2^16 / 4 steps and more: no bound
-        assert!(error_bound(q, 4, 1.0, 16383).is_some());
-        assert_eq!(error_bound(q, 4, 1.0, 16384), None);
+    fn conversion_and_products_round_to_the_nearest_unit() {
+        let q = Q::new(15, 16).unwrap();
+        assert_eq!(Q::of(&Numeric::Fixed { int_bits: 15, frac_bits: 16 }).unwrap(), Some(q));
+        assert_eq!(Q::of(&Numeric::F64).unwrap(), None);
+        assert_eq!((q.name(), q.unit(), q.half_unit()), ("q15.16".to_string(), 1.0 / 65536.0, 1.0 / 131072.0));
+        assert_eq!(q.to_fixed(1.0).unwrap(), 65536);
+        assert_eq!(q.to_fixed(-0.5).unwrap(), -32768);
+        // 0.1 is not representable: the nearest unit, within half a unit
+        let k = q.to_fixed(0.1).unwrap();
+        assert_eq!(k, 6554);
+        assert!((q.to_f64(k) - 0.1).abs() <= q.half_unit());
+        // a product: 1.5 * 2.25 = 3.375 exactly; 0.1 * 0.1 rounds
+        assert_eq!(q.to_f64(q.mul(q.to_fixed(1.5).unwrap(), q.to_fixed(2.25).unwrap()).unwrap()), 3.375);
+        let p = q.mul(k, k).unwrap();
+        let exact = q.to_f64(k) * q.to_f64(k);
+        assert!((q.to_f64(p) - exact).abs() <= q.half_unit());
+        // a negative product rounds to the nearest as well
+        let pn = q.mul(-k, k).unwrap();
+        assert!((q.to_f64(pn) + exact).abs() <= q.half_unit());
+        // nothing wraps round
+        assert_eq!(q.to_fixed(40000.0).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(q.to_fixed(f64::NAN).unwrap_err().code, ErrorCode::BadInput);
+        let big = q.to_fixed(30000.0).unwrap();
+        assert_eq!(q.add(big, big).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(q.mul(big, big).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(Q::new(40, 30).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(Q::new(8, 0).unwrap_err().code, ErrorCode::BadInput);
+    }
+
+    /// `steps` steps of `u'_i = c0 u_(i-1) + c1 u_i + c2 u_(i+1)` on a ring, in 64 bits and in format `q`;
+    /// returns the largest difference.
+    fn ring_difference(q: Q, c: [f64; 3], steps: u64) -> f64 {
+        let n = 32;
+        let start: Vec<f64> = numbers(9, n);
+        let cf: Vec<i64> = c.iter().map(|&v| q.to_fixed(v).unwrap()).collect();
+        let mut u = start.clone();
+        let mut k: Vec<i64> = start.iter().map(|&v| q.to_fixed(v).unwrap()).collect();
+        for _ in 0..steps {
+            let (pu, pk) = (u.clone(), k.clone());
+            for i in 0..n {
+                let (l, r) = ((i + n - 1) % n, (i + 1) % n);
+                u[i] = c[0] * pu[l] + c[1] * pu[i] + c[2] * pu[r];
+                k[i] = linear_step(q, &cf, &[pk[l], pk[i], pk[r]]).unwrap();
+            }
+        }
+        u.iter().zip(&k).map(|(a, &b)| (a - q.to_f64(b)).abs()).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn the_bound_of_a_linear_update_holds_and_is_not_idle() {
+        let q = Q::new(15, 16).unwrap();
+        // coefficients the format holds exactly: only the products round
+        let exact = linear_step_bound(q, &[0.25, 0.5, 0.25], 1.0).unwrap();
+        assert_eq!(exact.gain, 1.0);
+        assert_eq!(exact.per_step, enlarged(3.0 * q.half_unit()));
+        // coefficients it does not hold exactly (converted, they sum to one unit more than 1)
+        let inexact = linear_step_bound(q, &[0.1, 0.8, 0.1], 1.0).unwrap();
+        assert!(inexact.per_step > exact.per_step);
+        for (c, bound) in [([0.25, 0.5, 0.25], exact), ([0.1, 0.8, 0.1], inexact)] {
+            for steps in [1u64, 10, 200] {
+                let d = ring_difference(q, c, steps);
+                let b = bound.after(steps);
+                assert!(d <= b, "{c:?}, {steps} steps: difference {d}, bound {b}");
+                // the difference is real, and the bound is within a few hundred times of it
+                assert!(d > 0.0 && b < 1000.0 * d, "{c:?}, {steps} steps: difference {d}, bound {b}");
+            }
+        }
+        // more fractional bits, a smaller bound
+        assert!(linear_step_bound(Q::new(7, 24).unwrap(), &[0.1, 0.8, 0.1], 1.0).unwrap().after(200) < inexact.after(200) / 100.0);
+        // a gain above 1 grows step by step
+        let growing = linear_step_bound(q, &[1.0, 1.0], 1.0).unwrap();
+        assert!(growing.after(10) > 500.0 * growing.start);
+    }
+
+    #[test]
+    fn the_bound_of_a_dense_network_holds_and_is_not_idle() {
+        for (case, (widths, acts)) in [(vec![4usize, 8, 2], vec![ACT_RELU, ACT_NONE]), (vec![6, 12, 12, 3], vec![ACT_LEAKY_RELU, ACT_RELU, ACT_NONE])].into_iter().enumerate() {
+            let mut net = network(&widths, &acts, 40 + case as u64);
+            if case == 1 {
+                net.clip = Some((-0.75, 0.75));
+            }
+            let inputs: Vec<Vec<f64>> = (0..50).map(|s| numbers(60 + s, widths[0])).collect();
+            let reference = infer(&net, &inputs).unwrap();
+            for q in [Q::new(15, 16).unwrap(), Q::new(7, 24).unwrap()] {
+                let got = infer_fixed(&net, q, &inputs).unwrap();
+                let bound = dense_bound(&net, q, 1.0).unwrap();
+                let mut worst = 0.0f64;
+                for (a, b) in got.iter().zip(&reference) {
+                    for (x, y) in a.iter().zip(b) {
+                        worst = worst.max((x - y).abs());
+                    }
+                }
+                assert!(worst <= bound, "case {case}, {}: difference {worst}, bound {bound}", q.name());
+                assert!(worst > 0.0 && bound < 1e-2 && bound < 1e5 * worst, "case {case}, {}: difference {worst}, bound {bound}", q.name());
+            }
+        }
+    }
+
+    #[test]
+    fn an_activation_without_a_fixed_point_form_stops() {
+        let net = network(&[3, 4, 4, 2], &[ACT_TANH, ACT_SIGMOID, ACT_TANH], 5);
+        let q = Q::new(15, 16).unwrap();
+        for e in [infer_fixed(&net, q, &[numbers(1, 3)]).unwrap_err(), dense_bound(&net, q, 1.0).unwrap_err()] {
+            assert_eq!(e.code, ErrorCode::UnsupportedOp);
+            assert_eq!(
+                e.details.to_json(),
+                "{\"ops\":[{\"count\":1,\"first_node\":\"the activation of layer 2\",\"first_node_index\":1,\"op\":\"Sigmoid\"},\
+                 {\"count\":2,\"first_node\":\"the activation of layer 1\",\"first_node_index\":0,\"op\":\"Tanh\"}]}"
+            );
+        }
+        // an input outside the format's range stops as well
+        let plain = network(&[3, 2], &[ACT_NONE], 6);
+        assert_eq!(infer_fixed(&plain, q, &[std::vec![1e6, 0.0, 0.0]]).unwrap_err().code, ErrorCode::BadInput);
     }
 }

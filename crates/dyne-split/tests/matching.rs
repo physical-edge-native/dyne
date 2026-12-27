@@ -243,3 +243,35 @@ fn step_times_are_compared_exactly_and_slow_units_count_by_their_rate() {
     assert_eq!(sizes(&m), [8, 4]);
     assert_eq!(m.objective.excess, 0);
 }
+
+/// With fewer groups of units than devices, or with `parts = auto`, only some devices are used: the device a unit
+/// is fixed to, and a device with the sensor a unit needs, are among them however slow they are (REQ-SP-6).
+#[test]
+fn a_slow_device_that_units_are_fixed_to_or_whose_sensor_they_need_stays_in_use() {
+    // devices 0 and 1 are twice as fast as device 2
+    let mut s = wired(3);
+    s.devices[2].flops /= 2;
+    s.devices[2].sensors = vec!["thermo".to_string()];
+    for parts in [Parts::All, Parts::Auto] {
+        let settings = Settings { parts, ..Settings::default() };
+        // one unit, fixed to the slow device
+        let mut d = Demand { units: vec![unit(0)], edges: vec![], fields: vec![field("u")] };
+        d.units[0].pin = Some("node2".to_string());
+        let m = match_split(&d, &s, &settings).unwrap();
+        assert_eq!(m.device, vec![2]);
+        assert_eq!(m.unused_devices, vec![0, 1]);
+        // one unit that needs the sensor only the slow device has
+        d.units[0].pin = None;
+        d.units[0].sensor = Some("thermo".to_string());
+        let m = match_split(&d, &s, &settings).unwrap();
+        assert_eq!(m.device, vec![2]);
+        assert_eq!(m.unused_devices, vec![0, 1]);
+        // two units fixed to the slow device and a free one: the free one goes to a fast device
+        let mut d = Demand { units: vec![unit(0), unit(0), unit(0)], edges: vec![], fields: vec![field("u")] };
+        d.units[0].pin = Some("node2".to_string());
+        d.units[1].pin = Some("node2".to_string());
+        let m = match_split(&d, &s, &Settings { parts: Parts::All, ..Settings::default() }).unwrap();
+        assert_eq!(m.device, vec![2, 2, 0]);
+        assert_eq!(m.unused_devices, vec![1]);
+    }
+}

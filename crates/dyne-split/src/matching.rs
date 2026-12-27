@@ -1744,22 +1744,83 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
         Ok((ctx, cands))
     };
     // how many groups of units can be separated: with fewer than devices, the spare devices are not used even
-    // with parts = all (REQ-SP-7); the fastest are kept, lower number first among equals
-    let groups = context(demand, supply, settings, all.clone())?.blocks.len();
+    // with parts = all (REQ-SP-7). Kept are, first, the devices the hard rules name (REQ-SP-6: a device units are
+    // fixed to; for units that need sensors and are fixed nowhere, the fastest device that has them), then the
+    // fastest of the others, lower number first among equals.
+    let whole = context(demand, supply, settings, all.clone())?;
+    let mut by_speed = all.clone();
+    by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
+    let mut needed: Vec<usize> = Vec::new();
+    for b in 0..whole.blocks.len() {
+        if let Some(d) = whole.block_pin[b] {
+            if all.contains(&d) && !needed.contains(&d) {
+                needed.push(d);
+            }
+        }
+    }
+    let pinned_devices = needed.len();
+    let mut free_blocks = 0usize;
+    for b in 0..whole.blocks.len() {
+        if whole.block_pin[b].is_some() {
+            continue;
+        }
+        free_blocks += 1;
+        if !whole.block_sensors[b].is_empty() && !needed.iter().any(|&d| whole.allowed(b, d)) {
+            if let Some(&d) = by_speed.iter().find(|&&d| whole.allowed(b, d)) {
+                needed.push(d);
+            }
+        }
+    }
+    // blocks fixed to one device cannot be separated from each other
+    let groups = free_blocks + pinned_devices;
+    drop(whole);
+    // the devices used when `k` are asked for: the needed ones, then the fastest others (more than `k` only when
+    // the hard rules need more)
+    let pick = |k: usize| -> Vec<usize> {
+        let mut used = needed.clone();
+        for &d in &by_speed {
+            if used.len() >= k {
+                break;
+            }
+            if !used.contains(&d) {
+                used.push(d);
+            }
+        }
+        used.sort_unstable();
+        used
+    };
     let (ctx, cands) = match settings.parts {
         Parts::All if groups < nd => {
-            let mut by_speed = all.clone();
-            by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
-            let mut used = by_speed[..groups].to_vec();
-            used.sort_unstable();
-            run(used)?
+            // fewer devices when the hard rules put several groups on one device
+            let mut found = None;
+            let mut first_err: Option<MatchError> = None;
+            let mut k = groups.max(1);
+            loop {
+                let used = pick(k);
+                let n = used.len();
+                match run(used) {
+                    Ok(r) => {
+                        found = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                if k <= 1 || n > k {
+                    break;
+                }
+                k -= 1;
+            }
+            match found {
+                Some(r) => r,
+                None => return Err(first_err.unwrap()),
+            }
         }
         Parts::All => run(all)?,
         Parts::Auto => {
-            // the k fastest devices for several k (lower number first among equals); the best objective wins, fewer
+            // the devices the hard rules name and the fastest others, for several counts k; the best objective wins, fewer
             // devices on ties
-            let mut by_speed = all.clone();
-            by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
             let mut best: Option<(Ctx, Vec<Candidate>)> = None;
             let mut first_err: Option<MatchError> = None;
             let mut auto = settings.clone();
@@ -1772,9 +1833,13 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
                 k = if k < 8 { k + 1 } else { k + k / 2 };
             }
             counts.push(nd);
+            let mut tried: Vec<Vec<usize>> = Vec::new();
             for k in counts {
-                let mut used = by_speed[..k].to_vec();
-                used.sort_unstable();
+                let used = pick(k);
+                if tried.contains(&used) {
+                    continue;
+                }
+                tried.push(used.clone());
                 let r = context(demand, supply, &auto, used).and_then(|mut c| {
                     // the fastest split: no balance margin
                     c.balance = None;
