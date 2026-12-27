@@ -203,7 +203,8 @@ fn failures_are_structured_and_leave_nothing() {
     // modes that are not implemented
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
-    fails(&["replay", "record.bin"], "E_MODE_UNSUPPORTED");
+    // a record that is not there
+    fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
     for args in [
         vec![],

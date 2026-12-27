@@ -125,7 +125,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N --artifact FILE";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -954,13 +954,46 @@ fn devices_of(devices: Option<&str>, nodes: Option<&str>) -> Result<DeviceMapInp
     }
 }
 
+/// The settings of `dyne partition` from its options with a value and its flags, as the command line gives them.
+pub fn partition_settings(options: &[(&str, &str)], set: &[&str]) -> Result<PartitionSettings, SplitError> {
+    let mut settings = PartitionSettings::default();
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+    if let Some(m) = option("--mode") {
+        settings.mode = m.to_string();
+    }
+    if let Some(m) = option("--ai-mode") {
+        settings.ai_mode = m.to_string();
+    }
+    if let Some(t) = option("--task") {
+        settings.task = t.to_string();
+    }
+    settings.train_guarantee = option("--train-guarantee").map(str::to_string);
+    if let Some(b) = option("--batch") {
+        settings.batch = b.parse::<u64>().map_err(|_| SplitError::bad_input("--batch", format!("a whole number, not {b:?}")))?;
+    }
+    if let Some(o) = option("--optimizer") {
+        settings.optimizer = o.to_string();
+    }
+    settings.allow_unverified = set.contains(&"--allow-unverified");
+    settings.allow_suspended = set.contains(&"--allow-suspended");
+    if let Some(shape) = option("--input-shape") {
+        let dims: Option<Vec<u64>> = shape.split(',').map(|d| d.parse::<u64>().ok().filter(|&d| d > 0)).collect();
+        settings.input_shape = Some(dims.ok_or_else(|| SplitError::bad_input("--input-shape", format!("whole numbers above 0 separated by commas, not {shape:?}")))?);
+    }
+    for (_, pair) in options.iter().filter(|(k, _)| *k == "--set") {
+        let (key, value) = pair.split_once('=').ok_or_else(|| SplitError::bad_input("--set", format!("KEY=VALUE, not {pair:?}")))?;
+        settings.set(key, value)?;
+    }
+    Ok(settings)
+}
+
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.
 pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats"];
-    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact"];
+    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback"];
     let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
     while i < rest.len() {
@@ -1004,40 +1037,21 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
         }
         "partition" => {
-            allowed(&["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--allow-unverified", "--allow-suspended"])?;
+            allowed(&["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--allow-no-fallback"])?;
             // the device map first: without one nothing is read or split
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             let (path, out) = (one("input")?, output()?);
-            let mut settings = PartitionSettings::default();
-            if let Some(m) = option("--mode") {
-                settings.mode = m.to_string();
-            }
-            if let Some(m) = option("--ai-mode") {
-                settings.ai_mode = m.to_string();
-            }
-            if let Some(t) = option("--task") {
-                settings.task = t.to_string();
-            }
-            settings.train_guarantee = option("--train-guarantee").map(str::to_string);
-            if let Some(b) = number("--batch")? {
-                settings.batch = b;
-            }
-            if let Some(o) = option("--optimizer") {
-                settings.optimizer = o.to_string();
-            }
-            settings.allow_unverified = set.contains(&"--allow-unverified");
-            settings.allow_suspended = set.contains(&"--allow-suspended");
-            if let Some(shape) = option("--input-shape") {
-                let dims: Option<Vec<u64>> = shape.split(',').map(|d| d.parse::<u64>().ok().filter(|&d| d > 0)).collect();
-                settings.input_shape = Some(dims.ok_or_else(|| SplitError::bad_input("--input-shape", format!("whole numbers above 0 separated by commas, not {shape:?}")))?);
-            }
-            for (_, pair) in options.iter().filter(|(k, _)| *k == "--set") {
-                let (key, value) = pair.split_once('=').ok_or_else(|| SplitError::bad_input("--set", format!("KEY=VALUE, not {pair:?}")))?;
-                settings.set(key, value)?;
-            }
+            let settings = partition_settings(&options, &set)?;
             let input = Input::read(&path)?;
-            let part = partition(&input, &devices, &settings)?;
-            write_output_of(&out, &input, &devices, &part, &[], &graph_for(&input, &settings)?)?;
+            // with a self-healing option the split also prepares for the loss of every device (heal_cmd)
+            let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
+                Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
+                None => {
+                    let part = partition(&input, &devices, &settings)?;
+                    write_output_of(&out, &input, &devices, &part, &[], &graph_for(&input, &settings)?)?;
+                    part
+                }
+            };
             // warnings are in the plan's decisions and, as chapter 16 of the instructions says, on standard error
             report_warnings(&part.plan);
             let mut text = format!("{}: {} parts, {} interfaces, global component: {}\n", out.display(), part.plan.parts.len(), part.plan.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
@@ -1070,6 +1084,22 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             Ok(report.text)
         }
+        "run" if option("--runtime").is_some() || option("--record").is_some() => {
+            // a run under self-healing, with events, statistics and a record (heal_cmd)
+            allowed(&["--steps", "--verify-single", "--runtime", "--stats", "--record"])?;
+            let args = crate::heal_cmd::RunArgs {
+                steps: number("--steps")?,
+                runtime: option("--runtime").map(PathBuf::from),
+                stats: option("--stats").map(PathBuf::from),
+                record: option("--record").map(PathBuf::from),
+                verify_single: set.contains(&"--verify-single"),
+            };
+            let text = crate::heal_cmd::run(&one("output directory")?, &args)?;
+            if text.contains("bit for bit: NO") {
+                return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
+            }
+            Ok(text)
+        }
         "run" => {
             allowed(&["--steps", "--verify-single", "--input-seed", "--stats"])?;
             let settings = RunSettings { steps: number("--steps")?, verify_single: set.contains(&"--verify-single"), input_seed: number("--input-seed")?.unwrap_or(1) };
@@ -1084,14 +1114,26 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(report.text)
         }
         "verify" => {
-            allowed(&[])?;
-            verify(&one("output directory")?)
+            allowed(&["--plan"])?;
+            match option("--plan") {
+                Some(plan) => crate::heal_cmd::verify_plan(&one("output directory")?, plan),
+                None => verify(&one("output directory")?),
+            }
         }
         "onnx-coverage" => {
             allowed(&[])?;
             onnx_coverage(&one("model")?)
         }
-        "replay" => Err(SplitError::mode_unsupported("replay", "recording and replaying a run are not implemented yet")),
+        "replay" => {
+            allowed(&["--compare", "--stats"])?;
+            crate::heal_cmd::replay(&one("record")?, option("--compare").map(Path::new), option("--stats").map(Path::new))
+        }
+        "replace" => {
+            allowed(&["--part", "--artifact"])?;
+            let part = number("--part")?.ok_or_else(|| SplitError::bad_input("--part", "the part's number is required"))? as usize;
+            let artifact = option("--artifact").ok_or_else(|| SplitError::bad_input("--artifact", "the new description's file is required"))?;
+            crate::heal_cmd::replace(&one("output directory")?, part, Path::new(artifact))
+        }
         "--help" | "-h" | "help" => Ok(format!("{USAGE}\n")),
         other => Err(SplitError::bad_input("command line", format!("unknown command {other:?} (usage: {USAGE})"))),
     }

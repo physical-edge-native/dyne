@@ -105,6 +105,17 @@ impl<C: Clock> ResourceKeeper<C> {
         Ok(self)
     }
 
+    /// Like [`ResourceKeeper::poll_from`], on a keeper that is in use.
+    pub fn set_source(&mut self, source: DeviceMapSource) {
+        self.source = Some(source);
+    }
+
+    /// Like [`ResourceKeeper::write_to`], on a keeper that is in use.
+    pub fn set_output(&mut self, path: impl AsRef<Path>) -> Result<(), SplitError> {
+        self.out = Some(path.as_ref().to_path_buf());
+        self.write()
+    }
+
     /// The resource as observed now.
     pub fn resource(&self) -> &Resource {
         &self.resource
