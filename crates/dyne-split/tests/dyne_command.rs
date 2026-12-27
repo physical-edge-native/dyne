@@ -425,9 +425,7 @@ fn the_settings_and_flags_of_partition() {
     // read and checked, and not implemented: said so, never ignored
     for (extra, named) in [
         (&["--set", "deadline_s=0.01"][..], "deadline_s"),
-        (&["--set", "power_budget_w=1.5"], "power_budget_w"),
-        (&["--set", "energy_weight=0.5"], "energy_weight"),
-        // (the setting `sharing` is used by the matcher now: the device graph is built with it)
+        // (the settings `sharing`, `power_budget_w` and `energy_weight` are used by the matcher now)
         // training is split for a network; a physics problem has no training step
         (&["--task", "train"], "train"),
         (&["--task", "train", "--train-guarantee", "deterministic"], "train"),

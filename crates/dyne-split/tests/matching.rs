@@ -452,3 +452,36 @@ fn of_devices_no_network_joins_the_fastest_group_is_used() {
     let small = Supply::from_networks(vec![dev(0, 20_000_000, 200), dev(1, 20_000_000, 200)], vec![], &[]);
     assert_eq!(match_split(&d, &small, &Settings::default()).unwrap_err().code, ErrorCode::TopologyDisconnected);
 }
+
+/// The communication's power: a budget that no split keeps stops with its own error, and a positive weight adds
+/// the power to what the splits are compared by (REQ-MAP-6).
+#[test]
+fn a_power_budget_limits_the_split_and_an_energy_weight_counts_the_power() {
+    use dyne_split::error::ErrorCode;
+    // 8 heavy units in a chain; 4 bytes each way 1000 times a second are 64 000 bit/s
+    let mut d = timed_chain(8, &[(1, 1); 7], &[(1, 1); 7]);
+    for u in d.units.iter_mut() {
+        u.compute = 1_000_000;
+    }
+    let mut s = wired(2);
+    s.networks[0].energy_j_per_bit = ratio(1, 1_000_000_000);
+    // 64 000 bit/s at 1 nJ per bit are 64 microwatts
+    let mut settings = Settings::default();
+    settings.set("power_budget_w", "0.00001").unwrap();
+    let e = match_split(&d, &s, &settings).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasiblePower);
+    settings.set("power_budget_w", "0.0001").unwrap();
+    assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 2);
+    settings.set("power_budget_w", "none").unwrap();
+
+    // parts = auto: two devices halve the step of 0.4 s; 64 microwatts weigh 0.064 s at 1000 s/W and 0.64 s at 10 000
+    settings.parts = Parts::Auto;
+    assert_eq!(match_split(&d, &s, &settings).unwrap().objective.weighted, 0);
+    settings.set("energy_weight", "1000").unwrap();
+    let two = match_split(&d, &s, &settings).unwrap();
+    assert_eq!(two.parts.len(), 2);
+    // 0.2 s of compute, 1 ms of latency, 3.2 microseconds of transfer, and 0.064 s for the power
+    assert!(two.objective.weighted > two.objective.t_as && two.objective.weighted - two.objective.t_as >= 63_999_999_000_000_000 && two.objective.weighted - two.objective.t_as <= 64_000_000_000_000_000);
+    settings.set("energy_weight", "10000").unwrap();
+    assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 1);
+}
