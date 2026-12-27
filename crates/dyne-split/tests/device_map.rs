@@ -566,3 +566,89 @@ fn a_wrong_device_map_is_refused_with_the_place_and_the_reason() {
     let g: DeviceGraph = Resource::from_device_map(&DeviceMap::parse("devices:\n  - {id: only, class: cpu}\n").unwrap()).unwrap().graph();
     assert_eq!((g.len(), g.networks.len(), g.hops(0, 0)), (1, 0, Some(0)));
 }
+
+#[test]
+fn the_command_writes_the_file_or_nothing() {
+    let dir = std::env::temp_dir().join(format!("dyne-resource-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, out) = (dir.join("device.yaml"), dir.join("resource.yaml"));
+    std::fs::write(&input, HALL).unwrap();
+    let bin = env!("CARGO_BIN_EXE_dyne-resource");
+    let run = |args: &[&std::ffi::OsStr]| std::process::Command::new(bin).args(args).output().unwrap();
+    let o = run(&[input.as_os_str(), "-o".as_ref(), out.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the bytes of the file are the bytes the library gives; nothing else is left in the folder
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), HALL_RESOURCE);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+    // a wrong device map: structured error, non-zero status, no file
+    std::fs::remove_file(&out).unwrap();
+    std::fs::write(&input, HALL.replace("class: gpu", "class: abacus")).unwrap();
+    let o = run(&[input.as_os_str(), "-o".as_ref(), out.as_os_str()]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert!(err.starts_with("{\"code\":\"E_BAD_INPUT\",\"message\":\"devices[4].class (line "), "{err}");
+    assert!(err.trim_end().ends_with("}}") && err.trim_end().lines().count() == 1, "{err}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    // no device map at all
+    let o = run(&["-o".as_ref(), out.as_os_str()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8(o.stderr).unwrap().starts_with("{\"code\":\"E_NO_DEVICE_MAP\""));
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A site of the size the instructions name: more than a hundred boards on several radio networks, robots that
+/// bring their own boards, and a server in the cloud.
+#[test]
+fn a_large_site_is_handled_and_stays_canonical() {
+    let mut devices = String::from("devices:\n  - {id: cloud, class: gpu, location: cloud}\n  - {id: gateway, class: cpu}\n");
+    let mut networks = String::from("networks:\n  - {id: uplink, kind: wired, devices: [gateway, cloud]}\n");
+    let mut backbone = vec!["gateway".to_string()];
+    for room in 0..6 {
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            let id = format!("r{room}-b{i:02}");
+            devices += &format!("  - {{id: {id}, class: mcu, zone: room-{room}, sensors: [temperature]}}\n");
+            ids.push(id);
+        }
+        backbone.push(ids[0].clone());
+        networks += &format!("  - {{id: room-{room}, kind: wireless, strength: 0.{}, devices: [{}]}}\n", 5 + room % 4, ids.join(", "));
+    }
+    networks += &format!("  - {{id: backbone, kind: wireless, bandwidth_bps: 250000, devices: [{}]}}\n", backbone.join(", "));
+    for robot in 0..2 {
+        let ids: Vec<String> = (0..8).map(|i| format!("robot{robot}-j{i}")).collect();
+        for id in &ids {
+            devices += &format!("  - {{id: {id}, class: mcu, location: robot}}\n");
+        }
+        networks += &format!("  - {{id: robot{robot}-bus, kind: wired, devices: [{}]}}\n", ids.join(", "));
+        networks += &format!("  - {{id: robot{robot}-radio, kind: wireless, devices: [{}, r{robot}-b00]}}\n", ids[0]);
+    }
+    let text = format!("{networks}{devices}");
+    let res = Resource::from_device_map(&DeviceMap::parse(&text).unwrap()).unwrap();
+    let g = res.graph();
+    assert_eq!(g.len(), 138);
+    assert_eq!(g.components().len(), 1);
+    // every device that is not in the cloud has a way there, and it ends at the cloud device
+    let cloud = g.device("cloud").unwrap();
+    for a in (0..g.len()).filter(|&a| a != cloud) {
+        let route = g.cloud_route(a).unwrap();
+        assert_eq!((route.devices[0], *route.devices.last().unwrap()), (a, cloud));
+        assert_eq!(route.devices.len(), route.networks.len() + 1);
+        // consecutive devices of a path are on the network between them
+        for (h, &k) in route.networks.iter().enumerate() {
+            assert!(g.networks[k].devices.contains(&route.devices[h]) && g.networks[k].devices.contains(&route.devices[h + 1]));
+        }
+    }
+    // a joint of a robot reaches a board of the farthest room over four networks: the robot's bus, its radio
+    // link, the backbone between the rooms, and the room's own network
+    let (j, b) = (g.device("robot1-j7").unwrap(), g.device("r5-b19").unwrap());
+    let names: Vec<&str> = g.route(j, b).unwrap().networks.iter().map(|&k| g.networks[k].id.as_str()).collect();
+    assert_eq!(names, ["robot1-bus", "robot1-radio", "backbone", "room-5"]);
+    assert_eq!(g.hops(j, b), Some(4));
+    // the text is the same from a second run, and reading it back gives the same resource
+    let yaml = res.to_yaml();
+    assert_eq!(Resource::from_device_map(&DeviceMap::parse(&text).unwrap()).unwrap().to_yaml(), yaml);
+    assert_eq!(Resource::parse(&yaml).unwrap(), res);
+}

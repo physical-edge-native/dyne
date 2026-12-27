@@ -500,3 +500,23 @@ impl Resource {
 pub fn device_yaml_to_resource_yaml(device_yaml: &str) -> Result<String, MapError> {
     Ok(Resource::from_device_map(&DeviceMap::parse(device_yaml)?)?.to_yaml())
 }
+
+/// `dyne resource device.yaml -o resource.yaml` on files: reads `device_yaml`, writes the canonical text to `out`
+/// and returns the resource. On any failure nothing is left at `out`: the text goes to a temporary file next to it
+/// first and is moved into place when complete. A file that cannot be read or written is `E_BAD_INPUT` with the
+/// path.
+#[cfg(feature = "std")]
+pub fn write_resource_file(device_yaml: &std::path::Path, out: &std::path::Path) -> Result<Resource, MapError> {
+    let io = |path: &std::path::Path, what: &str, e: std::io::Error| MapError::bad_input(&path.display().to_string(), None, format!("cannot {what}: {e}"));
+    let text = std::fs::read_to_string(device_yaml).map_err(|e| io(device_yaml, "read the device map", e))?;
+    let resource = Resource::from_device_map(&DeviceMap::parse(&text)?)?;
+    let mut name = out.file_name().ok_or_else(|| MapError::bad_input(&out.display().to_string(), None, "not a file name"))?.to_os_string();
+    name.push(".tmp");
+    let tmp = out.with_file_name(name);
+    let written = std::fs::write(&tmp, resource.to_yaml()).and_then(|()| std::fs::rename(&tmp, out));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(out, "write resource.yaml", e));
+    }
+    Ok(resource)
+}
