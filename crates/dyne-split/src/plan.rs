@@ -837,17 +837,36 @@ fn decisions(
     });
     if m.objective.excess > 0 {
         let (n, d) = m.balance_margin.unwrap_or((1, 10));
+        // which rule stands in the way: memory, units that must share a device, fixed units or sensors; with none
+        // of them, the units themselves are too coarse for the shares
+        let bound = demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some() || u.group.is_some());
+        let memory = m.capacity_dependent == Some(true);
+        let (source, why) = if memory || bound {
+            let mut source = Vec::new();
+            if bound {
+                source.push("equation".to_string());
+            }
+            if memory || !bound {
+                source.push("capacity".to_string());
+            }
+            (source, "No split that keeps the mandatory rules (memory, units that must share a device, fixed units, sensors) leaves")
+        } else {
+            (
+                vec!["equation".to_string(), "device".to_string()],
+                "The units are too coarse for the devices' shares: no way of dividing them leaves",
+            )
+        };
         out.push(Decision {
             interface: None,
             rule: "W_IMBALANCE".to_string(),
-            source: vec!["capacity".to_string()],
+            source,
             evidence: vec![
                 ("balance_margin".to_string(), format!("{n}/{d}")),
                 ("largest_relative_deviation_per_1e9".to_string(), m.objective.excess.to_string()),
             ],
             alternatives: Vec::new(),
             text: format!(
-                "No split that keeps the mandatory rules (memory, units that must share a device, fixed units, sensors) leaves every device within {n}/{d} of its share of the compute by speed; the split with the smallest largest deviation ({} parts per 10^9) was taken.",
+                "{why} every device within {n}/{d} of its share of the compute by speed; the split with the smallest largest deviation ({} parts per 10^9) was taken.",
                 m.objective.excess
             ),
         });
