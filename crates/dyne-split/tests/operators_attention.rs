@@ -466,3 +466,107 @@ fn a_stored_condition_only_chooses_elements() {
     let bad = model(&[node("Where", &["x", "x", "x"], "y", &[])], &[], &[2, 3], true);
     assert_eq!(OpGraph::from_onnx(&bad, &[]).unwrap_err().code, ErrorCode::BadInput);
 }
+
+#[test]
+fn an_einsum_adds_in_the_order_of_its_labels() {
+    // "bij,bjk->bik" is the product of stacked matrices: the bits of MatMul
+    let (a, w) = (input(&[2, 3, 4], 1, true), numbers(2, 2 * 4 * 5));
+    let constants = [tensor("w", &[2, 4, 5], &w, true)];
+    let run = |nodes: &[Vec<u8>]| infer(&OpGraph::from_onnx(&model(nodes, &constants, &[2, 3, 4], true), &[]).unwrap(), &[a.clone()]).unwrap();
+    let ein = run(&[node("Einsum", &["x", "w"], "y", &[str_attr("equation", "bij,bjk->bik")])]);
+    assert!(same_bits(&ein, &run(&[node("MatMul", &["x", "w"], "y", &[])])));
+    // by hand, with a label that is summed in one operand only and an output in another order:
+    // "bij,bjk->kb": y[k][b] = sum over i, then j (the order the summed labels first appear) of x[b][i][j] * w[b][j][k]
+    let y = &run(&[node("Einsum", &["x", "w"], "y", &[str_attr("equation", "bij , bjk -> kb")])])[0];
+    assert_eq!(y.dims, [5, 2]);
+    for k in 0..5 {
+        for b in 0..2 {
+            let mut sum = 0.0f64;
+            for i in 0..3 {
+                for j in 0..4 {
+                    sum += a.data[(b * 3 + i) * 4 + j] * w[(b * 4 + j) * 5 + k];
+                }
+            }
+            assert_eq!(y.data[k * 2 + b].to_bits(), sum.to_bits());
+        }
+    }
+    // without "->": the labels that appear once, in alphabetical order ("ij,jk" gives "ik"); a trace "ii->"
+    let g = OpGraph::from_onnx(&model(&[node("Einsum", &["x", "x"], "y", &[str_attr("equation", "ba,ac")])], &[], &[3, 3], true), &[]).unwrap();
+    let m = input(&[3, 3], 3, true);
+    let square = infer(&g, &[m.clone()]).unwrap();
+    assert_eq!(square[0].dims, [3, 3]);
+    assert_eq!(square[0].data[1 * 3 + 2].to_bits(), (((0.0 + m.data[3] * m.data[2]) + m.data[4] * m.data[5]) + m.data[5] * m.data[8]).to_bits());
+    let trace = OpGraph::from_onnx(&model(&[node("Einsum", &["x"], "y", &[str_attr("equation", "ii->")])], &[], &[3, 3], true), &[]).unwrap();
+    assert_eq!(infer(&trace, &[m.clone()]).unwrap()[0].data, [(0.0 + m.data[0]) + m.data[4] + m.data[8]]);
+    // split and trained, also with one operand twice
+    let g = OpGraph::from_onnx(&model(&[node("Einsum", &["x", "w"], "y", &[str_attr("equation", "bij,bjk->bik")])], &constants, &[2, 3, 4], true), &[]).unwrap();
+    let t = input(&[2, 3, 5], 4, true);
+    check_split(&g, &[a.clone()], &[t.clone()]);
+    check_gradients(&g, &[a], &[t], 1e-6, 1e-7);
+    let twice = OpGraph::from_onnx(&model(&[node("Mul", &["x", "s"], "xs", &[]), node("Einsum", &["xs", "xs"], "y", &[str_attr("equation", "ij,kj->ik")])], &[tensor("s", &[3, 3], &numbers_in(5, 9, 0.5, 1.5), true)], &[3, 3], true), &[]).unwrap();
+    let t = input(&[3, 3], 6, true);
+    check_split(&twice, &[m.clone()], &[t.clone()]);
+    check_gradients(&twice, &[m], &[t], 1e-6, 1e-7);
+    // what is not read is refused
+    for equation in ["b...,b...->b", "ij,jk->iz", "ij->ii", "ij"] {
+        let bad = model(&[node("Einsum", &["x", "w"], "y", &[str_attr("equation", equation)])], &constants, &[2, 3, 4], true);
+        assert_eq!(OpGraph::from_onnx(&bad, &[]).unwrap_err().code, ErrorCode::BadInput, "{equation}");
+    }
+}
+
+#[test]
+fn more_element_by_element_operators_and_stored_shapes() {
+    let positive = input(&[2, 3], 1, true);
+    let x = Tensor::new(Dtype::F64, vec![2, 3], positive.data.iter().map(|v| 1.5 + 0.5 * v).collect()).unwrap();
+    let t = input(&[2, 3], 2, true);
+    let by_hand: [(&str, fn(f64) -> f64); 6] = [("Neg", |v| -v), ("Reciprocal", |v| 1.0 / v), ("Exp", math::exp), ("Sin", libm::sin), ("Cos", libm::cos), ("Tan", libm::tan)];
+    for (op, f) in by_hand {
+        let g = graph(&[node("Mul", &["x", "k"], "a", &[]), node(op, &["a"], "y", &[])], &[tensor("k", &[2, 3], &numbers_in(3, 6, 0.5, 0.9), true)], &[2, 3]);
+        let k = numbers_in(3, 6, 0.5, 0.9);
+        let y = infer(&g, &[x.clone()]).unwrap();
+        for e in 0..6 {
+            assert_eq!(y[0].data[e].to_bits(), f(x.data[e] * k[e]).to_bits(), "{op}");
+        }
+        check_split(&g, &[x.clone()], &[t.clone()]);
+        check_gradients(&g, &[x.clone()], &[t.clone()], 1e-6, 1e-6);
+    }
+    // ConstantOfShape and Range are stored when the model is read; Split only renumbers elements
+    let ints = |name: &str, v: &[i64]| int_tensor(name, &[v.len()], v);
+    let nodes = [
+        node("Shape", &["x"], "s", &[]),
+        node("ConstantOfShape", &["s"], "halves", &[tensor_attr("value", &tensor("", &[1], &[0.5], true))]),
+        node("Range", &["zero", "three", "one"], "r", &[]),
+        node("Mul", &["halves", "r"], "scale", &[]),
+        node("Mul", &["x", "scale"], "xs", &[]),
+        node_with_outputs("Split", &["xs", "parts"], &["left", "right"], &[int_attr("axis", 1)]),
+        node("Concat", &["right", "left"], "y", &[int_attr("axis", 1)]),
+    ];
+    let constants = [tensor("zero", &[], &[0.0], true), tensor("three", &[], &[3.0], true), tensor("one", &[], &[1.0], true), ints("parts", &[1, 2])];
+    let g = graph(&nodes, &constants, &[2, 3]);
+    assert_eq!(g.nodes.len(), 1);
+    let y = infer(&g, &[x.clone()]).unwrap();
+    // x * (0.5 * [0, 1, 2]) per row, then columns 1, 2 in front of column 0
+    let want: Vec<f64> = (0..2).flat_map(|r| [x.data[r * 3 + 1] * 0.5, x.data[r * 3 + 2] * 1.0, x.data[r * 3] * 0.0]).collect();
+    assert_eq!(y[0].data, want);
+    // Split into equal parts by the number of outputs; parts that do not fit are refused
+    let equal = graph(&[node_with_outputs("Split", &["x"], &["a", "b", "c"], &[int_attr("axis", 1)]), node("Concat", &["c", "b", "a"], "y", &[int_attr("axis", 1)])], &[], &[2, 3]);
+    assert_eq!(infer(&equal, &[x.clone()]).unwrap()[0].data[..3], [x.data[2], x.data[1], x.data[0]]);
+    let bad = model(&[node_with_outputs("Split", &["x", "parts"], &["a", "b"], &[int_attr("axis", 1)]), node("Concat", &["a", "b"], "y", &[int_attr("axis", 1)])], &[ints("parts", &[1, 1])], &[2, 3], true);
+    assert_eq!(OpGraph::from_onnx(&bad, &[]).unwrap_err().code, ErrorCode::BadInput);
+    // a Range whose limits are computed is not a fixed shape
+    let computed = model(&[node("ReduceSum", &["x"], "n", &[int_attr("keepdims", 0)]), node("Range", &["zero", "n", "one"], "y", &[])], &constants[..3], &[2, 3], true);
+    assert_eq!(OpGraph::from_onnx(&computed, &[]).unwrap_err().code, ErrorCode::DynamicShape);
+}
+
+#[test]
+fn the_evaluator_runs_a_node_whose_shape_depends_on_its_operands() {
+    // Range with limits given at run time: a model cannot be split on it (the shape is not fixed), but the
+    // evaluator of single nodes takes the operands as stored
+    let dims: [Option<usize>; 0] = [];
+    let inputs = [Input { name: "start", int: false, dims: &dims }, Input { name: "limit", int: false, dims: &dims }, Input { name: "delta", int: false, dims: &dims }];
+    let bytes = model_with(&[node("Range", &["start", "limit", "delta"], "y", &[])], &[], &inputs, &["y"], true, 17);
+    assert_eq!(OpGraph::from_onnx(&bytes, &[]).unwrap_err().code, ErrorCode::DynamicShape);
+    let one = |v: f64| Tensor::new(Dtype::F64, vec![], vec![v]).unwrap();
+    let y = dyne_split::onnx_run::Model::from_bytes(&bytes).unwrap().run(&[one(1.0), one(2.0), one(0.25)]).unwrap();
+    assert_eq!((y[0].dims.clone(), y[0].data.clone()), (vec![4], vec![1.0, 1.25, 1.5, 1.75]));
+}

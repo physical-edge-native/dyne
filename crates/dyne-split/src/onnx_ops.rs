@@ -35,11 +35,11 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 /// activations that [`crate::dense`] and `scripts/onnx_import.py` take, and the operators of [`crate::opgraph`]
 /// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
-    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu",
-    "Equal", "Erf", "Expand", "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity",
-    "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu",
-    "Reshape", "ScatterND", "Shape", "Sigmoid", "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose",
-    "Unsqueeze", "Where",
+    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape", "Conv",
+    "Cos", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten", "Gather", "Gelu", "Gemm",
+    "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Neg", "Pow",
+    "Range", "Reciprocal", "ReduceMean", "ReduceSum", "Relu", "Reshape", "ScatterND", "Shape", "Sigmoid", "Sin",
+    "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh", "Transpose", "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -79,11 +79,15 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Clip", true, false),
     ("Concat", true, true),
     ("Constant", true, true),
+    ("ConstantOfShape", true, true),
     ("Conv", true, true),
+    ("Cos", true, true),
     ("Div", true, true),
+    ("Einsum", true, true),
     ("Elu", true, true),
     ("Equal", true, true),
     ("Erf", true, true),
+    ("Exp", true, true),
     ("Expand", true, true),
     ("Flatten", true, true),
     ("Gather", true, true),
@@ -96,7 +100,10 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("MatMul", true, true),
     ("MaxPool", true, true),
     ("Mul", true, true),
+    ("Neg", true, true),
     ("Pow", true, true),
+    ("Range", true, true),
+    ("Reciprocal", true, true),
     ("ReduceMean", true, true),
     ("ReduceSum", true, true),
     ("Relu", true, true),
@@ -104,11 +111,14 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("ScatterND", true, true),
     ("Shape", true, true),
     ("Sigmoid", true, true),
+    ("Sin", true, true),
     ("Slice", true, true),
     ("Softmax", true, true),
+    ("Split", true, true),
     ("Sqrt", true, true),
     ("Squeeze", true, true),
     ("Sub", true, true),
+    ("Tan", true, true),
     ("Tanh", true, true),
     ("Transpose", true, true),
     ("Unsqueeze", true, true),
@@ -755,15 +765,15 @@ mod tests {
 
     #[test]
     fn nodes_inside_sub_graphs_are_read() {
-        let branch = graph_of(&[node("Relu", "inner_relu"), node("Einsum", "inner_einsum")]);
+        let branch = graph_of(&[node("Relu", "inner_relu"), node("Det", "inner_einsum")]);
         let mut attr = field(1, b"then_branch");
         attr.extend(field(6, &branch));
-        let m = model_of(&graph_of(&[node_in("", "If", "if0", &[attr]), node("Einsum", "outer_einsum")]));
+        let m = model_of(&graph_of(&[node_in("", "If", "if0", &[attr]), node("Det", "outer_einsum")]));
         let c = scan_bytes(&m).unwrap();
         assert_eq!(c.nodes, 4);
         let bad = c.unsupported();
         assert_eq!(bad.len(), 2);
-        assert_eq!((bad[0].op.as_str(), bad[0].count, bad[0].first_node.as_str()), ("Einsum", 2, "inner_einsum"));
+        assert_eq!((bad[0].op.as_str(), bad[0].count, bad[0].first_node.as_str()), ("Det", 2, "inner_einsum"));
         assert_eq!((bad[1].op.as_str(), bad[1].count, bad[1].first_node.as_str()), ("If", 1, "if0"));
     }
 

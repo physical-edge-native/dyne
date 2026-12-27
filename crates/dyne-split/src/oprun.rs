@@ -98,6 +98,13 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
         }
         Unary::Sqrt => f.sqrt(x),
         Unary::Number => f.r(x),
+        Unary::Neg => f.r(-x),
+        Unary::Reciprocal => f.d(1.0, x),
+        Unary::Exp => f.exp(x),
+        // sine, cosine and tangent are libm's (pure Rust: the same bits on every platform)
+        Unary::Sin => f.r(libm::sin(x)),
+        Unary::Cos => f.r(libm::cos(x)),
+        Unary::Tan => f.r(libm::tan(x)),
         // as ONNX defines it: min(max(x, lo), hi)
         Unary::Clip(lo, hi) => {
             if x < lo {
@@ -154,6 +161,12 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
         Unary::Sqrt => f.d(g, f.m(2.0, y)),
         // a whole number has no gradient
         Unary::Number => 0.0,
+        Unary::Neg => f.r(-g),
+        Unary::Reciprocal => f.r(-f.m(g, f.m(y, y))),
+        Unary::Exp => f.m(g, y),
+        Unary::Sin => f.m(g, f.r(libm::cos(x))),
+        Unary::Cos => f.r(-f.m(g, f.r(libm::sin(x)))),
+        Unary::Tan => f.m(g, f.a(1.0, f.m(y, y))),
         Unary::Clip(lo, hi) => {
             if x >= lo && x <= hi {
                 g
@@ -474,6 +487,17 @@ impl<'g> State<'g> {
                 let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
                 binary_forward(f, *kind, av, bv)
             }
+            Op::Einsum { operands, out_part, sum_part } => {
+                let mut acc = 0.0;
+                for t in 0..sum_part[0].len() {
+                    let mut product = self.rd(d, operands[0], (out_part[0][i] + sum_part[0][t]) as usize);
+                    for k in 1..operands.len() {
+                        product = f.m(product, self.rd(d, operands[k], (out_part[k][i] + sum_part[k][t]) as usize));
+                    }
+                    acc = f.a(acc, product);
+                }
+                acc
+            }
             Op::Where { c, a, b, ic, ia, ib } => {
                 // all three are read, so that what is read does not depend on the values
                 let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
@@ -625,6 +649,20 @@ impl<'g> State<'g> {
                 };
                 self.put(d, *a, ae, ta);
                 self.put(d, *b, be, tb);
+            }
+            Op::Einsum { operands, out_part, sum_part } => {
+                // each operand's element gets the gradient times the product of the other operands' elements,
+                // multiplied from the left
+                for t in 0..sum_part[0].len() {
+                    let at = |k: usize| (out_part[k][i] + sum_part[k][t]) as usize;
+                    for k in 0..operands.len() {
+                        let mut term = gi;
+                        for other in (0..operands.len()).filter(|&o| o != k) {
+                            term = f.m(term, self.pk(operands[other], at(other)));
+                        }
+                        self.put(d, operands[k], at(k), term);
+                    }
+                }
             }
             Op::Where { c, a, b, ic, ia, ib } => {
                 if self.pk(*c, ic[i] as usize) != 0.0 {
@@ -1118,6 +1156,9 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
         Op::Unary { f, .. } => match f {
             Unary::Relu | Unary::Clip(..) | Unary::LeakyRelu(_) | Unary::Sqrt => (1, 2),
             Unary::Number => (1, 0),
+            Unary::Neg | Unary::Reciprocal => (1, 3),
+            Unary::Exp => (20, 1),
+            Unary::Sin | Unary::Cos | Unary::Tan => (20, 22),
             Unary::Tanh | Unary::Sigmoid => (20, 4),
             Unary::Elu(_) => (22, 3),
             Unary::Erf => (20, 25),
@@ -1132,6 +1173,10 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Binary::Equal => (1, 0),
         },
         Op::Where { .. } => (1, 1),
+        Op::Einsum { operands, sum_part, .. } => {
+            let (terms, factors) = (sum_part[0].len() as u64, operands.len() as u64);
+            (terms * factors, terms * factors * factors)
+        }
         Op::BatchNorm { .. } => (6, 9),
     }
 }
