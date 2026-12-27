@@ -1821,7 +1821,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 None => used.iter().any(|&d| has(d)),
             };
             if !ok {
-                return Err(SplitError::no_sensor_device(u as u64, s.clone()));
+                return Err(crate::fallback::no_runtime(u as u64, s).unwrap_or_else(|| SplitError::no_sensor_device(u as u64, s.clone())));
             }
         }
     }
@@ -2692,7 +2692,8 @@ impl Demand {
                     rate_hz: u.rate_hz,
                     pin: u.pin.clone(),
                     group: u.group,
-                    sensor: u.sensor.clone(),
+                    // a runtime the unit requires is a capability of the device, checked as a sensor is
+                    sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(crate::fallback::capability)),
                     pos: u.pos,
                 })
                 .collect(),
@@ -2742,7 +2743,7 @@ impl Supply {
                 flops: whole(d.flops).max(1),
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
-                sensors: d.sensors.clone(),
+                sensors: crate::fallback::capabilities(&d.sensors, d.class),
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),

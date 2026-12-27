@@ -414,8 +414,22 @@ pub struct PartitionPlan {
     /// Units no alive, reachable device can take: the unit, the reason in a word and in a sentence. They are in
     /// no part. Written only when there are any.
     pub suspended: Vec<(u64, String, String)>,
+    /// The parts of the model that ONNX Runtime runs ([`crate::fallback`]). Written only when there are any; the
+    /// guarantee of equivalence is then a tolerance.
+    pub fallback_blocks: Vec<FallbackRecord>,
     pub decisions: Vec<Decision>,
     pub seed: Option<u64>,
+}
+
+/// One part of the model that has no implementation of Dyne's own: the unit that stands for it, its nodes (their
+/// positions in the model file and their names), their operators, and the device it was placed on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FallbackRecord {
+    pub unit: u64,
+    pub nodes: Vec<u64>,
+    pub node_names: Vec<String>,
+    pub operators: Vec<String>,
+    pub device: String,
 }
 
 /// Bytes per second of one network, or of all together (REQ-TRAF-1), exact.
@@ -886,6 +900,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         fallbacks: Vec::new(),
         single_points: Vec::new(),
         suspended: Vec::new(),
+        fallback_blocks: Vec::new(),
         decisions,
         seed: None,
     };
@@ -1501,6 +1516,24 @@ impl PartitionPlan {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
             let list = self.suspended.iter().map(|(u, r, t)| J::Obj(vec![("unit", J::Num(*u as u128)), ("reason", J::s(r.clone())), ("text", J::s(t.clone()))])).collect();
             keys.insert(at, ("suspended", J::Arr(list)));
+        }
+        if !self.fallback_blocks.is_empty() {
+            let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
+            let strings = |v: &[String]| J::Arr(v.iter().map(|s| J::s(s.clone())).collect());
+            let list = self
+                .fallback_blocks
+                .iter()
+                .map(|b| {
+                    J::Obj(vec![
+                        ("unit", J::Num(b.unit as u128)),
+                        ("nodes", J::Arr(b.nodes.iter().map(|&n| J::Num(n as u128)).collect())),
+                        ("node_names", strings(&b.node_names)),
+                        ("operators", strings(&b.operators)),
+                        ("device", J::s(b.device.clone())),
+                    ])
+                })
+                .collect();
+            keys.insert(at, ("fallback_blocks", J::Arr(list)));
         }
         J::Obj(keys)
     }
@@ -2123,6 +2156,22 @@ impl PartitionPlan {
                 suspended.push((num(x, "suspended[]", "unit")?, text_of(x, "suspended[]", "reason")?, text_of(x, "suspended[]", "text")?));
             }
         }
+        let mut fallback_blocks = Vec::new();
+        if root.get("fallback_blocks").is_some() {
+            for x in list(&root, "", "fallback_blocks")? {
+                let mut nodes = Vec::new();
+                for n in list(x, "fallback_blocks[]", "nodes")? {
+                    nodes.push(n.as_u64().ok_or_else(|| bad("fallback_blocks[].nodes", "whole numbers"))?);
+                }
+                fallback_blocks.push(FallbackRecord {
+                    unit: num(x, "fallback_blocks[]", "unit")?,
+                    nodes,
+                    node_names: strings(x, "fallback_blocks[]", "node_names")?,
+                    operators: strings(x, "fallback_blocks[]", "operators")?,
+                    device: text_of(x, "fallback_blocks[]", "device")?,
+                });
+            }
+        }
         let mut decisions = Vec::new();
         for d in list(&root, "", "decisions")? {
             let i = get(d, "decisions[]", "interface")?;
@@ -2172,6 +2221,7 @@ impl PartitionPlan {
             fallbacks,
             single_points,
             suspended,
+            fallback_blocks,
             decisions,
             seed: if seed.is_null() { None } else { Some(seed.as_u64().ok_or_else(|| bad("seed", "a whole number or null"))?) },
         })

@@ -379,3 +379,132 @@ impl Runner for NoRunner {
         Err(no_device(block, "this program was built without ONNX Runtime, so it can plan a split with this part but not run it"))
     }
 }
+
+// ---- placing a block: the required rule, and what the plan records ----
+
+/// A runtime as a capability of a device, in the list the matcher checks (a device's sensors and runtimes are
+/// both things a unit can require of the device that runs it).
+pub fn capability(runtime: &str) -> String {
+    format!("runtime:{runtime}")
+}
+
+/// Whether a device of `class` runs ONNX Runtime when its device map says nothing about runtimes: the classes
+/// `cpu` and `gpu` do, a microcontroller does not.
+pub fn runs_by_default(class: crate::device_map::DeviceClass) -> bool {
+    matches!(class, crate::device_map::DeviceClass::Cpu | crate::device_map::DeviceClass::Gpu)
+}
+
+/// What the matcher may require of a device: its sensors, and the runtimes it has ([`runs_by_default`]).
+pub fn capabilities(sensors: &[String], class: crate::device_map::DeviceClass) -> Vec<String> {
+    let mut out = sensors.to_vec();
+    if runs_by_default(class) {
+        out.push(capability(RUNTIME));
+    }
+    out
+}
+
+/// The matcher's error for a unit whose required capability no device has, when that capability is a runtime:
+/// `E_UNSUPPORTED_OP` with the unit and the reason. `None` for a sensor.
+pub fn no_runtime(unit: u64, capability: &str) -> Option<SplitError> {
+    let runtime = capability.strip_prefix("runtime:")?;
+    let mut e = with_reason(SplitError::unsupported_op([]), format!("unit {unit} is a part of the model that {runtime} runs, and no device in use has that runtime"));
+    if let Json::Object(members) = &mut e.details {
+        members.insert("unit".to_string(), Json::UInt(unit));
+    }
+    e.message = format!("no device can run unit {unit}: it needs the runtime {runtime}");
+    Some(e)
+}
+
+/// The required rule before the split is made: every block needs a device that is alive, runs ONNX Runtime and
+/// has the memory for it. `E_UNSUPPORTED_OP` with the block's operators and the reason in `details.reason`.
+pub fn check_placement(blocks: &[(u64, FallbackBlock)], devices: &crate::device_graph::DeviceGraph) -> SplitResult<()> {
+    for (_, block) in blocks {
+        let able: Vec<&crate::device_graph::GraphDevice> = devices.devices.iter().filter(|d| d.alive && runs_by_default(d.class)).collect();
+        if able.is_empty() {
+            return Err(no_device(block, "no device of the device map runs ONNX Runtime (by default the classes cpu and gpu do)"));
+        }
+        let largest = able.iter().map(|d| d.memory_bytes).max().unwrap_or(0);
+        if largest < block.memory() {
+            return Err(no_device(block, format!("it needs {} bytes (weights and activations) and the largest device that runs ONNX Runtime has {largest}", block.memory())));
+        }
+    }
+    Ok(())
+}
+
+/// The tolerance a split with a fallback block is equal to one device within: `|got - expected| <= 1e-4 * (1 +
+/// |expected|)`, the measure of a whole model against ONNX Runtime.
+pub const TOLERANCE: (u128, u128) = (1, 10_000);
+
+/// Writes the blocks into a plan made for a graph in which unit `blocks[k].0` stands for block `blocks[k].1`:
+/// `fallback_blocks` with the device each was placed on, the guarantee of equivalence as a tolerance
+/// ([`TOLERANCE`]), and a decision `W_FALLBACK`. Returns the warning to print, or `None` without blocks (the plan
+/// is then untouched).
+pub fn record(partitioned: &mut crate::plan::Partitioned, blocks: &[(u64, FallbackBlock)]) -> SplitResult<Option<crate::error::Warning>> {
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    let mut records = Vec::with_capacity(blocks.len());
+    for (unit, block) in blocks {
+        let device = partitioned.matching.device.get(*unit as usize).and_then(|&d| partitioned.supply.devices.get(d));
+        let Some(device) = device else {
+            return Err(SplitError::plan_invalid("REQ-OPC-3", "fallback_blocks", format!("unit {unit} of a fallback block is not a unit of the plan")));
+        };
+        if !device.sensors.contains(&capability(RUNTIME)) {
+            return Err(no_device(block, format!("the split put it on device {}, which does not run ONNX Runtime", device.id)));
+        }
+        records.push(crate::plan::FallbackRecord {
+            unit: *unit,
+            nodes: block.nodes.iter().map(|&n| n as u64).collect(),
+            node_names: block.node_names.clone(),
+            operators: block.operators.clone(),
+            device: device.id.clone(),
+        });
+    }
+    let operators: BTreeSet<String> = blocks.iter().flat_map(|b| b.1.operators.iter().cloned()).collect();
+    let nodes: usize = blocks.iter().map(|b| b.1.nodes.len()).sum();
+    let text = format!(
+        "{} part(s) of the model ({nodes} node(s); operators {}) have no implementation of Dyne's own and are run by ONNX Runtime: the split equals one device within a tolerance, not bit for bit.",
+        blocks.len(),
+        operators.iter().cloned().collect::<Vec<_>>().join(", ")
+    );
+    let plan = &mut partitioned.plan;
+    plan.fallback_blocks = records;
+    plan.guarantees.equivalence = "tolerance".to_string();
+    plan.guarantees.equivalence_reference = None;
+    plan.guarantees.equivalence_tolerance = crate::matching::Ratio::new(TOLERANCE.0, TOLERANCE.1);
+    plan.decisions.push(crate::plan::Decision {
+        interface: None,
+        rule: crate::error::WarningCode::Fallback.as_str().to_string(),
+        source: vec!["equation".to_string(), "device".to_string()],
+        evidence: vec![("blocks".to_string(), blocks.len().to_string()), ("nodes".to_string(), nodes.to_string()), ("tolerance".to_string(), format!("{}/{}", TOLERANCE.0, TOLERANCE.1))],
+        alternatives: Vec::new(),
+        text: text.clone(),
+    });
+    let details = Json::object([("blocks", Json::UInt(blocks.len() as u64)), ("operators", Json::strings(operators.iter()))]);
+    Ok(Some(crate::error::Warning::new(crate::error::WarningCode::Fallback, text, details)))
+}
+
+/// [`crate::plan::partition_graph`] for a graph with fallback blocks: the required rule is checked first
+/// ([`check_placement`]), the graph is split (the units of the blocks carry `requires`, so the matcher places
+/// them only on devices that run ONNX Runtime), and the blocks are written into the plan ([`record`]).
+pub fn partition(
+    graph: &crate::coupling::CouplingGraph,
+    blocks: &[(u64, FallbackBlock)],
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &crate::matching::Settings,
+    provenance: &crate::plan::Provenance,
+    options: &crate::plan::PlanOptions,
+) -> SplitResult<(crate::plan::Partitioned, Option<crate::error::Warning>)> {
+    if options.task == "train" && !blocks.is_empty() {
+        return Err(with_reason(SplitError::unsupported_op(blocks.iter().flat_map(|b| b.1.operators.iter().map(|op| UnsupportedOp { op: op.clone(), count: 1, first_node: b.1.node_names.first().cloned().unwrap_or_default(), first_node_index: b.1.nodes.first().copied().unwrap_or(0) as u64 }))), "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
+    }
+    for (unit, _) in blocks {
+        if graph.units().get(*unit as usize).is_none_or(|u| u.requires.as_deref() != Some(RUNTIME)) {
+            return Err(SplitError::bad_input(format!("graph.units[{unit}]"), "the unit of a fallback block must require the runtime onnxruntime"));
+        }
+    }
+    check_placement(blocks, &devices.resource()?.graph())?;
+    let mut partitioned = crate::plan::partition_graph(graph, devices, settings, provenance, options)?;
+    let warning = record(&mut partitioned, blocks)?;
+    Ok((partitioned, warning))
+}
