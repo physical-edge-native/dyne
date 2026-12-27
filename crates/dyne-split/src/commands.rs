@@ -47,9 +47,14 @@
 //! |---|---|---|
 //! | `heat`, `wave`, `vibration`, `lbm` | [`crate::builtin_run::run_builtin`] (the flux form) | [`crate::builtin_run::run_builtin_single`], every step, bit for bit |
 //! | `advection_upwind` with `[flow] velocity_schedule` | [`crate::flow_run::run_advection`] (interfaces switch to both ways when the flow reverses) | [`crate::flow_run::run_advection_single`], every step, bit for bit |
+//! | `heat` with a part on a device whose `numeric` is a fixed-point format | [`crate::fixed_run::MixedDiffusion`]: each unit in its device's format, values exchanged both ways | the same step in 64-bit floating point on one device, by the worked-out bound of the conversion (and the same formats on one device, bit for bit) |
 //! | the other equations of [`GridSolver`] | one thread per device ([`crate::threads::run_threads_table`]) | the same model on one device, bit for bit |
 //! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: the run must reach the plan's residual tolerance |
 //! | a network | one thread per device, one inference of a seeded input | the same on one device and mlp-core's own inference, bit for bit |
+//!
+//! The devices' number formats are read from the directory's `resource.yaml`. Another equation with a part on a
+//! fixed-point device stops with `E_MODE_UNSUPPORTED` (its error has no bound here); a network runs in its own data
+//! type on every device.
 //!
 //! Initial values are the problem file's `[initial] pattern`; for `lbm` the density is `1 + 0.01 × pattern`, at
 //! rest. A graph given directly and a joint tree have no arithmetic here: `run` stops with `E_MODE_UNSUPPORTED`.
@@ -98,6 +103,7 @@ use crate::coupling::CouplingGraph;
 use crate::device_map::DeviceMapInput;
 use crate::entries::BodyCosts;
 use crate::error::{Json, SplitError, StagedDir, Warning, WarningCode};
+use crate::fixed::Q;
 use crate::device_graph::Sharing;
 use crate::matching::{Demand, Parts, Settings};
 use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance};
@@ -498,7 +504,9 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     } else {
         Model::None
     };
-    run_plan(&out.plan, &out.graph, &model, settings)
+    let resource_path = dir.join("resource.yaml");
+    let fixed = if resource_path.exists() { fixed_devices(&read_text(&resource_path)?)? } else { Vec::new() };
+    run_plan(&out.plan, &out.graph, &model, &fixed, settings)
 }
 
 /// What a plan is run with.
@@ -517,15 +525,28 @@ pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings
         Input::Network { bytes } => Model::Network(bytes.clone()),
         Input::Body { .. } | Input::Graph { .. } => Model::None,
     };
-    run_plan(&part.plan, &input.graph()?, &model, settings)
+    run_plan(&part.plan, &input.graph()?, &model, &fixed_devices(&part.resource_yaml)?, settings)
 }
 
-fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings: &RunSettings) -> Result<RunReport, SplitError> {
+/// The fixed-point format of every device of a `resource.yaml` that names one (REQ-MAP-3), by device id.
+fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
+    let resource = crate::resource::Resource::parse(resource_yaml)?;
+    let mut fixed = Vec::new();
+    for d in &resource.devices {
+        if let Some(q) = Q::of(&d.numeric)? {
+            fixed.push((d.id.clone(), q));
+        }
+    }
+    Ok(fixed)
+}
+
+fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, fixed: &[(String, Q)], settings: &RunSettings) -> Result<RunReport, SplitError> {
     let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(graph) };
     let table = out.plan.exchange_table(&out.demand)?;
     let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect::<Vec<_>>();
     let mut text = String::new();
     let (values, steps, measured, equal);
+    let mut fixed_check: Option<bool> = None;
     if let Model::Problem(pf) = model {
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let dims = |p: usize| {
@@ -535,7 +556,54 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings
         let pattern: Vec<f64> = (0..n).map(|p| pf.initial.value(&pf.instance.grid, dims(p))).collect();
         steps = settings.steps.unwrap_or(pf.steps);
         text += &format!("problem: {}, {} steps, initial pattern \"{}\"\n", pf.kind, steps, pf.initial.name());
+        // the number format of every unit's device; a problem has no data type of its own, so the device's counts
+        let mut formats: Vec<Option<Q>> = vec![None; out.graph.len()];
+        for part in &out.plan.parts {
+            if let Some((_, q)) = fixed.iter().find(|(id, _)| *id == part.device) {
+                for &(a, b) in &part.units {
+                    for unit in a..=b {
+                        formats[unit as usize] = Some(*q);
+                    }
+                }
+            }
+        }
         match pf.kind.as_str() {
+            _ if formats.iter().any(Option::is_some) => {
+                // parts on fixed-point devices: the converted step, compared by its bound (see `fixed_run`)
+                let model = crate::fixed_run::MixedDiffusion::new(pf, formats)?;
+                let problem = out.demand.problem();
+                let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
+                let bound = model.error_bound(steps)?;
+                let names: Vec<String> = out.plan.parts.iter().map(|p| format!("part {} on {}: {}", p.id, p.device, fixed.iter().find(|(id, _)| *id == p.device).map_or("f64".to_string(), |(_, q)| q.name()))).collect();
+                text += &format!("number formats: {}\n", names.join("; "));
+                text += &format!(
+                    "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {bound:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
+                    model.magnitude(),
+                    model.recorded_bound(steps)
+                );
+                if !bound.is_finite() {
+                    return Err(SplitError::mode_unsupported("exact", format!("the fixed-point format is too coarse for {steps} steps: the difference from floating point has no finite bound")));
+                }
+                fixed_check = if settings.verify_single {
+                    let floating = crate::exec::run_table_single(&problem, &table, &model.floating(), steps).map_err(exec_error)?;
+                    let again = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
+                    let largest = floating.values.iter().zip(&split.run.values).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                    let (mut diff2, mut ref2) = (0.0, 0.0);
+                    for (a, b) in floating.values.iter().zip(&split.run.values) {
+                        diff2 += (a - b) * (a - b);
+                        ref2 += a * a;
+                    }
+                    let relative = if ref2 > 0.0 { (diff2 / ref2).sqrt() } else { diff2.sqrt() };
+                    text += &format!("largest difference from one device in 64-bit floating point: {largest:e}; relative L2 difference: {relative:e}\n");
+                    text += &format!("equal to the same number formats on one device bit for bit: {}\n", yes(same_bits(&again.values, &split.run.values)));
+                    Some(largest <= bound && same_bits(&again.values, &split.run.values))
+                } else {
+                    None
+                };
+                equal = fixed_check;
+                measured = as_measured(&split.measured);
+                values = split.run.values;
+            }
             "heat" | "wave" | "vibration" | "lbm" => {
                 if out.graph.len() != n {
                     return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
@@ -634,7 +702,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings
     for (interface, from, to, bytes, exchanges) in &measured {
         text += &format!("interface {interface}, part {from} to part {to}: {exchanges} exchanges of {bytes} bytes\n");
     }
-    if let Some(e) = equal {
+    if let Some(e) = fixed_check {
+        text += &format!("within the bound of the fixed-point conversion: {}\n", yes(e));
+    } else if let Some(e) = equal {
         if out.plan.global.is_some() {
             // another iteration than on one device: not the same bits (the plan's equivalence is a tolerance)
             text += &format!("with a global component the comparison is the plan's residual tolerance: {}\n", yes(e));

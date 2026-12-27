@@ -436,3 +436,47 @@ fn the_settings_and_flags_of_partition() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
+    let dir = scratch("fixed");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [48]\nspacing = 0.1\ndt = 0.0025\nsteps = 300\n\n[coefficients]\nalpha = 1.0\n").unwrap();
+    let map = dir.join("device.yaml");
+    std::fs::write(
+        &map,
+        "version: 1\nnetworks:\n  - {id: radio, kind: wireless, devices: [m0, m1, m2]}\ndevices:\n  - {id: m0, class: mcu, numeric: q15.16}\n  - {id: m1, class: mcu}\n  - {id: m2, class: mcu, numeric: q7.24}\n",
+    )
+    .unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    let report = ok(&["run", s(&out), "--verify-single"]);
+    assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
+    assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
+    assert!(report.trim_end().ends_with("within the bound of the fixed-point conversion: yes"), "{report}");
+    // the numbers the report states: the measured difference is not zero and is within the bound
+    let number_after = |label: &str| -> f64 {
+        let rest = &report[report.find(label).unwrap_or_else(|| panic!("{label}: {report}")) + label.len()..];
+        rest.split(|c: char| c == ' ' || c == ';' || c == '\n').next().unwrap().parse().unwrap()
+    };
+    let bound = number_after("after 300 steps: ");
+    let largest = number_after("in 64-bit floating point: ");
+    assert!(largest > 0.0 && largest <= bound && bound < 0.02, "{report}");
+    // the same bytes every time, and without the comparison the same final values
+    assert_eq!(ok(&["run", s(&out), "--verify-single"]), report);
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    assert_eq!(sha(&ok(&["run", s(&out)])), sha(&report));
+    // the same problem on boards that all compute in 64-bit floating point is the bit-exact run, with other values
+    let floating = dir.join("floating");
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&floating)]);
+    let plain = ok(&["run", s(&floating), "--verify-single"]);
+    assert!(plain.trim_end().ends_with("equal to one device bit for bit: yes"), "{plain}");
+    assert_ne!(sha(&plain), sha(&report));
+    // an equation whose error has no bound is not run in fixed point
+    let wave = dir.join("wave.toml");
+    std::fs::write(&wave, "[problem]\nkind = \"wave\"\ngrid = [48]\nspacing = 0.1\ndt = 0.0025\nsteps = 300\n\n[coefficients]\nc = 1.0\n").unwrap();
+    let out_wave = dir.join("out-wave");
+    ok(&["partition", s(&wave), "--devices", s(&map), "-o", s(&out_wave)]);
+    assert!(fails(&["run", s(&out_wave)], "E_MODE_UNSUPPORTED").contains("fixed-point"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
