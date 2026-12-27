@@ -26,6 +26,8 @@ Written by an AI assistant (Claude Code), 2026-12-27. Branch `561-coupling-graph
 | REQ-AN-4 | `entries::dense_network` | `dense_network_follows_the_weights` |
 | REQ-AN-5 | `entries::mjcf` | `mjcf_gives_joints_tree_and_groups` |
 | Section 21, the seven equations | `template::equations` | `the_seven_equations_differ_in_structure` |
+| REQ-IN-4 (uniform coefficients, box) | `problem_file.rs`: `parse`, `read_file`, `ProblemFile::graph` | `problem_file::tests` (same hashes as the same values in code) |
+| Series J control | `CouplingGraph::stripped` | `coupling::tests::stripped_takes_the_attributes_away` |
 | REQ-ST-2 (values only, no stop) | `template::stability` | used in the tests above |
 
 All of it is `no_std` with `alloc` (`cargo build -p dyne-split --no-default-features`), except `dcg::read_file`
@@ -38,7 +40,8 @@ and `entries::mlp`, which need `std`.
   whole graph. The template's hash does not change, so an analysis kept per template can be reused.
 - REQ-AN-2, the automatic Jacobian of a `VertexModel` (dual numbers or fixed differences): not done. Without a
   declared strength the entry uses the problem's own couplings if it has them, else 1.
-- REQ-IN-4 (the TOML problem file) and REQ-IN-7 (shape from a file): not done; `ProblemInstance` is built in code.
+- REQ-IN-4 with a coefficient per place from a file, and REQ-IN-7 (shape from a voxel file): refused with
+  `E_BAD_INPUT`, not ignored; such a `ProblemInstance` is built in code.
 - REQ-AN-1 for nonlinear models (a representative point): not done.
 
 ## Deviations
