@@ -93,8 +93,8 @@ class DyneFromPython(unittest.TestCase):
             dyne.partition(self.heat, None, missing)
         self.assertEqual((e.exception.code, e.exception.details), ("E_NO_DEVICE_MAP", {}))
         with self.assertRaises(dyne.DyneError) as e:
-            dyne.partition(self.heat, self.map, missing, mode="realtime")
-        self.assertEqual((e.exception.code, e.exception.details["mode"]), ("E_MODE_UNSUPPORTED", "realtime"))
+            dyne.partition(self.heat, self.map, missing, ai_mode="structure-native")
+        self.assertEqual((e.exception.code, e.exception.details["mode"]), ("E_MODE_UNSUPPORTED", "structure-native"))
         with self.assertRaises(dyne.DyneError) as e:
             dyne.partition(os.path.join(self.dir, "no-such.toml"), 2, missing)
         self.assertEqual(e.exception.code, "E_BAD_INPUT")
