@@ -296,11 +296,32 @@ pub struct Settings {
     /// Also work out which decisions the devices and the capacities caused, by matching again without them
     /// (REQ-SP-8). Costs two more matchings.
     pub explain: bool,
+    /// TRIAL ONLY (this branch is never merged): a balance rule laid over the objective, read from the
+    /// environment variable `DYNE_TRIAL_OBJECTIVE` (`A`, `D`; anything else: none).
+    pub trial: Trial,
+}
+
+/// TRIAL ONLY: the variant of the objective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trial {
+    /// The objective as it is.
+    Current,
+    /// Every device's compute within 10 % of its share by speed; if no split does that, the smallest largest
+    /// relative deviation; then T.
+    A,
+    /// A balanced split (within the larger of one unit's compute and 1 % of the share) against the free one: the
+    /// free one only if its T is below 95 % of the balanced one's.
+    D,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true }
+        let trial = match std::env::var("DYNE_TRIAL_OBJECTIVE").as_deref() {
+            Ok("A") => Trial::A,
+            Ok("D") => Trial::D,
+            _ => Trial::Current,
+        };
+        Settings { parts: Parts::All, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, trial }
     }
 }
 
@@ -331,6 +352,9 @@ fn bad_input(place: &str, reason: String) -> SplitError {
 /// The objective of an assignment, smaller is better, compared field by field in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Objective {
+    /// TRIAL ONLY: 0 when every device's compute is within the balance rule in force (always 0 without one);
+    /// otherwise the largest relative deviation from the share by speed, in parts per 10^12.
+    pub imbalance: u128,
     /// The estimated step time `T` in attoseconds.
     pub t_as: u128,
     /// The sum of `strength * bytes` over the cut edges, 64.64 fixed point.
@@ -496,6 +520,9 @@ struct Ctx<'a> {
     /// `edge_start[u]..edge_start[u + 1]`: the edges whose source is unit `u` (edges are sorted by src)
     edge_start: Vec<usize>,
     limit: u64,
+    /// TRIAL ONLY: the balance rule in force: (numerator, denominator) of the allowed relative deviation, and
+    /// whether one unit's compute is allowed as well
+    balance: Option<(u128, u128, bool)>,
     /// every unit's update interval in steps, and the least common multiple of them all
     interval: Vec<u64>,
     interval_lcm: u64,
@@ -678,13 +705,35 @@ impl<'a> Ctx<'a> {
             t = t.max(comp_as[d] + transfer[d] + latency[d]);
         }
         Ok(Eval {
-            objective: Objective { t_as: t, cut_strength_bytes: cut_sb, bytes },
+            objective: Objective { imbalance: self.imbalance(&comp), t_as: t, cut_strength_bytes: cut_sb, bytes },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
             pair,
             net_bytes,
         })
+    }
+
+    /// TRIAL ONLY: see [`Objective::imbalance`].
+    fn imbalance(&self, comp: &[u64]) -> u128 {
+        let Some((num, den, one_unit)) = self.balance else { return 0 };
+        let speed: u128 = self.used.iter().map(|&d| self.supply.devices[d].flops.max(1) as u128).sum();
+        let total: u128 = self.used.iter().map(|&d| comp[d] as u128).sum();
+        let largest_unit = self.demand.units.iter().map(|u| u.compute as u128).max().unwrap_or(0);
+        let mut worst = 0u128;
+        for &d in &self.used {
+            let f = self.supply.devices[d].flops.max(1) as u128;
+            // |C_d - s_d C| * speed  against  tolerance * speed, with s_d C * speed = f * total
+            let dev = (comp[d] as u128 * speed).abs_diff(f * total);
+            let mut allowed = f * total * num / den;
+            if one_unit {
+                allowed = allowed.max(largest_unit * speed);
+            }
+            if dev > allowed {
+                worst = worst.max(dev.saturating_mul(1_000_000_000_000) / (f * total).max(1));
+            }
+        }
+        worst
     }
 
     fn key(&self, dev_of_block: &[usize]) -> Option<Objective> {
@@ -1387,6 +1436,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         edge_fixed,
         edge_start,
         limit: settings.exhaustive_limit,
+        balance: None,
         interval,
         interval_lcm,
         step_rate,
@@ -1563,10 +1613,27 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
     let all: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
     let nd = all.len();
-    let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
-        let ctx = context(demand, supply, settings, used)?;
-        let cands = search(&ctx, settings)?;
-        Ok((ctx, cands))
+    let mut trial_note = String::new();
+    let mut run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
+        let with = |balance: Option<(u128, u128, bool)>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
+            let mut ctx = context(demand, supply, settings, used.clone())?;
+            ctx.balance = balance;
+            let cands = search(&ctx, settings)?;
+            Ok((ctx, cands))
+        };
+        match settings.trial {
+            Trial::Current => with(None),
+            Trial::A => with(Some((1, 10, false))),
+            Trial::D => {
+                let bal = with(Some((1, 100, true)))?;
+                let free = with(None)?;
+                let (tb, tf) = (bal.1[0].objective.t_as, free.1[0].objective.t_as);
+                // the free one only if T(free) < 0.95 T(balanced)
+                let take_free = tf * 100 < tb * 95;
+                trial_note = format!("T_bal_as={tb} T_free_as={tf} bal_imbalance={} chose={}", bal.1[0].objective.imbalance, if take_free { "free" } else { "balanced" });
+                Ok(if take_free { free } else { bal })
+            }
+        }
     };
     // how many groups of units can be separated: with fewer than devices, the spare devices are not used even
     // with parts = all (REQ-SP-7); the fastest are kept, lower number first among equals
@@ -1619,6 +1686,16 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
         }
     };
     let mut m = describe(&ctx, &cands)?;
+    if settings.explain {
+        if let Ok(path) = std::env::var("DYNE_TRIAL_TRACE") {
+            use std::io::Write;
+            let sizes: Vec<String> = m.parts.iter().map(|p| format!("{}:{}", supply.devices[p.device].id, p.units.iter().map(|r| r.1 - r.0 + 1).sum::<usize>())).collect();
+            let cross: u64 = m.interfaces.iter().map(|i| i.variables).sum();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "units={} devices={} sizes=[{}] T_as={} imbalance={} bytes={} interfaces={} faces_or_values={} {} | {}", demand.units.len(), supply.devices.len(), sizes.join(" "), m.objective.t_as, m.objective.imbalance, m.objective.bytes, m.interfaces.len(), cross, trial_note, m.label);
+            }
+        }
+    }
     if settings.explain {
         let mut plain = settings.clone();
         plain.explain = false;
