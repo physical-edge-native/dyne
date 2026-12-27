@@ -21,3 +21,22 @@ Written by an AI assistant (Claude Code), 2026-12-27. Each has the choice made s
 10. **Running a dense network from its coupling graph.** `MlpVertices` reads every input of a row, zero weights
     included, so it runs on `build::mlp`'s problem. The coupling graph leaves zero-weight couplings out
     (REQ-AN-4), so a run on `CouplingGraph::to_problem` needs a model that skips them. Not changed today.
+11. **Additions to the problem file of section 15.2.** The section's form names four kinds and has no place for a
+    velocity, for the one-way pair's interval or for initial values. Added, all optional, so that every file of
+    the section's form reads as before: the kinds `anisotropic_diffusion`, `advection_upwind`, `poisson`,
+    `fourth_order`, `one_way_pair`; `[flow] velocity = [vx, vy]` (metres per second, with sign);
+    `[problem] source_every = N`; `[initial] pattern = "..."`. Are these names acceptable?
+12. **Initial values (area A's question A-13).** Proposal, smallest form first:
+    - `[initial] pattern = "centre_block"` (1 in the central third along every axis, 0 elsewhere; also the meaning
+      of a file without `[initial]`, which is what `dyne-split-run --problem` did before) or `"zero"`.
+      **Implemented.** The pattern is kept beside the instance and is in no hash: it does not change the graph or
+      the split.
+    - `[initial] file = "u0.f64"`: little-endian `f64` values, one per grid point, x fastest, with
+      `sha256 = "..."` beside it, checked on reading and recorded in the plan's `input`. **Not implemented**; the
+      key is refused with `E_BAD_INPUT`.
+    - `[boundary] value = 0.0` for the value outside a `fixed` boundary. **Not implemented**; the value is 0.
+    For `poisson` the pattern is the source term `f` (`solvers::poisson_rhs`).
+13. **When a slow field is updated.** The one-way pair's source is updated in the last step of every
+    `source_every` steps (steps `s` with `(s + 1) % source_every == 0`), which is the executor's convention for
+    update intervals (`exec::ExchangeTable::interval`), so that a run with and without the plan's exchange table
+    gives the same bits.

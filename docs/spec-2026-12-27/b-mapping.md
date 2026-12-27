@@ -26,6 +26,8 @@ Written by an AI assistant (Claude Code), 2026-12-27.
 | `.dcg` | `dcg::{to_text, from_text, read_file}` | |
 | graph hash | `dcg::sha256_hex` | |
 | `template_sha256`, `instance_sha256` | `Template::sha256_hex`, `ProblemInstance::sha256_hex`; also in `Instantiated` | |
+| an equation by name | `entries::equation_template(kind, source_every)`, `entries::EQUATIONS` | The four built-in solvers and the five other templates |
+| the equations' arithmetic | `solvers::GridSolver` | A `VertexModel` on `ProblemFile::graph()`'s problem |
 | the four entries | `entries::{builtin, vertex_model, dense_network, mlp, mjcf}` | |
 | error `E_BAD_INPUT` | `coupling::GraphError { code, place, reason }`, with `From<GraphError> for error::SplitError` | |
 
@@ -39,6 +41,7 @@ Written by an AI assistant (Claude Code), 2026-12-27.
 - `Field::label`: a name for people. It is not in the canonical bytes or the hash and nothing is decided on it
   (REQ-TPL-3, last rule).
 - `FieldTemplate::every`: a field updated every N steps (a slow field coupled one way into a fast one).
+- `Stability::axis`: a condition that belongs to one axis is left out on a grid without that axis.
 - `StencilEntry::upstream`: marks an entry as being on the upstream side of the flow along an axis; the offset is
   mirrored when the instance's flow along that axis is negative.
 

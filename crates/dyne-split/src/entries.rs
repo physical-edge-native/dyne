@@ -38,6 +38,24 @@ pub fn builtin_template(kind: &str) -> Option<Template> {
     }
 }
 
+/// The names [`equation_template`] knows.
+pub const EQUATIONS: [&str; 9] =
+    ["heat", "wave", "vibration", "lbm", "anisotropic_diffusion", "advection_upwind", "poisson", "fourth_order", "one_way_pair"];
+
+/// The template of an equation by its name in a problem file: the built-in solvers of [`builtin_template`] and the
+/// other templates of [`equations`] (`anisotropic_diffusion`, `advection_upwind`, `poisson`, `fourth_order`,
+/// `one_way_pair`). `source_every` is used by `one_way_pair` only.
+pub fn equation_template(kind: &str, source_every: u32) -> Option<Template> {
+    match kind {
+        "anisotropic_diffusion" => Some(equations::anisotropic_diffusion()),
+        "advection_upwind" => Some(equations::advection_upwind()),
+        "poisson" => Some(equations::poisson()),
+        "fourth_order" => Some(equations::fourth_order()),
+        "one_way_pair" => Some(equations::one_way_pair(source_every.max(1))),
+        _ => builtin_template(kind),
+    }
+}
+
 /// Entry 1: the coupling graph of a built-in solver (`heat` needs the coefficient `alpha`; `wave`: `c`;
 /// `vibration`: `k` and `m`; `lbm`: `tau`).
 pub fn builtin(kind: &str, instance: &ProblemInstance) -> Result<Instantiated, GraphError> {

@@ -154,6 +154,8 @@ pub struct Stability {
     pub above: bool,
     /// The condition is necessary but not sufficient; a report must say so.
     pub necessary_only: bool,
+    /// `Some(axis)`: the condition belongs to that axis and is left out on a grid that does not have it.
+    pub axis: Option<u8>,
 }
 
 /// What the equation decides about one field.
@@ -264,7 +266,13 @@ impl Template {
                     s.value.canonical(&mut t);
                     t.push_str(",\"limit\":");
                     s.limit.canonical(&mut t);
-                    let _ = write!(t, ",\"above\":{},\"necessary_only\":{}}}", s.above, s.necessary_only);
+                    let _ = write!(t, ",\"above\":{},\"necessary_only\":{},\"axis\":", s.above, s.necessary_only);
+                    match s.axis {
+                        Some(a) => {
+                            let _ = write!(t, "{a}}}");
+                        }
+                        None => t.push_str("null}"),
+                    }
                     t
                 })
                 .collect();
@@ -955,6 +963,9 @@ pub fn stability(template: &Template, instance: &ProblemInstance) -> Result<Vec<
     let mut out = Vec::new();
     for (i, f) in template.fields.iter().enumerate() {
         for (k, s) in f.stability.iter().enumerate() {
+            if s.axis.is_some_and(|a| a as usize >= instance.grid.len()) {
+                continue;
+            }
             let place = format!("fields[{i}].stability[{k}]");
             let err = |r: String| GraphError::new(place.clone(), r);
             let limit = s.limit.eval(&|v| ctx.var(v, None)).map_err(err)?;
@@ -1046,6 +1057,7 @@ pub mod equations {
             limit: Formula::new(r(1, 2), &[("ndim", -1)]),
             above: false,
             necessary_only: false,
+            axis: None,
         }];
         Template::single(f)
     }
@@ -1063,6 +1075,7 @@ pub mod equations {
             limit: Formula::of(&[("ndim", -1)]),
             above: false,
             necessary_only: false,
+            axis: None,
         }];
         Template::single(f)
     }
@@ -1081,6 +1094,7 @@ pub mod equations {
             limit: Formula::of(&[("ndim", -1)]),
             above: false,
             necessary_only: false,
+            axis: None,
         }];
         Template::single(f)
     }
@@ -1112,6 +1126,7 @@ pub mod equations {
             limit: Formula::constant(r(1, 2)),
             above: true,
             necessary_only: true,
+            axis: None,
         }];
         Template::single(f)
     }
@@ -1130,6 +1145,7 @@ pub mod equations {
                 limit: Formula::new(r(1, 2), &[("ndim", -1)]),
                 above: false,
                 necessary_only: false,
+                axis: Some(a as u8),
             })
             .collect();
         Template::single(f)
@@ -1154,6 +1170,7 @@ pub mod equations {
                 limit: Formula::of(&[("ndim", -1)]),
                 above: false,
                 necessary_only: false,
+                axis: Some(a as u8),
             });
         }
         let mut f = field("advection", stencil);
@@ -1201,6 +1218,7 @@ pub mod equations {
             limit: Formula::constant(r(1, 8)),
             above: false,
             necessary_only: false,
+            axis: None,
         }];
         Template::single(f)
     }
@@ -1220,6 +1238,7 @@ pub mod equations {
                 limit: Formula::new(r(1, 2), &[("ndim", -1)]),
                 above: false,
                 necessary_only: false,
+                axis: None,
             }];
             f
         };

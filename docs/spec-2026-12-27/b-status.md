@@ -28,7 +28,9 @@ Written by an AI assistant (Claude Code), 2026-12-27. Branch `561-coupling-graph
 | REQ-AN-4 | `entries::dense_network` | `dense_network_follows_the_weights` |
 | REQ-AN-5 | `entries::mjcf` | `mjcf_gives_joints_tree_and_groups` |
 | Section 21, the seven equations | `template::equations` | `the_seven_equations_differ_in_structure` |
-| REQ-IN-4 (uniform coefficients, box) | `problem_file.rs`: `parse`, `read_file`, `ProblemFile::graph` | `problem_file::tests` (same hashes as the same values in code) |
+| REQ-IN-4 (uniform coefficients, box), for every template of `template::equations` | `problem_file.rs`: `parse`, `read_file`, `ProblemFile::{template, graph}`; `entries::equation_template` | `problem_file::tests` (same graph, template and instance hashes as the same values in code, for all nine kinds) |
+| Arithmetic of the equations a problem file names (heat, wave, vibration, anisotropic diffusion, upwind advection, fourth order, the one-way pair) | `solvers.rs`: `GridSolver` (a `VertexModel`), `poisson_rhs` | `tests/problem_solvers.rs`: each bit-exact against one device under the matcher's split for 2 and 4 devices, in 1, 2 and 3 dimensions, with both executors; a Poisson file through `global::solve_plan` |
+| Initial values of a problem file (question A-13), named patterns only | `problem_file::Initial` (`centre_block`, `zero`) | `problem_file::tests::initial_patterns_and_extras` |
 | Series J control | `CouplingGraph::stripped` | `coupling::tests::stripped_takes_the_attributes_away` |
 | REQ-ST-2 (values only, no stop) | `template::stability` | used in the tests above |
 
@@ -39,6 +41,9 @@ and `entries::mlp`, which need `std`.
 
 - REQ-IR-6, the command-line flag `--from-graph`: the reader is here; the flag belongs to the commands.
 - REQ-AN-2 by dual numbers: not done; the fixed-step central difference is (`entries::vertex_model_analysed`).
+- Arithmetic for `lbm` (it is in dyne-native), and for coefficients per place and solid cells: `GridSolver::new`
+  stops with `E_MODE_UNSUPPORTED`; the plan can still be made.
+- Initial values from a file, and a fixed boundary's value other than 0: proposed in `b-questions.md`, not done.
 - REQ-IN-4 with a coefficient per place from a file, and REQ-IN-7 (shape from a voxel file): refused with
   `E_BAD_INPUT`, not ignored; such a `ProblemInstance` is built in code.
 
