@@ -53,11 +53,14 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// A non-negative rational number. Not reduced on construction; compare with [`Ratio::cmp_value`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ratio {
-    pub num: u128,
-    pub den: u128,
+pub use crate::coupling::{Kind, Reach};
+use crate::error::SplitError;
+/// The crate's exact rational number, under the name this module uses for it.
+pub use crate::rational::Rational as Ratio;
+
+/// `num / den` (`den` must not be zero).
+pub fn ratio(num: u128, den: u128) -> Ratio {
+    Ratio::new(num, den).expect("a non-zero denominator")
 }
 
 fn gcd(mut a: u128, mut b: u128) -> u128 {
@@ -69,70 +72,19 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-impl Ratio {
-    pub const ZERO: Ratio = Ratio { num: 0, den: 1 };
-    pub const ONE: Ratio = Ratio { num: 1, den: 1 };
-
-    pub fn new(num: u128, den: u128) -> Ratio {
-        assert!(den != 0, "zero denominator");
-        Ratio { num, den }
+/// A rational as 64.64 fixed point, rounded down, saturating.
+fn fixed(r: Ratio) -> u128 {
+    let whole = r.num() / r.den();
+    if whole > u64::MAX as u128 {
+        return u128::MAX;
     }
-
-    /// The same value in lowest terms.
-    pub fn reduced(self) -> Ratio {
-        let g = gcd(self.num, self.den).max(1);
-        Ratio { num: self.num / g, den: self.den / g }
+    // rest < den; (rest << 64) may overflow for a huge denominator: shift both down first
+    let (mut rest, mut den) = (r.num() % r.den(), r.den());
+    while rest > (u128::MAX >> 64) {
+        rest >>= 1;
+        den >>= 1;
     }
-
-    /// `num/den` in lowest terms, as the partition plan writes rationals.
-    pub fn text(self) -> String {
-        let r = self.reduced();
-        format!("{}/{}", r.num, r.den)
-    }
-
-    /// The value as 64.64 fixed point, rounded down, saturating.
-    pub fn fixed(self) -> u128 {
-        let r = self.reduced();
-        let whole = r.num / r.den;
-        let rest = r.num % r.den;
-        if whole > u64::MAX as u128 {
-            return u128::MAX;
-        }
-        // rest < den; (rest << 64) may overflow for a huge denominator: shift both down first
-        let (mut rest, mut den) = (rest, r.den);
-        while rest > (u128::MAX >> 64) {
-            rest >>= 1;
-            den >>= 1;
-        }
-        (whole << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
-    }
-
-    /// Compares the values of two rationals.
-    pub fn cmp_value(self, other: Ratio) -> core::cmp::Ordering {
-        self.fixed().cmp(&other.fixed())
-    }
-}
-
-/// The kind of a dependency (REQ-IR-3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Kind {
-    /// A flux: what one side loses the other gains.
-    Flux,
-    /// A condition that must hold at all times; never cut.
-    Constraint,
-    /// Information only.
-    Info,
-}
-
-/// How far one step of a field reaches (REQ-IR-4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-    /// At most `hops` units away.
-    Finite { hops: u32 },
-    /// Everywhere, but small beyond a length (the length is not used by the matcher in exact mode).
-    Decaying,
-    /// Everywhere in one step.
-    Global,
+    (whole << 64) | ((rest << 64) / den.max(1)).min(u64::MAX as u128)
 }
 
 /// One unit of the model, as the matcher sees it.
@@ -251,7 +203,7 @@ impl Supply {
             wireless: false,
             capacity_bps,
             latency_ns,
-            energy_j_per_bit: Ratio::new(1, 1_000_000_000),
+            energy_j_per_bit: ratio(1, 1_000_000_000),
         }];
         let paths = (0..n)
             .map(|a| (0..n).map(|b| (a != b).then(|| SupplyPath { devices: vec![a, b], networks: vec![0] })).collect())
@@ -367,29 +319,12 @@ impl Settings {
     }
 }
 
-/// A structured failure of the matcher: a code of the instructions' section 16, a message, and details as
-/// key and value pairs in a fixed order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MatchError {
-    pub code: &'static str,
-    pub message: String,
-    pub details: Vec<(String, String)>,
-}
+/// The matcher's failures are the crate's structured errors ([`crate::error::SplitError`]).
+pub type MatchError = SplitError;
 
-impl MatchError {
-    fn new(code: &'static str, message: String, details: &[(&str, String)]) -> MatchError {
-        MatchError { code, message, details: details.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() }
-    }
+fn bad_input(place: &str, reason: String) -> SplitError {
+    SplitError::bad_input(place, reason)
 }
-
-impl core::fmt::Display for MatchError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-#[cfg(feature = "std")]
-impl std::error::Error for MatchError {}
 
 /// The objective of an assignment, smaller is better, compared field by field in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -600,11 +535,7 @@ impl<'a> Ctx<'a> {
         }
         if self.all_used {
             if let Some(&d) = self.used.iter().find(|&&d| count[d] == 0) {
-                return Err(MatchError::new(
-                    "E_BAD_INPUT",
-                    format!("device {} would get no unit although every device must get a part", s.devices[d].id),
-                    &[("place", "settings.parts".to_string()), ("reason", "an empty part with parts = all".to_string())],
-                ));
+                return Err(bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", s.devices[d].id)));
             }
         }
         // values sent: each unit once to every other device that reads it
@@ -644,11 +575,7 @@ impl<'a> Ctx<'a> {
         }
         for &d in &self.used {
             if mem[d] > self.mem_limit[d] {
-                return Err(MatchError::new(
-                    "E_INFEASIBLE_MEMORY",
-                    format!("device {} would need {} bytes and may use {}", s.devices[d].id, mem[d], self.mem_limit[d]),
-                    &[("needed_bytes", mem[d].to_string()), ("available_bytes", self.mem_limit[d].to_string())],
-                ));
+                return Err(SplitError::infeasible_memory(mem[d], self.mem_limit[d]));
             }
         }
         // per network: bytes of all interfaces through it
@@ -663,11 +590,7 @@ impl<'a> Ctx<'a> {
                 }
                 bytes += w;
                 let Some(path) = &s.paths[a][b] else {
-                    return Err(MatchError::new(
-                        "E_TOPOLOGY_DISCONNECTED",
-                        format!("devices {} and {} must exchange values but no network joins them", s.devices[a].id, s.devices[b].id),
-                        &[("components", format!("{} | {}", s.devices[a].id, s.devices[b].id))],
-                    ));
+                    return Err(SplitError::topology_disconnected(components(s)));
                 };
                 for &n in &path.networks {
                     net_bytes[n] += w;
@@ -678,10 +601,10 @@ impl<'a> Ctx<'a> {
         // a wireless network is shared: what passes it must fit its effective bandwidth (REQ-MAP-7).
         // bits per second = rated bytes * 8 * step rate / interval_lcm
         for (n, net) in s.networks.iter().enumerate() {
-            let lhs = net_rated[n].saturating_mul(8).saturating_mul(self.step_rate.num);
-            let rhs = (net.capacity_bps as u128).saturating_mul(self.step_rate.den).saturating_mul(self.interval_lcm as u128);
+            let lhs = net_rated[n].saturating_mul(8).saturating_mul(self.step_rate.num());
+            let rhs = (net.capacity_bps as u128).saturating_mul(self.step_rate.den()).saturating_mul(self.interval_lcm as u128);
             if net.wireless && lhs > rhs {
-                let load = Ratio::new(lhs, self.step_rate.den * self.interval_lcm as u128);
+                let load = ratio(lhs, self.step_rate.den() * self.interval_lcm as u128);
                 // the interface with the most bytes on this network (lowest devices on ties)
                 let mut worst: Option<(u64, usize, usize)> = None;
                 for a in 0..nd {
@@ -692,16 +615,17 @@ impl<'a> Ctx<'a> {
                         }
                     }
                 }
-                let (_, a, b) = worst.unwrap_or((0, 0, 0));
-                return Err(MatchError::new(
-                    "E_INFEASIBLE_BANDWIDTH",
-                    format!("network {} would carry {} bits per second and has {}", net.id, load.text(), net.capacity_bps),
-                    &[
-                        ("interface", format!("{} - {}", s.devices[a].id, s.devices[b].id)),
-                        ("needed_bps", load.text()),
-                        ("network_bps", net.capacity_bps.to_string()),
-                    ],
-                ));
+                let (_, wa, wb) = worst.unwrap_or((0, 0, 0));
+                // its number: interfaces are numbered by their devices
+                let mut index = 0u64;
+                for a in 0..nd {
+                    for b in a + 1..nd {
+                        if (a, b) < (wa, wb) && pair[a * nd + b] + pair[b * nd + a] > 0 {
+                            index += 1;
+                        }
+                    }
+                }
+                return Err(SplitError::infeasible_bandwidth(index, net.id.clone(), (load.num().div_ceil(load.den())).min(u64::MAX as u128) as u64, net.capacity_bps));
             }
         }
         let mut transfer = vec![0u128; nd];
@@ -760,6 +684,27 @@ impl<'a> Ctx<'a> {
     fn key(&self, dev_of_block: &[usize]) -> Option<Objective> {
         self.eval(dev_of_block).map(|e| e.objective)
     }
+}
+
+/// The groups of devices that no network joins, as lists of device identifiers.
+fn components(s: &Supply) -> Vec<Vec<String>> {
+    let nd = s.devices.len();
+    let mut comp = vec![usize::MAX; nd];
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for d in 0..nd {
+        if comp[d] != usize::MAX {
+            continue;
+        }
+        let c = out.len();
+        out.push(Vec::new());
+        for e in d..nd {
+            if e == d || s.paths[d][e].is_some() {
+                comp[e] = c;
+                out[c].push(s.devices[e].id.clone());
+            }
+        }
+    }
+    out
 }
 
 struct Candidate {
@@ -1212,12 +1157,12 @@ fn refine(ctx: &Ctx, assign: &mut [usize], objective: &mut Objective, budget: &m
 fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used: Vec<usize>) -> Result<Ctx<'a>, MatchError> {
     let n = demand.units.len();
     let nd = supply.devices.len();
-    let bad = |place: &str, reason: String| MatchError::new("E_BAD_INPUT", reason.clone(), &[("place", place.to_string()), ("reason", reason)]);
+    let bad = |place: &str, reason: String| bad_input(place, reason);
     if n == 0 {
         return Err(bad("graph.units", "the coupling graph has no unit".to_string()));
     }
     if nd == 0 || used.is_empty() {
-        return Err(MatchError::new("E_NO_DEVICE_MAP", "no device map was given, or it has no device".to_string(), &[]));
+        return Err(SplitError::no_device_map());
     }
     for (i, e) in demand.edges.iter().enumerate() {
         if e.src >= n || e.dst >= n || e.src == e.dst {
@@ -1296,22 +1241,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                     return Err(bad(&format!("graph.units[{u}].pin"), format!("device {pin} is not in the device map")));
                 };
                 if block_pin[b].is_some_and(|p| p != d) {
-                    return Err(MatchError::new(
-                        "E_PINNED_CONFLICT",
-                        format!("unit {u} is fixed to {pin} but shares a group with a unit fixed to {}", supply.devices[block_pin[b].unwrap()].id),
-                        &[("unit", u.to_string()), ("device", pin.clone())],
-                    ));
+                    return Err(SplitError::pinned_conflict(us.iter().filter(|&&v| demand.units[v].pin.is_some()).map(|&v| v as u64), [supply.devices[block_pin[b].unwrap()].id.clone(), pin.clone()]));
                 }
                 block_pin[b] = Some(d);
             }
             if let Some(s) = &x.sensor {
                 if !block_sensors[b].contains(s) {
                     if !used.iter().any(|&d| supply.devices[d].sensors.contains(s)) {
-                        return Err(MatchError::new(
-                            "E_NO_SENSOR_DEVICE",
-                            format!("unit {u} uses a {s} sensor and no device can read one"),
-                            &[("unit", u.to_string()), ("sensor", s.clone())],
-                        ));
+                        return Err(SplitError::no_sensor_device(u as u64, s.clone()));
                     }
                     block_sensors[b].push(s.clone());
                 }
@@ -1321,21 +1258,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         let largest = used.iter().map(|&d| mem_limit[d]).max().unwrap_or(0);
         if us.len() > 1 && block_memory[b] > largest {
             let group = us.iter().find_map(|&u| demand.units[u].group);
-            return Err(MatchError::new(
-                "E_CONSTRAINT_TOO_LARGE",
-                format!(
-                    "the {} units that must share a device (first unit {}) need {} bytes; the largest device may use {}",
-                    us.len(),
-                    us[0],
-                    block_memory[b],
-                    largest
-                ),
-                &[
-                    ("group", group.map_or_else(|| format!("units joined to unit {}", us[0]), |g| g.to_string())),
-                    ("needed_bytes", block_memory[b].to_string()),
-                    ("largest_device_bytes", largest.to_string()),
-                ],
-            ));
+            return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
         }
     }
     let mut block_nb: Vec<Vec<usize>> = vec![Vec::new(); nb];
@@ -1355,14 +1278,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         v.sort_unstable();
         v.dedup();
     }
-    let edge_fixed = demand.edges.iter().map(|e| e.strength.fixed()).collect();
-    let step_rate = demand.units.iter().map(|u| u.rate_hz).fold(Ratio::ZERO, |m, r| if r.cmp_value(m).is_gt() { r } else { m }).reduced();
+    let edge_fixed = demand.edges.iter().map(|e| fixed(e.strength)).collect();
+    let step_rate = demand.units.iter().map(|u| u.rate_hz).fold(Ratio::ZERO, |m, r| if r > m { r } else { m });
     let mut interval = Vec::with_capacity(n);
     let mut interval_lcm: u64 = 1;
     for (u, x) in demand.units.iter().enumerate() {
         // step rate / the unit's rate, which must be a whole number of steps
         let r = x.rate_hz;
-        let (num, den) = (step_rate.num * r.den, step_rate.den * r.num);
+        let (num, den) = (step_rate.num() * r.den(), step_rate.den() * r.num());
         if den == 0 || num % den != 0 || num / den > 1_000_000 {
             return Err(bad(
                 &format!("graph.units[{u}].rate_hz"),
@@ -1408,7 +1331,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             ctx.used.len(),
             nb
         );
-        return Err(MatchError::new("E_BAD_INPUT", reason.clone(), &[("place", "settings.parts".to_string()), ("reason", reason)]));
+        return Err(bad_input("settings.parts", reason));
     }
     let mut cands: Vec<Candidate> = Vec::new();
     let add = |label: String, assign: Vec<usize>, objective: Objective, cands: &mut Vec<Candidate>| {
@@ -1492,11 +1415,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         };
         return Err(match ctx.eval_why(&a) {
             Err(e) => e,
-            Ok(_) => MatchError::new(
-                "E_BAD_INPUT",
-                "no assignment keeps the units that are fixed to devices where they must be".to_string(),
-                &[("place", "graph.units.pin".to_string()), ("reason", "fixed units and sensors leave no assignment".to_string())],
-            ),
+            Ok(_) => bad_input("graph.units.pin", "the units fixed to devices and the sensors leave no assignment".to_string()),
         });
     }
     Ok(cands)
@@ -1642,10 +1561,10 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
     let widen = |r: &mut Option<(Ratio, Ratio)>, x: Ratio| match r {
         None => *r = Some((x, x)),
         Some((lo, hi)) => {
-            if x.cmp_value(*lo).is_lt() {
+            if x < *lo {
                 *lo = x;
             }
-            if x.cmp_value(*hi).is_gt() {
+            if x > *hi {
                 *hi = x;
             }
         }
@@ -1692,7 +1611,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             widen(&mut a.base, b);
         }
         for u in [e.src, e.dst] {
-            if demand.units[u].rate_hz.cmp_value(a.rate).is_gt() {
+            if demand.units[u].rate_hz > a.rate {
                 a.rate = demand.units[u].rate_hz;
             }
         }
@@ -1720,10 +1639,10 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             if dir.bytes == 0 {
                 continue;
             }
-            let add = Ratio::new(dir.bytes as u128 * 8 * step_rate.num, step_rate.den * dir.period_steps as u128);
+            let add = ratio(dir.bytes as u128 * 8 * step_rate.num(), step_rate.den() * dir.period_steps as u128);
             for &nw in &path.networks {
                 let cur = net_bits[nw];
-                net_bits[nw] = Ratio::new(cur.num * add.den + add.num * cur.den, cur.den * add.den).reduced();
+                net_bits[nw] = cur.checked_add(add).expect("a network's load fits");
             }
         }
         let (smin, smax) = x.strength.unwrap_or((Ratio::ZERO, Ratio::ZERO));
@@ -1736,7 +1655,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             variables,
             a_to_b,
             b_to_a,
-            rate_hz: x.rate.reduced(),
+            rate_hz: x.rate,
             link: path.devices.clone(),
             networks: path.networks.clone(),
             iterative: x.fields.iter().any(|&f| demand.fields[f].iterative),

@@ -5,7 +5,7 @@
 use dyne_split::matching::*;
 
 fn unit(field: usize) -> DemandUnit {
-    DemandUnit { field, compute: 10, memory: 16, rate_hz: Ratio::new(1000, 1), pin: None, group: None, sensor: None, pos: None }
+    DemandUnit { field, compute: 10, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, pos: None }
 }
 
 fn field(name: &str) -> DemandField {
@@ -13,7 +13,7 @@ fn field(name: &str) -> DemandField {
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, strength: (u128, u128)) -> DemandEdge {
-    DemandEdge { src, dst, kind, bytes: 4, strength: Ratio::new(strength.0, strength.1), base: None, factor: None, raw: false, span: 1 }
+    DemandEdge { src, dst, kind, bytes: 4, strength: ratio(strength.0, strength.1), base: None, factor: None, raw: false, span: 1 }
 }
 
 /// An `nx` by `ny` grid, unit `j * nx + i`; `sx`, `sy` are the strengths of the edges along x and y (`None`: no
@@ -65,7 +65,7 @@ fn a_chain_on_two_equal_devices_is_halved_with_one_shared_flux() {
     assert_eq!((i.a_to_b.units.clone(), i.b_to_a.units.clone()), (vec![5], vec![6]));
     assert_eq!((i.a_to_b.halo_width, i.a_to_b.period_steps, i.a_to_b.bytes), (1, 1, 4));
     // 4 bytes each way at 1000 steps per second
-    assert_eq!(m.networks[0].load_bps.reduced(), Ratio::new(64_000, 1));
+    assert_eq!(m.networks[0].load_bps, ratio(64_000, 1));
 }
 
 #[test]
@@ -131,8 +131,8 @@ fn constraint_edges_and_groups_are_never_cut() {
     let mut small = wired(2);
     small.devices.iter_mut().for_each(|x| x.memory_bytes = 30);
     let e = match_split(&d, &small, &Settings::default()).unwrap_err();
-    assert_eq!(e.code, "E_CONSTRAINT_TOO_LARGE");
-    assert_eq!(e.details[1], ("needed_bytes".to_string(), "32".to_string()));
+    assert_eq!(e.code.as_str(), "E_CONSTRAINT_TOO_LARGE");
+    assert_eq!(e.details.get("required_bytes"), Some(&dyne_split::error::Json::UInt(32)));
 }
 
 /// Two pairs of devices, each pair on its own wired network, joined by a thin wireless network through devices 1
@@ -144,7 +144,7 @@ fn two_groups() -> Supply {
         wireless,
         capacity_bps: bps,
         latency_ns: if wireless { 5_000_000 } else { 1_000_000 },
-        energy_j_per_bit: Ratio::new(1, 1_000_000_000),
+        energy_j_per_bit: ratio(1, 1_000_000_000),
     };
     Supply::from_networks(
         (0..4).map(dev).collect(),
@@ -162,7 +162,7 @@ fn the_thin_network_carries_the_smallest_interface() {
     let m = match_split(&d, &s, &Settings::default()).unwrap();
     let thin = &m.networks[2];
     // only one interface of 4 values each way passes the thin network
-    assert_eq!(thin.load_bps.reduced(), Ratio::new(4 * 4 * 2 * 8 * 1000, 1), "{} {:?}", m.label, m.interfaces);
+    assert_eq!(thin.load_bps, ratio(4 * 4 * 2 * 8 * 1000, 1), "{} {:?}", m.label, m.interfaces);
     for i in &m.interfaces {
         assert_eq!(i.link.len(), i.networks.len() + 1);
     }
