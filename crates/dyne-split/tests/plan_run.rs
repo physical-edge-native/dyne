@@ -176,3 +176,61 @@ fn a_plan_that_contradicts_the_graph_is_refused_and_the_runtime_sends_nothing_th
     let r = run_table(&problem, &table, &Relax { problem: &problem }, 3);
     assert!(matches!(r, Err(ExecError::MissingValue { .. })), "{r:?}");
 }
+
+/// Heat in flux form: the flux through a face is `r * (lo - hi)`, and a vertex adds what flows in.
+struct FluxHeat;
+
+impl dyne_split::exec::FluxModel for FluxHeat {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        ((v * 37 + 11) % 101) as f64 * 0.37
+    }
+    fn value(&self, _v: usize, s: &f64) -> f64 {
+        *s
+    }
+    fn flux(&self, _lo: usize, _hi: usize, a: f64, b: f64) -> f64 {
+        0.2 * (a - b)
+    }
+    fn apply(&self, _v: usize, _step: u64, own: &f64, inflow: &[(usize, f64)]) -> f64 {
+        inflow.iter().fold(*own, |x, &(_, f)| x + f)
+    }
+}
+
+#[test]
+fn a_cut_flux_edge_gives_one_shared_flux_computed_by_the_lower_part() {
+    use dyne_split::exec::run_flux;
+    // an 8 by 6 grid of heat cells
+    let (nx, ny) = (8usize, 6usize);
+    let mut d = Demand { units: vec![unit(0, 1000); nx * ny], edges: Vec::new(), fields: vec![field("field 0")] };
+    for j in 0..ny {
+        for i in 0..nx {
+            let k = j * nx + i;
+            if i + 1 < nx {
+                d.edges.push(edge(k, k + 1, Kind::Flux, 1));
+                d.edges.push(edge(k + 1, k, Kind::Flux, 1));
+            }
+            if j + 1 < ny {
+                d.edges.push(edge(k, k + nx, Kind::Flux, 1));
+                d.edges.push(edge(k + nx, k, Kind::Flux, 1));
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    let plan = make(&d, &wired(4));
+    let problem = d.problem();
+    let part = plan.part_of_units(d.units.len()).unwrap();
+    let split = run_flux(&problem, &part, &FluxHeat, 80).unwrap();
+    let single = run_flux(&problem, &vec![0; part.len()], &FluxHeat, 80).unwrap();
+    assert!(split.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(single.measured.is_empty());
+    // what the plan says about every flux interface is what ran: the owner is the lower part, one flux per face
+    assert_eq!(split.measured.len(), plan.interfaces.len());
+    for (m, i) in split.measured.iter().zip(&plan.interfaces) {
+        assert_eq!((m.a, m.b, Some(m.owner), m.faces, m.exchanges), (i.a, i.b, i.owner, i.variables, 80));
+        assert_eq!(i.kind, Kind::Flux);
+    }
+    // heat is conserved up to rounding: the total moves by far less than one flux
+    let before: f64 = (0..nx * ny).map(|v| ((v * 37 + 11) % 101) as f64 * 0.37).sum();
+    let after: f64 = split.values.iter().sum();
+    assert!((before - after).abs() < 1e-9 * before, "{before} {after}");
+}

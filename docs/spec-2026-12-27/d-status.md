@@ -40,7 +40,7 @@ model (for example the K-layer halo of `dyne-native`).
 | REQ-MATCH-3 (laying one on the other) | Done for exact mode | `matching::match_split` | `tests/matching.rs` |
 | REQ-MATCH-4 (not by connectivity, balance or devices alone) | Done: the same model on another map, and another equation on the same map, change the split or the exchange settings | `tests/matching.rs`, `tests/partition_equations.rs` | |
 | REQ-SP-1 (constraints, groups, raw-data edges never cut; `E_CONSTRAINT_TOO_LARGE`) | Done | `matching::context` | `tests/matching.rs` |
-| REQ-SP-3 (one shared flux per face, owned by the lower part) | Recorded in the plan (`kind`, `owner`, `variables`, `guarantees.conservation`, a decision per flux interface). The runtime exchanges values, not fluxes: see "Not done" | `plan::build_plan` | `tests/plan.rs` |
+| REQ-SP-3 (one shared flux per face, owned by the lower part) | Recorded in the plan (`kind`, `owner`, `variables`, `guarantees.conservation`, a decision per flux interface). `exec::run_flux` runs a solver written in flux form that way: the owner computes each shared face's flux once and sends it. Dyne's existing solvers are in value form and keep exchanging values: see "Not done" | `plan::build_plan`, `exec::FluxModel`, `exec::run_flux` | `tests/plan.rs`, `tests/plan_run.rs` |
 | REQ-SP-4 (global component, `E_GLOBAL_WITHOUT_COARSE`) | Done | `plan::build_plan`, `global::solve_plan` | `tests/plan.rs`, `tests/global_poisson.rs` |
 | REQ-SP-7, exact mode (`T`, ties, `parts = all` and `auto`) | Done; exact for small inputs, a deterministic heuristic for large ones | `matching::match_split` | `tests/matching.rs` |
 | REQ-SP-8 (reasons) | Done except `geometry` as a source (the share of edges a shape removed is known per field, not per interface) | `plan::decisions` | `tests/partition_equations.rs` |
@@ -48,7 +48,7 @@ model (for example the K-layer halo of `dyne-native`).
 | REQ-SP-5 (memory at 90 %), REQ-SP-6 (pins), REQ-MAP-9 (sensor devices), REQ-MAP-7 (shared wireless bandwidth) | Checked by the matcher although they are later stages: `E_INFEASIBLE_MEMORY`, `E_PINNED_CONFLICT`, `E_NO_SENSOR_DEVICE`, `E_INFEASIBLE_BANDWIDTH`, `E_TOPOLOGY_DISCONNECTED` | `matching` | `tests/matching.rs` (memory, bandwidth, constraint) |
 | REQ-PLAN-1 (`plan.json`) | Done; see the open questions for the keys the instructions leave open | `plan::PartitionPlan::to_json` | `tests/plan.rs` |
 | REQ-EXC-1 (exchange settings) | Done | `plan::build_plan` from `matching::Direction` | `tests/plan.rs`, `tests/partition_equations.rs` |
-| REQ-EXC-2 (the runtime follows the plan; measured equals planned; `E_PLAN_INVALID`) | Done for the sequential executor and the one with a thread per device. Not for the virtual network and the simulated boards | `exec::run_table`, `threads::run_threads_table`, `plan::PartitionPlan::exchange_table`, `verify`, `expected_exchange` | `tests/plan_run.rs` |
+| REQ-EXC-2 (the runtime follows the plan; measured equals planned; `E_PLAN_INVALID`) | Done for the sequential executor, the one with a thread per device and the virtual network (loss, delay, reordering). Not for the simulated boards | `exec::run_table`, `threads::run_threads_table`, `netrun::run_virtnet_table`, `pipeline::run_partitioned`, `plan::PartitionPlan::exchange_table`, `verify`, `expected_exchange` | `tests/plan_run.rs` |
 | REQ-GL-1 (summary up, coarse problem, correction down, one device) | Done on the Poisson equation | `global::solve_plan` | `tests/global_poisson.rs` |
 | REQ-DET-1 | Integers, rationals and fixed point in every decision; ordered containers; the same bytes on repeated runs | | `tests/plan.rs`, `tests/matching.rs` |
 | REQ-MAP-1 (the generated map of `--nodes` is recorded) | Done: `analysis.notes` | `plan::partition_graph` | `tests/partition_equations.rs` |
@@ -59,13 +59,19 @@ One call for everything: `plan::partition_instance(template, instance, device ma
 
 ## 2. Not done, and what is next
 
-- **The existing runtimes.** `exec::run` and `threads::run_threads` now build the table their code had fixed
-  (`ExchangeTable::from_split`) and run through the table path, so every existing bit-exact test exercises it.
-  `netrun::run_virtnet`, `boards_sim` and `pipeline::split_and_run` are unchanged: they still derive the exchange from
-  the problem graph and the split. Next: give them the table too.
-- **Flux form at run time (REQ-SP-3).** The plan records the shared flux; the executors exchange the values on both
-  sides of a face, as Dyne's solvers do today, which keeps the existing bit-exact results. An executor that computes
-  one flux per face on the owner and sends it needs a solver written in flux form; it is not written.
+- **The existing runtimes.** `exec::run`, `threads::run_threads` and `netrun::run_virtnet` now build the table their
+  code had fixed (`ExchangeTable::from_split`) and run through the table path, so every existing bit-exact test
+  exercises it. `pipeline::run_partitioned` runs a plan. `boards_sim` (the simulated boards running `split-actor`) and
+  `pipeline::split_and_run_on_boards` are unchanged: a board's configuration (`board::BoardConfig`) is still made from
+  the problem graph and the split, with one exchange per step. Next: make the board configuration from the plan.
+- **Flux form for the built-in solvers (REQ-SP-3).** `exec::run_flux` runs a solver given as fluxes through faces,
+  with the shared flux computed once by the lower part, bit-exact against one device. The built-in solvers (heat,
+  wave, the actors on the boards) are in value form: both sides read the two values of a face. They are not
+  rewritten, so that today's bit-exact reference results stay; for them the plan's `owner` and `variables` describe
+  the interface, and the exchange carries values. In flux form the traffic of an interface is `variables` fluxes
+  one way and the other part's border values the other way, which equals the plan's `bytes_a_to_b` and
+  `bytes_b_to_a` only when every border unit has one face on the interface (a straight cut of a nearest-neighbour
+  stencil).
 - **Real-time mode, the cloud rule (REQ-MAP-10), positions as the first placement (REQ-MAP-4), power budget
   (REQ-MAP-6 beyond recording `power_w`), fallback plans** — later stages; `fallbacks` is empty.
 - **REQ-GL-2** (iteration count nearly constant in the number of parts) and the estimate of the iteration count:

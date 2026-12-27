@@ -17,9 +17,11 @@ this file. Each item says what was done in the meantime.
    `exchange.bytes_a_to_b` and `exchange.bytes_b_to_a` are added, and `load_bps` counts both directions.
 3. **Flux interfaces at run time (REQ-SP-3).** With one shared flux per face computed by the owner, the owner needs
    the other side's values and sends the fluxes back: the traffic is values one way and fluxes the other. Dyne's
-   solvers exchange values both ways and compute the same face term on each side from the same two numbers, which is
-   what keeps today's bit-exact results. *Done meanwhile:* the plan records the shared flux, its owner and the faces;
-   the executors exchange values. Should the built-in solvers be rewritten in flux form, with new reference results?
+   built-in solvers exchange values both ways and compute the same face term on each side from the same two numbers,
+   which is what today's bit-exact reference results rest on. *Done meanwhile:* the plan records the shared flux, its
+   owner and the faces; `exec::run_flux` runs a solver written in flux form that way; the built-in solvers are
+   unchanged. Should they be rewritten in flux form, with new reference results? And should a flux interface's
+   `bytes` then be the flux-form traffic?
 4. **Keys the instructions leave open.** `per_step` for an iterative field
    (`{"kind":"until_converged","tolerance","max_exchanges"}`); `order` entries (`{"first","then"}` with field
    numbers); `global` (`kind`, `device`, `fields`, `summary_per_part`, `summary_dimension`, `correction_per_part`,

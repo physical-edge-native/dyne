@@ -281,6 +281,151 @@ pub fn run_table_single<M: VertexModel>(problem: &Problem, table: &ExchangeTable
     Ok(run_table(problem, &single, model, steps)?.run)
 }
 
+/// A solver in flux form (issue #561, REQ-SP-3): what passes between two neighbouring vertices is one number per
+/// face, computed once from the two values, which one side subtracts and the other adds.
+pub trait FluxModel {
+    type State: Clone;
+    /// The state of vertex `v` before the first step.
+    fn init(&self, v: usize) -> Self::State;
+    /// The value of vertex `v` that fluxes are computed from.
+    fn value(&self, v: usize, s: &Self::State) -> f64;
+    /// The flux through the face between `lo` and `hi` (`lo < hi`) during one step, counted positive from `lo` to
+    /// `hi`, from the two vertices' values.
+    fn flux(&self, lo: usize, hi: usize, value_lo: f64, value_hi: f64) -> f64;
+    /// The state of `v` after step `step`, from its own state and what flows into it through each of its faces:
+    /// `inflow` holds `(neighbour, flux into v)` in increasing neighbour order.
+    fn apply(&self, v: usize, step: u64, own: &Self::State, inflow: &[(usize, f64)]) -> Self::State;
+}
+
+/// What [`run_flux`] measured on one interface (a pair of parts, `a < b`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FluxMeasured {
+    pub a: usize,
+    pub b: usize,
+    /// The part that computes the interface's fluxes: the lower-numbered one.
+    pub owner: usize,
+    /// Faces between the two parts: fluxes sent from the owner to the other part in each step.
+    pub faces: u64,
+    /// Values the other part sends the owner in each step (its vertices that have a face on the interface).
+    pub values_to_owner: u64,
+    /// Steps in which the interface exchanged.
+    pub exchanges: u64,
+}
+
+/// The result of [`run_flux`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FluxRun {
+    pub values: Vec<f64>,
+    /// One entry per pair of parts that share a face, lower pair first.
+    pub measured: Vec<FluxMeasured>,
+}
+
+/// Runs a solver in flux form on `problem` with vertex `v` on part `part[v]`. A face is a pair of vertices joined
+/// by an edge of the problem (either way). Each part holds only its own vertices' states. Each step:
+///
+/// 1. for every face between two parts, the higher-numbered part sends the lower-numbered one (the **owner**) the
+///    value of its vertex on that face;
+/// 2. every part computes the fluxes of the faces it owns: those inside it, and those it shares with a
+///    higher-numbered part, from its own value and the value it received; it sends each shared face's flux to the
+///    other part;
+/// 3. every vertex applies the fluxes of its faces: the lower vertex of a face gets minus the flux, the higher one
+///    plus the same number, in increasing neighbour order.
+///
+/// No flux is computed twice. Every flux is computed from the same two values in the same order whatever the
+/// split, so every split gives the bits of the run on one part.
+pub fn run_flux<M: FluxModel>(problem: &Problem, part: &[usize], model: &M, steps: u64) -> Result<FluxRun, ExecError> {
+    let n = problem.len();
+    if part.len() != n {
+        return Err(ExecError::Malformed);
+    }
+    let np = part.iter().copied().max().map_or(0, |m| m + 1);
+    // faces: (lo, hi), each once, in increasing order
+    let mut faces: Vec<(usize, usize)> = Vec::new();
+    for (to, ins) in problem.inputs.iter().enumerate() {
+        for &from in ins {
+            faces.push((from.min(to), from.max(to)));
+        }
+    }
+    faces.sort_unstable();
+    faces.dedup();
+    // every face belongs to one part: the lower-numbered of its two vertices' parts
+    let mut owned: Vec<Vec<(usize, usize)>> = vec![Vec::new(); np];
+    // per interface (a, b): its faces and the vertices of b on it
+    let mut between: BTreeMap<(usize, usize), (u64, alloc::collections::BTreeSet<usize>)> = BTreeMap::new();
+    for &(lo, hi) in &faces {
+        let (pl, ph) = (part[lo], part[hi]);
+        owned[pl.min(ph)].push((lo, hi));
+        if pl != ph {
+            let (a, b) = (pl.min(ph), pl.max(ph));
+            let e = between.entry((a, b)).or_default();
+            e.0 += 1;
+            e.1.insert(if pl == b { lo } else { hi });
+        }
+    }
+    let mut measured: Vec<FluxMeasured> = between
+        .iter()
+        .map(|(&(a, b), (f, vs))| FluxMeasured { a, b, owner: a, faces: *f, values_to_owner: vs.len() as u64, exchanges: 0 })
+        .collect();
+    let mut mine: Vec<Vec<usize>> = vec![Vec::new(); np];
+    for (v, &p) in part.iter().enumerate() {
+        mine[p].push(v);
+    }
+    let mut state: Vec<BTreeMap<usize, M::State>> = mine.iter().map(|vs| vs.iter().map(|&v| (v, model.init(v))).collect()).collect();
+    for step in 0..steps {
+        // 1. values to the owners
+        let mut received: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); np];
+        for (&(a, b), (_, vs)) in &between {
+            for &v in vs {
+                received[a].insert(v, model.value(v, &state[b][&v]));
+            }
+        }
+        // 2. every part computes the fluxes it owns; a shared face's flux goes to the other part
+        let mut inflow: Vec<BTreeMap<usize, Vec<(usize, f64)>>> = vec![BTreeMap::new(); np];
+        let mut fluxes_in: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); np];
+        for p in 0..np {
+            let value = |v: usize| -> f64 {
+                match state[p].get(&v) {
+                    Some(s) => model.value(v, s),
+                    None => received[p][&v],
+                }
+            };
+            for &(lo, hi) in &owned[p] {
+                let f = model.flux(lo, hi, value(lo), value(hi));
+                for (v, other, signed) in [(lo, hi, -f), (hi, lo, f)] {
+                    if part[v] == p {
+                        inflow[p].entry(v).or_default().push((other, signed));
+                    } else {
+                        fluxes_in[part[v]].push((v, other, signed));
+                    }
+                }
+            }
+        }
+        for m in measured.iter_mut() {
+            m.exchanges += 1;
+        }
+        // 3. apply
+        for p in 0..np {
+            for &(v, other, signed) in &fluxes_in[p] {
+                inflow[p].entry(v).or_default().push((other, signed));
+            }
+            let mut next = BTreeMap::new();
+            for &v in &mine[p] {
+                let mut fl = inflow[p].remove(&v).unwrap_or_default();
+                fl.sort_by_key(|x| x.0);
+                next.insert(v, model.apply(v, step, &state[p][&v], &fl));
+            }
+            state[p] = next;
+        }
+    }
+    let mut values = vec![0.0; n];
+    for dev in &state {
+        for (&v, s) in dev {
+            values[v] = model.value(v, s);
+        }
+    }
+    Ok(FluxRun { values, measured })
+}
+
 /// Devices that leave a run and may come back (issue #417): `(device, leave, rejoin)`. The device computes no step
 /// from `leave` on and sends nothing tagged `leave` or later; with `Some(rejoin)` it comes back at step `rejoin` as a
 /// new device, with its vertices' initial states, and exchanges values again from that step.
