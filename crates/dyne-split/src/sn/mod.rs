@@ -42,6 +42,7 @@ pub mod direct;
 pub mod model;
 pub mod neighbors;
 pub mod places;
+pub mod replace;
 pub mod stability;
 pub mod train;
 
