@@ -102,10 +102,13 @@ def analyze(input, output):
     return _call("analyze", input, "-o", output)
 
 
-def partition(input, devices, output, mode=None, ai_mode=None):
+def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
+              allow_unverified=False, allow_suspended=False, settings=None):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
-    command refuses with E_NO_DEVICE_MAP. Returns the output directory as a `Partitioned`."""
+    command refuses with E_NO_DEVICE_MAP. `settings` is a dict of the command's `--set KEY=VALUE` settings (for
+    example `{"parts": "auto", "balance_tolerance": "0.2"}`), `input_shape` a sequence of whole numbers; the other
+    arguments are the command's options of the same name. Returns the output directory as a `Partitioned`."""
     args = ["partition", input, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
@@ -113,6 +116,18 @@ def partition(input, devices, output, mode=None, ai_mode=None):
         args += ["--mode", mode]
     if ai_mode is not None:
         args += ["--ai-mode", ai_mode]
+    if task is not None:
+        args += ["--task", task]
+    if train_guarantee is not None:
+        args += ["--train-guarantee", train_guarantee]
+    if input_shape is not None:
+        args += ["--input-shape", ",".join(str(d) for d in input_shape)]
+    if allow_unverified:
+        args += ["--allow-unverified"]
+    if allow_suspended:
+        args += ["--allow-suspended"]
+    for key, value in (settings or {}).items():
+        args += ["--set", "{}={}".format(key, value)]
     return Partitioned(output, _call(*args))
 
 
