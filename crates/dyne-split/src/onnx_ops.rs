@@ -36,10 +36,11 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 /// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
     "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape", "Conv",
-    "Cos", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten", "Gather", "Gelu", "Gemm",
-    "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Neg", "Pow",
-    "Range", "Reciprocal", "ReduceMean", "ReduceSum", "Relu", "Reshape", "ScatterND", "Shape", "Sigmoid", "Sin",
-    "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh", "Transpose", "Unsqueeze", "Where",
+    "ConvTranspose", "Cos", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten", "Gather", "Gelu",
+    "Gemm", "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Neg",
+    "Pow", "Range", "Reciprocal", "ReduceMean", "ReduceSum", "Relu", "Reshape", "Resize", "ScatterND", "Shape",
+    "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh", "Transpose",
+    "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -81,6 +82,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Constant", true, true),
     ("ConstantOfShape", true, true),
     ("Conv", true, true),
+    ("ConvTranspose", true, true),
     ("Cos", true, true),
     ("Div", true, true),
     ("Einsum", true, true),
@@ -108,6 +110,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("ReduceSum", true, true),
     ("Relu", true, true),
     ("Reshape", true, true),
+    ("Resize", true, true),
     ("ScatterND", true, true),
     ("Shape", true, true),
     ("Sigmoid", true, true),
@@ -719,21 +722,21 @@ mod tests {
     fn every_unsupported_operator_is_listed_with_its_count_and_first_node() {
         let nodes = [
             node("Gemm", "l0"),
-            node("Resize", "sm_a"),
+            node("NonZero", "sm_a"),
             node("Loop", "conv_a"),
-            node("Resize", "sm_b"),
+            node("NonZero", "sm_b"),
             node("Loop", ""),
             node_in("com.example", "Gemm", "custom", &[]),
-            node("Resize", "sm_c"),
+            node("NonZero", "sm_c"),
         ];
         let e = scan_bytes(&model_of(&graph_of(&nodes))).unwrap().require_supported().unwrap_err();
         assert_eq!(e.code, ErrorCode::UnsupportedOp);
         assert_eq!(
             e.to_json(),
             "{\"code\":\"E_UNSUPPORTED_OP\",\"message\":\"the model uses 3 unsupported ONNX operators: Loop, \
-             Resize, com.example::Gemm\",\"details\":{\"ops\":[\
+             NonZero, com.example::Gemm\",\"details\":{\"ops\":[\
              {\"count\":2,\"first_node\":\"conv_a\",\"first_node_index\":2,\"op\":\"Loop\"},\
-             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"Resize\"},\
+             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"NonZero\"},\
              {\"count\":1,\"first_node\":\"custom\",\"first_node_index\":5,\"op\":\"com.example::Gemm\"}]}}"
         );
         // the same nodes in another order give the same operators and counts

@@ -102,6 +102,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Constant"),
     both("ConstantOfShape"),
     both("Conv"),
+    both("ConvTranspose"),
     both("Cos"),
     both("Div"),
     both("Einsum"),
@@ -129,6 +130,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("ReduceSum"),
     both("Relu"),
     both("Reshape"),
+    both("Resize"),
     both("ScatterND"),
     both("Shape"),
     both("Sigmoid"),
@@ -206,6 +208,38 @@ impl Window {
     }
     pub fn out_len(&self) -> usize {
         self.out_spatial.iter().product()
+    }
+
+    /// The other way round: calls `f(kernel position, output position)` for every pair whose tap is the input
+    /// position `input`, in increasing kernel position (the order of a transposed convolution's sum).
+    #[inline]
+    pub fn sources(&self, input: usize, mut f: impl FnMut(usize, usize)) {
+        let rank = self.kernel.len();
+        let mut ic = [0usize; 3];
+        let mut rest = input;
+        for k in (0..rank).rev() {
+            ic[k] = rest % self.in_spatial[k];
+            rest /= self.in_spatial[k];
+        }
+        let mut kc = [0usize; 3];
+        'positions: for kpos in 0..self.kernel_len() {
+            let mut rest = kpos;
+            for k in (0..rank).rev() {
+                kc[k] = rest % self.kernel[k];
+                rest /= self.kernel[k];
+            }
+            let mut flat = 0usize;
+            for k in 0..rank {
+                // out * stride + kernel * dilation - pad = input
+                let reach = ic[k] + self.pads[k];
+                let back = kc[k] * self.dilations[k];
+                if reach < back || (reach - back) % self.strides[k] != 0 || (reach - back) / self.strides[k] >= self.out_spatial[k] {
+                    continue 'positions;
+                }
+                flat = flat * self.out_spatial[k] + (reach - back) / self.strides[k];
+            }
+            f(kpos, flat);
+        }
     }
 
     /// Calls `f(kernel position, input position)` for every position of the kernel that lies inside the input,
@@ -302,6 +336,13 @@ pub enum Op {
     Unary { x: ValueId, f: Unary },
     /// Output element `i` reads `a[ia[i]]` and `b[ib[i]]`.
     Binary { a: ValueId, b: ValueId, f: Binary, ia: Vec<u32>, ib: Vec<u32> },
+    /// `ConvTranspose`: `x` is `[N, C, spatial...]`, `w` is `[C, M / group, kernel...]`. `win` is the window of
+    /// the convolution it is the transpose of: `win.in_spatial` is this operator's output, `win.out_spatial` its
+    /// input.
+    ConvTranspose { x: ValueId, w: ValueId, b: Option<ValueId>, group: usize, win: Window },
+    /// `Resize` by interpolation: output element `i` is the sum of `weight * x[element]` over
+    /// `taps[start[i]..start[i + 1]]`, in this order; the weights are fixed when the model is read.
+    Interpolate { x: ValueId, start: Vec<u32>, taps: Vec<(u32, f64)> },
     /// `Einsum`: output element `i` is the sum, over the positions `terms` of the summed labels in row-major
     /// order, of the product of one element of every operand: operand `k` reads element
     /// `out_part[k][i] + sum_part[k][t]`.
@@ -331,6 +372,8 @@ impl Op {
             Op::Binary { a, b, .. } => vec![*a, *b],
             Op::Where { c, a, b, .. } => vec![*a, *b, *c],
             Op::Einsum { operands, .. } => operands.clone(),
+            Op::ConvTranspose { x, w, b, .. } => [Some(*x), Some(*w), *b].into_iter().flatten().collect(),
+            Op::Interpolate { x, .. } => vec![*x],
             Op::BatchNorm { x, scale, bias, mean, var, .. } => vec![*x, *scale, *bias, *mean, *var],
         }
     }
@@ -1088,6 +1131,49 @@ impl Builder {
                 Ok(())
             }
             "Einsum" => self.einsum(n),
+            "ConvTranspose" => {
+                let (x, w) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
+                let b = match self.opt(n, 2)? {
+                    Some(_) => Some(self.float_arg(n, 2)?),
+                    None => None,
+                };
+                let (xd, wd) = (self.dims(x).to_vec(), self.dims(w).to_vec());
+                let group = n.int("group", 1)?;
+                if xd.len() < 3 || wd.len() != xd.len() || xd.len() > 5 || group < 1 || xd[1] != wd[0] || wd[0] % group as usize != 0 {
+                    return Err(bad(&at, format!("ConvTranspose of an input of shape {xd:?} with weights of shape {wd:?} and group {group}")));
+                }
+                let rank = xd.len() - 2;
+                let kernel = wd[2..].to_vec();
+                let get = |name: &str, default: i64, min: i64| -> SplitResult<Vec<usize>> { sizes(&at, name, ints_attr(n, name)?.unwrap_or_else(|| vec![default; rank]), min) };
+                let (strides, dilations, extra) = (get("strides", 1, 1)?, get("dilations", 1, 1)?, get("output_padding", 0, 0)?);
+                if str_attr(n, "auto_pad", "NOTSET")? != "NOTSET" || n.attrs.contains_key("output_shape") {
+                    return Err(bad(&at, "auto_pad and output_shape of a ConvTranspose are not read: give pads"));
+                }
+                let pads = sizes(&at, "padding", ints_attr(n, "pads")?.unwrap_or_else(|| vec![0; 2 * rank]), 0)?;
+                if [strides.len(), dilations.len(), extra.len()].iter().any(|&l| l != rank) || pads.len() != 2 * rank {
+                    return Err(bad(&at, "strides, dilations, output_padding and pads must have one entry per spatial dimension (pads two)"));
+                }
+                let mut out_spatial = Vec::with_capacity(rank);
+                for k in 0..rank {
+                    let full = strides[k] * (xd[2 + k] - 1) + extra[k] + (kernel[k] - 1) * dilations[k] + 1;
+                    if full <= pads[k] + pads[rank + k] {
+                        return Err(bad(&at, "the padding takes all of the output"));
+                    }
+                    out_spatial.push(full - pads[k] - pads[rank + k]);
+                }
+                let m = wd[1] * group as usize;
+                if let Some(b) = b {
+                    if self.dims(b) != [m] {
+                        return Err(bad(&at, format!("a bias of shape {:?} for {m} output channels", self.dims(b))));
+                    }
+                }
+                let mut dims = vec![xd[0], m];
+                dims.extend_from_slice(&out_spatial);
+                let win = Window { kernel, strides, pads: pads[..rank].to_vec(), dilations, in_spatial: out_spatial, out_spatial: xd[2..].to_vec() };
+                self.compute(n, Op::ConvTranspose { x, w, b, group: group as usize, win }, dims)?;
+                Ok(())
+            }
+            "Resize" => self.resize(n),
             "Tanh" => self.unary(n, Unary::Tanh),
             "Sigmoid" => self.unary(n, Unary::Sigmoid),
             "Erf" => self.unary(n, Unary::Erf),
@@ -1610,6 +1696,135 @@ impl Builder {
             // from_onnx has refused every other operator
             other => Err(bad(&at, format!("operator {other} is not read"))),
         }
+    }
+
+    /// `Resize`: `nearest` only renumbers elements; `linear` is a node whose weights are fixed here.
+    fn resize(&mut self, n: &Node) -> SplitResult<()> {
+        let at = n.at();
+        let x = self.float_arg(n, 0)?;
+        let d = self.dims(x).to_vec();
+        let rank = d.len();
+        let stored = |b: &Builder, k: usize| -> SplitResult<Option<Vec<f64>>> {
+            match b.opt(n, k)? {
+                Some(v) if b.g.values[v].len() > 0 => b.g.stored(v).map(Some).ok_or_else(|| SplitError::dynamic_shape(b.g.values[v].name.clone())),
+                _ => Ok(None),
+            }
+        };
+        let (scales, sizes_in) = (stored(self, 2)?, stored(self, 3)?);
+        if n.attrs.contains_key("axes") || n.int("antialias", 0)? != 0 || str_attr(n, "keep_aspect_ratio_policy", "stretch")? != "stretch" {
+            return Err(bad(&at, "axes, antialias and keep_aspect_ratio_policy of a Resize are not read"));
+        }
+        // the output's size, and the scale of every axis
+        let (out, scale): (Vec<usize>, Vec<f64>) = match (scales, sizes_in) {
+            (Some(sc), None) if sc.len() == rank => ((0..rank).map(|k| (d[k] as f64 * sc[k]).floor() as usize).collect(), sc),
+            (None, Some(sz)) if sz.len() == rank => (sz.iter().map(|&v| v as usize).collect(), (0..rank).map(|k| sz[k] / d[k] as f64).collect()),
+            _ => return Err(bad(&at, "a Resize needs either scales or sizes, one entry per axis")),
+        };
+        if out.iter().any(|&o| o == 0) {
+            return Err(bad(&at, format!("an output of shape {out:?}")));
+        }
+        let transform = str_attr(n, "coordinate_transformation_mode", "half_pixel")?;
+        // the position in the input that an output position stands for
+        let source = |k: usize, o: usize| -> SplitResult<f64> {
+            let (o, size_in, size_out) = (o as f64, d[k] as f64, out[k] as f64);
+            Ok(match transform {
+                "half_pixel" => (o + 0.5) / scale[k] - 0.5,
+                "pytorch_half_pixel" => {
+                    if out[k] > 1 {
+                        (o + 0.5) / scale[k] - 0.5
+                    } else {
+                        0.0
+                    }
+                }
+                "align_corners" => {
+                    if out[k] > 1 {
+                        o * (size_in - 1.0) / (size_out - 1.0)
+                    } else {
+                        0.0
+                    }
+                }
+                "asymmetric" => o / scale[k],
+                other => return Err(bad(&at, format!("coordinate_transformation_mode {other}"))),
+            })
+        };
+        let strides = strides_of(&d);
+        let total: usize = out.iter().product();
+        let mode = str_attr(n, "mode", "nearest")?;
+        let nearest_mode = str_attr(n, "nearest_mode", "round_prefer_floor")?;
+        // per axis and output position: the input positions read and their weights
+        let mut per_axis: Vec<Vec<Vec<(usize, f64)>>> = Vec::with_capacity(rank);
+        for k in 0..rank {
+            let mut column = Vec::with_capacity(out[k]);
+            for o in 0..out[k] {
+                if out[k] == d[k] {
+                    column.push(vec![(o, 1.0)]);
+                    continue;
+                }
+                let at_in = source(k, o)?;
+                let last = d[k] as f64 - 1.0;
+                column.push(match mode {
+                    "nearest" => {
+                        let picked = match nearest_mode {
+                            "round_prefer_floor" => {
+                                if at_in.fract() == 0.5 {
+                                    at_in.floor()
+                                } else {
+                                    at_in.round()
+                                }
+                            }
+                            "round_prefer_ceil" => at_in.round(),
+                            "floor" => at_in.floor(),
+                            "ceil" => at_in.ceil(),
+                            other => return Err(bad(&at, format!("nearest_mode {other}"))),
+                        };
+                        vec![(picked.clamp(0.0, last) as usize, 1.0)]
+                    }
+                    "linear" => {
+                        let clamped = at_in.clamp(0.0, last);
+                        let low = clamped.floor();
+                        let high = (low + 1.0).min(last);
+                        let part = clamped - low;
+                        if part == 0.0 || high == low {
+                            vec![(low as usize, 1.0)]
+                        } else {
+                            vec![(low as usize, 1.0 - part), (high as usize, part)]
+                        }
+                    }
+                    other => return Err(bad(&at, format!("mode {other}: nearest and linear are read"))),
+                });
+            }
+            per_axis.push(column);
+        }
+        let f = self.g.format;
+        let mut start = Vec::with_capacity(total + 1);
+        let mut taps: Vec<(u32, f64)> = Vec::new();
+        let mut counter = vec![0usize; rank];
+        for _ in 0..total {
+            start.push(taps.len() as u32);
+            // the corners in row-major order; a corner's weight is the product of its axes' weights
+            let mut corners: Vec<(usize, f64)> = vec![(0, 1.0)];
+            for k in 0..rank {
+                let choices = &per_axis[k][counter[k]];
+                let stride = strides[k];
+                corners = corners.iter().flat_map(|&(e, w)| choices.iter().map(move |&(p, pw)| (e + p * stride, w * pw))).collect();
+            }
+            taps.extend(corners.into_iter().map(|(e, w)| (e as u32, f.r(w))));
+            for k in (0..rank).rev() {
+                counter[k] += 1;
+                if counter[k] < out[k] {
+                    break;
+                }
+                counter[k] = 0;
+            }
+        }
+        start.push(taps.len() as u32);
+        if mode == "nearest" {
+            let out_name = n.outputs[0].clone();
+            self.view(&out_name, out, taps.into_iter().map(|(e, _)| (x, e as usize)).collect());
+        } else {
+            self.compute(n, Op::Interpolate { x, start, taps }, out)?;
+        }
+        Ok(())
     }
 
     /// `Einsum` with an explicit or implicit output and without `...`.

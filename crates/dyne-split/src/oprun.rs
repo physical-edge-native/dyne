@@ -487,6 +487,36 @@ impl<'g> State<'g> {
                 let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
                 binary_forward(f, *kind, av, bv)
             }
+            Op::ConvTranspose { x, w, b, group, win } => {
+                // the input elements whose window (of the convolution this is the transpose of) holds this
+                // output element, over (input channel, kernel position in row-major order)
+                let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+                let (mg, cg) = (wd[1], wd[0] / group);
+                let (osz, isz, ksz) = (win.in_len(), win.out_len(), win.kernel_len());
+                let (n, o, sp) = (i / (mg * group * osz), (i / osz) % (mg * group), i % osz);
+                let (grp, og) = (o / mg, o % mg);
+                let mut acc = 0.0;
+                for c in 0..cg {
+                    let ch = grp * cg + c;
+                    let xb = (n * xd[1] + ch) * isz;
+                    let wb = (ch * mg + og) * ksz;
+                    win.sources(sp, |kp, at| {
+                        let p = f.m(self.rd(d, *w, wb + kp), self.rd(d, *x, xb + at));
+                        acc = f.a(acc, p);
+                    });
+                }
+                if let Some(b) = b {
+                    acc = f.a(acc, self.rd(d, *b, o));
+                }
+                acc
+            }
+            Op::Interpolate { x, start, taps } => {
+                let mut acc = 0.0;
+                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
+                    acc = f.a(acc, f.m(weight, self.rd(d, *x, e as usize)));
+                }
+                acc
+            }
             Op::Einsum { operands, out_part, sum_part } => {
                 let mut acc = 0.0;
                 for t in 0..sum_part[0].len() {
@@ -649,6 +679,31 @@ impl<'g> State<'g> {
                 };
                 self.put(d, *a, ae, ta);
                 self.put(d, *b, be, tb);
+            }
+            Op::ConvTranspose { x, w, b, group, win } => {
+                let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+                let (mg, cg) = (wd[1], wd[0] / group);
+                let (osz, isz, ksz) = (win.in_len(), win.out_len(), win.kernel_len());
+                let (n, o, sp) = (i / (mg * group * osz), (i / osz) % (mg * group), i % osz);
+                let (grp, og) = (o / mg, o % mg);
+                for c in 0..cg {
+                    let ch = grp * cg + c;
+                    let xb = (n * xd[1] + ch) * isz;
+                    let wb = (ch * mg + og) * ksz;
+                    win.sources(sp, |kp, at| {
+                        let (wv, xv) = (self.pk(*w, wb + kp), self.pk(*x, xb + at));
+                        self.put(d, *w, wb + kp, f.m(gi, xv));
+                        self.put(d, *x, xb + at, f.m(wv, gi));
+                    });
+                }
+                if let Some(b) = b {
+                    self.put(d, *b, o, gi);
+                }
+            }
+            Op::Interpolate { x, start, taps } => {
+                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
+                    self.put(d, *x, e as usize, f.m(weight, gi));
+                }
             }
             Op::Einsum { operands, out_part, sum_part } => {
                 // each operand's element gets the gradient times the product of the other operands' elements,
@@ -1173,6 +1228,17 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Binary::Equal => (1, 0),
         },
         Op::Where { .. } => (1, 1),
+        Op::ConvTranspose { w, b, group, win, .. } => {
+            let mut taps = 0u64;
+            win.sources(i % win.in_len(), |_, _| taps += 1);
+            let terms = taps * (g.values[*w].dims[0] / group) as u64;
+            let bias = u64::from(b.is_some());
+            (2 * terms + bias, 4 * terms + bias)
+        }
+        Op::Interpolate { start, .. } => {
+            let n = u64::from(start[i + 1] - start[i]);
+            (2 * n, 2 * n)
+        }
         Op::Einsum { operands, sum_part, .. } => {
             let (terms, factors) = (sum_part[0].len() as u64, operands.len() as u64);
             (terms * factors, terms * factors * factors)

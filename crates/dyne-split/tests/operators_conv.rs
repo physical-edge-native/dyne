@@ -292,9 +292,9 @@ fn forms_that_are_not_read_stop_with_a_code() {
     let w = tensor("w", &[2, 3, 3, 3], &numbers(1, 54), false);
     let code = |nodes: &[Vec<u8>], constants: &[Vec<u8>]| OpGraph::from_onnx(&model(nodes, constants, &[1, 3, 5, 5], false), &[]).unwrap_err();
     // operators outside the list: all of them, with counts
-    let e = code(&[node("Conv", &["x", "w"], "c", &[]), node("LSTM", &["c"], "l", &[]), node("Resize", &["l"], "r", &[]), node("LSTM", &["r"], "y", &[])], &[w.clone()]);
+    let e = code(&[node("Conv", &["x", "w"], "c", &[]), node("LSTM", &["c"], "l", &[]), node("NonZero", &["l"], "r", &[]), node("LSTM", &["r"], "y", &[])], &[w.clone()]);
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
-    assert!(e.to_json().contains("\"count\":2") && e.to_json().contains("LSTM") && e.to_json().contains("Resize"), "{}", e.to_json());
+    assert!(e.to_json().contains("\"count\":2") && e.to_json().contains("LSTM") && e.to_json().contains("NonZero"), "{}", e.to_json());
     // channels that do not fit, a kernel larger than the padded input, a wrong number of pads
     assert_eq!(code(&[node("Conv", &["x", "w"], "y", &[int_attr("group", 3)])], &[w.clone()]).code, ErrorCode::BadInput);
     assert_eq!(code(&[node("MaxPool", &["x"], "y", &[ints_attr("kernel_shape", &[7, 7])])], &[]).code, ErrorCode::BadInput);
@@ -381,4 +381,81 @@ fn a_sum_over_a_tensor_without_elements() {
     // the evaluator too
     let bytes = model_with(&[node("ReduceSum", &["x"], "y", &[ints_attr("axes", &[1])])], &[], &[Input { name: "x", int: false, dims: &dims }], &["y"], true, 12);
     assert_eq!(dyne_split::onnx_run::Model::from_bytes(&bytes).unwrap().run(&[x]).unwrap()[0].data, vec![0.0; 8]);
+}
+
+#[test]
+fn a_transposed_convolution_by_hand() {
+    // 2 channels of 3 x 3 to 3 channels, kernel 3 x 2, stride (2, 1), padding (1, 0, 0, 1), one extra row
+    let (c_in, m, kh, kw) = (2usize, 3usize, 3usize, 2usize);
+    let weights = numbers(1, c_in * m * kh * kw);
+    let bias = numbers(2, m);
+    let x = input(&[1, c_in, 3, 3], 3, true);
+    let attrs = [ints_attr("strides", &[2, 1]), ints_attr("pads", &[1, 0, 0, 1]), ints_attr("output_padding", &[1, 0])];
+    let g = OpGraph::from_onnx(&model(&[node("ConvTranspose", &["x", "w", "b"], "y", &attrs)], &[tensor("w", &[c_in, m, kh, kw], &weights, true), tensor("b", &[m], &bias, true)], &[1, c_in, 3, 3], true), &[]).unwrap();
+    let y = &infer(&g, &[x.clone()]).unwrap()[0];
+    // rows: 2 * (3 - 1) + 1 + (3 - 1) + 1 - 1 - 0 = 7; columns: (3 - 1) + (2 - 1) + 1 - 0 - 1 = 3
+    assert_eq!(y.dims, [1, m, 7, 3]);
+    // by scattering: every input element adds weight * value to the outputs its kernel covers; the sum of an
+    // output element is then taken in the order (input channel, kernel row, kernel column)
+    for o in 0..m {
+        for oy in 0..7usize {
+            for ox in 0..3usize {
+                let mut sum = 0.0f64;
+                for c in 0..c_in {
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            // output row = input row * 2 + kernel row - 1; output column = input column + kernel column
+                            let (ry, rx) = (oy as i64 + 1 - ky as i64, ox as i64 - kx as i64);
+                            if ry < 0 || ry % 2 != 0 || ry / 2 >= 3 || rx < 0 || rx >= 3 {
+                                continue;
+                            }
+                            sum += weights[((c * m + o) * kh + ky) * kw + kx] * x.data[(c * 3 + ry as usize / 2) * 3 + rx as usize];
+                        }
+                    }
+                }
+                sum += bias[o];
+                assert_eq!(y.data[(o * 7 + oy) * 3 + ox].to_bits(), sum.to_bits(), "output ({o}, {oy}, {ox})");
+            }
+        }
+    }
+    let t = input(&[1, m, 7, 3], 4, true);
+    check_split(&g, &[x.clone()], &[t.clone()]);
+    check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
+    // in groups, 32-bit
+    let g = OpGraph::from_onnx(&model(&[node("ConvTranspose", &["x", "w"], "y", &[int_attr("group", 2), ints_attr("strides", &[2])])], &[tensor("w", &[4, 3, 2], &numbers(5, 24), false)], &[2, 4, 5], false), &[]).unwrap();
+    assert_eq!(g.values[g.outputs[0]].dims, [2, 6, 10]);
+    check_split(&g, &[input(&[2, 4, 5], 6, false)], &[input(&[2, 6, 10], 7, false)]);
+}
+
+#[test]
+fn resizing_by_the_nearest_element_and_by_interpolation() {
+    let x = Tensor::new(Dtype::F64, vec![1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let resize = |attrs: &[Vec<u8>], scales: &[f64]| OpGraph::from_onnx(&model(&[node("Resize", &["x", "", "scales"], "y", attrs)], &[tensor("scales", &[4], scales, true)], &[1, 1, 2, 2], true), &[]).unwrap();
+    // nearest, twice the size: every element four times; no node
+    let near = resize(&[str_attr("mode", "nearest"), str_attr("coordinate_transformation_mode", "asymmetric"), str_attr("nearest_mode", "floor")], &[1.0, 1.0, 2.0, 2.0]);
+    assert!(near.nodes.is_empty());
+    assert_eq!(infer(&near, &[x.clone()]).unwrap()[0].data, [1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0]);
+    // linear with the corners kept: 2 -> 3 along both axes; the middle is the mean of its neighbours
+    let lin = resize(&[str_attr("mode", "linear"), str_attr("coordinate_transformation_mode", "align_corners")], &[1.0, 1.0, 1.5, 1.5]);
+    let y = infer(&lin, &[x.clone()]).unwrap();
+    assert_eq!(y[0].dims, [1, 1, 3, 3]);
+    assert_eq!(y[0].data, [1.0, 1.5, 2.0, 2.0, 2.5, 3.0, 3.0, 3.5, 4.0]);
+    // linear at half-pixel positions, 2 -> 4 along the last axis: 1, 1.25, 1.75, 2
+    let half = resize(&[str_attr("mode", "linear")], &[1.0, 1.0, 1.0, 2.0]);
+    assert_eq!(infer(&half, &[x.clone()]).unwrap()[0].data, [1.0, 1.25, 1.75, 2.0, 3.0, 3.25, 3.75, 4.0]);
+    // the size given instead of the scales
+    let sized = OpGraph::from_onnx(&model(&[node("Resize", &["x", "", "", "sizes"], "y", &[str_attr("mode", "linear"), str_attr("coordinate_transformation_mode", "align_corners")])], &[int_tensor("sizes", &[4], &[1, 1, 3, 3])], &[1, 1, 2, 2], true), &[]).unwrap();
+    assert!(same_bits(&infer(&sized, &[x.clone()]).unwrap(), &y));
+    // split and trained behind a weight
+    let g = OpGraph::from_onnx(
+        &model(&[node("Mul", &["x", "k"], "xk", &[]), node("Resize", &["xk", "", "scales"], "y", &[str_attr("mode", "linear")])], &[tensor("k", &[1, 1, 2, 2], &numbers_in(1, 4, 0.5, 1.5), true), tensor("scales", &[4], &[1.0, 1.0, 2.5, 1.5], true)], &[1, 1, 2, 2], true),
+        &[],
+    )
+    .unwrap();
+    let t = input(&[1, 1, 5, 3], 2, true);
+    check_split(&g, &[x.clone()], &[t.clone()]);
+    check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
+    // cubic interpolation is refused
+    let cubic = model(&[node("Resize", &["x", "", "scales"], "y", &[str_attr("mode", "cubic")])], &[tensor("scales", &[4], &[1.0, 1.0, 2.0, 2.0], true)], &[1, 1, 2, 2], true);
+    assert_eq!(OpGraph::from_onnx(&cubic, &[]).unwrap_err().code, ErrorCode::BadInput);
 }
