@@ -205,7 +205,8 @@ pub fn check_split(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor]) -> Vec<Te
         assert_eq!(split.forward_bytes, run.bytes, "a training step sends forward what inference sends");
         if a == 0 {
             assert!(run.bytes.iter().chain(&split.backward_bytes).chain(&split.update_bytes).all(|&b| b == 0), "one device sends nothing");
-        } else {
+        } else if g.nodes.iter().any(|n| !n.op.is_elementwise()) {
+            // (a model of element-by-element operators only computes every result where its input is)
             assert!(run.bytes.iter().sum::<u64>() > 0, "assignment {a} sends something");
         }
     }
