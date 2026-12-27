@@ -403,7 +403,8 @@ impl OpGraph {
         self.params.iter().map(|&v| self.values[v].len() as u64).sum()
     }
 
-    /// Reads a model from the bytes of an ONNX file. `input_shapes` fixes the shape of inputs by name; an input
+    /// Reads a model from the bytes of an ONNX file. `input_shapes` fixes the shape of inputs by name (the empty
+    /// name stands for the model's first input); an input
     /// with an open dimension that is not fixed this way stops with `E_DYNAMIC_SHAPE`. Operators outside
     /// [`OPERATORS`] stop with `E_UNSUPPORTED_OP` (all listed); a form of a listed operator that is not read
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
@@ -475,7 +476,9 @@ impl OpGraph {
         }
         for name in &model.inputs {
             let info = coverage.inputs.iter().find(|v| &v.name == name).ok_or_else(|| bad("ONNX model", format!("input {name} is not declared")))?;
-            let dims: Vec<usize> = match input_shapes.iter().find(|(n, _)| n == name) {
+            // an empty name stands for the model's first input
+            let first = b.g.inputs.is_empty();
+            let dims: Vec<usize> = match input_shapes.iter().find(|(n, _)| n == name || (first && n.is_empty())) {
                 Some((_, dims)) => dims.to_vec(),
                 None => match &info.shape {
                     Some(dims) if dims.iter().all(|d| d.is_some()) => dims.iter().map(|d| d.unwrap() as usize).collect(),
@@ -532,6 +535,12 @@ impl OpGraph {
         let values = &g.values;
         g.params.retain(|&v| matches!(values[v].kind, Kind::Const { param: true, .. }));
         Ok(b.g)
+    }
+
+    /// The files, relative to the model's directory, in which the model at `bytes` keeps weights (ONNX's
+    /// external data), each once, in the order of the file. Empty for a model that holds all its numbers.
+    pub fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
+        crate::onnx_run::external_files(bytes)
     }
 
     /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read

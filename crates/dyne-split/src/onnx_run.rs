@@ -437,6 +437,37 @@ fn value_name(bytes: &[u8]) -> SplitResult<String> {
     Ok(name)
 }
 
+/// The `location` of every initializer of the model at `bytes` that keeps its values in a separate file, each
+/// once, in the order of the file.
+pub(crate) fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut p = Pb::new(bytes);
+    while let Some((field, val)) = p.next()? {
+        let (7, Val::Bytes(graph)) = (field, val) else { continue };
+        let mut g = Pb::new(graph);
+        while let Some((field, val)) = g.next()? {
+            let (5, Val::Bytes(tensor)) = (field, val) else { continue };
+            let mut t = Pb::new(tensor);
+            while let Some((field, val)) = t.next()? {
+                let (13, Val::Bytes(entry)) = (field, val) else { continue };
+                let (mut key, mut value) = (String::new(), String::new());
+                let mut e = Pb::new(entry);
+                while let Some((field, val)) = e.next()? {
+                    match (field, val) {
+                        (1, Val::Bytes(b)) => key = text(b),
+                        (2, Val::Bytes(b)) => value = text(b),
+                        _ => {}
+                    }
+                }
+                if key == "location" && !out.contains(&value) {
+                    out.push(value);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// An ONNX model made of supported operators, ready to run.
 #[derive(Clone, Debug)]
 pub struct Model {
