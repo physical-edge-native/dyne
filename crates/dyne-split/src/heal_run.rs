@@ -86,24 +86,42 @@ pub trait Stepper {
     }
 }
 
-/// A built-in solver as a [`Stepper`]. Today `heat` only: its state is its values, so a run can go on from any
-/// step. (`wave`, `vibration` and `lbm` need a built-in run that continues from a given state.)
+/// A built-in solver (`heat`, `wave`, `vibration`, `lbm`) as a [`Stepper`], on the built-in run that continues
+/// from a given state ([`crate::builtin_run::run_builtin_from`]).
+///
+/// A state holds per unit: the value (`heat`); the value and the value one step earlier (`wave`, `vibration`:
+/// two numbers per unit, because the next step needs both); the 19 populations (`lbm`).
 pub struct BuiltinStepper {
     pub kind: String,
     pub instance: crate::template::ProblemInstance,
+    /// One value per unit, as the problem gives them (`lbm`: the density).
     pub initial: Vec<f64>,
 }
 
 impl BuiltinStepper {
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
-        if file.kind != "heat" {
-            return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" cannot yet go on from a saved step; heat can", file.kind)));
+        if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
+            return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
         }
         let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
         let n = g(0) * g(1) * g(2);
-        let initial = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
+        let pattern = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]));
+        // the same initial values as `dyne run`: for lbm the pattern is a small change of the density 1
+        let initial = if file.kind == "lbm" { pattern.map(|x| 1.0 + 0.01 * x).collect() } else { pattern.collect() };
         Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
+    }
+
+    fn leapfrog(&self) -> bool {
+        self.kind == "wave" || self.kind == "vibration"
+    }
+
+    fn pack(&self, st: &crate::builtin_run::BuiltinState) -> Vec<f64> {
+        if self.leapfrog() {
+            st.values.iter().zip(&st.previous).flat_map(|(&v, &p)| [v, p]).collect()
+        } else {
+            st.values.clone()
+        }
     }
 }
 
@@ -111,15 +129,27 @@ impl Stepper for BuiltinStepper {
     fn units(&self) -> usize {
         self.initial.len()
     }
+    fn width(&self) -> usize {
+        match self.kind.as_str() {
+            "wave" | "vibration" => 2,
+            "lbm" => 19,
+            _ => 1,
+        }
+    }
     fn initial(&self) -> Vec<f64> {
-        self.initial.clone()
+        self.pack(&crate::builtin_run::BuiltinState::initial(&self.kind, &self.initial))
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
         crate::builtin_run::check_form(&self.kind, plan)
     }
-    fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        let mut run = crate::builtin_run::run_builtin(&self.kind, &self.instance, state, Some(table), 1)?;
-        Ok(run.states.pop().expect("one step was asked for"))
+    fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        let before = if self.leapfrog() {
+            crate::builtin_run::BuiltinState { step, values: state.iter().step_by(2).copied().collect(), previous: state.iter().skip(1).step_by(2).copied().collect() }
+        } else {
+            crate::builtin_run::BuiltinState { step, values: state.to_vec(), previous: Vec::new() }
+        };
+        let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &before, Some(table), 1)?;
+        Ok(self.pack(&after))
     }
 }
 
@@ -457,7 +487,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let table = plan.exchange_table(&next.partitioned.demand)?;
         let owner = owners(plan, n)?;
         let moved = owner.iter().zip(&self.owner).filter(|(a, b)| a != b).count() as u64;
-        self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved });
+        self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved, devices: plan.parts.iter().map(|p| p.device.clone()).collect() });
         self.table = table;
         self.owner = owner;
         self.prepared = next;
@@ -604,7 +634,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         };
         let (new, old) = (&next.partitioned.plan, self.plan());
         if new.parts == old.parts && new.interfaces == old.interfaces {
-            self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0 });
+            self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices: old.parts.iter().map(|p| p.device.clone()).collect() });
             // the fallback plans are kept up to date all the same
             self.prepared.fallbacks = next.fallbacks;
             self.prepared.single_points = next.single_points;
