@@ -1,0 +1,583 @@
+//! The commands of `dyne`, as library functions (issue #561; requirements REQ-IN-1 and REQ-IN-2 of the
+//! maintainer's instructions).
+//!
+//! ```text
+//! dyne analyze <input> -o graph.dcg
+//! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/
+//! dyne resource device.yaml -o resource.yaml
+//! dyne run out/ [--steps N] [--verify-single] [--input-seed S]
+//! dyne verify out/
+//! dyne onnx-coverage <model.onnx>
+//! dyne replay <record> [--compare <record>]
+//! ```
+//!
+//! Every command is one function here ([`analyze`], [`partition`], [`write_output`], [`run`], [`verify`],
+//! [`onnx_coverage`], and [`crate::resource::write_resource_file`]); [`main`] reads a command line and calls them,
+//! and the binary `dyne` only prints what [`main`] returns. So the command line, a Rust caller and the Python
+//! package (which starts the binary) give the same bytes.
+//!
+//! **Inputs** ([`Input::read`]), by the file's extension:
+//!
+//! | extension | what | how its graph is made |
+//! |---|---|---|
+//! | `.toml` | an equation's problem ([`crate::problem_file`]) | the equation's template and the file's values |
+//! | `.dynm` | a trained dense network (mlp-core's format) | [`crate::entries::mlp`] |
+//! | `.xml` | a body's joint tree (MJCF) | [`crate::entries::mjcf`] with [`BodyCosts::default`] |
+//! | `.dcg` | a coupling graph | read as it is |
+//!
+//! An `.onnx` file is checked for unsupported operators (`E_UNSUPPORTED_OP` lists them all) and then refused with
+//! `E_BAD_INPUT`: `scripts/onnx_import.py` converts it to `.dynm` first, until the import is in Rust.
+//!
+//! **The device map is required.** `--devices` takes a `device.yaml`, or a whole number as the shorthand that
+//! generates the device map of that many identical devices on one wired network (`--nodes N` is the same
+//! shorthand). Without either, `partition` stops with `E_NO_DEVICE_MAP`.
+//!
+//! **The output directory** of `partition` holds `plan.json`, the parts' descriptions (`parts/`, none for a graph
+//! given directly), `resource.yaml`, `device.yaml` (as given, or as generated), `graph.dcg` (the coupling graph the
+//! plan was made from), and a copy of the input that `run` needs: `problem.toml` or `model.dynm`. It appears only
+//! if everything succeeded.
+//!
+//! **`run`** reads that directory and nothing else. The split is the one `plan.json` states: the exchange is taken
+//! from the plan ([`PartitionPlan::exchange_table`], which also checks it against `graph.dcg`). What runs:
+//!
+//! | input | split run | `--verify-single` compares with |
+//! |---|---|---|
+//! | `heat`, `wave`, `vibration`, `lbm` | [`crate::builtin_run::run_builtin`] (the flux form) | [`crate::builtin_run::run_builtin_single`], every step, bit for bit |
+//! | the other equations of [`GridSolver`] | one thread per device ([`crate::threads::run_threads_table`]) | the same model on one device, bit for bit |
+//! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: the run must reach the plan's residual tolerance |
+//! | a network | one thread per device, one inference of a seeded input | the same on one device and mlp-core's own inference, bit for bit |
+//!
+//! Initial values are the problem file's `[initial] pattern`; for `lbm` the density is `1 + 0.01 × pattern`, at
+//! rest. A graph given directly and a joint tree have no arithmetic here: `run` stops with `E_MODE_UNSUPPORTED`.
+//!
+//! **Not implemented, and stopping with `E_MODE_UNSUPPORTED`:** `--mode realtime`, `--ai-mode structure-native`,
+//! `replay`.
+//!
+//! Every failure is a [`SplitError`]; the binary prints it as one line of JSON and exits with status 1.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::format;
+use std::path::{Path, PathBuf};
+use std::string::{String, ToString};
+use std::vec;
+use std::vec::Vec;
+
+use crate::coupling::CouplingGraph;
+use crate::device_map::DeviceMapInput;
+use crate::entries::BodyCosts;
+use crate::error::{SplitError, StagedDir};
+use crate::matching::{Demand, Settings};
+use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance, Stability};
+use crate::problem_file::ProblemFile;
+use crate::rational::Rational;
+use crate::sha256::sha256_hex;
+use crate::solvers::GridSolver;
+use crate::template::Boundary;
+
+/// The commands and their options, on one line.
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
+
+/// What a command splits.
+#[derive(Clone, Debug)]
+pub enum Input {
+    /// An equation's problem, with the file's text.
+    Problem { file: ProblemFile, text: String },
+    /// A trained dense network: the bytes of its `.dynm` file.
+    Network { bytes: Vec<u8> },
+    /// A body's joint tree: the text of its MJCF file.
+    Body { xml: String },
+    /// A coupling graph given directly.
+    Graph { graph: CouplingGraph },
+}
+
+fn read_text(path: &Path) -> Result<String, SplitError> {
+    std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))
+}
+
+fn load_network(bytes: &[u8], place: &str) -> Result<std::boxed::Box<mlp_core::Mlp>, SplitError> {
+    if bytes.len() > mlp_core::LOAD_CAP {
+        return Err(SplitError::bad_input(place, format!("{} bytes, more than mlp-core loads ({})", bytes.len(), mlp_core::LOAD_CAP)));
+    }
+    let mut m = std::boxed::Box::new(mlp_core::new_mlp());
+    m.load_buf_mut()[..bytes.len()].copy_from_slice(bytes);
+    let code = m.model_load(bytes.len());
+    if code != mlp_core::LOAD_OK {
+        return Err(SplitError::bad_input(place, format!("not a .dynm model mlp-core loads (code {code})")));
+    }
+    Ok(m)
+}
+
+impl Input {
+    /// Reads an input file; its kind is its extension (see the module's description).
+    pub fn read(path: &Path) -> Result<Input, SplitError> {
+        let place = path.display().to_string();
+        match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+            "toml" => {
+                let text = read_text(path)?;
+                let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+                Ok(Input::Problem { file, text })
+            }
+            "dynm" => {
+                let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+                load_network(&bytes, &place)?;
+                Ok(Input::Network { bytes })
+            }
+            "xml" => Ok(Input::Body { xml: read_text(path)? }),
+            "dcg" => Ok(Input::Graph { graph: crate::dcg::read_file(path).map_err(SplitError::from)? }),
+            "onnx" => {
+                // an unsupported operator is the more useful thing to hear first
+                crate::onnx_ops::check_supported(path)?;
+                Err(SplitError::bad_input(place, "an ONNX model is converted to .dynm first (scripts/onnx_import.py); give the .dynm file"))
+            }
+            other => Err(SplitError::bad_input(place, format!("an input ends in .toml (a problem), .dynm (a network), .xml (a joint tree) or .dcg (a coupling graph), not {other:?}"))),
+        }
+    }
+
+    /// `dyne analyze`: the input's coupling graph.
+    pub fn graph(&self) -> Result<CouplingGraph, SplitError> {
+        match self {
+            Input::Problem { file, .. } => Ok(file.graph().map_err(SplitError::from)?.graph),
+            Input::Network { bytes } => crate::entries::mlp(&*load_network(bytes, "model")?, Rational::ONE).map_err(SplitError::from),
+            Input::Body { xml } => crate::entries::mjcf(xml, &BodyCosts::default()).map_err(SplitError::from),
+            Input::Graph { graph } => Ok(graph.clone()),
+        }
+    }
+}
+
+/// `dyne analyze <input> -o graph.dcg`: writes the input's coupling graph and returns it.
+pub fn analyze(input: &Path, out: &Path) -> Result<CouplingGraph, SplitError> {
+    let graph = Input::read(input)?.graph()?;
+    crate::error::write_file_atomic(out, crate::dcg::to_text(&graph).as_bytes())?;
+    Ok(graph)
+}
+
+/// The settings of `dyne partition` besides the input and the device map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionSettings {
+    /// `exact` (the only mode implemented) or `realtime`.
+    pub mode: String,
+    /// `exact` (the only one implemented) or `structure-native`.
+    pub ai_mode: String,
+    pub matcher: Settings,
+}
+
+impl Default for PartitionSettings {
+    fn default() -> Self {
+        PartitionSettings { mode: "exact".to_string(), ai_mode: "exact".to_string(), matcher: Settings::default() }
+    }
+}
+
+/// `dyne partition`, without writing anything: the input matched against the device map, and its plan.
+///
+/// `E_MODE_UNSUPPORTED` for `realtime` and `structure-native`, `E_BAD_INPUT` for another word.
+pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
+    match settings.mode.as_str() {
+        "exact" => {}
+        "realtime" => {
+            return Err(SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every device advances in step, and the result equals one device bit for bit"))
+        }
+        other => return Err(SplitError::bad_input("--mode", format!("exact or realtime, not {other:?}"))),
+    }
+    match settings.ai_mode.as_str() {
+        "exact" => {}
+        "structure-native" => {
+            return Err(SplitError::mode_unsupported("structure-native", "only the exact split of a model is implemented: the trained model's computation as it is, over the devices"))
+        }
+        other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
+    }
+    let with = |solver: &str| PlanOptions { solver: solver.to_string(), ..PlanOptions::default() };
+    match input {
+        Input::Problem { file, .. } => partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &with("classical")),
+        Input::Network { .. } => {
+            let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
+            partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
+        }
+        Input::Body { .. } => {
+            let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
+            partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
+        }
+        Input::Graph { graph } => {
+            // no update rule comes with a graph: stability does not apply to it
+            let stability = Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
+            let notes = vec!["coupling graph given directly; its attributes are as the file declares them".to_string()];
+            // and no per-device description: the output is the plan alone
+            let options = PlanOptions { artifacts: false, ..with("classical") };
+            partition_graph(graph, devices, &settings.matcher, &Provenance { notes, stability, ..Provenance::default() }, &options)
+        }
+    }
+}
+
+/// Writes the output directory of `dyne partition` (see the module's description), all of it or nothing.
+pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned) -> Result<(), SplitError> {
+    let staged = StagedDir::begin(dir)?;
+    staged.write("plan.json", part.plan.to_json().as_bytes())?;
+    if !matches!(input, Input::Graph { .. }) {
+        for (name, text) in &part.artifacts {
+            staged.write(name, text.as_bytes())?;
+        }
+    }
+    staged.write("resource.yaml", part.resource_yaml.as_bytes())?;
+    staged.write("device.yaml", devices.yaml.as_bytes())?;
+    staged.write("graph.dcg", crate::dcg::to_text(&input.graph()?).as_bytes())?;
+    match input {
+        Input::Problem { text, .. } => staged.write("problem.toml", text.as_bytes())?,
+        Input::Network { bytes } => staged.write("model.dynm", bytes)?,
+        Input::Body { xml } => staged.write("body.xml", xml.as_bytes())?,
+        Input::Graph { .. } => {}
+    }
+    staged.commit()
+}
+
+/// What `dyne partition` and `dyne run` read back from an output directory.
+struct Output {
+    plan: PartitionPlan,
+    graph: CouplingGraph,
+    demand: Demand,
+}
+
+fn read_output(dir: &Path) -> Result<Output, SplitError> {
+    let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
+    let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
+    let demand = Demand::from_graph(&graph);
+    Ok(Output { plan, graph, demand })
+}
+
+/// `dyne verify out/`: the plan against the graph it was made from and against the files next to it.
+///
+/// `E_PLAN_VERSION`, or `E_PLAN_INVALID` naming the rule and the place: the plan's exchange settings contradict
+/// `graph.dcg` ([`PartitionPlan::verify`]), a hash in `input` is not the hash of its file, or a part's description
+/// is missing or is not the file the plan names.
+pub fn verify(dir: &Path) -> Result<String, SplitError> {
+    let out = read_output(dir)?;
+    out.plan.verify(&out.demand)?;
+    let differs = |what: &str, file: &str| SplitError::plan_invalid("REQ-PLAN-1", format!("input.{what}"), format!("it is not the hash of {file} in the output directory"));
+    if out.plan.input.graph_sha256 != crate::dcg::sha256_hex(&out.graph) {
+        return Err(differs("graph_sha256", "graph.dcg"));
+    }
+    if out.plan.input.devices_sha256 != sha256_hex(read_text(&dir.join("resource.yaml"))?.as_bytes()) {
+        return Err(differs("devices_sha256", "resource.yaml"));
+    }
+    if let Some(h) = &out.plan.input.device_yaml_sha256 {
+        if *h != sha256_hex(read_text(&dir.join("device.yaml"))?.as_bytes()) {
+            return Err(differs("device_yaml_sha256", "device.yaml"));
+        }
+    }
+    for part in &out.plan.parts {
+        if let (Some(name), Some(hash)) = (&part.artifact, &part.artifact_sha256) {
+            let place = format!("parts[{}].artifact_sha256", part.id);
+            let bytes = std::fs::read(dir.join(name)).map_err(|e| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} cannot be read: {e}")))?;
+            if *hash != sha256_hex(&bytes) {
+                return Err(SplitError::plan_invalid("REQ-OPS-2", place, format!("it is not the hash of {name}")));
+            }
+        }
+    }
+    Ok(format!(
+        "plan in {}: {} parts, {} interfaces; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
+        dir.display(),
+        out.plan.parts.len(),
+        out.plan.interfaces.len()
+    ))
+}
+
+/// The options of `dyne run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunSettings {
+    /// The steps to run; `None`: the problem file's `steps` (a network always runs one inference).
+    pub steps: Option<u64>,
+    /// Also run on one device and compare.
+    pub verify_single: bool,
+    /// The seed of a network's input.
+    pub input_seed: u64,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        RunSettings { steps: None, verify_single: false, input_seed: 1 }
+    }
+}
+
+/// What `dyne run` found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunReport {
+    /// The value of every unit after the last step (for `lbm`, 19 per unit).
+    pub values: Vec<f64>,
+    /// SHA-256 of `values` (each as its eight bytes, low byte first).
+    pub values_sha256: String,
+    pub steps: u64,
+    /// Per interface and direction: `(interface, from part, to part, bytes of one exchange, exchanges)`, as measured.
+    pub measured: Vec<(usize, usize, usize, u64, u64)>,
+    /// With `verify_single`: whether the comparison held (see the module's table); `None` without it.
+    pub equal_to_single: Option<bool>,
+    /// The lines the command prints.
+    pub text: String,
+}
+
+fn digest(values: &[f64]) -> String {
+    sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+}
+
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn yes(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "NO"
+    }
+}
+
+/// A deterministic input in [-1, 1) for a network, from a seed (splitmix64).
+fn network_input(n: usize, seed: u64) -> Vec<f64> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn exec_error(e: crate::exec::ExecError) -> SplitError {
+    SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("the plan could not be run as it stands: {e:?}"))
+}
+
+/// `dyne run out/`: runs the plan of an output directory. See the module's description for what runs and what
+/// `verify_single` compares. A comparison that does not hold is reported in the result, not as an error.
+pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    let out = read_output(dir)?;
+    let table = out.plan.exchange_table(&out.demand)?;
+    let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect::<Vec<_>>();
+    let mut text = String::new();
+    let (values, steps, measured, equal);
+    let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
+    if problem_path.exists() {
+        let pf = crate::problem_file::parse(&read_text(&problem_path)?).map_err(SplitError::from)?;
+        let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
+        let dims = |p: usize| {
+            let g = |a: usize| pf.instance.grid.get(a).copied().unwrap_or(1) as usize;
+            [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]
+        };
+        let pattern: Vec<f64> = (0..n).map(|p| pf.initial.value(&pf.instance.grid, dims(p))).collect();
+        steps = settings.steps.unwrap_or(pf.steps);
+        text += &format!("problem: {}, {} steps, initial pattern \"{}\"\n", pf.kind, steps, pf.initial.name());
+        match pf.kind.as_str() {
+            "heat" | "wave" | "vibration" | "lbm" => {
+                if out.graph.len() != n {
+                    return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
+                }
+                let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
+                let split = crate::builtin_run::run_builtin(&pf.kind, &pf.instance, &initial, Some(&table), steps)?;
+                values = split.states.last().cloned().unwrap_or(initial.clone());
+                measured = as_measured(&split.measured);
+                equal = if settings.verify_single {
+                    let single = crate::builtin_run::run_builtin_single(&pf.kind, &pf.instance, &initial, steps)?;
+                    Some(single.len() == split.states.len() && single.iter().zip(&split.states).all(|(a, b)| same_bits(a, b)))
+                } else {
+                    None
+                };
+            }
+            "poisson" => {
+                if pf.instance.boundary != Boundary::Fixed {
+                    return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
+                }
+                let rhs = crate::solvers::poisson_rhs(&pf);
+                let global = out.plan.global.is_some();
+                let solved = crate::global::solve_plan(&out.demand, &out.plan, &rhs, global)?;
+                text += &format!(
+                    "solved by iteration{}: {} sweeps, residual within the plan's tolerance: {}\n",
+                    if global { " with the global component" } else { "" },
+                    solved.iterations,
+                    yes(solved.converged)
+                );
+                equal = if settings.verify_single {
+                    // without a global component the iteration over the parts is the one-device iteration
+                    let tolerance = PlanOptions::default().tolerance.to_f64();
+                    let (single, _, single_ok) = crate::global::solve_single(&out.demand, &rhs, tolerance, PlanOptions::default().max_exchanges);
+                    Some(solved.converged && (global || (single_ok && same_bits(&single, &solved.values))))
+                } else {
+                    None
+                };
+                measured = as_measured(&solved.measured);
+                values = solved.values;
+            }
+            _ => {
+                let model = GridSolver::new(&pf)?;
+                let problem = out.demand.problem();
+                let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
+                equal = if settings.verify_single {
+                    let single = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
+                    Some(same_bits(&single.values, &split.run.values))
+                } else {
+                    None
+                };
+                measured = as_measured(&split.measured);
+                values = split.run.values;
+            }
+        }
+    } else if model_path.exists() {
+        let bytes = std::fs::read(&model_path).map_err(|e| SplitError::io(&model_path, &e))?;
+        let m = load_network(&bytes, "model.dynm")?;
+        let x = network_input(m.n_in(), settings.input_seed);
+        let model = crate::mlp_model::MlpVertices::new(&m, x.clone());
+        steps = model.steps();
+        if settings.steps.is_some_and(|s| s != steps) {
+            return Err(SplitError::bad_input("--steps", format!("a network of {steps} layers runs {steps} steps (one inference)")));
+        }
+        text += &format!("network: one inference ({steps} steps) of the input of seed {}\n", settings.input_seed);
+        let problem = out.demand.problem();
+        let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
+        equal = if settings.verify_single {
+            let single = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
+            let mut reference = vec![0.0; m.n_out()];
+            let evaluated = load_network(&bytes, "model.dynm")?.eval_point(&x, &mut reference) == m.n_out() as i32;
+            Some(evaluated && same_bits(&single.values, &split.run.values) && same_bits(model.output(&split.run.values), &reference))
+        } else {
+            None
+        };
+        measured = as_measured(&split.measured);
+        values = split.run.values;
+    } else {
+        return Err(SplitError::mode_unsupported("exact", "this output directory holds a plan without a model to run (a coupling graph or a joint tree has no arithmetic)"));
+    }
+    let values_sha256 = digest(&values);
+    text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", out.plan.parts.len());
+    for (interface, from, to, bytes, exchanges) in &measured {
+        text += &format!("interface {interface}, part {from} to part {to}: {exchanges} exchanges of {bytes} bytes\n");
+    }
+    if let Some(e) = equal {
+        if out.plan.global.is_some() {
+            // another iteration than on one device: not the same bits (the plan's equivalence is a tolerance)
+            text += &format!("with a global component the comparison is the plan's residual tolerance: {}\n", yes(e));
+        } else {
+            text += &format!("equal to one device bit for bit: {}\n", yes(e));
+        }
+    }
+    Ok(RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text })
+}
+
+/// `dyne onnx-coverage <model.onnx>`: one line per operator the model uses, `<operator>\t<count>\t<supported|
+/// unsupported>`, sorted by name.
+pub fn onnx_coverage(path: &Path) -> Result<String, SplitError> {
+    Ok(crate::onnx_ops::scan_file(path)?.to_text())
+}
+
+/// The device map of a command line: `--devices VALUE` (a file, or a whole number) or `--nodes N`.
+fn devices_of(devices: Option<&str>, nodes: Option<&str>) -> Result<DeviceMapInput, SplitError> {
+    match (devices, nodes) {
+        (Some(_), Some(_)) => Err(SplitError::bad_input("command line", "--devices and --nodes: give one of the two")),
+        (Some(d), None) => DeviceMapInput::from_arg(Some(d)),
+        (None, Some(n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => DeviceMapInput::from_arg(Some(n)),
+        (None, Some(n)) => Err(SplitError::bad_input("--nodes", format!("a whole number, not {n:?}"))),
+        (None, None) => Err(SplitError::no_device_map()),
+    }
+}
+
+/// Runs one command line (without the program's name) and returns what it prints on the standard output.
+pub fn main(args: &[String]) -> Result<String, SplitError> {
+    let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
+    let (command, rest) = args.split_first().ok_or_else(usage)?;
+    // positional arguments, options with a value, and flags
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare"];
+    let flags = ["--verify-single"];
+    let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if with_value.contains(&a) {
+            let v = rest.get(i + 1).ok_or_else(|| SplitError::bad_input("command line", format!("{a} needs a value")))?;
+            options.push((if a == "--output" { "-o" } else { a }, v.as_str()));
+            i += 2;
+        } else if flags.contains(&a) {
+            set.push(a);
+            i += 1;
+        } else if a.starts_with('-') && a.len() > 1 {
+            return Err(SplitError::bad_input("command line", format!("unknown option {a} (usage: {USAGE})")));
+        } else {
+            positional.push(a);
+            i += 1;
+        }
+    }
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+    let allowed = |names: &[&str]| -> Result<(), SplitError> {
+        match options.iter().map(|(k, _)| *k).chain(set.iter().copied()).find(|k| !names.contains(k)) {
+            Some(k) => Err(SplitError::bad_input("command line", format!("{k} is not an option of `dyne {command}` (usage: {USAGE})"))),
+            None => Ok(()),
+        }
+    };
+    let one = |what: &str| -> Result<PathBuf, SplitError> {
+        match positional.as_slice() {
+            [p] => Ok(PathBuf::from(p)),
+            _ => Err(SplitError::bad_input("command line", format!("`dyne {command}` takes one {what} (usage: {USAGE})"))),
+        }
+    };
+    let number = |name: &str| -> Result<Option<u64>, SplitError> {
+        option(name).map(|v| v.parse::<u64>().map_err(|_| SplitError::bad_input(name, format!("a whole number, not {v:?}")))).transpose()
+    };
+    let output = || option("-o").map(PathBuf::from).ok_or_else(|| SplitError::bad_input("-o", "the output is required"));
+    match command.as_str() {
+        "analyze" => {
+            allowed(&["-o"])?;
+            let (input, out) = (one("input")?, output()?);
+            let g = analyze(&input, &out)?;
+            Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
+        }
+        "partition" => {
+            allowed(&["-o", "--devices", "--nodes", "--mode", "--ai-mode"])?;
+            // the device map first: without one nothing is read or split
+            let devices = devices_of(option("--devices"), option("--nodes"))?;
+            let (path, out) = (one("input")?, output()?);
+            let mut settings = PartitionSettings::default();
+            if let Some(m) = option("--mode") {
+                settings.mode = m.to_string();
+            }
+            if let Some(m) = option("--ai-mode") {
+                settings.ai_mode = m.to_string();
+            }
+            let input = Input::read(&path)?;
+            let part = partition(&input, &devices, &settings)?;
+            write_output(&out, &input, &devices, &part)?;
+            let mut text = format!("{}: {} parts, {} interfaces, global component: {}\n", out.display(), part.plan.parts.len(), part.plan.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
+            for p in &part.plan.parts {
+                let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
+                text += &format!("part {} on {}: {units} units\n", p.id, p.device);
+            }
+            Ok(text)
+        }
+        "resource" => {
+            allowed(&["-o"])?;
+            if positional.is_empty() {
+                return Err(SplitError::no_device_map());
+            }
+            let (input, out) = (one("device.yaml")?, output()?);
+            let r = crate::resource::write_resource_file(&input, &out)?;
+            Ok(format!("{}: {} devices, {} networks; sha256 {}\n", out.display(), r.devices.len(), r.networks.len(), r.sha256()))
+        }
+        "run" => {
+            allowed(&["--steps", "--verify-single", "--input-seed"])?;
+            let settings = RunSettings { steps: number("--steps")?, verify_single: set.contains(&"--verify-single"), input_seed: number("--input-seed")?.unwrap_or(1) };
+            let report = run(&one("output directory")?, &settings)?;
+            if report.equal_to_single == Some(false) {
+                return Err(SplitError::mode_unsupported("exact", format!("the split run does not equal one device ({})", report.text.replace('\n', "; "))));
+            }
+            Ok(report.text)
+        }
+        "verify" => {
+            allowed(&[])?;
+            verify(&one("output directory")?)
+        }
+        "onnx-coverage" => {
+            allowed(&[])?;
+            onnx_coverage(&one("model")?)
+        }
+        "replay" => Err(SplitError::mode_unsupported("replay", "recording and replaying a run are not implemented yet")),
+        "--help" | "-h" | "help" => Ok(format!("{USAGE}\n")),
+        other => Err(SplitError::bad_input("command line", format!("unknown command {other:?} (usage: {USAGE})"))),
+    }
+}

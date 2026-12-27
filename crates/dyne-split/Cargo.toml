@@ -53,3 +53,7 @@ required-features = ["std"]
 [[bin]]
 name = "dyne-onnx-run"
 required-features = ["std"]
+
+[[bin]]
+name = "dyne"
+required-features = ["std"]

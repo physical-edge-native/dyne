@@ -267,7 +267,7 @@ fn main() {
             // descriptions, and stability does not apply to it.
             let stability = dyne_split::plan::Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
             let provenance = Provenance { notes, stability, given_directly: true, ..Provenance::default() };
-            let part = partition_graph(&cg, &map, &Settings::default(), &provenance, &PlanOptions::default())?;
+            let part = partition_graph(&cg, &map, &Settings::default(), &provenance, &PlanOptions { artifacts: false, ..PlanOptions::default() })?;
             if let Some(staged) = &staged {
                 staged.write("plan.json", part.plan.to_json().as_bytes())?;
             }
