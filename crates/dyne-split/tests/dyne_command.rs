@@ -407,7 +407,6 @@ fn the_settings_and_flags_of_partition() {
     // values that are not the setting's, names that are no setting, repeats
     for extra in [
         &["--set", "parts=some"][..],
-        &["--set", "balance_tolerance=2"],
         &["--set", "balance_tolerance=wide"],
         &["--set", "colour=red"],
         &["--set", "parts"],
@@ -429,6 +428,7 @@ fn the_settings_and_flags_of_partition() {
         (&["--set", "power_budget_w=1.5"], "power_budget_w"),
         (&["--set", "energy_weight=0.5"], "energy_weight"),
         (&["--set", "sharing=wired=shared,wireless=shared"], "sharing"),
+        // training is split for a network; a physics problem has no training step
         (&["--task", "train"], "train"),
         (&["--task", "train", "--train-guarantee", "deterministic"], "train"),
     ] {
@@ -478,5 +478,42 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
     let out_wave = dir.join("out-wave");
     ok(&["partition", s(&wave), "--devices", s(&map), "-o", s(&out_wave)]);
     assert!(fails(&["run", s(&out_wave)], "E_MODE_UNSUPPORTED").contains("fixed-point"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_network_is_split_for_training_with_the_memory_training_needs() {
+    let dir = scratch("train");
+    let map = dir.join("device.yaml");
+    // three boards with 96 KiB each: enough for inference of the 67-48-48-8 network, and for training with one
+    // sample; a batch of many samples needs more than they have
+    std::fs::write(&map, "version: 1\nnetworks:\n  - {id: cable, kind: wired, devices: [b0, b1, b2]}\ndevices:\n  - {id: b0, class: cpu, memory_bytes: 98304}\n  - {id: b1, class: cpu, memory_bytes: 98304}\n  - {id: b2, class: cpu, memory_bytes: 98304}\n").unwrap();
+    let infer = dir.join("infer");
+    let train = dir.join("train");
+    ok(&["partition", MODEL, "--devices", s(&map), "-o", s(&infer)]);
+    ok(&["partition", MODEL, "--devices", s(&map), "--task", "train", "--optimizer", "adam", "--train-guarantee", "bit_exact", "-o", s(&train)]);
+    ok(&["verify", s(&train)]);
+    // the graph that was split for training has the gradient going back on every coupling, and more memory per unit
+    let (g_infer, g_train) = (read(&infer.join("graph.dcg")), read(&train.join("graph.dcg")));
+    assert_ne!(g_infer, g_train);
+    assert!(g_train.len() > g_infer.len());
+    assert_ne!(read(&infer.join("plan.json")), read(&train.join("plan.json")));
+    // the same command line gives the same bytes
+    let again = dir.join("again");
+    ok(&["partition", MODEL, "--devices", s(&map), "--task", "train", "--optimizer", "adam", "--train-guarantee", "bit_exact", "-o", s(&again)]);
+    for name in ["plan.json", "graph.dcg", "resource.yaml"] {
+        assert_eq!(read(&again.join(name)), read(&train.join(name)), "{name}");
+    }
+    // a batch too large for the boards' memory stops, and says what the training memory is made of
+    let none = dir.join("none");
+    let err = fails(&["partition", MODEL, "--devices", s(&map), "--task", "train", "--batch", "4096", "-o", s(&none)], "E_INFEASIBLE_MEMORY");
+    assert!(err.contains("\"activations_bytes\":") && err.contains("\"batch\":4096"), "{err}");
+    assert!(!none.exists());
+    // wrong words
+    for extra in [&["--optimizer", "newton"][..], &["--batch", "0"], &["--batch", "many"], &["--train-guarantee", "roughly"]] {
+        let mut args = vec!["partition", MODEL, "--devices", s(&map), "--task", "train", "-o", s(&none)];
+        args.extend_from_slice(extra);
+        fails(&args, "E_BAD_INPUT");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -158,10 +158,10 @@ def verify(directory):
 
 def onnx_coverage(model):
     """`dyne onnx-coverage <model.onnx>`: the operators the model uses as a list of
-    `(operator, count, supported)`."""
+    `(operator, count, inference, training)`: whether a split runs the operator's inference, and its training."""
     rows = []
     for line in _call("onnx-coverage", model).splitlines():
-        if "\t" in line:  # the last line is the share of supported kinds
-            op, count, state = line.split("\t")
-            rows.append((op, int(count), state == "supported"))
+        if "\t" in line:  # the last lines are the shares of supported kinds
+            op, count, inference, training = line.split("\t")
+            rows.append((op, int(count), inference == "inference:yes", training == "training:yes"))
     return rows
