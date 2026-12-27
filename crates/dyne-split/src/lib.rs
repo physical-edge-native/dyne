@@ -46,6 +46,8 @@ pub mod central;
 pub mod device_graph;
 pub mod device_map;
 pub mod coupling;
+#[cfg(feature = "std")]
+pub mod dense;
 pub mod dcg;
 pub mod entries;
 pub mod error;

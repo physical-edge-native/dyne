@@ -30,8 +30,8 @@
 //!
 //! **Limits.** 64-bit arithmetic throughout; the weights of a model stored in 32 bits are widened once and the
 //! updated weights are 64-bit. The derivative of `Relu` and `LeakyRelu` at exactly 0 is that of the negative
-//! side (0 and 0.01), the usual convention. A network whose output is clipped cannot be trained here
-//! (`E_MODE_UNSUPPORTED`). The split step runs its devices one after another in one process; it shows what each
+//! side (0 and 0.01), the usual convention. A network whose output is clipped cannot be trained here: the
+//! step stops with `E_UNSUPPORTED_OP` naming `Clip`. The split step runs its devices one after another in one process; it shows what each
 //! device computes and sends, not how long that takes.
 //!
 //! Needs the `std` feature (on by default).
@@ -40,107 +40,14 @@
 
 use std::collections::BTreeMap;
 use std::format;
+use std::string::ToString;
 use std::vec;
 use std::vec::Vec;
 
-use mlp_core::{activate, Mlp, ACT_ELU, ACT_LEAKY_RELU, ACT_MAX, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LEAKY_RELU_ALPHA};
+use mlp_core::{activate, ACT_ELU, ACT_LEAKY_RELU, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH, LEAKY_RELU_ALPHA};
 
+pub use crate::dense::{DenseLayer, Network};
 use crate::error::{SplitError, SplitResult};
-
-/// One dense layer: `outputs = activation(w * inputs + bias)`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DenseLayer {
-    pub n_in: usize,
-    pub n_out: usize,
-    /// The activation, as `mlp-core` numbers it (`mlp_core::ACT_*`).
-    pub act: u32,
-    /// `w[i * n_in + j]`: the weight from input `j` to output `i`.
-    pub w: Vec<f64>,
-    pub bias: Vec<f64>,
-}
-
-/// A dense network, or values of the same shape (the gradient of every parameter).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Network {
-    pub layers: Vec<DenseLayer>,
-}
-
-impl Network {
-    /// The network of a loaded `mlp-core` model (a `.dynm` file). A model whose output is clipped is refused.
-    pub fn from_mlp(m: &Mlp) -> SplitResult<Network> {
-        if !m.is_ready() {
-            return Err(SplitError::bad_input("network", "the model is not loaded"));
-        }
-        if m.clip().is_some() {
-            return Err(SplitError::mode_unsupported("exact", "a network whose output is clipped cannot be trained: the clip has no gradient outside its limits"));
-        }
-        let mut layers = Vec::with_capacity(m.n_layers());
-        for l in 0..m.n_layers() {
-            let ly = m.layer(l);
-            let b_off = ly.w_off + ly.n_in * ly.n_out;
-            layers.push(DenseLayer {
-                n_in: ly.n_in,
-                n_out: ly.n_out,
-                act: ly.act,
-                w: (0..ly.n_in * ly.n_out).map(|k| m.param(ly.w_off + k)).collect(),
-                bias: (0..ly.n_out).map(|k| m.param(b_off + k)).collect(),
-            });
-        }
-        let net = Network { layers };
-        net.check()?;
-        Ok(net)
-    }
-
-    /// The layer widths, inputs first: the argument of [`crate::build::mlp`].
-    pub fn widths(&self) -> Vec<usize> {
-        let mut w = vec![self.layers.first().map_or(0, |l| l.n_in)];
-        w.extend(self.layers.iter().map(|l| l.n_out));
-        w
-    }
-
-    /// The number of units: the inputs and every row.
-    pub fn units(&self) -> usize {
-        self.widths().iter().sum()
-    }
-
-    /// Whether every weight and bias has the same bits as in `other`.
-    pub fn same_bits(&self, other: &Network) -> bool {
-        self.layers.len() == other.layers.len()
-            && self.layers.iter().zip(&other.layers).all(|(a, b)| {
-                let same = |x: &[f64], y: &[f64]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
-                a.n_in == b.n_in && a.n_out == b.n_out && a.act == b.act && same(&a.w, &b.w) && same(&a.bias, &b.bias)
-            })
-    }
-
-    fn check(&self) -> SplitResult<()> {
-        if self.layers.is_empty() {
-            return Err(SplitError::bad_input("network", "the network has no layer"));
-        }
-        for (l, ly) in self.layers.iter().enumerate() {
-            let at = format!("network.layers[{l}]");
-            if ly.n_in == 0 || ly.n_out == 0 || ly.w.len() != ly.n_in * ly.n_out || ly.bias.len() != ly.n_out {
-                return Err(SplitError::bad_input(at, format!("{} inputs and {} outputs do not fit {} weights and {} biases", ly.n_in, ly.n_out, ly.w.len(), ly.bias.len())));
-            }
-            if ly.act > ACT_MAX {
-                return Err(SplitError::bad_input(at, format!("activation {} is not known", ly.act)));
-            }
-            if l > 0 && self.layers[l - 1].n_out != ly.n_in {
-                return Err(SplitError::bad_input(at, format!("{} inputs after a layer of {} outputs", ly.n_in, self.layers[l - 1].n_out)));
-            }
-        }
-        Ok(())
-    }
-
-    fn zeros_like(&self) -> Network {
-        Network {
-            layers: self
-                .layers
-                .iter()
-                .map(|l| DenseLayer { n_in: l.n_in, n_out: l.n_out, act: l.act, w: vec![0.0; l.w.len()], bias: vec![0.0; l.bias.len()] })
-                .collect(),
-        }
-    }
-}
 
 /// The derivative of activation `act` where the sum before it is `z` and the value after it is `a`.
 fn derivative(act: u32, z: f64, a: f64) -> f64 {
@@ -187,6 +94,15 @@ pub struct Step {
 
 fn check_batch(net: &Network, inputs: &[Vec<f64>], targets: &[Vec<f64>], rate: f64) -> SplitResult<()> {
     net.check()?;
+    if net.clip.is_some() {
+        // the operator that cannot be trained, in the form of every unsupported operator
+        return Err(SplitError::unsupported_op([crate::error::UnsupportedOp {
+            op: "Clip".to_string(),
+            count: 1,
+            first_node: "the network's output".to_string(),
+            first_node_index: net.layers.len() as u64,
+        }]));
+    }
     let (n_in, n_out) = (net.layers[0].n_in, net.layers[net.layers.len() - 1].n_out);
     if inputs.is_empty() || inputs.len() != targets.len() {
         return Err(SplitError::bad_input("batch", format!("{} inputs and {} targets: a batch needs at least one sample and as many targets as inputs", inputs.len(), targets.len())));
@@ -202,7 +118,7 @@ fn check_batch(net: &Network, inputs: &[Vec<f64>], targets: &[Vec<f64>], rate: f
     Ok(())
 }
 
-fn update(net: &Network, gradients: &Network, rate: f64) -> Network {
+pub(crate) fn update(net: &Network, gradients: &Network, rate: f64) -> Network {
     let mut out = net.clone();
     for (ly, g) in out.layers.iter_mut().zip(&gradients.layers) {
         for (w, gw) in ly.w.iter_mut().zip(&g.w) {
@@ -490,7 +406,7 @@ mod tests {
                 bias: numbers(seed + 100 + l as u64, widths[l]),
             })
             .collect();
-        Network { layers }
+        Network { layers, weights_f32: false, clip: None }
     }
 
     fn batch(n: usize, n_in: usize, n_out: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
@@ -590,6 +506,10 @@ mod tests {
         let mut broken = net.clone();
         broken.layers[1].n_in = 3;
         assert_eq!(sgd_step(&broken, &x, &t, 0.1).unwrap_err().code, ErrorCode::BadInput);
+        let mut clipped = net.clone();
+        clipped.clip = Some((-1.0, 1.0));
+        assert_eq!(sgd_step(&clipped, &x, &t, 0.1).unwrap_err().code, ErrorCode::UnsupportedOp);
+        assert_eq!(sgd_step_split(&clipped, &[0; 5], &x, &t, 0.1).unwrap_err().code, ErrorCode::UnsupportedOp);
     }
 
     #[test]
@@ -613,6 +533,8 @@ mod tests {
         assert_eq!(m.model_load(bytes.len()), mlp_core::LOAD_OK);
         let net = Network::from_mlp(&m).unwrap();
         assert_eq!(net.layers, [DenseLayer { n_in: 2, n_out: 1, act: ACT_TANH, w: vec![0.5, -0.25], bias: vec![0.125] }]);
+        // 0.5, -0.25 and 0.125 are 32-bit values, so the network counts 4 bytes a weight
+        assert!(net.weights_f32 && net.clip.is_none());
         // its forward pass is the model's inference, to the bit
         let x = [0.3, -0.7];
         let mut y = [0.0];

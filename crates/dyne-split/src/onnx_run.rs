@@ -272,7 +272,7 @@ pub(crate) fn onnx_type_name(t: u64) -> String {
 }
 
 #[derive(Clone, Debug)]
-enum Attr {
+pub(crate) enum Attr {
     Float(f64),
     Int(i64),
     Tensor(Tensor),
@@ -282,30 +282,30 @@ enum Attr {
 }
 
 #[derive(Clone, Debug)]
-struct Node {
-    name: String,
-    op: String,
-    inputs: Vec<String>,
-    outputs: Vec<String>,
-    attrs: BTreeMap<String, Attr>,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) op: String,
+    pub(crate) inputs: Vec<String>,
+    pub(crate) outputs: Vec<String>,
+    pub(crate) attrs: BTreeMap<String, Attr>,
 }
 
 impl Node {
-    fn at(&self) -> String {
+    pub(crate) fn at(&self) -> String {
         if self.name.is_empty() {
             format!("node {} (no name)", self.op)
         } else {
             format!("node {} ({})", self.name, self.op)
         }
     }
-    fn int(&self, name: &str, default: i64) -> SplitResult<i64> {
+    pub(crate) fn int(&self, name: &str, default: i64) -> SplitResult<i64> {
         match self.attrs.get(name) {
             None => Ok(default),
             Some(Attr::Int(v)) => Ok(*v),
             Some(_) => Err(bad(&self.at(), format!("attribute {name} is not a whole number"))),
         }
     }
-    fn float(&self, name: &str, default: f64) -> SplitResult<f64> {
+    pub(crate) fn float(&self, name: &str, default: f64) -> SplitResult<f64> {
         match self.attrs.get(name) {
             None => Ok(default),
             Some(Attr::Float(v)) => Ok(*v),
@@ -386,8 +386,8 @@ fn value_name(bytes: &[u8]) -> SplitResult<String> {
 /// An ONNX model made of supported operators, ready to run.
 #[derive(Clone, Debug)]
 pub struct Model {
-    nodes: Vec<Node>,
-    constants: BTreeMap<String, Tensor>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) constants: BTreeMap<String, Tensor>,
     /// The names of the model's inputs, in the order of the file, without those that have a constant value.
     pub inputs: Vec<String>,
     /// The names of the model's outputs, in the order of the file.
