@@ -127,6 +127,70 @@ impl Places {
         Ok(Places { pos, edges: Vec::new(), boundary: vec![false; n] })
     }
 
+    /// The places of a coupling graph: one place per unit (units numbered from 0 without gaps), at the unit's
+    /// position if it has one, coupled where the graph has a coupling either way. `E_BAD_INPUT` for an empty
+    /// graph or unit numbers with gaps.
+    pub fn from_coupling_graph(graph: &crate::coupling::CouplingGraph) -> SplitResult<Places> {
+        let n = graph.len();
+        if n == 0 || graph.units().iter().enumerate().any(|(k, u)| u.id != k as u64) {
+            return Err(bad("units", "the graph needs units numbered from 0 without gaps"));
+        }
+        let edges: Vec<(usize, usize)> = graph.couplings().iter().filter(|c| c.src != c.dst).map(|c| (c.src as usize, c.dst as usize)).collect();
+        let mut places = Places::from_edges(n, &edges)?;
+        for (k, u) in graph.units().iter().enumerate() {
+            if let Some(p) = u.pos {
+                places.pos[k] = p;
+            }
+        }
+        Ok(places)
+    }
+
+    /// Reads a declaration of places: one item per line,
+    ///
+    /// ```text
+    /// place <number> <x> <y> <z>     # a place and its position; numbers from 0 without gaps, in order
+    /// edge <a> <b>                   # a coupling between two places
+    /// ```
+    ///
+    /// Empty lines and lines starting with `#` are skipped. A declaration without edges gives places that the
+    /// rules by nearest places or by radius connect. A place with fewer edges than the most any place has is
+    /// marked as lying on the boundary. `E_BAD_INPUT` names the line that is wrong.
+    pub fn from_text(text: &str) -> SplitResult<Places> {
+        let mut pos: Vec<[f64; 3]> = Vec::new();
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for (k, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let wrong = |reason: &str| bad(&format!("line {}", k + 1), reason);
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["place", id, x, y, z] => {
+                    if id.parse::<usize>().ok() != Some(pos.len()) {
+                        return Err(wrong("places are numbered from 0 without gaps, in order"));
+                    }
+                    let mut p = [0.0; 3];
+                    for (c, w) in p.iter_mut().zip([x, y, z]) {
+                        *c = w.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| wrong("a position is three finite numbers"))?;
+                    }
+                    pos.push(p);
+                }
+                ["edge", a, b] => match (a.parse::<usize>(), b.parse::<usize>()) {
+                    (Ok(a), Ok(b)) => edges.push((a, b)),
+                    _ => return Err(wrong("an edge names two places by their numbers")),
+                },
+                _ => return Err(wrong("a line is `place <number> <x> <y> <z>` or `edge <a> <b>`")),
+            }
+        }
+        if edges.is_empty() {
+            return Places::from_positions(pos);
+        }
+        let mut places = Places::from_edges(pos.len(), &edges)?;
+        places.pos = pos;
+        Ok(places)
+    }
+
     fn check(&self) -> SplitResult<()> {
         let n = self.len();
         if n == 0 {

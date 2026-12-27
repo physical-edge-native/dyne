@@ -415,6 +415,9 @@ pub struct ProblemInstance {
     pub origin: [f64; 3],
     /// What single grid points carry besides the equation: a sensor, a zone, a device to stay on.
     pub marks: Vec<PointMark>,
+    /// Let the places that need a smaller time step take several small steps within one step (see [`substeps`]),
+    /// instead of refusing the problem as unstable.
+    pub local_time_steps: bool,
     /// A time scale for every coupling the template's stencils make, in place of the template's formula (for a
     /// problem whose couplings act on another time scale than the equation's own).
     pub timescale_s: Option<Timescale>,
@@ -446,6 +449,7 @@ impl ProblemInstance {
             flow_negative: [false; 3],
             origin: [0.0; 3],
             marks: Vec::new(),
+            local_time_steps: false,
             timescale_s: None,
         }
     }
@@ -456,12 +460,12 @@ impl ProblemInstance {
         self
     }
 
-    fn dims(&self) -> [usize; 3] {
+    pub(crate) fn dims(&self) -> [usize; 3] {
         let g = |i: usize| self.grid.get(i).copied().unwrap_or(1) as usize;
         [g(0), g(1), g(2)]
     }
 
-    fn points(&self) -> usize {
+    pub(crate) fn points(&self) -> usize {
         let d = self.dims();
         d[0] * d[1] * d[2]
     }
@@ -504,6 +508,9 @@ impl ProblemInstance {
         // (only a shape read from a voxel file has this key: every other problem keeps its text)
         if let Some(h) = &self.voxel_sha256 {
             let _ = write!(o, ",\n\"voxel_sha256\":\"{h}\"");
+        }
+        if self.local_time_steps {
+            o.push_str(",\n\"local_time_steps\":true");
         }
         // (a problem without marks and without a time scale of its own keeps the text it had before these existed)
         if !self.marks.is_empty() || self.timescale_s.is_some() {
@@ -574,6 +581,9 @@ pub struct Instantiated {
     /// took away (a source inside a solid, or a wall in between). A cut that passes units with a count above zero
     /// runs along a wall or through an opening: the place a decision can name `geometry` for.
     pub removed_by_geometry_at: Vec<Vec<u32>>,
+    /// `substeps[unit]`: how many small steps the unit takes within one step (1 unless the instance asks for
+    /// local time steps and the unit's place needs them).
+    pub substeps: Vec<u32>,
     /// What was rounded or assumed, for the plan's `analysis.notes`.
     pub notes: Vec<String>,
 }
@@ -595,7 +605,7 @@ fn bad<T>(place: impl Into<String>, reason: impl Into<String>) -> Result<T, Grap
 }
 
 /// The harmonic mean of two coefficient values (zero if either is zero).
-fn face(a: Rational, b: Rational) -> Option<Rational> {
+pub(crate) fn face(a: Rational, b: Rational) -> Option<Rational> {
     if a == b {
         return Some(a);
     }
@@ -921,6 +931,46 @@ fn finish(
             }
         }
     }
+    // local time steps: the units of the places that need them take `m` small steps, cost `m` times as much and
+    // stay together (a fast region is one constraint group)
+    let mut substeps_of_unit = vec![1u32; units.len()];
+    if instance.local_time_steps {
+        let per_point = substeps(template, instance)?;
+        for (f, map) in unit_of.iter().enumerate() {
+            for (p, u) in map.iter().enumerate() {
+                if let Some(u) = u {
+                    substeps_of_unit[*u as usize] = per_point[f][p];
+                }
+            }
+        }
+        let fast = |u: u64| substeps_of_unit[u as usize] > 1;
+        let mut parent: Vec<usize> = (0..units.len()).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for c in &couplings {
+            if fast(c.src) && fast(c.dst) {
+                let (a, b) = (find(&mut parent, c.src as usize), find(&mut parent, c.dst as usize));
+                if a < b {
+                    parent[b] = a;
+                } else {
+                    parent[a] = b;
+                }
+            }
+        }
+        for u in 0..units.len() {
+            if fast(u as u64) {
+                let root = find(&mut parent, u);
+                units[u].compute *= substeps_of_unit[u] as u64;
+                units[u].group = Some(root as u64);
+            }
+        }
+    }
+    let substeps = substeps_of_unit;
     for (i, m) in instance.marks.iter().enumerate() {
         let Some(u) = unit_of[m.field][m.point] else {
             return bad(format!("marks[{i}]"), "the grid point is inside a solid and has no unit");
@@ -945,6 +995,7 @@ fn finish(
         provenance: prov,
         unit_of,
         removed_by_geometry_at,
+        substeps,
         notes,
     })
 }
@@ -998,6 +1049,8 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         && old_instance.flow_negative == new_instance.flow_negative
         && old_instance.origin == new_instance.origin
         && old_instance.marks == new_instance.marks
+        && !old_instance.local_time_steps
+        && !new_instance.local_time_steps
         && old_instance.timescale_s == new_instance.timescale_s
         && old_instance.coefficients.len() == new_instance.coefficients.len()
         && old_instance.coefficients.iter().zip(&new_instance.coefficients).all(|((an, a), (bn, b))| an == bn && a.reference == b.reference)
@@ -1164,7 +1217,24 @@ pub fn stability(template: &Template, instance: &ProblemInstance) -> Result<Vec<
 /// (the lattice Boltzmann relaxation time) is evidence, with its flag, and does not stop the run when it holds.
 pub fn check_stability(template: &Template, instance: &ProblemInstance, allow_unverified: bool) -> Result<StabilityCheck, crate::error::SplitError> {
     use crate::error::SplitError;
-    let evidence = stability(template, instance)?;
+    let mut evidence = stability(template, instance)?;
+    let mut method = "explicit-step-limit";
+    let mut max_substeps = 1u32;
+    if instance.local_time_steps {
+        // a condition that the whole step breaks holds for the small steps of the places that take them
+        let per_point = substeps(template, instance)?;
+        for e in evidence.iter_mut().filter(|e| !e.holds && !e.above) {
+            let m = per_point[e.field as usize].iter().copied().max().unwrap_or(1);
+            if m > 1 {
+                if let Some(v) = e.value.checked_div(Rational::from_int(m as u64)) {
+                    e.value = v;
+                    e.holds = e.value <= e.limit;
+                    method = "multirate-local-cfl";
+                    max_substeps = max_substeps.max(m);
+                }
+            }
+        }
+    }
     if let Some(e) = evidence.iter().find(|e| !e.holds) {
         let relation = if e.above { ">" } else { "<=" };
         return Err(SplitError::unstable(format!("{} {relation} {}", e.quantity, e.limit), e.value.text(), e.limit.text()));
@@ -1178,7 +1248,7 @@ pub fn check_stability(template: &Template, instance: &ProblemInstance, allow_un
             }
         }
     }
-    Ok(StabilityCheck { evidence, verified })
+    Ok(StabilityCheck { evidence, verified, method, max_substeps })
 }
 
 /// The result of [`check_stability`].
@@ -1188,6 +1258,62 @@ pub struct StabilityCheck {
     /// Every field has conditions that hold, or needs none. `false` only when `allow_unverified` let a field
     /// without conditions through.
     pub verified: bool,
+    /// `explicit-step-limit`, or `multirate-local-cfl` when places take small steps of their own.
+    pub method: &'static str,
+    /// The most small steps a place takes within one step (1 without local time steps).
+    pub max_substeps: u32,
+}
+
+/// How many small steps each grid point of each field takes within one step when the instance allows local time
+/// steps: `substeps[field][grid point]`. A place where a stability condition `value <= limit` does not hold with
+/// the whole time step is a fast place; every fast place of a field takes the same number `m` of steps of
+/// `dt / m`, the smallest whole number with which the condition holds at the strictest place; all other places
+/// take 1. Defined for conditions whose value is proportional to the time step (explicit diffusion); a condition
+/// of another form that does not hold is an error.
+pub fn substeps(template: &Template, instance: &ProblemInstance) -> Result<Vec<Vec<u32>>, GraphError> {
+    check_instance(template, instance)?;
+    let ctx = Ctx { inst: instance, dims: instance.dims(), ndim: Rational::from_int(instance.grid.len() as u64) };
+    let n = instance.points();
+    let mut out = vec![vec![1u32; n]; template.fields.len()];
+    for (i, f) in template.fields.iter().enumerate() {
+        let mut m_field = 1u64;
+        let mut fast = vec![false; n];
+        for (k, s) in f.stability.iter().enumerate() {
+            if s.above || s.axis.is_some_and(|a| a as usize >= instance.grid.len()) {
+                continue;
+            }
+            let place = format!("fields[{i}].stability[{k}]");
+            let err = |r: String| GraphError::new(place.clone(), r);
+            let limit = s.limit.eval(&|v| ctx.var(v, None)).map_err(err)?;
+            let linear = !s.value.sqrt && s.value.powers.iter().filter(|(v, _)| v == "dt").map(|(_, p)| *p).sum::<i32>() == 1;
+            for p in 0..n {
+                if f.in_solid == InSolid::Absent && ctx.solid(p) {
+                    continue;
+                }
+                let v = s.value.eval(&|v| ctx.var(v, Some((p, p)))).map_err(err)?;
+                if v <= limit {
+                    continue;
+                }
+                if !linear || limit.is_zero() {
+                    return bad(place, "local time steps are defined for a condition proportional to the time step");
+                }
+                // the smallest m with v / m <= limit
+                let ratio = v.checked_div(limit).ok_or_else(|| GraphError::new(place.clone(), "the ratio to the limit leaves exact 128-bit rationals"))?;
+                let m = ratio.num().div_ceil(ratio.den());
+                if m > u32::MAX as u128 {
+                    return bad(place, "too many small steps");
+                }
+                fast[p] = true;
+                m_field = m_field.max(m as u64);
+            }
+        }
+        for p in 0..n {
+            if fast[p] {
+                out[i][p] = m_field as u32;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The templates of Dyne's built-in solvers and of the equations a split is checked against.

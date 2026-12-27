@@ -138,7 +138,7 @@ fn constraint_edges_and_groups_are_never_cut() {
 /// Two pairs of devices, each pair on its own wired network, joined by a thin wireless network through devices 1
 /// and 2.
 fn two_groups() -> Supply {
-    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], pos: None, alive: true };
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
     let net = |id: &str, wireless: bool, bps: u64| SupplyNetwork {
         id: id.to_string(),
         wireless,
@@ -339,7 +339,7 @@ fn of_several_broken_rules_the_first_in_their_order_is_reported() {
     assert_eq!(code(&d, &s), ErrorCode::ConstraintTooLarge);
 
     // two devices that no network joins, one with little memory; a chain of four units, its ends fixed to the two
-    let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], pos: None, alive: true };
+    let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
     let mut chain = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
     for i in 0..3 {
         chain.edges.push(edge(i, i + 1, Kind::Flux, (1, 1)));
@@ -435,7 +435,7 @@ fn realtime_mode_cuts_slow_weak_edges_within_deadline_latency_and_bandwidth() {
 #[test]
 fn of_devices_no_network_joins_the_fastest_group_is_used() {
     use dyne_split::error::ErrorCode;
-    let dev = |i: usize, flops: u64, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops, memory_bytes, cloud: false, sensors: vec![], pos: None, alive: true };
+    let dev = |i: usize, flops: u64, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
     let net = SupplyNetwork { id: "pair".to_string(), wireless: false, capacity_bps: 100_000_000, latency_ns: 1_000_000, energy_j_per_bit: ratio(1, 1_000_000_000) };
     let d = grid(4, 4, Some((1, 1)), Some((1, 1)), false);
     // d0 alone is faster than any other device, d1 and d2 together are faster than d0
@@ -451,4 +451,37 @@ fn of_devices_no_network_joins_the_fastest_group_is_used() {
     // ... and the missing network is the error when it takes both to hold the model
     let small = Supply::from_networks(vec![dev(0, 20_000_000, 200), dev(1, 20_000_000, 200)], vec![], &[]);
     assert_eq!(match_split(&d, &small, &Settings::default()).unwrap_err().code, ErrorCode::TopologyDisconnected);
+}
+
+/// The communication's power: a budget that no split keeps stops with its own error, and a positive weight adds
+/// the power to what the splits are compared by (REQ-MAP-6).
+#[test]
+fn a_power_budget_limits_the_split_and_an_energy_weight_counts_the_power() {
+    use dyne_split::error::ErrorCode;
+    // 8 heavy units in a chain; 4 bytes each way 1000 times a second are 64 000 bit/s
+    let mut d = timed_chain(8, &[(1, 1); 7], &[(1, 1); 7]);
+    for u in d.units.iter_mut() {
+        u.compute = 1_000_000;
+    }
+    let mut s = wired(2);
+    s.networks[0].energy_j_per_bit = ratio(1, 1_000_000_000);
+    // 64 000 bit/s at 1 nJ per bit are 64 microwatts
+    let mut settings = Settings::default();
+    settings.set("power_budget_w", "0.00001").unwrap();
+    let e = match_split(&d, &s, &settings).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasiblePower);
+    settings.set("power_budget_w", "0.0001").unwrap();
+    assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 2);
+    settings.set("power_budget_w", "none").unwrap();
+
+    // parts = auto: two devices halve the step of 0.4 s; 64 microwatts weigh 0.064 s at 1000 s/W and 0.64 s at 10 000
+    settings.parts = Parts::Auto;
+    assert_eq!(match_split(&d, &s, &settings).unwrap().objective.weighted, 0);
+    settings.set("energy_weight", "1000").unwrap();
+    let two = match_split(&d, &s, &settings).unwrap();
+    assert_eq!(two.parts.len(), 2);
+    // 0.2 s of compute, 1 ms of latency, 3.2 microseconds of transfer, and 0.064 s for the power
+    assert!(two.objective.weighted > two.objective.t_as && two.objective.weighted - two.objective.t_as >= 63_999_999_000_000_000 && two.objective.weighted - two.objective.t_as <= 64_000_000_000_000_000);
+    settings.set("energy_weight", "10000").unwrap();
+    assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 1);
 }

@@ -43,6 +43,7 @@ pub mod boards_sim;
 pub mod blocks;
 pub mod build;
 pub mod builtin_run;
+pub mod multirate_run;
 pub mod central;
 pub mod clock;
 #[cfg(feature = "std")]
@@ -119,6 +120,10 @@ pub mod onnx_run;
 pub mod opcoupling;
 #[cfg(feature = "std")]
 pub mod optrain;
+#[cfg(feature = "std")]
+pub mod fallback;
+#[cfg(feature = "onnxruntime")]
+pub mod fallback_ort;
 #[cfg(feature = "std")]
 pub mod opgraph;
 #[cfg(feature = "std")]
