@@ -157,6 +157,21 @@ fn a_network_a_graph_and_a_poisson_problem() {
     assert!(read(&from_graph.join("plan.json")).contains("\"status\":\"not_applicable\""));
     ok(&["verify", s(&from_graph)]);
     assert!(fails(&["run", s(&from_graph)], "E_MODE_UNSUPPORTED").contains("no arithmetic"));
+    // the command and the library's call for a graph given directly write the same plan, byte for byte
+    let g = dyne_split::dcg::read_file(&graph).unwrap();
+    let direct = dyne_split::plan::partition_graph(
+        &g,
+        &DeviceMapInput::from_nodes(2).unwrap(),
+        &dyne_split::matching::Settings::default(),
+        &dyne_split::plan::Provenance::direct(),
+        &dyne_split::plan::PlanOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(read(&from_graph.join("plan.json")), direct.plan.to_json());
+    // a plan of a version this code does not read is refused as such
+    let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
+    std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
+    fails(&["verify", s(&from_graph)], "E_PLAN_VERSION");
 
     // the Poisson equation: a global component, solved by iteration
     let poisson = dir.join("poisson.toml");

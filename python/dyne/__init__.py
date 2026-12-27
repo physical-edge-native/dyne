@@ -146,6 +146,7 @@ def onnx_coverage(model):
     `(operator, count, supported)`."""
     rows = []
     for line in _call("onnx-coverage", model).splitlines():
-        op, count, state = line.split("\t")
-        rows.append((op, int(count), state == "supported"))
+        if "\t" in line:  # the last line is the share of supported kinds
+            op, count, state = line.split("\t")
+            rows.append((op, int(count), state == "supported"))
     return rows

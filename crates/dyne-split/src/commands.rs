@@ -68,7 +68,7 @@ use crate::device_map::DeviceMapInput;
 use crate::entries::BodyCosts;
 use crate::error::{SplitError, StagedDir};
 use crate::matching::{Demand, Settings};
-use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance, Stability};
+use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance};
 use crate::problem_file::ProblemFile;
 use crate::rational::Rational;
 use crate::sha256::sha256_hex;
@@ -197,14 +197,9 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
             let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
             partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
         }
-        Input::Graph { graph } => {
-            // no update rule comes with a graph: stability does not apply to it
-            let stability = Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
-            let notes = vec!["coupling graph given directly; its attributes are as the file declares them".to_string()];
-            // and no per-device description: the output is the plan alone
-            let options = PlanOptions { artifacts: false, ..with("classical") };
-            partition_graph(graph, devices, &settings.matcher, &Provenance { notes, stability, ..Provenance::default() }, &options)
-        }
+        // a graph given directly: the plan alone, no stability, and nothing in the plan that says how it came here,
+        // so that the command and a call of `partition_graph` with `Provenance::direct()` give the same bytes
+        Input::Graph { graph } => partition_graph(graph, devices, &settings.matcher, &Provenance::direct(), &PlanOptions::default()),
     }
 }
 
@@ -352,13 +347,43 @@ fn exec_error(e: crate::exec::ExecError) -> SplitError {
 /// `verify_single` compares. A comparison that does not hold is reported in the result, not as an error.
 pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let out = read_output(dir)?;
+    let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
+    let model = if problem_path.exists() {
+        Model::Problem(crate::problem_file::parse(&read_text(&problem_path)?).map_err(SplitError::from)?)
+    } else if model_path.exists() {
+        Model::Network(std::fs::read(&model_path).map_err(|e| SplitError::io(&model_path, &e))?)
+    } else {
+        Model::None
+    };
+    run_plan(&out.plan, &out.graph, &model, settings)
+}
+
+/// What a plan is run with.
+enum Model {
+    Problem(ProblemFile),
+    Network(Vec<u8>),
+    None,
+}
+
+/// `dyne partition` and `dyne run` in one call, without files: runs the plan `part` of `input` as [`run`] would
+/// run it from its output directory. The older command `dyne-split-run` uses this, so a problem gives the same
+/// bits through every entry.
+pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    let model = match input {
+        Input::Problem { file, .. } => Model::Problem(file.clone()),
+        Input::Network { bytes } => Model::Network(bytes.clone()),
+        Input::Body { .. } | Input::Graph { .. } => Model::None,
+    };
+    run_plan(&part.plan, &input.graph()?, &model, settings)
+}
+
+fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(graph) };
     let table = out.plan.exchange_table(&out.demand)?;
     let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect::<Vec<_>>();
     let mut text = String::new();
     let (values, steps, measured, equal);
-    let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
-    if problem_path.exists() {
-        let pf = crate::problem_file::parse(&read_text(&problem_path)?).map_err(SplitError::from)?;
+    if let Model::Problem(pf) = model {
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let dims = |p: usize| {
             let g = |a: usize| pf.instance.grid.get(a).copied().unwrap_or(1) as usize;
@@ -387,7 +412,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
                 if pf.instance.boundary != Boundary::Fixed {
                     return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
                 }
-                let rhs = crate::solvers::poisson_rhs(&pf);
+                let rhs = crate::solvers::poisson_rhs(pf);
                 let global = out.plan.global.is_some();
                 let solved = crate::global::solve_plan(&out.demand, &out.plan, &rhs, global)?;
                 text += &format!(
@@ -408,7 +433,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
                 values = solved.values;
             }
             _ => {
-                let model = GridSolver::new(&pf)?;
+                let model = GridSolver::new(pf)?;
                 let problem = out.demand.problem();
                 let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
                 equal = if settings.verify_single {
@@ -421,9 +446,8 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
                 values = split.run.values;
             }
         }
-    } else if model_path.exists() {
-        let bytes = std::fs::read(&model_path).map_err(|e| SplitError::io(&model_path, &e))?;
-        let m = load_network(&bytes, "model.dynm")?;
+    } else if let Model::Network(bytes) = model {
+        let m = load_network(bytes, "model.dynm")?;
         let x = network_input(m.n_in(), settings.input_seed);
         let model = crate::mlp_model::MlpVertices::new(&m, x.clone());
         steps = model.steps();
@@ -436,7 +460,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         equal = if settings.verify_single {
             let single = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
             let mut reference = vec![0.0; m.n_out()];
-            let evaluated = load_network(&bytes, "model.dynm")?.eval_point(&x, &mut reference) == m.n_out() as i32;
+            let evaluated = load_network(bytes, "model.dynm")?.eval_point(&x, &mut reference) == m.n_out() as i32;
             Some(evaluated && same_bits(&single.values, &split.run.values) && same_bits(model.output(&split.run.values), &reference))
         } else {
             None
@@ -444,7 +468,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         measured = as_measured(&split.measured);
         values = split.run.values;
     } else {
-        return Err(SplitError::mode_unsupported("exact", "this output directory holds a plan without a model to run (a coupling graph or a joint tree has no arithmetic)"));
+        return Err(SplitError::mode_unsupported("exact", "there is a plan but no model to run (a coupling graph or a joint tree has no arithmetic)"));
     }
     let values_sha256 = digest(&values);
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", out.plan.parts.len());
@@ -464,8 +488,14 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
 
 /// `dyne onnx-coverage <model.onnx>`: one line per operator the model uses, `<operator>\t<count>\t<supported|
 /// unsupported>`, sorted by name.
+///
+/// A last line gives the share: `supported kinds: <supported>/<used>`. The table of supported operators is
+/// [`crate::onnx_ops`]'s. The command ends with status 0 also when an operator is unsupported: it is a list;
+/// `dyne partition` is what stops with `E_UNSUPPORTED_OP`.
 pub fn onnx_coverage(path: &Path) -> Result<String, SplitError> {
-    Ok(crate::onnx_ops::scan_file(path)?.to_text())
+    let coverage = crate::onnx_ops::scan_file(path)?;
+    let supported = coverage.ops.iter().filter(|o| o.supported).count();
+    Ok(format!("{}supported kinds: {supported}/{}\n", coverage.to_text(), coverage.ops.len()))
 }
 
 /// The device map of a command line: `--devices VALUE` (a file, or a whole number) or `--nodes N`.
