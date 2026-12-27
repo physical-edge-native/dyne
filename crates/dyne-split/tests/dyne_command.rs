@@ -204,7 +204,8 @@ fn failures_are_structured_and_leave_nothing() {
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
     // the conversion is made for the exact mode only
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
-    fails(&["replay", "record.bin"], "E_MODE_UNSUPPORTED");
+    // a record that is not there
+    fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
     for args in [
         vec![],
@@ -555,5 +556,43 @@ fn the_statistics_of_a_run_as_a_file() {
     assert_eq!(read(&dir.join("again.json")), json);
     ok(&["run", s(&out), "--steps", "7", "--stats", s(&dir.join("plain.json"))]);
     assert_eq!(read(&dir.join("plain.json")), json.replace("\"equal_to_single\":true", "\"equal_to_single\":null"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_coverage_list_has_one_line_form() {
+    // the smallest ONNX file that names operators: a model (field 7: graph) of nodes (field 1) with an operator
+    // type (field 4) each
+    let node = |op: &str| {
+        let mut n = vec![0x22, op.len() as u8];
+        n.extend_from_slice(op.as_bytes());
+        let mut wrapped = vec![0x0a, n.len() as u8];
+        wrapped.extend(n);
+        wrapped
+    };
+    let graph: Vec<u8> = ["Gemm", "Frobnicate", "Gemm", "Relu"].iter().flat_map(|op| node(op)).collect();
+    let mut model = vec![0x3a, graph.len() as u8];
+    model.extend(graph);
+    let dir = scratch("coverage");
+    let path = dir.join("model.onnx");
+    std::fs::write(&path, &model).unwrap();
+    let text = ok(&["onnx-coverage", s(&path)]);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    // per operator, sorted by name: name, count, the word, and the two tasks
+    assert_eq!(lines[0], "Frobnicate\t1\tunsupported\tinference:no\ttraining:no");
+    assert_eq!(lines[1], "Gemm\t2\tsupported\tinference:yes\ttraining:yes");
+    let relu: Vec<&str> = lines[2].split('\t').collect();
+    assert_eq!(relu[..4], ["Relu", "1", "supported", "inference:yes"]);
+    assert!(relu[4] == "training:yes" || relu[4] == "training:no");
+    for line in &lines[..3] {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 5);
+        assert_eq!(cols[2] == "supported", cols[3] == "inference:yes");
+    }
+    // the shares: per task on a line of their own, and the last line as it has always been
+    let trained = lines[..3].iter().filter(|l| l.ends_with("training:yes")).count();
+    assert_eq!(lines[3], format!("supported for inference: 2 of 3 kinds; for training: {trained} of 3 kinds"));
+    assert_eq!(lines[4], "supported kinds: 2/3");
     std::fs::remove_dir_all(&dir).unwrap();
 }

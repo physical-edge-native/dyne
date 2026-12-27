@@ -284,3 +284,34 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
     }
     text
 }
+
+/// The one call from the command line's `partition`: `None` when the conversion was not asked for (and then an
+/// option of the conversion is refused with `E_BAD_INPUT`); otherwise the conversion is made, its output
+/// directory written, its warnings printed on the standard error output, and the text to print returned.
+/// `options` are the options with their values and `flags` the flags that were given.
+pub fn from_command_line(
+    options: &[(&str, &str)],
+    flags: &[&str],
+    input: &Input,
+    devices: &DeviceMapInput,
+    settings: &crate::commands::PartitionSettings,
+    out: &Path,
+) -> SplitResult<Option<String>> {
+    if settings.ai_mode != "structure-native" {
+        return match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| OPTIONS.contains(k) || FLAGS.contains(k)) {
+            Some(k) => Err(bad(k, "an option of --ai-mode structure-native")),
+            None => Ok(None),
+        };
+    }
+    if settings.mode != "exact" || settings.task != "infer" {
+        return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
+    }
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    let arguments = arguments(&option, &|name| flags.contains(&name))?;
+    let converted = partition(input, devices, &arguments, &settings.matcher)?;
+    write_output(out, input, devices, &converted)?;
+    for w in crate::commands::plan_warnings(&converted.plan).iter().chain(&converted.warnings) {
+        std::eprintln!("{}", w.to_json());
+    }
+    Ok(Some(summary(out, &converted)))
+}

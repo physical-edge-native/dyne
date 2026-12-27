@@ -3,7 +3,9 @@
     python3 scripts/onnx_node_check.py --out DIR [--run-bin target/release/dyne-onnx-run] [--list]
 
 The onnx package builds its node test cases (a model of one node, inputs, expected outputs) in memory
-(onnx.backend.test.case.node). This script takes the cases whose operator Dyne supports, leaves out the
+(onnx.backend.test.case.node). This script takes the cases whose operator Dyne supports (the list printed by
+dyne-onnx-ops --supported, the table in crates/dyne-split/src/onnx_ops.rs, which is longer than the list of
+operators that scripts/onnx_import.py converts to a dense network), leaves out the
 "_expanded" variants (the same node rewritten with other operators), writes each case's model and tensors to DIR
 and runs dyne-onnx-run (Rust, crates/dyne-split/src/onnx_run.rs) on it with --rtol 1e-5 --atol 1e-7. Nothing is
 decided here: the comparison and the refusals are dyne-onnx-run's.
@@ -56,10 +58,19 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--run-bin', default=os.path.join(os.path.dirname(HERE), 'target', 'release',
                                                       'dyne-onnx-run' + ('.exe' if os.name == 'nt' else '')))
+    ap.add_argument('--ops-bin', default=None, help='dyne-onnx-ops; default: next to --run-bin')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--require-ort', action='store_true')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    ops_bin = a.ops_bin or os.path.join(os.path.dirname(a.run_bin), 'dyne-onnx-ops' + ('.exe' if os.name == 'nt' else ''))
+    listed = subprocess.run([ops_bin, '--supported'], stdout=subprocess.PIPE, check=True).stdout.decode('utf-8')
+    supported = {line.strip() for line in listed.splitlines() if line.strip()}
+    # the importer converts a part of them; it may not name an operator the table does not hold
+    unknown = sorted(onnx_import.SUPPORTED_OPS - supported)
+    if unknown:
+        print('scripts/onnx_import.py names operators that dyne-onnx-ops --supported does not: ' + ', '.join(unknown))
+        sys.exit(1)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')  # the package's own cases for other operators overflow on purpose
         import onnx.backend.test.case.node as node_cases
@@ -70,7 +81,7 @@ def main():
         if c.kind != 'node' or c.name.endswith('_expanded') or '_expanded_' in c.name:
             continue
         ops = {n.op_type for n in c.model.graph.node}
-        if len(c.model.graph.node) != 1 or not ops <= onnx_import.SUPPORTED_OPS:
+        if len(c.model.graph.node) != 1 or not ops <= supported:
             continue
         d = os.path.join(a.out, c.name)
         os.makedirs(d, exist_ok=True)
@@ -115,6 +126,15 @@ def main():
         print(f'{n}: {results[n]}')
     for n in missing:
         print(f'required case {n}: {results.get(n, "not in this version of the onnx package")}')
+    by_op = {}
+    for c in cases:
+        if c.name in results:
+            tally = by_op.setdefault(c.model.graph.node[0].op_type, [0, 0, 0])
+            tally[0 if results[c.name] == 'PASS' else 1 if results[c.name].startswith('REFUSED') else 2] += 1
+    if a.list:
+        for op in sorted(supported):
+            p, r, f = by_op.get(op, [0, 0, 0])
+            print(f'operator {op}: {p} pass, {r} refused, {f} fail' if p + r + f else f'operator {op}: no node case')
     print(f'onnx {onnx.__version__}: {len(results)} node cases of supported operators: {len(passed)} pass, '
           f'{len(refused)} refused with a stated reason, {len(failed)} fail; '
           f'{len(REQUIRED) - len(missing)} of {len(REQUIRED)} required cases pass')
