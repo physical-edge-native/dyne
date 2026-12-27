@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::device_graph::DeviceGraph;
-use crate::device_map::{DeviceClass, DeviceMap, Location, MapError, NetworkKind, Numeric};
+use crate::device_map::{DeviceClass, DeviceMap, Location, MapError, NetworkKind, Numeric, Signed};
 use crate::rational::Rational;
 
 /// The values that fill the blanks of a device of one class (section 7.2: "defaults per class").
@@ -82,7 +82,7 @@ pub struct Observed {
     pub alive: bool,
     /// When the last heartbeat arrived, in seconds on the clock of the running system; `None` before the first.
     pub last_heartbeat_s: Option<Rational>,
-    pub pos: Option<[Rational; 3]>,
+    pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
 }
 
@@ -95,7 +95,7 @@ pub struct ResourceDevice {
     pub memory_bytes: u64,
     pub fpu: bool,
     pub numeric: Numeric,
-    pub pos: Option<[Rational; 3]>,
+    pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
     /// Sensor kinds in increasing order, without repeats.
     pub sensors: Vec<String>,

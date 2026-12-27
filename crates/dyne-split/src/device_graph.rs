@@ -23,7 +23,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::device_map::{DeviceClass, Location, MapError, NetworkKind, Numeric};
+use crate::device_map::{DeviceClass, Location, MapError, NetworkKind, Numeric, Signed};
 use crate::rational::Rational;
 use crate::resource::Resource;
 
@@ -38,7 +38,7 @@ pub struct GraphDevice {
     pub fpu: bool,
     pub numeric: Numeric,
     /// The observed position if there is one, else the stated one.
-    pub pos: Option<[Rational; 3]>,
+    pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
     pub sensors: Vec<String>,
     pub location: Location,

@@ -44,6 +44,7 @@ pub mod build;
 pub mod central;
 pub mod device_graph;
 pub mod device_map;
+pub mod coupling;
 pub mod exec;
 pub mod instructions;
 pub mod measures;

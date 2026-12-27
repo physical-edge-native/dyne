@@ -74,6 +74,14 @@ pub enum Numeric {
     Fixed { int_bits: u8, frac_bits: u8 },
 }
 
+/// An exact number with a sign (a coordinate in metres); [`Rational`] itself is never negative. Zero is never
+/// negative, so equal values are equal fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signed {
+    pub negative: bool,
+    pub abs: Rational,
+}
+
 /// One network as the user wrote it. `None` is a blank.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkDecl {
@@ -99,7 +107,7 @@ pub struct DeviceDecl {
     pub fpu: Option<bool>,
     pub numeric: Option<Numeric>,
     /// Rough position in metres.
-    pub pos: Option<[Rational; 3]>,
+    pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
     /// The kinds of sensor the device can read.
     pub sensors: Option<Vec<String>>,

@@ -1,0 +1,685 @@
+//! The coupling graph: the one form every entry hands to the partitioner (issue #561).
+//!
+//! A [`CouplingGraph`] has **units** ([`Unit`]: a grid point, a unit of a network, a joint), directed
+//! **couplings** ([`Coupling`]: "`dst`'s next step needs `src`'s value") and **fields** ([`Field`]: units of one
+//! kind, with how far one step reaches). The partitioner sees this graph and the device map, never the entry the
+//! graph came from (a built-in solver, a [`crate::exec::VertexModel`], a dense network, a body's joint tree).
+//!
+//! It extends the crate's first form, [`crate::Problem`] with [`crate::Vertex`]: [`CouplingGraph::to_problem`]
+//! gives that form back (the same vertices and inputs), so the cost model ([`crate::evaluate`]), the checks and
+//! the executors keep working on any coupling graph; [`CouplingGraph::from_problem`] goes the other way.
+//!
+//! Every number a split is decided on is an integer or an exact [`Rational`]. A graph is kept in one order
+//! whatever order its parts were given in: units by `id`, couplings by `(src, dst)`, fields by `id`. So two graphs
+//! with the same content are equal, serialise to the same bytes and have the same hash ([`crate::dcg`]).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub use crate::rational::Rational;
+use crate::{Problem, Vertex};
+
+/// A unit's number: unique in the graph, counted from 0 without gaps.
+pub type UnitId = u64;
+/// A field's number.
+pub type FieldId = u32;
+/// A constraint group's number.
+pub type GroupId = u64;
+
+/// A unit of work and state: the graph's vertex.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unit {
+    pub id: UnitId,
+    /// The field it belongs to.
+    pub field: FieldId,
+    /// Floating-point operations per step (an estimate).
+    pub compute: u64,
+    /// Bytes it needs: state, weights and work space.
+    pub memory: u64,
+    /// How often it is updated, per second.
+    pub rate_hz: Rational,
+    /// The device it must be on (its `id` in the device map), for a unit wired to a sensor or an actuator.
+    pub pin: Option<String>,
+    /// Where it is in space, in metres.
+    pub pos: Option<[f64; 3]>,
+    /// Its constraint group: units of one group go to the same part.
+    pub group: Option<GroupId>,
+    /// The kind of sensor whose readings this unit's computation uses directly.
+    pub sensor: Option<String>,
+}
+
+impl Unit {
+    /// A unit with the required attributes and none of the optional ones.
+    pub fn new(id: UnitId, field: FieldId, compute: u64, memory: u64, rate_hz: Rational) -> Unit {
+        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None }
+    }
+}
+
+/// What a coupling carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    /// A flux: a quantity that passes the boundary per unit time (cut it and the interface carries one shared flux).
+    Flux,
+    /// A constraint: a condition that must always hold (never cut).
+    Constraint,
+    /// Information: a value read by the other side.
+    Info,
+}
+
+impl Kind {
+    /// The lower-case name used in files: `flux`, `constraint`, `info`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Flux => "flux",
+            Kind::Constraint => "constraint",
+            Kind::Info => "info",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Kind> {
+        match s {
+            "flux" => Some(Kind::Flux),
+            "constraint" => Some(Kind::Constraint),
+            "info" => Some(Kind::Info),
+            _ => None,
+        }
+    }
+}
+
+/// How long a coupling takes to matter, in seconds: smaller is faster. `Inf` for one that never does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Timescale {
+    /// A positive number of seconds.
+    Seconds(Rational),
+    Inf,
+}
+
+impl PartialOrd for Timescale {
+    fn partial_cmp(&self, o: &Timescale) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Timescale {
+    fn cmp(&self, o: &Timescale) -> core::cmp::Ordering {
+        use core::cmp::Ordering::*;
+        match (self, o) {
+            (Timescale::Seconds(a), Timescale::Seconds(b)) => a.cmp(b),
+            (Timescale::Seconds(_), Timescale::Inf) => Less,
+            (Timescale::Inf, Timescale::Seconds(_)) => Greater,
+            (Timescale::Inf, Timescale::Inf) => Equal,
+        }
+    }
+}
+
+/// A dependency: computing `dst` needs the value of `src`. Directed; a dependency both ways is two couplings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coupling {
+    pub src: UnitId,
+    pub dst: UnitId,
+    /// The strength's base value: what the equation's form gives (for example `alpha dt / dx^2` with the
+    /// reference coefficient). The strength is [`Coupling::strength`] `= base * factor`.
+    pub base: Rational,
+    /// The coefficient's multiplier at this place (1 where the coefficient is the reference one, and for graphs
+    /// that do not come from an equation template).
+    pub factor: Rational,
+    /// How long the coupling takes to matter.
+    pub timescale_s: Timescale,
+    pub kind: Kind,
+    /// Bytes sent per exchange.
+    pub bytes: u64,
+    /// The coupling carries a sensor's raw data (never cut: both ends stay on one device).
+    pub raw: bool,
+    /// How many units away `src` is from `dst` along the field's structure (1 for a neighbour, 2 for the far point
+    /// of a wide stencil). The halo an interface needs is the largest span among the couplings that cross it.
+    pub span: u32,
+}
+
+impl Coupling {
+    /// A coupling of strength `strength` (factor 1), not raw, span 1.
+    pub fn new(src: UnitId, dst: UnitId, strength: Rational, timescale_s: Timescale, kind: Kind, bytes: u64) -> Coupling {
+        Coupling { src, dst, base: strength, factor: Rational::ONE, timescale_s, kind, bytes, raw: false, span: 1 }
+    }
+
+    /// The coupling's strength, `|d dst / d src|` of one step: `base * factor`. [`CouplingGraph::new`] has checked
+    /// that the product fits.
+    pub fn strength(&self) -> Rational {
+        self.base.checked_mul(self.factor).expect("checked by CouplingGraph::new")
+    }
+}
+
+/// How far one step of a field's computation reaches. It is about what one step reads, not about the equation's
+/// mathematical type: an explicit heat step reads its neighbours only, so it is `Finite { hops: 1 }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reach {
+    /// One step affects units at most `hops` away.
+    Finite { hops: u32 },
+    /// One step affects everything, but little beyond the distance `length` (in units of the field's spacing).
+    Decaying { length: Rational },
+    /// One step affects everything (a Poisson equation for the pressure, a static balance).
+    Global,
+}
+
+/// How one step of a field is solved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Solve {
+    /// One exchange per step.
+    #[default]
+    Explicit,
+    /// Exchanges repeat within a step until the values converge.
+    Iterative,
+}
+
+impl Solve {
+    pub fn name(self) -> &'static str {
+        match self {
+            Solve::Explicit => "explicit",
+            Solve::Iterative => "iterative",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Solve> {
+        match s {
+            "explicit" => Some(Solve::Explicit),
+            "iterative" => Some(Solve::Iterative),
+            _ => None,
+        }
+    }
+}
+
+/// Units of one kind of quantity: a temperature field, a pressure field, a layer's outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub id: FieldId,
+    pub reach: Reach,
+    /// How one step is solved (decides how often an interface exchanges within a step).
+    pub solve: Solve,
+    /// The conserved quantity's name, if the field has one (`"heat"`).
+    pub conserved: Option<String>,
+    /// A name to show to a person. It is **not** part of the graph's content: it does not enter the canonical
+    /// bytes or the hash, and nothing may be decided on it.
+    pub label: String,
+}
+
+impl Field {
+    pub fn new(id: FieldId, reach: Reach) -> Field {
+        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new() }
+    }
+}
+
+/// Why a set of units, couplings and fields is not a coupling graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphError {
+    /// The error code of the maintainer's error contract: always `E_BAD_INPUT` here.
+    pub code: &'static str,
+    /// Where: for example `units[3]`, `couplings[(2,5)]`, `line 7`.
+    pub place: String,
+    pub reason: String,
+}
+
+impl GraphError {
+    pub(crate) fn new(place: impl Into<String>, reason: impl Into<String>) -> GraphError {
+        GraphError { code: "E_BAD_INPUT", place: place.into(), reason: reason.into() }
+    }
+}
+
+impl core::fmt::Display for GraphError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}: {}", self.place, self.reason)
+    }
+}
+
+/// The coupling graph. Build it with [`CouplingGraph::new`]; it is then immutable and in canonical order.
+#[derive(Clone, Debug)]
+pub struct CouplingGraph {
+    fields: Vec<Field>,
+    units: Vec<Unit>,
+    couplings: Vec<Coupling>,
+    /// `out_start[u]..out_start[u + 1]`: the couplings out of `u` (couplings are sorted by `(src, dst)`).
+    out_start: Vec<usize>,
+    /// Coupling indices sorted by `(dst, src)`, and `in_start[u]..in_start[u + 1]` into it.
+    in_order: Vec<usize>,
+    in_start: Vec<usize>,
+}
+
+impl PartialEq for CouplingGraph {
+    /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
+    fn eq(&self, o: &CouplingGraph) -> bool {
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings
+    }
+}
+
+impl CouplingGraph {
+    /// Makes a graph from its parts, given in any order. Checks that unit ids are `0..n` without gaps or repeats,
+    /// that every unit's field and every coupling's ends exist, that no coupling joins a unit to itself or repeats
+    /// a `(src, dst)` pair, that rates and time scales are positive, positions finite, spans at least 1, and that
+    /// every strength (`base * factor`) fits.
+    pub fn new(mut fields: Vec<Field>, mut units: Vec<Unit>, mut couplings: Vec<Coupling>) -> Result<CouplingGraph, GraphError> {
+        fields.sort_by_key(|f| f.id);
+        for w in fields.windows(2) {
+            if w[0].id == w[1].id {
+                return Err(GraphError::new(format!("fields[{}]", w[0].id), "the field id is used twice"));
+            }
+        }
+        for f in &fields {
+            match f.reach {
+                Reach::Finite { hops: 0 } => {
+                    return Err(GraphError::new(format!("fields[{}]", f.id), "a finite reach needs at least 1 hop"))
+                }
+                Reach::Decaying { length } if length.is_zero() => {
+                    return Err(GraphError::new(format!("fields[{}]", f.id), "a decaying reach needs a positive length"))
+                }
+                _ => {}
+            }
+        }
+        units.sort_by_key(|u| u.id);
+        for (i, u) in units.iter().enumerate() {
+            let place = || format!("units[{}]", u.id);
+            if u.id != i as u64 {
+                return Err(GraphError::new(place(), format!("unit ids must be 0..{} without gaps or repeats", units.len())));
+            }
+            if fields.binary_search_by_key(&u.field, |f| f.id).is_err() {
+                return Err(GraphError::new(place(), format!("field {} is not in the graph", u.field)));
+            }
+            if u.rate_hz.is_zero() {
+                return Err(GraphError::new(place(), "rate_hz must be positive"));
+            }
+            if let Some(p) = u.pos {
+                if p.iter().any(|x| !x.is_finite()) {
+                    return Err(GraphError::new(place(), "pos must be finite"));
+                }
+            }
+        }
+        let n = units.len();
+        couplings.sort_by_key(|c| (c.src, c.dst));
+        for (i, c) in couplings.iter().enumerate() {
+            let place = || format!("couplings[({},{})]", c.src, c.dst);
+            if c.src >= n as u64 || c.dst >= n as u64 {
+                return Err(GraphError::new(place(), "an end is not a unit of the graph"));
+            }
+            if c.src == c.dst {
+                return Err(GraphError::new(place(), "a coupling joins a unit to itself"));
+            }
+            if i > 0 && (couplings[i - 1].src, couplings[i - 1].dst) == (c.src, c.dst) {
+                return Err(GraphError::new(place(), "the pair (src, dst) is given twice"));
+            }
+            if c.base.checked_mul(c.factor).is_none() {
+                return Err(GraphError::new(place(), "base * factor does not fit in an exact rational"));
+            }
+            if c.timescale_s == Timescale::Seconds(Rational::ZERO) {
+                return Err(GraphError::new(place(), "timescale_s must be positive"));
+            }
+            if c.span == 0 {
+                return Err(GraphError::new(place(), "span must be at least 1"));
+            }
+        }
+        let mut out_start = vec![0usize; n + 1];
+        let mut in_start = vec![0usize; n + 1];
+        for c in &couplings {
+            out_start[c.src as usize + 1] += 1;
+            in_start[c.dst as usize + 1] += 1;
+        }
+        for u in 0..n {
+            out_start[u + 1] += out_start[u];
+            in_start[u + 1] += in_start[u];
+        }
+        let mut in_order: Vec<usize> = (0..couplings.len()).collect();
+        in_order.sort_by_key(|&i| (couplings[i].dst, couplings[i].src));
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start })
+    }
+
+    /// The fields, by `id`.
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    pub fn field(&self, id: FieldId) -> Option<&Field> {
+        self.fields.binary_search_by_key(&id, |f| f.id).ok().map(|i| &self.fields[i])
+    }
+
+    /// The field of unit `u`.
+    pub fn field_of(&self, u: UnitId) -> &Field {
+        self.field(self.units[u as usize].field).expect("checked by new")
+    }
+
+    /// The units, by `id` (`units()[i].id == i`).
+    pub fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    pub fn unit(&self, u: UnitId) -> &Unit {
+        &self.units[u as usize]
+    }
+
+    /// The couplings, by `(src, dst)`.
+    pub fn couplings(&self) -> &[Coupling] {
+        &self.couplings
+    }
+
+    pub fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    /// The couplings out of `u` (those with `src == u`), by `dst`.
+    pub fn out_edges(&self, u: UnitId) -> &[Coupling] {
+        &self.couplings[self.out_start[u as usize]..self.out_start[u as usize + 1]]
+    }
+
+    /// The couplings into `u` (those with `dst == u`: what `u` needs), by `src`.
+    pub fn in_edges(&self, u: UnitId) -> impl Iterator<Item = &Coupling> + '_ {
+        self.in_order[self.in_start[u as usize]..self.in_start[u as usize + 1]].iter().map(move |&i| &self.couplings[i])
+    }
+
+    /// The coupling `src -> dst`, if there is one.
+    pub fn coupling(&self, src: UnitId, dst: UnitId) -> Option<&Coupling> {
+        let out = self.out_edges(src);
+        out.binary_search_by_key(&dst, |c| c.dst).ok().map(|i| &out[i])
+    }
+
+    /// The units of field `id`, in increasing order.
+    pub fn units_of(&self, id: FieldId) -> Vec<UnitId> {
+        self.units.iter().filter(|u| u.field == id).map(|u| u.id).collect()
+    }
+
+    /// The constraint groups: for each group, its units in increasing order.
+    pub fn groups(&self) -> BTreeMap<GroupId, Vec<UnitId>> {
+        let mut out: BTreeMap<GroupId, Vec<UnitId>> = BTreeMap::new();
+        for u in &self.units {
+            if let Some(g) = u.group {
+                out.entry(g).or_default().push(u.id);
+            }
+        }
+        out
+    }
+
+    /// The pinned units with their devices, in increasing order of unit.
+    pub fn pins(&self) -> Vec<(UnitId, &str)> {
+        self.units.iter().filter_map(|u| u.pin.as_deref().map(|p| (u.id, p))).collect()
+    }
+
+    /// The units that use a sensor directly, with the sensor's kind, in increasing order of unit.
+    pub fn sensors(&self) -> Vec<(UnitId, &str)> {
+        self.units.iter().filter_map(|u| u.sensor.as_deref().map(|s| (u.id, s))).collect()
+    }
+
+    /// The position of unit `u`, if it has one.
+    pub fn pos(&self, u: UnitId) -> Option<[f64; 3]> {
+        self.units[u as usize].pos
+    }
+
+    /// The sets of units that must share a device whatever the device map: units joined, directly or through
+    /// others, by a constraint coupling, a raw coupling or a common group. Each set is in increasing order; the
+    /// sets are ordered by their smallest unit; units bound to nothing are left out.
+    pub fn bound_sets(&self) -> Vec<Vec<UnitId>> {
+        let n = self.units.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        let join = |a: usize, b: usize, p: &mut Vec<usize>| {
+            let (ra, rb) = (find(p, a), find(p, b));
+            // the smaller root wins, so a set's root is its smallest unit
+            if ra < rb {
+                p[rb] = ra;
+            } else {
+                p[ra] = rb;
+            }
+        };
+        for c in &self.couplings {
+            if c.kind == Kind::Constraint || c.raw {
+                join(c.src as usize, c.dst as usize, &mut parent);
+            }
+        }
+        for members in self.groups().values() {
+            for w in members.windows(2) {
+                join(w[0] as usize, w[1] as usize, &mut parent);
+            }
+        }
+        let mut sets: BTreeMap<usize, Vec<UnitId>> = BTreeMap::new();
+        for u in 0..n {
+            let r = find(&mut parent, u);
+            sets.entry(r).or_default().push(u as u64);
+        }
+        sets.into_values().filter(|s| s.len() > 1).collect()
+    }
+
+    /// The pairs of fields coupled one way only: `(x, y)` when some unit of `y` needs a unit of `x` and no unit of
+    /// `x` needs a unit of `y` (so `x` is computed first). In increasing order.
+    pub fn one_way_fields(&self) -> Vec<(FieldId, FieldId)> {
+        let mut pairs: Vec<(FieldId, FieldId)> = Vec::new();
+        for c in &self.couplings {
+            let (a, b) = (self.units[c.src as usize].field, self.units[c.dst as usize].field);
+            if a != b {
+                pairs.push((a, b));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs.iter().copied().filter(|&(a, b)| pairs.binary_search(&(b, a)).is_err()).collect()
+    }
+
+    /// The same graph in the crate's first form, for the cost model, the checks and the executors: vertex `v` is
+    /// unit `v`; `inputs[v]` are the sources of its couplings in increasing order; a vertex's `out_bytes` is the
+    /// largest `bytes` among its outgoing couplings (a value is sent once per receiving device). `couplings` is
+    /// left empty (the exact strengths stay here). Raw data is described by `raw` couplings in this form and by
+    /// owner domains in that one, so `raw_owner` is `None`.
+    pub fn to_problem(&self) -> Problem {
+        let mut p = Problem::default();
+        for u in &self.units {
+            let out_bytes = self.out_edges(u.id).iter().map(|c| c.bytes).max().unwrap_or(0);
+            p.add(Vertex { ops: u.compute as f64, memory: u.memory, out_bytes, raw_owner: None });
+        }
+        for u in 0..self.units.len() {
+            p.inputs[u] = self.in_edges(u as u64).map(|c| c.src as usize).collect();
+        }
+        p
+    }
+
+    /// A [`Problem`] as a coupling graph of one field: the entry for a [`crate::exec::VertexModel`] whose
+    /// attributes the user declares in `declared`. Unit `v` is vertex `v` (`compute` is `ops` rounded up); each
+    /// input becomes a coupling. A coupling's strength is `declared.strength(dst, src)` when given, else the
+    /// absolute value of the problem's own coupling when it has them (`Problem::couplings`), else 1 (declared as
+    /// "not analysed" by the caller's notes). Its bytes are the source vertex's `out_bytes`.
+    pub fn from_problem(problem: &Problem, declared: &Declared<'_>) -> Result<CouplingGraph, GraphError> {
+        let fid = declared.field.id;
+        let mut units = Vec::with_capacity(problem.len());
+        for (v, vx) in problem.vertices.iter().enumerate() {
+            if !(vx.ops.is_finite() && vx.ops >= 0.0 && vx.ops <= u64::MAX as f64) {
+                return Err(GraphError::new(format!("vertices[{v}]"), "ops is not a non-negative finite number"));
+            }
+            let mut u = Unit::new(v as u64, fid, libm::ceil(vx.ops) as u64, vx.memory, declared.rate_hz);
+            if let Some(pos) = declared.pos {
+                u.pos = pos(v);
+            }
+            units.push(u);
+        }
+        let mut couplings = Vec::new();
+        for (dst, ins) in problem.inputs.iter().enumerate() {
+            for (k, &src) in ins.iter().enumerate() {
+                let strength = match (declared.strength, problem.coupling(dst, k)) {
+                    (Some(f), _) => f(dst, src),
+                    (None, Some(c)) => Rational::from_f64_abs(c).ok_or_else(|| {
+                        GraphError::new(format!("couplings[({src},{dst})]"), "the coupling is not an exact rational of 128 bits")
+                    })?,
+                    (None, None) => Rational::ONE,
+                };
+                let bytes = problem.vertices.get(src).map_or(0, |s| s.out_bytes);
+                couplings.push(Coupling::new(src as u64, dst as u64, strength, declared.timescale_s, declared.kind, bytes));
+            }
+        }
+        CouplingGraph::new(vec![declared.field.clone()], units, couplings)
+    }
+}
+
+/// What a user declares about a [`crate::exec::VertexModel`]'s problem, for [`CouplingGraph::from_problem`].
+#[derive(Clone)]
+pub struct Declared<'a> {
+    /// The one field the vertices belong to.
+    pub field: Field,
+    pub rate_hz: Rational,
+    /// The kind of every coupling. The default is `Info`; a model of a conserved quantity declares `Flux`.
+    pub kind: Kind,
+    pub timescale_s: Timescale,
+    /// `strength(dst, src)`, if declared.
+    pub strength: Option<&'a dyn Fn(usize, usize) -> Rational>,
+    /// `pos(vertex)`, if the vertices have positions.
+    pub pos: Option<&'a dyn Fn(usize) -> Option<[f64; 3]>>,
+}
+
+impl Declared<'_> {
+    /// The defaults: field 0 reaching 1 hop, explicit, one update per second, `Info` couplings that never stop
+    /// mattering (`Inf` is the weakest claim: it allows no cut that a finite time scale would forbid... it is the
+    /// caller's to replace when the model has a time scale).
+    pub fn new() -> Self {
+        Declared {
+            field: Field::new(0, Reach::Finite { hops: 1 }),
+            rate_hz: Rational::ONE,
+            kind: Kind::Info,
+            timescale_s: Timescale::Inf,
+            strength: None,
+            pos: None,
+        }
+    }
+}
+
+impl Default for Declared<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{grid, Stencil};
+
+    fn r(n: u128, d: u128) -> Rational {
+        Rational::new(n, d).unwrap()
+    }
+
+    fn chain3() -> (Vec<Field>, Vec<Unit>, Vec<Coupling>) {
+        let fields = vec![Field::new(0, Reach::Finite { hops: 1 })];
+        let units = (0..3).map(|i| Unit::new(i, 0, 6, 8, Rational::from_int(1000))).collect();
+        let t = Timescale::Seconds(r(1, 200));
+        let mut cs = Vec::new();
+        for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+            cs.push(Coupling::new(a, b, r(1, 4), t, Kind::Flux, 8));
+        }
+        (fields, units, cs)
+    }
+
+    #[test]
+    fn order_of_registration_does_not_matter() {
+        let (f, u, c) = chain3();
+        let a = CouplingGraph::new(f.clone(), u.clone(), c.clone()).unwrap();
+        let (mut u2, mut c2) = (u, c);
+        u2.reverse();
+        c2.reverse();
+        let b = CouplingGraph::new(f, u2, c2).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.units()[2].id, 2);
+        assert_eq!(a.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>(), [(0, 1), (1, 0), (1, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn accessors() {
+        let (f, mut u, mut c) = chain3();
+        u[0].pin = Some("mcu-0".into());
+        u[0].sensor = Some("distance".into());
+        u[1].group = Some(7);
+        u[2].group = Some(7);
+        u[2].pos = Some([0.1, 0.0, 0.0]);
+        c[0].raw = true;
+        let g = CouplingGraph::new(f, u, c).unwrap();
+        assert_eq!(g.out_edges(1).iter().map(|c| c.dst).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(g.in_edges(1).map(|c| c.src).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(g.in_edges(0).map(|c| c.src).collect::<Vec<_>>(), [1]);
+        assert_eq!(g.coupling(1, 2).unwrap().strength(), r(1, 4));
+        assert!(g.coupling(0, 2).is_none());
+        assert_eq!(g.units_of(0), [0, 1, 2]);
+        assert_eq!(g.groups().get(&7).unwrap(), &[1, 2]);
+        assert_eq!(g.pins(), [(0, "mcu-0")]);
+        assert_eq!(g.sensors(), [(0, "distance")]);
+        assert_eq!(g.pos(2), Some([0.1, 0.0, 0.0]));
+        assert_eq!(g.field_of(1).reach, Reach::Finite { hops: 1 });
+        // raw coupling 0 -> 1 binds {0, 1}; the group binds {1, 2}
+        assert_eq!(g.bound_sets(), [vec![0, 1, 2]]);
+        assert!(g.one_way_fields().is_empty());
+    }
+
+    #[test]
+    fn bad_graphs_are_refused() {
+        let (f, u, c) = chain3();
+        let mut u2 = u.clone();
+        u2[2].id = 5;
+        assert_eq!(CouplingGraph::new(f.clone(), u2, vec![]).unwrap_err().code, "E_BAD_INPUT");
+        let mut u3 = u.clone();
+        u3[1].field = 9;
+        assert!(CouplingGraph::new(f.clone(), u3, vec![]).is_err());
+        let mut c2 = c.clone();
+        c2.push(c[0].clone());
+        assert!(CouplingGraph::new(f.clone(), u.clone(), c2).is_err());
+        let mut c3 = c.clone();
+        c3[0].dst = 0;
+        assert!(CouplingGraph::new(f.clone(), u.clone(), c3).is_err());
+        let mut c4 = c.clone();
+        c4[0].dst = 3;
+        assert!(CouplingGraph::new(f.clone(), u.clone(), c4).is_err());
+        let mut c5 = c;
+        c5[0].timescale_s = Timescale::Seconds(Rational::ZERO);
+        assert!(CouplingGraph::new(f, u, c5).is_err());
+    }
+
+    #[test]
+    fn one_way_between_fields() {
+        let fields = vec![Field::new(0, Reach::Finite { hops: 1 }), Field::new(1, Reach::Finite { hops: 1 })];
+        let units = vec![Unit::new(0, 0, 1, 8, Rational::ONE), Unit::new(1, 1, 1, 8, Rational::ONE)];
+        let c = vec![Coupling::new(0, 1, Rational::ONE, Timescale::Inf, Kind::Info, 8)];
+        let g = CouplingGraph::new(fields, units, c).unwrap();
+        assert_eq!(g.one_way_fields(), [(0, 1)]);
+    }
+
+    #[test]
+    fn problem_round_trip_keeps_vertices_and_inputs() {
+        let v = Vertex { ops: 6.0, memory: 8, out_bytes: 8, raw_owner: None };
+        let p = grid([4, 3], Stencil::Axis, v);
+        let g = CouplingGraph::from_problem(&p, &Declared::new()).unwrap();
+        assert_eq!(g.len(), 12);
+        assert!(g.couplings().iter().all(|c| c.kind == Kind::Info && c.bytes == 8 && c.strength() == Rational::ONE));
+        let back = g.to_problem();
+        assert_eq!(back.vertices, p.vertices);
+        let sorted: Vec<Vec<usize>> = p
+            .inputs
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                i.sort_unstable();
+                i
+            })
+            .collect();
+        assert_eq!(back.inputs, sorted);
+    }
+
+    #[test]
+    fn problem_couplings_become_strengths() {
+        let v = Vertex { ops: 6.0, memory: 8, out_bytes: 8, raw_owner: None };
+        let mut p = crate::build::chain(3, v);
+        p.set_couplings(|to, from| if to + from == 1 { 0.25 } else { -0.5 });
+        let g = CouplingGraph::from_problem(&p, &Declared::new()).unwrap();
+        assert_eq!(g.coupling(0, 1).unwrap().strength(), r(1, 4));
+        assert_eq!(g.coupling(2, 1).unwrap().strength(), r(1, 2));
+    }
+}
