@@ -40,7 +40,6 @@ use alloc::vec::Vec;
 pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;
-#[cfg(feature = "std")]
 pub mod blocks;
 pub mod build;
 pub mod builtin_run;
@@ -59,6 +58,8 @@ pub mod error;
 pub mod exec;
 #[cfg(feature = "std")]
 pub mod fixed;
+#[cfg(feature = "std")]
+pub mod fixed_run;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
@@ -66,6 +67,8 @@ pub mod global;
 pub mod heal;
 pub mod instructions;
 pub mod json;
+#[cfg(feature = "std")]
+pub mod keeper;
 pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
@@ -80,6 +83,8 @@ pub mod rational;
 pub mod realtime_run;
 pub mod resource;
 pub mod sha256;
+#[cfg(feature = "std")]
+pub mod sn;
 pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;

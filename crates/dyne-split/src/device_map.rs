@@ -651,13 +651,22 @@ pub struct DeviceMapInput {
     pub device_yaml_sha256: String,
     /// `Some(n)` if the map was generated from a bare number of devices; the plan then records `yaml`.
     pub generated_from_nodes: Option<usize>,
+    /// The resource as it was observed while running (a device that stopped answering, an observed strength), if
+    /// the split is made for that state and not for the map as the user wrote it. `None` for a first split.
+    pub observed: Option<Resource>,
 }
 
 impl DeviceMapInput {
+    /// The same device map, to be split for the observed state `resource` (which must have been made from this
+    /// map): [`DeviceMapInput::resource`] then gives `resource`.
+    pub fn with_observed(&self, resource: Resource) -> DeviceMapInput {
+        DeviceMapInput { observed: Some(resource), ..self.clone() }
+    }
+
     /// From the text of the user's `device.yaml`.
     pub fn from_yaml(text: &str) -> Result<DeviceMapInput, SplitError> {
         let map = DeviceMap::parse(text)?;
-        Ok(DeviceMapInput { map, yaml: text.to_string(), device_yaml_sha256: sha256_hex(text.as_bytes()), generated_from_nodes: None })
+        Ok(DeviceMapInput { map, yaml: text.to_string(), device_yaml_sha256: sha256_hex(text.as_bytes()), generated_from_nodes: None, observed: None })
     }
 
     /// From a bare number of devices (`--nodes N`; for `--parts NxMxK`, the product).
@@ -665,7 +674,7 @@ impl DeviceMapInput {
         let map = DeviceMap::identical(n)?;
         let yaml = map.to_yaml();
         let device_yaml_sha256 = sha256_hex(yaml.as_bytes());
-        Ok(DeviceMapInput { map, yaml, device_yaml_sha256, generated_from_nodes: Some(n) })
+        Ok(DeviceMapInput { map, yaml, device_yaml_sha256, generated_from_nodes: Some(n), observed: None })
     }
 
     /// The rule of REQ-MAP-1 for a command's arguments: the device map if one is given; else the map generated
@@ -705,8 +714,12 @@ impl DeviceMapInput {
         }
     }
 
-    /// The device map of this input with its blanks filled ([`Resource::from_device_map`]).
+    /// The device map of this input with its blanks filled ([`Resource::from_device_map`]), or the observed state
+    /// if one was given ([`DeviceMapInput::with_observed`]).
     pub fn resource(&self) -> Result<Resource, SplitError> {
+        if let Some(r) = &self.observed {
+            return Ok(r.clone());
+        }
         Resource::from_device_map(&self.map)
     }
 

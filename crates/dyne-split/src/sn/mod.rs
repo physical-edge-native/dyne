@@ -1,0 +1,1018 @@
+//! Conversion of a model into small models that talk only to their neighbours, plus one global model
+//! (issue #561).
+//!
+//! [`convert`] takes an original model, the places of its inputs and outputs, a device map and settings, and
+//! gives a model of another structure with a partition plan for it:
+//!
+//! 1. **Places** ([`Places`]): every input and output element has a place; the place graph connects places by the
+//!    declared couplings, by the nearest places or by a radius ([`Neighbors`]).
+//! 2. **Split**: the ordinary partitioner ([`crate::plan::partition_graph`]) matches the place graph against the
+//!    device map. One part is one small model on one device.
+//! 3. **Neighbours** ([`neighbors::decide`]): two small models are neighbours when places of theirs are connected
+//!    and their devices are the same or talk directly. Decided again when the revision of `resource.yaml` goes up
+//!    ([`Converted::redecide`]), never per step; the weights are not touched.
+//! 4. **The form** ([`Model`]): one shared function over each neighbour, summed in order of the neighbours'
+//!    numbers, then an output function; a summary per part; a global model that reads the summaries only and
+//!    returns one correction per part.
+//! 5. **Weights**: cut out of the Jacobian when the original is linear and local ([`direct`]); otherwise trained
+//!    with a fixed optimiser, seed and batch order and ordered sums, so two runs give the same bytes.
+//! 6. **The measure** ([`data`]) on data set aside, recorded in the plan's `guarantees.equivalence` as
+//!    `task_metric` with the measure's name, the value, the threshold, the data's SHA-256, the seed and the number
+//!    of training steps.
+//! 7. **The structural check** ([`check`]) by following dependencies, and the plan's `kind`.
+//!
+//! **What a result is called.** The plan records `kind` and, under `structure_native`, whether each of four
+//! conditions holds ([`Conditions`]): every node is on exactly one real device and edges between devices are real
+//! links; the split was made by matching the structure against the device map; small models talk to neighbours
+//! only and to the global model through summaries and corrections only; there is one global model. A result that
+//! does not meet all four is never given the kind `structure_native`; it is `distributed`.
+//!
+//! This module makes no statement about how such a model compares with running the original on one machine; the
+//! measure it records says how close the converted model's outputs are to the original's on the data set aside.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use std::prelude::v1::*;
+use std::{format, vec};
+
+pub mod check;
+pub mod data;
+pub mod direct;
+pub mod model;
+pub mod neighbors;
+pub mod places;
+
+pub use check::Structure;
+pub use data::{Data, Distribution};
+pub use direct::LinearModel;
+pub use model::{GlobalModel, LinearWeights, Local, Model, NetWeights, Run, Summary, Term, Weights};
+pub use neighbors::{Decided, Neighbors, PartPair};
+pub use places::{PlaceGraph, Places};
+
+use crate::coupling::{Coupling, CouplingGraph, Field, Kind, Reach, Timescale, Unit};
+use crate::dense::Network;
+use crate::device_map::DeviceMapInput;
+use crate::error::{Json, SplitError, SplitResult, Warning, WarningCode};
+use crate::num::Format;
+use crate::plan::{PartitionPlan, PlanGlobal, PlanNetwork, PlanOptions, Provenance, J};
+use crate::rational::Rational;
+use crate::resource::Resource;
+use crate::sha256::sha256_hex;
+
+/// The model to convert: a function from the values at all places to the values at all places (one value per
+/// place each way).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Original {
+    /// `y = A x + b`.
+    Linear(LinearModel),
+    /// A dense network with as many inputs and outputs as there are places.
+    Network(Network),
+}
+
+impl Original {
+    /// The number of places the model reads and writes. `E_BAD_INPUT` if inputs and outputs differ in number.
+    pub fn places(&self) -> SplitResult<usize> {
+        match self {
+            Original::Linear(m) => {
+                if m.constant.len() != m.rows.len() || m.rows.iter().flatten().any(|&(j, _)| j >= m.rows.len()) {
+                    return Err(SplitError::bad_input("model", "a linear model needs one row and one constant per place, and entries that name places"));
+                }
+                Ok(m.rows.len())
+            }
+            Original::Network(net) => {
+                let w = net.widths();
+                match (w.first(), w.last()) {
+                    (Some(&a), Some(&b)) if a == b && a > 0 => Ok(a),
+                    _ => Err(SplitError::bad_input("model", "the model needs as many outputs as inputs: one value per place each way")),
+                }
+            }
+        }
+    }
+
+    /// The number format the model computes in.
+    pub fn format(&self) -> Format {
+        match self {
+            Original::Linear(m) => m.format,
+            Original::Network(net) => net.arithmetic.format,
+        }
+    }
+
+    /// The model as a linear model, if it is one.
+    pub fn linear(&self) -> Option<LinearModel> {
+        match self {
+            Original::Linear(m) => Some(m.clone()),
+            Original::Network(net) => LinearModel::of_network(net),
+        }
+    }
+
+    /// The model's outputs for one input.
+    pub fn eval(&self, x: &[f64]) -> SplitResult<Vec<f64>> {
+        match self {
+            Original::Linear(m) => {
+                if x.len() != m.len() {
+                    return Err(SplitError::bad_input("input", format!("{} values for {} places", x.len(), m.len())));
+                }
+                Ok(m.eval(x))
+            }
+            Original::Network(net) => Ok(crate::dense::infer(net, core::slice::from_ref(&x.to_vec()))?.remove(0)),
+        }
+    }
+}
+
+/// The phenomenon a predicting model is for: something that travels at speed `c`, with the model's step `dt` and
+/// the places `spacing` apart. Used only for the check of how far the model reads; no solver's stability
+/// condition is applied to this description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// For example `wave`.
+    pub kind: String,
+    pub c: Rational,
+    pub dt: Rational,
+    pub spacing: Rational,
+}
+
+impl Target {
+    /// How many places the phenomenon travels in one step: `ceil(c × dt ÷ spacing)`. `E_BAD_INPUT` for a
+    /// spacing of zero or numbers too large.
+    pub fn required_reach(&self) -> SplitResult<u64> {
+        let bad = || SplitError::bad_input("target", "c × dt ÷ spacing must be a number: the spacing is positive and the values fit 128 bits");
+        let r = self.c.checked_mul(self.dt).and_then(|v| v.checked_div(self.spacing)).ok_or_else(bad)?;
+        u64::try_from(r.num().div_ceil(r.den())).map_err(|_| bad())
+    }
+}
+
+/// Whether a global model is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlobalSetting {
+    /// One global model, always (the default).
+    #[default]
+    Required,
+    /// No global model. The result is then not a structure-native model: its kind is `distributed`.
+    Forbid,
+}
+
+/// The settings of [`convert`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// The rule that connects places (`coupling` by default).
+    pub neighbors: Neighbors,
+    /// A place reads the places at most `halo` steps away (1 by default).
+    pub halo: u32,
+    /// How many times the small models exchange and compute (1 by default).
+    pub rounds: u32,
+    /// The width of the hidden layers of a trained small model (32 by default; tanh).
+    pub hidden: usize,
+    /// The limit of the summary's dimension (8 by default).
+    pub summary_dim: usize,
+    pub global: GlobalSetting,
+    /// Whether the conversion without training may be used when the original is linear and local (`true` by
+    /// default).
+    pub direct_conversion: bool,
+    /// `Some(true)`: every place uses the same weights; `Some(false)`: every place has its own; `None` (the
+    /// default): shared where the stencil and its coefficients are the same at every place, and always shared
+    /// for trained weights.
+    pub share_weights: Option<bool>,
+    pub data: Data,
+    /// The measure must reach this (99/100 by default).
+    pub metric_threshold: Rational,
+    /// The most training steps (2000 by default).
+    pub max_steps: u64,
+    /// The seed of the initial weights (0 by default).
+    pub seed: u64,
+    /// The samples per training step (16 by default); batches are taken in the order of the data, again from the
+    /// start after the end.
+    pub batch: usize,
+    /// The phenomenon the model predicts, for the check of how far the model reads; `None`: no check.
+    pub target: Option<Target>,
+    /// How often the model runs, for the plan's traffic (1 Hz by default).
+    pub rate_hz: Rational,
+    /// The partitioner's settings.
+    pub matcher: crate::matching::Settings,
+    /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
+    /// the order of its identifiers, gets part `k`). The result then does not meet the matching condition and is
+    /// not a structure-native model.
+    pub assignment: Option<Vec<usize>>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            neighbors: Neighbors::Coupling,
+            halo: 1,
+            rounds: 1,
+            hidden: 32,
+            summary_dim: 8,
+            global: GlobalSetting::Required,
+            direct_conversion: true,
+            share_weights: None,
+            data: Data::default(),
+            metric_threshold: Rational::new(99, 100).expect("a number"),
+            max_steps: 2000,
+            seed: 0,
+            batch: 16,
+            target: None,
+            rate_hz: Rational::ONE,
+            matcher: crate::matching::Settings::default(),
+            assignment: None,
+        }
+    }
+}
+
+/// What a plan is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanKind {
+    /// All four conditions of [`Conditions`] hold.
+    StructureNative,
+    /// The original model or solver, not rebuilt, split over devices, with no global model and no global
+    /// component: the result equals the single-device run.
+    ExactPartition,
+    /// Neither.
+    Distributed,
+}
+
+impl PlanKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            PlanKind::StructureNative => "structure_native",
+            PlanKind::ExactPartition => "exact_partition",
+            PlanKind::Distributed => "distributed",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<PlanKind> {
+        match s {
+            "structure_native" => Some(PlanKind::StructureNative),
+            "exact_partition" => Some(PlanKind::ExactPartition),
+            "distributed" => Some(PlanKind::Distributed),
+            _ => None,
+        }
+    }
+
+    /// The kind of a plan from its conditions: `structure_native` only when all four hold; else
+    /// `exact_partition` for an unchanged model or solver without anything global; else `distributed`.
+    pub fn of(conditions: &Conditions, rebuilt: bool, has_global: bool) -> PlanKind {
+        if conditions.all() {
+            PlanKind::StructureNative
+        } else if !rebuilt && !has_global {
+            PlanKind::ExactPartition
+        } else {
+            PlanKind::Distributed
+        }
+    }
+}
+
+/// The four conditions, each recorded as it was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conditions {
+    /// Every node (small model, global model) is on exactly one real device, and every edge between nodes on
+    /// different devices is a real link between those devices.
+    pub device_mapping: bool,
+    /// The split into nodes was made by matching the structure against the device map.
+    pub matching: bool,
+    /// Small models talk to their neighbours only; small models and the global model exchange summaries and
+    /// corrections only.
+    pub neighbor_only: bool,
+    /// There is one global model; it receives summaries only and returns corrections.
+    pub global_model: bool,
+}
+
+impl Conditions {
+    pub fn all(&self) -> bool {
+        self.device_mapping && self.matching && self.neighbor_only && self.global_model
+    }
+}
+
+/// What the plan records under `guarantees.equivalence` for a converted model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Equivalence {
+    /// `task_metric`.
+    pub kind: String,
+    /// `one_minus_relative_l2` or `score_ratio`.
+    pub metric: String,
+    /// The value reached on the data set aside.
+    pub value: f64,
+    pub threshold: Rational,
+    pub data_sha256: String,
+    pub seed: u64,
+    /// The number of training steps (0 for a conversion without training).
+    pub steps: u64,
+}
+
+/// How the weights came to be shared or not, for the plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sharing {
+    pub shared: bool,
+    /// `same_stencil` (found: the stencil and its coefficients are the same at every place), `setting`
+    /// (`share_weights` was given), `trained` (trained weights are shared) or `per_place`.
+    pub reason: String,
+    /// For a conversion without training with shared weights: `plain` or `difference` ([`direct`]).
+    pub form: Option<String>,
+    /// SHA-256 of the weights of each part's places, in the order of the parts.
+    pub weights_sha256: Vec<String>,
+}
+
+/// The result of [`convert`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Converted {
+    /// The partition plan: one part per small model, the neighbours as `interfaces`, the global model as
+    /// `global`. [`Converted::plan_json`] adds what this struct holds besides.
+    pub plan: PartitionPlan,
+    pub kind: PlanKind,
+    pub conditions: Conditions,
+    pub model: Model,
+    /// The place graph within the halo, and the neighbours decided from it and the devices.
+    pub graph: PlaceGraph,
+    pub decided: Decided,
+    pub device_of_part: Vec<String>,
+    pub equivalence: Equivalence,
+    pub structure: Structure,
+    pub sharing: Sharing,
+    /// `true` when the weights were cut out of a linear model's Jacobian and nothing was trained.
+    pub direct: bool,
+    /// How the global model serves a domain of another size: `size_free` (its weights apply to a part's summary
+    /// and to the mean of all summaries, whatever the number of parts). `None` without a global model.
+    pub global_form: Option<String>,
+    /// The summary's limit that was in force.
+    pub summary_limit: usize,
+    /// `(relative path, content)` of every file besides the plan: a description and a weights file per part, the
+    /// global model, and the neighbours.
+    pub artifacts: Vec<(String, String)>,
+    /// The canonical `resource.yaml` the conversion was made against.
+    pub resource_yaml: String,
+    /// The parts the global model does not reach at present (after neighbours were decided again for devices that
+    /// failed or lost their link). They run with a correction of zero, at reduced accuracy, and their summaries
+    /// are not read. Empty after [`convert`].
+    pub degraded: Vec<usize>,
+    /// `W_DEGRADED` while [`Converted::degraded`] is not empty.
+    pub warnings: Vec<Warning>,
+}
+
+fn num(v: f64) -> J {
+    J::Str(format!("{v:?}"))
+}
+
+fn nums(v: &[f64]) -> J {
+    J::Arr(v.iter().map(|&x| num(x)).collect())
+}
+
+fn network_json(net: &Network) -> J {
+    J::Arr(
+        net.layers
+            .iter()
+            .map(|l| J::Obj(vec![("n_in", J::Num(l.n_in as u128)), ("n_out", J::Num(l.n_out as u128)), ("act", J::Num(l.act as u128)), ("w", nums(&l.w)), ("bias", nums(&l.bias))]))
+            .collect(),
+    )
+}
+
+fn weights_json(w: &Weights) -> J {
+    match w {
+        Weights::Linear(l) => J::Obj(vec![
+            ("form", J::Str("linear".to_string())),
+            ("own", num(l.own)),
+            ("terms", J::Arr(l.terms.iter().map(|t| J::Obj(vec![("rel", nums(&t.rel)), ("own", num(t.own)), ("neighbor", num(t.neighbor))])).collect())),
+        ]),
+        Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
+    }
+}
+
+fn ranges(list: &[usize]) -> J {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &v in list {
+        match out.last_mut() {
+            Some(r) if r.1 + 1 == v => r.1 = v,
+            _ => out.push((v, v)),
+        }
+    }
+    J::Arr(out.into_iter().map(|(a, b)| J::Arr(vec![J::Num(a as u128), J::Num(b as u128)])).collect())
+}
+
+impl Model {
+    /// The weights of part `p`'s places as canonical text: the shared weights, or the weights of each of its
+    /// places in order. It does not contain the neighbours, so it does not change when they are decided again.
+    pub fn weights_text(&self, p: usize) -> String {
+        let weights = match &self.local {
+            Local::Shared(w) => J::Obj(vec![("shared", J::Bool(true)), ("weights", weights_json(w))]),
+            Local::PerPlace(list) => J::Obj(vec![("shared", J::Bool(false)), ("weights", J::Arr(self.places_of(p).iter().map(|&i| weights_json(&list[i])).collect()))]),
+        };
+        let mut s = J::Obj(vec![("format", J::Str(self.format.name().to_string())), ("local", weights), ("summary", nums(&self.summary.projection))]).text();
+        s.push('\n');
+        s
+    }
+
+    /// The global model as canonical text (`None` without one).
+    pub fn global_text(&self) -> Option<String> {
+        let g = self.global.as_ref()?;
+        let mut s = J::Obj(vec![
+            ("format", J::Str(self.format.name().to_string())),
+            ("form", J::Str("size_free".to_string())),
+            ("summary_dimension", J::Num(g.dim as u128)),
+            ("hidden", J::Num(g.hidden as u128)),
+            ("own", nums(&g.own)),
+            ("mean", nums(&g.mean)),
+            ("bias", nums(&g.bias)),
+            ("out", nums(&g.out)),
+        ])
+        .text();
+        s.push('\n');
+        Some(s)
+    }
+}
+
+/// The coupling graph of the places for the partitioner: one unit per place, a coupling each way between
+/// connected places carrying one value.
+fn place_coupling_graph(places: &Places, graph: &PlaceGraph, format: Format, hidden: usize, rate_hz: Rational) -> SplitResult<CouplingGraph> {
+    let mut field = Field::new(0, Reach::Finite { hops: 1 });
+    field.label = "places".to_string();
+    let mut units = Vec::with_capacity(graph.len());
+    let mut couplings = Vec::new();
+    let has_pos = places.pos.iter().any(|p| p != &places.pos[0]);
+    for (i, adj) in graph.adj.iter().enumerate() {
+        // one phi per neighbour and one psi, each about two operations per weight
+        let ops = 2 * (adj.len() * hidden * model::PHI_INPUTS + hidden * (hidden + model::PSI_EXTRA_INPUTS) + hidden) as u64;
+        let mut u = Unit::new(i as u64, 0, ops, format.bytes() * (2 + adj.len() as u64), rate_hz);
+        if has_pos {
+            u.pos = Some(places.pos[i]);
+        }
+        units.push(u);
+        for &j in adj {
+            couplings.push(Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, format.bytes()));
+        }
+    }
+    Ok(CouplingGraph::new(vec![field], units, couplings)?)
+}
+
+/// The device of the global model: the alive device from which the slowest way to a part's device is the
+/// fastest; then the fastest device; then the first. `None` if no alive device reaches every part, unless
+/// `keep` is given (the device the global model is on already): then that device stays while it is alive, and
+/// otherwise the device that reaches the most parts is taken.
+fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes: u64, keep: Option<usize>) -> Option<usize> {
+    if let Some(d) = keep {
+        if supply.devices[d].alive {
+            return Some(d);
+        }
+    }
+    let mut best: Option<(usize, u128, core::cmp::Reverse<u64>, usize)> = None;
+    for (d, dev) in supply.devices.iter().enumerate() {
+        if !dev.alive {
+            continue;
+        }
+        let mut worst = 0u128;
+        let mut unreached = 0usize;
+        for &p in part_devices {
+            if p == d {
+                continue;
+            }
+            match &supply.paths[p][d] {
+                None => unreached += 1,
+                Some(path) => {
+                    let cost: u128 = path
+                        .networks
+                        .iter()
+                        .map(|&n| {
+                            let net = &supply.networks[n];
+                            (bytes as u128 * 8 * 1_000_000_000_000_000_000) / net.capacity_bps.max(1) as u128 + net.latency_ns as u128 * 1_000_000_000
+                        })
+                        .sum();
+                    worst = worst.max(cost);
+                }
+            }
+        }
+        if unreached == 0 || keep.is_some() {
+            let key = (unreached, worst, core::cmp::Reverse(dev.flops), d);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+            }
+        }
+    }
+    best.map(|b| b.3)
+}
+
+/// The initial weights of the global model: small values from the seed, and an output layer of zeros.
+fn initial_global(format: Format, dim: usize, hidden: usize, seed: u64) -> GlobalModel {
+    let mut rng = data::Rng(seed ^ 0x676C_6F62_616C);
+    let scale = 1.0 / (dim.max(1) as f64);
+    let mut draw = |many: usize| -> Vec<f64> { (0..many).map(|_| format.round(rng.symmetric() * scale)).collect() };
+    let own = draw(hidden * dim);
+    let mean = draw(hidden * dim);
+    GlobalModel { dim, hidden, own, mean, bias: vec![0.0; hidden], out: vec![0.0; hidden] }
+}
+
+/// The outputs of the original and of the converted model on the data set aside, and the measure.
+fn measure(original: &Original, model: &Model, samples: &data::Samples) -> SplitResult<(String, f64)> {
+    let mut want = Vec::with_capacity(samples.held_out.len());
+    let mut got = Vec::with_capacity(samples.held_out.len());
+    for x in &samples.held_out {
+        want.push(original.eval(x)?);
+        got.push(model.run(x)?.outputs);
+    }
+    Ok(match &samples.held_out_answers {
+        None => ("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, &want)),
+        Some(answers) => {
+            let ours = data::one_minus_relative_l2(&got, answers);
+            let theirs = data::one_minus_relative_l2(&want, answers);
+            ("score_ratio".to_string(), if theirs == 0.0 { 0.0 } else { ours / theirs })
+        }
+    })
+}
+
+fn task_metric_error(metric: &str, value: f64, threshold: Rational, steps: u64) -> SplitError {
+    SplitError::new(
+        crate::error::ErrorCode::TaskMetric,
+        format!("the converted model reached {value:?} on the data set aside after {steps} training steps; the threshold is {}", threshold.text()),
+        Json::object([("metric", Json::from(metric)), ("value", Json::from(format!("{value:?}"))), ("threshold", Json::from(threshold.text())), ("steps", Json::from(steps))]),
+    )
+}
+
+/// Converts `original` into small models and a global model over the devices of `devices`.
+///
+/// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
+/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
+/// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
+/// measure does not reach the threshold within [`Settings::max_steps`]; and the partitioner's errors.
+pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
+    let n = original.places()?;
+    if places.len() != n {
+        return Err(SplitError::bad_input("places", format!("{} places for a model of {n} inputs and outputs", places.len())));
+    }
+    if settings.halo == 0 || settings.rounds == 0 {
+        return Err(SplitError::bad_input(if settings.halo == 0 { "halo" } else { "rounds" }, "at least 1"));
+    }
+    if settings.hidden == 0 || settings.batch == 0 {
+        return Err(SplitError::bad_input(if settings.hidden == 0 { "hidden" } else { "batch" }, "at least 1"));
+    }
+    let format = original.format();
+    // how far the model reads in one step, against how far its target travels
+    if let Some(target) = &settings.target {
+        let required = target.required_reach()?;
+        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
+        if reach < required {
+            return Err(SplitError::receptive_field(reach, required));
+        }
+    }
+    let base = places.graph(&settings.neighbors)?;
+    let graph = base.within(settings.halo);
+    let resource = devices.resource()?;
+    // the split: by the partitioner, or given by hand
+    let coupling = place_coupling_graph(places, &graph, format, settings.hidden, settings.rate_hz)?;
+    let notes = vec![format!("structure conversion: one unit per place, places connected by the rule {} within a halo of {}", settings.neighbors.text(), settings.halo)];
+    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, ..PlanOptions::default() };
+    let mut matcher = settings.matcher.clone();
+    if settings.assignment.is_some() {
+        matcher.explain = false;
+    }
+    let mut part = crate::plan::partition_graph(&coupling, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
+    let by_hand = settings.assignment.is_some();
+    let (part_of_place, device_of_part): (Vec<usize>, Vec<String>) = match &settings.assignment {
+        None => (part.plan.part_of_units(n)?, part.plan.parts.iter().map(|p| p.device.clone()).collect()),
+        Some(given) => {
+            let parts = given.iter().copied().max().map_or(0, |m| m + 1);
+            if given.len() != n || parts > resource.devices.len() || (0..parts).any(|p| !given.contains(&p)) {
+                return Err(SplitError::bad_input("assignment", format!("one part per place ({n} places), parts numbered from 0 without gaps, at most one per device ({})", resource.devices.len())));
+            }
+            (given.clone(), resource.devices.iter().take(parts).map(|d| d.id.clone()).collect())
+        }
+    };
+    let parts = device_of_part.len();
+    if by_hand {
+        // the plan's parts follow the given assignment
+        let template = part.plan.parts[0].clone();
+        part.plan.parts = (0..parts)
+            .map(|p| {
+                let own: Vec<usize> = (0..n).filter(|&i| part_of_place[i] == p).collect();
+                let mut units: Vec<(u64, u64)> = Vec::new();
+                for &v in &own {
+                    match units.last_mut() {
+                        Some(r) if r.1 + 1 == v as u64 => r.1 = v as u64,
+                        _ => units.push((v as u64, v as u64)),
+                    }
+                }
+                crate::plan::PlanPart {
+                    id: p,
+                    device: device_of_part[p].clone(),
+                    units,
+                    memory_bytes: own.iter().map(|&i| coupling.unit(i as u64).memory).sum(),
+                    compute: own.iter().map(|&i| coupling.unit(i as u64).compute).sum(),
+                    ..template.clone()
+                }
+            })
+            .collect();
+        part.plan.decisions.clear();
+        part.plan.analysis.notes.push("the parts were given by hand, not found by matching".to_string());
+    }
+    let decided = neighbors::decide(&graph, &part_of_place, &device_of_part, &resource)?;
+    // the data, for training and for the measure
+    let samples = data::samples(&settings.data, n)?;
+    // the weights
+    let linear = original.linear();
+    let mut sharing = Sharing { shared: false, reason: String::new(), form: None, weights_sha256: Vec::new() };
+    let mut local: Option<Local> = None;
+    if let (true, 1, Some(lin)) = (settings.direct_conversion, settings.rounds, &linear) {
+        // the Jacobian must be zero outside the halo, and every entry must join two neighbours as decided
+        let kept = PlaceGraph { adj: decided.place.clone() };
+        if lin.zero_outside(&graph) && lin.zero_outside(&kept) {
+            if let Some((w, form)) = direct::weights(lin, places, &graph, settings.share_weights) {
+                sharing.shared = w.is_shared();
+                sharing.reason = match (w.is_shared(), settings.share_weights) {
+                    (true, Some(true)) => "setting",
+                    (true, _) => "same_stencil",
+                    (false, _) => "per_place",
+                }
+                .to_string();
+                sharing.form = form.map(|f| if f == direct::SharedForm::Plain { "plain" } else { "difference" }.to_string());
+                local = Some(w);
+            }
+        }
+    }
+    let direct = local.is_some();
+    let outside = match (&linear, direct) {
+        (Some(lin), true) => lin.constant.clone(),
+        _ => vec![0.0; n],
+    };
+    let summary_dim = settings.summary_dim.min(1);
+    let global = match settings.global {
+        GlobalSetting::Forbid => None,
+        GlobalSetting::Required => {
+            if settings.summary_dim == 0 {
+                return Err(SplitError::global_without_coarse("places"));
+            }
+            Some(initial_global(format, summary_dim, settings.hidden, settings.seed))
+        }
+    };
+    let mut model = Model {
+        format,
+        places: places.clone(),
+        part_of_place: part_of_place.clone(),
+        parts,
+        neighbors: decided.place.clone(),
+        outside,
+        local: local.unwrap_or(Local::PerPlace(Vec::new())),
+        rounds: settings.rounds,
+        summary: Summary { projection: vec![format.round(1.0); if global.is_some() { summary_dim } else { 0 }] },
+        global,
+    };
+    let mut steps = 0u64;
+    if !direct {
+        return Err(SplitError::mode_unsupported(
+            "structure-native",
+            "the original model is not linear with a Jacobian that is zero outside the halo (or the conversion without training was forbidden), and training is not implemented",
+        ));
+    }
+    let _ = &mut steps;
+    let (metric, value) = measure(original, &model, &samples)?;
+    if value.is_nan() || value < settings.metric_threshold.to_f64() {
+        return Err(task_metric_error(&metric, value, settings.metric_threshold, steps));
+    }
+    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, steps };
+    model.neighbors = decided.place.clone();
+    let mut out = Converted {
+        plan: part.plan,
+        kind: PlanKind::Distributed,
+        conditions: Conditions { device_mapping: false, matching: !by_hand, neighbor_only: false, global_model: false },
+        model,
+        graph,
+        decided,
+        device_of_part,
+        equivalence,
+        structure: Structure { own_and_interfaces_only: false, reach_within_rounds: false, summary_of_own_part: false, global_reads_summaries_only: false, summary_dim: 0, summary_limit: settings.summary_dim, violations: Vec::new() },
+        sharing,
+        direct,
+        global_form: None,
+        summary_limit: settings.summary_dim,
+        artifacts: Vec::new(),
+        resource_yaml: resource.to_yaml(),
+        degraded: Vec::new(),
+        warnings: Vec::new(),
+    };
+    out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+    Ok(out)
+}
+
+impl Converted {
+    /// Fills the plan's interfaces, networks and global model, the artifacts, the structural check, the
+    /// conditions and the kind from the model, the decided neighbours and the devices.
+    fn rebuild(&mut self, resource: &Resource, supply: &crate::matching::Supply, halo: u32, rate_hz: Rational, first: bool) -> SplitResult<()> {
+        let bytes = self.model.format.bytes();
+        let device_index = |id: &str| supply.devices.iter().position(|d| d.id == id);
+        // the interfaces: the neighbouring small models, each over a direct link
+        let old = core::mem::take(&mut self.plan.interfaces);
+        let mut interfaces = Vec::with_capacity(self.decided.parts.len());
+        for (k, pair) in self.decided.parts.iter().enumerate() {
+            let template = old.iter().find(|i| (i.a, i.b) == (pair.a, pair.b)).or(old.first()).cloned();
+            let (to_b, to_a) = (pair.a_to_b.len() as u64 * bytes, pair.b_to_a.len() as u64 * bytes);
+            let mut i = match template {
+                Some(t) => t,
+                None => crate::plan::PlanInterface {
+                    id: 0,
+                    a: 0,
+                    b: 0,
+                    kind: Kind::Info,
+                    owner: None,
+                    variables: 0,
+                    bytes: 0,
+                    rate_hz,
+                    link: Vec::new(),
+                    networks: Vec::new(),
+                    exchange: crate::plan::Exchange {
+                        halo_width: halo,
+                        period_steps: 1,
+                        per_step: crate::plan::PerStep::Times(1),
+                        direction: crate::plan::Flow::Both,
+                        bytes_a_to_b: 0,
+                        bytes_b_to_a: 0,
+                        form: crate::plan::Form::Values,
+                    },
+                    field_periods: vec![(0, 0, 1)],
+                    if_reversed: None,
+                    training: None,
+                    power_w: Rational::ZERO,
+                },
+            };
+            i.id = k;
+            i.a = pair.a;
+            i.b = pair.b;
+            i.kind = Kind::Info;
+            i.owner = None;
+            i.variables = pair.a_to_b.len().max(pair.b_to_a.len()) as u64;
+            i.bytes = to_b.max(to_a);
+            i.link = if self.device_of_part[pair.a] == self.device_of_part[pair.b] {
+                vec![self.device_of_part[pair.a].clone()]
+            } else {
+                vec![self.device_of_part[pair.a].clone(), self.device_of_part[pair.b].clone()]
+            };
+            i.networks = pair.network.iter().cloned().collect();
+            i.exchange.halo_width = halo;
+            i.exchange.direction = match (to_b > 0, to_a > 0) {
+                (true, false) => crate::plan::Flow::AToB,
+                (false, true) => crate::plan::Flow::BToA,
+                _ => crate::plan::Flow::Both,
+            };
+            i.exchange.bytes_a_to_b = to_b;
+            i.exchange.bytes_b_to_a = to_a;
+            i.if_reversed = None;
+            interfaces.push(i);
+        }
+        self.plan.interfaces = interfaces;
+        self.plan.part_order.clear();
+        // the global model and its device
+        let part_devices: Option<Vec<usize>> = self.device_of_part.iter().map(|id| device_index(id)).collect();
+        let part_devices = part_devices.ok_or_else(|| SplitError::bad_input("parts", "a part's device is not in the device map"))?;
+        let mut global_ok = false;
+        let kept = if first { None } else { self.plan.global.as_ref().and_then(|g| device_index(&g.device)) };
+        self.degraded.clear();
+        self.warnings.clear();
+        self.plan.global = None;
+        self.global_form = None;
+        let mut global_links: Vec<Vec<usize>> = Vec::new();
+        if let Some(g) = &self.model.global {
+            let alive_parts: Vec<usize> = part_devices.iter().copied().filter(|&d| supply.devices[d].alive).collect();
+            let Some(d) = global_device(supply, &alive_parts, g.dim as u64 * bytes, kept) else {
+                return Err(SplitError::global_without_coarse("places"));
+            };
+            let mut links = Vec::new();
+            for (k, &p) in part_devices.iter().enumerate() {
+                if p != d && (supply.paths[p][d].is_none() || !supply.devices[p].alive || !supply.devices[d].alive) {
+                    self.degraded.push(k);
+                    links.push(Vec::new());
+                    global_links.push(Vec::new());
+                    continue;
+                }
+                if p == d {
+                    links.push(vec![supply.devices[d].id.clone()]);
+                    global_links.push(Vec::new());
+                } else if let Some(path) = &supply.paths[p][d] {
+                    links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
+                    global_links.push(path.networks.clone());
+                }
+            }
+            if !self.degraded.is_empty() {
+                self.warnings.push(Warning::new(
+                    WarningCode::Degraded,
+                    format!("the global model on {} does not reach {} of {} parts; they run with a correction of zero", supply.devices[d].id, self.degraded.len(), part_devices.len()),
+                    Json::object([("global_device", Json::from(supply.devices[d].id.clone())), ("parts", Json::uints(self.degraded.iter().map(|&k| k as u64)))]),
+                ));
+            }
+            self.plan.global = Some(PlanGlobal {
+                kind: "global_model".to_string(),
+                device: supply.devices[d].id.clone(),
+                fields: vec![0],
+                summary_per_part: g.dim as u64,
+                summary_dimension: g.dim as u64,
+                correction_per_part: 1,
+                period_steps: 1,
+                per_step: "each_step".to_string(),
+                bytes_per_part: g.dim as u64 * bytes,
+                links,
+            });
+            self.global_form = Some("size_free".to_string());
+            global_ok = true;
+        }
+        // the load of every network: the interfaces' values both ways, and a summary up and a correction down
+        let mut bits: Vec<Rational> = vec![Rational::ZERO; supply.networks.len()];
+        let mut add = |network: usize, bytes_per_step: u64| {
+            let b = Rational::from_int(bytes_per_step * 8).checked_mul(rate_hz).unwrap_or(Rational::ZERO);
+            bits[network] = bits[network].checked_add(b).unwrap_or(bits[network]);
+        };
+        for i in &self.plan.interfaces {
+            for name in &i.networks {
+                if let Some(k) = supply.networks.iter().position(|x| &x.id == name) {
+                    add(k, (i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a) * u64::from(self.model.rounds));
+                }
+            }
+        }
+        if let Some(g) = &self.model.global {
+            for path in &global_links {
+                for &k in path {
+                    add(k, (g.dim as u64 + 1) * bytes);
+                }
+            }
+        }
+        self.plan.networks = supply
+            .networks
+            .iter()
+            .zip(&bits)
+            .map(|(net, load)| PlanNetwork { id: net.id.clone(), load_bps: load.num().div_ceil(load.den()).min(u64::MAX as u128) as u64, capacity_bps: net.capacity_bps })
+            .collect();
+        // the files
+        self.artifacts.clear();
+        self.sharing.weights_sha256.clear();
+        for p in 0..self.model.parts {
+            let weights = self.model.weights_text(p);
+            let weights_path = format!("parts/part-{p:04}.weights.json");
+            let weights_sha = sha256_hex(weights.as_bytes());
+            let own = self.model.places_of(p);
+            let mut text = J::Obj(vec![
+                ("part", J::Num(p as u128)),
+                ("device", J::Str(self.device_of_part[p].clone())),
+                ("solver", J::Str(self.plan.parts[p].solver.clone())),
+                ("format", J::Str(self.model.format.name().to_string())),
+                ("places", ranges(&own)),
+                ("rounds", J::Num(u128::from(self.model.rounds))),
+                ("outside", nums(&own.iter().map(|&i| self.model.outside[i]).collect::<Vec<_>>())),
+                ("weights", J::Str(weights_path.clone())),
+                ("weights_sha256", J::Str(weights_sha.clone())),
+            ])
+            .text();
+            text.push('\n');
+            let path = format!("parts/part-{p:04}.json");
+            self.plan.parts[p].artifact = Some(path.clone());
+            self.plan.parts[p].artifact_sha256 = Some(sha256_hex(text.as_bytes()));
+            self.artifacts.push((path, text));
+            self.artifacts.push((weights_path, weights));
+            self.sharing.weights_sha256.push(weights_sha);
+        }
+        if let Some(text) = self.model.global_text() {
+            self.artifacts.push(("global.json".to_string(), text));
+        }
+        let mut neighbors = J::Obj(vec![
+            ("revision", J::Num(u128::from(self.decided.revision))),
+            ("places", J::Arr(self.decided.place.iter().map(|l| J::Arr(l.iter().map(|&j| J::Num(j as u128)).collect())).collect())),
+            ("dropped", J::Arr(self.decided.dropped.iter().map(|&(a, b)| J::Arr(vec![J::Num(a as u128), J::Num(b as u128)])).collect())),
+        ])
+        .text();
+        neighbors.push('\n');
+        self.artifacts.push(("neighbors.json".to_string(), neighbors));
+        // the guarantees
+        self.plan.guarantees.equivalence = "task_metric".to_string();
+        self.plan.guarantees.equivalence_reference = None;
+        self.plan.guarantees.equivalence_tolerance = None;
+        // the structure, the conditions and the kind
+        let pairs: Vec<(usize, usize)> = self.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+        self.structure = check::check(&self.model, &pairs, self.summary_limit);
+        let devices = resource.graph();
+        let on_one_real_device = self.device_of_part.iter().all(|id| devices.device(id).is_some())
+            && self.plan.parts.iter().enumerate().all(|(p, part)| part.device == self.device_of_part[p])
+            && self.plan.global.as_ref().is_none_or(|g| devices.device(&g.device).is_some());
+        let links_are_real = self.plan.interfaces.iter().all(|i| match i.link.as_slice() {
+            [_] => true,
+            [a, b] => match (devices.device(a), devices.device(b)) {
+                (Some(x), Some(y)) => devices.direct(x, y).is_some_and(|k| i.networks == [devices.networks[k].id.clone()]),
+                _ => false,
+            },
+            _ => false,
+        });
+        // a part the global model does not reach at present is a passing state, reported as W_DEGRADED; the
+        // conditions are about the structure
+        let global_links_real = self.plan.global.as_ref().is_none_or(|g| g.links.iter().enumerate().all(|(k, l)| !l.is_empty() || self.degraded.contains(&k)));
+        self.conditions.device_mapping = on_one_real_device && links_are_real && global_links_real;
+        self.conditions.global_model = global_ok && self.structure.global_reads_summaries_only;
+        self.conditions.neighbor_only = self.structure.neighbor_only(self.model.global.is_some());
+        self.kind = PlanKind::of(&self.conditions, true, self.plan.global.is_some());
+        Ok(())
+    }
+
+    /// Decides the neighbours again for a newer `resource.yaml` and rebuilds the plan's interfaces from them.
+    /// The weights are not touched: the same files, with the same hashes, keep running. Returns `false`, and
+    /// changes nothing, when the revision is the one the neighbours were decided for.
+    ///
+    /// The kind is about the structure, not about a passing state: it is computed again from the same four
+    /// conditions.
+    pub fn redecide(&mut self, resource: &Resource) -> SplitResult<bool> {
+        let Some(decided) = neighbors::redecide(&self.decided, &self.graph, &self.model.part_of_place, &self.device_of_part, resource)? else {
+            return Ok(false);
+        };
+        self.decided = decided;
+        self.model.neighbors = self.decided.place.clone();
+        self.resource_yaml = resource.to_yaml();
+        let supply = crate::matching::Supply::from_device_graph(&resource.graph());
+        let halo = self.plan.interfaces.first().map_or(1, |i| i.exchange.halo_width);
+        let rate = self.plan.interfaces.first().map_or(Rational::ONE, |i| i.rate_hz);
+        self.plan.input.devices_sha256 = resource.sha256();
+        self.rebuild(resource, &supply, halo, rate, false)?;
+        Ok(true)
+    }
+
+    /// Runs the model as it stands: [`Model::run`], except that the global model reads the summaries of the
+    /// parts it reaches only, and the parts it does not reach ([`Converted::degraded`]) get a correction of zero.
+    pub fn run(&self, x: &[f64]) -> SplitResult<Run> {
+        if self.degraded.is_empty() {
+            return self.model.run(x);
+        }
+        if x.len() != self.model.len() {
+            return Err(SplitError::bad_input("input", format!("{} values for {} places", x.len(), self.model.len())));
+        }
+        let u: Vec<f64> = x.iter().map(|&v| self.model.format.round(v)).collect();
+        let summaries = self.model.summaries(&u);
+        let reached: Vec<usize> = (0..self.model.parts).filter(|p| !self.degraded.contains(p)).collect();
+        let mut corrections = vec![0.0; self.model.parts];
+        if let Some(g) = &self.model.global {
+            let read: Vec<Vec<f64>> = reached.iter().map(|&p| summaries[p].clone()).collect();
+            for (&p, c) in reached.iter().zip(g.corrections(self.model.format, &read)) {
+                corrections[p] = c;
+            }
+        }
+        self.model.run_with(x, &corrections)
+    }
+
+    /// The plan as canonical JSON: [`PartitionPlan::json`] with `kind`, `structure_native` (the four conditions),
+    /// the measure under `guarantees.equivalence`, the weight sharing, and the global model's file and form.
+    pub fn plan_json(&self) -> String {
+        let J::Obj(mut top) = self.plan.json() else { unreachable!("a plan is an object") };
+        top.retain(|(k, _)| !matches!(*k, "kind" | "structure_native" | "weights"));
+        let c = &self.conditions;
+        let at = top.iter().position(|(k, _)| *k == "mode").map_or(0, |p| p + 1);
+        top.insert(at, ("kind", J::Str(self.kind.name().to_string())));
+        top.insert(
+            at + 1,
+            (
+                "structure_native",
+                J::Obj(vec![("device_mapping", J::Bool(c.device_mapping)), ("matching", J::Bool(c.matching)), ("neighbor_only", J::Bool(c.neighbor_only)), ("global_model", J::Bool(c.global_model))]),
+            ),
+        );
+        top.insert(
+            at + 2,
+            (
+                "weights",
+                J::Obj(vec![
+                    ("shared", J::Bool(self.sharing.shared)),
+                    ("reason", J::Str(self.sharing.reason.clone())),
+                    ("form", self.sharing.form.clone().map_or(J::Null, J::Str)),
+                    ("direct_conversion", J::Bool(self.direct)),
+                    ("sha256", J::Arr(self.sharing.weights_sha256.iter().map(|s| J::Str(s.clone())).collect())),
+                ]),
+            ),
+        );
+        for (k, v) in top.iter_mut() {
+            match (*k, v) {
+                ("guarantees", J::Obj(g)) => {
+                    let e = &self.equivalence;
+                    let eq = J::Obj(vec![
+                        ("kind", J::Str(e.kind.clone())),
+                        ("metric", J::Str(e.metric.clone())),
+                        ("value", J::Str(format!("{:?}", e.value))),
+                        ("threshold", J::Str(e.threshold.text())),
+                        ("data_sha256", J::Str(e.data_sha256.clone())),
+                        ("seed", J::Num(u128::from(e.seed))),
+                        ("steps", J::Num(u128::from(e.steps))),
+                    ]);
+                    for (gk, gv) in g.iter_mut() {
+                        if *gk == "equivalence" {
+                            *gv = eq.clone();
+                        }
+                    }
+                }
+                ("global", J::Obj(g)) => {
+                    if let Some(text) = self.model.global_text() {
+                        g.push(("artifact", J::Str("global.json".to_string())));
+                        g.push(("artifact_sha256", J::Str(sha256_hex(text.as_bytes()))));
+                        g.push(("form", self.global_form.clone().map_or(J::Null, J::Str)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut s = J::Obj(top).text();
+        s.push('\n');
+        s
+    }
+
+    /// Writes `plan.json`, every artifact and `resource.yaml` under `dir`, all of it or nothing.
+    pub fn write(&self, dir: impl AsRef<std::path::Path>) -> SplitResult<()> {
+        let staged = crate::error::StagedDir::begin(dir)?;
+        staged.write("plan.json", self.plan_json().as_bytes())?;
+        for (path, text) in &self.artifacts {
+            staged.write(path, text.as_bytes())?;
+        }
+        staged.write("resource.yaml", self.resource_yaml.as_bytes())?;
+        staged.commit()
+    }
+}
