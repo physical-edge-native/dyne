@@ -7,6 +7,8 @@
 //!                [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam]
 //!                [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...]
 //!                [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/
+//! dyne train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam]
+//!            [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/
 //! dyne resource device.yaml -o resource.yaml
 //! dyne run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json]
 //! dyne run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single]
@@ -93,6 +95,14 @@
 //! gradient going back. `graph.dcg` in the output is that graph. `--train-guarantee bit_exact|deterministic`
 //! names which of the two guarantees a training run is to give ([`crate::train::TrainGuarantee`]).
 //!
+//! **`dyne train`** ([`train`]) makes that split and runs training steps on it: the mean of the squared errors on
+//! one fixed batch (`--batch` samples; inputs and targets are numbers between −1 and 1 drawn from `--input-seed`
+//! and `--target-seed`), `--rate` as the learning rate (`1/100` by default), `--steps` steps. The output directory
+//! is that of `partition` with the task `train` in the plan, the interfaces carrying the last step's forward and
+//! backward bytes, and `training.json` ([`TrainReport::to_json`]: the loss before every step and the SHA-256 of
+//! the parameters after the last). `--verify-single` takes every step on one device too and compares as the
+//! guarantee says.
+//!
 //! The settings are the matcher's ([`crate::matching::Settings::set`], which also has `memory_share`).
 //!
 //! **A plan of the mode `realtime`** (heat, wave, vibration, lbm) runs with [`crate::realtime_run`]: every part
@@ -134,7 +144,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N --artifact FILE";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape N,N,...] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N --artifact FILE";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -394,7 +404,9 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
             return Err(SplitError::mode_unsupported("task train", "training is split for a network (a .dynm file); this input has no training step"));
         };
         let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
-        return crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?);
+        let mut part = crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?)?;
+        part.plan.task = "train".to_string();
+        return Ok(part);
     }
     match input {
         // the template's fields say the form their run exchanges in (flux for heat, wave and vibration), and the plan
@@ -1001,6 +1013,167 @@ pub fn onnx_coverage(path: &Path) -> Result<String, SplitError> {
     Ok(text)
 }
 
+/// The settings of `dyne train` besides those of the split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainSettings {
+    /// The training steps to run (1 by default).
+    pub steps: u64,
+    /// The learning rate, exact (`1/100` by default); it is used as the nearest `f64`.
+    pub rate: Rational,
+    /// The seeds of the batch: the inputs and the targets are numbers between −1 and 1 drawn from them, the same
+    /// batch at every step (1 and 2 by default).
+    pub input_seed: u64,
+    pub target_seed: u64,
+    /// Also run every step on one device and compare.
+    pub verify_single: bool,
+}
+
+impl Default for TrainSettings {
+    fn default() -> Self {
+        TrainSettings { steps: 1, rate: Rational::new(1, 100).expect("a small fraction"), input_seed: 1, target_seed: 2, verify_single: false }
+    }
+}
+
+/// What `dyne train` did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainReport {
+    /// The split, with the plan's interfaces carrying the last step's forward and backward bytes.
+    pub partitioned: Partitioned,
+    /// The loss before each step (the mean of the squared errors).
+    pub losses: Vec<f64>,
+    /// SHA-256 of every weight and bias after the last step (layer by layer, the weights then the biases, each as
+    /// its eight bytes, low byte first).
+    pub parameters_sha256: String,
+    /// With `verify_single`: for the guarantee `bit_exact`, whether every step's gradients, updated parameters
+    /// and optimizer state had the bits of the step on one device; for `deterministic`, whether a second split
+    /// run gave the same bits. `None` without it.
+    pub verified: Option<bool>,
+    /// The lines the command prints.
+    pub text: String,
+}
+
+impl TrainReport {
+    /// The run as one line of JSON (`training.json` in the output directory): `batch`, `guarantee`, `losses`, `optimizer`,
+    /// `parameters_sha256`, `steps`, `verified` (true, false or null), keys in alphabetical order.
+    pub fn to_json(&self, settings: &PartitionSettings) -> String {
+        let losses: Vec<String> = self.losses.iter().map(|l| if l.is_finite() { format!("{l:?}") } else { "null".to_string() }).collect();
+        format!(
+            "{{\"batch\":{},\"guarantee\":\"{}\",\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
+            settings.batch,
+            settings.train_guarantee.as_deref().unwrap_or("bit_exact"),
+            losses.join(","),
+            settings.optimizer,
+            self.parameters_sha256,
+            self.losses.len(),
+            self.verified.map_or("null".to_string(), |v| v.to_string())
+        )
+    }
+}
+
+fn parameters_digest(net: &crate::dense::Network) -> String {
+    let mut bytes = Vec::new();
+    for layer in &net.layers {
+        for x in layer.w.iter().chain(&layer.bias) {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    sha256_hex(&bytes)
+}
+
+/// `dyne train`: splits a network for training ([`partition`] with the task `train`) and runs training steps on
+/// that split ([`crate::train::train_step_on_plan`]): the mean of the squared errors on one fixed batch, the
+/// optimizer of the settings. The batch is `settings.batch` samples drawn from the two seeds. After the last
+/// step the plan's interfaces carry what that step sent forward and backward.
+///
+/// With `verify_single` every step is also taken on one device ([`crate::train::train_step`]) from the same
+/// network and state: under the guarantee `bit_exact` the gradients, the updated parameters and the optimizer's
+/// state must have the same bits; under `deterministic` a second split run must give the same bits, and the
+/// difference from one device is reported ([`crate::train::difference`]).
+///
+/// `E_MODE_UNSUPPORTED` for an input that is not a network; the errors of the split and of the step otherwise
+/// (`E_INFEASIBLE_MEMORY` with what the training memory is made of, `E_UNSUPPORTED_OP` for an output clip).
+pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, run: &TrainSettings) -> Result<TrainReport, SplitError> {
+    use crate::train::{train_step, train_step_on_plan, Hyper, OptimizerState, TrainGuarantee};
+    let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
+    let Input::Network { bytes } = input else {
+        return Err(SplitError::mode_unsupported("task train", "training is run for a network (a .dynm file); this input has no training step"));
+    };
+    if run.steps == 0 {
+        return Err(SplitError::bad_input("--steps", "at least one step"));
+    }
+    let rate = run.rate.to_f64();
+    let guarantee = TrainGuarantee::from_name(settings.train_guarantee.as_deref().unwrap_or("bit_exact"))
+        .ok_or_else(|| SplitError::bad_input("--train-guarantee", "bit_exact or deterministic"))?;
+    let optimizer = settings.optimizer()?;
+    let mut part = partition(input, devices, &settings)?;
+    let start = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
+    let (n_in, n_out) = (start.layers.first().map_or(0, |l| l.n_in), start.layers.last().map_or(0, |l| l.n_out));
+    let batch = settings.batch as usize;
+    let rows = |seed: u64, width: usize| -> Vec<Vec<f64>> { network_input(batch * width, seed).chunks(width.max(1)).map(<[f64]>::to_vec).collect() };
+    let (inputs, targets) = (rows(run.input_seed, n_in), rows(run.target_seed, n_out));
+    let hyper = Hyper::default();
+    let mut text = format!(
+        "training: {} steps of {} on a batch of {batch} (inputs of seed {}, targets of seed {}), rate {}, guarantee {}\n",
+        run.steps,
+        settings.optimizer,
+        run.input_seed,
+        run.target_seed,
+        run.rate.text(),
+        guarantee.name()
+    );
+    // the split run, and beside it the run on one device and, for the guarantee `deterministic`, the split run again
+    let (mut net, mut state) = (start.clone(), OptimizerState::new(optimizer, &start));
+    let (mut single_net, mut single_state) = (start.clone(), OptimizerState::new(optimizer, &start));
+    let (mut again_net, mut again_state, mut again_part) = (start.clone(), OptimizerState::new(optimizer, &start), part.clone());
+    let mut losses = Vec::new();
+    let mut verified = run.verify_single.then_some(true);
+    let mut worst = crate::train::Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
+    for _ in 0..run.steps {
+        let (step, next) = train_step_on_plan(&net, &mut part, &inputs, &targets, rate, &hyper, &state, guarantee)?;
+        losses.push(step.step.loss);
+        if run.verify_single {
+            let (single, single_next) = train_step(&single_net, &inputs, &targets, rate, &hyper, &single_state)?;
+            let d = crate::train::difference(&single, &step.step);
+            worst = crate::train::Difference { loss_relative: worst.loss_relative.max(d.loss_relative), parameters_relative_l2: worst.parameters_relative_l2.max(d.parameters_relative_l2) };
+            let same = match guarantee {
+                TrainGuarantee::BitExact => {
+                    single.loss.to_bits() == step.step.loss.to_bits() && single.gradients.same_bits(&step.step.gradients) && single.updated.same_bits(&step.step.updated) && single_next == next
+                }
+                TrainGuarantee::Deterministic => {
+                    let (second, second_next) = train_step_on_plan(&again_net, &mut again_part, &inputs, &targets, rate, &hyper, &again_state, guarantee)?;
+                    let same = second.step.loss.to_bits() == step.step.loss.to_bits() && second.step.updated.same_bits(&step.step.updated) && second_next == next;
+                    (again_net, again_state) = (second.step.updated, second_next);
+                    same
+                }
+            };
+            verified = Some(verified == Some(true) && same);
+            (single_net, single_state) = (single.updated, single_next);
+        }
+        (net, state) = (step.step.updated, next);
+    }
+    part.plan.task = "train".to_string();
+    let parameters_sha256 = parameters_digest(&net);
+    for (k, loss) in losses.iter().enumerate() {
+        text += &format!("step {}: loss before the step {loss:e}\n", k + 1);
+    }
+    text += &format!("sha256 of the parameters after the last step {parameters_sha256}\n");
+    for i in &part.plan.interfaces {
+        if let Some((forward, backward)) = i.training {
+            text += &format!("interface {}, parts {} and {}: {forward} bytes of values forward and {backward} bytes of gradient terms backward in the last step\n", i.id, i.a, i.b);
+        }
+    }
+    if let Some(v) = verified {
+        match guarantee {
+            TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
+            TrainGuarantee::Deterministic => {
+                text += &format!("largest difference from one device: loss {:e} relative, parameters {:e} relative L2\n", worst.loss_relative, worst.parameters_relative_l2);
+                text += &format!("the same bits when the split run is repeated: {}\n", yes(v));
+            }
+        }
+    }
+    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, text })
+}
+
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
 /// commands print on the standard error output: `{"code":"W_…","message":…,"details":{…}}`.
 pub fn plan_warnings(plan: &PartitionPlan) -> Vec<Warning> {
@@ -1074,7 +1247,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback"];
     let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
@@ -1142,6 +1315,30 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
             }
             Ok(text)
+        }
+        "train" => {
+            allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--verify-single", "--allow-unverified"])?;
+            let devices = devices_of(option("--devices"), option("--nodes"))?;
+            let (path, out) = (one("input")?, output()?);
+            let settings = PartitionSettings { task: "train".to_string(), ..partition_settings(&options, &set)? };
+            let mut run = TrainSettings { verify_single: set.contains(&"--verify-single"), ..TrainSettings::default() };
+            if let Some(n) = number("--steps")? {
+                run.steps = n;
+            }
+            if let Some(r) = option("--rate") {
+                run.rate = Rational::parse(r).filter(|r| !r.is_zero()).ok_or_else(|| SplitError::bad_input("--rate", format!("a number above 0 such as 0.01 or 1/100, not {r:?}")))?;
+            }
+            run.input_seed = number("--input-seed")?.unwrap_or(run.input_seed);
+            run.target_seed = number("--target-seed")?.unwrap_or(run.target_seed);
+            let input = Input::read(&path)?;
+            let report = train(&input, &devices, &settings, &run)?;
+            let more = [("training.json".to_string(), report.to_json(&settings))];
+            write_output_of(&out, &input, &devices, &report.partitioned, &more, &graph_for(&input, &settings)?)?;
+            report_warnings(&report.partitioned.plan);
+            if report.verified == Some(false) {
+                return Err(SplitError::mode_unsupported("task train", format!("the split training does not keep its guarantee ({})", report.text.trim_end().replace('\n', "; "))));
+            }
+            Ok(format!("{}: {} parts, {} interfaces\n{}", out.display(), report.partitioned.plan.parts.len(), report.partitioned.plan.interfaces.len(), report.text))
         }
         "resource" => {
             allowed(&["-o"])?;
