@@ -46,6 +46,7 @@ pub mod device_graph;
 pub mod device_map;
 pub mod coupling;
 pub mod dcg;
+pub mod entries;
 pub mod error;
 pub mod exec;
 pub mod instructions;

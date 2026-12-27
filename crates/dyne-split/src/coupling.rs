@@ -540,9 +540,9 @@ pub struct Declared<'a> {
 }
 
 impl Declared<'_> {
-    /// The defaults: field 0 reaching 1 hop, explicit, one update per second, `Info` couplings that never stop
-    /// mattering (`Inf` is the weakest claim: it allows no cut that a finite time scale would forbid... it is the
-    /// caller's to replace when the model has a time scale).
+    /// The defaults: field 0 reaching 1 hop, explicit, one update per second, `Info` couplings with no time scale
+    /// of their own (`Inf`). A model with a time scale declares it; a model of a conserved quantity declares
+    /// `Flux`.
     pub fn new() -> Self {
         Declared {
             field: Field::new(0, Reach::Finite { hops: 1 }),
