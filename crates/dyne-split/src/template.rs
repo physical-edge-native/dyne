@@ -495,6 +495,10 @@ pub struct Instantiated {
     pub provenance: Vec<FieldProvenance>,
     /// `unit_of[field][grid point]`: the unit made for that point, if one was.
     pub unit_of: Vec<Vec<Option<u64>>>,
+    /// `removed_by_geometry_at[field][grid point]`: how many couplings into the unit at that grid point the shape
+    /// took away (a source inside a solid, or a wall in between). A cut that passes units with a count above zero
+    /// runs along a wall or through an opening: the place a decision can name `geometry` for.
+    pub removed_by_geometry_at: Vec<Vec<u32>>,
     /// What was rounded or assumed, for the plan's `analysis.notes`.
     pub notes: Vec<String>,
 }
@@ -659,7 +663,7 @@ fn couple(
     unit_of: &[Vec<Option<u64>>],
     only: Option<&[bool]>,
     notes: &mut Vec<String>,
-) -> Result<(Vec<Coupling>, Vec<FieldProvenance>), GraphError> {
+) -> Result<(Vec<Coupling>, Vec<FieldProvenance>, Vec<Vec<u32>>), GraphError> {
     // couplings
     struct Job<'a> {
         from: usize,
@@ -678,6 +682,7 @@ fn couple(
         jobs.push(Job { from: l.from, to: l.to, entry: &l.entry, kind: l.kind, place: format!("links[{k}]") });
     }
     let mut couplings: Vec<Coupling> = Vec::new();
+    let mut removed_at: Vec<Vec<u32>> = vec![vec![0u32; instance.points()]; template.fields.len()];
     let mut prov: Vec<FieldProvenance> = (0..template.fields.len())
         .map(|i| FieldProvenance { field: i as u32, possible: 0, made: 0, removed_by_geometry: 0, removed_by_coefficient: 0 })
         .collect();
@@ -726,6 +731,7 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                     prov[job.to].possible += 1;
                     let (Some(dst), Some(src)) = (unit_of[job.to][dp], unit_of[job.from][sp]) else {
                         prov[job.to].removed_by_geometry += 1;
+                        removed_at[job.to][dp] += 1;
                         continue;
                     };
                     if absent && g > 1 {
@@ -733,6 +739,7 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                         let blocked = (1..g).any(|k| ctx.shifted(c, step, k).is_some_and(|m| ctx.solid(ctx.index(m))));
                         if blocked {
                             prov[job.to].removed_by_geometry += 1;
+                            removed_at[job.to][dp] += 1;
                             continue;
                         }
                     }
@@ -772,7 +779,7 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
         }
     }
     // two entries (or an entry and a link) that give the same (src, dst) are refused by CouplingGraph::new
-    Ok((couplings, prov))
+    Ok((couplings, prov, removed_at))
 }
 
 /// The graph from the unit numbering and the couplings.
@@ -784,6 +791,7 @@ fn finish(
     next: u64,
     couplings: Vec<Coupling>,
     prov: Vec<FieldProvenance>,
+    removed_by_geometry_at: Vec<Vec<u32>>,
     notes: Vec<String>,
 ) -> Result<Instantiated, GraphError> {
     let mut inputs = vec![0u64; next as usize];
@@ -819,6 +827,7 @@ fn finish(
         instance_sha256: instance.sha256_hex(),
         provenance: prov,
         unit_of,
+        removed_by_geometry_at,
         notes,
     })
 }
@@ -838,8 +847,8 @@ pub fn instantiate(template: &Template, instance: &ProblemInstance) -> Result<In
     let ctx = Ctx { inst: instance, dims: instance.dims(), ndim: Rational::from_int(instance.grid.len() as u64) };
     let mut notes: Vec<String> = Vec::new();
     let (unit_of, next) = number_units(template, &ctx);
-    let (couplings, prov) = couple(template, instance, &ctx, &unit_of, None, &mut notes)?;
-    finish(template, instance, &ctx, unit_of, next, couplings, prov, notes)
+    let (couplings, prov, removed_at) = couple(template, instance, &ctx, &unit_of, None, &mut notes)?;
+    finish(template, instance, &ctx, unit_of, next, couplings, prov, removed_at, notes)
 }
 
 /// The result of [`rebuild`].
@@ -875,7 +884,9 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         && old_instance.coefficients.iter().zip(&new_instance.coefficients).all(|((an, a), (bn, b))| an == bn && a.reference == b.reference)
         && old.template_sha256 == template.sha256_hex()
         && old.unit_of.len() == template.fields.len()
-        && old.unit_of.iter().all(|m| m.len() == n);
+        && old.unit_of.iter().all(|m| m.len() == n)
+        && old.removed_by_geometry_at.len() == template.fields.len()
+        && old.removed_by_geometry_at.iter().all(|m| m.len() == n);
     if !same_frame {
         let result = instantiate(template, new_instance)?;
         return Ok(Rebuilt { result, full: true, changed_points: n as u64, recomputed_points: n as u64, reused_couplings: 0 });
@@ -916,8 +927,17 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
     }
     let mut notes = old.notes.clone();
     let (unit_of, next) = number_units(template, &ctx);
-    let (mut couplings, added) = couple(template, new_instance, &ctx, &unit_of, Some(&affected), &mut notes)?;
-    let (_, taken) = couple(template, old_instance, &old_ctx, &old.unit_of, Some(&affected), &mut Vec::new())?;
+    let (mut couplings, added, removed_new) = couple(template, new_instance, &ctx, &unit_of, Some(&affected), &mut notes)?;
+    let (_, taken, _) = couple(template, old_instance, &old_ctx, &old.unit_of, Some(&affected), &mut Vec::new())?;
+    // the per-place counts: the old ones where nothing was computed again, the new ones elsewhere
+    let mut removed_at = old.removed_by_geometry_at.clone();
+    for (f, per_point) in removed_at.iter_mut().enumerate() {
+        for (p, slot) in per_point.iter_mut().enumerate() {
+            if affected[p] {
+                *slot = removed_new[f][p];
+            }
+        }
+    }
     // the old couplings into the other points, with the new unit numbers
     let mut place = vec![(0usize, 0usize); old.graph.len()];
     for (f, map) in old.unit_of.iter().enumerate() {
@@ -953,7 +973,7 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         };
         *p = FieldProvenance { field: p.field, possible, made, removed_by_geometry: geometry, removed_by_coefficient: coefficient };
     }
-    let result = finish(template, new_instance, &ctx, unit_of, next, couplings, prov, notes)?;
+    let result = finish(template, new_instance, &ctx, unit_of, next, couplings, prov, removed_at, notes)?;
     Ok(Rebuilt {
         result,
         full: false,
@@ -1524,6 +1544,10 @@ mod tests {
         assert!(out.provenance[0].removed_by_geometry > 0);
         assert_eq!(out.provenance[0].possible, 164);
         assert_eq!(out.provenance[0].made + out.provenance[0].removed_by_geometry, 164);
+        // the counts per place: only next to the wall, and they add up to the total
+        let at = &out.removed_by_geometry_at[0];
+        assert_eq!(at.iter().map(|&c| c as u64).sum::<u64>(), out.provenance[0].removed_by_geometry);
+        assert_eq!((at[3], at[5], at[0], at[4 + 8 * 2]), (1, 1, 0, 2));
         // the template did not change
         assert_eq!(out.template_sha256, heat().sha256_hex());
 
