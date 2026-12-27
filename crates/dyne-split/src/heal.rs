@@ -261,6 +261,8 @@ pub struct Switch {
     pub changed: bool,
     /// The number of units whose state moved from one device to another before `step` was computed.
     pub moved_units: u64,
+    /// The devices that run the plan from `step` on: each of them switched at this step.
+    pub devices: Vec<String>,
 }
 
 /// One rewriting of `resource.yaml`.
