@@ -165,7 +165,8 @@ fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, SplitError> {
 /// steps, split as `table` says (`None`: one part and no exchange, through the same code; the independent
 /// reference is [`run_builtin_single`]). See the module's description.
 ///
-/// Errors: `E_BAD_INPUT` for a wrong number of initial values or a missing coefficient; `E_MODE_UNSUPPORTED` for
+/// Errors: `E_UNSTABLE` when the problem's stability condition does not hold; `E_BAD_INPUT` for a wrong number of
+/// initial values or a missing coefficient; `E_MODE_UNSUPPORTED` for
 /// another solver, a coefficient per place, `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
 /// with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver.
 pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
@@ -173,6 +174,8 @@ pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], tabl
         return Err(unsupported(&format!("the solver \"{kind}\"")));
     }
     let made = crate::entries::builtin(kind, instance)?;
+    // an unstable problem is not run (REQ-ST-2)
+    crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
     let n = made.graph.len();
     if initial.len() != n {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
@@ -215,6 +218,8 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
         return Err(unsupported(&format!("the solver \"{kind}\"")));
     }
     let made = crate::entries::builtin(kind, instance)?;
+    // an unstable problem is not run (REQ-ST-2)
+    crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
     let n = made.graph.len();
     if initial.len() != n {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));

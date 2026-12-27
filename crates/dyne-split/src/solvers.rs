@@ -71,10 +71,12 @@ fn unsupported(why: &str) -> SplitError {
 }
 
 impl GridSolver {
-    /// The solver of `file`. `E_MODE_UNSUPPORTED` for `lbm`, `poisson`, coefficients per place and solid cells;
+    /// The solver of `file`. `E_UNSTABLE` when a stability condition of the equation does not hold; `E_MODE_UNSUPPORTED` for `lbm`, `poisson`, coefficients per place and solid cells;
     /// `E_BAD_INPUT` for a missing coefficient.
     pub fn new(file: &ProblemFile) -> Result<GridSolver, SplitError> {
         let inst = &file.instance;
+        // an unstable problem is not run (REQ-ST-2)
+        crate::template::check_stability(&file.template(), inst, false)?;
         if inst.solid.is_some() {
             return Err(unsupported("solid cells"));
         }

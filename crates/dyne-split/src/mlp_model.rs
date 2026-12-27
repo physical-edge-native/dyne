@@ -25,6 +25,8 @@ pub struct MlpVertices<'a> {
     x: Vec<f64>,
     widths: Vec<usize>,
     off: Vec<usize>,
+    /// Leave out the terms whose weight is exactly zero (they are then not read).
+    prune_zero_weights: bool,
 }
 
 impl<'a> MlpVertices<'a> {
@@ -34,7 +36,16 @@ impl<'a> MlpVertices<'a> {
         assert_eq!(x.len(), m.n_in(), "one value per input");
         let widths = Self::widths_of(m);
         let off = mlp_offsets(&widths);
-        MlpVertices { m, x, widths, off }
+        MlpVertices { m, x, widths, off, prune_zero_weights: false }
+    }
+
+    /// The same network with the terms of weight exactly zero left out of every row's sum: the inputs of those
+    /// terms are not read, so it runs on the coupling graph `entries::mlp_with` makes with `prune_zero_weights`.
+    /// On one device and split it is the same model, so the two give the same bits; against the unpruned network
+    /// the bits can differ only where an input is not finite or a sum's sign of zero matters.
+    pub fn pruned(mut self) -> Self {
+        self.prune_zero_weights = true;
+        self
     }
 
     /// The layer widths of `m`, inputs first: the argument of [`crate::build::mlp`] and
@@ -90,7 +101,11 @@ impl VertexModel for MlpVertices<'_> {
         let w_row = ly.w_off + j * ly.n_in;
         let mut acc = 0.0f64;
         for i in 0..ly.n_in {
-            acc += self.m.param(w_row + i) * input(self.off[l - 1] + i);
+            let w = self.m.param(w_row + i);
+            if self.prune_zero_weights && w == 0.0 {
+                continue;
+            }
+            acc += w * input(self.off[l - 1] + i);
         }
         acc += self.m.param(ly.w_off + ly.n_in * ly.n_out + j);
         let y = activate(ly.act, acc);

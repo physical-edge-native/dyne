@@ -134,15 +134,42 @@ pub fn vertex_model_analysed<M: crate::exec::VertexModel>(
     Ok((g, Analysis { method: "central_difference", notes }))
 }
 
+/// Settings of the dense-network entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenseOptions {
+    /// How often the network is evaluated.
+    pub rate_hz: Rational,
+    /// `false` (the default): a weight of exactly zero still gives a coupling, of strength 0, because the model
+    /// reads that value. `true`: no coupling for it, and a run must not read the term either
+    /// (`MlpVertices::pruned`), on one device as well.
+    pub prune_zero_weights: bool,
+    /// Bytes of one stored weight or bias, in the model's own data type (4 for 32-bit weights, 8 for 64-bit).
+    pub weight_bytes: u64,
+}
+
+impl DenseOptions {
+    /// Zero weights kept, 64-bit weights.
+    pub fn new(rate_hz: Rational) -> DenseOptions {
+        DenseOptions { rate_hz, prune_zero_weights: false, weight_bytes: 8 }
+    }
+}
+
 /// Entry 3: the coupling graph of a dense network with layer widths `widths` (inputs first) and weights
-/// `weight(layer, i, j)`: the weight from unit `j` of layer `layer` to unit `i` of layer `layer + 1`.
+/// `weight(layer, i, j)`: the weight from unit `j` of layer `layer` to unit `i` of layer `layer + 1`. Zero weights
+/// keep their couplings and weights count as 64-bit; [`dense_network_with`] takes other settings.
+pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f64, rate_hz: Rational) -> Result<CouplingGraph, GraphError> {
+    dense_network_with(widths, weight, &DenseOptions::new(rate_hz))
+}
+
+/// [`dense_network`] with its settings.
 ///
 /// Units are numbered as [`crate::build::mlp`] numbers its vertices: the inputs, then each layer's rows. Layer `l`
-/// is field `l`. A row does `2 * n_in` operations and keeps its weights and bias (`8 * (n_in + 1)` bytes), the
-/// same figures as [`crate::build::mlp`], whatever its weights are (a zero weight is still stored). A coupling
-/// carries one activation (`f64`, 8 bytes) and has no time scale of its own (`Inf`). A weight that is not finite,
-/// or too small or large for an exact 128-bit rational, is an error.
-pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f64, rate_hz: Rational) -> Result<CouplingGraph, GraphError> {
+/// is field `l`. A row does `2 * n_in` operations and keeps its weights and bias in the model's data type
+/// (`weight_bytes * (n_in + 1)` bytes); an input keeps its value (8 bytes). The coupling from unit `j` to unit `i`
+/// has strength `|W[i][j]|`, kind `Info`, carries one activation (`f64`, 8 bytes) and has no time scale of its own
+/// (`Inf`). A weight of exactly zero gives a coupling of strength 0 unless `prune_zero_weights` is set. A weight
+/// that is not finite, or too small or large for an exact 128-bit rational, is an error.
+pub fn dense_network_with(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f64, options: &DenseOptions) -> Result<CouplingGraph, GraphError> {
     if widths.len() < 2 || widths.contains(&0) {
         return Err(GraphError::new("widths", "a network needs an input width and at least one layer, none of width 0"));
     }
@@ -157,13 +184,13 @@ pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f
         let n_in = if l == 0 { 0 } else { widths[l - 1] as u64 };
         for i in 0..w {
             let id = (off[l] + i) as u64;
-            units.push(Unit::new(id, l as u32, 2 * n_in, if l == 0 { 8 } else { 8 * (n_in + 1) }, rate_hz));
+            units.push(Unit::new(id, l as u32, 2 * n_in, if l == 0 { 8 } else { options.weight_bytes * (n_in + 1) }, options.rate_hz));
             if l == 0 {
                 continue;
             }
             for j in 0..widths[l - 1] {
                 let wv = weight(l - 1, i, j);
-                if wv == 0.0 {
+                if wv == 0.0 && options.prune_zero_weights {
                     continue;
                 }
                 let Some(s) = Rational::from_f64_abs(wv) else {
@@ -179,21 +206,45 @@ pub fn dense_network(widths: &[usize], weight: &dyn Fn(usize, usize, usize) -> f
     CouplingGraph::new(fields, units, couplings)
 }
 
-/// Entry 3 for a loaded `.dynm` model of mlp-core (what `scripts/onnx_import.py` writes from an ONNX file).
+/// How a dense network's strengths were found, for a plan's `analysis` (REQ-AN-1): the strength is the weight's
+/// magnitude, which is the Jacobian of the row's sum; the activation's slope depends on the input and is not
+/// included, so no representative point is used.
+pub fn dense_network_analysis(options: &DenseOptions) -> Analysis {
+    let mut notes = vec![
+        "strength = |W[i][j]|: the Jacobian of a row's sum with respect to its input".to_string(),
+        "the activation's slope depends on the state and is not included; no representative point is used".to_string(),
+    ];
+    notes.push(if options.prune_zero_weights {
+        "weights of exactly zero have no coupling and are not read (prune_zero_weights)".to_string()
+    } else {
+        "weights of exactly zero keep a coupling of strength 0: the model reads the value".to_string()
+    });
+    Analysis { method: "weight_magnitude", notes }
+}
+
+/// Entry 3 for a loaded `.dynm` model of mlp-core (what `scripts/onnx_import.py` writes from an ONNX file): zero
+/// weights keep their couplings; memory is counted in the model's own weight type.
 #[cfg(feature = "std")]
 pub fn mlp<B: AsRef<[u8]>>(m: &mlp_core::MlpOn<B>, rate_hz: Rational) -> Result<CouplingGraph, GraphError> {
+    mlp_with(m, rate_hz, false)
+}
+
+/// [`mlp`] with the choice to leave out the couplings of weights that are exactly zero.
+#[cfg(feature = "std")]
+pub fn mlp_with<B: AsRef<[u8]>>(m: &mlp_core::MlpOn<B>, rate_hz: Rational, prune_zero_weights: bool) -> Result<CouplingGraph, GraphError> {
     if !m.is_ready() {
         return Err(GraphError::new("model", "the network is not loaded"));
     }
     let mut widths = vec![m.n_in()];
     widths.extend((0..m.n_layers()).map(|l| m.layer(l).n_out));
-    dense_network(
+    let options = DenseOptions { rate_hz, prune_zero_weights, weight_bytes: m.param_bytes() as u64 };
+    dense_network_with(
         &widths,
         &|l, i, j| {
             let ly = m.layer(l);
             m.param(ly.w_off + i * ly.n_in + j)
         },
-        rate_hz,
+        &options,
     )
 }
 
@@ -380,22 +431,33 @@ mod tests {
         let weight = |l: usize, i: usize, j: usize| if l == 0 { w0[i][j] } else { w1[i][j] };
         let g = dense_network(&[3, 2, 1], &weight, Rational::ONE).unwrap();
         assert_eq!(g.len(), 6);
-        // two weights are exactly zero: 6 + 2 - 2 couplings
-        assert_eq!(g.couplings().len(), 6);
-        assert!(g.coupling(1, 3).is_none() && g.coupling(2, 4).is_none());
+        // every weight has its coupling; the two zero weights with strength 0
+        assert_eq!(g.couplings().len(), 8);
+        assert_eq!(g.coupling(1, 3).unwrap().strength(), Rational::ZERO);
+        assert_eq!(g.coupling(2, 4).unwrap().strength(), Rational::ZERO);
         let c = g.coupling(2, 3).unwrap();
         assert_eq!((c.strength(), c.kind, c.bytes), (r(1, 4), Kind::Info, 8));
         assert_eq!(g.coupling(3, 5).unwrap().strength(), Rational::from_int(3));
         assert_eq!(g.units_of(1), [3, 4]);
         assert_eq!((g.unit(0).compute, g.unit(3).compute, g.unit(3).memory), (0, 6, 32));
-        // the same numbering and costs as build::mlp
+        // the same numbering, costs and inputs as build::mlp
         let p = crate::build::mlp(&[3, 2, 1]);
         let costs = |p: &Problem| p.vertices.iter().map(|v| (v.ops, v.memory)).collect::<Vec<_>>();
         assert_eq!(costs(&g.to_problem()), costs(&p));
+        assert_eq!(g.to_problem().inputs, p.inputs);
         // layers feed forward only
         assert_eq!(g.one_way_fields(), [(0, 1), (1, 2)]);
         assert!(dense_network(&[3, 2], &|_, _, _| f64::NAN, Rational::ONE).is_err());
         assert!(dense_network(&[3], &weight, Rational::ONE).is_err());
+
+        // pruned: no coupling for a zero weight; 32-bit weights: half the memory
+        let options = DenseOptions { rate_hz: Rational::ONE, prune_zero_weights: true, weight_bytes: 4 };
+        let pruned = dense_network_with(&[3, 2, 1], &weight, &options).unwrap();
+        assert_eq!(pruned.couplings().len(), 6);
+        assert!(pruned.coupling(1, 3).is_none() && pruned.coupling(2, 4).is_none());
+        assert_eq!(pruned.unit(3).memory, 16);
+        assert_ne!(dcg::sha256_hex(&pruned), dcg::sha256_hex(&g));
+        assert_eq!(dense_network_analysis(&options).method, "weight_magnitude");
     }
 
     const BODY: &str = r#"<mujoco>
