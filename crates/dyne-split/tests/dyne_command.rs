@@ -277,3 +277,31 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
     assert!(ran.trim_end().ends_with("equal to one device bit for bit: yes"), "{ran}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_room_as_a_tiling_gives_the_digest_of_the_planned_run() {
+    let dir = scratch("room");
+    let room = dir.join("room.toml");
+    std::fs::write(&room, "[problem]\nkind = \"lbm\"\ngrid = [12, 10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 5\n\n[coefficients]\ntau = 0.8\n").unwrap();
+    let printed = ok(&["run", s(&room), "--parts", "2x2x1", "--verify-single"]);
+    assert!(printed.contains("the tiling 2x2x1 = 4 regions") && printed.contains("node0 to node3"), "{printed}");
+    // it says plainly that nothing was matched
+    assert!(printed.contains("no coupling graph is built and the matcher is not run"), "{printed}");
+    assert!(printed.trim_end().ends_with("equal to one device bit for bit: yes"), "{printed}");
+    let report = commands::run_tiled_lbm(&room, [2, 2, 1], None, false).unwrap();
+    assert!(printed.contains(&format!("sha256 of the final populations {}", report.sha256)));
+    assert_eq!(report.device_yaml, DeviceMapInput::from_nodes(4).unwrap().yaml);
+    // another tiling, and the same problem planned cell by cell and run from its plan: the same final state
+    assert_eq!(commands::run_tiled_lbm(&room, [1, 2, 3], None, false).unwrap().sha256, report.sha256);
+    let out = dir.join("planned");
+    ok(&["partition", s(&room), "--devices", "4", "-o", s(&out)]);
+    let planned = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
+    assert_eq!((planned.values_sha256, planned.equal_to_single), (report.sha256.clone(), Some(true)));
+    // what is not an lbm room, or not a tiling
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    fails(&["run", s(&heat), "--parts", "2x2x1"], "E_BAD_INPUT");
+    fails(&["run", s(&room), "--parts", "2x2"], "E_BAD_INPUT");
+    fails(&["run", s(&room), "--parts", "2x0x1"], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

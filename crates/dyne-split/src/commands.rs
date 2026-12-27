@@ -6,6 +6,7 @@
 //! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/
 //! dyne resource device.yaml -o resource.yaml
 //! dyne run out/ [--steps N] [--verify-single] [--input-seed S]
+//! dyne run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single]
 //! dyne verify out/
 //! dyne onnx-coverage <model.onnx>
 //! dyne replay <record> [--compare <record>]
@@ -51,6 +52,11 @@
 //! Initial values are the problem file's `[initial] pattern`; for `lbm` the density is `1 + 0.01 × pattern`, at
 //! rest. A graph given directly and a joint tree have no arithmetic here: `run` stops with `E_MODE_UNSUPPORTED`.
 //!
+//! **A room too large to plan cell by cell** (the lattice Boltzmann method on millions of cells):
+//! `dyne run <problem.toml> --parts NxMxK` ([`run_tiled_lbm`]) splits the grid into that tiling, generates the
+//! device map the tiling stands for, runs with [`crate::lbm_digest`] and prints only the SHA-256 of the last state.
+//! No coupling graph is built and the matcher is not run there; the output says so.
+//!
 //! **Not implemented, and stopping with `E_MODE_UNSUPPORTED`:** `--mode realtime`, `--ai-mode structure-native`,
 //! `replay`.
 //!
@@ -79,7 +85,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>]";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -191,11 +197,9 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     }
     let with = |solver: &str| PlanOptions { solver: solver.to_string(), ..PlanOptions::default() };
     match input {
-        Input::Problem { file, .. } => {
-            // `run` advances heat, wave and vibration in the flux form (builtin_run), so the plan states that form
-            let flux_form = matches!(file.kind.as_str(), "heat" | "wave" | "vibration");
-            partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &PlanOptions { flux_form, ..with("classical") })
-        }
+        // the template's fields say the form their run exchanges in (flux for heat, wave and vibration), and the plan
+        // is counted in it; `run` checks the plan's form before it runs
+        Input::Problem { file, .. } => partition_instance(&file.template(), &file.instance, devices, &settings.matcher, &with("classical")),
         Input::Network { .. } => {
             let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
             partition_graph(&input.graph()?, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
@@ -405,7 +409,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings
                     return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
                 }
                 let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
-                let split = crate::builtin_run::run_builtin(&pf.kind, &pf.instance, &initial, Some(&table), steps)?;
+                // a plan counted in another form than this run exchanges in stops here with E_PLAN_INVALID
+                let split = crate::builtin_run::run_builtin_plan(&pf.kind, &pf.instance, &initial, &out.plan, &out.demand, steps)?;
                 values = split.states.last().cloned().unwrap_or(initial.clone());
                 measured = as_measured(&split.measured);
                 equal = if settings.verify_single {
@@ -508,6 +513,72 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, settings
     Ok(RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text })
 }
 
+/// What [`run_tiled_lbm`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TiledReport {
+    /// SHA-256 of the state after the last step: the 19 populations of every cell in grid order, each as its eight
+    /// bytes, low byte first.
+    pub sha256: String,
+    pub steps: u64,
+    /// The device map generated for the regions (`node0` … on `lan`).
+    pub device_yaml: String,
+    /// `(from region, to region, bytes per step)`.
+    pub traffic: Vec<(usize, usize, u64)>,
+    /// With `verify_single`: whether the run on one device has the same digest.
+    pub equal_to_single: Option<bool>,
+    pub text: String,
+}
+
+/// `dyne run <problem.toml> --parts NxMxK`: a lattice Boltzmann problem too large to plan cell by cell (a room of
+/// millions of cells), split into `parts[0] × parts[1] × parts[2]` boxes ([`crate::lbm_digest::Box3::tiling`]) and
+/// run with only a digest of the last state kept ([`crate::lbm_digest::run_lbm_digest`]).
+///
+/// `--parts` is the shorthand of the device map: the boxes stand for that many identical devices on one wired
+/// network, and that map is generated ([`DeviceMapInput::from_nodes`]); box `i` is device `i`. **No coupling graph
+/// is built and the matcher is not run at this size**: the regions are the tiling, and the output says so. The
+/// arithmetic and the digest are those of the built-in `lbm`; the initial density is `1 + 0.01 × pattern`, at rest,
+/// as in [`run`]. `E_BAD_INPUT` if the problem is not `lbm` on a three-dimensional grid.
+pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, verify_single: bool) -> Result<TiledReport, SplitError> {
+    let pf = crate::problem_file::parse(&read_text(problem)?).map_err(SplitError::from)?;
+    if pf.kind != "lbm" || pf.instance.grid.len() != 3 {
+        return Err(SplitError::bad_input(problem.display().to_string(), "`dyne run <problem> --parts` runs an lbm problem on a three-dimensional grid; plan other problems with `dyne partition`"));
+    }
+    if parts.contains(&0) {
+        return Err(SplitError::bad_input("--parts", "every number of parts must be at least 1"));
+    }
+    let grid = [pf.instance.grid[0] as usize, pf.instance.grid[1] as usize, pf.instance.grid[2] as usize];
+    let regions = parts[0] * parts[1] * parts[2];
+    let devices = DeviceMapInput::from_nodes(regions)?;
+    let boxes = crate::lbm_digest::Box3::tiling(grid, parts);
+    let steps = steps.unwrap_or(pf.steps);
+    let density = |cell: usize| 1.0 + 0.01 * pf.initial.value(&pf.instance.grid, [cell % grid[0], cell / grid[0] % grid[1], cell / (grid[0] * grid[1])]);
+    let split = crate::lbm_digest::run_lbm_digest(&pf.instance, &density, &boxes, steps, 0)?;
+    let equal = if verify_single { Some(crate::lbm_digest::run_lbm_digest_single(&pf.instance, &density, steps, 0)?.sha256 == split.sha256) } else { None };
+    let per_step: u64 = split.traffic.iter().map(|t| t.2).sum();
+    let mut text = format!(
+        "problem: lbm, grid {}x{}x{} = {} cells, {steps} steps, initial pattern \"{}\"\n",
+        grid[0],
+        grid[1],
+        grid[2],
+        grid[0] * grid[1] * grid[2],
+        pf.initial.name()
+    );
+    text += &format!(
+        "split: the tiling {}x{}x{} = {regions} regions, one per device of the generated device map (node0 to node{} on one wired network)\n",
+        parts[0],
+        parts[1],
+        parts[2],
+        regions - 1
+    );
+    text += "no coupling graph is built and the matcher is not run at this size: the regions are the tiling of --parts\n";
+    text += &format!("{} pairs of regions exchange, {per_step} bytes per step in all\n", split.traffic.len());
+    text += &format!("sha256 of the final populations {}\n", split.sha256);
+    if let Some(e) = equal {
+        text += &format!("equal to one device bit for bit: {}\n", yes(e));
+    }
+    Ok(TiledReport { sha256: split.sha256, steps, device_yaml: devices.yaml, traffic: split.traffic, equal_to_single: equal, text })
+}
+
 /// `dyne onnx-coverage <model.onnx>`: one line per operator the model uses, `<operator>\t<count>\t<supported|
 /// unsupported>`, sorted by name.
 ///
@@ -560,7 +631,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts"];
     let flags = ["--verify-single"];
     let (mut positional, mut options, mut set): (Vec<&str>, Vec<(&str, &str)>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
@@ -636,6 +707,20 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let (input, out) = (one("device.yaml")?, output()?);
             let r = crate::resource::write_resource_file(&input, &out)?;
             Ok(format!("{}: {} devices, {} networks; sha256 {}\n", out.display(), r.devices.len(), r.networks.len(), r.sha256()))
+        }
+        "run" if option("--parts").is_some() => {
+            // the large-room form: a problem file and a tiling, a digest only
+            allowed(&["--steps", "--verify-single", "--parts"])?;
+            let p = option("--parts").expect("checked");
+            let n: Vec<usize> = p.split('x').filter_map(|x| x.parse().ok()).collect();
+            if n.len() != 3 || p.split('x').count() != 3 {
+                return Err(SplitError::bad_input("--parts", format!("three numbers as NxMxK, not {p:?}")));
+            }
+            let report = run_tiled_lbm(&one("problem file")?, [n[0], n[1], n[2]], number("--steps")?, set.contains(&"--verify-single"))?;
+            if report.equal_to_single == Some(false) {
+                return Err(SplitError::mode_unsupported("exact", format!("the split run does not equal one device ({})", report.text.replace('\n', "; "))));
+            }
+            Ok(report.text)
         }
         "run" => {
             allowed(&["--steps", "--verify-single", "--input-seed"])?;
