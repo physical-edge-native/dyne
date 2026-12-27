@@ -244,6 +244,23 @@ pub fn run_advection_single(instance: &ProblemInstance, schedule: &FlowSchedule,
 /// table with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver although
 /// the flow has not changed.
 pub fn run_advection(instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], table: &ExchangeTable, steps: u64) -> Result<FlowRun, SplitError> {
+    run_advection_tables(instance, schedule, initial, table, None, steps)
+}
+
+/// [`run_advection`] with the exchange to switch to given as a table too (`reversed`, a partition plan's
+/// [`crate::plan::PartitionPlan::exchange_table_both_ways`]): after two parts switch, they exchange exactly what
+/// that table lists between them, both ways, in place of all their units next to each other. So the bytes after a
+/// switch are the plan's `exchange.if_reversed`. A value a part needs after the switch and the table does not
+/// list is `E_PLAN_INVALID` (a flow that starts along an axis where the plan had none: the plan has no edge
+/// there to turn round). `None`: as [`run_advection`].
+pub fn run_advection_tables(
+    instance: &ProblemInstance,
+    schedule: &FlowSchedule,
+    initial: &[f64],
+    table: &ExchangeTable,
+    reversed: Option<&ExchangeTable>,
+    steps: u64,
+) -> Result<FlowRun, SplitError> {
     let s = setup(instance, schedule, initial, steps)?;
     let n = initial.len();
     if table.part.len() != n || table.part.iter().any(|&p| p >= table.parts) {
@@ -273,6 +290,16 @@ pub fn run_advection(instance: &ProblemInstance, schedule: &FlowSchedule, initia
             }
         }
     }
+    // with a table for the switched exchange: what it lists per ordered pair of parts
+    if let Some(r) = reversed {
+        if r.part != table.part || r.flows.iter().any(|f| f.period_steps != 1) {
+            return Err(SplitError::plan_invalid("REQ-FLOW-3", "exchange.if_reversed", "the both-ways table is for another split or period than the planned table"));
+        }
+        border.clear();
+        for f in &r.flows {
+            border.entry((f.from, f.to)).or_default().extend(f.units.iter().copied());
+        }
+    }
     let mut both: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut switches = Vec::new();
     let mut measured: BTreeMap<(usize, usize), FlowMeasured> = BTreeMap::new();
@@ -299,8 +326,16 @@ pub fn run_advection(instance: &ProblemInstance, schedule: &FlowSchedule, initia
                     continue;
                 }
                 let pair = (from.min(to), from.max(to));
-                if both.contains(&pair) || planned.get(&(from, to)).is_some_and(|u| u.contains(&w)) {
+                let switched_delivers = border.get(&(from, to)).is_some_and(|u| u.contains(&w));
+                if (both.contains(&pair) && switched_delivers) || (!both.contains(&pair) && planned.get(&(from, to)).is_some_and(|u| u.contains(&w))) {
                     continue;
+                }
+                if both.contains(&pair) || (changed(a) && !switched_delivers) {
+                    return Err(SplitError::plan_invalid(
+                        "REQ-FLOW-3",
+                        format!("unit {p}"),
+                        format!("it reads unit {w} of part {from}, which the both-ways exchange of the two parts does not deliver"),
+                    ));
                 }
                 if !changed(a) {
                     return Err(SplitError::plan_invalid(

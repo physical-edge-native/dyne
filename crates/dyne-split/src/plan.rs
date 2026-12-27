@@ -131,6 +131,9 @@ pub struct PlanPart {
     pub compute: u64,
     /// `classical`, `neural` or `hybrid`.
     pub solver: String,
+    /// What the part is generated for (REQ-MAP-3): the device's class (`gpu`, `cpu`, `mcu`) and the number format
+    /// (`f64`, `f32`, `f16`, `q15.16`, ...); a floating-point model's data type wins over the device's format.
+    pub target: (String, String),
     /// The part's description for its device, relative to the plan (`parts/part-0000.json`), and its hash.
     /// `None` for a graph given directly: it has no update rule, so only the plan is written (REQ-IR-6).
     pub artifact: Option<String>,
@@ -328,6 +331,22 @@ pub struct Guarantees {
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
     /// ([`crate::heal::Recovery::Reconstruct`]). Written only when set.
     pub recovery: Option<String>,
+    /// For the task `train`: `bit_exact` or `deterministic` (REQ-TASK-3). Written only when present.
+    pub training: Option<String>,
+    /// With a part on a fixed-point device and a run stated: the error bound of rounding to nearest. Written only
+    /// when present.
+    pub fixed_point: Option<FixedPoint>,
+}
+
+/// The recorded bound of a run in fixed point (REQ-MAP-3): `steps * operations * 2^-(fraction bits + 1)`, for
+/// the format with the fewest fraction bits among the parts, and the magnitude the values were assumed to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedPoint {
+    pub format: String,
+    pub steps: u64,
+    pub operations: u64,
+    pub bound: Ratio,
+    pub magnitude: Ratio,
 }
 
 /// The measure of a rebuilt model against its original, on data set aside ([`crate::sn`]).
@@ -395,8 +414,22 @@ pub struct PartitionPlan {
     /// Units no alive, reachable device can take: the unit, the reason in a word and in a sentence. They are in
     /// no part. Written only when there are any.
     pub suspended: Vec<(u64, String, String)>,
+    /// The parts of the model that ONNX Runtime runs ([`crate::fallback`]). Written only when there are any; the
+    /// guarantee of equivalence is then a tolerance.
+    pub fallback_blocks: Vec<FallbackRecord>,
     pub decisions: Vec<Decision>,
     pub seed: Option<u64>,
+}
+
+/// One part of the model that has no implementation of Dyne's own: the unit that stands for it, its nodes (their
+/// positions in the model file and their names), their operators, and the device it was placed on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FallbackRecord {
+    pub unit: u64,
+    pub nodes: Vec<u64>,
+    pub node_names: Vec<String>,
+    pub operators: Vec<String>,
+    pub device: String,
 }
 
 /// Bytes per second of one network, or of all together (REQ-TRAF-1), exact.
@@ -477,6 +510,15 @@ pub struct PlanOptions {
     pub shape: Vec<(u64, u64, u64)>,
     /// How far a cut edge's strength or coefficient factor must be from the mean to be named: 2 means twice or half.
     pub notable_ratio: u64,
+    /// The data type of the model, if it has one of its own (a network's weights): a floating-point type wins
+    /// over a device's number format in `parts[].target`.
+    pub model_dtype: Option<crate::device_map::Numeric>,
+    /// For a plan with the task `train`: `bit_exact` or `deterministic` (REQ-TASK-3), recorded as
+    /// `guarantees.training`.
+    pub train_guarantee: Option<String>,
+    /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
+    /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
+    pub fixed_point_run: Option<(u64, u64, Ratio)>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2); 1/100000 by default.
     pub realtime_tolerance: Ratio,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
@@ -502,6 +544,9 @@ impl Default for PlanOptions {
             artifacts: true,
             shape: Vec::new(),
             notable_ratio: 2,
+            model_dtype: None,
+            train_guarantee: None,
+            fixed_point_run: None,
             realtime_tolerance: ratio(1, 100_000),
             task: "infer".to_string(),
             allow_unverified: false,
@@ -766,6 +811,10 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             memory_bytes: p.memory_bytes,
             compute: p.compute,
             solver: options.solver.clone(),
+            target: {
+                let d = &supply.devices[p.device];
+                (d.class.name().to_string(), crate::device_graph::target_numeric(d.numeric, options.model_dtype).name())
+            },
             artifact: options.artifacts.then(|| format!("parts/part-{:04}.json", p.id)),
             artifact_sha256: None,
             checkpoint_on: Vec::new(),
@@ -803,6 +852,26 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         conservation,
         stability: options.stability.clone(),
         recovery: None,
+        training: if options.task == "train" { Some(options.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string())) } else { None },
+        fixed_point: options.fixed_point_run.and_then(|(steps, operations, magnitude)| {
+            // the coarsest fixed-point format among the parts
+            let mut coarsest: Option<(u8, String)> = None;
+            for p in &m.parts {
+                let d = &supply.devices[p.device];
+                if let crate::device_map::Numeric::Fixed { frac_bits, .. } = crate::device_graph::target_numeric(d.numeric, options.model_dtype) {
+                    if coarsest.as_ref().is_none_or(|(f, _)| frac_bits < *f) {
+                        coarsest = Some((frac_bits, crate::device_graph::target_numeric(d.numeric, options.model_dtype).name()));
+                    }
+                }
+            }
+            coarsest.map(|(frac, format)| FixedPoint {
+                format,
+                steps,
+                operations,
+                bound: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
+                magnitude,
+            })
+        }),
     };
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options);
     let mut analysis = options.analysis.clone();
@@ -831,6 +900,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         fallbacks: Vec::new(),
         single_points: Vec::new(),
         suspended: Vec::new(),
+        fallback_blocks: Vec::new(),
         decisions,
         seed: None,
     };
@@ -1249,6 +1319,7 @@ impl PartitionPlan {
                     ("memory_bytes", J::Num(p.memory_bytes as u128)),
                     ("compute", J::Num(p.compute as u128)),
                     ("solver", J::s(p.solver.clone())),
+                    ("target", J::Obj(vec![("class", J::s(p.target.0.clone())), ("numeric", J::s(p.target.1.clone()))])),
                     ("artifact", J::opt(&p.artifact)),
                     ("artifact_sha256", J::opt(&p.artifact_sha256)),
                 ];
@@ -1375,6 +1446,21 @@ impl PartitionPlan {
         if let Some(r) = &self.guarantees.recovery {
             guarantees.push(("recovery", J::s(r.clone())));
         }
+        if let Some(t) = &self.guarantees.training {
+            guarantees.push(("training", J::s(t.clone())));
+        }
+        if let Some(f) = &self.guarantees.fixed_point {
+            guarantees.push((
+                "fixed_point",
+                J::Obj(vec![
+                    ("format", J::s(f.format.clone())),
+                    ("steps", J::Num(f.steps as u128)),
+                    ("operations", J::Num(f.operations as u128)),
+                    ("bound", J::s(f.bound.text())),
+                    ("magnitude", J::s(f.magnitude.text())),
+                ]),
+            ));
+        }
         let guarantees = J::Obj(guarantees);
         let mut fallbacks: Vec<J> = self.fallbacks.iter().map(|(d, p)| J::Obj(vec![("failed_device", J::s(d.clone())), ("plan", J::s(p.clone()))])).collect();
         // a device without a fallback plan: no plan, and why
@@ -1430,6 +1516,24 @@ impl PartitionPlan {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
             let list = self.suspended.iter().map(|(u, r, t)| J::Obj(vec![("unit", J::Num(*u as u128)), ("reason", J::s(r.clone())), ("text", J::s(t.clone()))])).collect();
             keys.insert(at, ("suspended", J::Arr(list)));
+        }
+        if !self.fallback_blocks.is_empty() {
+            let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
+            let strings = |v: &[String]| J::Arr(v.iter().map(|s| J::s(s.clone())).collect());
+            let list = self
+                .fallback_blocks
+                .iter()
+                .map(|b| {
+                    J::Obj(vec![
+                        ("unit", J::Num(b.unit as u128)),
+                        ("nodes", J::Arr(b.nodes.iter().map(|&n| J::Num(n as u128)).collect())),
+                        ("node_names", strings(&b.node_names)),
+                        ("operators", strings(&b.operators)),
+                        ("device", J::s(b.device.clone())),
+                    ])
+                })
+                .collect();
+            keys.insert(at, ("fallback_blocks", J::Arr(list)));
         }
         J::Obj(keys)
     }
@@ -1670,7 +1774,7 @@ pub fn partition_graph(
     // the observed state if the split is made again while running, else the map with its blanks filled
     let resource = devices.resource()?;
     let resource_yaml = resource.to_yaml();
-    let supply = Supply::from_device_graph(&resource.graph());
+    let supply = Supply::from_device_graph(&resource.graph_with(&settings.sharing));
     let mut demand = Demand::from_graph(graph);
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
@@ -1866,6 +1970,10 @@ impl PartitionPlan {
                 memory_bytes: num(p, "parts[]", "memory_bytes")?,
                 compute: num(p, "parts[]", "compute")?,
                 solver: text_of(p, "parts[]", "solver")?,
+                target: {
+                    let t = get(p, "parts[]", "target")?;
+                    (text_of(t, "parts[].target", "class")?, text_of(t, "parts[].target", "numeric")?)
+                },
                 artifact: opt_text(p, "parts[]", "artifact")?,
                 artifact_sha256: opt_text(p, "parts[]", "artifact_sha256")?,
                 checkpoint_on: match p.get("checkpoint_on") {
@@ -2019,6 +2127,20 @@ impl PartitionPlan {
                 evidence: pairs(st, "guarantees.stability", "evidence", "name", "value")?,
             },
             recovery: opt_key(gu, "guarantees", "recovery")?,
+            training: match gu.get("training") {
+                None => None,
+                Some(_) => Some(text_of(gu, "guarantees", "training")?),
+            },
+            fixed_point: match gu.get("fixed_point") {
+                None => None,
+                Some(f) => Some(FixedPoint {
+                    format: text_of(f, "guarantees.fixed_point", "format")?,
+                    steps: num(f, "guarantees.fixed_point", "steps")?,
+                    operations: num(f, "guarantees.fixed_point", "operations")?,
+                    bound: rational(f, "guarantees.fixed_point", "bound")?,
+                    magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
+                }),
+            },
         };
         let (mut fallbacks, mut single_points) = (Vec::new(), Vec::new());
         for f in list(&root, "", "fallbacks")? {
@@ -2032,6 +2154,22 @@ impl PartitionPlan {
         if root.get("suspended").is_some() {
             for x in list(&root, "", "suspended")? {
                 suspended.push((num(x, "suspended[]", "unit")?, text_of(x, "suspended[]", "reason")?, text_of(x, "suspended[]", "text")?));
+            }
+        }
+        let mut fallback_blocks = Vec::new();
+        if root.get("fallback_blocks").is_some() {
+            for x in list(&root, "", "fallback_blocks")? {
+                let mut nodes = Vec::new();
+                for n in list(x, "fallback_blocks[]", "nodes")? {
+                    nodes.push(n.as_u64().ok_or_else(|| bad("fallback_blocks[].nodes", "whole numbers"))?);
+                }
+                fallback_blocks.push(FallbackRecord {
+                    unit: num(x, "fallback_blocks[]", "unit")?,
+                    nodes,
+                    node_names: strings(x, "fallback_blocks[]", "node_names")?,
+                    operators: strings(x, "fallback_blocks[]", "operators")?,
+                    device: text_of(x, "fallback_blocks[]", "device")?,
+                });
             }
         }
         let mut decisions = Vec::new();
@@ -2083,6 +2221,7 @@ impl PartitionPlan {
             fallbacks,
             single_points,
             suspended,
+            fallback_blocks,
             decisions,
             seed: if seed.is_null() { None } else { Some(seed.as_u64().ok_or_else(|| bad("seed", "a whole number or null"))?) },
         })

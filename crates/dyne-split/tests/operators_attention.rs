@@ -242,99 +242,6 @@ fn constants_computed_from_constants_are_stored() {
     assert_eq!(OpGraph::from_onnx(&mixed, &[]).unwrap_err().code, ErrorCode::ModeUnsupported);
 }
 
-/// A transformer encoder layer over `tokens` tokens of 8 numbers with 2 heads, then the mean over the tokens and
-/// a dense layer with a `Softmax`: `x` is `[1, tokens, 8]`, `y` is `[1, 3]`. The first normalisation is the
-/// operator, the second is written out with `ReduceMean`, `Sub`, `Pow`, `Sqrt` and `Div`; the first activation is
-/// `Gelu`, written out with `Erf` if `erf_form`.
-fn encoder(tokens: usize, wide: bool, erf_form: bool) -> Vec<u8> {
-    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.5).collect::<Vec<_>>(), wide);
-    let ones = |name: &str, n: usize, seed: u64| tensor(name, &[n], &numbers_in(seed, n, 0.8, 1.2), wide);
-    let constant = |name: &str, v: f64| node("Constant", &[], name, &[tensor_attr("value", &tensor("", &[], &[v], wide))]);
-    let split_shape = [1, tokens as i64, 2, 4];
-    let mut nodes = vec![
-        node("Add", &["x", "pos"], "h0", &[]),
-        // attention: queries, keys and values of 2 heads of 4 numbers
-        node("MatMul", &["h0", "wq"], "q0", &[]),
-        node("Add", &["q0", "bq"], "q1", &[]),
-        node("MatMul", &["h0", "wk"], "k0", &[]),
-        node("Add", &["k0", "bk"], "k1", &[]),
-        node("MatMul", &["h0", "wv"], "v0", &[]),
-        node("Add", &["v0", "bv"], "v1", &[]),
-        node("Reshape", &["q1", "heads"], "q2", &[]),
-        node("Reshape", &["k1", "heads"], "k2", &[]),
-        node("Reshape", &["v1", "heads"], "v2", &[]),
-        node("Transpose", &["q2"], "q", &[ints_attr("perm", &[0, 2, 1, 3])]),
-        node("Transpose", &["k2"], "kt", &[ints_attr("perm", &[0, 2, 3, 1])]),
-        node("Transpose", &["v2"], "v", &[ints_attr("perm", &[0, 2, 1, 3])]),
-        node("MatMul", &["q", "kt"], "s0", &[]),
-        constant("scale", 2.0),
-        node("Div", &["s0", "scale"], "s1", &[]),
-        node("Softmax", &["s1"], "att", &[int_attr("axis", -1)]),
-        node("MatMul", &["att", "v"], "c0", &[]),
-        node("Transpose", &["c0"], "c1", &[ints_attr("perm", &[0, 2, 1, 3])]),
-        node("Reshape", &["c1", "joined"], "c2", &[]),
-        node("MatMul", &["c2", "wo"], "o0", &[]),
-        node("Add", &["o0", "bo"], "o1", &[]),
-        node("Add", &["h0", "o1"], "r1", &[]),
-        node("LayerNormalization", &["r1", "g1", "e1"], "n1", &[]),
-        // feed-forward
-        node("MatMul", &["n1", "w1"], "f0", &[]),
-        node("Add", &["f0", "b1"], "f1", &[]),
-    ];
-    if erf_form {
-        nodes.extend([constant("root2", std::f64::consts::SQRT_2), constant("half", 0.5), constant("one", 1.0)]);
-        nodes.extend([node("Div", &["f1", "root2"], "g0", &[]), node("Erf", &["g0"], "g1e", &[]), node("Add", &["g1e", "one"], "g2", &[]), node("Mul", &["f1", "g2"], "g3", &[]), node("Mul", &["g3", "half"], "f2", &[])]);
-    } else {
-        nodes.push(node("Gelu", &["f1"], "f2", &[]));
-    }
-    nodes.extend([
-        node("MatMul", &["f2", "w2"], "f3", &[]),
-        node("Add", &["f3", "b2"], "f4", &[]),
-        node("Add", &["n1", "f4"], "r2", &[]),
-        // the second normalisation, written out
-        node("ReduceMean", &["r2"], "m", &[ints_attr("axes", &[-1])]),
-        node("Sub", &["r2", "m"], "d", &[]),
-        constant("two", 2.0),
-        node("Pow", &["d", "two"], "d2", &[]),
-        node("ReduceMean", &["d2"], "var", &[ints_attr("axes", &[-1])]),
-        constant("eps", 1e-5),
-        node("Add", &["var", "eps"], "ve", &[]),
-        node("Sqrt", &["ve"], "sd", &[]),
-        node("Div", &["d", "sd"], "nd", &[]),
-        node("Mul", &["nd", "g2n"], "ng", &[]),
-        node("Add", &["ng", "e2"], "n2", &[]),
-        // the mean over the tokens, a dense layer, Softmax
-        node("ReduceMean", &["n2"], "pooled", &[ints_attr("axes", &[1]), int_attr("keepdims", 0)]),
-        node("Gemm", &["pooled", "wc", "bc"], "logits", &[int_attr("transB", 1)]),
-        node("Softmax", &["logits"], "y", &[]),
-    ]);
-    let constants = vec![
-        w("pos", &[tokens, 8], 1),
-        w("wq", &[8, 8], 2),
-        w("bq", &[8], 3),
-        w("wk", &[8, 8], 4),
-        w("bk", &[8], 5),
-        w("wv", &[8, 8], 6),
-        w("bv", &[8], 7),
-        w("wo", &[8, 8], 8),
-        w("bo", &[8], 9),
-        ones("g1", 8, 10),
-        w("e1", &[8], 11),
-        w("w1", &[8, 16], 12),
-        w("b1", &[16], 13),
-        w("w2", &[16, 8], 14),
-        w("b2", &[8], 15),
-        ones("g2n", 8, 16),
-        w("e2", &[8], 17),
-        w("wc", &[3, 8], 18),
-        w("bc", &[3], 19),
-        int_tensor("heads", &[4], &split_shape),
-        int_tensor("joined", &[3], &[1, tokens as i64, 8]),
-    ];
-    let dims = [Some(1), Some(tokens), Some(8)];
-    model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &dims }], &["y"], wide, 17_u64.max(if erf_form { 17 } else { 20 }))
-}
-
 #[test]
 fn a_transformer_encoder_split_has_the_bits_of_one_device() {
     for (wide, erf_form) in [(true, false), (true, true), (false, false)] {
@@ -424,4 +331,138 @@ fn an_embedding_is_read_by_indices_given_at_run_time() {
     let nodes = [node("Mul", &["x", "x"], "sq", &[]), node("Gather", &["sq", "tokens"], "y", &[])];
     let bytes = model_with(&nodes, &[], &[Input { name: "x", int: false, dims: &[Some(5), Some(4)] }, Input { name: "tokens", int: true, dims: &[Some(3)] }], &["y"], true, 17);
     assert_eq!(OpGraph::from_onnx(&bytes, &[]).unwrap_err().code, ErrorCode::DynamicShape);
+}
+
+#[test]
+fn the_extra_outputs_of_a_layer_normalisation() {
+    // the mean of every row and 1 / sqrt(variance + epsilon), with the normalised axis kept as 1
+    let (scale, bias) = (numbers_in(1, 4, 0.5, 1.5), numbers(2, 4));
+    let nodes = [node_with_outputs("LayerNormalization", &["x", "s", "b"], &["y", "mean", "inverse"], &[float_attr("epsilon", 1e-3)])];
+    let dims = [Some(3), Some(4)];
+    let bytes = model_with(&nodes, &[tensor("s", &[4], &scale, true), tensor("b", &[4], &bias, true)], &[Input { name: "x", int: false, dims: &dims }], &["y", "mean", "inverse"], true, 17);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let x = input(&[3, 4], 3, true);
+    let out = infer(&g, &[x.clone()]).unwrap();
+    assert_eq!((out[1].dims.clone(), out[2].dims.clone()), (vec![3, 1], vec![3, 1]));
+    let eps = f64::from(1e-3f32);
+    for row in 0..3 {
+        let r = &x.data[row * 4..row * 4 + 4];
+        let mean = (((0.0 + r[0]) + r[1]) + r[2] + r[3]) / 4.0;
+        let d: Vec<f64> = r.iter().map(|v| v - mean).collect();
+        let var = (((0.0 + d[0] * d[0]) + d[1] * d[1]) + d[2] * d[2] + d[3] * d[3]) / 4.0;
+        assert_eq!(out[1].data[row].to_bits(), mean.to_bits());
+        assert_eq!(out[2].data[row].to_bits(), (1.0 / (var + eps).sqrt()).to_bits());
+        assert_eq!(out[0].data[row * 4].to_bits(), (d[0] / (var + eps).sqrt() * scale[0] + bias[0]).to_bits());
+    }
+    // the evaluator gives the three outputs too, with the same bits
+    let by_node = dyne_split::onnx_run::Model::from_bytes(&bytes).unwrap().run(&[x.clone()]).unwrap();
+    assert!(same_bits(&by_node, &out));
+    // split and trained with all three as outputs
+    let targets = [input(&[3, 4], 4, true), input(&[3, 1], 5, true), input(&[3, 1], 6, true)];
+    check_split(&g, &[x.clone()], &targets);
+    check_gradients(&g, &[x], &targets, 1e-6, 1e-6);
+}
+
+#[test]
+fn a_cast_in_the_evaluator_changes_the_type() {
+    use dyne_split::onnx_run::Model;
+    // 64-bit numbers to 32 bits (rounded), to whole numbers (towards zero), and whole numbers to 32 bits
+    let run = |to: i64, int: bool, values: &[f64]| {
+        let dims = [Some(values.len())];
+        let bytes = model_with(&[node("Cast", &["x"], "y", &[int_attr("to", to)])], &[], &[Input { name: "x", int, dims: &dims }], &["y"], true, 17);
+        let x = Tensor::new(if int { Dtype::I64 } else { Dtype::F64 }, vec![values.len()], values.to_vec()).unwrap();
+        Model::from_bytes(&bytes).unwrap().run(&[x]).unwrap().remove(0)
+    };
+    let narrow = run(1, false, &[0.1, -2.5]);
+    assert_eq!((narrow.dtype, narrow.data.clone()), (Dtype::F32, vec![f64::from(0.1f32), -2.5]));
+    let whole = run(7, false, &[2.9, -2.9]);
+    assert_eq!((whole.dtype, whole.data.clone()), (Dtype::I64, vec![2.0, -2.0]));
+    assert_eq!(run(1, true, &[3.0, -4.0]).dtype, Dtype::F32);
+    // a type that is not read is refused with its name
+    let dims = [Some(1)];
+    let bytes = model_with(&[node("Cast", &["x"], "y", &[int_attr("to", 10)])], &[], &[Input { name: "x", int: false, dims: &dims }], &["y"], true, 17);
+    let e = Model::from_bytes(&bytes).unwrap().run(&[Tensor::new(Dtype::F64, vec![1], vec![1.0]).unwrap()]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedDtype);
+    assert!(e.to_json().contains("FLOAT16"));
+}
+
+/// Attention over 4 tokens with a mask given at run time: the tokens and the mask are whole numbers; a token
+/// whose mask is 0 is not attended to. Uses `Shape`, `Equal`, `Expand`, `Where` and a `Cast` of the mask.
+fn masked_attention(wide: bool) -> Vec<u8> {
+    let nodes = [
+        node("Gather", &["table", "tokens"], "emb", &[]),
+        node("Transpose", &["emb"], "emb_t", &[ints_attr("perm", &[0, 2, 1])]),
+        node("MatMul", &["emb", "emb_t"], "scores", &[]),
+        node("Unsqueeze", &["mask", "axis1"], "mask_row", &[]),
+        node("Equal", &["mask_row", "zero"], "off", &[]),
+        node("Shape", &["scores"], "shape", &[]),
+        node("Expand", &["off", "shape"], "off_all", &[]),
+        node("Where", &["off_all", "lowest", "scores"], "masked", &[]),
+        node("Softmax", &["masked"], "att", &[int_attr("axis", -1)]),
+        node("MatMul", &["att", "emb"], "mixed", &[]),
+        node("Cast", &["mask"], "mask_f", &[int_attr("to", if wide { 11 } else { 1 })]),
+        node("Unsqueeze", &["mask_f", "axis2"], "mask_col", &[]),
+        node("Mul", &["mixed", "mask_col"], "y", &[]),
+    ];
+    let lowest = if wide { f64::MIN } else { f64::from(f32::MIN) };
+    let constants = [
+        tensor("table", &[6, 8], &numbers(1, 48), wide),
+        int_tensor("axis1", &[1], &[1]),
+        int_tensor("axis2", &[1], &[2]),
+        int_tensor("zero", &[], &[0]),
+    ];
+    let constant = node("Constant", &[], "lowest", &[tensor_attr("value", &tensor("", &[], &[lowest], wide))]);
+    let mut all = vec![constant];
+    all.extend(nodes);
+    let inputs = [Input { name: "tokens", int: true, dims: &[Some(1), Some(4)] }, Input { name: "mask", int: true, dims: &[Some(1), Some(4)] }];
+    model_with(&all, &constants, &inputs, &["y"], wide, 17)
+}
+
+#[test]
+fn attention_with_a_mask_given_at_run_time() {
+    let ints = |v: &[f64]| Tensor::new(Dtype::I64, vec![1, 4], v.to_vec()).unwrap();
+    for wide in [true, false] {
+        let g = OpGraph::from_onnx(&masked_attention(wide), &[]).unwrap();
+        // Shape and Expand make no node; Equal, Where and the Cast of the mask are element by element
+        let ops: Vec<&str> = g.nodes.iter().map(|n| n.onnx_op.as_str()).collect();
+        assert_eq!(ops, ["Gather", "MatMul", "Equal", "Where", "Softmax", "MatMul", "Cast", "Mul"]);
+        assert_eq!(g.points(), 4 + 4 + 16 + 16 + 32);
+        let (tokens, mask) = (ints(&[3.0, 0.0, 5.0, 3.0]), ints(&[1.0, 1.0, 0.0, 1.0]));
+        let t = input(&[1, 4, 8], 2, wide);
+        let y = check_split(&g, &[tokens.clone(), mask.clone()], &[t.clone()]);
+        // the row of the masked token is zero; the others are not
+        assert!(y[0].data[16..24].iter().all(|&v| v == 0.0) && y[0].data[..16].iter().all(|&v| v != 0.0));
+        // with the mask, token 2 (row 5 of the table) is attended to by nobody and its own output is zero:
+        // its row of the table has a gradient of exactly zero; without the mask it has one
+        let step = sgd_step(&g, &[tokens.clone(), mask.clone()], &[t.clone()], 0.1).unwrap();
+        assert!(step.gradients[0].data[40..48].iter().all(|&v| v == 0.0));
+        assert!(step.gradients[0].data[24..32].iter().any(|&v| v != 0.0));
+        let open = sgd_step(&g, &[tokens.clone(), ints(&[1.0; 4])], &[t.clone()], 0.1).unwrap();
+        assert!(open.gradients[0].data[40..48].iter().any(|&v| v != 0.0));
+        if wide {
+            check_gradients(&g, &[tokens.clone(), mask.clone()], &[t.clone()], 1e-6, 1e-6);
+        }
+        // the evaluator runs the same file node by node, to the same bits
+        let by_node = dyne_split::onnx_run::Model::from_bytes(&masked_attention(wide)).unwrap().run(&[tokens, mask]).unwrap();
+        assert!(same_bits(&by_node, &y));
+    }
+}
+
+#[test]
+fn a_stored_condition_only_chooses_elements() {
+    // Where with a condition computed from stored numbers: no node; Shape with a range; Expand of a row
+    let nodes = [
+        node("Shape", &["x"], "s", &[int_attr("start", 1)]),
+        node("Expand", &["row", "s"], "rows", &[]),
+        node("Equal", &["rows", "two"], "is_two", &[]),
+        node("Where", &["is_two", "x", "minus"], "y", &[]),
+    ];
+    let constants = [int_tensor("row", &[3], &[1, 2, 2]), int_tensor("two", &[], &[2]), tensor("minus", &[1], &[-1.0], true)];
+    let g = OpGraph::from_onnx(&model(&nodes, &constants, &[2, 3], true), &[]).unwrap();
+    assert!(g.nodes.is_empty());
+    let x = Tensor::new(Dtype::F64, vec![2, 3], (1..=6).map(f64::from).collect()).unwrap();
+    assert_eq!(infer(&g, &[x]).unwrap()[0].data, [-1.0, 2.0, 3.0, -1.0, 5.0, 6.0]);
+    // a condition of floating-point numbers is refused
+    let bad = model(&[node("Where", &["x", "x", "x"], "y", &[])], &[], &[2, 3], true);
+    assert_eq!(OpGraph::from_onnx(&bad, &[]).unwrap_err().code, ErrorCode::BadInput);
 }

@@ -309,7 +309,76 @@ fn an_open_dimension_is_fixed_by_the_caller() {
     let bytes = model_with(&[node("Conv", &["x", "w"], "y", &[])], &[w], &[Input { name: "x", int: false, dims: &[None, Some(3), Some(5), Some(5)] }], &["y"], false, 20);
     assert_eq!(OpGraph::from_onnx(&bytes, &[]).unwrap_err().code, ErrorCode::DynamicShape);
     let g = OpGraph::from_onnx(&bytes, &[("x", &[4, 3, 5, 5])]).unwrap();
+    // the empty name stands for the first input
+    assert_eq!(OpGraph::from_onnx(&bytes, &[("", &[4, 3, 5, 5])]).unwrap(), g);
     assert_eq!(g.values[g.outputs[0]].dims, [4, 2, 3, 3]);
     // a shape that contradicts a declared dimension is refused
     assert_eq!(OpGraph::from_onnx(&bytes, &[("x", &[4, 2, 5, 5])]).unwrap_err().code, ErrorCode::BadInput);
+}
+
+#[test]
+fn weights_kept_in_a_separate_file_are_read() {
+    // the same convolution twice: the weights inside the file, and in a file next to it, at an offset
+    let weights = numbers(1, 2 * 3 * 3 * 3);
+    let inside = model(&[node("Conv", &["x", "w"], "y", &[])], &[tensor("w", &[2, 3, 3, 3], &weights, false)], &[1, 3, 5, 5], false);
+    let dir = std::env::temp_dir().join(format!("dyne-operators-external-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut data = vec![0xAAu8; 16];
+    data.extend(weights.iter().flat_map(|v| (*v as f32).to_le_bytes()));
+    data.extend([0x55u8; 8]);
+    std::fs::write(dir.join("weights.bin"), &data).unwrap();
+    let outside = model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[2, 3, 3, 3], "weights.bin", 16, 54 * 4)], &[1, 3, 5, 5], false);
+    std::fs::write(dir.join("model.onnx"), &outside).unwrap();
+    let x = input(&[1, 3, 5, 5], 2, false);
+    let want = infer(&OpGraph::from_onnx(&inside, &[]).unwrap(), &[x.clone()]).unwrap();
+    assert_eq!(OpGraph::external_files(&outside).unwrap(), ["weights.bin"]);
+    assert!(OpGraph::external_files(&inside).unwrap().is_empty());
+    let g = OpGraph::from_onnx_file(dir.join("model.onnx"), &[]).unwrap();
+    assert!(same_bits(&infer(&g, &[x.clone()]).unwrap(), &want));
+    assert!(same_bits(&dyne_split::onnx_run::Model::from_file(dir.join("model.onnx")).unwrap().run(&[x]).unwrap(), &want));
+    // without the directory the weights cannot be found; a file outside the directory, or too short, is refused
+    assert_eq!(OpGraph::from_onnx(&outside, &[]).unwrap_err().code, ErrorCode::BadInput);
+    for (location, offset) in [("../weights.bin", 16), ("weights.bin", 32)] {
+        let bad = model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[2, 3, 3, 3], location, offset, 54 * 4)], &[1, 3, 5, 5], false);
+        std::fs::write(dir.join("bad.onnx"), &bad).unwrap();
+        assert_eq!(OpGraph::from_onnx_file(dir.join("bad.onnx"), &[]).unwrap_err().code, ErrorCode::BadInput, "{location} at {offset}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_average_over_a_last_window_that_reaches_beyond_the_padding() {
+    // 4 elements 1, 2, 3, 4 with one cell of padding on each side, kernel 3, stride 2, the output size rounded up:
+    // windows start at padded positions 0, 2, 4; the last one holds the 4, one cell of padding, and one position
+    // beyond the padding, which is no cell
+    let x = Tensor::new(Dtype::F64, vec![1, 1, 4], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let pool = |attrs: &[Vec<u8>]| infer(&OpGraph::from_onnx(&model(&[node("AveragePool", &["x"], "y", attrs)], &[], &[1, 1, 4], true), &[]).unwrap(), &[x.clone()]).unwrap().remove(0);
+    let base = [ints_attr("kernel_shape", &[3]), ints_attr("strides", &[2]), ints_attr("pads", &[1, 1]), int_attr("ceil_mode", 1)];
+    // dividing by the elements inside the input
+    assert_eq!(pool(&base).data, [(1.0 + 2.0) / 2.0, (2.0 + 3.0 + 4.0) / 3.0, 4.0 / 1.0]);
+    // counting the padding: always by the kernel's size (3), also for the last window, as ONNX's own cases
+    // for single nodes expect
+    let mut counted = base.to_vec();
+    counted.push(int_attr("count_include_pad", 1));
+    assert_eq!(pool(&counted).data, [(1.0 + 2.0) / 3.0, (2.0 + 3.0 + 4.0) / 3.0, 4.0 / 3.0]);
+    // a window that would start beyond the input and its left padding is no window: 3 elements, kernel 1,
+    // stride 2, padding (0, 2), rounded up, would give 3 windows by the formula and has 2
+    let x3 = Tensor::new(Dtype::F64, vec![1, 1, 3], vec![1.0, 2.0, 3.0]).unwrap();
+    let g = OpGraph::from_onnx(&model(&[node("AveragePool", &["x"], "y", &[ints_attr("kernel_shape", &[1]), ints_attr("strides", &[2]), ints_attr("pads", &[0, 2]), int_attr("ceil_mode", 1)])], &[], &[1, 1, 3], true), &[]).unwrap();
+    assert_eq!(infer(&g, &[x3]).unwrap()[0].data, [1.0, 3.0]);
+}
+
+#[test]
+fn a_sum_over_a_tensor_without_elements() {
+    // [2, 0, 4] summed over the empty axis: [2, 1, 4] zeros; the mean over nothing is refused; neither panics
+    let dims = [Some(2), Some(0), Some(4)];
+    let build = |op: &str| OpGraph::from_onnx(&model_with(&[node(op, &["x"], "y", &[ints_attr("axes", &[1])])], &[], &[Input { name: "x", int: false, dims: &dims }], &["y"], true, 12), &[]);
+    let g = build("ReduceSum").unwrap();
+    let x = Tensor::new(Dtype::F64, vec![2, 0, 4], vec![]).unwrap();
+    let y = infer(&g, &[x.clone()]).unwrap();
+    assert_eq!((y[0].dims.clone(), y[0].data.clone()), (vec![2, 1, 4], vec![0.0; 8]));
+    assert_eq!(build("ReduceMean").unwrap_err().code, ErrorCode::BadInput);
+    // the evaluator too
+    let bytes = model_with(&[node("ReduceSum", &["x"], "y", &[ints_attr("axes", &[1])])], &[], &[Input { name: "x", int: false, dims: &dims }], &["y"], true, 12);
+    assert_eq!(dyne_split::onnx_run::Model::from_bytes(&bytes).unwrap().run(&[x]).unwrap()[0].data, vec![0.0; 8]);
 }

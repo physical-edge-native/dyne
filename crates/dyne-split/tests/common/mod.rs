@@ -56,6 +56,24 @@ pub fn int_tensor(name: &str, dims: &[usize], values: &[i64]) -> Vec<u8> {
     t
 }
 
+/// A tensor of 32-bit floating point whose values are in a separate file: `length` bytes at `offset` of
+/// `location`, a path relative to the model's directory.
+pub fn external_tensor(name: &str, dims: &[usize], location: &str, offset: u64, length: u64) -> Vec<u8> {
+    let mut t = Vec::new();
+    for &d in dims {
+        t.extend(int_field(1, d as u64));
+    }
+    t.extend(int_field(2, 1));
+    t.extend(bytes_field(8, name.as_bytes()));
+    for (key, value) in [("location", location.to_string()), ("offset", offset.to_string()), ("length", length.to_string())] {
+        let mut entry = bytes_field(1, key.as_bytes());
+        entry.extend(bytes_field(2, value.as_bytes()));
+        t.extend(bytes_field(13, &entry));
+    }
+    t.extend(int_field(14, 1));
+    t
+}
+
 pub fn int_attr(name: &str, v: i64) -> Vec<u8> {
     let mut a = bytes_field(1, name.as_bytes());
     a.extend(int_field(3, v as u64));
@@ -98,6 +116,23 @@ pub fn node(op: &str, inputs: &[&str], output: &str, attrs: &[Vec<u8>]) -> Vec<u
     }
     n.extend(bytes_field(2, output.as_bytes()));
     n.extend(bytes_field(3, format!("{op}_{output}").as_bytes()));
+    n.extend(bytes_field(4, op.as_bytes()));
+    for a in attrs {
+        n.extend(bytes_field(5, a));
+    }
+    n
+}
+
+/// A node with several outputs, named `<op>_<first output>`.
+pub fn node_with_outputs(op: &str, inputs: &[&str], outputs: &[&str], attrs: &[Vec<u8>]) -> Vec<u8> {
+    let mut n = Vec::new();
+    for i in inputs {
+        n.extend(bytes_field(1, i.as_bytes()));
+    }
+    for o in outputs {
+        n.extend(bytes_field(2, o.as_bytes()));
+    }
+    n.extend(bytes_field(3, format!("{op}_{}", outputs[0]).as_bytes()));
     n.extend(bytes_field(4, op.as_bytes()));
     for a in attrs {
         n.extend(bytes_field(5, a));
@@ -236,4 +271,128 @@ pub fn check_gradients(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], h: f6
     }
     assert!(checked > 0, "the model has no parameter");
     assert!(step.gradients.iter().any(|t| t.data.iter().any(|&v| v != 0.0)), "every gradient is zero");
+}
+
+/// A transformer encoder layer over `tokens` tokens of 8 numbers with 2 heads, then the mean over the tokens and
+/// a dense layer with a `Softmax`: `x` is `[1, tokens, 8]`, `y` is `[1, 3]`. The first normalisation is the
+/// operator, the second is written out with `ReduceMean`, `Sub`, `Pow`, `Sqrt` and `Div`; the first activation is
+/// `Gelu`, written out with `Erf` if `erf_form`.
+pub fn encoder(tokens: usize, wide: bool, erf_form: bool) -> Vec<u8> {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.5).collect::<Vec<_>>(), wide);
+    let ones = |name: &str, n: usize, seed: u64| tensor(name, &[n], &numbers_in(seed, n, 0.8, 1.2), wide);
+    let constant = |name: &str, v: f64| node("Constant", &[], name, &[tensor_attr("value", &tensor("", &[], &[v], wide))]);
+    let split_shape = [1, tokens as i64, 2, 4];
+    let mut nodes = vec![
+        node("Add", &["x", "pos"], "h0", &[]),
+        // attention: queries, keys and values of 2 heads of 4 numbers
+        node("MatMul", &["h0", "wq"], "q0", &[]),
+        node("Add", &["q0", "bq"], "q1", &[]),
+        node("MatMul", &["h0", "wk"], "k0", &[]),
+        node("Add", &["k0", "bk"], "k1", &[]),
+        node("MatMul", &["h0", "wv"], "v0", &[]),
+        node("Add", &["v0", "bv"], "v1", &[]),
+        node("Reshape", &["q1", "heads"], "q2", &[]),
+        node("Reshape", &["k1", "heads"], "k2", &[]),
+        node("Reshape", &["v1", "heads"], "v2", &[]),
+        node("Transpose", &["q2"], "q", &[ints_attr("perm", &[0, 2, 1, 3])]),
+        node("Transpose", &["k2"], "kt", &[ints_attr("perm", &[0, 2, 3, 1])]),
+        node("Transpose", &["v2"], "v", &[ints_attr("perm", &[0, 2, 1, 3])]),
+        node("MatMul", &["q", "kt"], "s0", &[]),
+        constant("scale", 2.0),
+        node("Div", &["s0", "scale"], "s1", &[]),
+        node("Softmax", &["s1"], "att", &[int_attr("axis", -1)]),
+        node("MatMul", &["att", "v"], "c0", &[]),
+        node("Transpose", &["c0"], "c1", &[ints_attr("perm", &[0, 2, 1, 3])]),
+        node("Reshape", &["c1", "joined"], "c2", &[]),
+        node("MatMul", &["c2", "wo"], "o0", &[]),
+        node("Add", &["o0", "bo"], "o1", &[]),
+        node("Add", &["h0", "o1"], "r1", &[]),
+        node("LayerNormalization", &["r1", "g1", "e1"], "n1", &[]),
+        // feed-forward
+        node("MatMul", &["n1", "w1"], "f0", &[]),
+        node("Add", &["f0", "b1"], "f1", &[]),
+    ];
+    if erf_form {
+        nodes.extend([constant("root2", std::f64::consts::SQRT_2), constant("half", 0.5), constant("one", 1.0)]);
+        nodes.extend([node("Div", &["f1", "root2"], "g0", &[]), node("Erf", &["g0"], "g1e", &[]), node("Add", &["g1e", "one"], "g2", &[]), node("Mul", &["f1", "g2"], "g3", &[]), node("Mul", &["g3", "half"], "f2", &[])]);
+    } else {
+        nodes.push(node("Gelu", &["f1"], "f2", &[]));
+    }
+    nodes.extend([
+        node("MatMul", &["f2", "w2"], "f3", &[]),
+        node("Add", &["f3", "b2"], "f4", &[]),
+        node("Add", &["n1", "f4"], "r2", &[]),
+        // the second normalisation, written out
+        node("ReduceMean", &["r2"], "m", &[ints_attr("axes", &[-1])]),
+        node("Sub", &["r2", "m"], "d", &[]),
+        constant("two", 2.0),
+        node("Pow", &["d", "two"], "d2", &[]),
+        node("ReduceMean", &["d2"], "var", &[ints_attr("axes", &[-1])]),
+        constant("eps", 1e-5),
+        node("Add", &["var", "eps"], "ve", &[]),
+        node("Sqrt", &["ve"], "sd", &[]),
+        node("Div", &["d", "sd"], "nd", &[]),
+        node("Mul", &["nd", "g2n"], "ng", &[]),
+        node("Add", &["ng", "e2"], "n2", &[]),
+        // the mean over the tokens, a dense layer, Softmax
+        node("ReduceMean", &["n2"], "pooled", &[ints_attr("axes", &[1]), int_attr("keepdims", 0)]),
+        node("Gemm", &["pooled", "wc", "bc"], "logits", &[int_attr("transB", 1)]),
+        node("Softmax", &["logits"], "y", &[]),
+    ]);
+    let constants = vec![
+        w("pos", &[tokens, 8], 1),
+        w("wq", &[8, 8], 2),
+        w("bq", &[8], 3),
+        w("wk", &[8, 8], 4),
+        w("bk", &[8], 5),
+        w("wv", &[8, 8], 6),
+        w("bv", &[8], 7),
+        w("wo", &[8, 8], 8),
+        w("bo", &[8], 9),
+        ones("g1", 8, 10),
+        w("e1", &[8], 11),
+        w("w1", &[8, 16], 12),
+        w("b1", &[16], 13),
+        w("w2", &[16, 8], 14),
+        w("b2", &[8], 15),
+        ones("g2n", 8, 16),
+        w("e2", &[8], 17),
+        w("wc", &[3, 8], 18),
+        w("bc", &[3], 19),
+        int_tensor("heads", &[4], &split_shape),
+        int_tensor("joined", &[3], &[1, tokens as i64, 8]),
+    ];
+    let dims = [Some(1), Some(tokens), Some(8)];
+    model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &dims }], &["y"], wide, 17_u64.max(if erf_form { 17 } else { 20 }))
+}
+
+/// A graph network: 5 nodes with 4 numbers each, 7 directed edges stored in the model, 2 rounds. In each round
+/// every edge computes a message from its two ends, the messages are added at the receiving node in the order of
+/// the edges, and every node is updated from its value and its sum. `x` is `[5, 4]`, `y` is `[5, 2]`.
+pub fn graph_network(wide: bool) -> Vec<u8> {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.7).collect::<Vec<_>>(), wide);
+    let (src, dst) = ([0i64, 1, 2, 3, 4, 0, 2], [1i64, 2, 0, 0, 3, 3, 3]);
+    let mut constants = vec![int_tensor("src", &[7], &src), int_tensor("dst", &[7], &dst), int_tensor("at", &[7, 1], &dst), tensor("zero", &[5, 4], &[0.0; 20], wide), w("wr", &[4, 2], 90)];
+    let mut nodes = Vec::new();
+    let mut h = "x".to_string();
+    for round in 0..2u64 {
+        let n = |s: &str| format!("{s}{round}");
+        constants.extend([w(&n("wm"), &[8, 4], 10 + round), w(&n("bm"), &[4], 20 + round), w(&n("wu"), &[8, 4], 30 + round), w(&n("bu"), &[4], 40 + round)]);
+        nodes.extend([
+            node("Gather", &[&h, "src"], &n("from"), &[int_attr("axis", 0)]),
+            node("Gather", &[&h, "dst"], &n("to"), &[int_attr("axis", 0)]),
+            node("Concat", &[&n("from"), &n("to")], &n("ends"), &[int_attr("axis", 1)]),
+            node("MatMul", &[&n("ends"), &n("wm")], &n("m0"), &[]),
+            node("Add", &[&n("m0"), &n("bm")], &n("m1"), &[]),
+            node("Tanh", &[&n("m1")], &n("msg"), &[]),
+            node("ScatterND", &["zero", "at", &n("msg")], &n("sum"), &[str_attr("reduction", "add")]),
+            node("Concat", &[&h, &n("sum")], &n("both"), &[int_attr("axis", 1)]),
+            node("MatMul", &[&n("both"), &n("wu")], &n("u0"), &[]),
+            node("Add", &[&n("u0"), &n("bu")], &n("u1"), &[]),
+            node("Tanh", &[&n("u1")], &n("h"), &[]),
+        ]);
+        h = n("h");
+    }
+    nodes.push(node("MatMul", &[&h, "wr"], "y", &[]));
+    model(&nodes, &constants, &[5, 4], wide)
 }

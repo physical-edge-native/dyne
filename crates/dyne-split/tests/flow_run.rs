@@ -111,3 +111,49 @@ fn faults_are_reported() {
     assert_eq!(e.code.as_str(), "E_UNSTABLE");
     assert_eq!(run_advection_single(&f.instance, &f.velocity_schedule, &[0.0; 3], 1).unwrap_err().code.as_str(), "E_BAD_INPUT");
 }
+
+/// With the plan's own table for the switched exchange, the bytes after a switch are the plan's
+/// `exchange.if_reversed`, and the bits are still those of one device.
+#[test]
+fn a_reversal_follows_the_plans_both_ways_table() {
+    use dyne_split::flow_run::run_advection_tables;
+    for boundary in ["insulated", "fixed"] {
+        let f = problem("velocity_schedule = [[0, 10, 4], [20, -10, 4], [40, -10, -4]]", boundary);
+        let map = DeviceMapInput::from_yaml(&devices(4)).unwrap();
+        let part = partition_instance(&f.template(), &f.instance, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let table = part.plan.exchange_table(&part.demand).unwrap();
+        let reversed = part.plan.exchange_table_both_ways(&part.demand).unwrap();
+        let initial = start();
+        let run = run_advection_tables(&f.instance, &f.velocity_schedule, &initial, &table, Some(&reversed), f.steps).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let one = run_advection_single(&f.instance, &f.velocity_schedule, &initial, f.steps).unwrap();
+        for (s, (a, b)) in run.states.iter().zip(&one).enumerate() {
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{boundary}: step {} differs from one device", s + 1);
+        }
+        assert!(!run.switches.is_empty());
+        for w in &run.switches {
+            let i = &part.plan.interfaces[w.interface.expect("the pair has an interface")];
+            assert_eq!((i.a, i.b), (w.a, w.b));
+            let (ab, ba) = i.if_reversed.expect("a one-way interface says what it switches to");
+            let sent = |from: usize, to: usize| run.measured.iter().find(|m| (m.from, m.to) == (from, to)).map_or(0, |m| m.bytes_per_exchange_both_ways);
+            assert_eq!((sent(w.a, w.b), sent(w.b, w.a)), (ab, ba), "{boundary}: interface {}", i.id);
+        }
+        // a table for another split is refused
+        let mut other = reversed.clone();
+        other.part.swap(0, 16 * 12 - 1);
+        let e = run_advection_tables(&f.instance, &f.velocity_schedule, &initial, &table, Some(&other), f.steps).unwrap_err();
+        assert_eq!(e.code, dyne_split::error::ErrorCode::PlanInvalid);
+    }
+    // a flow that starts along an axis where the plan had none: the plan has no edge there to turn round
+    let f = problem("velocity_schedule = [[0, 10, 0], [20, 10, 4]]", "insulated");
+    let map = DeviceMapInput::from_yaml(&devices(4)).unwrap();
+    let part = partition_instance(&f.template(), &f.instance, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let table = part.plan.exchange_table(&part.demand).unwrap();
+    let reversed = part.plan.exchange_table_both_ways(&part.demand).unwrap();
+    let crosses_y = (0..16 * 11).any(|p| table.part[p] != table.part[p + 16]);
+    let run = run_advection_tables(&f.instance, &f.velocity_schedule, &start(), &table, Some(&reversed), f.steps);
+    if crosses_y {
+        assert_eq!(run.unwrap_err().code, dyne_split::error::ErrorCode::PlanInvalid);
+    } else {
+        assert!(run.unwrap().switches.is_empty());
+    }
+}

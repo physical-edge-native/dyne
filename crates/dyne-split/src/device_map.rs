@@ -108,6 +108,9 @@ pub struct DeviceDecl {
     pub zone: Option<String>,
     /// The kinds of sensor the device can read.
     pub sensors: Option<Vec<String>>,
+    /// The runtimes besides Dyne's own that the device can run a part with (the word `onnxruntime` is the one
+    /// in use). Blank: decided by the device's class where it is asked ([`crate::device_graph::GraphDevice::runs`]).
+    pub runtimes: Option<Vec<String>>,
     pub location: Option<Location>,
 }
 
@@ -503,6 +506,7 @@ impl DeviceMap {
                 pos: f.position("pos")?,
                 zone: f.string("zone")?,
                 sensors: f.strings("sensors")?,
+                runtimes: f.strings("runtimes")?,
                 location: f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?,
             };
             f.finish()?;
@@ -571,6 +575,7 @@ impl DeviceMap {
                 pos: None,
                 zone: None,
                 sensors: None,
+                runtimes: None,
                 location: None,
             })
             .collect();
@@ -632,6 +637,9 @@ impl DeviceMap {
             }
             if let Some(v) = &d.sensors {
                 s.push_str(&format!("    sensors: {}\n", yaml_list(v.iter().map(|x| yaml_str(x)))));
+            }
+            if let Some(v) = &d.runtimes {
+                s.push_str(&format!("    runtimes: {}\n", yaml_list(v.iter().map(|x| yaml_str(x)))));
             }
             if let Some(v) = d.location {
                 s.push_str(&format!("    location: {}\n", v.name()));

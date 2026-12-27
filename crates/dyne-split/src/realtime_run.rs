@@ -58,6 +58,40 @@ pub struct RealtimeOptions<'a> {
     pub arrival: &'a dyn Fn(usize, u64) -> Option<u64>,
 }
 
+/// The tolerance a realtime plan states (`guarantees.equivalence.tolerance`), as the nearest `f64`: the one place
+/// the setting lives. A plan that was not made for the realtime mode (`guarantees.equivalence.kind` is not
+/// `tolerance`) is `E_PLAN_INVALID`.
+#[cfg(feature = "std")]
+pub fn plan_tolerance(plan: &crate::plan::PartitionPlan) -> Result<f64, SplitError> {
+    match (plan.guarantees.equivalence.as_str(), plan.guarantees.equivalence_tolerance) {
+        ("tolerance", Some(t)) => Ok(t.to_f64()),
+        _ => Err(SplitError::plan_invalid("REQ-EX-2", "guarantees.equivalence", "the plan was not made for the realtime mode: it states no tolerance against one device")),
+    }
+}
+
+/// [`run_builtin_realtime`] from a partition plan: the exchange table is the plan's, the plan must have been
+/// made for the form this run exchanges in ([`crate::builtin_run::check_form`]), and the tolerance the run
+/// reports against is the plan's ([`plan_tolerance`]) unless `tolerance` gives another.
+#[cfg(feature = "std")]
+pub fn run_builtin_realtime_plan(
+    kind: &str,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    plan: &crate::plan::PartitionPlan,
+    demand: &crate::matching::Demand,
+    steps: u64,
+    arrival: &dyn Fn(usize, u64) -> Option<u64>,
+    tolerance: Option<f64>,
+) -> Result<RealtimeRun, SplitError> {
+    crate::builtin_run::check_form(kind, plan)?;
+    let tolerance = match tolerance {
+        Some(t) => t,
+        None => plan_tolerance(plan)?,
+    };
+    let table = plan.exchange_table(demand)?;
+    run_builtin_realtime(kind, instance, initial, &table, steps, &RealtimeOptions { tolerance, arrival })
+}
+
 /// What happened on one directed exchange (one flow of the table).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {

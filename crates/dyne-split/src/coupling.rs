@@ -54,12 +54,16 @@ pub struct Unit {
     /// The zone the unit is in (a room's name, as in the device map's `zone`): a unit with a sensor and a zone
     /// goes to a device of that zone.
     pub zone: Option<String>,
+    /// What the device that runs the unit must have besides sensors: the name of a runtime (`onnxruntime` for a
+    /// part of a model that ONNX Runtime runs, [`crate::fallback`]). A required rule of the split, like `sensor`.
+    /// Written to a `.dcg` file only when set.
+    pub requires: Option<String>,
 }
 
 impl Unit {
     /// A unit with the required attributes and none of the optional ones.
     pub fn new(id: UnitId, field: FieldId, compute: u64, memory: u64, rate_hz: Rational) -> Unit {
-        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None, zone: None }
+        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None, zone: None, requires: None }
     }
 }
 
@@ -422,8 +426,8 @@ impl CouplingGraph {
             if b.src_first < b.dst_first + b.dst_count && b.dst_first < b.src_first + b.src_count {
                 return Err(GraphError::new(place(), "the sending and the receiving range overlap"));
             }
-            if b.row_abs_sum.len() as u64 != b.dst_count || b.weights.shape != [b.dst_count, b.src_count] {
-                return Err(GraphError::new(place(), "the block needs one sum per receiving unit and weights of shape [receiving, sending]"));
+            if let Err(why) = b.check_shape() {
+                return Err(GraphError::new(place(), why));
             }
             if b.timescale_s == Timescale::Seconds(Rational::ZERO) {
                 return Err(GraphError::new(place(), "timescale_s must be positive"));

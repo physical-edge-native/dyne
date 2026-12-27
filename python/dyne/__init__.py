@@ -131,6 +131,26 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
     return Partitioned(output, _call(*args))
 
 
+def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=None, train_guarantee=None,
+          input_seed=None, target_seed=None, verify_single=False, settings=None):
+    """`dyne train <model.dynm> --devices <devices> -o <output>`: splits the network for training and runs
+    training steps on the split (the mean of the squared errors on one batch drawn from the two seeds). Returns the
+    output directory as a `Partitioned`; its `training.json` holds the losses and the hash of the parameters. With
+    `verify_single`, a run that does not keep its guarantee is a DyneError."""
+    args = ["train", model, "-o", output]
+    if devices is not None:
+        args += ["--devices", str(devices) if isinstance(devices, int) else devices]
+    for name, value in (("--steps", steps), ("--rate", rate), ("--batch", batch), ("--optimizer", optimizer),
+                        ("--train-guarantee", train_guarantee), ("--input-seed", input_seed), ("--target-seed", target_seed)):
+        if value is not None:
+            args += [name, str(value)]
+    if verify_single:
+        args += ["--verify-single"]
+    for key, value in (settings or {}).items():
+        args += ["--set", "{}={}".format(key, value)]
+    return Partitioned(output, _call(*args))
+
+
 def resource(device_yaml, output):
     """`dyne resource <device.yaml> -o <output>`: writes the canonical resource.yaml and returns its text."""
     _call("resource", device_yaml, "-o", output)
