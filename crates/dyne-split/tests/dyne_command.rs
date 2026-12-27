@@ -731,3 +731,45 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     assert!(!none.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
+    let dir = scratch("replace-solver");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [8, 8]\nspacing = 0.05\ndt = 0.001\nsteps = 60\n\n[coefficients]\nalpha = 0.5\n").unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&heat), "--devices", "4", "-o", s(&out)]);
+    let before = ok(&["run", s(&out), "--verify-single"]);
+    // a network of one layer that gives the flux of a face from the two values beside it: F = 0.2 (a - b), in
+    // mlp-core's file format with 64-bit weights
+    let mut nn: Vec<u8> = b"DYNM".to_vec();
+    nn.extend(1u16.to_le_bytes());
+    nn.extend(0u16.to_le_bytes());
+    for v in [2u32, 1, 3, 0, 1, 2, 1, 0] {
+        nn.extend(v.to_le_bytes());
+    }
+    for w in [0.2f64, -0.2, 0.0] {
+        nn.extend(w.to_le_bytes());
+    }
+    let solver = dir.join("nn.dynm");
+    std::fs::write(&solver, &nn).unwrap();
+    let text = ok(&["replace", s(&out), "--part", "2", "--solver", s(&solver)]);
+    assert!(text.contains("stability verified"), "{text}");
+    let plan = read(&out.join("plan.json"));
+    assert_eq!(plan.matches("\"solver\":\"neural\"").count(), 1, "{plan}");
+    ok(&["verify", s(&out)]);
+    // the run of the mixed plan: the same mix on one device bit for bit, and its statistics as a file
+    let stats = dir.join("stats.json");
+    let after = ok(&["run", s(&out), "--verify-single", "--stats", s(&stats)]);
+    assert_ne!(after, before);
+    let json = read(&stats);
+    assert!(json.starts_with("{\"equal_to_single\":true,\"interfaces\":[{\"bytes_per_exchange\":") && json.contains("\"steps\":60,"), "{json}");
+    assert_eq!(json.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').count(), 64);
+    // wrong uses
+    let artifact = out.join("parts").join("part-0000.json");
+    fails(&["replace", s(&out), "--part", "2", "--solver", s(&solver), "--artifact", s(&artifact)], "E_BAD_INPUT");
+    fails(&["replace", s(&out), "--part", "2"], "E_BAD_INPUT");
+    fails(&["replace", s(&out), "--part", "9", "--solver", s(&solver)], "E_BAD_INPUT");
+    fails(&["replace", s(&out), "--part", "0", "--artifact", s(&artifact), "--allow-unverified"], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
