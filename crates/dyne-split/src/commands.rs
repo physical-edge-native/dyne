@@ -866,18 +866,32 @@ pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, veri
     Ok(TiledReport { sha256: split.sha256, steps, device_yaml: devices.yaml, traffic: split.traffic, equal_to_single: equal, text })
 }
 
-/// `dyne onnx-coverage <model.onnx>`: one line per operator the model uses,
-/// `<operator>\t<count>\tinference:<yes|no>\ttraining:<yes|no>`, sorted by name (REQ-TASK-2: an operator counts as
-/// supported when a split runs both its inference and its training), then the line
-/// [`crate::onnx_ops::Coverage::to_text_by_task`] ends with.
+/// `dyne onnx-coverage <model.onnx>`: one line per operator the model uses, sorted by name,
 ///
-/// A last line gives the share for inference: `supported kinds: <supported>/<used>`. The table of supported operators is
-/// [`crate::onnx_ops`]'s. The command ends with status 0 also when an operator is unsupported: it is a list;
-/// `dyne partition` is what stops with `E_UNSUPPORTED_OP`.
+/// ```text
+/// <operator>\t<count>\t<supported|unsupported>\tinference:<yes|no>\ttraining:<yes|no>
+/// ```
+///
+/// The third column says whether a split runs the operator's inference (the same as the fourth; it is the column
+/// the command has always had). The fifth says whether a split also runs its training (REQ-TASK-2). Then two
+/// lines: `supported for inference: S of K kinds; for training: T of K kinds`, and last, as before,
+/// `supported kinds: <supported>/<used>` (for inference).
+///
+/// The table of supported operators is [`crate::onnx_ops`]'s. The command ends with status 0 also when an
+/// operator is unsupported: it is a list; `dyne partition` is what stops with `E_UNSUPPORTED_OP`.
 pub fn onnx_coverage(path: &Path) -> Result<String, SplitError> {
     let coverage = crate::onnx_ops::scan_file(path)?;
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
+    let mut text = String::new();
+    for o in &coverage.ops {
+        text += &format!("{}\t{}\t{}\tinference:{}\ttraining:{}\n", o.op, o.count, if o.supported { "supported" } else { "unsupported" }, yes_no(o.supported), yes_no(o.training));
+    }
+    let kinds = coverage.ops.len();
     let supported = coverage.ops.iter().filter(|o| o.supported).count();
-    Ok(format!("{}supported kinds: {supported}/{}\n", coverage.to_text_by_task(), coverage.ops.len()))
+    let trained = coverage.ops.iter().filter(|o| o.training).count();
+    text += &format!("supported for inference: {supported} of {kinds} kinds; for training: {trained} of {kinds} kinds\n");
+    text += &format!("supported kinds: {supported}/{kinds}\n");
+    Ok(text)
 }
 
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
