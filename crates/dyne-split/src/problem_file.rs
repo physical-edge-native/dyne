@@ -36,6 +36,13 @@
 //! | `fourth_order` | `kappa` | |
 //! | `one_way_pair` | `alpha`, `alpha_source`, `gamma` | `[problem] source_every = 4` (1 if left out) |
 //!
+//! **A coefficient per place**: `alpha = { values = [0.5, 0.5, 0.01, ...] }`, one value per grid point, x fastest
+//! (the value on a face is the harmonic mean of its two points). `reference = 0.5` may be added: the value the
+//! base strength of the couplings is computed with (left out: the largest value). Values from a file are not read
+//! yet. `[problem] local_time_steps = true` lets the places where such a coefficient breaks the stability
+//! condition take several small steps within one step ([`crate::template::substeps`]) instead of stopping the
+//! problem as unstable.
+//!
 //! `[flow] velocity` becomes the speeds `u_x`, `u_y`, `u_z` and the instance's flow directions.
 //! `[flow] velocity_schedule = [[0, 10, 0], [50, -10, 0]]` gives a velocity that changes during the run: each row
 //! is a step and the velocity from that step on ([`ProblemFile::velocity_schedule`], run by
@@ -198,6 +205,9 @@ enum Val {
     List(Vec<String>),
     /// A list of lists of numbers.
     Rows(Vec<Vec<String>>),
+    /// `{ key = value, ... }` on one line.
+    Table(Vec<(String, Val)>),
+    Bool(bool),
 }
 
 fn bad<T>(line: usize, reason: impl Into<String>) -> Result<T, GraphError> {
@@ -227,6 +237,39 @@ fn value(s: &str, line: usize) -> Result<Val, GraphError> {
             Some(inner) if !inner.contains(['"', '\\']) => Ok(Val::Str(inner.to_string())),
             _ => bad(line, "a string is written \"like this\", without escapes"),
         };
+    }
+    if s == "true" || s == "false" {
+        return Ok(Val::Bool(s == "true"));
+    }
+    if let Some(rest) = s.strip_prefix('{') {
+        let Some(inner) = rest.strip_suffix('}') else { return bad(line, "a table in braces must close on the same line") };
+        // the entries, split at the commas outside lists
+        let mut entries = Vec::new();
+        let (mut depth, mut from) = (0i32, 0usize);
+        for (i, c) in inner.char_indices().chain([(inner.len(), ',')]) {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    let entry = inner[from..i].trim();
+                    from = i + 1;
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let Some((k, v)) = entry.split_once('=') else { return bad(line, "a table in braces holds `key = value` entries") };
+                    let k = k.trim();
+                    if entries.iter().any(|(e, _)| e == k) {
+                        return bad(line, format!("`{k}` is given twice"));
+                    }
+                    match value(v.trim(), line)? {
+                        Val::Table(_) => return bad(line, "a table in braces does not hold another"),
+                        v => entries.push((k.to_string(), v)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(Val::Table(entries));
     }
     if let Some(rest) = s.strip_prefix('[') {
         let Some(inner) = rest.strip_suffix(']') else { return bad(line, "a list must close on the same line") };
@@ -293,7 +336,9 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     let mut table = String::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     let (mut kind, mut grid, mut spacing, mut dt, mut steps) = (None, None, None, None, None);
-    let mut coefficients: Vec<(String, Rational)> = Vec::new();
+    // (name, the uniform or reference value, the values per grid point, line)
+    let mut coefficients: Vec<(String, Option<Rational>, Option<Vec<Rational>>, usize)> = Vec::new();
+    let mut local_time_steps = false;
     let mut boundary = Boundary::Insulated;
     let (mut source_every, mut initial) = (1u32, Initial::default());
     let (mut voxel_kind, mut voxel_path, mut voxel_hash): (bool, Option<String>, Option<String>) = (false, None, None);
@@ -351,6 +396,10 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
                 }
                 grid = Some(g);
             }
+            ("problem", "local_time_steps") => match &v {
+                Val::Bool(b) => local_time_steps = *b,
+                _ => return bad(line, "`local_time_steps` must be true or false"),
+            },
             ("problem", "spacing") => spacing = Some(rational(&v, line, key)?),
             ("problem", "dt") => dt = Some(rational(&v, line, key)?),
             ("problem", "steps") => match &v {
@@ -419,7 +468,31 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
             ("initial", "file") => return bad(line, "initial values are not read from files yet"),
             ("coefficients", name) => match &v {
                 Val::Str(_) => return bad(line, format!("the coefficient `{name}` names a file; values per place are not read from files yet")),
-                _ => coefficients.push((name.to_string(), rational(&v, line, name)?)),
+                Val::Table(entries) => {
+                    let (mut reference, mut values) = (None, None);
+                    for (k, e) in entries {
+                        match (k.as_str(), e) {
+                            ("reference", e) => reference = Some(rational(e, line, "reference")?),
+                            ("values", Val::List(items)) => {
+                                let mut out = Vec::with_capacity(items.len());
+                                for it in items {
+                                    match Rational::parse(it) {
+                                        Some(r) => out.push(r),
+                                        None => return bad(line, "`values` holds non-negative numbers"),
+                                    }
+                                }
+                                values = Some(out);
+                            }
+                            ("values", _) => return bad(line, "`values` must be a list of numbers, one per grid point"),
+                            _ => return bad(line, format!("the coefficient `{name}` has the unknown entry `{k}` (`values`, `reference`)")),
+                        }
+                    }
+                    if values.is_none() {
+                        return bad(line, format!("the coefficient `{name}` needs `values`, one number per grid point"));
+                    }
+                    coefficients.push((name.to_string(), reference, values, line));
+                }
+                _ => coefficients.push((name.to_string(), Some(rational(&v, line, name)?), None, line)),
             },
             ("boundary", "kind") => match Boundary::from_name(string(&v, line, key)?) {
                 Some(b) => boundary = b,
@@ -449,8 +522,20 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
         dt.ok_or_else(|| missing("dt"))?,
     );
     instance.boundary = boundary;
-    for (name, value) in coefficients {
-        instance = instance.with(&name, value);
+    instance.local_time_steps = local_time_steps;
+    let points: usize = instance.grid.iter().map(|&n| n as usize).product();
+    for (name, reference, values, line) in coefficients {
+        match values {
+            None => instance = instance.with(&name, reference.expect("a uniform coefficient has its value")),
+            Some(values) => {
+                if values.len() != points {
+                    return bad(line, format!("the coefficient `{name}` has {} values for {points} grid points", values.len()));
+                }
+                // without a reference of its own: the largest value
+                let reference = reference.unwrap_or_else(|| values.iter().copied().max().expect("a grid has a point"));
+                instance.coefficients.insert(name, crate::template::Coefficient { reference, values: Some(values) });
+            }
+        }
     }
     if schedule.iter().any(|(_, v)| v.len() != instance.grid.len()) {
         return Err(GraphError::new("[flow]", "a row of `velocity_schedule` needs a step and one speed per axis of the grid"));
@@ -598,6 +683,37 @@ kind = "box"             # "box" | "voxel_file"
         let f = parse(&wave).unwrap();
         assert_eq!(f.instance.boundary, Boundary::Periodic);
         assert_eq!(f.graph().unwrap().graph.couplings().len(), 16 * 12 * 4);
+    }
+
+    /// A coefficient per place and the local time steps: the same instance as in code.
+    #[test]
+    fn a_coefficient_per_place() {
+        let r = |n, d| Rational::new(n, d).unwrap();
+        let text = "[problem]\nkind = \"heat\"\ngrid = [6]\nspacing = 1\ndt = 1\nsteps = 1\nlocal_time_steps = true\n\n[coefficients]\nalpha = { values = [0.25, 0.25, 0.25, 2, 0.125, 0.125], reference = 0.25 }\n";
+        let f = parse(text).unwrap();
+        let mut inst = ProblemInstance::new(&[6], r(1, 1), r(1, 1));
+        inst.local_time_steps = true;
+        let values = vec![r(1, 4), r(1, 4), r(1, 4), r(2, 1), r(1, 8), r(1, 8)];
+        inst.coefficients.insert("alpha".to_string(), crate::template::Coefficient { reference: r(1, 4), values: Some(values) });
+        assert_eq!(f.instance, inst);
+        let made = f.graph().unwrap();
+        assert_eq!(made.substeps, [1, 1, 1, 4, 1, 1]);
+        // the face between 1/4 and 2: the harmonic mean 4/9
+        assert_eq!(made.graph.coupling(2, 3).unwrap().strength(), r(4, 9));
+        // without a reference: the largest value
+        let plain = parse(&text.replace(", reference = 0.25", "").replace("local_time_steps = true\n", "")).unwrap();
+        assert_eq!(plain.instance.coefficients["alpha"].reference, r(2, 1));
+        assert!(!plain.instance.local_time_steps);
+        for (wrong, why) in [
+            ("alpha = { values = [0.25, 0.25] }", "6 grid points"),
+            ("alpha = { reference = 1 }", "needs `values`"),
+            ("alpha = { values = [1, 1, 1, 1, 1, 1], other = 2 }", "unknown entry"),
+            ("alpha = { values = [1, 1, 1, 1, 1, 1]", "close on the same line"),
+        ] {
+            let t = format!("[problem]\nkind = \"heat\"\ngrid = [6]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\n{wrong}\n");
+            let e = parse(&t).unwrap_err();
+            assert!(e.place == "line 8" && e.reason.contains(why), "{wrong}: {e}");
+        }
     }
 
     /// Every equation by name: the same graph and hashes from the file as from the same values in code.
