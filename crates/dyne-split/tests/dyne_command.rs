@@ -309,3 +309,43 @@ fn a_room_as_a_tiling_gives_the_digest_of_the_planned_run() {
     fails(&["run", s(&room), "--parts", "2x0x1"], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The three levels (a GPU's work on smaller GPUs, on CPUs; a CPU's work on microcontrollers) are one command with
+/// another device map: `crates/dyne-split/examples/levels/`.
+#[test]
+fn the_three_levels_are_the_same_command_with_another_device_map() {
+    let levels = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("levels");
+    let model = levels.join("heat.toml");
+    let dir = scratch("levels");
+    let mut final_values = Vec::new();
+    for (map, class, parts) in [("one-gpu", "gpu", 1), ("level-1-small-gpus", "gpu", 3), ("level-2-cpus", "cpu", 4), ("level-3-mcus", "mcu", 8)] {
+        let (devices, out) = (levels.join(format!("{map}.yaml")), dir.join(map));
+        let printed = ok(&["partition", s(&model), "--devices", s(&devices), "-o", s(&out)]);
+        assert!(printed.contains(&format!("{parts} parts")), "{map}: {printed}");
+        // every device of the map holds a part, within 90 % of its memory
+        let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+        let resource = dyne_split::resource::Resource::parse(&read(&out.join("resource.yaml"))).unwrap();
+        assert_eq!(plan.parts.len(), resource.devices.len());
+        for part in &plan.parts {
+            let device = resource.devices.iter().find(|d| d.id == part.device).unwrap();
+            assert_eq!(device.class.name(), class);
+            assert!(part.memory_bytes * 10 <= device.memory_bytes * 9, "{map}: part {} needs {} of {}", part.id, part.memory_bytes, device.memory_bytes);
+        }
+        // except on the one large device, no device could hold the model alone
+        if parts > 1 {
+            let whole: u64 = plan.parts.iter().map(|p| p.units.iter().map(|(a, b)| b - a + 1).sum::<u64>()).sum::<u64>() * 8;
+            assert!(resource.devices.iter().all(|d| whole * 10 > d.memory_bytes * 9), "{map}");
+        }
+        let report = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
+        assert_eq!(report.equal_to_single, Some(true), "{map}");
+        final_values.push(report.values_sha256);
+    }
+    // the same model gives the same result on every level
+    assert!(final_values.windows(2).all(|w| w[0] == w[1]), "{final_values:?}");
+    // what cannot be done says which limit stops it, and writes nothing
+    let out = dir.join("too-few");
+    let err = fails(&["partition", s(&model), "--devices", s(&levels.join("too-few-mcus.yaml")), "-o", s(&out)], "E_INFEASIBLE_MEMORY");
+    assert!(err.contains("\"required_bytes\":") && err.contains("\"available_bytes\":"), "{err}");
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
