@@ -12,7 +12,8 @@
 //! one wired network, and that device map is generated. `--devices` takes a `device.yaml` (or the same whole
 //! number); it must have as many devices as `--parts` has regions, and is otherwise not used by this tool, which
 //! runs the regions on the PC's worker threads. `--device-map-out FILE` writes the device map of the run (the one
-//! given, or the generated one). A wrong device map is one line of JSON on the standard error output, exit code 1.
+//! given, or the generated one). A wrong device map or command line is one line of JSON on the standard error output
+//! (`{"code":"E_BAD_INPUT",…}`), exit code 1.
 //!
 //! It prints the grid, the bytes of state (19 f64 populations in two copies per cell), the split,
 //! then, after the run, the SHA-256 of the final populations in cell order (the same for every split,
@@ -159,8 +160,8 @@ fn main() -> ExitCode {
         Ok(())
     })();
     if let Err(e) = parsed {
-        eprintln!("dyne-native-flow3d: {e}");
-        return ExitCode::from(2);
+        eprintln!("{}", dyne_split::error::SplitError::bad_input("command line", e).to_json());
+        return ExitCode::from(1);
     }
     let problem = Flow3dProblem::room(grid, tau, speed);
     let tiling = Tiling::new(grid, parts);
@@ -211,14 +212,14 @@ fn main() -> ExitCode {
                 &dsk
             }
             Err(e) => {
-                eprintln!("dyne-native-flow3d: {d}: {e}");
-                return ExitCode::from(2);
+                eprintln!("{}", dyne_split::error::SplitError::bad_input(d.clone(), e.to_string()).to_json());
+                return ExitCode::from(1);
             }
         },
     };
     if resume && disk.is_none() {
-        eprintln!("dyne-native-flow3d: --resume needs --disk");
-        return ExitCode::from(2);
+        eprintln!("{}", dyne_split::error::SplitError::bad_input("command line", "--resume needs --disk").to_json());
+        return ExitCode::from(1);
     }
     let opts = QueueOptions { workers, seed, block, progress: disk.is_none() };
     let result = match &disk {
