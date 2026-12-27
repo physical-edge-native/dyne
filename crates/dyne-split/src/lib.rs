@@ -77,6 +77,8 @@ pub mod netrun;
 #[cfg(feature = "std")]
 pub mod onnx_ops;
 #[cfg(feature = "std")]
+pub mod onnx_run;
+#[cfg(feature = "std")]
 pub mod pipeline;
 
 /// A unit of work and state.

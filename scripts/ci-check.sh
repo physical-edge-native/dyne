@@ -373,6 +373,10 @@
 #  91. dyne-core without the standard library (issue #561): `cargo build -p dyne-core --no-default-features` for
 #      wasm32-unknown-unknown (the target this check already needs; a microcontroller target such as
 #      thumbv7em-none-eabihf builds the same way).
+#  92. the supported ONNX operators against the ONNX project's test data for single nodes (issue #561):
+#      scripts/onnx_node_check.py runs dyne-onnx-run (crates/dyne-split/src/onnx_run.rs) on every node case of a
+#      supported operator that the onnx package builds; none may fail, and the plain 32-bit cases of Gemm, MatMul,
+#      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 set -euo pipefail
 
 EXE=""
@@ -1915,6 +1919,21 @@ if cargo build -q -p dyne-core --no-default-features --target wasm32-unknown-unk
   echo "dyne-core no_std PASS (builds for wasm32-unknown-unknown without the std feature)"
 else
   echo "dyne-core no_std FAIL (issue #561)"; fail=1
+fi
+
+echo "== [92] supported ONNX operators against the ONNX project's node test data (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne-onnx-run
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  NC="target/ci-561-node"; rm -rf "$NC"; mkdir -p "$NC"
+  if NC_GOT=$("$PY" scripts/onnx_node_check.py --out "$NC" --run-bin "target/release/dyne-onnx-run${EXE}" 2>&1); then
+    echo "onnx-node-cases  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
+  else
+    printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "onnx-node-cases  FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "onnx-node-cases  SKIP (numpy or onnx not installed)"
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
