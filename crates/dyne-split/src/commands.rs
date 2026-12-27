@@ -229,8 +229,9 @@ pub struct PartitionSettings {
     pub deadline_s: Option<Rational>,
     pub power_budget_w: Option<Rational>,
     pub energy_weight: Option<Rational>,
-    /// The keys given with [`PartitionSettings::set`], to refuse a repeat.
-    given: Vec<String>,
+    /// The keys given with [`PartitionSettings::set`], to refuse a repeat. Public so that a caller in another crate
+    /// can write `PartitionSettings { mode: ..., ..Default::default() }`; leave it empty.
+    pub given: Vec<String>,
 }
 
 impl Default for PartitionSettings {

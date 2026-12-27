@@ -404,6 +404,9 @@ pub struct ProblemInstance {
     /// `solid[p]`: grid point `p` (x fastest) is inside a wall or furniture. `None`: an empty box. An opening (a
     /// door, a window) is simply a gap in the solid cells.
     pub solid: Option<Vec<bool>>,
+    /// The SHA-256 of the voxel file the shape was read from, if it was ([`crate::problem_file`]); part of the
+    /// instance's hash then, so that the hash follows the file (which also tells openings from open space).
+    pub voxel_sha256: Option<String>,
     pub boundary: Boundary,
     /// `flow_negative[axis]`: the flow along `axis` runs in the negative direction (for upwind stencils; the
     /// speeds themselves are coefficients).
@@ -438,6 +441,7 @@ impl ProblemInstance {
             dt,
             coefficients: BTreeMap::new(),
             solid: None,
+            voxel_sha256: None,
             boundary: Boundary::Insulated,
             flow_negative: [false; 3],
             origin: [0.0; 3],
@@ -496,6 +500,10 @@ impl ProblemInstance {
                 o.extend(s.iter().map(|&b| if b { '1' } else { '0' }));
                 o.push('"');
             }
+        }
+        // (only a shape read from a voxel file has this key: every other problem keeps its text)
+        if let Some(h) = &self.voxel_sha256 {
+            let _ = write!(o, ",\n\"voxel_sha256\":\"{h}\"");
         }
         // (a problem without marks and without a time scale of its own keeps the text it had before these existed)
         if !self.marks.is_empty() || self.timescale_s.is_some() {

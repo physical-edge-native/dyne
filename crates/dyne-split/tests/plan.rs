@@ -97,3 +97,53 @@ fn a_split_field_that_reaches_everywhere_gets_a_global_component_or_stops() {
     let e = build_plan(&d, &s, &settings, &m, &no).unwrap_err();
     assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");
 }
+
+/// The plan says what kind of result it is, which of the four conditions of a structure-native model hold, the
+/// task, and the traffic in bytes per second (REQ-SN-1, REQ-TASK-1, REQ-TRAF-1).
+#[test]
+fn the_plan_records_its_kind_its_task_and_its_traffic() {
+    let d = chain(64, false, false);
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let p = plan(&d, &s).plan;
+    assert_eq!((p.kind.as_str(), p.task.as_str()), ("exact_partition", "infer"));
+    assert_eq!(p.structure_native, StructureNative { device_mapping: true, matching: true, neighbor_only: true, global_model: false });
+    // 4 bytes each way, 1000 times a second, over the one network
+    let row = TrafficRow { raw_sensor: ratio(0, 1), interface: ratio(8000, 1), summary: ratio(0, 1), centralized_baseline: ratio(0, 1) };
+    assert_eq!(p.traffic, Traffic { networks: vec![("lan".to_string(), row.clone())], total: row });
+    let text = p.to_json();
+    assert!(text.contains(r#""mode":"exact","kind":"exact_partition","structure_native":{"device_mapping":true,"matching":true,"neighbor_only":true,"global_model":false},"task":"infer","#), "{text}");
+    assert!(text.contains(r#""traffic":{"networks":[{"id":"lan","raw_sensor":"0/1","interface":"8000/1","summary":"0/1","centralized_baseline":"0/1"}],"total":{"raw_sensor":"0/1","interface":"8000/1","summary":"0/1","centralized_baseline":"0/1"}},"order":"#), "{text}");
+    assert_eq!(PartitionPlan::from_json(&text).unwrap(), p);
+    p.verify(&d).unwrap();
+    let mut wrong = p.clone();
+    wrong.kind = "structure_native".to_string();
+    assert_eq!(wrong.verify(&d).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    let train = build_plan(&d, &s, &Settings::default(), &match_split(&d, &s, &Settings::default()).unwrap(), &PlanOptions { task: "train".to_string(), ..PlanOptions::default() }).unwrap().plan;
+    assert_eq!(train.task, "train");
+
+    // with a global component all four conditions hold; its summaries and corrections are counted apart
+    let mut g = chain(16, false, false);
+    g.fields[0].reach = Reach::Global;
+    g.fields[0].iterative = true;
+    let s3 = Supply::uniform(3, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let p = plan(&g, &s3).plan;
+    assert_eq!(p.kind, "structure_native");
+    assert!(p.structure_native.global_model);
+    let gl = p.global.clone().unwrap();
+    // two parts are not on the global component's device: 2 numbers up and 3 back, each step
+    assert_eq!(p.traffic.total.summary, ratio(2 * 5 * gl.bytes_per_part as u128 * 1000, 1));
+    p.verify(&g).unwrap();
+
+    // a sensor's raw data stays on its device; one device alone would have to be sent all of it
+    let mut r = chain(8, false, false);
+    let e = r.edges.iter_mut().find(|e| (e.src, e.dst) == (0, 1)).unwrap();
+    e.raw = true;
+    e.bytes = 100;
+    r.units[0].pin = Some("node0".to_string());
+    let mut fast = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    fast.devices[1].flops *= 2;
+    let p = plan(&r, &fast).plan;
+    assert_eq!(p.traffic.total.raw_sensor, ratio(0, 1));
+    assert_eq!(p.traffic.total.centralized_baseline, ratio(100_000, 1));
+    assert_eq!(p.traffic.networks[0].1.centralized_baseline, ratio(100_000, 1));
+}

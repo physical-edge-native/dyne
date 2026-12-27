@@ -41,6 +41,7 @@ pub mod direct;
 pub mod model;
 pub mod neighbors;
 pub mod places;
+pub mod train;
 
 pub use check::Structure;
 pub use data::{Data, Distribution};
@@ -371,7 +372,7 @@ fn weights_json(w: &Weights) -> J {
             ("own", num(l.own)),
             ("terms", J::Arr(l.terms.iter().map(|t| J::Obj(vec![("rel", nums(&t.rel)), ("own", num(t.own)), ("neighbor", num(t.neighbor))])).collect())),
         ]),
-        Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
+        Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("rel_scale", num(n.rel_scale)), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
     }
 }
 
@@ -651,15 +652,38 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         global,
     };
     let mut steps = 0u64;
-    if !direct {
-        return Err(SplitError::mode_unsupported(
-            "structure-native",
-            "the original model is not linear with a Jacobian that is zero outside the halo (or the conversion without training was forbidden), and training is not implemented",
-        ));
-    }
-    let _ = &mut steps;
-    let (metric, value) = measure(original, &model, &samples)?;
-    if value.is_nan() || value < settings.metric_threshold.to_f64() {
+    let threshold = settings.metric_threshold.to_f64();
+    let (metric, value) = if direct {
+        measure(original, &model, &samples)?
+    } else {
+        if settings.rounds != 1 {
+            return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
+        }
+        if settings.share_weights == Some(false) {
+            return Err(SplitError::mode_unsupported("structure-native", "trained weights are shared by every place; training one set per place is not implemented"));
+        }
+        sharing.shared = true;
+        sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
+        model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph))));
+        let mut want = Vec::with_capacity(samples.train.len());
+        for x in &samples.train {
+            want.push(original.eval(x)?);
+        }
+        let mut name = String::new();
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, &mut |m: &Model| {
+            let (metric, value) = measure(original, m, &samples)?;
+            name = metric;
+            Ok(value)
+        })?;
+        steps = fit.steps;
+        if name.is_empty() {
+            // no step was allowed: the measure of the initial weights
+            measure(original, &model, &samples)?
+        } else {
+            (name, fit.value)
+        }
+    };
+    if value.is_nan() || value < threshold {
         return Err(task_metric_error(&metric, value, settings.metric_threshold, steps));
     }
     let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, steps };
