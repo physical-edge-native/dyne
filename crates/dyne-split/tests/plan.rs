@@ -83,7 +83,8 @@ fn a_split_field_that_reaches_everywhere_gets_a_global_component_or_stops() {
     let m = match_split(&d, &s, &settings).unwrap();
     let p = build_plan(&d, &s, &settings, &m, &PlanOptions::default()).unwrap().plan;
     let g = p.global.clone().unwrap();
-    assert_eq!((g.summary_dimension, g.summary_per_part, g.period_steps), (3, 1, 1));
+    assert_eq!((g.summary_dimension, g.summary_per_part, g.correction_per_part, g.period_steps), (3, 2, 3, 1));
+    assert_eq!(p.guarantees.equivalence, "tolerance");
     assert!(matches!(p.interfaces[0].exchange.per_step, PerStep::UntilConverged { .. }));
     assert!(p.to_json().contains(r#""global":{"kind":"coarse_space","device":"node-0""#));
     let no = PlanOptions { allow_global: false, ..PlanOptions::default() };

@@ -40,15 +40,17 @@ pub struct Body {
 }
 
 /// One XML tag: its name, whether it closes (`</x>`), whether it is empty (`<x/>`), and its `name` attribute.
-struct Tag<'a> {
-    name: &'a str,
-    close: bool,
-    empty: bool,
-    attr_name: Option<&'a str>,
+pub(crate) struct Tag<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) close: bool,
+    pub(crate) empty: bool,
+    pub(crate) attr_name: Option<&'a str>,
+    /// The tag's text without the brackets, for reading other attributes with [`attr`].
+    pub(crate) text: &'a str,
 }
 
 /// The tags of an XML text, skipping comments, declarations and processing instructions.
-fn tags(xml: &str) -> Result<Vec<Tag<'_>>, String> {
+pub(crate) fn tags(xml: &str) -> Result<Vec<Tag<'_>>, String> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(i) = rest.find('<') {
@@ -69,13 +71,13 @@ fn tags(xml: &str) -> Result<Vec<Tag<'_>>, String> {
         let inner = body.trim_start_matches('/').trim_end_matches('/').trim();
         let name = inner.split(|c: char| c.is_whitespace()).next().unwrap_or("");
         let attr_name = attr(inner, "name");
-        out.push(Tag { name, close, empty, attr_name });
+        out.push(Tag { name, close, empty, attr_name, text: inner });
     }
     Ok(out)
 }
 
 /// The value of attribute `key` in a tag's text (single or double quotes).
-fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
     let mut s = tag;
     while let Some(i) = s.find(key) {
         let before_ok = i == 0 || s[..i].ends_with(|c: char| c.is_whitespace());

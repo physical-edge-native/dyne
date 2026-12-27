@@ -5,7 +5,14 @@
 //! ```text
 //! dyne-native-flow3d [--grid 448x320x160] [--parts 4x4x2] [--steps 2000] [--workers N] [--seed S]
 //!                    [--disk DIR [--resume]] [--block K] [--tau 0.8] [--speed 0.04]
+//!                    [--devices N|device.yaml] [--device-map-out FILE]
 //! ```
+//!
+//! **The device map** (issue #561). `--parts` is a shorthand: its regions stand for that many identical devices on
+//! one wired network, and that device map is generated. `--devices` takes a `device.yaml` (or the same whole
+//! number); it must have as many devices as `--parts` has regions, and is otherwise not used by this tool, which
+//! runs the regions on the PC's worker threads. `--device-map-out FILE` writes the device map of the run (the one
+//! given, or the generated one). A wrong device map is one line of JSON on the standard error output, exit code 1.
 //!
 //! It prints the grid, the bytes of state (19 f64 populations in two copies per cell), the split,
 //! then, after the run, the SHA-256 of the final populations in cell order (the same for every split,
@@ -122,6 +129,7 @@ fn main() -> ExitCode {
     let mut speed = 0.04;
     let mut block = 1u64;
     let mut resume = false;
+    let (mut devices, mut device_map_out): (Option<String>, Option<String>) = (None, None);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let parsed = (|| -> Result<(), String> {
@@ -142,6 +150,8 @@ fn main() -> ExitCode {
                 "--block" => block = v.parse().map_err(|e| format!("--block: {e}"))?,
                 "--tau" => tau = v.parse().map_err(|e| format!("--tau: {e}"))?,
                 "--speed" => speed = v.parse().map_err(|e| format!("--speed: {e}"))?,
+                "--devices" => devices = Some(v.clone()),
+                "--device-map-out" => device_map_out = Some(v.clone()),
                 other => return Err(format!("unknown option {other}")),
             }
             i += 2;
@@ -154,6 +164,30 @@ fn main() -> ExitCode {
     }
     let problem = Flow3dProblem::room(grid, tau, speed);
     let tiling = Tiling::new(grid, parts);
+    // the device map: the one given, or the one the regions of --parts stand for
+    let map = (|| {
+        use dyne_split::device_map::DeviceMapInput;
+        use dyne_split::error::SplitError;
+        let number = match devices.as_deref() {
+            Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(v.parse::<usize>().map_err(|_| SplitError::bad_input("--devices", "the number of devices is too large"))?)
+            }
+            _ => None,
+        };
+        let text = match (&devices, number) {
+            (Some(path), None) => Some(std::fs::read_to_string(path).map_err(|e| SplitError::bad_input(path.clone(), e.to_string()))?),
+            _ => None,
+        };
+        let map = DeviceMapInput::for_count(number, text.as_deref(), Some(tiling.regions().len()))?;
+        if let Some(path) = &device_map_out {
+            std::fs::write(path, &map.yaml).map_err(|e| SplitError::bad_input(path.clone(), e.to_string()))?;
+        }
+        Ok::<_, SplitError>(map)
+    })();
+    if let Err(e) = map {
+        eprintln!("{}", e.to_json());
+        return ExitCode::from(1);
+    }
     println!("grid {}x{}x{} = {} cells, tau {tau}, inlet speed {speed}", grid[0], grid[1], grid[2], problem.len());
     println!("state {} bytes (19 f64 populations, two copies per cell)", problem.state_bytes());
     println!(

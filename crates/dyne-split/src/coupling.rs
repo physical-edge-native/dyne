@@ -471,6 +471,23 @@ impl CouplingGraph {
         pairs.iter().copied().filter(|&(a, b)| pairs.binary_search(&(b, a)).is_err()).collect()
     }
 
+    /// The graph with its attributes taken away, as a control for checking that a split uses the structure: every
+    /// coupling goes both ways, has strength 1 (factor 1), kind `Info` and span 1, and every field reaches 1 hop.
+    /// Units, bytes, time scales and everything else stay. A split of this graph that equals the split of the
+    /// original shows that the attributes were not used.
+    pub fn stripped(&self) -> CouplingGraph {
+        let fields = self.fields.iter().map(|f| Field { reach: Reach::Finite { hops: 1 }, ..f.clone() }).collect();
+        let mut couplings: Vec<Coupling> = Vec::with_capacity(self.couplings.len());
+        for c in &self.couplings {
+            let plain = |src, dst| Coupling { src, dst, base: Rational::ONE, factor: Rational::ONE, kind: Kind::Info, span: 1, ..c.clone() };
+            couplings.push(plain(c.src, c.dst));
+            if self.coupling(c.dst, c.src).is_none() {
+                couplings.push(plain(c.dst, c.src));
+            }
+        }
+        CouplingGraph::new(fields, self.units.clone(), couplings).expect("a valid graph stays valid")
+    }
+
     /// The same graph in the crate's first form, for the cost model, the checks and the executors: vertex `v` is
     /// unit `v`; `inputs[v]` are the sources of its couplings in increasing order; a vertex's `out_bytes` is the
     /// largest `bytes` among its outgoing couplings (a value is sent once per receiving device). `couplings` is
@@ -540,9 +557,9 @@ pub struct Declared<'a> {
 }
 
 impl Declared<'_> {
-    /// The defaults: field 0 reaching 1 hop, explicit, one update per second, `Info` couplings that never stop
-    /// mattering (`Inf` is the weakest claim: it allows no cut that a finite time scale would forbid... it is the
-    /// caller's to replace when the model has a time scale).
+    /// The defaults: field 0 reaching 1 hop, explicit, one update per second, `Info` couplings with no time scale
+    /// of their own (`Inf`). A model with a time scale declares it; a model of a conserved quantity declares
+    /// `Flux`.
     pub fn new() -> Self {
         Declared {
             field: Field::new(0, Reach::Finite { hops: 1 }),
@@ -641,6 +658,20 @@ mod tests {
         let mut c5 = c;
         c5[0].timescale_s = Timescale::Seconds(Rational::ZERO);
         assert!(CouplingGraph::new(f, u, c5).is_err());
+    }
+
+    #[test]
+    fn stripped_takes_the_attributes_away() {
+        let fields = vec![Field::new(0, Reach::Global)];
+        let units = (0..3).map(|i| Unit::new(i, 0, 1, 8, Rational::ONE)).collect();
+        let mut far = Coupling::new(0, 2, r(1, 9), Timescale::Inf, Kind::Flux, 8);
+        far.span = 2;
+        let g = CouplingGraph::new(fields, units, vec![Coupling::new(0, 1, r(1, 4), Timescale::Inf, Kind::Flux, 8), far]).unwrap();
+        let s = g.stripped();
+        assert_eq!(s.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>(), [(0, 1), (0, 2), (1, 0), (2, 0)]);
+        assert!(s.couplings().iter().all(|c| c.kind == Kind::Info && c.strength() == Rational::ONE && c.span == 1 && c.bytes == 8));
+        assert_eq!(s.fields()[0].reach, Reach::Finite { hops: 1 });
+        assert_ne!(s, g);
     }
 
     #[test]

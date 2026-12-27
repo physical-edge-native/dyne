@@ -46,8 +46,11 @@ pub mod device_graph;
 pub mod device_map;
 pub mod coupling;
 pub mod dcg;
+pub mod entries;
 pub mod error;
 pub mod exec;
+#[cfg(feature = "std")]
+pub mod global;
 pub mod instructions;
 pub mod json;
 #[cfg(feature = "std")]
@@ -57,6 +60,7 @@ pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
 pub mod placement;
+pub mod problem_file;
 pub mod rational;
 pub mod resource;
 pub mod sha256;

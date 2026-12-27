@@ -117,9 +117,57 @@ devices:
 Class `cpu` because the existing commands that take a number of devices run Dyne's 64-bit solvers on a PC. The ids
 are padded to four digits so that their order by bytes is their order by number.
 
+## The existing commands and the device map
+
+Decided by the coordinating agent for today; question A-7 stays open for the maintainer.
+
+- **`--devices VALUE`** in `dyne-split-run`, `dyne-split-plan` and `dyne-split-compare --predict`: a whole number is
+  the shorthand that generates the device map of that many identical devices on one wired network; anything else
+  is the path of a `device.yaml` (`DeviceMapInput::from_arg`). A device map that cannot be read or is wrong is the
+  JSON error on the standard error output, exit status 1.
+- **`dyne-split-run`** takes one of three inputs, always with a device map (without `--devices`,
+  `E_NO_DEVICE_MAP`):
+  - `--dynm FILE`, a trained network. `--split match` matches its graph (`entries::mlp`) against the device map
+    (`plan::partition_graph`) and runs the matched split with the bit-exact check. It is the default when
+    `--devices` is a `device.yaml`. `rows`, `layers`, `greedy`, `multilevel` and `all` (those four) stay by name as
+    baselines; with the shorthand `--devices N` the default stays `all` and the output is what it was (question
+    A-11). With a `device.yaml`, the printed cost model's devices and links are `DeviceGraph::to_devices()`; with
+    the shorthand, the tool's old placeholder figures (question A-12).
+  - `--problem FILE.toml`, a built-in solver's problem (`problem_file`). Matched and planned by
+    `plan::partition_instance`, then run for the file's steps and compared bit for bit with one device. The tool
+    has arithmetic for `heat` and `wave` with uniform coefficients and no solid cells, in 1 to 3 dimensions (the
+    explicit step of the template; outside the grid a neighbour is the point itself, 0, or the far side). Other
+    solvers, coefficients per place and solid cells stop with `E_MODE_UNSUPPORTED`, or with `--plan-only yes` get
+    their plan without a run. The problem file gives no initial values: the run starts from 1 in the central third
+    of the grid and 0 elsewhere, and says so in its output.
+  - `--from-graph FILE.dcg` (REQ-IR-6), a coupling graph file. Matched and planned; not run, because a graph file
+    carries no arithmetic.
+
+  `--out DIR` writes `device.yaml` (given or generated), `resource.yaml`, and for a matched split `plan.json` and
+  the parts' descriptions, all or nothing (`error::StagedDir`); a run that is not bit-exact writes nothing.
+- **`dyne-split-plan`**: the number of devices in `--split` (`rect:PXxPY`, `rows:N`, `greedy:N`, a list of speeds)
+  is the same shorthand when `--devices` is not given, and must agree with the device map when it is. `DIR` gets
+  `device.yaml` and `resource.yaml` next to the boards' files. `--split best` takes the cost model's devices from a
+  written device map. `--split match` (needs `--devices`) matches the boards' model against the device map
+  (`entries::vertex_model` with declared attributes: flux of strength `r` or `(c·dt/h)²` for the grids; no time
+  scale, since the options give none) and writes the boards' files for that split together with `plan.json`. The
+  boards' files and checksums of every existing invocation are unchanged. No `--from-graph` or `--problem` here
+  or in `dyne-split-compare`: the boards' files and the cost table need the tool's own models.
+- **Where the generated device map is recorded:** as the file `device.yaml` in the output directory, whose SHA-256
+  is the plan's `input.device_yaml_sha256` (the plan itself has no field for the text).
+- **`dyne-sim`** (`--nodes N`, default 16) and **`dyne-native-flow3d`** (`--parts NxMxK`): the number is the
+  shorthand. Both take `--devices device.yaml` (or the whole number), which must give the same number of devices
+  (`DeviceMapInput::for_count`), and `--device-map-out FILE`, which writes the device map of the run, given or
+  generated. Both use only the number of devices: `dyne-sim` simulates its own network from its options, and
+  `dyne-native-flow3d` runs the regions on the PC's threads. Their printed results are unchanged.
+  `dyne-native-wave2d` and `dyne-native-wave3d` take no number of devices (they study fixed lists of splits).
+- **`dyne-split-compare` without `--predict`** takes no device map: it is a fixed study of built-in cases on
+  built-in device sets, and its table is compared byte for byte in the regression check.
+
 ## Outside area A's files
 
 - `crates/dyne-split/src/lib.rs`: the `pub mod` lines of `device_graph`, `device_map`, `resource`, `sha256`, `yaml`.
 - `crates/dyne-split/Cargo.toml`: the `[[bin]]` entry of `dyne-resource`.
+- `crates/dyne-split/src/bin/dyne-split-run.rs`, `dyne-split-plan.rs`, `dyne-split-compare.rs`, `crates/dyne-sim/src/main.rs`, `crates/dyne-native/src/bin/dyne-native-flow3d.rs`: the device map (assigned to area A by the coordinating agent).
 - Nothing was added to `rational.rs` or `error.rs`.
 - `crates/dyne-split/src/sha256.rs` and `yaml.rs` are new and shared (the coupling graph's hash uses `sha256`).
