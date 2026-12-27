@@ -119,8 +119,8 @@ fn one_way_pair(n: usize, pinned: bool) -> Demand {
     let mut units = vec![unit(0, 250); n];
     units.extend(vec![unit(1, 1000); n]);
     if pinned {
-        units[..n].iter_mut().for_each(|u| u.pin = Some("node-0".into()));
-        units[n..].iter_mut().for_each(|u| u.pin = Some("node-1".into()));
+        units[..n].iter_mut().for_each(|u| u.pin = Some("node0".into()));
+        units[n..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
     }
     let mut d = Demand { units, edges: Vec::new(), fields: vec![field("field 0"), field("field 1")] };
     for i in 0..n {

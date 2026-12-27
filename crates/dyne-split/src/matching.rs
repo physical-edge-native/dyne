@@ -198,10 +198,10 @@ impl Supply {
     /// The device map `--nodes N` stands for: `n` identical devices on one wired network.
     pub fn uniform(n: usize, flops: u64, memory_bytes: u64, capacity_bps: u64, latency_ns: u64) -> Supply {
         let devices = (0..n)
-            .map(|i| SupplyDevice { id: format!("node-{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), pos: None, alive: true })
+            .map(|i| SupplyDevice { id: format!("node{i}"), flops, memory_bytes, cloud: false, sensors: Vec::new(), pos: None, alive: true })
             .collect();
         let networks = vec![SupplyNetwork {
-            id: "wired-0".to_string(),
+            id: "lan".to_string(),
             wireless: false,
             capacity_bps,
             latency_ns,
@@ -1438,7 +1438,17 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
         let cands = search(&ctx, settings)?;
         Ok((ctx, cands))
     };
+    // how many groups of units can be separated: with fewer than devices, the spare devices are not used even
+    // with parts = all (REQ-SP-7); the fastest are kept, lower number first among equals
+    let groups = context(demand, supply, settings, all.clone())?.blocks.len();
     let (ctx, cands) = match settings.parts {
+        Parts::All if groups < nd => {
+            let mut by_speed = all.clone();
+            by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
+            let mut used = by_speed[..groups].to_vec();
+            used.sort_unstable();
+            run(used)?
+        }
         Parts::All => run(all)?,
         Parts::Auto => {
             // the k fastest devices for several k (lower number first among equals); the best objective wins, fewer

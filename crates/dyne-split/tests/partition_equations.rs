@@ -175,7 +175,8 @@ fn a_name_changes_nothing_and_another_device_map_changes_the_split() {
     // the generated map of --nodes is recorded in the plan
     let nodes = DeviceMapInput::from_nodes(4).unwrap();
     let p = partition_instance(&equations::heat(), &instance(&grid), &nodes, &Settings::default(), &PlanOptions::default()).unwrap();
-    assert!(p.plan.analysis.notes.iter().any(|n| n.contains("--nodes 4")));
+    assert_eq!(p.plan.input.generated_device_yaml.as_deref(), Some(nodes.yaml.as_str()));
+    assert!(heat.plan.input.generated_device_yaml.is_none());
 }
 
 /// Prints the decisions of one plan, for the status report (`-- --nocapture print_example`).
@@ -252,4 +253,24 @@ fn a_plan_runs_bit_exact_and_exchanges_what_it_says() {
     let problem = p.demand.problem();
     let e = run_partitioned(&p, &Heat { problem: &problem }, 1, None).unwrap_err();
     assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED");
+}
+
+#[test]
+fn a_graph_given_directly_gives_the_plan_only_and_spare_devices_stay_unused() {
+    use dyne_split::plan::{partition_graph, Provenance};
+    let made = dyne_split::template::instantiate(&equations::fourth_order(), &instance(&[16, 8])).unwrap();
+    let devices = DeviceMapInput::from_yaml(ROOM).unwrap();
+    let p = partition_graph(&made.graph, &devices, &Settings::default(), &Provenance::direct(), &PlanOptions::default()).unwrap();
+    // no update rule: no part descriptions, stability not applicable, distances counted on the graph
+    assert!(p.artifacts.is_empty());
+    assert!(p.plan.parts.iter().all(|x| x.artifact.is_none() && x.artifact_sha256.is_none()));
+    assert_eq!(p.plan.guarantees.stability.status, "not_applicable");
+    assert!(p.plan.interfaces.iter().all(|i| i.exchange.halo_width == 1));
+    assert!(p.plan.to_json().contains("\"artifact\":null"));
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&p.plan.to_json()).unwrap(), p.plan);
+    // three units that can be separated, four devices: one device stays unused and the plan says which
+    let small = dyne_split::template::instantiate(&equations::heat(), &instance(&[3])).unwrap();
+    let p = partition_graph(&small.graph, &devices, &Settings::default(), &Provenance::direct(), &PlanOptions::default()).unwrap();
+    assert_eq!(p.plan.parts.len(), 3);
+    assert!(p.plan.decisions.iter().any(|d| d.evidence.iter().any(|(k, v)| k == "unused_devices" && v == "mcu-3")));
 }
