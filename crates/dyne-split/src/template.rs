@@ -818,7 +818,7 @@ fn finish(
                 }
             }
         }
-        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form });
+        fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form, role: crate::coupling::FieldRole::Local });
     }
     let graph = CouplingGraph::new(fields, units, couplings)?;
     Ok(Instantiated {

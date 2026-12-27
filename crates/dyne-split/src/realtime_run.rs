@@ -18,8 +18,8 @@
 //!
 //! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
 //! single-device run; [`RealtimeRun::error`] gives the relative L2 difference after every step
-//! (`|x - reference| / |reference|` over all values), and [`RealtimeRun::within`] whether every step is within the
-//! tolerance (1e-5 by default; 1e-3 is the default for arithmetic converted to fixed point; both are settings of
+//! (`|x - reference| / |reference|` over all values), and [`RealtimeRun::within`] whether the final state is within
+//! the tolerance (1e-5 by default; 1e-3 is the default for arithmetic converted to fixed point; both are settings of
 //! [`RealtimeOptions`]). Per exchange the run counts the messages that were late and lost and the steps at which
 //! the receiver went on with an older value.
 //!
@@ -83,8 +83,10 @@ pub struct RealtimeRun {
     pub error: Vec<f64>,
     /// The largest of [`RealtimeRun::error`].
     pub worst_error: f64,
+    /// The error of the final state: the one the mode's requirement is about.
+    pub final_error: f64,
     pub tolerance: f64,
-    /// Every step is within the tolerance.
+    /// The final state is within the tolerance of the single-device run's.
     pub within: bool,
     /// One entry per flow of the table, in the table's order.
     pub deliveries: Vec<Delivery>,
@@ -354,8 +356,119 @@ pub fn run_builtin_realtime(
     }
     let error: Vec<f64> = states.iter().zip(&reference).map(|(x, r)| relative_l2(x, r)).collect();
     let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
-    let within = worst_error <= options.tolerance;
-    Ok(RealtimeRun { states, error, worst_error, tolerance: options.tolerance, within, deliveries })
+    let final_error = error.last().copied().unwrap_or(0.0);
+    let within = final_error <= options.tolerance;
+    Ok(RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within, deliveries })
+}
+
+/// The arrival step of a message sent for step `s` over a path with the delay `delay_steps` (the path's delay
+/// divided by the time step): a message is used from the first step that starts after it has arrived, so even a
+/// short delay makes it available one step later, `s + floor(delay_steps) + 1`. A delay of zero is the exact
+/// mode's hand-over: the step itself.
+pub fn arrival_after(delay_steps: crate::rational::Rational, s: u64) -> u64 {
+    if delay_steps.is_zero() {
+        s
+    } else {
+        s + (delay_steps.num() / delay_steps.den()) as u64 + 1
+    }
+}
+
+/// Messages dropped on purpose, for tests: each send is lost with the probability `rate`, decided by a fixed
+/// function of `seed`, the exchange, the step and the attempt, so a run can be repeated exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drops {
+    /// Between 0 and 1.
+    pub rate: crate::rational::Rational,
+    pub seed: u64,
+}
+
+impl Drops {
+    /// Whether the `attempt`-th send of the message of `step` over `exchange` is lost.
+    pub fn lost(&self, exchange: usize, step: u64, attempt: u64) -> bool {
+        // SplitMix64 over the four numbers
+        let mut x = self.seed;
+        for v in [exchange as u64, step, attempt] {
+            x = x.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(v.wrapping_mul(0xbf58476d1ce4e5b9));
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+            x ^= x >> 31;
+        }
+        // x / 2^64 < rate
+        let (num, den) = (self.rate.num(), self.rate.den());
+        if num >= den {
+            return true;
+        }
+        match (x as u128).checked_mul(den) {
+            Some(lhs) => lhs < num << 64,
+            None => (x as f64) < self.rate.to_f64() * 18446744073709551616.0,
+        }
+    }
+}
+
+/// The observed strength of a network from what arrives over it: every 10 misses in a row halve it (not below
+/// 1/20); 100 arrivals in a row put it back to the declared value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrengthObserver {
+    pub declared: crate::rational::Rational,
+    pub observed: crate::rational::Rational,
+    miss_run: u64,
+    hit_run: u64,
+}
+
+impl StrengthObserver {
+    pub fn new(declared: crate::rational::Rational) -> StrengthObserver {
+        StrengthObserver { declared, observed: declared, miss_run: 0, hit_run: 0 }
+    }
+
+    /// Records one message; returns the new observed strength when it changed.
+    pub fn record(&mut self, arrived: bool) -> Option<crate::rational::Rational> {
+        use crate::rational::Rational;
+        let before = self.observed;
+        if arrived {
+            self.miss_run = 0;
+            self.hit_run += 1;
+            if self.hit_run >= 100 {
+                self.observed = self.declared;
+            }
+        } else {
+            self.hit_run = 0;
+            self.miss_run += 1;
+            if self.miss_run % 10 == 0 {
+                let floor = Rational::new(1, 20).expect("a constant");
+                let half = self.observed.checked_div(Rational::from_int(2)).unwrap_or(floor);
+                self.observed = half.max(floor);
+            }
+        }
+        (self.observed != before).then_some(self.observed)
+    }
+}
+
+/// The run statistics of one interface: what its two directions add up to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceStats {
+    pub interface: usize,
+    /// Sends repeated in exact mode.
+    pub resent: u64,
+    /// Messages that did not arrive in real-time mode.
+    pub missed: u64,
+}
+
+/// `missed` per interface from a real-time run's deliveries.
+pub fn missed_by_interface(deliveries: &[Delivery]) -> Vec<InterfaceStats> {
+    let mut out: BTreeMap<usize, InterfaceStats> = BTreeMap::new();
+    for d in deliveries {
+        out.entry(d.interface).or_insert(InterfaceStats { interface: d.interface, resent: 0, missed: 0 }).missed += d.lost;
+    }
+    out.into_values().collect()
+}
+
+/// `resent` per interface from an exact run's resends.
+pub fn resent_by_interface(resends: &[Resends]) -> Vec<InterfaceStats> {
+    let mut out: BTreeMap<usize, InterfaceStats> = BTreeMap::new();
+    for r in resends {
+        out.entry(r.interface).or_insert(InterfaceStats { interface: r.interface, resent: 0, missed: 0 }).resent += r.resent;
+    }
+    out.into_values().collect()
 }
 
 /// What resending cost on one directed exchange.

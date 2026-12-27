@@ -51,12 +51,15 @@ pub struct Unit {
     pub group: Option<GroupId>,
     /// The kind of sensor whose readings this unit's computation uses directly.
     pub sensor: Option<String>,
+    /// The zone the unit is in (a room's name, as in the device map's `zone`): a unit with a sensor and a zone
+    /// goes to a device of that zone.
+    pub zone: Option<String>,
 }
 
 impl Unit {
     /// A unit with the required attributes and none of the optional ones.
     pub fn new(id: UnitId, field: FieldId, compute: u64, memory: u64, rate_hz: Rational) -> Unit {
-        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None }
+        Unit { id, field, compute, memory, rate_hz, pin: None, pos: None, group: None, sensor: None, zone: None }
     }
 }
 
@@ -220,6 +223,33 @@ impl ExchangeForm {
     }
 }
 
+/// What a field is in a split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FieldRole {
+    /// Its units are split over the devices.
+    #[default]
+    Local,
+    /// Its units are the global component: they go to one device together and are not part of the balance.
+    Global,
+}
+
+impl FieldRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            FieldRole::Local => "local",
+            FieldRole::Global => "global",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<FieldRole> {
+        match s {
+            "local" => Some(FieldRole::Local),
+            "global" => Some(FieldRole::Global),
+            _ => None,
+        }
+    }
+}
+
 /// Units of one kind of quantity: a temperature field, a pressure field, a layer's outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -236,11 +266,14 @@ pub struct Field {
     /// `exchange.form`, so it is part of the graph's content (canonical bytes and hash): the same graph always
     /// gives the same plan. A graph given without it means `Values`.
     pub form: ExchangeForm,
+    /// Whether the field's units are split (`Local`) or are the global component (`Global`). Part of the graph's
+    /// content.
+    pub role: FieldRole,
 }
 
 impl Field {
     pub fn new(id: FieldId, reach: Reach) -> Field {
-        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new(), form: ExchangeForm::Values }
+        Field { id, reach, solve: Solve::Explicit, conserved: None, label: String::new(), form: ExchangeForm::Values, role: FieldRole::Local }
     }
 }
 
@@ -436,6 +469,16 @@ impl CouplingGraph {
     /// The pinned units with their devices, in increasing order of unit.
     pub fn pins(&self) -> Vec<(UnitId, &str)> {
         self.units.iter().filter_map(|u| u.pin.as_deref().map(|p| (u.id, p))).collect()
+    }
+
+    /// The units that have a zone, with the zone, in increasing order of unit.
+    pub fn zones(&self) -> Vec<(UnitId, &str)> {
+        self.units.iter().filter_map(|u| u.zone.as_deref().map(|z| (u.id, z))).collect()
+    }
+
+    /// The fields whose units are the global component, in increasing order.
+    pub fn global_fields(&self) -> Vec<FieldId> {
+        self.fields.iter().filter(|f| f.role == FieldRole::Global).map(|f| f.id).collect()
     }
 
     /// The units that use a sensor directly, with the sensor's kind, in increasing order of unit.
