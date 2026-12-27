@@ -11,7 +11,8 @@
 //!   the bias.
 //! - `MatMul`, `Gemm`: over the inner index; `Gemm` then multiplies by `alpha` (if not 1) and adds `beta * C`.
 //! - `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `ReduceSum`: over the window or the reduced axes in
-//!   row-major order, then one division. `MaxPool`: the first largest element of the window.
+//!   row-major order, then one division (an average by the elements inside the input, or, if it counts the
+//!   padding, by the size of the kernel). `MaxPool`: the first largest element of the window.
 //! - `Softmax`: `exp(x - max)` divided by the sum of these over the row. `LayerNormalization`: the mean, then the
 //!   mean of the squared differences, then `(x - mean) / sqrt(var + epsilon) * scale + bias`.
 //! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.

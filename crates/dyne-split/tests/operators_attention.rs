@@ -332,3 +332,56 @@ fn an_embedding_is_read_by_indices_given_at_run_time() {
     let bytes = model_with(&nodes, &[], &[Input { name: "x", int: false, dims: &[Some(5), Some(4)] }, Input { name: "tokens", int: true, dims: &[Some(3)] }], &["y"], true, 17);
     assert_eq!(OpGraph::from_onnx(&bytes, &[]).unwrap_err().code, ErrorCode::DynamicShape);
 }
+
+#[test]
+fn the_extra_outputs_of_a_layer_normalisation() {
+    // the mean of every row and 1 / sqrt(variance + epsilon), with the normalised axis kept as 1
+    let (scale, bias) = (numbers_in(1, 4, 0.5, 1.5), numbers(2, 4));
+    let nodes = [node_with_outputs("LayerNormalization", &["x", "s", "b"], &["y", "mean", "inverse"], &[float_attr("epsilon", 1e-3)])];
+    let dims = [Some(3), Some(4)];
+    let bytes = model_with(&nodes, &[tensor("s", &[4], &scale, true), tensor("b", &[4], &bias, true)], &[Input { name: "x", int: false, dims: &dims }], &["y", "mean", "inverse"], true, 17);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let x = input(&[3, 4], 3, true);
+    let out = infer(&g, &[x.clone()]).unwrap();
+    assert_eq!((out[1].dims.clone(), out[2].dims.clone()), (vec![3, 1], vec![3, 1]));
+    let eps = f64::from(1e-3f32);
+    for row in 0..3 {
+        let r = &x.data[row * 4..row * 4 + 4];
+        let mean = (((0.0 + r[0]) + r[1]) + r[2] + r[3]) / 4.0;
+        let d: Vec<f64> = r.iter().map(|v| v - mean).collect();
+        let var = (((0.0 + d[0] * d[0]) + d[1] * d[1]) + d[2] * d[2] + d[3] * d[3]) / 4.0;
+        assert_eq!(out[1].data[row].to_bits(), mean.to_bits());
+        assert_eq!(out[2].data[row].to_bits(), (1.0 / (var + eps).sqrt()).to_bits());
+        assert_eq!(out[0].data[row * 4].to_bits(), (d[0] / (var + eps).sqrt() * scale[0] + bias[0]).to_bits());
+    }
+    // the evaluator gives the three outputs too, with the same bits
+    let by_node = dyne_split::onnx_run::Model::from_bytes(&bytes).unwrap().run(&[x.clone()]).unwrap();
+    assert!(same_bits(&by_node, &out));
+    // split and trained with all three as outputs
+    let targets = [input(&[3, 4], 4, true), input(&[3, 1], 5, true), input(&[3, 1], 6, true)];
+    check_split(&g, &[x.clone()], &targets);
+    check_gradients(&g, &[x], &targets, 1e-6, 1e-6);
+}
+
+#[test]
+fn a_cast_in_the_evaluator_changes_the_type() {
+    use dyne_split::onnx_run::Model;
+    // 64-bit numbers to 32 bits (rounded), to whole numbers (towards zero), and whole numbers to 32 bits
+    let run = |to: i64, int: bool, values: &[f64]| {
+        let dims = [Some(values.len())];
+        let bytes = model_with(&[node("Cast", &["x"], "y", &[int_attr("to", to)])], &[], &[Input { name: "x", int, dims: &dims }], &["y"], true, 17);
+        let x = Tensor::new(if int { Dtype::I64 } else { Dtype::F64 }, vec![values.len()], values.to_vec()).unwrap();
+        Model::from_bytes(&bytes).unwrap().run(&[x]).unwrap().remove(0)
+    };
+    let narrow = run(1, false, &[0.1, -2.5]);
+    assert_eq!((narrow.dtype, narrow.data.clone()), (Dtype::F32, vec![f64::from(0.1f32), -2.5]));
+    let whole = run(7, false, &[2.9, -2.9]);
+    assert_eq!((whole.dtype, whole.data.clone()), (Dtype::I64, vec![2.0, -2.0]));
+    assert_eq!(run(1, true, &[3.0, -4.0]).dtype, Dtype::F32);
+    // a type that is not read is refused with its name
+    let dims = [Some(1)];
+    let bytes = model_with(&[node("Cast", &["x"], "y", &[int_attr("to", 10)])], &[], &[Input { name: "x", int: false, dims: &dims }], &["y"], true, 17);
+    let e = Model::from_bytes(&bytes).unwrap().run(&[Tensor::new(Dtype::F64, vec![1], vec![1.0]).unwrap()]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedDtype);
+    assert!(e.to_json().contains("FLOAT16"));
+}
