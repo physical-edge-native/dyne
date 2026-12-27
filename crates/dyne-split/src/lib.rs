@@ -54,6 +54,8 @@ pub mod dcg;
 pub mod entries;
 pub mod error;
 pub mod exec;
+#[cfg(feature = "std")]
+pub mod fixed;
 pub mod flow_run;
 #[cfg(feature = "std")]
 pub mod global;
