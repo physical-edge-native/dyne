@@ -2,6 +2,7 @@
 //!
 //!     dyne-onnx-ops MODEL.onnx
 //!     dyne-onnx-ops --coverage MODEL.onnx
+//!     dyne-onnx-ops --coverage-by-task MODEL.onnx
 //!     dyne-onnx-ops --supported
 //!
 //! Prints one line per operator, sorted by name: `<operator>\t<count>\t<supported|unsupported>`, and exits with
@@ -18,6 +19,9 @@
 //! uses, supported or not, and a last line `supported kinds: S of K` (kinds of operators, not nodes); exit
 //! status 0.
 //!
+//! `--coverage-by-task` prints, per operator, whether a model using it can be run (inference) and whether it can
+//! also be trained: `<op>\t<count>\tinference:<yes|no>\ttraining:<yes|no>`, and a last line with both shares.
+//!
 //! `--supported` prints the supported operators, one per line, sorted.
 //!
 //! Only the list of nodes is read (`dyne_split::onnx_ops`), not the weights. `scripts/onnx_import.py` runs this
@@ -31,7 +35,7 @@ use dyne_split::onnx_ops::{check_model, scan_file, SUPPORTED_OPS};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("dyne-onnx-ops MODEL.onnx | --coverage MODEL.onnx | --supported");
+        println!("dyne-onnx-ops MODEL.onnx | --coverage MODEL.onnx | --coverage-by-task MODEL.onnx | --supported");
         return;
     }
     if args.len() == 1 && args[0] == "--supported" {
@@ -50,8 +54,15 @@ fn main() {
         }
         return;
     }
+    if args.len() == 2 && args[0] == "--coverage-by-task" {
+        match scan_file(&args[1]) {
+            Ok(coverage) => print!("{}", coverage.to_text_by_task()),
+            Err(e) => e.exit(),
+        }
+        return;
+    }
     if args.len() != 1 {
-        SplitError::bad_input("command line", "usage: dyne-onnx-ops MODEL.onnx | --coverage MODEL.onnx | --supported").exit();
+        SplitError::bad_input("command line", "usage: dyne-onnx-ops MODEL.onnx | --coverage MODEL.onnx | --coverage-by-task MODEL.onnx | --supported").exit();
     }
     match check_model(&args[0]) {
         Ok(coverage) => print!("{}", coverage.to_text()),
