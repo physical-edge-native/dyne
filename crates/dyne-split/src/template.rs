@@ -205,6 +205,9 @@ pub struct FieldLink {
 pub struct Template {
     pub fields: Vec<FieldTemplate>,
     pub links: Vec<FieldLink>,
+    /// Sets of fields whose units at the same grid point form a constraint group (they stay on one device): a
+    /// carried quantity's unit with the flow's unit of the same cell.
+    pub groups: Vec<Vec<usize>>,
 }
 
 fn canonical_entry(o: &mut String, e: &StencilEntry) {
@@ -236,7 +239,7 @@ fn reach_text(r: Reach) -> String {
 impl Template {
     /// A template of one field.
     pub fn single(field: FieldTemplate) -> Template {
-        Template { fields: vec![field], links: Vec::new() }
+        Template { fields: vec![field], links: Vec::new(), groups: Vec::new() }
     }
 
     /// The template's canonical bytes: everything but the fields' display names, with stencil entries and links
@@ -314,7 +317,22 @@ impl Template {
             .collect();
         links.sort();
         o.push_str(&links.join(","));
-        o.push_str("]}\n");
+        o.push(']');
+        // (a template without groups keeps the text it had before groups existed)
+        if !self.groups.is_empty() {
+            let mut groups: Vec<String> = self
+                .groups
+                .iter()
+                .map(|g| {
+                    let mut g = g.clone();
+                    g.sort_unstable();
+                    format!("[{}]", g.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","))
+                })
+                .collect();
+            groups.sort();
+            let _ = write!(o, ",\"groups\":[{}]", groups.join(","));
+        }
+        o.push_str("}\n");
         o
     }
 
@@ -668,6 +686,11 @@ fn check_instance(t: &Template, inst: &ProblemInstance) -> Result<(), GraphError
             return bad(format!("fields[{i}].stencil"), "a stencil entry must point away from the unit itself");
         }
     }
+    for (i, g) in t.groups.iter().enumerate() {
+        if g.len() < 2 || g.iter().any(|&f| f >= t.fields.len()) {
+            return bad(format!("groups[{i}]"), "a group names two or more fields of the template");
+        }
+    }
     for (i, l) in t.links.iter().enumerate() {
         if l.from >= t.fields.len() || l.to >= t.fields.len() || l.from == l.to {
             return bad(format!("links[{i}]"), "a link joins two different fields of the template");
@@ -877,6 +900,18 @@ fn finish(
             }
         }
         fields.push(Field { id: i as u32, reach: f.reach, solve: f.solve, conserved: f.conserved.clone(), label: f.name.clone(), form: f.form, role: crate::coupling::FieldRole::Local });
+    }
+    // the units of grouped fields at one grid point share a group, numbered by the first field's unit
+    for g in &template.groups {
+        for p in 0..instance.points() {
+            let members: Vec<u64> = g.iter().filter_map(|&f| unit_of[f][p]).collect();
+            if members.len() > 1 {
+                let number = *members.iter().min().expect("not empty");
+                for u in members {
+                    units[u as usize].group = Some(number);
+                }
+            }
+        }
     }
     for (i, m) in instance.marks.iter().enumerate() {
         let Some(u) = unit_of[m.field][m.point] else {
@@ -1293,6 +1328,54 @@ pub mod equations {
         Template::single(f)
     }
 
+    /// The lattice Boltzmann method on a 2D grid (nine directions): as [`lbm`], with what a 2D solver keeps and
+    /// sends: nine populations per cell (72 bytes).
+    pub fn lbm2d() -> Template {
+        let mut t = lbm();
+        let f = &mut t.fields[0];
+        f.name = "lattice Boltzmann (2D)".to_string();
+        f.memory = 9 * 8;
+        for e in f.stencil.iter_mut() {
+            e.bytes = 72;
+        }
+        t
+    }
+
+    /// The airflow with a quantity it carries (a gas concentration, a temperature): field 0 is the lattice
+    /// Boltzmann airflow (2D: [`lbm2d`]; on a 3D grid give `three_d = true` for [`lbm`]), field 1 the carried scalar,
+    /// moved by the upwind scheme with the airflow's velocity. A cell's two units share a group. The scalar reads
+    /// its neighbours along the axes either way (the flow can turn), with strength `u_ref dt / dx` for the
+    /// coefficient `u_ref`, the largest speed expected (the real speeds are the airflow's result), and it reads the
+    /// airflow's populations of its own cell and of those neighbours (the face velocities). Coefficients: `tau`,
+    /// `u_ref`. Run by `transport_run`.
+    pub fn lbm_with_scalar(three_d: bool) -> Template {
+        let mut t = if three_d { lbm() } else { lbm2d() };
+        let air_bytes = t.fields[0].stencil[0].bytes;
+        let s = Formula::of(&[("u_ref", 1), ("dt", 1), ("dx", -1)]);
+        let mut scalar = field("carried scalar", both_ways(|_| s.clone(), |_| Some(Formula::of(&[("dx", 1), ("u_ref", -1)])), 1, 8));
+        scalar.conserved = Some("concentration".to_string());
+        scalar.stability = vec![Stability {
+            quantity: "u_ref dt / dx".to_string(),
+            value: s.clone(),
+            limit: Formula::of(&[("ndim", -1)]),
+            above: false,
+            necessary_only: false,
+            axis: None,
+        }];
+        let one = Formula::constant(Rational::ONE);
+        let dt = Some(Formula::of(&[("dt", 1)]));
+        let mut links = vec![FieldLink { from: 0, to: 1, entry: StencilEntry::new([0, 0, 0], one.clone(), dt.clone(), air_bytes), kind: Kind::Info }];
+        for e in AXES {
+            for sign in [-1, 1] {
+                links.push(FieldLink { from: 0, to: 1, entry: StencilEntry::new([e[0] * sign, e[1] * sign, e[2] * sign], one.clone(), dt.clone(), air_bytes), kind: Kind::Info });
+            }
+        }
+        t.fields.push(scalar);
+        t.links = links;
+        t.groups = vec![vec![0, 1]];
+        t
+    }
+
     /// Diffusion that passes more easily along some axes. Coefficients `alpha_x`, `alpha_y`, `alpha_z` (m²/s).
     /// As [`heat`], with each axis' own coefficient; stable when every `alpha_a dt / dx² <= 1 / (2 d)`.
     pub fn anisotropic_diffusion() -> Template {
@@ -1424,7 +1507,7 @@ pub mod equations {
             entry: StencilEntry::new([0, 0, 0], Formula::of(&[("gamma", 1), ("dt", 1)]), Some(Formula::of(&[("gamma", -1)])), 8),
             kind: Kind::Info,
         };
-        Template { fields: vec![source, driven], links: vec![link] }
+        Template { fields: vec![source, driven], links: vec![link], groups: Vec::new() }
     }
 }
 

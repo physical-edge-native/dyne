@@ -81,3 +81,48 @@ fn faults_are_reported() {
     table.flows.truncate(1);
     assert_eq!(code(run_transport(&inst, &[1.0; 144], &[1.0; 144], &table, 2).unwrap_err()), "E_PLAN_INVALID");
 }
+
+#[test]
+fn a_two_dimensional_airflow_carries_a_concentration_in_the_two_field_plan() {
+    use dyne_split::template::equations::lbm_with_scalar;
+    let (nx, ny) = (16usize, 12usize);
+    let inst = ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1)).with("tau", r(3, 5)).with("u_ref", r(1, 10));
+    let n = nx * ny;
+    let template = lbm_with_scalar(false);
+    let map = DeviceMapInput::from_yaml(&devices(4)).unwrap();
+    let part = partition_instance(&template, &inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    // a cell's airflow unit and its concentration unit share a group, so they are on the same part
+    let graph = dyne_split::template::instantiate(&template, &inst).unwrap().graph;
+    assert_eq!(graph.len(), 2 * n);
+    assert_eq!(graph.groups().len(), n);
+    assert!((0..n).all(|v| graph.unit(v as u64).group == Some(v as u64) && graph.unit((n + v) as u64).group == Some(v as u64)));
+    assert!((0..n).all(|v| part.matching.part[v] == part.matching.part[n + v]));
+    assert!(part.plan.interfaces.iter().all(|i| i.exchange.direction == Flow::Both));
+    let table = part.plan.exchange_table(&part.demand).unwrap();
+    assert_eq!(table.part.len(), 2 * n);
+
+    let density: Vec<f64> = (0..n).map(|i| 1.0 + if i % nx < nx / 2 { 0.05 } else { 0.0 } + 0.01 * (i / nx) as f64).collect();
+    let scalar: Vec<f64> = (0..n).map(|i| if i % nx < 4 && i / nx < 4 { 1.0 } else { 0.125 }).collect();
+    let steps = 80;
+    let (one, one_air) = run_transport_single(&inst, &density, &scalar, steps).unwrap();
+    let run = run_transport(&inst, &density, &scalar, &table, steps).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    for (s, (a, b)) in run.scalar.iter().zip(&one).enumerate() {
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "the concentration differs at step {}", s + 1);
+    }
+    assert_eq!(run.air.len(), 9 * n);
+    assert!(run.air.iter().zip(&one_air).all(|(x, y)| x.to_bits() == y.to_bits()));
+    let (before, after): (f64, f64) = (scalar.iter().sum(), one[79].iter().sum());
+    assert!(((after - before) / before).abs() < 1e-12);
+    assert_ne!(one[79], scalar);
+    // nine populations per cell both ways every step; the concentration only from the upstream side
+    for m in &run.measured {
+        assert_eq!(m.exchanges, steps);
+        assert_eq!(m.air_bytes_per_exchange % 72, 0);
+        assert!(m.scalar_bytes_max_per_step <= m.air_bytes_per_exchange / 9);
+    }
+    assert!(run.face_turns > 0);
+    // the airflow's own plan (one unit per cell) runs the same thing
+    let air_only = partition_instance(&dyne_split::template::equations::lbm2d(), &inst, &map, &Settings::default(), &PlanOptions::default()).unwrap();
+    let air_table = air_only.plan.exchange_table(&air_only.demand).unwrap();
+    assert_eq!(run_transport(&inst, &density, &scalar, &air_table, steps).unwrap().scalar, one);
+}
