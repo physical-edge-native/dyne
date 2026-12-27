@@ -181,3 +181,45 @@ fn every_operator_has_one_status_and_the_coverage_prints_it() {
     assert_eq!(text.lines().last(), coverage.to_text_by_task().lines().last());
     assert_eq!(coverage.impossible().iter().map(|o| o.op.as_str()).collect::<Vec<_>>(), ["Loop"]);
 }
+
+/// Only in a build with the feature `onnxruntime`, and it needs a Python with the onnx and onnxruntime packages.
+#[cfg(feature = "onnxruntime")]
+#[test]
+fn onnx_runtime_runs_a_block_and_gives_the_functions_values() {
+    use dyne_split::fallback::Runner;
+    use dyne_split::fallback_ort::OrtRunner;
+    use dyne_split::onnx_run::{Dtype, Tensor};
+    let nodes = [node("Relu", &["x"], "a", &[]), node("Sin", &["a"], "b", &[]), node("Cos", &["b"], "c", &[]), node("Relu", &["c"], "y", &[])];
+    let bytes = model(&nodes, &[], &["a", "b", "c"]);
+    let dir = std::env::temp_dir().join(format!("dyne-fallback-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.onnx"), &bytes).unwrap();
+    let block = &find(&bytes).unwrap()[0];
+    let a: Vec<f64> = [0.0f32, 0.25, 0.5, 1.0, 2.0, 3.0].iter().map(|&v| f64::from(v)).collect();
+    let input = Tensor::new(Dtype::F32, vec![2, 3], a.clone()).unwrap();
+    // the tensor's serialised form is read back to the same tensor
+    let back = Tensor::from_bytes(&input.to_bytes()).unwrap();
+    assert_eq!((back.dims.clone(), back.data.clone()), (input.dims.clone(), input.data.clone()));
+    let runner = OrtRunner::new(dir.join("model.onnx"), dir.join("work"));
+    let out = runner.run(block, &[input.clone()]).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].name.as_str(), out[0].dims.clone()), ("c", vec![2, 3]));
+    // cos(sin(a)) in 32-bit arithmetic: within 1e-6 of the 64-bit value
+    for (got, a) in out[0].data.iter().zip(&a) {
+        assert!((got - a.sin().cos()).abs() < 1e-6, "{got} for {a}");
+    }
+    // the same inputs give the same bits again, and the versions are reported
+    let again = runner.run(block, &[input.clone()]).unwrap();
+    assert_eq!(again[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), out[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    let versions = runner.versions().unwrap();
+    assert!(versions.starts_with("onnx ") && versions.contains(" onnxruntime "), "{versions}");
+    // a pinned version that is not the installed one stops the run; a wrong number of inputs too
+    let pinned = OrtRunner::new(dir.join("model.onnx"), dir.join("work")).require_version("0.0.0");
+    assert!(pinned.run(block, &[input.clone()]).unwrap_err().message.contains("0.0.0"));
+    assert!(runner.run(block, &[]).is_err());
+    // without the runner, the block is planned but not run
+    let e = dyne_split::fallback::NoRunner.run(block, &[input]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedOp);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
