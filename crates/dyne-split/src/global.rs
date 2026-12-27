@@ -80,6 +80,24 @@ pub struct GlobalRun {
     pub summary_bytes: u64,
     pub corrections: u64,
     pub correction_bytes: u64,
+    /// The largest residual magnitude at every check, in order (`iterations` values).
+    pub residual_history: Vec<f64>,
+    /// Jacobi sweeps done by every part.
+    pub sweeps_per_part: Vec<u64>,
+    /// The iteration after which the global component was no longer used although the run asked for it
+    /// ([`GlobalOptions::global_until`]); `None` when it was used to the end or never.
+    pub global_lost_after: Option<u64>,
+}
+
+/// Settings of [`solve_plan_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalOptions {
+    /// Use the plan's global component.
+    pub use_global: bool,
+    /// The global component answers only in the first so many iterations; after them the parts go on with their
+    /// exchange and sweeps alone, without summaries and corrections (the global component's device is lost).
+    /// `None`: to the end.
+    pub global_until: Option<u64>,
 }
 
 /// The weights of the system, per unit: `(input, w)` in increasing input order.
@@ -150,6 +168,14 @@ pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u6
 /// `use_global` asks for one; `E_GLOBAL_WITHOUT_COARSE` when the coarse problem cannot be solved (the system does
 /// not fix the level of the solution, for example a periodic box).
 pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global: bool) -> Result<GlobalRun, SplitError> {
+    solve_plan_with(demand, plan, rhs, &GlobalOptions { use_global, global_until: None })
+}
+
+/// [`solve_plan`] with settings: the global component may stop answering after some iterations. The parts then
+/// continue from the values they have; the iteration still converges (it is the one without a global component
+/// from there on), only more slowly. With `global_until: None` this is [`solve_plan`], bit for bit.
+pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], options: &GlobalOptions) -> Result<GlobalRun, SplitError> {
+    let use_global = options.use_global;
     let n = demand.units.len();
     if rhs.len() != n {
         return Err(SplitError::bad_input("rhs", format!("{} values for {} units", rhs.len(), n)));
@@ -226,10 +252,24 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
         summary_bytes: 0,
         corrections: 0,
         correction_bytes: 0,
+        residual_history: Vec::new(),
+        sweeps_per_part: vec![0; np],
+        global_lost_after: None,
     };
+    let planned = global;
     let mut missing: Option<(usize, usize)> = None;
     loop {
         run.iterations += 1;
+        // the global component answers in the first `global_until` iterations only
+        let global = match options.global_until {
+            Some(k) if run.iterations > k => {
+                if planned.is_some() && run.global_lost_after.is_none() {
+                    run.global_lost_after = Some(k);
+                }
+                None
+            }
+            _ => planned,
+        };
         // 1. the interfaces' exchange
         for (f, m) in table.flows.iter().zip(measured.iter_mut()) {
             for &v in &f.units {
@@ -279,6 +319,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
             ));
         }
         run.residual_max = rmax;
+        run.residual_history.push(rmax);
         // 3. the global component: stop (the residual's 2-norm against the right-hand side's, from the parts' sums
         //    of squares added in part order), or solve the coarse problem
         let mut total = 0.0f64;
@@ -323,6 +364,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
                 next.insert(i, x);
             }
             own[p] = next;
+            run.sweeps_per_part[p] += 1;
         }
         run.sweeps += 1;
     }
