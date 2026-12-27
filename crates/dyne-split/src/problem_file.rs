@@ -36,7 +36,11 @@
 //! | `fourth_order` | `kappa` | |
 //! | `one_way_pair` | `alpha`, `alpha_source`, `gamma` | `[problem] source_every = 4` (1 if left out) |
 //!
-//! `[flow] velocity` becomes the speeds `u_x`, `u_y`, `u_z` and the instance's flow directions. `source_every` is
+//! `[flow] velocity` becomes the speeds `u_x`, `u_y`, `u_z` and the instance's flow directions.
+//! `[flow] velocity_schedule = [[0, 10, 0], [50, -10, 0]]` gives a velocity that changes during the run: each row
+//! is a step and the velocity from that step on ([`ProblemFile::velocity_schedule`], run by
+//! [`crate::flow_run::run_advection`]). The row of step 0, if there is one, is also the instance's velocity, and
+//! must agree with `velocity` when both are written. `source_every` is
 //! part of the template (how often the source field is updated), not of the instance.
 //!
 //! **Initial values**: `[initial] pattern = "centre_block"` (1 in the central third of the grid along every axis,
@@ -73,6 +77,8 @@ pub struct ProblemFile {
     pub source_every: u32,
     /// The values before the first step.
     pub initial: Initial,
+    /// The velocity over the steps, for a flow that changes during the run (empty: it does not).
+    pub velocity_schedule: crate::flow_run::FlowSchedule,
 }
 
 /// A named pattern of initial values.
@@ -137,6 +143,8 @@ enum Val {
     Str(String),
     Num(String),
     List(Vec<String>),
+    /// A list of lists of numbers.
+    Rows(Vec<Vec<String>>),
 }
 
 fn bad<T>(line: usize, reason: impl Into<String>) -> Result<T, GraphError> {
@@ -169,6 +177,22 @@ fn value(s: &str, line: usize) -> Result<Val, GraphError> {
     }
     if let Some(rest) = s.strip_prefix('[') {
         let Some(inner) = rest.strip_suffix(']') else { return bad(line, "a list must close on the same line") };
+        if inner.trim_start().starts_with('[') {
+            // rows: [a, b], [c, d]
+            let mut rows = Vec::new();
+            let mut rest = inner.trim();
+            while !rest.is_empty() {
+                let Some(body) = rest.strip_prefix('[') else { return bad(line, "a list of lists holds lists") };
+                let Some(end) = body.find(']') else { return bad(line, "a list must close on the same line") };
+                match value(&format!("[{}]", &body[..end]), line)? {
+                    Val::List(row) => rows.push(row),
+                    _ => return bad(line, "a row holds numbers"),
+                }
+                rest = body[end + 1..].trim_start();
+                rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+            }
+            return Ok(Val::Rows(rows));
+        }
         let mut out = Vec::new();
         for item in inner.split(',').map(str::trim) {
             if item.is_empty() {
@@ -221,6 +245,17 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     let (mut source_every, mut initial) = (1u32, Initial::default());
     // the flow's velocity along each axis: (speed, negative)
     let mut velocity: Option<Vec<(Rational, bool)>> = None;
+    let mut schedule: Vec<(u64, Vec<(Rational, bool)>)> = Vec::new();
+    let signed = |it: &str, line: usize| -> Result<(Rational, bool), GraphError> {
+        let (negative, magnitude) = match it.strip_prefix('-') {
+            Some(m) => (true, m),
+            None => (false, it),
+        };
+        match Rational::parse(magnitude) {
+            Some(r) => Ok((r, negative && !r.is_zero())),
+            None => bad(line, "a speed must be a number"),
+        }
+    };
     for (i, raw) in text.lines().enumerate() {
         let line = i + 1;
         let s = strip_comment(raw).trim();
@@ -275,16 +310,24 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
                 let Val::List(items) = &v else { return bad(line, "`velocity` must be a list of speeds, one per axis") };
                 let mut out = Vec::new();
                 for it in items {
-                    let (negative, magnitude) = match it.strip_prefix('-') {
-                        Some(m) => (true, m),
-                        None => (false, it.as_str()),
-                    };
-                    match Rational::parse(magnitude) {
-                        Some(r) => out.push((r, negative && !r.is_zero())),
-                        None => return bad(line, "a speed must be a number"),
-                    }
+                    out.push(signed(it, line)?);
                 }
                 velocity = Some(out);
+            }
+            ("flow", "velocity_schedule") => {
+                let Val::Rows(rows) = &v else { return bad(line, "`velocity_schedule` must be a list of rows [step, vx, ...]") };
+                for row in rows {
+                    let Some((step, speeds)) = row.split_first() else { return bad(line, "a row of `velocity_schedule` is [step, vx, ...]") };
+                    let step = whole(step, line, "step")?;
+                    if schedule.last().is_some_and(|(s, _)| *s >= step) {
+                        return bad(line, "the steps of `velocity_schedule` must increase");
+                    }
+                    let mut out = Vec::new();
+                    for it in speeds {
+                        out.push(signed(it, line)?);
+                    }
+                    schedule.push((step, out));
+                }
             }
             ("initial", "pattern") => match Initial::from_name(string(&v, line, key)?) {
                 Some(i) => initial = i,
@@ -318,6 +361,24 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     for (name, value) in coefficients {
         instance = instance.with(&name, value);
     }
+    if schedule.iter().any(|(_, v)| v.len() != instance.grid.len()) {
+        return Err(GraphError::new("[flow]", "a row of `velocity_schedule` needs a step and one speed per axis of the grid"));
+    }
+    if let Some((0, first)) = schedule.first() {
+        match &velocity {
+            Some(v) if v != first => return Err(GraphError::new("[flow]", "`velocity` and the row of step 0 of `velocity_schedule` differ")),
+            _ => velocity = Some(first.clone()),
+        }
+    }
+    let mut velocity_schedule = crate::flow_run::FlowSchedule::default();
+    for (step, v) in &schedule {
+        let mut at = crate::flow_run::Velocity { speed: [Rational::ZERO; 3], negative: [false; 3] };
+        for (a, (speed, negative)) in v.iter().enumerate() {
+            at.speed[a] = *speed;
+            at.negative[a] = *negative;
+        }
+        velocity_schedule.entries.push((*step, at));
+    }
     if let Some(v) = velocity {
         if v.len() != instance.grid.len() {
             return Err(GraphError::new("[flow]", "`velocity` needs one speed per axis of the grid"));
@@ -334,7 +395,10 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     if source_every != 1 && kind != "one_way_pair" {
         return Err(GraphError::new("[problem]", "`source_every` belongs to the kind \"one_way_pair\""));
     }
-    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial })
+    if !velocity_schedule.entries.is_empty() && kind != "advection_upwind" {
+        return Err(GraphError::new("[flow]", "`velocity_schedule` belongs to the kind \"advection_upwind\""));
+    }
+    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial, velocity_schedule })
 }
 
 /// Reads a problem file from disk. A file that cannot be read is an `E_BAD_INPUT` too.
@@ -456,6 +520,23 @@ kind = "box"             # "box" | "voxel_file"
         assert!(parse(&format!("{FILE}\n[initial]\nfile = \"u0.bin\"\n")).unwrap_err().reason.contains("not read from files yet"));
         assert!(parse(&FILE.replace("steps = 1000", "steps = 1000\nsource_every = 2")).is_err());
         assert!(parse(&format!("{FILE}\n[flow]\nvelocity = [1]\n")).is_err());
+    }
+
+    #[test]
+    fn a_velocity_schedule_is_read() {
+        let text = "[problem]\nkind = \"advection_upwind\"\ngrid = [16, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 100\n[flow]\nvelocity_schedule = [[0, 10, 0], [50, -10, 2.5]]\n";
+        let f = parse(text).unwrap();
+        let s = &f.velocity_schedule.entries;
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[1].0, s[1].1.speed[0], s[1].1.negative, s[1].1.speed[1]), (50, Rational::from_int(10), [true, false, false], Rational::new(5, 2).unwrap()));
+        // the row of step 0 is the instance's velocity: the graph is that of `velocity = [10, 0]`
+        let plain = parse(&text.replace("velocity_schedule = [[0, 10, 0], [50, -10, 2.5]]", "velocity = [10, 0]")).unwrap();
+        assert_eq!(dcg::sha256_hex(&f.graph().unwrap().graph), dcg::sha256_hex(&plain.graph().unwrap().graph));
+        assert!(plain.velocity_schedule.entries.is_empty());
+        assert!(parse(&text.replace("[50, -10, 2.5]", "[50, -10]")).is_err());
+        assert!(parse(&text.replace("[50,", "[0,")).is_err());
+        assert!(parse(&text.replace("[flow]", "[flow]\nvelocity = [5, 0]")).is_err());
+        assert!(parse(&text.replace("advection_upwind", "heat")).is_err());
     }
 
     #[test]
