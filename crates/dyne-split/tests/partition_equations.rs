@@ -195,6 +195,15 @@ fn print_example() {
     p.write(&dir).unwrap();
     assert_eq!(std::fs::read_to_string(dir.join("plan.json")).unwrap(), p.plan.to_json());
     assert!(dir.join("resource.yaml").exists() && dir.join("parts/part-0003.json").exists());
+    // the file reads back as the same plan; another version is refused
+    let text = std::fs::read_to_string(dir.join("plan.json")).unwrap();
+    let back = dyne_split::plan::PartitionPlan::from_json(&text).unwrap();
+    assert_eq!(back, p.plan);
+    assert_eq!(back.to_json(), text);
+    let e = dyne_split::plan::PartitionPlan::from_json(&text.replacen("\"version\":1", "\"version\":2", 1)).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_PLAN_VERSION");
+    let poisson = split(&equations::poisson(), &[8, 8], ROOM).plan;
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&poisson.to_json()).unwrap(), poisson);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

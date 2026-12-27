@@ -52,8 +52,8 @@ edge, a raw-data edge or a group stay together; pins and sensors; memory of the 
 values within 9/10 of the device's memory; a path exists between devices that exchange; the bits per second through
 a wireless network (bytes * 8 * step rate / period) fit its effective bandwidth.
 
-`parts = auto`: for every `k`, the `k` fastest devices (lower number first among equals) are tried with all of them
-used; the best objective wins, fewer devices on ties. Unused devices get a decision entry.
+`parts = auto`: for `k` = 1 to 8, then `k` growing by half each time, then all devices, the `k` fastest devices
+(lower number first among equals) are tried with all of them used; the best objective wins, fewer devices on ties. Unused devices get a decision entry.
 
 ## The search
 
@@ -70,7 +70,7 @@ Exact for small inputs, a deterministic heuristic otherwise. No random numbers (
    most expensive, nearest the middle on ties; the blocks are cut along the order that sends the fewest bytes across,
    in proportion to the halves' speeds).
 4. The three best candidates are improved by moving one block to a neighbouring device while the objective gets
-   strictly smaller (at most `Settings::refine_limit` evaluations).
+   strictly smaller (at most `Settings::refine_limit` evaluations, and at most 3 * 10^8 edge visits in all).
 5. The best candidate wins; the next three are recorded as `alternatives` with the reason.
 
 ## Exchange settings (REQ-EXC-1)

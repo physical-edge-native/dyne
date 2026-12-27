@@ -1254,3 +1254,203 @@ impl Partitioned {
         staged.commit()
     }
 }
+
+impl PartitionPlan {
+    /// Reads a plan from the text of `plan.json`. `E_PLAN_VERSION` for a version this code does not read
+    /// (REQ-PLAN-2), `E_BAD_INPUT` for text that is not a plan. Reading what [`Self::to_json`] wrote gives the same
+    /// plan back.
+    pub fn from_json(text: &str) -> Result<PartitionPlan, SplitError> {
+        use crate::json::Value;
+        let bad = |place: &str, reason: &str| SplitError::bad_input(format!("plan.json: {place}"), reason.to_string());
+        let root = crate::json::parse(text).map_err(|e| SplitError::bad_input(format!("plan.json: line {}", e.line), e.reason.clone()))?;
+        let version = root.get("version").and_then(Value::as_u64).ok_or_else(|| bad("version", "a whole number is expected"))?;
+        if version != PLAN_VERSION {
+            return Err(SplitError::plan_version(version));
+        }
+        fn get<'a>(v: &'a Value, place: &str, key: &'static str) -> Result<&'a Value, SplitError> {
+            v.get(key).ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "the key is missing".to_string()))
+        }
+        fn num(v: &Value, place: &str, key: &'static str) -> Result<u64, SplitError> {
+            get(v, place, key)?.as_u64().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a whole number is expected".to_string()))
+        }
+        fn text_of(v: &Value, place: &str, key: &'static str) -> Result<String, SplitError> {
+            Ok(get(v, place, key)?.as_str().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a string is expected".to_string()))?.to_string())
+        }
+        fn opt_text(v: &Value, place: &str, key: &'static str) -> Result<Option<String>, SplitError> {
+            let x = get(v, place, key)?;
+            if x.is_null() {
+                return Ok(None);
+            }
+            Ok(Some(x.as_str().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a string or null is expected".to_string()))?.to_string()))
+        }
+        fn list<'a>(v: &'a Value, place: &str, key: &'static str) -> Result<&'a [Value], SplitError> {
+            get(v, place, key)?.as_arr().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a list is expected".to_string()))
+        }
+        fn strings(v: &Value, place: &str, key: &'static str) -> Result<Vec<String>, SplitError> {
+            list(v, place, key)?
+                .iter()
+                .map(|x| x.as_str().map(|s| s.to_string()).ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "strings are expected".to_string())))
+                .collect()
+        }
+        fn rational(v: &Value, place: &str, key: &'static str) -> Result<Ratio, SplitError> {
+            let s = text_of(v, place, key)?;
+            Ratio::parse(&s).ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a rational \"n/d\" is expected".to_string()))
+        }
+        fn pairs(v: &Value, place: &str, key: &'static str, a: &'static str, b: &'static str) -> Result<Vec<(String, String)>, SplitError> {
+            list(v, place, key)?.iter().map(|x| Ok((text_of(x, place, a)?, text_of(x, place, b)?))).collect()
+        }
+        let input = get(&root, "", "input")?;
+        let input = PlanInput {
+            graph_sha256: text_of(input, "input", "graph_sha256")?,
+            template_sha256: opt_text(input, "input", "template_sha256")?,
+            instance_sha256: opt_text(input, "input", "instance_sha256")?,
+            device_yaml_sha256: opt_text(input, "input", "device_yaml_sha256")?,
+            devices_sha256: text_of(input, "input", "devices_sha256")?,
+            config_sha256: text_of(input, "input", "config_sha256")?,
+        };
+        let analysis = get(&root, "", "analysis")?;
+        let analysis = Analysis { method: text_of(analysis, "analysis", "method")?, notes: strings(analysis, "analysis", "notes")? };
+        let mut parts = Vec::new();
+        for p in list(&root, "", "parts")? {
+            let mut units = Vec::new();
+            for r in list(p, "parts[]", "units")? {
+                match r.as_arr() {
+                    Some([a, b]) => match (a.as_u64(), b.as_u64()) {
+                        (Some(a), Some(b)) if a <= b => units.push((a, b)),
+                        _ => return Err(bad("parts[].units", "a range is two whole numbers, first no larger than last")),
+                    },
+                    _ => return Err(bad("parts[].units", "a range is a list of two numbers")),
+                }
+            }
+            parts.push(PlanPart {
+                id: num(p, "parts[]", "id")? as usize,
+                device: text_of(p, "parts[]", "device")?,
+                units,
+                memory_bytes: num(p, "parts[]", "memory_bytes")?,
+                compute: num(p, "parts[]", "compute")?,
+                solver: text_of(p, "parts[]", "solver")?,
+                artifact: text_of(p, "parts[]", "artifact")?,
+                artifact_sha256: text_of(p, "parts[]", "artifact_sha256")?,
+            });
+        }
+        if parts.iter().enumerate().any(|(k, p)| p.id != k) {
+            return Err(bad("parts", "parts are numbered from 0 in order"));
+        }
+        let mut interfaces = Vec::new();
+        for i in list(&root, "", "interfaces")? {
+            let x = get(i, "interfaces[]", "exchange")?;
+            let place = "interfaces[].exchange";
+            let per = get(x, place, "per_step")?;
+            let per_step = match per.as_u64() {
+                Some(n) => PerStep::Times(n),
+                None => {
+                    if per.get("kind").and_then(Value::as_str) != Some("until_converged") {
+                        return Err(bad("interfaces[].exchange.per_step", "a number, or an object of kind until_converged"));
+                    }
+                    PerStep::UntilConverged { tolerance: rational(per, "interfaces[].exchange.per_step", "tolerance")?, max_exchanges: num(per, "interfaces[].exchange.per_step", "max_exchanges")? }
+                }
+            };
+            let direction = Flow::from_name(&text_of(x, place, "direction")?).ok_or_else(|| bad("interfaces[].exchange.direction", "both, a_to_b or b_to_a"))?;
+            let halo_width = u32::try_from(num(x, place, "halo_width")?).map_err(|_| bad("interfaces[].exchange.halo_width", "too large"))?;
+            let exchange =
+                Exchange { halo_width, period_steps: num(x, place, "period_steps")?, per_step, direction, bytes_a_to_b: num(x, place, "bytes_a_to_b")?, bytes_b_to_a: num(x, place, "bytes_b_to_a")? };
+            let owner = get(i, "interfaces[]", "owner")?;
+            interfaces.push(PlanInterface {
+                id: num(i, "interfaces[]", "id")? as usize,
+                a: num(i, "interfaces[]", "a")? as usize,
+                b: num(i, "interfaces[]", "b")? as usize,
+                kind: Kind::from_name(&text_of(i, "interfaces[]", "kind")?).ok_or_else(|| bad("interfaces[].kind", "flux, constraint or info"))?,
+                owner: if owner.is_null() { None } else { Some(owner.as_u64().ok_or_else(|| bad("interfaces[].owner", "a part number or null"))? as usize) },
+                variables: num(i, "interfaces[]", "variables")?,
+                bytes: num(i, "interfaces[]", "bytes")?,
+                rate_hz: rational(i, "interfaces[]", "rate_hz")?,
+                link: strings(i, "interfaces[]", "link")?,
+                networks: strings(i, "interfaces[]", "networks")?,
+                exchange,
+                power_w: rational(i, "interfaces[]", "power_w")?,
+            });
+        }
+        if interfaces.iter().enumerate().any(|(k, i)| i.id != k) {
+            return Err(bad("interfaces", "interfaces are numbered from 0 in order"));
+        }
+        let mut networks = Vec::new();
+        for n in list(&root, "", "networks")? {
+            networks.push(PlanNetwork { id: text_of(n, "networks[]", "id")?, load_bps: num(n, "networks[]", "load_bps")?, capacity_bps: num(n, "networks[]", "capacity_bps")? });
+        }
+        let mut order = Vec::new();
+        for o in list(&root, "", "order")? {
+            order.push((num(o, "order[]", "first")?, num(o, "order[]", "then")?));
+        }
+        let g = get(&root, "", "global")?;
+        let global = if g.is_null() {
+            None
+        } else {
+            let mut links = Vec::new();
+            for l in list(g, "global", "links")? {
+                let l = l.as_arr().ok_or_else(|| bad("global.links", "lists of device identifiers"))?;
+                links.push(l.iter().map(|d| d.as_str().map(|s| s.to_string()).ok_or_else(|| bad("global.links", "device identifiers"))).collect::<Result<Vec<_>, _>>()?);
+            }
+            Some(PlanGlobal {
+                kind: text_of(g, "global", "kind")?,
+                device: text_of(g, "global", "device")?,
+                fields: list(g, "global", "fields")?.iter().map(|f| f.as_u64().ok_or_else(|| bad("global.fields", "field numbers"))).collect::<Result<Vec<_>, _>>()?,
+                summary_per_part: num(g, "global", "summary_per_part")?,
+                summary_dimension: num(g, "global", "summary_dimension")?,
+                correction_per_part: num(g, "global", "correction_per_part")?,
+                period_steps: num(g, "global", "period_steps")?,
+                per_step: text_of(g, "global", "per_step")?,
+                bytes_per_part: num(g, "global", "bytes_per_part")?,
+                links,
+            })
+        };
+        let gu = get(&root, "", "guarantees")?;
+        let eq = get(gu, "guarantees", "equivalence")?;
+        let st = get(gu, "guarantees", "stability")?;
+        let mut conservation = Vec::new();
+        for c in list(gu, "guarantees", "conservation")? {
+            conservation.push(Conservation { quantity: text_of(c, "guarantees.conservation[]", "quantity")?, method: text_of(c, "guarantees.conservation[]", "method")? });
+        }
+        let guarantees = Guarantees {
+            equivalence: text_of(eq, "guarantees.equivalence", "kind")?,
+            equivalence_tolerance: match eq.get("value") {
+                None => None,
+                Some(_) => Some(rational(eq, "guarantees.equivalence", "value")?),
+            },
+            conservation,
+            stability: Stability {
+                status: text_of(st, "guarantees.stability", "status")?,
+                method: text_of(st, "guarantees.stability", "method")?,
+                evidence: pairs(st, "guarantees.stability", "evidence", "name", "value")?,
+            },
+        };
+        let fallbacks = pairs(&root, "", "fallbacks", "failed_device", "plan")?;
+        let mut decisions = Vec::new();
+        for d in list(&root, "", "decisions")? {
+            let i = get(d, "decisions[]", "interface")?;
+            decisions.push(Decision {
+                interface: if i.is_null() { None } else { Some(i.as_u64().ok_or_else(|| bad("decisions[].interface", "an interface number or null"))? as usize) },
+                rule: text_of(d, "decisions[]", "rule")?,
+                source: strings(d, "decisions[]", "source")?,
+                evidence: pairs(d, "decisions[]", "evidence", "name", "value")?,
+                alternatives: pairs(d, "decisions[]", "alternatives", "candidate", "reason")?,
+                text: text_of(d, "decisions[]", "text")?,
+            });
+        }
+        let seed = get(&root, "", "seed")?;
+        Ok(PartitionPlan {
+            version,
+            input,
+            mode: text_of(&root, "", "mode")?,
+            analysis,
+            parts,
+            interfaces,
+            networks,
+            order,
+            global,
+            guarantees,
+            fallbacks,
+            decisions,
+            seed: if seed.is_null() { None } else { Some(seed.as_u64().ok_or_else(|| bad("seed", "a whole number or null"))?) },
+        })
+    }
+}

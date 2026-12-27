@@ -76,10 +76,13 @@ One call for everything: `plan::partition_instance(template, instance, device ma
   (REQ-MAP-6 beyond recording `power_w`), fallback plans** — later stages; `fallbacks` is empty.
 - **REQ-GL-2** (iteration count nearly constant in the number of parts) and the estimate of the iteration count:
   not for today. The coarse space is one constant per part and the smoother is Jacobi.
-- **Reading `plan.json` back** (`dyne run out/`): the runtime takes the `PartitionPlan` value; a reader of the file
-  and the `E_PLAN_VERSION` check on a file are not written (`PartitionPlan::verify` checks the version of a value).
+- **Reading `plan.json` back**: `PartitionPlan::from_json` reads what `to_json` wrote (the same plan back, the same
+  bytes again) and refuses another version with `E_PLAN_VERSION`. A command that runs a directory (`dyne run out/`)
+  is not written.
 - **Large graphs.** Every candidate is evaluated in full (`O(edges)`), so the improvement step is bounded by a number
-  of evaluations (`Settings::refine_limit`). A graph of 10^5 units is matched, but with fewer improvement moves.
+  of evaluations (`Settings::refine_limit` and 3 * 10^8 edge visits). Measured on this container (release build): heat on 64 by 64
+  points over 6 devices 0.3 s; 32 by 32 over 100 devices 2.4 s; 128 by 128 over 16 devices and 32 by 32 by 16 over 8
+  devices tens of seconds before the bound was added, not measured again after it.
 
 ## 3. A plan's decisions (example for the status report, section 20 item 5)
 
