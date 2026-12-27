@@ -1,5 +1,7 @@
 # G4: the stability limit of mixed classical and learned chains, simulator against theory (2026-12-24)
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 6 of the dyne-split rework (#561: mixing classical solvers with learned parts). The text below is unchanged.
+
 - **Issue:** #520 (goal G4 of #205). Hypotheses G4-H1 to G4-H3 were written on #520 before the runs. The coordinator corrected them (20 000 steps, bisection to 0.001) before coding.
 - Written by an AI assistant (Claude Code).
 
