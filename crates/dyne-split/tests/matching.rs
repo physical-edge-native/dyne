@@ -310,3 +310,48 @@ fn outside_the_tolerance_the_deviations_are_compared_largest_first() {
     assert_eq!(wide.balance_tolerance, (1, 4));
     assert!(wide.set("balance_tolerance", "a lot").is_err() && wide.set("no_such", "1").is_err());
 }
+
+/// When several mandatory rules cannot be kept, the error is that of the first rule, in the fixed order of the
+/// rules, which no assignment keeps together with the rules before it.
+#[test]
+fn of_several_broken_rules_the_first_in_their_order_is_reported() {
+    use dyne_split::error::ErrorCode;
+    let code = |d: &Demand, s: &Supply| match_split(d, s, &Settings::default()).err().expect("must stop").code;
+    // units 0 and 1 share a device and are too large for any; units 2 and 3 share a device and are fixed to two
+    let mut d = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    d.units[0].group = Some(7);
+    d.units[1].group = Some(7);
+    d.units[0].memory = 1 << 30;
+    d.units[2].group = Some(8);
+    d.units[3].group = Some(8);
+    d.units[2].pin = Some("node0".to_string());
+    d.units[3].pin = Some("node1".to_string());
+    assert_eq!(code(&d, &wired(2)), ErrorCode::PinnedConflict);
+    // without the two pins: a sensor no device has comes before the size of the group
+    d.units[3].pin = None;
+    d.units[3].sensor = Some("thermo".to_string());
+    assert_eq!(code(&d, &wired(2)), ErrorCode::NoSensorDevice);
+    // a unit fixed to a device that lacks the sensor it needs has no device either
+    let mut s = wired(2);
+    s.devices[1].sensors = vec!["thermo".to_string()];
+    assert_eq!(code(&d, &s), ErrorCode::NoSensorDevice);
+    d.units[2].pin = None;
+    assert_eq!(code(&d, &s), ErrorCode::ConstraintTooLarge);
+
+    // two devices that no network joins, one with little memory; a chain of four units, its ends fixed to the two
+    let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], pos: None, alive: true };
+    let mut chain = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    for i in 0..3 {
+        chain.edges.push(edge(i, i + 1, Kind::Flux, (1, 1)));
+        chain.edges.push(edge(i + 1, i, Kind::Flux, (1, 1)));
+    }
+    chain.edges.sort_by_key(|e| (e.src, e.dst));
+    chain.units[0].pin = Some("d0".to_string());
+    chain.units[3].pin = Some("d1".to_string());
+    // halves do not fit the small device, three units and one do: the memory can be kept, the missing network not
+    let apart = Supply::from_networks(vec![dev(0, 1 << 20), dev(1, 30)], vec![], &[]);
+    assert_eq!(code(&chain, &apart), ErrorCode::TopologyDisconnected);
+    // no assignment fits the memory at all: that rule comes first
+    let tiny = Supply::from_networks(vec![dev(0, 30), dev(1, 30)], vec![], &[]);
+    assert_eq!(code(&chain, &tiny), ErrorCode::InfeasibleMemory);
+}

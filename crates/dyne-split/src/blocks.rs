@@ -18,15 +18,16 @@
 //! the receiving units, each value in the model's format, little-endian. That is independent of how a file
 //! happens to store the matrix (ONNX stores a `MatMul` matrix the other way round).
 //!
-//! Needs the `std` feature (on by default).
+//! `no_std` with `alloc`; [`dense_blocks`] needs the `std` feature (on by default).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use std::format;
-use std::string::{String, ToString};
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::coupling::{Coupling, Kind, Timescale, UnitId};
+#[cfg(feature = "std")]
 use crate::dense::Network;
 use crate::error::{SplitError, SplitResult};
 use crate::num::Format;
@@ -146,9 +147,21 @@ impl Block {
 
     /// The block's canonical text: one line of JSON with the keys in this order, without the weights' location.
     pub fn canonical(&self) -> String {
+        self.text(false)
+    }
+
+    /// The block as one line of JSON. With `location`, the weights' `file` and `offset` come first inside
+    /// `"weights"` (the form of a `.dcg` file); without, the text is [`Block::canonical`].
+    pub fn text(&self, location: bool) -> String {
         let sums: Vec<String> = self.row_abs_sum.iter().map(|r| format!("\"{}\"", r.text())).collect();
+        let mut place = String::new();
+        if location {
+            place.push_str("\"file\":");
+            crate::json::write_str(&mut place, &self.weights.file);
+            place.push_str(&format!(",\"offset\":{},", self.weights.offset));
+        }
         format!(
-            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]}}",
+            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{{}\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]}}",
             self.src_first,
             self.src_count,
             self.dst_first,
@@ -156,12 +169,18 @@ impl Block {
             self.kind.name(),
             self.bytes,
             timescale_text(&self.timescale_s),
+            place,
             self.weights.shape[0],
             self.weights.shape[1],
             self.weights.dtype.name(),
             self.weights.sha256,
             sums.join(",")
         )
+    }
+
+    /// Whether the pair `(src, dst)` is one of the block's couplings.
+    pub fn covers(&self, src: UnitId, dst: UnitId) -> bool {
+        (self.src_first..self.src_first + self.src_count).contains(&src) && (self.dst_first..self.dst_first + self.dst_count).contains(&dst)
     }
 
     /// The block as single couplings, sorted by `(src, dst)`: one for every pair, with the strength `|weight|`
@@ -187,7 +206,7 @@ impl Block {
     /// holds a receiving unit. The bytes of that direction are the count times [`Block::bytes`]. The result is
     /// sorted by `(from, to)`.
     pub fn cut(&self, part: &dyn Fn(UnitId) -> usize) -> Vec<((usize, usize), u64)> {
-        let mut senders: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+        let mut senders: alloc::collections::BTreeMap<usize, u64> = alloc::collections::BTreeMap::new();
         for u in self.src_first..self.src_first + self.src_count {
             *senders.entry(part(u)).or_insert(0) += 1;
         }
@@ -209,6 +228,7 @@ impl Block {
 /// The blocks of a dense network, one per layer: layer `l`'s rows (units `offset[l + 1]..`) read all units of the
 /// layer below. Units are numbered as [`crate::build::mlp`] numbers them. A value sent is one value of the
 /// network's format; the couplings carry information and have no time scale.
+#[cfg(feature = "std")]
 pub fn dense_blocks(net: &Network) -> SplitResult<Vec<Block>> {
     net.check()?;
     let off = crate::build::mlp_offsets(&net.widths());
@@ -228,6 +248,23 @@ pub fn dense_blocks(net: &Network) -> SplitResult<Vec<Block>> {
         )?);
     }
     Ok(out)
+}
+
+/// The coupling graph of a dense network with its couplings as blocks: the fields and units of
+/// [`crate::entries::dense_network_with`] (a row's memory counted in the model's weight type) and one block per
+/// layer from [`dense_blocks`], no single coupling. Split it with
+/// [`crate::plan::partition_graph_with_weights`] and `&|block, row, col| net.weight(block, row as usize, col as
+/// usize)`. Its hash contains the weights' SHA-256 and differs from the hash of the same network's graph
+/// written edge by edge.
+#[cfg(feature = "std")]
+pub fn dense_graph(net: &Network, rate_hz: Rational) -> SplitResult<crate::coupling::CouplingGraph> {
+    let blocks = dense_blocks(net)?;
+    // the entry's fields and units, without its couplings
+    let mut options = crate::entries::DenseOptions::new(rate_hz);
+    options.weight_bytes = net.bytes_per_weight();
+    options.prune_zero_weights = true;
+    let units_only = crate::entries::dense_network_with(&net.widths(), &|_, _, _| 0.0, &options)?;
+    Ok(crate::coupling::CouplingGraph::with_blocks(units_only.fields().to_vec(), units_only.units().to_vec(), Vec::new(), blocks)?)
 }
 
 #[cfg(test)]
@@ -330,6 +367,93 @@ mod tests {
         assert_eq!(seen.iter().filter(|x| (x.0, x.1) == (1, 0)).count(), 1);
         // everything on one part: nothing crosses
         assert!(b.cut(&|_| 0).is_empty());
+    }
+
+    /// The dense network's units and fields without any single coupling, for a graph that holds its edges as blocks.
+    fn units_of(net: &Network) -> (Vec<crate::coupling::Field>, Vec<crate::coupling::Unit>) {
+        let rate = Rational::new(10, 1).unwrap();
+        let g = crate::entries::dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), rate).unwrap();
+        (g.fields().to_vec(), g.units().to_vec())
+    }
+
+    #[test]
+    fn a_graph_holds_blocks_and_its_file_and_hash_carry_them() {
+        use crate::coupling::CouplingGraph;
+        let net = network(&[3, 4, 2], 1);
+        let (fields, units) = units_of(&net);
+        let mut blocks = dense_blocks(&net).unwrap();
+        blocks[0].weights.file = "model.onnx".to_string();
+        blocks[0].weights.offset = 128;
+        // given in any order, kept sorted by the receiving range
+        let g = CouplingGraph::with_blocks(fields.clone(), units.clone(), vec![], vec![blocks[1].clone(), blocks[0].clone()]).unwrap();
+        assert_eq!(g.blocks(), &blocks[..]);
+        assert!(g.couplings().is_empty());
+        // the file: writing what was read gives the same bytes, and the location is in it
+        let text = crate::dcg::to_text(&g);
+        assert!(text.contains("\"blocks\":[\n{\"src\":[0,3],\"dst\":[3,4]") && text.contains("\"file\":\"model.onnx\",\"offset\":128,"), "{text}");
+        let back = crate::dcg::from_text(&text).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(crate::dcg::to_text(&back), text);
+        // the hash: not the location, but the weights
+        let mut moved = blocks.clone();
+        moved[0].weights.file = "elsewhere/weights.bin".to_string();
+        moved[0].weights.offset = 0;
+        let g_moved = CouplingGraph::with_blocks(fields.clone(), units.clone(), vec![], moved).unwrap();
+        assert_eq!(crate::dcg::sha256_hex(&g_moved), crate::dcg::sha256_hex(&g));
+        let mut other = net.clone();
+        other.layers[1].w[0] = f64::from(0.25f32);
+        let g_other = CouplingGraph::with_blocks(fields.clone(), units.clone(), vec![], dense_blocks(&other).unwrap()).unwrap();
+        assert_ne!(crate::dcg::sha256_hex(&g_other), crate::dcg::sha256_hex(&g));
+        // a graph without blocks is written as it always was: no "blocks" key
+        let plain = crate::entries::dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), Rational::new(10, 1).unwrap()).unwrap();
+        assert!(plain.blocks().is_empty() && !crate::dcg::to_text(&plain).contains("blocks"));
+        assert_ne!(crate::dcg::sha256_hex(&plain), crate::dcg::sha256_hex(&g));
+    }
+
+    #[test]
+    fn the_dense_graph_with_blocks_has_the_units_of_the_edge_graph() {
+        let net = network(&[3, 4, 2], 1);
+        let rate = Rational::new(10, 1).unwrap();
+        let g = dense_graph(&net, rate).unwrap();
+        let by_edge = crate::entries::dense_network_sized(&net.widths(), &|l, i, j| net.weight(l, i, j), rate, 4).unwrap();
+        assert_eq!((g.units(), g.fields()), (by_edge.units(), by_edge.fields()));
+        assert!(g.couplings().is_empty());
+        assert_eq!(g.blocks().iter().map(|b| b.edges()).sum::<u128>(), by_edge.couplings().len() as u128);
+        // the same pairs, written out
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        for (k, b) in g.blocks().iter().enumerate() {
+            pairs.extend(b.couplings(&|r, c| net.weight(k, r as usize, c as usize)).unwrap().iter().map(|c| (c.src, c.dst)));
+        }
+        pairs.sort_unstable();
+        assert_eq!(pairs, by_edge.couplings().iter().map(|c| (c.src, c.dst)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_graph_refuses_blocks_that_do_not_fit_it() {
+        use crate::coupling::{Coupling, CouplingGraph};
+        let net = network(&[3, 4, 2], 1);
+        let (fields, units) = units_of(&net);
+        let blocks = dense_blocks(&net).unwrap();
+        let make = |couplings: Vec<Coupling>, blocks: Vec<Block>| CouplingGraph::with_blocks(fields.clone(), units.clone(), couplings, blocks);
+        // a single coupling that repeats a pair of a block
+        let twice = Coupling::new(0, 3, Rational::ONE, Timescale::Inf, Kind::Info, 4);
+        assert!(make(vec![twice], blocks.clone()).is_err());
+        // a single coupling elsewhere is fine
+        let extra = Coupling::new(0, 8, Rational::ONE, Timescale::Inf, Kind::Info, 4);
+        assert_eq!(make(vec![extra], blocks.clone()).unwrap().couplings().len(), 1);
+        // the same block twice, a range outside the units, a wrong number of row sums
+        assert!(make(vec![], vec![blocks[0].clone(), blocks[0].clone()]).is_err());
+        let mut outside = blocks[1].clone();
+        outside.dst_first = 100;
+        assert!(make(vec![], vec![outside]).is_err());
+        let mut short = blocks[0].clone();
+        short.row_abs_sum.pop();
+        assert!(make(vec![], vec![short]).is_err());
+        // a file with a malformed block is bad input with the place
+        let g = make(vec![], blocks).unwrap();
+        let text = crate::dcg::to_text(&g).replace("\"dtype\":\"f32\"", "\"dtype\":\"f16\"");
+        let e = crate::dcg::from_text(&text).unwrap_err();
+        assert!(e.place.starts_with("blocks[0]"), "{}", e.place);
     }
 
     #[test]

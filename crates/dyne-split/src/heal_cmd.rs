@@ -184,7 +184,7 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     let prepared = partition_with_fallbacks(input, devices, settings, heal)?;
     let mut more = prepared.fallback_files();
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags)));
-    crate::commands::write_output_with(out, input, devices, &prepared.partitioned, &more)?;
+    crate::commands::write_output_of(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?)?;
     Ok(prepared.partitioned)
 }
 

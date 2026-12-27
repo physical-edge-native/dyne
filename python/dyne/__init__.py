@@ -102,10 +102,13 @@ def analyze(input, output):
     return _call("analyze", input, "-o", output)
 
 
-def partition(input, devices, output, mode=None, ai_mode=None):
+def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
+              allow_unverified=False, allow_suspended=False, settings=None):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
-    command refuses with E_NO_DEVICE_MAP. Returns the output directory as a `Partitioned`."""
+    command refuses with E_NO_DEVICE_MAP. `settings` is a dict of the command's `--set KEY=VALUE` settings (for
+    example `{"parts": "auto", "balance_tolerance": "0.2"}`), `input_shape` a sequence of whole numbers; the other
+    arguments are the command's options of the same name. Returns the output directory as a `Partitioned`."""
     args = ["partition", input, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
@@ -113,6 +116,18 @@ def partition(input, devices, output, mode=None, ai_mode=None):
         args += ["--mode", mode]
     if ai_mode is not None:
         args += ["--ai-mode", ai_mode]
+    if task is not None:
+        args += ["--task", task]
+    if train_guarantee is not None:
+        args += ["--train-guarantee", train_guarantee]
+    if input_shape is not None:
+        args += ["--input-shape", ",".join(str(d) for d in input_shape)]
+    if allow_unverified:
+        args += ["--allow-unverified"]
+    if allow_suspended:
+        args += ["--allow-suspended"]
+    for key, value in (settings or {}).items():
+        args += ["--set", "{}={}".format(key, value)]
     return Partitioned(output, _call(*args))
 
 
@@ -123,9 +138,10 @@ def resource(device_yaml, output):
         return f.read()
 
 
-def run(directory, steps=None, verify_single=False, input_seed=None):
+def run(directory, steps=None, verify_single=False, input_seed=None, stats=None):
     """`dyne run <directory>`: runs the plan of an output directory. Returns what the command printed; with
-    `verify_single`, a run that does not equal one device is a DyneError."""
+    `verify_single`, a run that does not equal one device is a DyneError. `stats` is the path of a JSON file the
+    command writes: the final value of every unit and what every interface exchanged."""
     args = ["run", directory]
     if steps is not None:
         args += ["--steps", str(steps)]
@@ -133,6 +149,8 @@ def run(directory, steps=None, verify_single=False, input_seed=None):
         args += ["--verify-single"]
     if input_seed is not None:
         args += ["--input-seed", str(input_seed)]
+    if stats is not None:
+        args += ["--stats", stats]
     return _call(*args)
 
 
@@ -143,10 +161,10 @@ def verify(directory):
 
 def onnx_coverage(model):
     """`dyne onnx-coverage <model.onnx>`: the operators the model uses as a list of
-    `(operator, count, supported)`."""
+    `(operator, count, inference, training)`: whether a split runs the operator's inference, and its training."""
     rows = []
     for line in _call("onnx-coverage", model).splitlines():
-        if "\t" in line:  # the last line is the share of supported kinds
-            op, count, state = line.split("\t")
-            rows.append((op, int(count), state == "supported"))
+        if "\t" in line:  # the last lines are the shares of supported kinds
+            op, count, inference, training = line.split("\t")
+            rows.append((op, int(count), inference == "inference:yes", training == "training:yes"))
     return rows

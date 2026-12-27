@@ -43,6 +43,11 @@
 //! must agree with `velocity` when both are written. `source_every` is
 //! part of the template (how often the source field is updated), not of the instance.
 //!
+//! **Sensors, zones and a time scale** (all optional). `[sensors] temperature = [[3, 4], [10, 2]]`: the units at
+//! those grid points (of the first field) use a sensor of that kind. `[zones] room-a = [[0, 0, 7, 11]]`: the units
+//! in that box of grid points (lower corner, then upper corner, both included) are in that zone.
+//! `[couplings] timescale_s = 0.5` (or `"inf"`): the time scale of every coupling, in place of the equation's.
+//!
 //! **Initial values**: `[initial] pattern = "centre_block"` (1 in the central third of the grid along every axis,
 //! 0 elsewhere; this is also what a file without `[initial]` means) or `"zero"`. The pattern is kept in
 //! [`ProblemFile::initial`]; it is not part of the instance or of any hash, because it does not change the graph.
@@ -243,6 +248,10 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     let mut coefficients: Vec<(String, Rational)> = Vec::new();
     let mut boundary = Boundary::Insulated;
     let (mut source_every, mut initial) = (1u32, Initial::default());
+    // (kind or zone name, rows of whole numbers, line)
+    let mut sensors: Vec<(String, Vec<Vec<u64>>, usize)> = Vec::new();
+    let mut zones: Vec<(String, Vec<Vec<u64>>, usize)> = Vec::new();
+    let mut timescale: Option<crate::coupling::Timescale> = None;
     // the flow's velocity along each axis: (speed, negative)
     let mut velocity: Option<Vec<(Rational, bool)>> = None;
     let mut schedule: Vec<(u64, Vec<(Rational, bool)>)> = Vec::new();
@@ -265,7 +274,7 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
         if let Some(rest) = s.strip_prefix('[') {
             let Some(name) = rest.strip_suffix(']') else { return bad(line, "a table is written [name]") };
             table = name.trim().to_string();
-            if !["problem", "coefficients", "boundary", "geometry", "flow", "initial"].contains(&table.as_str()) {
+            if !["problem", "coefficients", "boundary", "geometry", "flow", "initial", "sensors", "zones", "couplings"].contains(&table.as_str()) {
                 return bad(line, format!("unknown table [{table}]"));
             }
             continue;
@@ -329,6 +338,31 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
                     schedule.push((step, out));
                 }
             }
+            ("sensors", name) | ("zones", name) => {
+                let Val::Rows(rows) = &v else { return bad(line, format!("`{name}` must be a list of rows of grid indices")) };
+                let mut out = Vec::new();
+                for row in rows {
+                    let mut r = Vec::new();
+                    for it in row {
+                        r.push(whole(it, line, name)?);
+                    }
+                    out.push(r);
+                }
+                if table == "sensors" { &mut sensors } else { &mut zones }.push((name.to_string(), out, line));
+            }
+            ("couplings", "timescale_s") => {
+                timescale = Some(match &v {
+                    Val::Str(s) if s == "inf" => crate::coupling::Timescale::Inf,
+                    Val::Num(_) => {
+                        let t = rational(&v, line, key)?;
+                        if t.is_zero() {
+                            return bad(line, "`timescale_s` must be positive");
+                        }
+                        crate::coupling::Timescale::Seconds(t)
+                    }
+                    _ => return bad(line, "`timescale_s` must be a positive number or \"inf\""),
+                });
+            }
             ("initial", "pattern") => match Initial::from_name(string(&v, line, key)?) {
                 Some(i) => initial = i,
                 None => return bad(line, "`pattern` must be \"centre_block\" or \"zero\""),
@@ -387,6 +421,44 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
             instance = instance.with(["u_x", "u_y", "u_z"][a], speed);
             instance.flow_negative[a] = negative;
         }
+    }
+    // sensors and zones on grid points of the first field
+    {
+        let nd = instance.grid.len();
+        let g: Vec<u64> = instance.grid.iter().map(|&x| x as u64).collect();
+        let index = |c: &[u64]| -> Option<usize> {
+            if c.len() != nd || c.iter().zip(&g).any(|(x, n)| x >= n) {
+                return None;
+            }
+            let (x, y, z) = (c[0], c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0));
+            Some((x + g[0] * (y + g.get(1).copied().unwrap_or(1) * z)) as usize)
+        };
+        let mut marks: alloc::collections::BTreeMap<usize, crate::template::PointMark> = alloc::collections::BTreeMap::new();
+        let blank = |point: usize| crate::template::PointMark { field: 0, point, sensor: None, zone: None, pin: None };
+        for (kind, rows, line) in &sensors {
+            for row in rows {
+                let Some(p) = index(row) else { return bad(*line, "a sensor's place is one index per axis, inside the grid") };
+                marks.entry(p).or_insert_with(|| blank(p)).sensor = Some(kind.clone());
+            }
+        }
+        for (name, rows, line) in &zones {
+            for row in rows {
+                if row.len() != 2 * nd || (0..nd).any(|a| row[a] > row[nd + a] || row[nd + a] >= g[a]) {
+                    return bad(*line, "a zone's box is a lower and an upper corner inside the grid");
+                }
+                let range = |a: usize| if a < nd { row[a]..=row[nd + a] } else { 0..=0 };
+                for z in range(2) {
+                    for y in range(1) {
+                        for x in range(0) {
+                            let p = index(&[x, y, z][..nd]).expect("inside the grid");
+                            marks.entry(p).or_insert_with(|| blank(p)).zone = Some(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        instance.marks = marks.into_values().collect();
+        instance.timescale_s = timescale;
     }
     let kind = kind.ok_or_else(|| missing("kind"))?;
     if crate::entries::equation_template(&kind, source_every).is_none() {
@@ -537,6 +609,26 @@ kind = "box"             # "box" | "voxel_file"
         assert!(parse(&text.replace("[50,", "[0,")).is_err());
         assert!(parse(&text.replace("[flow]", "[flow]\nvelocity = [5, 0]")).is_err());
         assert!(parse(&text.replace("advection_upwind", "heat")).is_err());
+    }
+
+    #[test]
+    fn sensors_zones_and_a_time_scale_are_read() {
+        let text = format!("{FILE}\n[sensors]\ntemperature = [[3, 4], [10, 2]]\n[zones]\nroom-a = [[0, 0, 7, 11]]\nroom-b = [[8, 0, 15, 11]]\n[couplings]\ntimescale_s = 0.5\n");
+        let f = parse(&text).unwrap();
+        let g = f.graph().unwrap().graph;
+        assert_eq!(g.sensors(), [(10 + 16 * 2, "temperature"), (3 + 16 * 4, "temperature")]);
+        assert_eq!(g.zones().len(), 16 * 12);
+        assert_eq!((g.unit(0).zone.as_deref(), g.unit(8).zone.as_deref()), (Some("room-a"), Some("room-b")));
+        assert!(g.couplings().iter().all(|c| c.timescale_s == crate::coupling::Timescale::Seconds(Rational::new(1, 2).unwrap())));
+        // the same marks in code give the same hashes
+        let mut inst = parse(FILE).unwrap().instance;
+        inst.marks = f.instance.marks.clone();
+        inst.timescale_s = f.instance.timescale_s;
+        assert_eq!(inst.sha256_hex(), f.instance.sha256_hex());
+        assert!(parse(&text.replace("[10, 2]", "[16, 2]")).is_err());
+        assert!(parse(&text.replace("[0, 0, 7, 11]", "[0, 0, 7]")).is_err());
+        assert!(parse(&text.replace("timescale_s = 0.5", "timescale_s = 0")).is_err());
+        assert_eq!(parse(&text.replace("timescale_s = 0.5", "timescale_s = \"inf\"")).unwrap().instance.timescale_s, Some(crate::coupling::Timescale::Inf));
     }
 
     #[test]
