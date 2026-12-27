@@ -50,8 +50,12 @@ pub mod error;
 pub mod exec;
 pub mod instructions;
 pub mod json;
+#[cfg(feature = "std")]
+pub mod matching;
 pub mod measures;
 pub mod partition;
+#[cfg(feature = "std")]
+pub mod plan;
 pub mod placement;
 pub mod rational;
 pub mod resource;

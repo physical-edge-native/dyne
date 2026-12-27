@@ -1,0 +1,92 @@
+//! The partition plan (issue #561): canonical JSON, exchange settings per interface, network loads, reasons.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::coupling::{Kind, Reach};
+use dyne_split::matching::*;
+use dyne_split::plan::*;
+
+fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
+    let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, pos: None };
+    let mut d = Demand {
+        units: vec![unit; n],
+        edges: Vec::new(),
+        fields: vec![DemandField { name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()) }],
+    };
+    let e = |src, dst, span| DemandEdge { src, dst, kind: Kind::Flux, bytes: 4, strength: ratio(1, 4), base: Some(ratio(1, 4)), factor: Some(ratio(1, 1)), raw: false, span };
+    for i in 0..n {
+        for (off, span) in [(1usize, 1u32), (2, 2)] {
+            if span == 2 && !span2 {
+                continue;
+            }
+            if i + off < n {
+                d.edges.push(e(i, i + off, span));
+                if !upwind {
+                    d.edges.push(e(i + off, i, span));
+                }
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d
+}
+
+fn plan(d: &Demand, s: &Supply) -> PlanFiles {
+    let settings = Settings::default();
+    let m = match_split(d, s, &settings).unwrap();
+    build_plan(d, s, &settings, &m, &PlanOptions::default()).unwrap()
+}
+
+#[test]
+fn the_plan_has_the_keys_of_the_instructions_in_order_and_is_the_same_bytes_every_time() {
+    let d = chain(64, false, false);
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let a = plan(&d, &s);
+    let text = a.plan.to_json();
+    assert_eq!(text, plan(&d, &s).plan.to_json());
+    let keys = ["\"version\":1", "\"input\":", "\"mode\":\"exact\"", "\"analysis\":", "\"parts\":", "\"interfaces\":", "\"networks\":", "\"order\":", "\"global\":null", "\"guarantees\":", "\"fallbacks\":", "\"decisions\":", "\"seed\":null"];
+    let mut at = 0;
+    for k in keys {
+        let i = text[at..].find(k).unwrap_or_else(|| panic!("{k} missing or out of order in {text}"));
+        at += i;
+    }
+    assert!(text.contains(r#"{"id":0,"device":"node-0","units":[[0,31]],"memory_bytes":516,"compute":3200000,"solver":"classical","artifact":"parts/part-0000.json","#), "{text}");
+    assert!(text.contains(r#""kind":"flux","owner":0,"variables":1,"bytes":4,"rate_hz":"1000/1","link":["node-0","node-1"],"networks":["wired-0"],"exchange":{"halo_width":1,"period_steps":1,"per_step":1,"direction":"both","#), "{text}");
+    assert!(text.contains(r#""conservation":[{"quantity":"heat","method":"shared_flux"}]"#));
+    assert!(text.ends_with("}\n") && !text.contains(' ') || text.contains("\"text\""));
+    // 4 bytes each way, 1000 times a second
+    assert_eq!(a.plan.networks[0].load_bps, 64_000);
+    assert_eq!(a.artifacts.len(), 2);
+}
+
+#[test]
+fn the_exchange_settings_follow_the_equation() {
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    // neighbours both ways
+    let both = plan(&chain(16, false, false), &s).plan.interfaces[0].exchange;
+    assert_eq!((both.halo_width, both.direction, both.bytes_a_to_b, both.bytes_b_to_a), (1, Flow::Both, 4, 4));
+    // upwind: values go one way only
+    let one = plan(&chain(16, true, false), &s).plan.interfaces[0].exchange;
+    assert_eq!((one.halo_width, one.direction, one.bytes_a_to_b, one.bytes_b_to_a), (1, Flow::AToB, 4, 0));
+    // a stencil that reads the second neighbour: a halo two deep, two values each way
+    let wide = plan(&chain(16, false, true), &s).plan.interfaces[0].exchange;
+    assert_eq!((wide.halo_width, wide.direction, wide.bytes_a_to_b, wide.bytes_b_to_a), (2, Flow::Both, 8, 8));
+}
+
+#[test]
+fn a_split_field_that_reaches_everywhere_gets_a_global_component_or_stops() {
+    let mut d = chain(16, false, false);
+    d.fields[0].reach = Reach::Global;
+    d.fields[0].iterative = true;
+    let s = Supply::uniform(3, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let settings = Settings::default();
+    let m = match_split(&d, &s, &settings).unwrap();
+    let p = build_plan(&d, &s, &settings, &m, &PlanOptions::default()).unwrap().plan;
+    let g = p.global.clone().unwrap();
+    assert_eq!((g.summary_dimension, g.summary_per_part, g.period_steps), (3, 1, 1));
+    assert!(matches!(p.interfaces[0].exchange.per_step, PerStep::UntilConverged { .. }));
+    assert!(p.to_json().contains(r#""global":{"kind":"coarse_space","device":"node-0""#));
+    let no = PlanOptions { allow_global: false, ..PlanOptions::default() };
+    let e = build_plan(&d, &s, &settings, &m, &no).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");
+}
