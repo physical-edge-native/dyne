@@ -61,12 +61,13 @@
 //! Written by an AI assistant (Claude Code), 2026-12-16.
 
 use core::fmt;
+use std::format;
 use std::vec::Vec;
 
 use crate::exec::{run, run_single, ExecError, Run, VertexModel};
 use crate::partition::{greedy, multilevel, GreedyOptions, MultilevelOptions};
 use crate::netrun::{run_virtnet, NetOptions, NetStats};
-use crate::threads::run_threads;
+use crate::threads::{run_threads, run_threads_table};
 use crate::{check, evaluate, Devices, Problem, Report, Split, Violation};
 
 /// How [`split_and_run`] chooses the split.
@@ -491,6 +492,76 @@ where
     } else {
         Err(BoardsStop::Differs(std::boxed::Box::new(found)))
     }
+}
+
+/// What [`run_partitioned`] found.
+#[derive(Clone, Debug)]
+pub struct PlanOutcome {
+    /// The run of the plan: the values, and what was sent per interface and direction.
+    pub split_run: crate::exec::TableRun,
+    /// The same model on one device.
+    pub single_run: Run,
+    /// Whether the two give the same bits for every unit.
+    pub bit_exact: bool,
+    /// Whether the bytes of one exchange and the number of exchanges measured on every interface and direction
+    /// equal what the plan's exchange settings say (REQ-EXC-2).
+    pub exchange_matches_plan: bool,
+    /// What the plan says: `(interface, from part, to part, bytes of one exchange, exchanges)`.
+    pub expected_exchange: Vec<(usize, usize, usize, u64, u64)>,
+    /// The virtual network's counters, when the plan ran over one.
+    pub network: Option<NetStats>,
+}
+
+/// Runs a partition plan (issue #561): the exchange is read from the plan
+/// ([`crate::plan::PartitionPlan::exchange_table`], which also checks the plan against the graph), the model runs
+/// with one thread per device, or over a virtual network when `network` is given, and on one device, and the two
+/// results and the measured exchange are compared. The plan's fields must be advanced explicitly; a field solved by
+/// iteration runs with [`crate::global::solve_plan`].
+pub fn run_partitioned<M>(
+    partitioned: &crate::plan::Partitioned,
+    model: &M,
+    steps: u64,
+    network: Option<&NetOptions>,
+) -> Result<PlanOutcome, crate::error::SplitError>
+where
+    M: VertexModel + Sync,
+    M::State: Send,
+{
+    use crate::error::SplitError;
+    let plan = &partitioned.plan;
+    if let Some(i) = plan.interfaces.iter().find(|i| !matches!(i.exchange.per_step, crate::plan::PerStep::Times(1))) {
+        return Err(SplitError::mode_unsupported(
+            plan.mode.clone(),
+            format!("interface {} exchanges until converged; run the plan with global::solve_plan", i.id),
+        ));
+    }
+    let exec = |e: ExecError| match e {
+        ExecError::Malformed => SplitError::plan_invalid("REQ-PLAN-1", "parts", "the plan does not give every unit a part"),
+        ExecError::NotAnInput { vertex, input } => {
+            SplitError::bad_input(format!("unit {vertex}"), format!("the model read unit {input}, which is not one of its inputs in the graph"))
+        }
+        ExecError::MissingValue { vertex, input } => SplitError::plan_invalid(
+            "REQ-EXC-2",
+            "interfaces",
+            format!("unit {vertex} read unit {input} of another part, which the plan's exchange does not deliver"),
+        ),
+    };
+    let problem = partitioned.demand.problem();
+    let table = plan.exchange_table(&partitioned.demand)?;
+    let (split_run, stats) = match network {
+        None => (run_threads_table(&problem, &table, model, steps).map_err(exec)?, None),
+        Some(net) => {
+            let (r, measured) = crate::netrun::run_virtnet_table(&problem, &table, model, steps, net).map_err(exec)?;
+            (crate::exec::TableRun { run: r.run, measured }, Some(r.stats))
+        }
+    };
+    let single_run = crate::exec::run_table_single(&problem, &table, model, steps).map_err(exec)?;
+    let bit_exact = split_run.run.values.len() == single_run.values.len()
+        && split_run.run.values.iter().zip(&single_run.values).all(|(a, b)| a.to_bits() == b.to_bits());
+    let expected_exchange = plan.expected_exchange(&table, steps);
+    let got: Vec<_> = split_run.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
+    let exchange_matches_plan = got == expected_exchange;
+    Ok(PlanOutcome { split_run, single_run, bit_exact, exchange_matches_plan, expected_exchange, network: stats })
 }
 
 #[cfg(test)]

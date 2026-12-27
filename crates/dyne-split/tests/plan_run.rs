@@ -84,6 +84,12 @@ fn run_and_check(d: &Demand, plan: &PartitionPlan, steps: u64) -> Vec<(usize, us
     assert!(threads.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "threads not bit-exact");
     assert_eq!(threads.measured, split.measured);
     assert_eq!(threads.run.bytes_per_step, split.run.bytes_per_step);
+    // ... and so does a virtual network that loses, delays and reorders messages
+    let net = dyne_split::netrun::NetOptions::new(0.2, 800, 600);
+    let (lossy, sent) = dyne_split::netrun::run_virtnet_table(&problem, &table, &model, steps, &net).unwrap();
+    assert!(lossy.run.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()), "virtual network not bit-exact");
+    assert_eq!(sent, split.measured);
+    assert_eq!(lossy.run.bytes_per_step, split.run.bytes_per_step);
     let expected = plan.expected_exchange(&table, steps);
     let got: Vec<_> = split.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
     assert_eq!(got, expected, "measured exchange differs from the plan");
@@ -102,6 +108,8 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     // four parts
     let d = chain(64, false, true);
     let plan = make(&d, &wired(4));
+    // this plan's exchange is the one the boards' solver has fixed, so its parts can go to the boards as a split
+    assert_eq!(plan.board_split(&d).unwrap().device, plan.part_of_units(64).unwrap());
     assert_eq!(plan.interfaces.len(), 3);
     assert_eq!(run_and_check(&d, &plan, 40).len(), 6);
 }
@@ -137,6 +145,8 @@ fn a_slow_field_feeding_a_fast_one_is_exchanged_at_the_slow_fields_interval_one_
     assert_eq!((x.period_steps, x.direction, x.halo_width, x.per_step), (4, Flow::AToB, 1, PerStep::Times(1)));
     // 8 values every fourth step, one way: 10 exchanges in 40 steps
     assert_eq!(run_and_check(&d, &plan, 40), [(0, 1, 8, 64, 10)]);
+    // ... which the boards' solver cannot follow: it says so
+    assert_eq!(plan.board_split(&d).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
     // the same model unpinned: both fields are cut the same way, the slow field's own interface rides along
     let d = one_way_pair(8, false);
     let plan = make(&d, &wired(2));
@@ -169,4 +179,62 @@ fn a_plan_that_contradicts_the_graph_is_refused_and_the_runtime_sends_nothing_th
     table.flows[0].units.remove(0);
     let r = run_table(&problem, &table, &Relax { problem: &problem }, 3);
     assert!(matches!(r, Err(ExecError::MissingValue { .. })), "{r:?}");
+}
+
+/// Heat in flux form: the flux through a face is `r * (lo - hi)`, and a vertex adds what flows in.
+struct FluxHeat;
+
+impl dyne_split::exec::FluxModel for FluxHeat {
+    type State = f64;
+    fn init(&self, v: usize) -> f64 {
+        ((v * 37 + 11) % 101) as f64 * 0.37
+    }
+    fn value(&self, _v: usize, s: &f64) -> f64 {
+        *s
+    }
+    fn flux(&self, _lo: usize, _hi: usize, a: f64, b: f64) -> f64 {
+        0.2 * (a - b)
+    }
+    fn apply(&self, _v: usize, _step: u64, own: &f64, inflow: &[(usize, f64)]) -> f64 {
+        inflow.iter().fold(*own, |x, &(_, f)| x + f)
+    }
+}
+
+#[test]
+fn a_cut_flux_edge_gives_one_shared_flux_computed_by_the_lower_part() {
+    use dyne_split::exec::run_flux;
+    // an 8 by 6 grid of heat cells
+    let (nx, ny) = (8usize, 6usize);
+    let mut d = Demand { units: vec![unit(0, 1000); nx * ny], edges: Vec::new(), fields: vec![field("field 0")] };
+    for j in 0..ny {
+        for i in 0..nx {
+            let k = j * nx + i;
+            if i + 1 < nx {
+                d.edges.push(edge(k, k + 1, Kind::Flux, 1));
+                d.edges.push(edge(k + 1, k, Kind::Flux, 1));
+            }
+            if j + 1 < ny {
+                d.edges.push(edge(k, k + nx, Kind::Flux, 1));
+                d.edges.push(edge(k + nx, k, Kind::Flux, 1));
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    let plan = make(&d, &wired(4));
+    let problem = d.problem();
+    let part = plan.part_of_units(d.units.len()).unwrap();
+    let split = run_flux(&problem, &part, &FluxHeat, 80).unwrap();
+    let single = run_flux(&problem, &vec![0; part.len()], &FluxHeat, 80).unwrap();
+    assert!(split.values.iter().zip(&single.values).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(single.measured.is_empty());
+    // what the plan says about every flux interface is what ran: the owner is the lower part, one flux per face
+    assert_eq!(split.measured.len(), plan.interfaces.len());
+    for (m, i) in split.measured.iter().zip(&plan.interfaces) {
+        assert_eq!((m.a, m.b, Some(m.owner), m.faces, m.exchanges), (i.a, i.b, i.owner, i.variables, 80));
+        assert_eq!(i.kind, Kind::Flux);
+    }
+    // heat is conserved up to rounding: the total moves by far less than one flux
+    let before: f64 = (0..nx * ny).map(|v| ((v * 37 + 11) % 101) as f64 * 0.37).sum();
+    let after: f64 = split.values.iter().sum();
+    assert!((before - after).abs() < 1e-9 * before, "{before} {after}");
 }
