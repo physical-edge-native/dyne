@@ -545,6 +545,9 @@ pub struct Objective {
     /// Third tie rule: the largest relative deviation of a device's compute from its share by speed, in parts
     /// per 10^9.
     pub deviation: u128,
+    /// After the third tie rule, when units and devices have positions: the sum of the distances from every
+    /// unit to its device, in micrometres. 0 without positions.
+    pub distance: u128,
 }
 
 /// `a * b` as 256 bits (high, low).
@@ -746,6 +749,9 @@ struct Ctx<'a> {
     block_pin: Vec<Option<usize>>,
     block_sensors: Vec<Vec<String>>,
     block_devices: Vec<Option<Vec<usize>>>,
+    /// when units and devices have positions: for every block and device, the sum of the distances from the
+    /// block's units to the device in micrometres, row-major over all devices
+    block_dist: Option<Vec<u128>>,
     /// undirected neighbours between blocks
     block_nb: Vec<Vec<usize>>,
     /// edge strengths as fixed point
@@ -1088,6 +1094,12 @@ impl<'a> Ctx<'a> {
             }
         }
         let _ = &net_bytes;
+        let mut distance = 0u128;
+        if let Some(dist) = &self.block_dist {
+            for (b, &d) in dev_of_block.iter().enumerate() {
+                distance = distance.saturating_add(dist[b * nd + d]);
+            }
+        }
         // the communication's power: bits per second of every pair of devices times the joules per bit of
         // their path (REQ-MAP-6), in units of 2^-96 W
         let mut weighted = 0u128;
@@ -1124,7 +1136,7 @@ impl<'a> Ctx<'a> {
             Vec::new()
         };
         Ok(Eval {
-            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
+            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation, distance },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -1886,6 +1898,22 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
         }
     }
+    let block_dist = if demand.units.iter().any(|u| u.pos.is_some()) && used.iter().any(|&d| supply.devices[d].pos.is_some()) {
+        let mut dist = vec![0u128; nb * nd_all];
+        for (b, us) in blocks.iter().enumerate() {
+            for &u in us {
+                let Some(at) = demand.units[u].pos else { continue };
+                for &d in &used {
+                    if let Some(p) = supply.devices[d].pos {
+                        dist[b * nd_all + d] = dist[b * nd_all + d].saturating_add(distance_um(at, p));
+                    }
+                }
+            }
+        }
+        Some(dist)
+    } else {
+        None
+    };
     let mut block_nb: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut edge_start = vec![0usize; n + 1];
     for e in &demand.edges {
@@ -1997,6 +2025,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_pin,
         block_sensors,
         block_devices,
+        block_dist,
         block_nb,
         edge_fixed,
         edge_start,
@@ -2015,6 +2044,70 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         evals: core::cell::Cell::new(0),
         furthest: core::cell::RefCell::new(None),
     })
+}
+
+/// A walk over the used devices that only steps between devices sharing a network and visits every device, when
+/// that needs coming back through a device (a star, a tree): depth first from the device with the fewest direct
+/// neighbours, lower numbers first. `None` when a simple chain exists along the walk already (no device twice)
+/// or the direct links do not join all devices.
+fn device_walk(ctx: &Ctx) -> Option<Vec<usize>> {
+    let s = ctx.supply;
+    let used = &ctx.used;
+    let direct = |a: usize, b: usize| s.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1);
+    let degree = |a: usize| used.iter().filter(|&&b| b != a && direct(a, b)).count();
+    let start = *used.iter().min_by_key(|&&d| (degree(d), d))?;
+    let mut seen = vec![false; s.devices.len()];
+    let mut walk = Vec::new();
+    // (device, next neighbour to try)
+    let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+    seen[start] = true;
+    walk.push(start);
+    while let Some(&mut (d, ref mut next)) = stack.last_mut() {
+        let child = used.iter().copied().skip(*next).find(|&c| !seen[c] && direct(d, c));
+        match child {
+            Some(c) => {
+                *next = used.iter().position(|&x| x == c).unwrap() + 1;
+                if *walk.last().unwrap() != d {
+                    walk.push(d);
+                }
+                seen[c] = true;
+                walk.push(c);
+                stack.push((c, 0));
+            }
+            None => {
+                stack.pop();
+            }
+        }
+    }
+    if used.iter().any(|&d| !seen[d]) || walk.len() == used.len() {
+        return None;
+    }
+    Some(walk)
+}
+
+/// Consecutive runs of `order` for the visits of `walk`: a device's share of the compute by speed is divided
+/// evenly among its visits.
+fn walk_runs(ctx: &Ctx, order: &[usize], walk: &[usize]) -> Vec<usize> {
+    let s = ctx.supply;
+    let visits = |d: usize| walk.iter().filter(|&&x| x == d).count() as u128;
+    // every visit's share as a numerator over one common denominator
+    let common: u128 = ctx.used.iter().map(|&d| visits(d)).fold(1u128, |l, v| l / gcd(l, v) * v);
+    let share: Vec<u128> = walk.iter().map(|&d| s.devices[d].flops.max(1) as u128 * (common / visits(d))).collect();
+    let speed: u128 = share.iter().sum::<u128>().max(1);
+    let total: u128 = order.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
+    let mut a = vec![walk[0]; ctx.blocks.len()];
+    let (mut k, mut acc, mut upto) = (0usize, 0u128, share[0]);
+    for &b in order {
+        let c = ctx.size(b);
+        // move on when the middle of this group lies past the end of the visit's share
+        while k + 1 < walk.len() && (2 * acc + c).saturating_mul(speed) > (2 * total).saturating_mul(upto) {
+            k += 1;
+            upto += share[k];
+        }
+        a[b] = walk[k];
+        acc += c;
+    }
+    a
 }
 
 /// All candidates for the used devices of `ctx`, best first.
@@ -2042,6 +2135,48 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     let exhaustive_done = !cands.is_empty();
     let orders = orders(ctx);
     let chain = device_chain(ctx);
+    if !exhaustive_done {
+        // the first solution when units and devices have positions: every group on its nearest device that may
+        // hold it (REQ-MAP-4); the steps below start from it as from any other candidate
+        if let Some(dist) = &ctx.block_dist {
+            let nd = ctx.supply.devices.len();
+            let mut a = vec![ctx.used[0]; nb];
+            for (b, x) in a.iter_mut().enumerate() {
+                let mut best: Option<(u128, usize)> = None;
+                for &d in &ctx.used {
+                    if ctx.supply.devices[d].pos.is_some() && ctx.allowed(b, d) && best.is_none_or(|k| (dist[b * nd + d], d) < k) {
+                        best = Some((dist[b * nd + d], d));
+                    }
+                }
+                if let Some((_, d)) = best {
+                    *x = d;
+                }
+            }
+            ctx.repair(&mut a);
+            if pinned_ok(&a) {
+                if let Some(o) = ctx.key(&a) {
+                    add("every unit on its nearest device".to_string(), a, o, &mut cands);
+                }
+            }
+        }
+        // devices that are not all joined directly: runs along a walk that only steps between devices sharing a
+        // network, coming back through a device where it must (REQ-MAP-2), so that no interface is relayed
+        if let Some(walk) = device_walk(ctx) {
+            for (oname, order) in &orders {
+                let mut rev = order.clone();
+                rev.reverse();
+                for (way, o) in [("", order), (", backwards", &rev)] {
+                    let mut a = walk_runs(ctx, o, &walk);
+                    ctx.repair(&mut a);
+                    if pinned_ok(&a) {
+                        if let Some(obj) = ctx.key(&a) {
+                            add(format!("consecutive runs by {oname}{way}, along a walk over directly joined devices"), a, obj, &mut cands);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut dev_orders: Vec<(&str, Vec<usize>)> = vec![("devices along the networks", chain.clone())];
     if ctx.used != chain {
         dev_orders.push(("devices in map order", ctx.used.clone()));
@@ -2700,6 +2835,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
                 format!("its step time is longer by {} ns", (o.t_as - w.t_as).div_ceil(1_000_000_000))
             } else if o.cut_strength_bytes > w.cut_strength_bytes {
                 "the same step time, but it cuts stronger edges (a larger sum of strength times bytes)".to_string()
+            } else if o.t_exact == w.t_exact && o.cut_strength_bytes == w.cut_strength_bytes && o.bytes == w.bytes && o.deviation == w.deviation && o.distance > w.distance {
+                "equal in everything else, but its units are further from their devices".to_string()
             } else if o.bytes > w.bytes {
                 "the same step time and cut strength, but more bytes per step between devices".to_string()
             } else {

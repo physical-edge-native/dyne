@@ -512,3 +512,43 @@ fn sensor_units_go_to_the_device_of_their_zone_or_the_nearest_one() {
     let text = e.to_json();
     assert!(text.contains(r#""missing":[{"sensor":"thermo","unit":0},{"sensor":"lidar","unit":5}]"#), "{text}");
 }
+
+/// Devices joined only through a hub: no interface is relayed through the hub between two leaves when every
+/// interface can be between the hub and a leaf (REQ-MAP-2).
+#[test]
+fn on_a_star_of_devices_no_interface_is_relayed() {
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let net = |i: usize| SupplyNetwork { id: format!("n{i}"), wireless: false, capacity_bps: 100_000_000, latency_ns: 1_000_000, energy_j_per_bit: ratio(1, 1_000_000_000) };
+    let s = Supply::from_networks((0..4).map(dev).collect(), (1..4).map(net).collect(), &[vec![0, 1], vec![0, 2], vec![0, 3]]);
+    let d = grid(16, 1, Some((1, 1)), None, false);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.parts.len(), 4);
+    for i in &m.interfaces {
+        assert_eq!(i.networks.len(), 1, "interface {} between parts {} and {} is relayed: {:?}", i.id, i.a, i.b, i.link);
+    }
+}
+
+/// With positions on units and devices, splits that are equal in everything else are told apart by the sum of
+/// the distances from the units to their devices (after the third tie rule, REQ-MAP-4).
+#[test]
+fn equal_splits_are_told_apart_by_the_distance_to_the_devices() {
+    let mut d = grid(8, 1, Some((1, 1)), None, false);
+    for (i, u) in d.units.iter_mut().enumerate() {
+        u.pos = Some([i as f64, 0.0, 0.0]);
+    }
+    // the first device of the map stands at the far end
+    let mut s = wired(2);
+    s.devices[0].pos = Some([7.0, 0.0, 0.0]);
+    s.devices[1].pos = Some([0.0, 0.0, 0.0]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.device, vec![1, 1, 1, 1, 0, 0, 0, 0]);
+    let near = evaluate_assignment(&d, &s, &Settings::default(), &[1, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+    let far = evaluate_assignment(&d, &s, &Settings::default(), &[0, 0, 0, 0, 1, 1, 1, 1]).unwrap();
+    // 0 + 1 + 2 + 3 metres on each side, against 7 + 6 + 5 + 4
+    assert_eq!((near.distance, far.distance), (12_000_000, 44_000_000));
+    assert_eq!((near.t_exact, near.cut_strength_bytes, near.bytes, near.deviation), (far.t_exact, far.cut_strength_bytes, far.bytes, far.deviation));
+    // without positions the deterministic rule alone decides
+    s.devices[0].pos = None;
+    s.devices[1].pos = None;
+    assert_eq!(match_split(&d, &s, &Settings::default()).unwrap().device, vec![0, 0, 0, 0, 1, 1, 1, 1]);
+}
