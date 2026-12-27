@@ -429,3 +429,26 @@ fn realtime_mode_cuts_slow_weak_edges_within_deadline_latency_and_bandwidth() {
     thin.networks[0].capacity_bps = 64_000;
     assert_eq!(match_split(&d, &thin, &rt).unwrap().parts.len(), 2);
 }
+
+/// Devices that no network joins: the group with the largest sum of speeds is used and the others are recorded
+/// as unreachable, without an error; only when that group cannot hold the model is the missing network named.
+#[test]
+fn of_devices_no_network_joins_the_fastest_group_is_used() {
+    use dyne_split::error::ErrorCode;
+    let dev = |i: usize, flops: u64, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops, memory_bytes, cloud: false, sensors: vec![], pos: None, alive: true };
+    let net = SupplyNetwork { id: "pair".to_string(), wireless: false, capacity_bps: 100_000_000, latency_ns: 1_000_000, energy_j_per_bit: ratio(1, 1_000_000_000) };
+    let d = grid(4, 4, Some((1, 1)), Some((1, 1)), false);
+    // d0 alone is faster than any other device, d1 and d2 together are faster than d0
+    let s = Supply::from_networks(vec![dev(0, 30_000_000, 1 << 20), dev(1, 20_000_000, 1 << 20), dev(2, 20_000_000, 1 << 20)], vec![net.clone()], &[vec![1, 2]]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(sizes(&m), vec![8, 8]);
+    assert_eq!((m.unused_devices.clone(), m.unreachable_devices.clone()), (vec![0], vec![0]));
+    assert!(m.device.iter().all(|&x| x == 1 || x == 2));
+    // two devices and no network at all: everything on the first when it fits ...
+    let alone = Supply::from_networks(vec![dev(0, 20_000_000, 1 << 20), dev(1, 20_000_000, 1 << 20)], vec![], &[]);
+    let m = match_split(&d, &alone, &Settings::default()).unwrap();
+    assert_eq!((m.parts.len(), m.unreachable_devices.clone()), (1, vec![1]));
+    // ... and the missing network is the error when it takes both to hold the model
+    let small = Supply::from_networks(vec![dev(0, 20_000_000, 200), dev(1, 20_000_000, 200)], vec![], &[]);
+    assert_eq!(match_split(&d, &small, &Settings::default()).unwrap_err().code, ErrorCode::TopologyDisconnected);
+}

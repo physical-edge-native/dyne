@@ -1015,15 +1015,26 @@ fn decisions(
             ),
         });
     }
-    if !m.unused_devices.is_empty() {
-        let ids: Vec<String> = m.unused_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    if !spare.is_empty() {
         out.push(Decision {
             interface: None,
             rule: "REQ-SP-7".to_string(),
             source: vec!["device".to_string()],
-            evidence: vec![("unused_devices".to_string(), ids.join(","))],
+            evidence: vec![("unused_devices".to_string(), spare.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: using them would not shorten the step.", ids.join(", ")),
+            text: format!("Devices {} get no part: using them would not shorten the step.", spare.join(", ")),
+        });
+    }
+    if !m.unreachable_devices.is_empty() {
+        let ids: Vec<String> = m.unreachable_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-7".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("unreachable_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: no network joins them to the devices in use, the group with the largest sum of speeds.", ids.join(", ")),
         });
     }
     for (pi, i) in interfaces.iter().zip(&m.interfaces) {

@@ -605,6 +605,8 @@ pub struct Matching {
     pub alternatives: Vec<Alternative>,
     /// Devices without a part (`parts = auto`).
     pub unused_devices: Vec<usize>,
+    /// Those of `unused_devices` that no network joins to the devices in use.
+    pub unreachable_devices: Vec<usize>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
     /// The denominator of [`Objective::t_exact`].
@@ -1698,6 +1700,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 if block_pin[b].is_some_and(|p| p != d) {
                     return Err(SplitError::pinned_conflict(us.iter().filter(|&&v| demand.units[v].pin.is_some()).map(|&v| v as u64), [supply.devices[block_pin[b].unwrap()].id.clone(), pin.clone()]));
                 }
+                if !used.contains(&d) {
+                    return Err(bad(&format!("graph.units[{u}].pin"), format!("device {pin} is not among the devices in use")));
+                }
                 block_pin[b] = Some(d);
             }
             if let Some(s) = &x.sensor {
@@ -2049,7 +2054,50 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
-    let all: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    // Devices that no network joins fall into groups. The group with the largest sum of speeds is used (the one
+    // with the lowest device number among equals); the devices outside it get no part and are recorded, without
+    // an error. Only when that group alone cannot keep the rules is the whole map tried, whose failure then names
+    // the rule that stands in the way (the missing network, if the memory of all devices together would do).
+    let mut group: Vec<usize> = vec![usize::MAX; supply.devices.len()];
+    let mut groups: Vec<(u128, Vec<usize>)> = Vec::new();
+    for &d in &alive {
+        if group[d] != usize::MAX {
+            continue;
+        }
+        let members: Vec<usize> = alive.iter().copied().filter(|&o| o == d || supply.paths[d][o].is_some()).collect();
+        for &o in &members {
+            group[o] = groups.len();
+        }
+        groups.push((members.iter().map(|&o| supply.devices[o].flops as u128).sum(), members));
+    }
+    if groups.len() > 1 {
+        let mut best = 0;
+        for (g, x) in groups.iter().enumerate() {
+            if x.0 > groups[best].0 {
+                best = g;
+            }
+        }
+        let inside = groups.swap_remove(best).1;
+        match match_within(demand, supply, settings, inside.clone()) {
+            Ok(mut m) => {
+                m.unreachable_devices = alive.iter().copied().filter(|d| !inside.contains(d)).collect();
+                return Ok(m);
+            }
+            Err(first) => {
+                return match match_within(demand, supply, settings, alive) {
+                    Ok(m) => Ok(m),
+                    Err(e) if rule_rank(e.code) > 0 => Err(e),
+                    Err(_) => Err(first),
+                }
+            }
+        }
+    }
+    match_within(demand, supply, settings, alive)
+}
+
+/// [`match_split`] with the devices `all` only.
+fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
     let nd = all.len();
     let realtime = settings.mode == Mode::Realtime;
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
@@ -2515,6 +2563,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         label: chosen.label.clone(),
         alternatives,
         unused_devices,
+        unreachable_devices: Vec::new(),
         global_fields,
         t_denominator: ctx.t_den,
         balance_tolerance: ctx.balance.map(|(n, d)| (n as u64, d as u64)),
