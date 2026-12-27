@@ -13,7 +13,7 @@ fn field(name: &str) -> DemandField {
 }
 
 fn edge(src: usize, dst: usize, kind: Kind, strength: (u128, u128)) -> DemandEdge {
-    DemandEdge { src, dst, kind, bytes: 4, strength: ratio(strength.0, strength.1), base: None, factor: None, raw: false, span: 1 }
+    DemandEdge { src, dst, kind, bytes: 4, strength: ratio(strength.0, strength.1), base: None, factor: None, raw: false, timescale_s: dyne_split::coupling::Timescale::Inf, span: 1 }
 }
 
 /// An `nx` by `ny` grid, unit `j * nx + i`; `sx`, `sy` are the strengths of the edges along x and y (`None`: no
@@ -354,4 +354,78 @@ fn of_several_broken_rules_the_first_in_their_order_is_reported() {
     // no assignment fits the memory at all: that rule comes first
     let tiny = Supply::from_networks(vec![dev(0, 30), dev(1, 30)], vec![], &[]);
     assert_eq!(code(&chain, &tiny), ErrorCode::InfeasibleMemory);
+}
+
+fn timed_chain(n: usize, timescale: &[(u128, u128)], strength: &[(u128, u128)]) -> Demand {
+    use dyne_split::coupling::Timescale;
+    let mut d = Demand { units: (0..n).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    for i in 0..n - 1 {
+        for (a, b) in [(i, i + 1), (i + 1, i)] {
+            let mut e = edge(a, b, Kind::Flux, strength[i]);
+            e.timescale_s = Timescale::Seconds(ratio(timescale[i].0, timescale[i].1));
+            d.edges.push(e);
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d
+}
+
+/// Realtime mode: only edges slow against the latency are cut, and among those the cut with the smallest
+/// strength times latency over time scale is taken, however the step time comes out; a deadline or a network
+/// that cannot be kept stops the split with its own error.
+#[test]
+fn realtime_mode_cuts_slow_weak_edges_within_deadline_latency_and_bandwidth() {
+    use dyne_split::error::ErrorCode;
+    // a chain of 8 on two devices 1 ms apart; edges act within 1 s, the edge 2-3 within 5 ms only
+    let mut slow = [(1, 1); 7];
+    slow[2] = (5, 1000);
+    let mut strength = [(1, 1); 7];
+    strength[4] = (1, 100);
+    let d = timed_chain(8, &slow, &strength);
+    let s = wired(2);
+    let mut rt = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
+    // parts = auto: everything on one device has no error of cutting at all
+    let one = match_split(&d, &s, &rt).unwrap();
+    assert_eq!((one.parts.len(), one.objective.e_cut), (1, 0));
+    // parts = all: the weak edge 4-5 is cut although 3-4 would halve the compute; the split is outside the tolerance
+    rt.parts = Parts::All;
+    rt.set("balance_tolerance", "0.5").unwrap();
+    let m = match_split(&d, &s, &rt).unwrap();
+    assert_eq!(m.device, vec![0, 0, 0, 0, 0, 1, 1, 1]);
+    assert!(m.objective.e_cut > 0);
+    let exact = match_split(&d, &s, &Settings { balance_tolerance: (1, 2), ..Settings::default() }).unwrap();
+    assert_eq!(exact.device, vec![0, 0, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(exact.objective.e_cut, 0);
+
+    // every edge acts within 5 ms: 10 times the latency of 1 ms is more, no edge may be cut
+    let fast = timed_chain(8, &[(5, 1000); 7], &[(1, 1); 7]);
+    assert_eq!(match_split(&fast, &s, &rt).unwrap_err().code, ErrorCode::InfeasibleLatency);
+    rt.set("latency_factor", "5").unwrap();
+    assert_eq!(match_split(&fast, &s, &rt).unwrap().parts.len(), 2);
+    rt.set("latency_factor", "10").unwrap();
+    // with parts = auto one device takes it all
+    rt.parts = Parts::Auto;
+    assert_eq!(match_split(&fast, &s, &rt).unwrap().parts.len(), 1);
+    rt.parts = Parts::All;
+
+    // the deadline: units of compute 10 at 1000 Hz need 10 000 per second each; a device of 30 000 holds three
+    let mut weak = wired(2);
+    weak.devices[0].flops = 30_000;
+    weak.devices[1].flops = 30_000;
+    let e = match_split(&d, &weak, &rt).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasibleCompute);
+    weak.devices[0].flops = 50_000;
+    assert_eq!(match_split(&d, &weak, &rt).unwrap().device, vec![0, 0, 0, 0, 0, 1, 1, 1]);
+    // a deadline given as a setting replaces one over the rate: 1/2000 s holds two and a half units of the first
+    rt.set("deadline_s", "1/2000").unwrap();
+    assert_eq!(match_split(&d, &weak, &rt).unwrap_err().code, ErrorCode::InfeasibleCompute);
+    rt.set("deadline_s", "none").unwrap();
+
+    // the bandwidth: 4 bytes each way 1000 times a second are 64 000 bit/s; a wired network of 60 000 is too thin
+    let mut thin = Supply::uniform(2, 20_000_000, 1 << 20, 60_000, 1_000_000);
+    assert_eq!(match_split(&d, &thin, &rt).unwrap_err().code, ErrorCode::InfeasibleBandwidth);
+    // in exact mode the same network only makes the step longer
+    assert_eq!(match_split(&d, &thin, &Settings::default()).unwrap().parts.len(), 2);
+    thin.networks[0].capacity_bps = 64_000;
+    assert_eq!(match_split(&d, &thin, &rt).unwrap().parts.len(), 2);
 }
