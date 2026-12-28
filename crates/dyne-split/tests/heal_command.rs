@@ -804,6 +804,66 @@ fn a_new_device_joins_by_its_own_declaration() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What a run may go back to, and what a device that joined by its own word may change.
+#[test]
+fn a_joined_device_neither_replaces_a_lost_save_nor_takes_a_plan_away() {
+    let dir = scratch("joined-saves");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("m.toml"), "[problem]\nkind = \"heat\"\ngrid = [8]\nspacing = 0.05\ndt = 0.001\nsteps = 40\n\n[coefficients]\nalpha = 0.5\n").unwrap();
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    ok(&["partition", s(&dir.join("m.toml")), "--devices", s(&dir.join("device.yaml")), "--recovery", "rollback", "--checkpoint-interval", "2", "-o", s(&out)]);
+    let events = |events: &str| {
+        std::fs::write(&file, format!("clock: mock\nstep_s: 0.05\nevents:\n{events}")).unwrap();
+        ["run", s(&out), "--runtime", s(&file), "--verify-single", "--stats", s(&stats)].map(str::to_string)
+    };
+    let run = |list: &str| {
+        let args = events(list);
+        ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let stops = |list: &str| {
+        let args = events(list);
+        fails(&args.iter().map(String::as_str).collect::<Vec<_>>(), "E_NO_FALLBACK")
+    };
+    // a's part was saved on a and b alone; a new plan in between, with other places for the saves, changes nothing
+    let both = "  - {step: 2, stop_device: a}\n  - {step: 2, stop_device: b}\n";
+    assert!(stops(both).contains("save of step 2"));
+    let e = stops(&format!("  - {{step: 2, heartbeat: \"0d\", declares: {{class: cpu}}, networks: [cable]}}\n{both}"));
+    assert!(e.contains("save of step"), "{e}");
+    // once the new plan has made a save of its own, that one counts: nothing it needs is on a and c alone
+    let t = run("  - {step: 2, heartbeat: d, declares: {class: cpu}, networks: [cable]}\n  - {step: 20, stop_device: c}\n  - {step: 20, stop_device: d}\n");
+    assert!(t.contains("bit for bit"), "{t}");
+
+    // a device of no use, or one that computes in another format, does not make the next loss fatal
+    for (word, why) in [("memory_bytes: 1", "the plan for the loss of"), ("numeric: f32", "the plan is made without d")] {
+        let args = events(&format!("  - {{step: 0, heartbeat: d, declares: {{class: cpu, {word}}}, networks: [cable]}}\n  - {{step: 1, stop_device: b}}\n  - {{step: 20, stop_device: c}}\n"));
+        let o = dyne(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let e = text(&o.stderr);
+        assert!(o.status.success() && text(&o.stdout).contains("1 parts ran 40 steps"), "{word}: {e} {}", text(&o.stdout));
+        assert!(e.contains("joined by its own word") && e.contains(why), "{word}: {e}");
+        assert!(read(&stats).contains("\"to\":\"fallback\""), "{word}");
+    }
+
+    // device.yaml takes the device out again once it has listed it
+    let with_d = MAP.replace("[a, b, c]", "[a, b, c, d]") + "  - {id: d, class: cpu}\n";
+    std::fs::write(dir.join("with.yaml"), with_d).unwrap();
+    std::fs::write(dir.join("again.yaml"), format!("{MAP}# without d\n")).unwrap();
+    run("  - {step: 4, heartbeat: d, declares: {class: cpu}, networks: [cable]}\n  - {step: 10, device_yaml: with.yaml}\n  - {step: 25, device_yaml: again.yaml}\n");
+    let plans = || {
+        let mut names: Vec<String> = std::fs::read_dir(out.join("replans")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    let last = plans().pop().unwrap();
+    let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("replans").join(&last))).unwrap();
+    assert!(plan.parts.iter().all(|p| p.device != "d"), "{last}");
+
+    // replans/ holds the plans of the last run, and what somebody else put there
+    std::fs::write(out.join("replans/notes.json"), "{}").unwrap();
+    run("  - {step: 1000, stop_device: a}\n");
+    assert_eq!(plans(), ["notes.json"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// How far a device must move to count as moved is a setting; a heartbeat of a device nobody listed changes nothing
 /// and is counted.
 #[test]

@@ -444,6 +444,11 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     frozen: Vec<bool>,
     /// The last save every device has: the step and the state before it.
     saved: (u64, Vec<f64>),
+    /// Per part of the plan that ran then, the devices that hold its share of `saved`: its own and those with copies.
+    /// A lost device is struck off; a part without any cannot go back.
+    saved_on: Vec<Vec<String>>,
+    /// Devices that joined by their own word and that the last plan was made without, since none was possible with them.
+    left_out: Vec<String>,
     /// The last sum each unit's part reported, as `(step, sum per value of the width)` per part of the running plan.
     sums: Vec<Vec<f64>>,
     pending: Option<Pending>,
@@ -516,6 +521,11 @@ fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
     Ok(owner)
 }
 
+/// Per part of `plan`, the devices that hold its state after a save.
+fn holders(plan: &PartitionPlan) -> Vec<Vec<String>> {
+    plan.parts.iter().map(|p| std::iter::once(&p.device).chain(&p.checkpoint_on).cloned().collect()).collect()
+}
+
 /// Whether two plans keep the global component and its copy in the same places (or both have none).
 fn same_global(a: &PartitionPlan, b: &PartitionPlan) -> bool {
     match (&a.global, &b.global) {
@@ -562,6 +572,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             table,
             owner,
             saved: (0, state.clone()),
+            saved_on: holders(&prepared.partitioned.plan),
+            left_out: Vec::new(),
             sums: Vec::new(),
             state,
             step: 0,
@@ -808,12 +820,56 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
     }
 
-    /// The plan with its fallback plans for the devices as the keeper sees them now.
-    fn prepare_now(&self) -> Result<Prepared, SplitError> {
+    /// The plan with its fallback plans for the devices as the keeper sees them now. A device that joined by its own
+    /// word must not take away a plan the others have: if none is possible with it (or none this run can compute),
+    /// the plan is made without it, the newest first, and that is reported.
+    fn prepare_now(&mut self) -> Result<Prepared, SplitError> {
+        let first = self.prepare_for(&self.keeper.devices());
+        let why = match &first {
+            Ok(p) => self.stepper.accepts(&p.partitioned.plan).err(),
+            Err(e) => Some(e.clone()),
+        };
+        let joined = self.keeper.joined();
+        let Some(why) = why else {
+            self.left_out.clear();
+            let mut first = first?;
+            // the same for the plans prepared for the next loss: where there is none with it, one without it counts
+            let missing: Vec<String> = first.single_points.iter().map(|x| x.device.clone()).filter(|d| !joined.contains(d)).collect();
+            let reason = first.single_points.iter().find(|x| missing.contains(&x.device)).map(|x| (x.code.clone(), x.reason.clone()));
+            if let Some((code, reason)) = reason.filter(|_| !joined.is_empty()) {
+                if let Ok(others) = self.keeper.devices_without(&joined).and_then(|d| self.prepare_for(&d)) {
+                    let taken = first.take_missing_fallbacks(others, |f| self.stepper.accepts(&f.partitioned.plan).is_ok() && missing.contains(&f.failed_device));
+                    if !taken.is_empty() {
+                        self.report(&code, std::format!("the plan for the loss of {} is made without {}, joined by its own word: {reason}", taken.join(", "), joined.join(", ")));
+                    }
+                }
+            }
+            return Ok(first);
+        };
+        if joined.is_empty() {
+            return first;
+        }
+        for n in (0..joined.len()).rev() {
+            let without = joined[n..].to_vec();
+            let Ok(next) = self.keeper.devices_without(&without).and_then(|d| self.prepare_for(&d)) else { continue };
+            if self.stepper.accepts(&next.partitioned.plan).is_err() {
+                continue;
+            }
+            if self.left_out != without {
+                self.report(why.code.as_str(), std::format!("the plan is made without {}, joined by its own word: {}", without.join(", "), why.message));
+                self.left_out = without;
+            }
+            return Ok(next);
+        }
+        first
+    }
+
+    /// The plan with its fallback plans for `devices`.
+    fn prepare_for(&self, devices: &DeviceMapInput) -> Result<Prepared, SplitError> {
         // while running, a unit nobody can take is suspended, never an error
         let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), global_replica: false, ..self.heal.clone() };
         let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, matcher: self.matcher.clone(), split: &**split });
-        let mut now = prepare_with(&self.keeper.devices(), self.memory_share, &heal, &*self.split, suspend.as_ref())?;
+        let mut now = prepare_with(devices, self.memory_share, &heal, &*self.split, suspend.as_ref())?;
         if self.heal.global_replica {
             // (while running, a device too few for a copy is no error)
             crate::heal::place_replica(&mut now, &self.matcher)?;
@@ -975,7 +1031,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.record.go_back(c);
                 self.pending = None;
                 self.install(next, cause.clone(), SwitchTo::Fallback, at_ns)?;
-                self.saved = (c, self.state.clone());
+                self.save(c);
             }
             Recovery::Reconstruct => {
                 if self.mode == "realtime" {
@@ -1080,15 +1136,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.record.go_back(c);
                 self.pending = None;
                 self.install(next, cause, SwitchTo::Rebuilt, at_ns)?;
-                self.saved = (c, self.state.clone());
+                self.save(c);
                 Ok(())
             }
         }
     }
 
-    /// Whether every save the running plan names for the parts of the devices `lost` was on one of them.
-    fn saves_lost(&self, lost: &[String]) -> bool {
-        self.plan().parts.iter().filter(|p| lost.contains(&p.device)).any(|p| p.checkpoint_on.iter().all(|c| lost.contains(c)))
+    /// Every device of the running plan saves its part's state before step `step`, and sends the copies.
+    fn save(&mut self, step: u64) {
+        self.saved = (step, self.state.clone());
+        self.saved_on = holders(self.plan());
     }
 
     /// Handles what changed in one round. However much it was, one new plan is made for all of it.
@@ -1106,6 +1163,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.copy_goes_on();
         let mut lost: Vec<String> = rewrites.iter().filter_map(|r| if let Cause::DeviceLost(d) = &r.cause { Some(d.clone()) } else { None }).collect();
         lost.extend(self.cut_off.iter().filter(|d| !lost.contains(d)).cloned().collect::<Vec<_>>());
+        // what a lost device held of the last save is gone
+        self.saved_on.iter_mut().for_each(|on| on.retain(|d| !lost.contains(d)));
         let plan = self.plan();
         let used = |d: &String| plan.parts.iter().any(|p| &p.device == d) || plan.global.as_ref().is_some_and(|g| &g.device == d);
         let Some(at) = lost.iter().position(used) else {
@@ -1115,11 +1174,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let of = rewrites.iter().find(|r| matches!(&r.cause, Cause::DeviceLost(d) if used(d))).unwrap_or(first);
         let (cause, at_ns) = (of.cause.clone(), of.at_ns);
         let waiting = self.pending.as_ref().is_some_and(|p| !p.lost.is_empty());
+        let goes_back = self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && plan.parts.iter().any(|p| lost.contains(&p.device));
+        if goes_back && self.saved_on.iter().any(Vec::is_empty) {
+            return Err(SplitError::no_fallback(lost.join(", "), std::format!("no device that is left holds a part of the save of step {}, the last one", self.saved.0)));
+        }
         if lost.len() == 1 && !waiting {
             return self.heal_loss(&lost[at], cause, at_ns);
-        }
-        if self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && self.saves_lost(&lost) {
-            return Err(SplitError::no_fallback(lost.join(", "), "the devices that held the saves of the lost parts are lost as well"));
         }
         self.heal_losses(&lost, cause, at_ns)
     }
@@ -1223,7 +1283,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let s = self.step;
         // saves and sums are taken of the state before the step
         if self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && s % self.heal.checkpoint_interval.max(1) == 0 && !missing && self.saved.0 != s {
-            self.saved = (s, self.state.clone());
+            self.save(s);
             self.stats.checkpoints.push(s);
             let sent = self.plan().checkpoint.as_ref().map_or(0, |c| c.bytes_per_checkpoint);
             self.stats.checkpoint_bytes.push(sent);
