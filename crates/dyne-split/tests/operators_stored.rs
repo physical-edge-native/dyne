@@ -142,7 +142,7 @@ fn a_weight_that_is_moved_about_is_the_same_as_an_input_that_is() {
     let want = infer(&as_input, &inputs).unwrap();
     for g in [OpGraph::from_onnx(&moved(true), &[]).unwrap(), OpGraph::from_onnx_file_leaving(&path, &[], Some(100)).unwrap()] {
         // at least the plainly moved ones have no list
-        let even = g.values.iter().filter(|v| matches!(v.kind, Kind::View(Elements::Even(_)))).count();
+        let even = g.values.iter().filter(|v| matches!(v.kind, Kind::View(Elements::Even(..)))).count();
         assert!(even >= 6, "{even} views without a list");
         assert!(same_bits(&infer(&g, &rest).unwrap(), &want));
     }

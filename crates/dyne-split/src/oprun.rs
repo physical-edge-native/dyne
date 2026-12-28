@@ -558,7 +558,7 @@ impl<'g> State<'g> {
                 }
             }
             Op::Softmax { x, base, offs } => {
-                let (largest, sum) = self.soft_row(k, d, *x, base[i] as usize, offs);
+                let (largest, sum) = self.soft_row(k, d, *x, base.at(i), offs);
                 f.d(f.exp(f.s(self.rd(d, *x, i), largest)), sum)
             }
             Op::ScatterAdd { data, updates, start, list } => {
@@ -577,7 +577,7 @@ impl<'g> State<'g> {
                 unary_forward(f, *kind, xv)
             }
             Op::Binary { a, b, f: kind, ia, ib } => {
-                let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
+                let (av, bv) = (self.rd(d, *a, ia.at(i)), self.rd(d, *b, ib.at(i)));
                 binary_forward(f, *kind, av, bv)
             }
             Op::ConvTranspose { x, w, b, group, win } => {
@@ -652,8 +652,8 @@ impl<'g> State<'g> {
             }
             Op::Where { c, a, b, ic, ia, ib } => {
                 // all three are read, so that what is read does not depend on the values
-                let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
-                if self.rd(d, *c, ic[i] as usize) != 0.0 {
+                let (av, bv) = (self.rd(d, *a, ia.at(i)), self.rd(d, *b, ib.at(i)));
+                if self.rd(d, *c, ic.at(i)) != 0.0 {
                     av
                 } else {
                     bv
@@ -740,7 +740,7 @@ impl<'g> State<'g> {
             Op::Softmax { x, base, offs } => {
                 // the slope of result i by input j is y[i] * ((i == j) - y[j]); the device computes y[j] again
                 // from the row it read, which gives the bits of the forward computation
-                let b = base[i] as usize;
+                let b = base.at(i);
                 let (largest, sum) = self.soft_row(k, d, *x, b, offs);
                 for &o in offs {
                     let j = b + o as usize;
@@ -766,7 +766,7 @@ impl<'g> State<'g> {
                 self.put(d, *x, i, t);
             }
             Op::Binary { a, b, f: kind, ia, ib } => {
-                let (ae, be) = (ia[i] as usize, ib[i] as usize);
+                let (ae, be) = (ia.at(i), ib.at(i));
                 let (av, bv) = (self.pk(*a, ae), self.pk(*b, be));
                 let (ta, tb) = match kind {
                     Binary::Add => (gi, gi),
@@ -857,10 +857,10 @@ impl<'g> State<'g> {
                 }
             }
             Op::Where { c, a, b, ic, ia, ib } => {
-                if self.pk(*c, ic[i] as usize) != 0.0 {
-                    self.put(d, *a, ia[i] as usize, gi);
+                if self.pk(*c, ic.at(i)) != 0.0 {
+                    self.put(d, *a, ia.at(i), gi);
                 } else {
-                    self.put(d, *b, ib[i] as usize, gi);
+                    self.put(d, *b, ib.at(i), gi);
                 }
             }
             Op::BatchNorm { x, scale, bias, mean, var, eps } => {
@@ -882,15 +882,15 @@ impl<'g> State<'g> {
         let g = self.g;
         match &g.nodes[k].op {
             Op::Unary { x, .. } | Op::BatchNorm { x, .. } => self.owner_of(*x, i),
-            Op::Binary { a, b, ia, ib, .. } => match self.owner_of(*a, ia[i] as usize) {
-                FREE => self.owner_of(*b, ib[i] as usize),
+            Op::Binary { a, b, ia, ib, .. } => match self.owner_of(*a, ia.at(i)) {
+                FREE => self.owner_of(*b, ib.at(i)),
                 o => o,
             },
             Op::Lookup { indices, post, .. } => {
                 let count = g.values[*indices].len();
                 self.owner_of(*indices, (i / post) % count)
             }
-            Op::Where { c, a, b, ic, ia, ib } => [self.owner_of(*a, ia[i] as usize), self.owner_of(*b, ib[i] as usize), self.owner_of(*c, ic[i] as usize)].into_iter().find(|&o| o != FREE).unwrap_or(FREE),
+            Op::Where { c, a, b, ic, ia, ib } => [self.owner_of(*a, ia.at(i)), self.owner_of(*b, ib.at(i)), self.owner_of(*c, ic.at(i))].into_iter().find(|&o| o != FREE).unwrap_or(FREE),
             _ => FREE,
         }
     }

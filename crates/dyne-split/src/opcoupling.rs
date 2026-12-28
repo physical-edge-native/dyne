@@ -647,9 +647,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     walked = false;
                     let mut row_position: BTreeMap<u32, u32> = BTreeMap::new();
                     for i in 0..len {
-                        let l = *row_position.entry(base[i]).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (base[i] + o) as usize))).unwrap_or(NONE));
+                        let row = base.at(i) as u32;
+                        let l = *row_position.entry(row).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (row + o) as usize))).unwrap_or(NONE));
                         label[out][i] = l;
-                        outputs.push((units.assign(g, &ranges, r, i, l, true), base[i], i as u32));
+                        outputs.push((units.assign(g, &ranges, r, i, l, true), row, i as u32));
                     }
                     let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
                     read_rows.push(of_softmax(offs, outputs, &|e| g.root(*x, e), &unit_of));
