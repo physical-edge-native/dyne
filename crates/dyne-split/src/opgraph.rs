@@ -205,7 +205,7 @@ pub struct Even {
 }
 
 impl Even {
-    fn new(first: usize, dims: &[usize], steps: &[isize]) -> Even {
+    pub(crate) fn new(first: usize, dims: &[usize], steps: &[isize]) -> Even {
         let mut out = Even { first, dims: Vec::new(), steps: Vec::new() };
         for (&d, &s) in dims.iter().zip(steps) {
             match (out.dims.last_mut(), out.steps.last_mut()) {
