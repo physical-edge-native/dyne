@@ -711,6 +711,8 @@ pub fn partition_with_fallbacks(
     settings: &crate::commands::PartitionSettings,
     heal: &HealSettings,
 ) -> Result<Prepared, SplitError> {
+    // the fallback plans are plans over the same units as the plan
+    let input = &crate::commands::with_fixed_grain(input, devices, settings)?;
     // a graph given directly can leave units out (`--allow-suspended`, or the setting)
     let heal = HealSettings { allow_suspended: heal.allow_suspended || settings.allow_suspended, ..heal.clone() };
     let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&crate::commands::Input::Graph { graph: g.clone() }, d, settings);
@@ -753,7 +755,7 @@ impl Prepared {
         // a graph given directly has no descriptions of parts, in the plan or in its fallback plans
         let mut more: Vec<(String, Vec<u8>)> = self.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
         more.extend(self.fallback_modules());
-        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, &input.graph()?)
+        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, &crate::commands::graph_of(input, &crate::commands::PartitionSettings::default(), &self.partitioned)?)
     }
 }
 

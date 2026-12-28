@@ -1919,6 +1919,9 @@ pub struct Partitioned {
     /// `(relative path, bytes)` of the modules that are the artifacts of parts on microcontrollers
     /// ([`crate::part_module::add_modules`]).
     pub modules: Vec<(String, Vec<u8>)>,
+    /// For a model of operators: the coupling graph that was split, with the unit of every point.
+    #[cfg(feature = "std")]
+    pub operators: Option<std::sync::Arc<crate::opcoupling::OpCoupling>>,
     /// The canonical `resource.yaml` the split was made against.
     pub resource_yaml: String,
     pub matching: Matching,
@@ -2022,7 +2025,7 @@ pub fn partition_graph(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, resource_yaml, matching, demand, supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as

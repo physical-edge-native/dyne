@@ -198,7 +198,7 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     let mut more: Vec<(String, Vec<u8>)> = prepared.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
     more.extend(prepared.fallback_modules());
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
-    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?)?;
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
     Ok(prepared.partitioned)
 }
 
