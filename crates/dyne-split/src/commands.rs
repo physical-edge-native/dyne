@@ -634,7 +634,7 @@ impl PartitionSettings {
         // itself, and the largest magnitude of an initial value
         let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
         let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-        let mut plan_options = PlanOptions { fixed_point_run, ..self.plan_options("classical") };
+        let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: true, ..self.plan_options("classical") };
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -2028,7 +2028,6 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let pattern: Vec<f64> = pf.initial_state()?;
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
-    crate::builtin_run::check_form(&pf.kind, plan)?;
     let fixed = fixed_devices(resource_yaml)?;
     let what = format!("the realtime run of \"{}\"", pf.kind);
     let in_fixed_point = pf.kind == "heat" && !fixed.is_empty() && plan.parts.iter().any(|p| fixed.iter().any(|(id, _)| *id == p.device));
@@ -2036,7 +2035,10 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         crate::formats::check_f64_or_fixed(plan, &what)?;
         Vec::new()
     } else {
-        crate::formats::floats(plan, &what)?
+        // (in fixed point the run sends values, whatever the form)
+        let formats = crate::formats::floats(plan, &what)?;
+        crate::builtin_run::check_form(&pf.kind, plan)?;
+        formats
     };
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
