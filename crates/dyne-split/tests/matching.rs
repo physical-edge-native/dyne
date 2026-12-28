@@ -630,3 +630,17 @@ fn a_device_that_can_hold_no_unit_is_left_out_and_recorded() {
     assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![1], vec![1]));
     assert_eq!(m.device, vec![0, 0, 0, 0, 2, 2, 2, 2]);
 }
+
+/// parts = auto tries several numbers of devices: when none works, the failure that got furthest through the
+/// rules is reported, not that of the first number tried.
+#[test]
+fn with_parts_auto_the_failure_that_got_furthest_is_reported() {
+    use dyne_split::error::ErrorCode;
+    // one device cannot hold the chain; two can, but every edge is too fast for the latency between them
+    let mut d = timed_chain(8, &[(5, 1000); 7], &[(1, 1); 7]);
+    for u in d.units.iter_mut() {
+        u.memory = 200_000;
+    }
+    let rt = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
+    assert_eq!(match_split(&d, &wired(2), &rt).unwrap_err().code, ErrorCode::InfeasibleLatency);
+}

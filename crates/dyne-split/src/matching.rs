@@ -694,6 +694,9 @@ pub struct Matching {
     /// Those of `unused_devices` that the mandatory rules leave without a unit: no unit is allowed on them (the
     /// cloud rule, REQ-MAP-10), or every split tried that keeps the rules leaves them empty.
     pub ruled_out_devices: Vec<usize>,
+    /// With `parts = auto`: why splits over other numbers of devices were not possible, one entry per rule that
+    /// stood in the way: the error's code, its message and its details as (name, value in JSON).
+    pub refused: Vec<(String, String, Vec<(String, String)>)>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
     /// The denominator of [`Objective::t_exact`].
@@ -2589,6 +2592,8 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         used
     };
     let mut left_empty: Vec<usize> = Vec::new();
+    // parts = auto: why other numbers of devices were not possible, one failure per rule
+    let mut refused: Vec<MatchError> = Vec::new();
     let (ctx, cands) = match settings.parts {
         Parts::All if groups < nd => {
             // fewer devices when the hard rules put several groups on one device
@@ -2604,7 +2609,10 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                         break;
                     }
                     Err(e) => {
-                        first_err.get_or_insert(e);
+                        // of the failures with different devices, the one that got furthest through the rules
+                        if first_err.as_ref().is_none_or(|f| rule_rank(e.code) > rule_rank(f.code)) {
+                            first_err = Some(e);
+                        }
                     }
                 }
                 if k <= 1 || n > k {
@@ -2682,7 +2690,13 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                         }
                     }
                     Err(e) => {
-                        first_err.get_or_insert(e);
+                        // of the failures with different devices, the one that got furthest through the rules
+                        if !refused.iter().any(|r: &MatchError| r.code == e.code) {
+                            refused.push(e.clone());
+                        }
+                        if first_err.as_ref().is_none_or(|f| rule_rank(e.code) > rule_rank(f.code)) {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
@@ -2695,6 +2709,19 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     let mut m = describe(&ctx, &cands)?;
     left_empty.sort_unstable();
     m.ruled_out_devices = left_empty;
+    m.refused = refused
+        .iter()
+        .filter(|e| rule_rank(e.code) > 0)
+        .map(|e| {
+            let mut evidence = Vec::new();
+            if let crate::error::Json::Object(d) = &e.details {
+                for (k, v) in d {
+                    evidence.push((k.clone(), v.to_json()));
+                }
+            }
+            (e.code.as_str().to_string(), e.message.clone(), evidence)
+        })
+        .collect();
     if settings.explain {
         let mut plain = settings.clone();
         plain.explain = false;
@@ -3048,6 +3075,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         unused_devices,
         unreachable_devices: Vec::new(),
         ruled_out_devices: Vec::new(),
+        refused: Vec::new(),
         global_fields,
         t_denominator: ctx.t_den,
         balance_tolerance: ctx.balance.map(|(n, d)| (n as u64, d as u64)),

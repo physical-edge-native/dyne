@@ -199,3 +199,25 @@ fn an_interface_records_its_latency_and_transfer_time() {
     assert!(text.contains(r#""latency_s":"1/200","transfer_s":"1/31250""#), "{text}");
     assert_eq!(PartitionPlan::from_json(&text).unwrap(), p);
 }
+
+/// parts = auto in realtime mode ends on one device because every edge is too fast for the latency: the plan
+/// says so, with the time scale and the latency (REQ-SP-2, REQ-SP-8).
+#[test]
+fn the_plan_says_why_a_split_over_more_devices_was_not_possible() {
+    let mut d = chain(8, false, false);
+    for e in d.edges.iter_mut() {
+        e.timescale_s = dyne_split::coupling::Timescale::Seconds(ratio(1, 100));
+    }
+    for u in d.units.iter_mut() {
+        u.compute = 1000;
+    }
+    // 5 ms between the devices: ten times that is more than the edges' 10 ms
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let settings = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
+    let m = match_split(&d, &s, &settings).unwrap();
+    let p = build_plan(&d, &s, &settings, &m, &PlanOptions::default()).unwrap().plan;
+    assert_eq!(p.parts.len(), 1);
+    let why = p.decisions.iter().find(|x| x.rule == "REQ-SP-2").expect("a decision about the latency rule");
+    let get = |k: &str| why.evidence.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!((get("code"), get("timescale_s"), get("latency_s")), (Some("E_INFEASIBLE_LATENCY"), Some("\"1/100\""), Some("\"1/200\"")));
+}

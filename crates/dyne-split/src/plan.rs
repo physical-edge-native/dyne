@@ -1155,6 +1155,26 @@ fn decisions(
             text: format!("Devices {} get no part: the mandatory rules leave them no unit (for a device in the cloud: every unit has a coupling too fast for the way there).", ids.join(", ")),
         });
     }
+    for (code, message, evidence) in &m.refused {
+        // the rule behind the error: the latency rule, the deadline and memory, the bandwidth, the power budget
+        let (rule, source) = match code.as_str() {
+            "E_INFEASIBLE_LATENCY" => ("REQ-SP-2", vec!["equation", "device"]),
+            "E_INFEASIBLE_COMPUTE" | "E_INFEASIBLE_MEMORY" => ("REQ-SP-5", vec!["capacity"]),
+            "E_INFEASIBLE_BANDWIDTH" => ("REQ-MAP-7", vec!["device"]),
+            "E_INFEASIBLE_POWER" => ("REQ-MAP-6", vec!["device"]),
+            _ => ("REQ-SP-7", vec!["device"]),
+        };
+        let mut evidence = evidence.clone();
+        evidence.insert(0, ("code".to_string(), code.clone()));
+        out.push(Decision {
+            interface: None,
+            rule: rule.to_string(),
+            source: source.into_iter().map(String::from).collect(),
+            evidence,
+            alternatives: Vec::new(),
+            text: format!("A split over another number of devices was not possible: {message}."),
+        });
+    }
     let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
     if !spare.is_empty() {
         out.push(Decision {
