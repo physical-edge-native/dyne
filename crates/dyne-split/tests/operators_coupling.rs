@@ -226,6 +226,166 @@ fn the_evaluator_and_the_coverage_accept_the_operators() {
     assert!(e.to_json().contains("LSTM") && !e.to_json().contains("Conv"));
 }
 
+/// A graph network of 6 nodes and 9 edges whose edges have stored features: an encoder of two products with a
+/// normalisation and a residual computes 4 numbers an edge from them, and the message of an edge from those of its
+/// sender and these. Two rounds. `x` is `[6, 4]`.
+fn edge_encoder() -> OpGraph {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
+    let (src, dst) = ([3i64, 1, 2, 5, 0, 4, 2, 0, 1], [0i64, 0, 1, 2, 3, 3, 4, 5, 5]);
+    let mut constants = vec![w("feat", &[9, 3], 30), w("w1", &[3, 4], 31), w("b1", &[4], 32), w("w2", &[4, 4], 33), w("n", &[4], 34), int_tensor("src", &[9], &src), int_tensor("at", &[9, 1], &dst), tensor("zero", &[6, 4], &[0.0; 24], false)];
+    let mut nodes = vec![
+        node("Gemm", &["feat", "w1", "b1"], "e0", &[]),
+        node("Relu", &["e0"], "e1", &[]),
+        node("MatMul", &["e1", "w2"], "e2", &[]),
+        node("ReduceMean", &["e2"], "mean", &[ints_attr("axes", &[1]), int_attr("keepdims", 1)]),
+        node("Sub", &["e2", "mean"], "centred", &[]),
+        node("Mul", &["centred", "n"], "scaled", &[]),
+        node("Add", &["scaled", "e1"], "edge", &[]),
+    ];
+    let mut h = "x".to_string();
+    for round in 0..2u64 {
+        let n = |s: &str| format!("{s}{round}");
+        constants.push(w(&n("wm"), &[8, 4], 40 + round));
+        nodes.extend([
+            node("Gather", &[&h, "src"], &n("from"), &[int_attr("axis", 0)]),
+            // the stored rows first: a message still has the position of its sender
+            node("Concat", &["edge", &n("from")], &n("both"), &[int_attr("axis", 1)]),
+            node("MatMul", &[&n("both"), &n("wm")], &n("msg"), &[]),
+            node("ScatterND", &["zero", "at", &n("msg")], &n("sum"), &[str_attr("reduction", "add")]),
+            node("Tanh", &[&n("sum")], &n("h"), &[]),
+        ]);
+        h = n("h");
+    }
+    nodes.push(node("Relu", &[&h], "y", &[]));
+    OpGraph::from_onnx(&model(&nodes, &constants, &[6, 4], false), &[]).unwrap()
+}
+
+/// Small models with operators over stored numbers only, read in other ways.
+fn stored_only() -> Vec<OpGraph> {
+    let onnx = |nodes: &[Vec<u8>], constants: &[Vec<u8>], x: &[usize]| OpGraph::from_onnx(&model(nodes, constants, x, false), &[]).unwrap();
+    let (k, w) = (tensor("k", &[4, 3], &numbers(50, 12), false), tensor("w", &[3, 5], &numbers(51, 15), false));
+    let stored = node("MatMul", &["k", "w"], "h", &[]);
+    vec![
+        // as the left and the right operand of a product with a given one, and by its columns
+        onnx(&[stored.clone(), node("MatMul", &["x", "h"], "y", &[])], &[k.clone(), w.clone()], &[6, 4]),
+        onnx(&[stored.clone(), node("MatMul", &["h", "x"], "y", &[])], &[k.clone(), w.clone()], &[5, 2]),
+        onnx(&[stored.clone(), node("Transpose", &["h"], "t", &[ints_attr("perm", &[1, 0])]), node("Mul", &["t", "x"], "y", &[])], &[k.clone(), w.clone()], &[5, 4]),
+        // a row that two positions read, one that none reads, and in the other order than they are stored
+        onnx(&[stored.clone(), node("Gather", &["h", "rows"], "some", &[int_attr("axis", 0)]), node("Add", &["x", "some"], "y", &[])], &[k.clone(), w.clone(), int_tensor("rows", &[4], &[3, 0, 3, 1])], &[4, 5]),
+        // as the third operand of a Gemm, in a sum over rows, a Softmax and a Where, and as an output itself
+        onnx(
+            &[
+                stored,
+                node("Softmax", &["h"], "s", &[int_attr("axis", 1)]),
+                node("Gemm", &["x", "v", "s"], "g", &[]),
+                node("Greater", &["g", "h"], "more", &[]),
+                node("Where", &["more", "h", "g"], "p", &[]),
+                node("Concat", &["p", "s"], "ps", &[int_attr("axis", 0)]),
+                node("ReduceSum", &["ps", "first"], "r", &[int_attr("keepdims", 1)]),
+                node("Add", &["r", "h"], "y", &[]),
+            ],
+            &[k, w, tensor("v", &[2, 5], &numbers(52, 10), false), int_tensor("first", &[1], &[0])],
+            &[4, 2],
+        ),
+    ]
+}
+
+/// The rows computed from stored numbers only are in units of the position that reads them first, together with the
+/// message they are read for: no edge's row is sent to another device, and nothing is in one unit for all edges.
+#[test]
+fn rows_from_stored_numbers_are_with_their_reader() {
+    let g = edge_encoder();
+    let c = coupling_graph(&g, &Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false, recompute: 0, guarantee: dyne_split::train::TrainGuarantee::BitExact }).unwrap();
+    // the senders of the edges: a message has the position of its sender
+    let src = [3u64, 1, 2, 5, 0, 4, 2, 0, 1];
+    let ranges = g.point_ranges();
+    let encoder: Vec<_> = ranges.iter().filter(|r| r.node.is_some_and(|k| ["Gemm", "ReduceMean"].contains(&g.nodes[k].onnx_op.as_str()) || g.nodes[k].onnx_op == "MatMul" && g.values[r.value].dims == [9, 4] && k < 4)).collect();
+    assert_eq!(encoder.len(), 3);
+    for r in &encoder {
+        for p in 0..r.len {
+            let unit = &c.graph.units()[c.unit_of_point[r.first + p] as usize];
+            assert_eq!(unit.group, Some(src[p / (r.len / 9)]), "{p}");
+        }
+    }
+    // six nodes, one unit each for the input, the three operators above, and a message and a sum in each of two rounds
+    assert_eq!(c.graph.len(), 6 * (1 + 3 + 2 * 2));
+    let position = |u: u64| c.graph.units()[u as usize].group.unwrap();
+    // two devices by the nodes: only the messages cross, from a sender to the sum of its receiver
+    let scatter: Vec<u32> = ranges.iter().enumerate().filter(|(_, r)| r.node.is_some_and(|k| g.nodes[k].onnx_op == "ScatterND")).map(|(f, _)| f as u32).collect();
+    assert!(c.graph.couplings().iter().filter(|e| position(e.src) != position(e.dst)).all(|e| scatter.contains(&c.graph.units()[e.dst as usize].field)));
+    // split by nodes, and with the encoder's rows anywhere: the bits of one device, forward and in a training step
+    let (x, t) = (input(&[6, 4], 7, false), input(&[6, 4], 8, false));
+    let one = infer(&g, &[x.clone()]).unwrap();
+    let step = sgd_step(&g, &[x.clone()], &[t.clone()], 0.01).unwrap();
+    let by_node: Vec<usize> = (0..c.graph.len()).map(|u| position(u as u64) as usize % 3).collect();
+    let mut spread = c.device_of_point(&by_node).unwrap().iter().copied().collect::<Vec<_>>();
+    let mut sent = Vec::new();
+    for _ in 0..2 {
+        let run = infer_split(&g, &spread, &[x.clone()]).unwrap();
+        assert!(same_bits(&run.outputs, &one));
+        assert!(sgd_step_split(&g, &spread, &[x.clone()], &[t.clone()], 0.01).unwrap().step.same_bits(&step));
+        sent.push(run.bytes.iter().sum::<u64>());
+        for r in &encoder {
+            (0..r.len).for_each(|p| spread[r.first + p] = p % 3);
+        }
+    }
+    // with the rows at their readers only messages are sent: two rounds, 4 numbers of 4 bytes, per edge between devices
+    let dst = [0u64, 0, 1, 2, 3, 3, 4, 5, 5];
+    let cut = src.iter().zip(&dst).filter(|(s, d)| *s % 3 != *d % 3).count() as u64;
+    assert!(sent[0] == 2 * 16 * cut && sent[1] > sent[0], "{sent:?}, {cut} edges");
+}
+
+/// The units along an axis, worked out element by element from what [`dyne_split::oprun::reads`] lists: a point has the
+/// position of the first element it reads that has one; one computed from stored numbers only has that of the first
+/// element with a position that reads it (nodes in order, then elements).
+#[test]
+fn every_point_is_in_the_unit_of_its_position() {
+    use dyne_split::opgraph::{Kind, Op};
+    use dyne_split::oprun::reads;
+    let mut graphs = stored_only();
+    graphs.extend([edge_encoder(), OpGraph::from_onnx(&graph_network(false), &[]).unwrap(), OpGraph::from_onnx(&encoder(3, false, true), &[]).unwrap()]);
+    let mut moved = 0;
+    for (m, g) in graphs.iter().enumerate() {
+        for axis in 0..2 {
+            let mut fixed: Vec<bool> = g.values.iter().map(|v| matches!(v.kind, Kind::Const { .. })).collect();
+            let mut position: Vec<Vec<Option<usize>>> = g.values.iter().map(|v| vec![None; v.len()]).collect();
+            for &v in &g.inputs {
+                let dims = &g.values[v].dims;
+                if axis < dims.len() {
+                    let stride: usize = dims[axis + 1..].iter().product();
+                    (0..position[v].len()).for_each(|e| position[v][e] = Some(e / stride % dims[axis]));
+                }
+            }
+            let all: Vec<Vec<Vec<(usize, usize)>>> = (0..g.nodes.len()).map(|k| (0..g.values[g.nodes[k].out].len()).map(|i| reads(g, k, i)).collect()).collect();
+            for (node, read) in g.nodes.iter().zip(&all) {
+                let scatter = matches!(node.op, Op::ScatterAdd { .. });
+                fixed[node.out] = !scatter && read.iter().flatten().all(|r| fixed[r.0]);
+                let width: usize = g.values[node.out].dims[1..].iter().product();
+                for (i, r) in read.iter().enumerate() {
+                    position[node.out][i] = if scatter { Some(i / width) } else { r.iter().filter(|r| !fixed[r.0]).find_map(|&(v, e)| position[v][e]) };
+                }
+            }
+            for (node, read) in g.nodes.iter().zip(&all).rev() {
+                for (i, r) in read.iter().enumerate().rev() {
+                    let at = position[node.out][i];
+                    r.iter().filter(|r| fixed[r.0] && at.is_some()).for_each(|&(v, e)| position[v][e] = at);
+                }
+            }
+            let c = coupling_graph(g, &Options { rate_hz: hz(), grain: Grain::Along { axis }, train: false, recompute: 0, guarantee: dyne_split::train::TrainGuarantee::BitExact }).unwrap();
+            let mut units: std::collections::BTreeMap<(usize, Option<usize>), u64> = std::collections::BTreeMap::new();
+            for (r, range) in g.point_ranges().iter().enumerate() {
+                for p in 0..range.len {
+                    let (at, unit) = (position[range.value][p], c.unit_of_point[range.first + p]);
+                    assert_eq!(*units.entry((r, at)).or_insert(unit), unit, "model {m}, axis {axis}, value {}, element {p}", g.values[range.value].name);
+                    moved += usize::from(fixed[range.value] && at.is_some());
+                }
+            }
+            assert_eq!(units.len(), c.graph.len(), "model {m}, axis {axis}: two positions in one unit");
+        }
+    }
+    assert!(moved > 200, "{moved}");
+}
+
 /// The sums by rows (products, `Softmax`) give what the walk over every product gives: units, couplings with their
 /// exact strengths and bytes, work, memory, shared tensors.
 #[test]
@@ -290,6 +450,9 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
             &[4, 3],
         ),
     ];
+    // rows computed from stored numbers only, which are in the units of what reads them
+    graphs.push(edge_encoder());
+    graphs.extend(stored_only());
     // a weight of zero still makes a coupling
     graphs.push(onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, 0.0, 0.0, -1.5], false)], &[3, 2]));
     for (k, g) in graphs.iter().enumerate() {
