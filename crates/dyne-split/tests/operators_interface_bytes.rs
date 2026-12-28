@@ -5,9 +5,9 @@
 //! two must agree at every grain of the units: one unit per element, one per row of an image over all channels,
 //! one per token.
 //!
-//! They agree when every unit sends one kind of value (a convolutional network, at both grains). They do not yet
-//! when a unit holds several values that different units on one device read (`x` and an element-by-element result
-//! of `x`, as in a layer normalisation): the plan then counts too few bytes. The tests marked `ignore` show it.
+//! That holds when every unit sends one kind of value (a convolutional network, at both grains) and when a unit
+//! holds several values that different units on one device read (`x` and an element-by-element result of `x`, as
+//! in a layer normalisation): the graph then lists what such a unit sends to whom (`coupling::Sends`).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -79,13 +79,11 @@ fn a_convolutional_network_in_rows_of_the_image() {
 }
 
 #[test]
-#[ignore = "known gap: a unit that holds several values is counted as sending one value to a part; needs the graph to say which value a coupling reads (#561)"]
 fn an_encoder_element_by_element() {
     agree("encoder", &encoder(4, false, true), Grain::Element);
 }
 
 #[test]
-#[ignore = "known gap: a unit that holds several values is counted as sending one value to a part; needs the graph to say which value a coupling reads (#561)"]
 fn an_encoder_in_tokens() {
     agree("encoder", &encoder(4, false, true), Grain::Along { axis: 1 });
 }
@@ -93,7 +91,6 @@ fn an_encoder_in_tokens() {
 /// One unit holds several values when element-by-element operators follow each other (`x` and `Relu(x)` are one
 /// unit). Here two sums on the other device read the two different values of every unit: both are sent.
 #[test]
-#[ignore = "known gap: a unit that holds several values is counted as sending one value to a part; needs the graph to say which value a coupling reads (#561)"]
 fn two_values_of_one_unit_read_on_one_device_are_both_sent() {
     let ones = tensor("w", &[4, 1], &[1.0; 4], false);
     let nodes = [node("Relu", &["x"], "r", &[]), node("MatMul", &["x", "w"], "a", &[]), node("MatMul", &["r", "w"], "b", &[])];
