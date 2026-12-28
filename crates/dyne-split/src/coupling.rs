@@ -417,7 +417,10 @@ impl CouplingGraph {
                 _ => {}
             }
         }
-        units.sort_by_key(|u| u.id);
+        // (units mostly come in order: sorting would take as much memory again)
+        if !units.is_sorted_by_key(|u| u.id) {
+            units.sort_by_key(|u| u.id);
+        }
         for (i, u) in units.iter().enumerate() {
             let place = || format!("units[{}]", u.id);
             if u.id != i as u64 {

@@ -75,12 +75,24 @@ fn write_opt_str(out: &mut String, s: &Option<String>) {
     }
 }
 
-fn write(g: &CouplingGraph, labels: bool) -> String {
+/// How long the text of a graph gets before it is handed over.
+const PIECE_BYTES: usize = 32 << 10;
+
+/// Gives the text written so far to `out` if it is longer than `most`.
+fn hand_over(text: &mut String, most: usize, out: &mut dyn FnMut(&str)) {
+    if text.len() > most {
+        out(text);
+        text.clear();
+    }
+}
+
+fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
     let mut o = String::new();
     // write! to a String cannot fail
     let _ = write!(o, "{{\"version\":{VERSION},\n\"fields\":[");
     for (i, f) in g.fields().iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
+        hand_over(&mut o, PIECE_BYTES, out);
         let _ = write!(o, "{{\"id\":{},\"reach\":", f.id);
         match f.reach {
             Reach::Finite { hops } => {
@@ -103,6 +115,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
     o.push_str("\n],\n\"units\":[");
     for (i, u) in g.units().iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
+        hand_over(&mut o, PIECE_BYTES, out);
         let _ = write!(
             o,
             "{{\"id\":{},\"field\":{},\"compute\":{},\"memory\":{},\"rate_hz\":\"{}\",\"pin\":",
@@ -136,6 +149,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
     o.push_str("\n],\n\"couplings\":[");
     for (i, c) in g.couplings().iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
+        hand_over(&mut o, PIECE_BYTES, out);
         let _ = write!(
             o,
             "{{\"src\":{},\"dst\":{},\"strength\":\"{}\",\"base\":\"{}\",\"factor\":\"{}\",\"timescale_s\":",
@@ -159,6 +173,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         o.push_str("\n],\n\"blocks\":[");
         for (i, b) in g.blocks().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
+            hand_over(&mut o, PIECE_BYTES, out);
             o.push_str(&b.text(labels));
         }
     }
@@ -167,6 +182,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         o.push_str("\n],\n\"shared\":[");
         for (i, w) in g.shared().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
+            hand_over(&mut o, PIECE_BYTES, out);
             let _ = write!(o, "{{\"bytes\":{},\"units\":[{}]}}", w.bytes, ranges_text(&w.units));
         }
     }
@@ -175,11 +191,12 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         o.push_str("\n],\n\"sends\":[");
         for (i, e) in g.sends().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
+            hand_over(&mut o, PIECE_BYTES, out);
             let _ = write!(o, "{{\"src\":{},\"bytes\":{},\"readers\":[{}]}}", e.src, e.bytes, ranges_text(&e.readers));
         }
     }
     o.push_str("\n]}\n");
-    o
+    hand_over(&mut o, 0, out);
 }
 
 fn ranges_text(ranges: &[(u64, u64)]) -> String {
@@ -188,17 +205,28 @@ fn ranges_text(ranges: &[(u64, u64)]) -> String {
 
 /// The `.dcg` text of a graph (with the fields' labels).
 pub fn to_text(g: &CouplingGraph) -> String {
-    write(g, true)
+    let mut text = String::new();
+    write(g, true, &mut |piece| text.push_str(piece));
+    text
+}
+
+/// [`to_text`] in pieces, one after another, for a graph whose text is not to be held in memory.
+pub fn text_in_pieces(g: &CouplingGraph, out: &mut dyn FnMut(&str)) {
+    write(g, true, out);
 }
 
 /// The canonical bytes of a graph's content: [`to_text`] without labels.
 pub fn canonical(g: &CouplingGraph) -> String {
-    write(g, false)
+    let mut text = String::new();
+    write(g, false, &mut |piece| text.push_str(piece));
+    text
 }
 
 /// The content hash: SHA-256 of [`canonical`], as 64 hexadecimal digits.
 pub fn sha256_hex(g: &CouplingGraph) -> String {
-    crate::sha256::sha256_hex(canonical(g).as_bytes())
+    let mut hash = crate::sha256::Sha256::new();
+    write(g, false, &mut |piece| hash.update(piece.as_bytes()));
+    hash.finish_hex()
 }
 
 fn bad<T>(place: &str, reason: impl Into<String>) -> Result<T, GraphError> {

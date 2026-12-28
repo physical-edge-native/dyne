@@ -890,6 +890,7 @@ impl DenseStream {
                 pairs.push(layer_pairs);
             }
         }
+        drop((band, bytes, marks));
         // the fields and units of `crate::blocks::dense_graph`
         let mut fields = Vec::with_capacity(widths.len());
         let mut units = Vec::with_capacity(off[widths.len()]);
@@ -924,10 +925,15 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     let resource = devices.resource()?;
     let resource_yaml = resource.to_yaml();
     let supply = Supply::from_device_graph(&resource.graph());
-    let mut rows = Demand::from_graph(graph);
-    for f in rows.fields.iter_mut() {
-        f.flux_form = f.flux_form || options.flux_form;
-    }
+    // the rows as the plan's units; not held while the matcher works
+    let rows_of_graph = || {
+        let mut rows = Demand::from_graph(graph);
+        for f in rows.fields.iter_mut() {
+            f.flux_form = f.flux_form || options.flux_form;
+        }
+        rows
+    };
+    let rows = rows_of_graph();
     // the matcher's view: one unit per run of rows, one edge per pair of runs of neighbouring levels
     let value_bytes = net.arithmetic.format.bytes();
     let mut first_run = Vec::with_capacity(analysed.runs.len()); // the number of the first run of each level
@@ -977,6 +983,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         }
     }
     coarse.edges.sort();
+    drop(rows);
     // different runs may read different rows of one run: which, so that a device is sent each once
     for (l, runs) in analysed.senders.iter().enumerate() {
         for (a, groups) in runs.iter().enumerate() {
@@ -988,6 +995,8 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     }
     let found = crate::matching::match_split(&coarse, &supply, settings)?;
     let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes, graph.blocks());
+    drop((coarse, of_pair));
+    let rows = rows_of_graph();
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),

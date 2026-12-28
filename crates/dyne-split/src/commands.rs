@@ -889,7 +889,7 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
     }
     part.write_into(&staged)?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
-    staged.write("graph.dcg", crate::dcg::to_text(graph).as_bytes())?;
+    staged.write_pieces("graph.dcg", |out| crate::dcg::text_in_pieces(graph, out))?;
     match input {
         Input::Problem { text, file } => {
             staged.write("problem.toml", text.as_bytes())?;
