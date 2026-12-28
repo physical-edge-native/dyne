@@ -231,3 +231,40 @@ fn the_plan_says_why_a_split_over_more_devices_was_not_possible() {
     let get = |k: &str| why.evidence.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     assert_eq!((get("code"), get("timescale_s"), get("latency_s")), (Some("E_INFEASIBLE_LATENCY"), Some("\"1/100\""), Some("\"1/200\"")));
 }
+
+/// In realtime mode the exchange with a global component counts against the networks' capacity too: the component
+/// goes to a device whose networks can carry it, and without one the split stops.
+#[test]
+fn the_exchange_with_a_global_component_must_fit_the_networks() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Timescale, Unit};
+    use dyne_split::device_map::DeviceMapInput;
+    let one = Ratio::from_int(1);
+    let slow = Timescale::Seconds(Ratio::from_int(100));
+    // two units on a and b, and a global unit that reads both: 1000 bytes from each, once a second, 8000 bit/s each
+    let units = (0..3u64).map(|u| {
+        let mut x = Unit::new(u, u32::from(u == 2), 10, 10, one);
+        x.pin = [Some("a"), Some("b"), None][u as usize].map(str::to_string);
+        x
+    });
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let couplings = vec![Coupling::new(0, 2, one, slow, Kind::Info, 1000), Coupling::new(1, 2, one, slow, Kind::Info, 1000)];
+    let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units.collect(), couplings).unwrap();
+    let split = |radio: u64, wire: u64| {
+        let y = format!("version: 1\nnetworks:\n  - {{id: radio, kind: wireless, bandwidth_bps: {radio}, latency_s: 0.001, devices: [a, b, c]}}\n  - {{id: wire, kind: wired, bandwidth_bps: {wire}, latency_s: 0.002, devices: [a, b]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n  - {{id: c, class: cpu, flops: 900000000000}}\n");
+        let settings = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
+        partition_graph(&graph, &DeviceMapInput::from_yaml(&y).unwrap(), &settings, &Provenance::direct(), &PlanOptions::default())
+    };
+    // the radio carries both parts' summaries to c: 16 000 bit/s
+    let p = split(16_000, 1_000_000).unwrap_or_else(|e| panic!("{}", e.to_json())).plan;
+    let load = |p: &PartitionPlan| p.networks.iter().map(|n| n.load_bps).collect::<Vec<_>>();
+    assert!(p.networks.iter().all(|n| n.load_bps <= n.capacity_bps), "{:?} on {}", load(&p), p.global.unwrap().device);
+    // one bit less: no device c, but a or b, which get one summary
+    let p = split(15_999, 1_000_000).unwrap_or_else(|e| panic!("{}", e.to_json())).plan;
+    assert_ne!(p.global.as_ref().unwrap().device, "c");
+    assert_eq!(load(&p).iter().sum::<u64>(), 8000);
+    // neither network carries even one
+    let e = split(7_999, 7_999).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_BANDWIDTH", "{}", e.to_json());
+    assert!(e.to_json().contains("global_device"), "{}", e.to_json());
+}

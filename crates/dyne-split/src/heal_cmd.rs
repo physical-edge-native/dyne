@@ -556,6 +556,11 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     Ok(rt)
 }
 
+/// Whether an output directory's self-healing makes lost state up from the neighbours' values.
+pub(crate) fn reconstructs(dir: &Path, plan: &PartitionPlan) -> Result<bool, SplitError> {
+    Ok(healing_of(dir, plan)?.0.recovery_in(&plan.mode) == Recovery::Reconstruct)
+}
+
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
 /// a device without a fallback plan, and the settings its `plan` was split with.
 fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
