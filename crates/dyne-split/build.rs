@@ -43,13 +43,14 @@ fn lay_out(crates: &Path, stage: &Path) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(stage.join(name), text).map_err(io);
     // the dependencies and the release profile of crates/split-actor/Cargo.toml, without the feature mlp
     write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"split-actor\", \"dyne-wire\"]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"z\"\nlto = true\nstrip = \"symbols\"\n".to_string())?;
-    write("split-actor/Cargo.toml", format!("[package]\nname = \"split-actor\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\ndyne-wire = {{ path = \"../dyne-wire\" }}\nlibm = \"={version}\"\n"))?;
+    write("split-actor/Cargo.toml", format!("[package]\nname = \"split-actor\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[features]\nsmall = []\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\ndyne-wire = {{ path = \"../dyne-wire\" }}\nlibm = \"={version}\"\n"))?;
     write("dyne-wire/Cargo.toml", "[package]\nname = \"dyne-wire\"\nversion = \"0.0.0\"\nedition = \"2021\"\n".to_string())?;
     let head = lock.split("[[package]]").next().unwrap_or("");
     write("Cargo.lock", format!("{head}[[package]]\nname = \"dyne-wire\"\nversion = \"0.0.0\"\n\n[[package]]\n{libm}\n\n[[package]]\nname = \"split-actor\"\nversion = \"0.0.0\"\ndependencies = [\n \"dyne-wire\",\n \"libm\",\n]\n"))
 }
 
-fn build(crates: &Path, out: &Path) -> Result<Vec<u8>, String> {
+/// The solver with (`small`) or without the smaller arrays for parts of at most 1024 units.
+fn build(crates: &Path, out: &Path, small: bool) -> Result<Vec<u8>, String> {
     if !crates.join("split-actor").join("Cargo.toml").exists() {
         return Err("its source, crates/split-actor, is not beside crates/dyne-split".to_string());
     }
@@ -67,12 +68,16 @@ fn build(crates: &Path, out: &Path) -> Result<Vec<u8>, String> {
     }
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".cargo")));
     let mut flags = vec![format!("--remap-path-prefix={}=solver", stage.display())];
+    // the solver calls nothing deep: 8 KiB of stack instead of the linker's 1 MiB, as in the boards' own builds;
+    // the end of the stack and the static data is exported, for `part_module::module_memory`
+    flags.extend(["-Clink-arg=-zstack-size=8192", "-Clink-arg=--export=__heap_base"].map(String::from));
     flags.extend(home.map(|home| format!("--remap-path-prefix={}=cargo", home.display())));
     let run = cargo
         .current_dir(&stage)
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"))
         .args(["build", "--release", "--locked", "-p", "split-actor", "--target", "wasm32-unknown-unknown", "--target-dir"])
         .arg(&target)
+        .args(if small { &["--features", "small"][..] } else { &[] })
         .output()
         .map_err(|e| format!("cargo could not be started: {e}"))?;
     if !run.status.success() {
@@ -92,14 +97,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", crates.join(path).display());
     }
     // the library without `std` is for microcontrollers, which make no modules
-    let (bytes, why) = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
-        (Vec::new(), "this library was built without the feature std".to_string())
+    let (bytes, small, why) = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
+        (Vec::new(), Vec::new(), "this library was built without the feature std".to_string())
     } else {
-        match build(&crates, &out) {
-            Ok(bytes) => (bytes, String::new()),
-            Err(why) => (Vec::new(), why),
+        match build(&crates, &out, false).and_then(|large| Ok((large, build(&crates, &out, true)?))) {
+            Ok((large, small)) => (large, small, String::new()),
+            Err(why) => (Vec::new(), Vec::new(), why),
         }
     };
     std::fs::write(out.join("split_actor.wasm"), bytes).expect("OUT_DIR can be written");
+    std::fs::write(out.join("split_actor_small.wasm"), small).expect("OUT_DIR can be written");
     println!("cargo:rustc-env=DYNE_SOLVER_MISSING={}", why.replace('\n', " "));
 }
