@@ -94,6 +94,12 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         (**self).step_seconds()
     }
+    fn goes_on_without_all(&self) -> bool {
+        (**self).goes_on_without_all()
+    }
+    fn corrects(&self) -> bool {
+        (**self).corrects()
+    }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
         (**self).step_realtime(step, state, flight, table, arrivals)
     }
@@ -581,7 +587,8 @@ fn number_json(x: f64) -> String {
 /// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
 /// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
-/// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `status[] = {code, step, at_s, message}`.
+/// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
+/// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `status[] = {code, step, at_s, message}`.
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
     let s = |x: &str| Json::Str(x.to_string()).to_json();
     let secs = |ns: u64| number_json(ns as f64 / NS_PER_S as f64);
@@ -621,6 +628,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
     out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"flow_resplits\":{},", stats.switches.iter().filter(|w| w.cause == crate::heal::Cause::FlowTurned).count());
+    out += &std::format!("\"traffic\":{},", stats.traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{}}}\n", list(status.collect()));
     out
@@ -897,6 +905,10 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
         out += &std::format!("\"residual_norm\":{},", list(solved.residual_history.iter().map(|x| number_json(*x)).collect()));
         out += &std::format!("\"parts\":{},", list(solved.sweeps_per_part.iter().enumerate().map(|(p, n)| std::format!("{{\"id\":{p},\"sweeps\":{n}}}")).collect()));
         out += &std::format!("\"global_lost_after\":{},", lost.map_or("null".to_string(), |k| k.to_string()));
+        // one solve is one step of the problem, as in the plan's figures
+        let counts = crate::traffic::RunCounts { steps: 1, measured: &solved.measured, summaries: solved.summaries, corrections: solved.corrections };
+        let traffic = crate::traffic::measured_traffic_at(plan, &counts, crate::traffic::step_rate(&demand)).ok();
+        out += &std::format!("\"traffic\":{},", traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json));
         match (&message, lost) {
             (Some(m), Some(k)) => {
                 out += &std::format!("\"degraded\":[{{\"from_iteration\":{k},\"until_iteration\":null,\"reason\":\"no_global\"}}],");
@@ -986,6 +998,9 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     let converged = loop {
         if check {
             iterations += 1;
+            // (the actor answers in the first `global_until` iterations)
+            actor_stopped.set(global_until.is_some_and(|k| iterations > k));
+            run.count_check();
             let table = run.table();
             let (_, within, largest) = iteration.residual(run.state(), &table.part, table.parts, tolerance);
             residuals.push(largest);
@@ -994,7 +1009,6 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
             if finished || iterations >= max_exchanges {
                 break finished;
             }
-            actor_stopped.set(global_until.is_some_and(|k| iterations > k));
         }
         let now = clock.now_ns();
         let finished = run.next_step();
