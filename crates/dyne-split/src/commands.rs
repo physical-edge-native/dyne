@@ -1492,6 +1492,10 @@ fn finished(plan: &PartitionPlan, step_rate: Option<crate::matching::Ratio>, mut
             report.equal_to_single = Some(false);
         }
     }
+    // the run of a conversion has counted already, with what went to and from its global model
+    if report.traffic.is_some() {
+        return report;
+    }
     let measured: Vec<crate::exec::Measured> = report
         .measured
         .iter()
