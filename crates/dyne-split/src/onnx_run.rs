@@ -688,6 +688,8 @@ impl Model {
             let stacked = n.op == "MatMul" && args.iter().flatten().any(|t| t.dims.len() > 2);
             let name = n.outputs.first().filter(|s| !s.is_empty());
             let name = name.ok_or_else(|| bad(&n.at(), "the node has no output"))?;
+            // (and arithmetic of whole numbers)
+            let stacked = stacked || matches!(n.op.as_str(), "Add" | "Sub" | "Mul" | "Div") && args.iter().flatten().all(|t| t.dtype == Dtype::I64);
             let outs = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { vec![eval(n, &args)?] } else { crate::opgraph::eval_single(n, &args, self.opset)? };
             // one tensor per named output, in the node's order
             let names = core::iter::once(name).chain(n.outputs[1..].iter().filter(|s| !s.is_empty()));

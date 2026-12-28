@@ -139,6 +139,9 @@ pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
     if blocks > 0 || grain != Grain::Element {
         text += &format!("; sha256 of {UNITS_FILE} {}", crate::sha256::sha256_hex(units_text(&c.unit_of_point).as_bytes()));
     }
+    if let Some(first) = g.other_format.first() {
+        text += &format!("; {} node(s) asking for the other floating-point format are computed in the model's ({} bytes a number), the first: {first}", g.other_format.len(), g.format.bytes());
+    }
     text
 }
 

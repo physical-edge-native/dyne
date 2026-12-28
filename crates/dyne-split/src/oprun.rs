@@ -482,7 +482,8 @@ impl<'g> State<'g> {
     /// Output element `i` of node `k`, computed on device `d`.
     fn forward(&mut self, k: usize, i: usize, d: u32) -> f64 {
         let g = self.g;
-        let f = self.f;
+        // whole numbers are computed with exactly, whatever the model's format
+        let f = if g.values[g.nodes[k].out].int { Format::F64 } else { self.f };
         match &g.nodes[k].op {
             Op::Conv { x, w, b, group, win } => {
                 let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
@@ -1227,7 +1228,8 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     }
     for (k, node) in g.nodes.iter().enumerate().rev() {
         let out = node.out;
-        for i in 0..g.values[out].len() {
+        // whole numbers and conditions have no gradient
+        for i in 0..if g.values[out].int { 0 } else { g.values[out].len() } {
             let (y, gi) = (st.val[out][i], st.grad[out][i]);
             let d = match &st.split {
                 None => 0,
@@ -1393,6 +1395,11 @@ pub fn reads(g: &OpGraph, k: usize, i: usize) -> Vec<(usize, usize)> {
 /// The work of output element `i` of node `k`: `(forward, backward)`, counting one multiply-add 2, one other
 /// operation on an element 1 and one function (`exp`, `tanh`, `erf`, `sigmoid`, a power) 20.
 pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
+    let (forward, backward) = cost_of_numbers(g, k, i);
+    (forward, if g.values[g.nodes[k].out].int { 0 } else { backward })
+}
+
+fn cost_of_numbers(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
     match &g.nodes[k].op {
         Op::Conv { w, b, win, .. } => {
             let mut taps = 0u64;
