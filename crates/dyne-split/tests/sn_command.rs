@@ -95,6 +95,11 @@ fn a_heat_problem_is_converted_by_the_command_and_its_output_is_complete() {
     // a target that travels two places per step, read by a model that reads one
     let e = main(&with(&["--target", "kind=wave,c=2,dt=1,spacing=1"], &dir.join("no"))).unwrap_err();
     assert_eq!(e.code.as_str(), "E_RECEPTIVE_FIELD");
+    // options that would have no effect
+    for more in [&["--uneven-places"][..], &["--set", "deadline_s=1"]] {
+        let e = run(&[&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&dir.join("none"))][..], more].concat()).unwrap_err();
+        assert!(["E_BAD_INPUT", "E_MODE_UNSUPPORTED"].contains(&e.code.as_str()) && e.message.contains(more[more.len() - 1].split('=').next().unwrap()), "{}", e.message);
+    }
     // the heat step keeps the total, so fed its own output its gain is not shown to be below 1
     let e = main(&with(&["--recurrent"], &dir.join("no"))).unwrap_err();
     assert_eq!(e.code.as_str(), "E_STABILITY_UNVERIFIED");
@@ -317,6 +322,10 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     run(&["verify", s(&out)]).unwrap();
     // the second replacement builds on the first
     run(&["replace", s(&out), "--part", "1", "--solver", s(&solver)]).unwrap();
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    let made = dyne_split::sn::expected::expected_plan(&out, &plan).unwrap();
+    assert_eq!((&made.guarantees, &made.parts, &made.interfaces, &made.global), (&plan.guarantees, &plan.parts, &plan.interfaces, &plan.global));
+    assert_eq!(made, plan);
     run(&["verify", s(&out)]).unwrap();
     assert!(read("parts/part-0000.weights.json").contains("\"solver\":\"classical\"") && read("parts/part-0001.weights.json").contains("\"solver\":\"classical\""));
     assert!(read("conversion.json").contains("\"replaced\":[[0,\"conversion/solver-0000.toml\"],[1,\"conversion/solver-0001.toml\"]]"), "{}", read("conversion.json"));
@@ -371,4 +380,62 @@ fn a_conversion_takes_a_batch() {
     run("converted", &["--ai-mode", "structure-native", "--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"]).unwrap();
     assert_eq!(run("split", &[]).unwrap_err().code.as_str(), "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The plan made again from the directory's files is the plan; what was changed in it, or in a file, is found.
+#[test]
+fn the_plan_of_a_conversion_is_made_again_from_its_directory() {
+    use dyne_split::plan::PartitionPlan;
+    use dyne_split::sn::expected::expected_plan;
+    let dir = scratch("expected");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let plan_of = |d: &Path| PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
+    for (name, more) in [
+        ("direct", &[][..]),
+        ("trained", &["--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"]),
+        ("wide", &["--halo", "2", "--rate-hz", "7"]),
+        ("alone", &["--global", "forbid"]),
+        ("again-and-again", &["--recurrent", "--allow-unverified"]),
+        ("settings", &["--set", "memory_share=1/2"]),
+    ] {
+        let out = dir.join(name);
+        let args: Vec<&str> = ["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "--data-gen", "seed=3,count=32,distribution=uniform", "-o", s(&out)].iter().chain(more).copied().collect();
+        run(&args).unwrap_or_else(|e| panic!("{name}: {}", e.message));
+        let plan = plan_of(&out);
+        assert_eq!(expected_plan(&out, &plan).unwrap_or_else(|e| panic!("{name}: {}", e.message)), plan, "{name}");
+        assert_eq!(out.join("settings.txt").exists(), name == "settings");
+        // figures nobody but the split can know
+        let changes: [fn(&mut PartitionPlan); 6] = [
+            |p| p.parts[0].memory_bytes -= 1,
+            |p| p.parts[1].compute += 1,
+            |p| p.networks[0].load_bps /= 2,
+            |p| p.traffic.total.interface = p.traffic.total.raw_sensor,
+            |p| p.interfaces[0].latency_s = p.interfaces[0].latency_s.checked_add(p.interfaces[0].rate_hz).unwrap(),
+            |p| p.guarantees.stability.status = "certain".to_string(),
+        ];
+        for (k, change) in changes.iter().enumerate() {
+            let mut other = plan.clone();
+            change(&mut other);
+            assert_ne!(expected_plan(&out, &other).unwrap(), other, "{name}, change {k}");
+        }
+        // a part's file that says another device
+        let file = out.join("parts/part-0001.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("\"rounds\":1", "\"rounds\":2")).unwrap();
+        assert_eq!(expected_plan(&out, &plan).unwrap_err().code.as_str(), "E_PLAN_INVALID", "{name}");
+        std::fs::write(&file, text).unwrap();
+        // a place that no longer reads its neighbour, with the hash of the changed file in the plan
+        let neighbors = std::fs::read_to_string(out.join("neighbors.json")).unwrap();
+        let first = neighbors.find("[[").unwrap() + 2;
+        let end = first + neighbors[first..].find(']').unwrap();
+        let fewer = format!("{}{}", &neighbors[..first], &neighbors[end..]);
+        let sha = |t: &str| dyne_split::sha256::sha256_hex(t.as_bytes());
+        let json = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        std::fs::write(out.join("neighbors.json"), &fewer).unwrap();
+        std::fs::write(out.join("plan.json"), json.replace(&sha(&neighbors), &sha(&fewer))).unwrap();
+        let e = expected_plan(&out, &plan_of(&out)).unwrap_err();
+        assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("neighbors.json"), "{name}: {}", e.message);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
