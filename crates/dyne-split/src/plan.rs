@@ -308,6 +308,8 @@ pub struct PlanGlobal {
     pub replica: Option<GlobalReplica>,
 }
 
+pub use crate::replica::add_global_replica;
+
 /// The replica of the global component (REQ-HEAL-4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalReplica {
