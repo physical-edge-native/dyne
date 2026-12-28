@@ -613,10 +613,11 @@ impl<'g> State<'g> {
                 let (largest, sum) = self.soft_row(k, d, *x, base.at(i), offs);
                 f.d(f.exp(f.s(self.rd(d, *x, i), largest)), sum)
             }
-            Op::ScatterAdd { data, updates, start, list } => {
+            Op::ScatterAdd { data, updates, row, start, list } => {
                 let mut acc = self.rd(d, *data, i);
-                for &e in &list[start[i] as usize..start[i + 1] as usize] {
-                    acc = f.a(acc, self.rd(d, *updates, e as usize));
+                let r = i / row;
+                for &from in &list[start[r] as usize..start[r + 1] as usize] {
+                    acc = f.a(acc, self.rd(d, *updates, from as usize * row + i % row));
                 }
                 acc
             }
@@ -802,10 +803,11 @@ impl<'g> State<'g> {
                     self.put(d, *x, j, t);
                 }
             }
-            Op::ScatterAdd { data, updates, start, list } => {
+            Op::ScatterAdd { data, updates, row, start, list } => {
                 self.put(d, *data, i, gi);
-                for &e in &list[start[i] as usize..start[i + 1] as usize] {
-                    self.put(d, *updates, e as usize, gi);
+                let r = i / row;
+                for &from in &list[start[r] as usize..start[r + 1] as usize] {
+                    self.put(d, *updates, from as usize * row + i % row, gi);
                 }
             }
             Op::Lookup { table, .. } => {
@@ -1614,8 +1616,8 @@ fn cost_of_numbers(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             let n = offs.len() as u64;
             (n + 22 * n + 22, n * (22 + 4))
         }
-        Op::ScatterAdd { start, .. } => {
-            let n = u64::from(start[i + 1] - start[i]);
+        Op::ScatterAdd { row, start, .. } => {
+            let n = u64::from(start[i / row + 1] - start[i / row]);
             (n, n + 1)
         }
         Op::Lookup { .. } => (0, 1),

@@ -38,6 +38,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
+use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::format;
 use std::string::{String, ToString};
@@ -192,7 +193,16 @@ pub enum Elements {
     /// The elements lie at even distances in one value: a transposed, reshaped, sliced or repeated value, without a
     /// list.
     Even(ValueId, Even),
+    /// Whole rows of `row` elements of `of`, chosen by number (a `Gather`): element `e` is element
+    /// `rows[e / row] * row + e % row` of `of`.
+    Rows { of: Box<Elements>, row: usize, rows: Vec<u32> },
+    /// Tensors joined along an axis (a `Concat`): each run of `width` elements holds, for every part in order, the
+    /// next `n` elements of it, `(n, part)`.
+    Parts { width: usize, parts: Vec<(usize, Elements)> },
 }
+
+/// From this many elements on, a `Gather` or a `Concat` is kept as rows or parts instead of a list.
+const LONG_LIST: usize = 4096;
 
 /// Elements at even distances in one value: element `e`, written as the index `(i0, i1, …)` into `dims` (the last
 /// varies fastest), is element `first + i0 * steps[0] + i1 * steps[1] + …`. In the shortest form: no dimension of 1,
@@ -280,6 +290,17 @@ impl Elements {
         match self {
             Elements::List(list) => (list[e].0 as usize, list[e].1 as usize),
             Elements::Even(root, v) => (*root, v.at(e)),
+            Elements::Rows { of, row, rows } => of.get(rows[e / row] as usize * row + e % row),
+            Elements::Parts { width, parts } => {
+                let (run, mut at) = (e / width, e % width);
+                for (n, part) in parts {
+                    if at < *n {
+                        return part.get(run * n + at);
+                    }
+                    at -= n;
+                }
+                unreachable!("the parts fill the width")
+            }
         }
     }
 
@@ -287,6 +308,8 @@ impl Elements {
         match self {
             Elements::List(list) => list.len(),
             Elements::Even(_, v) => v.len(),
+            Elements::Rows { row, rows, .. } => row * rows.len(),
+            Elements::Parts { width, parts } => parts.first().map_or(0, |(n, part)| part.len() / n * width),
         }
     }
 
@@ -294,15 +317,15 @@ impl Elements {
         self.len() == 0
     }
 
-    /// The values that elements are taken from, each at least once.
-    pub fn roots(&self) -> impl Iterator<Item = ValueId> + '_ {
-        let (list, one) = match self {
-            Elements::List(list) => (&list[..], None),
-            Elements::Even(root, v) => (&[][..], (v.len() > 0).then_some(*root)),
-        };
-        // a list runs through one value for long stretches
-        let changes = list.iter().enumerate().filter(move |&(e, &(r, _))| e == 0 || list[e - 1].0 != r).map(|(_, &(r, _))| r as usize);
-        changes.chain(one)
+    /// The values that elements are taken from (of chosen rows: that the rows are chosen from), each at least once.
+    pub fn roots(&self) -> Box<dyn Iterator<Item = ValueId> + '_> {
+        match self {
+            // a list runs through one value for long stretches
+            Elements::List(list) => Box::new(list.iter().enumerate().filter(move |&(e, &(r, _))| e == 0 || list[e - 1].0 != r).map(|(_, &(r, _))| r as usize)),
+            Elements::Even(root, v) => Box::new((v.len() > 0).then_some(*root).into_iter()),
+            Elements::Rows { of, .. } => of.roots(),
+            Elements::Parts { parts, .. } => Box::new(parts.iter().flat_map(|p| p.1.roots())),
+        }
     }
 }
 
@@ -474,9 +497,9 @@ pub enum Op {
     Reduce { x: ValueId, base: Vec<u32>, offs: Vec<u32>, mean: bool },
     /// Element `i` is in the row `base.at(i) + offs[..]` of `x`.
     Softmax { x: ValueId, base: Even, offs: Vec<u32> },
-    /// `ScatterND` with `reduction = "add"`: output element `i` is `data[i]` plus the elements
-    /// `list[start[i]..start[i + 1]]` of `updates`, in this (increasing) order.
-    ScatterAdd { data: ValueId, updates: ValueId, start: Vec<u32>, list: Vec<u32> },
+    /// `ScatterND` with `reduction = "add"`, by rows of `row` elements: to output row `r` of `data` the rows
+    /// `list[start[r]..start[r + 1]]` of `updates` are added element by element, in this (increasing) order.
+    ScatterAdd { data: ValueId, updates: ValueId, row: usize, start: Vec<u32>, list: Vec<u32> },
     /// `Gather` of a stored table by indices given at run time (an embedding): `table` is
     /// `[pre, dim, post]`-shaped, the output `[pre, indices..., post]`.
     Lookup { table: ValueId, indices: ValueId, dim: usize, post: usize },
@@ -1152,7 +1175,7 @@ impl Builder {
         let value = &self.g.values[v];
         match &value.kind {
             Kind::View(Elements::Even(root, x)) => x.steps_over(&value.dims).map(|steps| (*root, x.first, steps)),
-            Kind::View(Elements::List(_)) => None,
+            Kind::View(_) => None,
             _ => Some((v, 0, strides_along(&value.dims))),
         }
     }
@@ -1164,19 +1187,19 @@ impl Builder {
         self.push(name, dims, int, Kind::View(elements))
     }
 
+    /// Which elements `v` consists of.
+    fn elements(&self, v: ValueId) -> Elements {
+        match &self.g.values[v].kind {
+            Kind::View(elements) => elements.clone(),
+            _ => Elements::Even(v, Even::new(0, &[self.g.values[v].len()], &[1])),
+        }
+    }
+
     /// The same elements in the same order under another shape.
     fn reshaped(&mut self, name: &str, v: ValueId, dims: Vec<usize>) -> ValueId {
-        let n = self.g.values[v].len();
-        let same = match &self.g.values[v].kind {
-            Kind::View(Elements::Even(root, x)) => Some((*root, x.clone())),
-            Kind::View(Elements::List(_)) => None,
-            _ => Some((v, Even::new(0, &[n], &[1]))),
-        };
-        if let Some((root, x)) = same {
-            let int = self.g.values[v].int;
-            return self.push(name, dims, int, Kind::View(Elements::Even(root, x)));
-        }
-        self.view(v, name, dims, (0..n).map(|e| (v, e)).collect())
+        let int = self.g.values[v].int;
+        let elements = self.elements(v);
+        self.push(name, dims, int, Kind::View(elements))
     }
 
     /// Adds a computing node; if all it reads is stored in the model and none of it is a parameter, its result
@@ -1324,7 +1347,7 @@ impl Builder {
     fn binary(&mut self, n: &Node, f: Binary) -> SplitResult<()> {
         let (a, b) = (self.arg(n, 0)?, self.arg(n, 1)?);
         if self.g.values[a].int && self.g.values[b].int && matches!(f, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div) {
-            return self.whole(n, f, a, b);
+            return self.whole(n, &n.outputs[0], f, a, b).map(|_| ());
         }
         let (a, b) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
         let dims = broadcast(&n.at(), self.dims(a), self.dims(b))?;
@@ -1333,11 +1356,11 @@ impl Builder {
         Ok(())
     }
 
-    /// `Add`, `Sub`, `Mul`, `Div` (toward zero) of whole numbers stored in the model, as exporters write the
+    /// `Add`, `Sub`, `Mul`, `Div` (toward zero), `Max`, `Min` of whole numbers stored in the model, as exporters write the
     /// arithmetic of shapes and indices: computed now, exactly. Numbers of more than 53 bits stop with
     /// `E_BAD_INPUT`. Of whole numbers given or computed at run time (positions counted from a mask) it is a node;
     /// their division is not read (`E_UNSUPPORTED_DTYPE`).
-    fn whole(&mut self, n: &Node, f: Binary, a: ValueId, b: ValueId) -> SplitResult<()> {
+    fn whole(&mut self, n: &Node, name: &str, f: Binary, a: ValueId, b: ValueId) -> SplitResult<ValueId> {
         const EXACT: i64 = 1 << 53;
         let at = n.at();
         let dims = broadcast(&at, self.dims(a), self.dims(b))?;
@@ -1346,8 +1369,7 @@ impl Builder {
             if f == Binary::Div {
                 return Err(SplitError::unsupported_dtype("INT64", at));
             }
-            self.compute_typed(n, &n.outputs[0], Op::Binary { a, b, f, ia, ib }, dims, true)?;
-            return Ok(());
+            return self.compute_typed(n, name, Op::Binary { a, b, f, ia, ib }, dims, true);
         };
         let exact = |v: Option<i64>| v.filter(|v| (-EXACT..=EXACT).contains(v));
         let mut data = Vec::with_capacity(ia.len());
@@ -1357,12 +1379,13 @@ impl Builder {
                 Binary::Add => x.checked_add(y),
                 Binary::Sub => x.checked_sub(y),
                 Binary::Mul => x.checked_mul(y),
+                Binary::Max => Some(x.max(y)),
+                Binary::Min => Some(x.min(y)),
                 _ => x.checked_div(y),
             });
             data.push(exact(r).ok_or_else(|| bad(&at, format!("{} of the whole numbers {x} and {y}", n.op)))? as f64);
         }
-        self.push(&n.outputs[0], dims, true, Kind::Const { data: data.into(), param: false });
-        Ok(())
+        Ok(self.push(name, dims, true, Kind::Const { data: data.into(), param: false }))
     }
 
     /// An element-by-element node of two operands inside a decomposed operator; `name` names its result.
@@ -1927,6 +1950,13 @@ impl Builder {
                 }
                 let outer: usize = dims[..axis].iter().product();
                 let inner: usize = dims[axis + 1..].iter().product();
+                if dims.iter().product::<usize>() >= LONG_LIST {
+                    let filled = parts.iter().filter(|&&p| self.dims(p)[axis] > 0);
+                    let joined = filled.map(|&p| (self.dims(p)[axis] * inner, self.elements(p))).collect();
+                    let int = self.g.values[first].int;
+                    self.push(&out_name, dims.clone(), int, Kind::View(Elements::Parts { width: dims[axis] * inner, parts: joined }));
+                    return Ok(());
+                }
                 let mut src = Vec::with_capacity(dims.iter().product());
                 for o in 0..outer {
                     for &p in &parts {
@@ -2009,16 +2039,26 @@ impl Builder {
                 }
                 match self.g.stored(idx) {
                     Some(indices) => {
-                        let mut src = Vec::with_capacity(dims.iter().product());
+                        let mut rows = Vec::with_capacity(pre * indices.len());
                         for p in 0..pre {
                             for &i in &indices {
                                 let i = if i < 0.0 { i as i64 + d[axis] as i64 } else { i as i64 };
                                 if i < 0 || i >= d[axis] as i64 {
                                     return Err(bad(&at, format!("index {i} into a dimension of {}", d[axis])));
                                 }
-                                src.extend((0..post).map(|q| (data, (p * d[axis] + i as usize) * post + q)));
+                                rows.push((p * d[axis] + i as usize) as u32);
                             }
                         }
+                        // rows of a tensor that is partly stored are listed: a view says which values it is taken from
+                        let mut stored = self.elements(data).roots().map(|r| matches!(self.g.values[r].kind, Kind::Const { .. })).collect::<Vec<_>>();
+                        stored.dedup();
+                        if rows.len() * post >= LONG_LIST && stored.len() == 1 {
+                            let int = self.g.values[data].int;
+                            let of = Box::new(self.elements(data));
+                            self.push(&out_name, dims, int, Kind::View(Elements::Rows { of, row: post, rows }));
+                            return Ok(());
+                        }
+                        let src = rows.iter().flat_map(|&r| (0..post).map(move |q| (data, r as usize * post + q))).collect();
                         self.view(data, &out_name, dims, src);
                     }
                     // indices given at run time: only into a stored table (an embedding); the edges of a graph
@@ -2046,7 +2086,7 @@ impl Builder {
                 if self.dims(upd) != want {
                     return Err(bad(&at, format!("updates of shape {:?} where {want:?} is needed", self.dims(upd))));
                 }
-                // the first element of the slice each tuple addresses
+                // the number of the slice each tuple addresses
                 let mut first = Vec::with_capacity(slices);
                 for s in 0..slices {
                     let mut e = 0usize;
@@ -2058,7 +2098,7 @@ impl Builder {
                         }
                         e = e * d[k] + i as usize;
                     }
-                    first.push(e * tail);
+                    first.push(e);
                 }
                 let total: usize = d.iter().product();
                 match str_attr(n, "reduction", "none")? {
@@ -2067,7 +2107,7 @@ impl Builder {
                         let mut src: Vec<(ValueId, usize)> = (0..total).map(|e| (data, e)).collect();
                         for (s, &f) in first.iter().enumerate() {
                             for t in 0..tail {
-                                src[f + t] = (upd, s * tail + t);
+                                src[f * tail + t] = (upd, s * tail + t);
                             }
                         }
                         self.view(data, &out_name, d, src);
@@ -2076,25 +2116,20 @@ impl Builder {
                         if self.g.values[data].int || self.g.values[upd].int {
                             return Err(SplitError::unsupported_dtype("INT64", at));
                         }
-                        // for every output element, the update elements added to it, in increasing order
-                        let mut count = vec![0u32; total + 1];
-                        for &f in &first {
-                            for t in 0..tail {
-                                count[f + t + 1] += 1;
-                            }
-                        }
-                        for e in 0..total {
+                        // for every output row, the rows of the updates added to it, in increasing order
+                        let rows = d[..q].iter().product::<usize>();
+                        let mut count = vec![0u32; rows + 1];
+                        first.iter().for_each(|&f| count[f + 1] += 1);
+                        for e in 0..rows {
                             count[e + 1] += count[e];
                         }
                         let start = count.clone();
-                        let mut list = vec![0u32; slices * tail];
+                        let mut list = vec![0u32; slices];
                         for (s, &f) in first.iter().enumerate() {
-                            for t in 0..tail {
-                                list[count[f + t] as usize] = (s * tail + t) as u32;
-                                count[f + t] += 1;
-                            }
+                            list[count[f] as usize] = s as u32;
+                            count[f] += 1;
                         }
-                        self.compute(n, Op::ScatterAdd { data, updates: upd, start, list }, d)?;
+                        self.compute(n, Op::ScatterAdd { data, updates: upd, row: tail, start, list }, d)?;
                     }
                     other => return Err(bad(&at, format!("reduction = {other}: none and add are read"))),
                 }
@@ -2275,14 +2310,16 @@ impl Builder {
             "Max" | "Min" => {
                 // of several operands: from the left, two at a time
                 let f = if n.op == "Max" { Binary::Max } else { Binary::Min };
-                let mut acc = self.float_arg(n, 0)?;
+                let whole = self.arg(n, 0).is_ok_and(|v| self.g.values[v].int);
+                let operand = |b: &Builder, k: usize| if whole { b.arg(n, k).and_then(|v| if b.g.values[v].int { Ok(v) } else { Err(bad(&at, "whole numbers with floating-point numbers")) }) } else { b.float_arg(n, k) };
+                let mut acc = operand(self, 0)?;
                 if n.inputs.len() == 1 {
                     self.name_out(n, acc);
                 }
                 for k in 1..n.inputs.len() {
-                    let next = self.float_arg(n, k)?;
+                    let next = operand(self, k)?;
                     let name = if k + 1 == n.inputs.len() { out_name.clone() } else { format!("{out_name}.{k}") };
-                    acc = self.binary_as(n, &name, f, acc, next)?;
+                    acc = if whole { self.whole(n, &name, f, acc, next)? } else { self.binary_as(n, &name, f, acc, next)? };
                 }
                 Ok(())
             }
