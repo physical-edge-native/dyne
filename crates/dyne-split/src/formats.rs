@@ -41,11 +41,6 @@ pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
     check(plan, what, "f64 only", &|n| n == Numeric::F64)
 }
 
-/// [`check`] for the heat step, whose fixed-point form goes with parts in 64-bit floating point.
-pub fn check_f64_or_fixed(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
-    check(plan, what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))
-}
-
 fn of(numeric: Numeric) -> Option<Arithmetic> {
     match numeric {
         Numeric::F64 => Some(Arithmetic::F64),
@@ -77,23 +72,33 @@ pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitEr
     Ok(first)
 }
 
-/// Whether `dyne run` has a run for the plan of a built-in problem (`kind`) in the formats of its parts: the one
-/// place that says it, for the run and for the note `dyne partition` prints ([`note`]). For an exact run: the
-/// floating-point format it computes in (parts in fixed point apart, which only the explicit heat step has).
-pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Arithmetic, SplitError> {
-    let built_in = matches!(kind, "heat" | "wave" | "vibration" | "lbm");
+/// What the parts of a plan compute in, for its run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Formats {
+    /// Every part in floating point: one format per part. An exact run has the same for all.
+    Floats(Vec<Arithmetic>),
+    /// The heat step with parts in fixed point, the others in `f64`.
+    WithFixed,
+}
+
+/// The formats `dyne run` runs the plan of a built-in problem (`kind`) in, or why it has no run in the formats of
+/// the plan's parts: the one place that says it, for the run and for the note `dyne partition` prints ([`note`]).
+pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Formats, SplitError> {
     let realtime = plan.mode == "realtime";
     let what = format!("the {}run of \"{kind}\"", if realtime { "realtime " } else { "" });
-    let fixed = plan.parts.iter().any(|p| matches!(Numeric::from_name(&p.target.1), Some(Numeric::Fixed { .. })));
-    match (fixed, kind) {
-        (true, "heat") => check_f64_or_fixed(plan, &what)?,
-        (true, _) => check(plan, &what, "floating point only (just the explicit heat step has a bound of the fixed-point error)", &|n| of(n).is_some())?,
-        // every part in its own format
-        (false, _) if realtime => return Ok(floats(plan, &what)?.first().copied().unwrap_or_default()),
-        (false, _) if built_in => return one_float(plan, &what),
-        (false, _) => check_f64(plan, &what)?,
+    // (fixed point needs a bound of its error, which only the explicit heat step has)
+    if kind == "heat" && plan.parts.iter().any(|p| matches!(Numeric::from_name(&p.target.1), Some(Numeric::Fixed { .. }))) {
+        check(plan, &what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?;
+        return Ok(Formats::WithFixed);
     }
-    Ok(Arithmetic::F64)
+    if !matches!(kind, "heat" | "wave" | "vibration" | "lbm") {
+        check_f64(plan, &what)?;
+        return floats(plan, &what).map(Formats::Floats);
+    }
+    if !realtime {
+        one_float(plan, &what)?;
+    }
+    floats(plan, &what).map(Formats::Floats)
 }
 
 /// What `dyne partition` says when `dyne run` will not run the plan of a problem of `kind`; empty otherwise.
