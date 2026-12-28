@@ -28,7 +28,8 @@
 //! part, `global.json` (unless the global model was forbidden), `neighbors.json`, `resource.yaml`, `device.yaml`,
 //! `graph.dcg` (the places' coupling graph the split was made from), a copy of the input, and for a network or a
 //! problem the options (`conversion.json`, `conversion/`), from which `dyne replace` makes the conversion again
-//! ([`crate::sn::kept`]).
+//! ([`crate::sn::kept`]). `model.json` holds what the other files do not say, so that `dyne run` can read the
+//! model back and run it split ([`crate::sn::stored`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -418,6 +419,7 @@ pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, 
     for (name, text) in &converted.artifacts {
         staged.write(name, text.as_bytes())?;
     }
+    staged.write(crate::sn::stored::FILE, crate::sn::stored::text(&converted.model, &converted.arrangement).as_bytes())?;
     staged.write("resource.yaml", converted.resource_yaml.as_bytes())?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(&converted.coupling).as_bytes())?;
@@ -478,7 +480,13 @@ pub fn from_command_line(
     // with the options, so that the conversion can be made again (`dyne replace`)
     let mut files = crate::sn::kept::files_of(options, flags, input)?;
     match input {
-        Input::Problem { text, .. } => files.push(("problem.toml".to_string(), text.clone().into_bytes())),
+        Input::Problem { text, file } => {
+            files.push(("problem.toml".to_string(), text.clone().into_bytes()));
+            if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
+                crate::commands::below(&named.file)?;
+                files.push((named.file.clone(), values.iter().flat_map(|v| v.to_le_bytes()).collect()));
+            }
+        }
         Input::Network { bytes } => files.push(("model.dynm".to_string(), bytes.clone())),
         _ => {}
     }

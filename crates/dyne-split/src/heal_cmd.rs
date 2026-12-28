@@ -668,6 +668,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
             reference = b.step(s, &reference, &alone)?;
         }
         let equal = reference.iter().zip(&state).all(|(a, b)| a.to_bits() == b.to_bits());
+        // two runs that blew up in the same way are equal and wrong: that is never a yes
+        let (line, finite) = crate::commands::largest_line(&state);
+        text += &line;
+        let equal = equal && finite;
         text += &std::format!("equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
     }
     Ok(text)
