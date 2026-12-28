@@ -827,6 +827,7 @@ impl DenseStream {
                 timescale_s: Timescale::Inf,
                 weights: WeightRef { file: ly.weights.file.clone(), offset: ly.weights.offset, shape: [ly.n_out as u64, ly.n_in as u64], dtype, sha256: hash.finish_hex() },
                 row_abs_sum,
+                conv: None,
             });
             if coarse {
                 pairs.push(layer_pairs);
@@ -909,7 +910,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
                 let strength = p.sum.rational().and_then(|s| s.checked_div(Rational::from_int(run_len[src] as u64))).ok_or_else(not_exact)?;
                 let (lo, hi) = (Rational::from_f64(p.min).ok_or_else(not_exact)?, Rational::from_f64(p.max).ok_or_else(not_exact)?);
                 of_pair.insert((src, dst), ((run_len[src] * run_len[dst]) as u64, lo, hi));
-                coarse.edges.push(DemandEdge { src, dst, kind: Kind::Info, bytes: run_len[src] as u64 * value_bytes, strength, base: Some(strength), factor: Some(Rational::ONE), raw: false, span: 1 });
+                coarse.edges.push(DemandEdge { src, dst, kind: Kind::Info, bytes: run_len[src] as u64 * value_bytes, strength, base: Some(strength), factor: Some(Rational::ONE), raw: false, span: 1, timescale_s: Timescale::Inf });
             }
         }
     }
@@ -937,7 +938,22 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     // every coupling has the coefficient factor 1; its mean as the decisions count it
     let edges = net.edges();
     let mean_factor = ((1u128 << 64) / edges).saturating_mul(edges);
-    let files = crate::plan::build_plan_with_means(&rows, &supply, settings, &matching, &options, Some((analysed.mean_strength, Some(mean_factor))))?;
+    let mut files = crate::plan::build_plan_with_means(&rows, &supply, settings, &matching, &options, Some((analysed.mean_strength, Some(mean_factor))))?;
+    // the interfaces' bytes per second (the plan counts them on single couplings, which are not listed here)
+    let step = matching.step_rate_hz;
+    for i in &matching.interfaces {
+        for d in [&i.a_to_b, &i.b_to_a] {
+            if d.bytes == 0 {
+                continue;
+            }
+            let per_second = crate::matching::ratio(d.bytes as u128 * step.num(), step.den() * d.period_steps.max(1) as u128);
+            let plus = |x: &mut Rational| *x = x.checked_add(per_second).unwrap_or(*x);
+            plus(&mut files.plan.traffic.total.interface);
+            for &n in &i.networks {
+                plus(&mut files.plan.traffic.networks[n].1.interface);
+            }
+        }
+    }
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand: rows, supply })
 }
 
@@ -983,6 +999,31 @@ fn expand(found: &Matching, coarse: &Demand, run_first: &[usize], run_len: &[usi
         }
     }
     m
+}
+
+/// Checks a plan against a graph whose couplings are blocks, without writing the blocks out: every unit is in
+/// one part, and for every pair of parts the bytes the plan's interface sends each way are the bytes the blocks
+/// send across (one value per distinct sending unit, [`Block::cut`]). `E_PLAN_INVALID` naming the place.
+pub fn verify_plan(graph: &CouplingGraph, plan: &crate::plan::PartitionPlan) -> SplitResult<()> {
+    let part = plan.part_of_units(graph.units().len())?;
+    let mut crossing: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+    for b in graph.blocks() {
+        for (pair, n) in b.cut(&|u| part[u as usize]) {
+            *crossing.entry(pair).or_insert(0) += n * b.bytes;
+        }
+    }
+    for i in &plan.interfaces {
+        for (pair, said) in [((i.a, i.b), i.exchange.bytes_a_to_b), ((i.b, i.a), i.exchange.bytes_b_to_a)] {
+            let counted = crossing.remove(&pair).unwrap_or(0);
+            if counted != said {
+                return Err(SplitError::plan_invalid("REQ-EXC-2", format!("interfaces[{}].exchange", i.id), format!("{said} bytes from part {} to part {}, and the graph's blocks send {counted}", pair.0, pair.1)));
+            }
+        }
+    }
+    if let Some(((from, to), bytes)) = crossing.into_iter().find(|&(_, bytes)| bytes > 0) {
+        return Err(SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("the graph's blocks send {bytes} bytes from part {from} to part {to}, and the plan has no interface for them")));
+    }
+    Ok(())
 }
 
 // ---- running ----

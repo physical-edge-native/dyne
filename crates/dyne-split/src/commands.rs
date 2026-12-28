@@ -192,6 +192,17 @@ fn expanded(graph: &CouplingGraph, model: Option<&[u8]>) -> Result<CouplingGraph
     crate::blocks::expand(graph, &|block, row, col| net.weight(block, row as usize, col as usize))
 }
 
+/// An `.onnx` input. An unsupported operator is the more useful thing to hear first; then a chain of dense
+/// layers is read without its weights ([`crate::dense_stream`]).
+fn read_onnx(path: &Path) -> Result<Input, SplitError> {
+    crate::onnx_ops::check_supported(path)?;
+    match crate::dense_stream::DenseStream::from_onnx_file(path) {
+        Ok(net) => Ok(Input::Onnx { path: path.to_path_buf(), net }),
+        // not a dense chain: the operator graph (A)
+        Err(e) => Err(e),
+    }
+}
+
 impl Input {
     /// Reads an input file; its kind is its extension (see the module's description).
     pub fn read(path: &Path) -> Result<Input, SplitError> {
@@ -210,11 +221,7 @@ impl Input {
             }
             "xml" => Ok(Input::Body { xml: read_text(path)? }),
             "dcg" => Ok(Input::Graph { graph: crate::dcg::read_file(path).map_err(SplitError::from)? }),
-            "onnx" => {
-                // an unsupported operator is the more useful thing to hear first
-                crate::onnx_ops::check_supported(path)?;
-                Ok(Input::Onnx { path: path.to_path_buf(), net: crate::dense_stream::DenseStream::from_onnx_file(path)? })
-            }
+            "onnx" => read_onnx(path),
             other => Err(SplitError::bad_input(place, format!("an input ends in .toml (a problem), .dynm (a network), .xml (a joint tree) or .dcg (a coupling graph), not {other:?}"))),
         }
     }
@@ -422,8 +429,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         }
         Input::Onnx { net, .. } => {
             let notes = vec!["dense network from an ONNX file, its weights read in a stream: an edge's strength is the absolute value of its weight".to_string()];
+            if realtime {
+                return Err(SplitError::mode_unsupported("realtime", "a dense network read in a stream is split in the exact mode"));
+            }
             let analysed = net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?;
-            crate::dense_stream::partition(net, &analysed, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
+            crate::dense_stream::partition(net, &analysed, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
         }
         // a graph given directly: the plan alone, no stability, and nothing in the plan that says how it came here,
         // so that the command and a call of `partition_graph` with `Provenance::direct()` give the same bytes
@@ -517,6 +527,9 @@ fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
 /// every unit (the inputs, then each layer's rows). One exchange per interface and direction is reported: all
 /// the values that go that way during the inference.
 fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    if plan.mode != "exact" {
+        return Err(SplitError::mode_unsupported(plan.mode.clone(), "a dense network read in a stream runs plans of the mode exact"));
+    }
     let limits = crate::dense_stream::Limits::default();
     let steps = net.layers.len() as u64;
     if settings.steps.is_some_and(|s| s != steps) {
@@ -552,16 +565,29 @@ struct Output {
     plan: PartitionPlan,
     graph: CouplingGraph,
     demand: Demand,
+    /// The graph's couplings are blocks of an ONNX model too large to write out one by one: `demand` has no
+    /// edges, and the plan is checked on the blocks ([`crate::dense_stream::verify_plan`]).
+    blocks_only: bool,
 }
 
 fn read_output(dir: &Path) -> Result<Output, SplitError> {
     let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
+    if let (false, Some(onnx)) = (graph.blocks().is_empty(), onnx_of(dir)?) {
+        let net = crate::dense_stream::DenseStream::from_onnx_file(&onnx)?;
+        if net.edges() > crate::dense_stream::DEFAULT_EDGE_LIMIT as u128 {
+            let demand = Demand::from_graph(&graph);
+            return Ok(Output { plan, graph, demand, blocks_only: true });
+        }
+        let full = net.to_network()?;
+        let demand = Demand::from_graph(&crate::blocks::expand(&graph, &|block, row, col| full.weight(block, row as usize, col as usize))?);
+        return Ok(Output { plan, graph, demand, blocks_only: false });
+    }
     // a network's graph holds blocks; the demand is counted on the single couplings
     let model_path = dir.join("model.dynm");
     let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
     let demand = Demand::from_graph(&expanded(&graph, model.as_deref())?);
-    Ok(Output { plan, graph, demand })
+    Ok(Output { plan, graph, demand, blocks_only: false })
 }
 
 /// `dyne verify out/`: the plan against the graph it was made from and against the files next to it.
@@ -571,7 +597,11 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
 /// is missing or is not the file the plan names.
 pub fn verify(dir: &Path) -> Result<String, SplitError> {
     let out = read_output(dir)?;
-    out.plan.verify(&out.demand)?;
+    if out.blocks_only {
+        crate::dense_stream::verify_plan(&out.graph, &out.plan)?;
+    } else {
+        out.plan.verify(&out.demand)?;
+    }
     let differs = |what: &str, file: &str| SplitError::plan_invalid("REQ-PLAN-1", format!("input.{what}"), format!("it is not the hash of {file} in the output directory"));
     if out.plan.input.graph_sha256 != crate::dcg::sha256_hex(&out.graph) {
         return Err(differs("graph_sha256", "graph.dcg"));
@@ -819,7 +849,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let fixed = &resource_yaml.map(fixed_devices).transpose()?.unwrap_or_default()[..];
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
-    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?) };
+    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
     match plan.mode.as_str() {
         "exact" => {}
         "realtime" => return run_realtime(plan, &out, model, resource_yaml, settings),

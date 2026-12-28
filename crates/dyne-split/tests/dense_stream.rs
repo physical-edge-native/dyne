@@ -222,6 +222,18 @@ fn a_split_on_runs_of_rows_counts_its_interfaces_on_the_rows() {
         assert_eq!(i.bytes(), from_blocks);
     }
     assert_eq!(p.matching.objective.bytes, interfaces_bytes);
+    // bytes per second over the interfaces: every exchange once per evaluation, 10 a second
+    assert_eq!(p.plan.traffic.total.interface, Rational::new(10 * interfaces_bytes as u128, 1).unwrap());
+    // the plan agrees with the blocks, and a plan with another figure does not
+    dense_stream::verify_plan(&analysed.graph, &p.plan).unwrap();
+    let mut wrong = p.plan.clone();
+    let i = wrong.interfaces.iter().position(|i| i.exchange.bytes_a_to_b > 0).unwrap();
+    wrong.interfaces[i].exchange.bytes_a_to_b += 4;
+    let e = dense_stream::verify_plan(&analysed.graph, &wrong).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalid);
+    let mut missing = p.plan.clone();
+    missing.interfaces.pop();
+    assert_eq!(dense_stream::verify_plan(&analysed.graph, &missing).unwrap_err().code, ErrorCode::PlanInvalid);
     // the plan can be written and read back, and says how it was made
     assert_eq!(PartitionPlan::from_json(&p.plan.to_json()).unwrap(), p.plan);
     assert!(p.plan.analysis.notes.iter().any(|n| n.contains("runs of consecutive rows (at most 25 rows in a run)")), "{:?}", p.plan.analysis.notes);
@@ -327,4 +339,35 @@ fn the_command_splits_and_runs_a_model_with_its_weights_in_a_separate_file() {
     let e = main(&args(&["partition", conv.to_str().unwrap(), "--devices", y, "-o", dir.join("out2").to_str().unwrap()])).unwrap_err();
     assert_eq!(e.code, ErrorCode::BadInput, "{}", e.to_json());
     assert!(!dir.join("out2").exists());
+}
+
+/// The command on a model above the edge limit (2^20 weights): split on runs of rows, run, and checked on the
+/// blocks.
+#[test]
+fn the_command_handles_a_model_above_the_edge_limit() {
+    use dyne_split::commands::main;
+    let layers = [
+        Layer { n_in: 512, n_out: 1100, form: Form::GemmRows, bias: false, act: Some("Relu") },
+        Layer { n_in: 1100, n_out: 1100, form: Form::GemmRows, bias: false, act: Some("Relu") },
+        Layer { n_in: 1100, n_out: 8, form: Form::GemmRows, bias: false, act: None },
+    ];
+    let dir = scratch("command-large");
+    let model = write_model(&dir.join("in"), "net.onnx", &layers, false, 13, Place::External { file: "net.bin", pad: 0 });
+    let yaml = dir.join("device.yaml");
+    // about 7.1 MB of weights; two devices of 5 MB
+    std::fs::write(&yaml, devices_yaml(2, 5_000_000)).unwrap();
+    let out = dir.join("out");
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    let o = out.to_str().unwrap();
+    main(&args(&["partition", model.to_str().unwrap(), "--devices", yaml.to_str().unwrap(), "-o", o])).unwrap();
+    let plan = PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan.parts.len(), 2);
+    assert!(plan.analysis.notes.iter().any(|n| n.contains("runs of consecutive rows")), "{:?}", plan.analysis.notes);
+    let text = main(&args(&["run", o, "--verify-single"])).unwrap();
+    assert!(text.contains("equal to one device bit for bit: yes"), "{text}");
+    let verified = main(&args(&["verify", o]));
+    assert!(verified.is_ok(), "{:?}", verified.map_err(|e| e.to_json()));
+    // a realtime split of such a model is refused, not made as an exact one
+    let e = main(&args(&["partition", model.to_str().unwrap(), "--devices", yaml.to_str().unwrap(), "--mode", "realtime", "-o", dir.join("out-rt").to_str().unwrap()])).unwrap_err();
+    assert_eq!(e.code, ErrorCode::ModeUnsupported, "{}", e.to_json());
 }

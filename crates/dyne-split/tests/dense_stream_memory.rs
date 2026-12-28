@@ -8,7 +8,7 @@
 //! | test | weights | one layer | `Limits::memory_bytes` (sizes the bands) | runs per layer | budget for the peak | measured peak |
 //! |---|---|---|---|---|---|---|
 //! | every run | 6.25 MiB | 4 MiB | 1 MiB | 16 | 3 MiB | 2.5 MiB |
-//! | `--ignored`, in a release build | 225 MiB | 64 MiB | 32 MiB | 64 (the default) | 32 MiB | 25.8 MiB |
+//! | `--ignored`, in a release build | 225 MiB | 64 MiB | 32 MiB | 64 (the default) | 32 MiB | 27.3 MiB |
 //!
 //! The edge limit is the default in both (2^20 couplings); both models are above it, so the matcher works on
 //! runs of rows. Most of the peak is the matcher's own memory for the runs (it does not depend on the size of
