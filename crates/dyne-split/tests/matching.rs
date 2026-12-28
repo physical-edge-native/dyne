@@ -700,7 +700,7 @@ fn different_values_of_one_unit_are_each_sent_once() {
     let set = Settings { parts: Parts::Auto, ..Settings::default() };
     let bytes = |d: &Demand, a: &[usize]| evaluate_assignment(d, &s, &set, a).unwrap().bytes;
     assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (4, 8, 4));
-    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)] }).to_vec();
+    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)], passing: 0 }).to_vec();
     assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (8, 8, 4));
     // the readers fixed to one device, the sender to another
     d.units[0].pin = Some("node0".to_string());
@@ -888,4 +888,28 @@ fn a_grid_without_positions_is_split_along_its_axes() {
     let even = evaluate_assignment(&d, &s, &Settings::default(), &boxes).unwrap();
     let m = match_split(&d, &s, &Settings::default()).unwrap();
     assert!(m.objective <= even, "step {} as against {} as for the even boxes; {}", m.objective.t_as, even.t_as, m.label);
+}
+
+/// Bytes that only pass through a device need room for the largest message, not for all of them; the traffic counts
+/// them all.
+#[test]
+fn bytes_that_pass_through_need_room_for_one_message() {
+    // unit 0 on one device reads from units 1 to 3 on the other: 100 bytes each, all but 10 of them passing
+    let mut d = Demand { units: vec![unit(0); 4], fields: vec![field("u")], ..Demand::default() };
+    for u in 1..4 {
+        d.edges.push(DemandEdge { bytes: 100, ..edge(u, 0, Kind::Info, (1, 1)) });
+        d.sends.push(DemandSends { src: u, bytes: 100, readers: vec![(0, 0)], passing: 90 });
+    }
+    d.units[0].pin = Some("node0".into());
+    d.units[1..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
+    let s = |bytes: u64| Supply::uniform(2, 20_000_000, bytes, 100_000_000, 1_000_000);
+    let m = match_split(&d, &s(1 << 20), &Settings::default()).unwrap();
+    // 16 bytes of its own, 10 from each of the three, and one message of 90
+    assert_eq!(m.parts.iter().map(|p| p.memory_bytes).collect::<Vec<_>>(), [16 + 30 + 90, 48]);
+    assert_eq!(d.part_memory(&m.part, 2), [136, 48]);
+    assert_eq!(m.interfaces[0].b_to_a.bytes, 300);
+    assert!(match_split(&d, &s(152), &Settings::default()).is_ok() && match_split(&d, &s(150), &Settings::default()).is_err());
+    // all of them kept: 316 bytes
+    d.sends.iter_mut().for_each(|x| x.passing = 0);
+    assert_eq!(d.part_memory(&m.part, 2), [316, 48]);
 }

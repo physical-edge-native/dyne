@@ -245,6 +245,8 @@ pub struct DemandSends {
     pub bytes: u64,
     /// The units that read them, as inclusive ranges in increasing order.
     pub readers: Vec<(usize, usize)>,
+    /// How many of `bytes` only pass through the receiver ([`crate::coupling::Sends::passing`]).
+    pub passing: u64,
 }
 
 impl Demand {
@@ -294,7 +296,12 @@ impl Demand {
                 at += 1;
             }
             for &(p, largest) in &to {
-                let bytes = if self.received_in_units { largest } else { self.listed_bytes(u, p, &|v| part_of_unit[v]).unwrap_or(largest) };
+                let mut bytes = if self.received_in_units { largest } else { self.listed_bytes(u, p, &|v| part_of_unit[v]).unwrap_or(largest) };
+                if !self.received_in_units {
+                    let passing = self.entries(u).iter().filter(|x| x.passing > 0 && x.readers.iter().any(|&(a, b)| (a..=b).any(|v| part_of_unit[v] == p))).map(|x| x.passing).sum();
+                    bytes -= passing;
+                    m.pass(p, passing);
+                }
                 match spans.get(u) {
                     Some(Some(span)) => m.hold(p, bytes, *span),
                     _ => m.keep(p, bytes),
@@ -1157,6 +1164,8 @@ impl<'a> Ctx<'a> {
             for x in seen.iter_mut() {
                 x.1 = 0;
             }
+            // of what each device gets, the bytes that it does not keep
+            let mut passing: Vec<u64> = vec![0; seen.len()];
             let mut to: Vec<usize> = Vec::new(); // the places in `seen` this entry goes to
             for x in own {
                 to.clear();
@@ -1175,12 +1184,19 @@ impl<'a> Ctx<'a> {
                 }
                 for &k in &to {
                     seen[k].1 += x.bytes;
+                    passing[k] += x.passing;
+                }
+            }
+            if !self.demand.received_in_units {
+                for ((dd, b, _), p) in seen.iter().zip(&passing) {
+                    self.receive(mem, src, *dd, *b - p);
+                    mem.pass(*dd, *p);
                 }
             }
         }
         for (dd, b, p) in seen.iter() {
             exchanged.add(nd, ds, *dd, *b, *b as u128 * (self.interval_lcm / *p) as u128);
-            if own.is_empty() || !self.demand.received_in_units {
+            if own.is_empty() {
                 self.receive(mem, src, *dd, *b);
             }
         }
@@ -3772,8 +3788,9 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             }
         }
     }
-    if !demand.held.is_empty() {
-        // values held for a time do not add up over the units: the evaluation has the device's figure
+    let counted = !demand.held.is_empty() || demand.sends.iter().any(|x| x.passing > 0);
+    if counted {
+        // values held for a time, or only passing through, do not add up: the evaluation has the device's figure
         parts.iter_mut().for_each(|p| p.memory_bytes = ev.memory[p.device]);
     }
     for ((a, b), x) in acc {
@@ -3803,7 +3820,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
                 d.bytes
             }
         };
-        if demand.held.is_empty() {
+        if !counted {
             parts[b].memory_bytes += room(0, &a_to_b);
             parts[a].memory_bytes += room(1, &b_to_a);
         }
@@ -3987,7 +4004,7 @@ impl Demand {
                 .collect(),
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             held: graph.held().iter().map(|h| DemandHeld { unit: h.unit as usize, bytes: h.bytes, first: h.first, last: h.last }).collect(),
-            sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
+            sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect(), passing: x.passing }).collect(),
             received_in_units: false,
         }
     }

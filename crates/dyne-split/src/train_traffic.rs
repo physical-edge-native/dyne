@@ -51,8 +51,10 @@ impl Values for Ones {
     }
 }
 
-/// What every unit sends in one training step: bytes by the sending unit and the set of units that get them.
-type Sent = BTreeMap<(UnitId, Vec<UnitId>), u64>;
+/// What every unit sends in one training step: bytes by the sending unit and the set of units that get them, and how
+/// many of them only pass through the receiver: a gradient term is added to its sum on arrival, an updated number
+/// takes the place of the old one. (The values of the forward computation are kept for the backward one.)
+type Sent = BTreeMap<(UnitId, Vec<UnitId>), (u64, u64)>;
 
 fn sent_by_units(g: &OpGraph, unit_of_point: &[UnitId]) -> Sent {
     let bytes_of = |v: ValueId| if g.values[v].int { 8 } else { g.format.bytes() };
@@ -103,7 +105,8 @@ fn sent_by_units(g: &OpGraph, unit_of_point: &[UnitId]) -> Sent {
     let mut sent = Sent::new();
     for ((v, e), units) in readers {
         let holder = if trained(v) { home[v][e] } else { owner[v][e] };
-        *sent.entry((u64::from(holder), units.into_iter().collect())).or_insert(0) += bytes_of(v);
+        let (b, e) = (bytes_of(v), sent.entry((u64::from(holder), units.into_iter().collect())).or_insert((0, 0)));
+        *e = (e.0 + b, e.1 + if trained(v) { b } else { 0 });
     }
     // the terms of the backward pass
     for (k, node) in g.nodes.iter().enumerate() {
@@ -148,12 +151,14 @@ fn sent_by_units(g: &OpGraph, unit_of_point: &[UnitId]) -> Sent {
                     }
                 }
                 if !units.is_empty() {
-                    *sent.entry((from, units.into_iter().collect())).or_insert(0) += bytes;
+                    let e = sent.entry((from, units.into_iter().collect())).or_insert((0, 0));
+                    *e = (e.0 + bytes, e.1 + bytes);
                 }
             } else if !matches!(node.op, Op::Lookup { .. } | Op::Fallback { .. }) {
                 operator.backward(g.format, &[], i, 1.0, 1.0, &Ones, &mut |input, e, _| {
                     if let Some((h, b)) = holder(input, e).filter(|x| x.0 != unit) {
-                        *sent.entry((from, vec![u64::from(h)])).or_insert(0) += b;
+                        let e = sent.entry((from, vec![u64::from(h)])).or_insert((0, 0));
+                        *e = (e.0 + b, e.1 + b);
                     }
                 });
             }
@@ -172,7 +177,7 @@ pub fn with_training_traffic(g: &OpGraph, mut c: OpCoupling) -> SplitResult<OpCo
     let sent = sent_by_units(g, &c.unit_of_point);
     let mut bytes: BTreeMap<(UnitId, UnitId), u64> = BTreeMap::new();
     let mut entries_of: BTreeMap<UnitId, usize> = BTreeMap::new();
-    for ((src, readers), b) in &sent {
+    for ((src, readers), (b, _)) in &sent {
         *entries_of.entry(*src).or_insert(0) += 1;
         for &r in readers {
             *bytes.entry((*src, r)).or_insert(0) += b;
@@ -190,8 +195,8 @@ pub fn with_training_traffic(g: &OpGraph, mut c: OpCoupling) -> SplitResult<OpCo
     // a forward coupling that a run would not send anything for (it cannot be missing) must stay in the graph
     let rest = known.iter().filter(|(pair, _)| !bytes.contains_key(pair)).map(|(_, &x)| x);
     let couplings: Vec<Coupling> = couplings.into_iter().chain(rest).collect();
-    // a unit that sends one thing only needs no entry: its couplings say it all
-    let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), _)| entries_of[src] > 1).map(|((src, readers), b)| Sends::of_units(src, b, readers)).collect();
+    // a unit that sends one thing only needs no entry: its couplings say it all, unless some of it passes through
+    let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), (_, passing))| entries_of[src] > 1 || *passing > 0).map(|((src, readers), (b, passing))| Sends::of_units(src, b, readers).with_passing(passing)).collect();
     c.graph = CouplingGraph::new(c.graph.fields().to_vec(), c.graph.units().to_vec(), couplings)
         .and_then(|x| x.with_shared(c.graph.shared().to_vec()))
         .and_then(|x| x.with_sends(sends))
