@@ -1289,6 +1289,7 @@ impl Converted {
             i.if_reversed = None;
             interfaces.push(i);
         }
+        self.plan.decisions = crate::plan::follow_interfaces(&self.plan.decisions, &old, &interfaces, bytes);
         self.plan.interfaces = interfaces;
         self.plan.part_order.clear();
         // the global model and its device

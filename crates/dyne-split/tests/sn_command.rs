@@ -96,6 +96,8 @@ fn a_heat_problem_is_converted_by_the_command_and_its_output_is_complete() {
     let e = main(&with(&["--target", "kind=wave,c=2,dt=1,spacing=1"], &dir.join("no"))).unwrap_err();
     assert_eq!(e.code.as_str(), "E_RECEPTIVE_FIELD");
     // options that would have no effect
+    let e = run(&["partition", s(&heat), "--devices", "2", "--uneven-places", "-o", s(&dir.join("none"))]).unwrap_err();
+    assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("--uneven-places"), "{}", e.message);
     for more in [&["--uneven-places"][..], &["--set", "deadline_s=1"]] {
         let e = run(&[&["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "-o", s(&dir.join("none"))][..], more].concat()).unwrap_err();
         assert!(["E_BAD_INPUT", "E_MODE_UNSUPPORTED"].contains(&e.code.as_str()) && e.message.contains(more[more.len() - 1].split('=').next().unwrap()), "{}", e.message);
