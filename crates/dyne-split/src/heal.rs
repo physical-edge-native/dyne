@@ -355,6 +355,8 @@ pub struct RunStats {
     pub direction_switches: Vec<u64>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
+    /// Heartbeats that came from devices the device map does not list, per sender. They change nothing.
+    pub strangers: Vec<(String, u64)>,
     /// What the parts sent in bytes per second, in the plan's classes ([`crate::traffic`]), over all plans that
     /// ran, each weighted by its steps; a step that was computed again counts again. Heartbeats, saved states and
     /// messages sent again (counted in `interfaces`) are not in it. `None` for a run of no steps.
@@ -846,6 +848,9 @@ fn prepare(
     ahead: Option<SideBySide>,
 ) -> Result<Prepared, SplitError> {
     // units are left out only where the settings allow it (a first split: only on request)
+    if heal.global_replica {
+        return Err(SplitError::mode_unsupported("global_replica", "a copy of the global component on another device is not implemented; the fallback plan puts the component on another device after a loss"));
+    }
     let any_suspend = suspend;
     let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;

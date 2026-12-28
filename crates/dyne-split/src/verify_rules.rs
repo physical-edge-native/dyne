@@ -179,19 +179,13 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
-        if matches!(given.source, Source::Rebuilt) {
-            rebuilt_claims(plan)?;
-            return Ok(format!("every part is on a device of its own, within its memory; the plan counts places, and the graph holds only those the split was made on: the other rules were not evaluated{unknown}"));
-        }
         // only a dense network in the exact mode comes here: its guarantees can be stated without the graph
         let g = &plan.guarantees;
         differs("REQ-PLAN-1", "mode".to_string(), &plan.mode.as_str(), &"exact")?;
         differs("REQ-EX-1", "guarantees.equivalence".to_string(), &(g.equivalence.as_str(), &g.equivalence_reference, &g.equivalence_tolerance), &("bit_exact", &None, &None))?;
         differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation.len(), &0)?;
         if let Source::Model { dtype, recurrent } = given.source {
-            if g.stability != Stability::default() {
-                differs("REQ-ST-1", "guarantees.stability".to_string(), &Some(&g.stability), &recurrent.as_ref())?;
-            }
+            differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &recurrent.clone().unwrap_or_else(|| Stability::of_network(&plan.task)))?;
             for p in &plan.parts {
                 let target = devices.iter().find(|d| d.id == p.device).map(|d| crate::device_graph::target_numeric(d.numeric, *dtype).name());
                 differs("REQ-MAP-3", format!("parts[{}].target", p.id), &Some(&p.target.1), &target.as_ref())?;
@@ -293,8 +287,8 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
         Source::Model { dtype, recurrent } => {
             let mut o = PlanOptions { model_dtype: *dtype, ..settings.plan_options("neural") };
             // the split says which of the two it is; a record of repeated use must be the one the network gives
-            if plan.guarantees.stability != Stability::default() {
-                o.stability = recurrent.clone().unwrap_or_default();
+            if let Some(r) = recurrent {
+                o.stability = r.clone();
             }
             o
         }
@@ -367,6 +361,9 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
             differs("REQ-MAP-6", at("power_w"), &i.power_w, &e.power_w)?;
         }
     }
+    // (whether there is a global component is checked with the component itself)
+    let of_parts = |s: &crate::plan::StructureNative| (s.device_mapping, s.matching, s.neighbor_only);
+    differs("REQ-SN-1", "structure_native (device_mapping, matching, neighbor_only)".to_string(), &of_parts(&plan.structure_native), &of_parts(&expected.structure_native))?;
     let (g, mut want) = (&plan.guarantees, expected.guarantees.clone());
     // parts another runtime runs: the graph's units say so, and then no bit is promised
     let handed_over = given.graph.is_some_and(|graph| graph.units().iter().any(|u| u.requires.is_some()));
