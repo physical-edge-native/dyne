@@ -262,3 +262,86 @@ fn a_converted_model() {
     check("converted", "p.toml", &problem("heat", "alpha = 0.2"), &data);
     check("converted-trained", "p.toml", &problem("heat", "alpha = 0.2"), &[&data[..], &["--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"]].concat());
 }
+
+/// Files that belong together by their hashes, but not to this split: every one is refused.
+#[test]
+fn files_of_another_split_are_refused_though_their_hashes_agree() {
+    use dyne_split::sha256::sha256_hex;
+    let dir = scratch("files");
+    let split = |name: &str, content: &[u8], devices: &str| {
+        let (input, map, out) = (dir.join(format!("{name}.toml")), dir.join(format!("{name}.yaml")), dir.join(name));
+        std::fs::write(&input, content).unwrap();
+        std::fs::write(&map, devices).unwrap();
+        dyne(&["partition", input.to_str().unwrap(), "--devices", map.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        out
+    };
+    let mcus = DEVICES.replace("class: cpu", "class: mcu");
+    let refused = |out: &Path, change: &dyn Fn(&str) -> String, why: &str| {
+        let file = out.join("plan.json");
+        let good = std::fs::read_to_string(&file).unwrap();
+        let bad = change(&good);
+        assert_ne!(good, bad, "{why}");
+        std::fs::write(&file, bad).unwrap();
+        let e = verify(out).expect_err(why);
+        assert!(e.to_json().contains(why), "{}", e.to_json());
+        std::fs::write(&file, good).unwrap();
+    };
+    // (the plan's hash of the graph is that of its canonical text)
+    let hash = |file: &str, bytes: &[u8]| match file {
+        "graph.dcg" => dyne_split::dcg::sha256_hex(&dyne_split::dcg::from_text(std::str::from_utf8(bytes).unwrap()).unwrap()),
+        _ => sha256_hex(bytes),
+    };
+    // puts `with` in place of `file`, and its hash in place of the old one
+    let exchanged = |out: &Path, file: &str, with: &[u8], why: &str| {
+        let (path, old) = (out.join(file), std::fs::read(out.join(file)).unwrap());
+        assert_ne!(old, with, "{why}");
+        std::fs::write(&path, with).unwrap();
+        refused(out, &|plan| plan.replace(&hash(file, &old), &hash(file, with)), why);
+        std::fs::write(&path, old).unwrap();
+    };
+
+    let heat = split("heat", &problem("heat", "alpha = 0.25"), DEVICES);
+    // the graph of a problem with another coefficient
+    let other = split("other", &problem("heat", "alpha = 0.125"), DEVICES);
+    exchanged(&heat, "graph.dcg", &std::fs::read(other.join("graph.dcg")).unwrap(), "graph.dcg is not the graph of problem.toml");
+    // a device of another class
+    let map = std::fs::read_to_string(heat.join("device.yaml")).unwrap();
+    exchanged(&heat, "device.yaml", map.replacen("class: cpu", "class: gpu", 1).as_bytes(), "resource.yaml is not what device.yaml gives");
+    // the description of another part, and one that receives another unit
+    let second = std::fs::read(heat.join("parts/part-0001.json")).unwrap();
+    exchanged(&heat, "parts/part-0000.json", &second, "is not what the plan gives part 0");
+    let first = std::fs::read_to_string(heat.join("parts/part-0000.json")).unwrap();
+    let at = first.find("\"receive\":[").unwrap() + "\"receive\":[".len();
+    exchanged(&heat, "parts/part-0000.json", format!("{}99,{}", &first[..at], &first[at..]).as_bytes(), "`interfaces` in parts/part-0000.json");
+    // the module of another part
+    let boards = split("boards", &problem("heat", "alpha = 0.25"), &mcus);
+    let module = boards.join("parts/part-0001.wasm");
+    // (a build without the solver for microcontrollers makes no modules)
+    if module.exists() {
+        exchanged(&boards, "parts/part-0000.wasm", &std::fs::read(module).unwrap(), "the module is of part 1");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A warning is how a plan says that something is wrong with it: one that is missing, changed or added is refused.
+#[test]
+fn a_plan_without_its_warnings_is_refused() {
+    let dir = scratch("warnings");
+    let (input, devices, out) = (dir.join("p.toml"), dir.join("device.yaml"), dir.join("out"));
+    // three units on devices whose speeds they cannot follow
+    std::fs::write(&input, "[problem]\nkind = \"heat\"\ngrid = [3]\nspacing = 1\ndt = 0.1\nsteps = 4\n\n[coefficients]\nalpha = 0.2\n").unwrap();
+    std::fs::write(&devices, DEVICES).unwrap();
+    dyne(&["partition", input.to_str().unwrap(), "--devices", devices.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    let file = out.join("plan.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    assert!(good.contains("\"W_IMBALANCE\""), "{good}");
+    for bad in [good.replace("\"W_IMBALANCE\"", "\"REQ-SP-6\""), good.replacen("\"REQ-SP-7\"", "\"W_STRONG_CUT\"", 1)] {
+        std::fs::write(&file, bad).unwrap();
+        let e = verify(&out).expect_err("a warning was changed");
+        assert!(e.to_json().contains("decisions (warnings)"), "{}", e.to_json());
+    }
+    std::fs::write(&file, good).unwrap();
+    verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
