@@ -50,6 +50,7 @@ pub mod clock;
 pub mod commands;
 pub mod device_graph;
 pub mod device_map;
+pub mod pair_list;
 pub mod coupling;
 #[cfg(feature = "std")]
 pub mod dense;
@@ -63,6 +64,8 @@ pub mod exec;
 pub mod fixed;
 #[cfg(feature = "std")]
 pub mod fixed_run;
+#[cfg(feature = "std")]
+pub mod formats;
 #[cfg(feature = "std")]
 pub mod part_module;
 pub mod flow_run;
@@ -80,6 +83,7 @@ pub mod instructions;
 pub mod json;
 #[cfg(feature = "std")]
 pub mod keeper;
+pub mod lbm_blocks;
 pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
@@ -110,6 +114,8 @@ pub(crate) mod yaml;
 pub mod structure;
 #[cfg(feature = "std")]
 pub mod suspend;
+#[cfg(feature = "std")]
+pub mod verify_rules;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
@@ -138,6 +144,8 @@ pub mod optrain;
 pub mod fallback;
 #[cfg(feature = "onnxruntime")]
 pub mod fallback_ort;
+#[cfg(feature = "std")]
+pub mod model_inputs;
 #[cfg(feature = "std")]
 pub mod opgrain;
 #[cfg(feature = "std")]

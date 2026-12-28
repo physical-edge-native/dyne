@@ -284,7 +284,8 @@ pub struct PlanGlobal {
     pub summary_dimension: u64,
     pub correction_per_part: u64,
     pub period_steps: u64,
-    /// `each_iteration`: one summary up and one correction down per iteration of the field's solve.
+    /// `each_iteration`: one summary up and one correction down per iteration of the field's solve. `each_step`: one
+    /// of each every `period_steps` steps, at the slower rate of the units on the two sides.
     pub per_step: String,
     /// Bytes of one summary and of one correction.
     pub bytes_per_part: u64,
@@ -298,6 +299,17 @@ pub struct PlanGlobal {
     pub artifact: Option<String>,
     pub artifact_sha256: Option<String>,
     pub form: Option<String>,
+    /// For a global model that computes edges of a message-passing model with the original's weights
+    /// ([`crate::sn::inherit`]): what it computes. The summaries are then the values of these vertices as they are
+    /// (`summary: {"mode":"representative"}`). `None` otherwise; written only when present.
+    pub representative: Option<Representative>,
+}
+
+/// The vertices whose values the global model reads as they are, and the edges it computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Representative {
+    pub vertices: u64,
+    pub edges: u64,
 }
 
 /// A conserved quantity and how its conservation is kept across the split.
@@ -337,6 +349,9 @@ pub struct Guarantees {
     /// For a model that was rebuilt and is compared by a measure (`equivalence` is `task_metric`): the measure.
     /// `None` otherwise; written only when present.
     pub task_metric: Option<TaskMetric>,
+    /// `inherit` for a model divided anew with its trained weights and formulas unchanged
+    /// ([`crate::sn::inherit`]). `None` otherwise; written only when present.
+    pub conversion: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -472,6 +487,16 @@ pub struct TrafficRow {
 pub struct Traffic {
     pub networks: Vec<(String, TrafficRow)>,
     pub total: TrafficRow,
+    /// For a converted model that is run once per inference: the bytes of one. Written only when present.
+    pub per_inference: Option<PerInference>,
+}
+
+/// The bytes sent in one inference: between small models, to the global model and back from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerInference {
+    pub interface: u64,
+    pub summary: u64,
+    pub correction: u64,
 }
 
 /// Which of the four conditions of a structure-native model hold (REQ-SN-1).
@@ -727,8 +752,7 @@ pub fn build_plan_with_means(
         // watts = bytes * 8 * exchanges per second * joules per bit summed over the path (REQ-MAP-6), one exchange
         // per step counted for an iterative field
         let energy = i.networks.iter().fold(Ratio::ZERO, |e, &n| e.checked_add(supply.networks[n].energy_j_per_bit).unwrap_or(e));
-        let per_second = ratio(i.bytes() as u128 * 8 * step.num(), step.den() * period as u128);
-        let power_w = per_second.checked_mul(energy).unwrap_or(Ratio::ZERO);
+        let power_w = i.bytes_per_second.checked_mul(Ratio::from_int(8)).and_then(|x| x.checked_mul(energy)).unwrap_or(Ratio::ZERO);
         let add = |x: Ratio, y: Ratio| x.checked_add(y).unwrap_or(x);
         let latency_s = i.networks.iter().fold(Ratio::ZERO, |l, &n| add(l, ratio(supply.networks[n].latency_ns as u128, 1_000_000_000)));
         let transfer_s = i.networks.iter().fold(Ratio::ZERO, |t, &n| add(t, ratio(i.bytes() as u128 * 8, supply.networks[n].capacity_bps.max(1) as u128)));
@@ -846,6 +870,7 @@ pub fn build_plan_with_means(
             artifact: None,
             artifact_sha256: None,
             form: None,
+            representative: None,
         })
     };
     let networks: Vec<PlanNetwork> = supply
@@ -910,6 +935,7 @@ pub fn build_plan_with_means(
             global.as_ref().map(|_| options.tolerance)
         },
         task_metric: None,
+        conversion: None,
         conservation,
         stability: options.stability.clone(),
         recovery: None,
@@ -950,7 +976,7 @@ pub fn build_plan_with_means(
         kind: structure_native.kind(!realtime).to_string(),
         structure_native,
         task: options.task.clone(),
-        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row() },
+        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row(), per_inference: None },
         analysis,
         parts,
         interfaces,
@@ -1114,8 +1140,16 @@ fn decisions(
     let mut evidence = vec![
         ("objective".to_string(), "T = max over devices of compute / flops + sum of interface bytes * 8 / bandwidth + largest interface latency".to_string()),
         ("T_s".to_string(), seconds(m.objective.t_as)),
-        ("T_exact_numerator_high_low".to_string(), format!("{}:{}", m.objective.t_exact.0, m.objective.t_exact.1)),
-        ("T_exact_denominator".to_string(), m.t_denominator.to_string()),
+    ];
+    match &m.objective.t_exact {
+        crate::matching::StepTime::Common((high, low)) => {
+            evidence.push(("T_exact_numerator_high_low".to_string(), format!("{high}:{low}")));
+            evidence.push(("T_exact_denominator".to_string(), m.t_denominator.to_string()));
+        }
+        // the speeds and bandwidths have no common denominator within 128 bits
+        crate::matching::StepTime::Sum(x) => evidence.push(("T_exact_sum".to_string(), x.iter().map(|(n, d)| format!("{n}/{d}")).collect::<Vec<_>>().join(" + "))),
+    }
+    evidence.extend([
         ("largest_relative_deviation_from_share_per_1e9".to_string(), m.objective.deviation.to_string()),
         ("cut_strength_times_bytes".to_string(), fixed_text(m.objective.cut_strength_bytes)),
         ("bytes_per_step".to_string(), m.objective.bytes.to_string()),
@@ -1123,7 +1157,7 @@ fn decisions(
             crate::matching::Parts::All => "all".to_string(),
             crate::matching::Parts::Auto => "auto".to_string(),
         }),
-    ];
+    ]);
     if let Some(p) = slowest {
         evidence.push(("slowest_device".to_string(), supply.devices[p.device].id.clone()));
         evidence.push(("slowest_device_compute_s".to_string(), seconds(p.compute_as)));
@@ -1524,6 +1558,10 @@ impl PartitionPlan {
                         members.push((key, J::s(v.clone())));
                     }
                 }
+                if let Some(r) = &g.representative {
+                    members.push(("summary", J::Obj(vec![("mode", J::s("representative"))])));
+                    members.push(("representative", J::Obj(vec![("vertices", J::Num(r.vertices as u128)), ("edges", J::Num(r.edges as u128))])));
+                }
                 members
             }),
         };
@@ -1549,7 +1587,11 @@ impl PartitionPlan {
                         ("reference", J::s(r.clone())),
                         ("tolerance_to_plain_single_device", J::s(t.text())),
                     ]),
-                    (None, Some(t)) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))]),
+                    (None, Some(t)) => {
+                        let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
+                        members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
+                        J::Obj(members)
+                    }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
                 },
             ),
@@ -1617,13 +1659,17 @@ impl PartitionPlan {
             ("parts", J::Arr(parts)),
             ("interfaces", J::Arr(interfaces)),
             ("networks", J::Arr(networks)),
-            (
-                "traffic",
-                J::Obj(vec![
+            ("traffic", {
+                let mut members = vec![
                     ("networks", J::Arr(self.traffic.networks.iter().map(|(id, r)| traffic_row(Some(id), r)).collect())),
                     ("total", traffic_row(None, &self.traffic.total)),
-                ]),
-            ),
+                ];
+                members.extend(self.traffic.per_inference.map(|t| {
+                    let bytes = |v: u64| J::Num(u128::from(v));
+                    ("per_inference", J::Obj(vec![("interface_bytes", bytes(t.interface)), ("summary_bytes", bytes(t.summary)), ("correction_bytes", bytes(t.correction))]))
+                }));
+                J::Obj(members)
+            }),
             ("order", J::Arr(order)),
             ("rounds", J::Num(self.rounds as u128)),
             ("global", global),
@@ -1728,7 +1774,7 @@ impl PartitionPlan {
     }
 
     /// The part of every unit, `usize::MAX` for a unit that is in none.
-    fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
+    pub(crate) fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
         let mut part = vec![usize::MAX; units];
         for p in &self.parts {
             for &(a, b) in &p.units {
@@ -1803,9 +1849,22 @@ impl PartitionPlan {
                 }
             }
         }
+        // The period that suits all edges of a pair of fields, per interface. Where the plan states it, every edge is
+        // exchanged at its own period, the slower of its two units' rates; where the plan states a shorter one, the
+        // plan's is followed.
+        let mut natural: alloc::collections::BTreeMap<(usize, usize, usize), u64> = Default::default();
+        for e in &demand.edges {
+            let (ps, pd) = (part[e.src], part[e.dst]);
+            if let (true, Some(&k)) = (ps != pd, of_pair.get(&(ps.min(pd), ps.max(pd)))) {
+                let g = natural.entry((k, demand.units[e.src].field, demand.units[e.dst].field)).or_insert(0);
+                *g = gcd(*g, interval[e.src].max(interval[e.dst]));
+            }
+        }
+        // per (interface, direction, sending unit): the period that serves all its readers there, whether one of them
+        // reads it in the first step of its period, and the smallest span of its cut edges
+        let mut sent: alloc::collections::BTreeMap<(usize, usize, usize), (u64, bool, u32)> = Default::default();
         // per (interface, direction, field of the sending units, period, phase): unit -> smallest span of its cut
-        // edges. A pair of fields has its own period (the plan's `field_periods`); pairs that share the sending
-        // field, the period and the phase travel in one exchange.
+        // edges. Values that share the sending field, the period and the phase travel in one exchange.
         let mut groups: alloc::collections::BTreeMap<(usize, usize, usize, u64, u64), alloc::collections::BTreeMap<usize, u32>> = Default::default();
         for e in &demand.edges {
             let (ps, pd) = (part[e.src], part[e.dst]);
@@ -1847,10 +1906,15 @@ impl PartitionPlan {
                     format!("a period of {period} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", e.src, e.dst),
                 ));
             }
-            // a faster unit feeding a slower one is read in the last step of the period, anything else in the first
-            let phase = if is < id { period - 1 } else { 0 };
-            let span = groups.entry((k, dir, fs, period, phase)).or_default().entry(e.src).or_insert(u32::MAX);
-            *span = (*span).min(e.span.max(1));
+            let period = if natural.get(&(k, fs, fd)) == Some(&period) { is.max(id) } else { period };
+            let s = sent.entry((k, dir, e.src)).or_insert((0, false, u32::MAX));
+            *s = (gcd(s.0, period), s.1 || is >= id, s.2.min(e.span.max(1)));
+        }
+        for ((k, dir, u), (period, first, span)) in sent {
+            // a faster unit feeding slower ones is read in the last step of the period; a reader as fast as the unit
+            // gets every new value in the step after it was made, which serves the slower ones too
+            let phase = if first { 0 } else { period - 1 };
+            groups.entry((k, dir, demand.units[u].field, period, phase)).or_default().insert(u, span);
         }
         let mut flows: Vec<TableFlow> = Vec::new();
         for ((k, dir, _, period, phase), units) in groups {
@@ -2138,6 +2202,18 @@ fn partition_with_global_units(
         return Err(SplitError::global_without_coarse(global_ids.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")));
     };
     let step = out.matching.step_rate_hz;
+    // one period for the whole exchange with the global units, the longest that suits every coupling with them: a
+    // coupling between units of different rates is exchanged at the slower one's
+    let mut period = 0u64;
+    for c in graph.couplings().iter().filter(|c| is_global(c.src) != is_global(c.dst)) {
+        let (a, b) = (graph.unit(c.src).rate_hz, graph.unit(c.dst).rate_hz);
+        let slower = if a < b { a } else { b };
+        let (num, den) = (step.num() * slower.den(), step.den() * slower.num());
+        // a rate that the step rate is no multiple of (a global unit faster than every part's): the step's
+        period = gcd(period, if den != 0 && num % den == 0 { (num / den) as u64 } else { 1 });
+    }
+    let period = period.max(1);
+    let exchanges = ratio(step.num(), step.den() * period as u128);
     let mut links = Vec::new();
     let mut bytes_per_part = 0u64;
     for k in 0..nparts {
@@ -2149,13 +2225,13 @@ fn partition_with_global_units(
         }
         let path = supply.paths[part_device[k]][d].as_ref().expect("checked above");
         links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
-        // one summary up and one correction down per step
-        let per_second = ratio(both as u128 * step.num(), step.den());
+        // one summary up and one correction down per period
+        let per_second = ratio(both as u128 * exchanges.num(), exchanges.den());
         let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
         plus(&mut out.plan.traffic.total.summary, per_second);
         for &n in &path.networks {
             plus(&mut out.plan.traffic.networks[n].1.summary, per_second);
-            let bits = ratio(both as u128 * 8 * step.num(), step.den());
+            let bits = ratio(both as u128 * 8 * exchanges.num(), exchanges.den());
             out.plan.networks[n].load_bps = out.plan.networks[n].load_bps.saturating_add(bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64);
         }
     }
@@ -2173,7 +2249,7 @@ fn partition_with_global_units(
         summary_per_part: up.iter().map(|m| m.len() as u64).max().unwrap_or(0),
         summary_dimension: global_units.len() as u64,
         correction_per_part: down.iter().map(|m| m.len() as u64).max().unwrap_or(0),
-        period_steps: 1,
+        period_steps: period,
         per_step: "each_step".to_string(),
         bytes_per_part,
         links,
@@ -2181,6 +2257,7 @@ fn partition_with_global_units(
         artifact: None,
         artifact_sha256: None,
         form: None,
+        representative: None,
     });
     out.plan.structure_native.global_model = true;
     out.plan.kind = out.plan.structure_native.kind(out.plan.mode == "exact").to_string();
@@ -2520,6 +2597,10 @@ impl PartitionPlan {
                 artifact: g.get("artifact").and_then(Value::as_str).map(str::to_string),
                 artifact_sha256: g.get("artifact_sha256").and_then(Value::as_str).map(str::to_string),
                 form: g.get("form").and_then(Value::as_str).map(str::to_string),
+                representative: match g.get("representative") {
+                    None => None,
+                    Some(r) => Some(Representative { vertices: num(r, "global.representative", "vertices")?, edges: num(r, "global.representative", "edges")? }),
+                },
             })
         };
         let gu = get(&root, "", "guarantees")?;
@@ -2539,6 +2620,10 @@ impl PartitionPlan {
                 None if eq.get("tolerance").is_some() => Some(rational(eq, "guarantees.equivalence", "tolerance")?),
                 None => None,
                 Some(_) => Some(rational(eq, "guarantees.equivalence", "tolerance_to_plain_single_device")?),
+            },
+            conversion: match eq.get("conversion") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "conversion")?),
             },
             task_metric: match eq.get("metric") {
                 None => None,
@@ -2636,7 +2721,11 @@ impl PartitionPlan {
             let one = |key: &'static str| -> Result<Ratio, SplitError> { Ratio::parse(&text_of(v, place, key)?).ok_or_else(|| bad(place, "bytes per second as an exact number in text")) };
             Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, centralized_baseline: one("centralized_baseline")? })
         };
-        let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")? };
+        let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")?, per_inference: None };
+        if let Some(t) = tr.get("per_inference") {
+            let one = |key: &'static str| num(t, "traffic.per_inference", key);
+            traffic.per_inference = Some(PerInference { interface: one("interface_bytes")?, summary: one("summary_bytes")?, correction: one("correction_bytes")? });
+        }
         for v in list(tr, "traffic", "networks")? {
             traffic.networks.push((text_of(v, "traffic.networks[]", "id")?, row(v, "traffic.networks[]")?));
         }

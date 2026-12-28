@@ -18,6 +18,13 @@
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
 //!
+//! **`--convert-mode inherit`** keeps the trained weights and formulas of a message-passing model (a graph network
+//! over constant lists of edges, `.onnx`) and only divides the work anew ([`crate::sn::inherit`]); it is the default
+//! for such a model, and `train` for every other. `--representatives N`: the first N vertices of the mesh are its
+//! coarse ones, whose edges the global model computes; at most `--representative-limit` (1/10) of all vertices.
+//! `--places-file` gives the position of every vertex, set after set, when there are several sets. `--rate-hz`: how
+//! often the model runs, for the plan's traffic (default 1/3600).
+//!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
 //! ([`Elements::from_text`]). With `--uneven-places` the places may hold different numbers of elements: a robot's joint
@@ -42,15 +49,15 @@ use crate::device_map::DeviceMapInput;
 use crate::error::{Json, SplitError, SplitResult, StagedDir};
 use crate::num::Format;
 use crate::rational::Rational;
-use crate::sn::{convert, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
+use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 16] =
-    ["--places-file", "--elements-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 20] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--elements-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--rate-hz X] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -367,13 +374,55 @@ pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
     Ok(Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? })
 }
 
+/// Whether an ONNX file has the operators of a message-passing model: values gathered and added up again, and no
+/// attention. Only the names of its operators are read.
+fn may_pass_messages(path: &Path) -> SplitResult<bool> {
+    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+    let used = crate::onnx_ops::scan_bytes(&bytes)?;
+    let has = |op: &str| used.ops.iter().any(|o| o.op == op);
+    Ok(has("ScatterND") && has("Gather") && !has("Softmax"))
+}
+
+fn inherit_settings(option: &dyn Fn(&str) -> Option<String>, settings: &crate::commands::PartitionSettings) -> SplitResult<inherit::Settings> {
+    let mut s = inherit::Settings { matcher: settings.matcher.clone(), ..Default::default() };
+    let number = |name: &str, v: &str| Rational::parse(v).ok_or_else(|| bad(name, format!("a number, not {v:?}")));
+    if let Some(v) = option("--representatives") {
+        s.representatives = whole("--representatives", &v)?;
+    }
+    if let Some(v) = option("--representative-limit") {
+        s.representative_limit = number("--representative-limit", &v)?;
+    }
+    if let Some(v) = option("--rate-hz") {
+        s.rate_hz = number("--rate-hz", &v)?;
+    }
+    Ok(s)
+}
+
 /// `dyne partition model.onnx --ai-mode structure-native … --data PAIRS`, to be asked before the model is read as
 /// a graph of operators: the conversion of an ONNX model from its recorded pairs ([`declared_original`]), written
 /// to `out`, and the text to print. `None` when it is another input or another way to split, or when `--data` was
 /// not given.
 pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<Option<String>> {
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
-    if settings.ai_mode != "structure-native" || path.extension().and_then(|e| e.to_str()) != Some("onnx") || option("--data").is_none() {
+    if settings.ai_mode != "structure-native" || path.extension().and_then(|e| e.to_str()) != Some("onnx") {
+        return Ok(None);
+    }
+    let mode = option("--convert-mode");
+    if let Some(m) = mode.as_deref().filter(|m| !["inherit", "train"].contains(m)) {
+        return Err(bad("--convert-mode", format!("inherit or train, not {m:?}")));
+    }
+    if mode.as_deref() != Some("train") && (mode.is_some() || may_pass_messages(path)?) {
+        exact_inference(settings)?;
+        let s = inherit_settings(&option, settings)?;
+        let positions = option("--places-file").map(|p| Places::from_text(&read_text(&p)?)).transpose()?;
+        if let Some(c) = inherit::convert_file(path, positions.as_ref(), devices, &s, mode.is_some(), out)? {
+            for w in crate::commands::plan_warnings(&c.plan) {
+                std::eprintln!("{}", w.to_json());
+            }
+            return Ok(Some(inherit::summary(out, &c)));
+        }
+    }
+    if option("--data").is_none() {
         return Ok(None);
     }
     exact_inference(settings)?;

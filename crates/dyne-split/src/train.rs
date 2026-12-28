@@ -236,6 +236,14 @@ pub struct Difference {
     pub parameters_relative_l2: f64,
 }
 
+impl Difference {
+    /// The larger of the two, number by number; one that is not a number stays (`f64::max` would drop it).
+    pub fn or(&self, other: &Difference) -> Difference {
+        let larger = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
+        Difference { loss_relative: larger(self.loss_relative, other.loss_relative), parameters_relative_l2: larger(self.parameters_relative_l2, other.parameters_relative_l2) }
+    }
+}
+
 /// Measures `step` against `reference`: the relative difference of the loss and the relative L2 difference of the
 /// updated parameters. Both are 0 for a bit-exact step. The sums of squares run over the parameters in order.
 pub fn difference(reference: &Step, step: &Step) -> Difference {
@@ -608,6 +616,24 @@ impl TrainingMemory {
     pub fn total(&self) -> u64 {
         self.weights + self.gradients + self.optimizer_state + self.activations + self.backward_pass
     }
+
+    /// Adds the amount by kind, its total and the batch to the details of an `E_INFEASIBLE_MEMORY` error.
+    pub(crate) fn add_to(&self, e: &mut SplitError, batch: u64) {
+        use crate::error::Json;
+        if let Json::Object(map) = &mut e.details {
+            for (key, value) in [
+                ("weights_bytes", self.weights),
+                ("gradients_bytes", self.gradients),
+                ("optimizer_state_bytes", self.optimizer_state),
+                ("activations_bytes", self.activations),
+                ("backward_pass_bytes", self.backward_pass),
+                ("training_total_bytes", self.total()),
+                ("batch", batch),
+            ] {
+                map.insert(key.to_string(), Json::UInt(value));
+            }
+        }
+    }
 }
 
 /// [`TrainingMemory`] of a network for a batch size and an optimizer.
@@ -639,24 +665,11 @@ pub fn partition_for_training(
     batch: u64,
     optimizer: Optimizer,
 ) -> SplitResult<crate::plan::Partitioned> {
-    use crate::error::{ErrorCode, Json};
+    use crate::error::ErrorCode;
     let graph = training_graph(net, rate_hz, batch, optimizer)?;
     match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { task: "train".to_string(), received_in_units: true, ..Default::default() }) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
-            let m = training_memory(net, batch, optimizer);
-            if let Json::Object(map) = &mut e.details {
-                for (key, value) in [
-                    ("weights_bytes", m.weights),
-                    ("gradients_bytes", m.gradients),
-                    ("optimizer_state_bytes", m.optimizer_state),
-                    ("activations_bytes", m.activations),
-                    ("backward_pass_bytes", m.backward_pass),
-                    ("training_total_bytes", m.total()),
-                    ("batch", batch),
-                ] {
-                    map.insert(key.to_string(), Json::UInt(value));
-                }
-            }
+            training_memory(net, batch, optimizer).add_to(&mut e, batch);
             Err(e)
         }
         other => other,

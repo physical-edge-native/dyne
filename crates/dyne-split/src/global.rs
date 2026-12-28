@@ -25,7 +25,11 @@
 //!    solves the **coarse problem** (one unknown per part: the system restricted to functions that are constant on
 //!    each part) and returns the **correction**: one number per part;
 //! 4. every part adds its part's correction to its values (and its neighbours' corrections to its copies of their
-//!    border values), then does one Jacobi sweep.
+//!    border values), which completes the iteration that the sweep before it began, then does the next Jacobi sweep.
+//!
+//! An iteration is thus one sweep and **then** one coarse correction, as the maintainer's instructions say; the
+//! correction needs the residual after the sweep, so it follows the next exchange. The first round has no sweep
+//! before it and makes no correction (until 2026-12-28 it did, and every correction came before its sweep).
 //!
 //! Without step 3's correction this is the Jacobi iteration, and the split run then equals the single-device
 //! Jacobi iteration bit for bit ([`solve_plan`] with `use_global = false`, [`solve_single`]). With the correction
@@ -65,7 +69,8 @@ pub struct GlobalRun {
     /// The value of every unit.
     pub values: Vec<f64>,
     /// Iterations: rounds of exchange and residual check. Every round but the one that finds the residual within
-    /// the tolerance also corrects and sweeps, so a converged run did `iterations - 1` sweeps.
+    /// the tolerance also sweeps, so a converged run did `iterations - 1` sweeps; every round between the first and
+    /// the last also corrects.
     pub iterations: u64,
     /// Jacobi sweeps done.
     pub sweeps: u64,
@@ -187,6 +192,8 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
     if demand.fields.len() != 1 {
         return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
+    #[cfg(feature = "std")]
+    crate::formats::check_f64(plan, "the solve by iteration")?;
     let table = plan.exchange_table(demand)?;
     let part = &table.part;
     let np = table.parts;
@@ -337,6 +344,8 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         if run.iterations >= max_exchanges {
             break;
         }
+        // the correction follows a sweep: none before the first
+        let global = global.filter(|_| run.iterations > 1);
         let correction = match global {
             None => vec![0.0f64; np],
             Some(_) => {
@@ -381,6 +390,97 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
     run.values = values;
     run.measured = measured;
     Ok(run)
+}
+
+/// The iteration of [`solve_plan`], one round at a time from the values of all units: for a run whose plan can
+/// change between two rounds (a device is lost). The values, the residuals and the sums are formed in the same
+/// order as there, so rounds under one plan give the bits of [`solve_plan`].
+#[derive(Clone, Debug)]
+pub struct Iteration {
+    weights: Vec<Vec<(usize, f64)>>,
+    rhs: Vec<f64>,
+    scale: f64,
+}
+
+impl Iteration {
+    /// For the system the graph states with the right-hand side `rhs`, one value per unit.
+    pub fn new(demand: &Demand, rhs: Vec<f64>) -> Result<Iteration, SplitError> {
+        if rhs.len() != demand.units.len() {
+            return Err(SplitError::bad_input("rhs", format!("{} values for {} units", rhs.len(), demand.units.len())));
+        }
+        if demand.fields.len() != 1 {
+            return Err(SplitError::mode_unsupported("exact", format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
+        }
+        let scale = scale_of(&rhs);
+        Ok(Iteration { weights: weights(demand), rhs, scale })
+    }
+
+    pub fn units(&self) -> usize {
+        self.rhs.len()
+    }
+
+    /// The units unit `i` reads.
+    pub fn inputs(&self, i: usize) -> usize {
+        self.weights[i].len()
+    }
+
+    /// The residuals of `state`: their sum per part of `part` (`parts` parts), whether their 2-norm is within
+    /// `tolerance` of the right-hand side's, and the largest magnitude.
+    pub fn residual(&self, state: &[f64], part: &[usize], parts: usize, tolerance: f64) -> (Vec<f64>, bool, f64) {
+        let (mut sums, mut squares, mut largest) = (vec![0.0f64; parts], vec![0.0f64; parts], 0.0f64);
+        for i in 0..self.rhs.len() {
+            let r = self.sweep_unit(i, |j| state[j]) - state[i];
+            sums[part[i]] += r;
+            squares[part[i]] += r * r;
+            largest = largest.max(r.abs());
+        }
+        let total = squares.iter().fold(0.0f64, |a, x| a + x);
+        (sums, converged(total, tolerance, self.scale), largest)
+    }
+
+    fn sweep_unit(&self, i: usize, value: impl Fn(usize) -> f64) -> f64 {
+        self.weights[i].iter().fold(self.rhs[i], |x, &(j, w)| x + w * value(j))
+    }
+
+    /// The values after one round on the split `table`: with `use_global` the correction of the global component,
+    /// then one Jacobi sweep, in which a part reads its own values and the copies the plan's exchange delivers.
+    pub fn round(&self, state: &[f64], table: &crate::exec::ExchangeTable, use_global: bool) -> Result<Vec<f64>, SplitError> {
+        let (part, parts) = (&table.part, table.parts);
+        let correction = if use_global {
+            let mut coarse = vec![vec![0.0f64; parts]; parts];
+            for i in 0..part.len() {
+                coarse[part[i]][part[i]] += 1.0;
+                for &(j, w) in &self.weights[i] {
+                    coarse[part[i]][part[j]] -= w;
+                }
+            }
+            let sums = self.residual(state, part, parts, 0.0).0;
+            solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?
+        } else {
+            vec![0.0f64; parts]
+        };
+        let corrected = |j: usize| if use_global { state[j] + correction[part[j]] } else { state[j] };
+        let mut delivered = alloc::collections::BTreeSet::new();
+        for f in &table.flows {
+            delivered.extend(f.units.iter().map(|&u| (f.to, u)));
+        }
+        for (i, inputs) in self.weights.iter().enumerate() {
+            if let Some(&(j, _)) = inputs.iter().find(|&&(j, _)| part[j] != part[i] && !delivered.contains(&(part[i], j))) {
+                return Err(SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("unit {i} reads unit {j} of another part, which the plan's exchange does not deliver")));
+            }
+        }
+        Ok((0..part.len()).map(|i| self.sweep_unit(i, corrected)).collect())
+    }
+}
+
+/// The tolerance and the largest number of exchanges of a plan's iteration; the defaults for a plan of one part.
+pub fn convergence_of(plan: &PartitionPlan) -> (f64, u64) {
+    for i in &plan.interfaces {
+        if let PerStep::UntilConverged { tolerance: t, max_exchanges: m } = i.exchange.per_step {
+            return (t.num() as f64 / t.den() as f64, m);
+        }
+    }
+    (1e-6, 10_000)
 }
 
 /// Solves `a x = b` by Gaussian elimination without pivoting choices that depend on anything but the matrix (the
@@ -479,9 +579,12 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         if iterations >= max_exchanges {
             return Ok((u, iterations, false));
         }
-        let e = solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
-        for i in 0..n {
-            u[i] += e[part[i]];
+        // the correction follows a sweep: none before the first
+        if iterations > 1 {
+            let e = solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
+            for i in 0..n {
+                u[i] += e[part[i]];
+            }
         }
         let mut next = vec![0.0f64; n];
         for i in 0..n {

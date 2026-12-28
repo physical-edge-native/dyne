@@ -101,3 +101,15 @@ it is an ordinary plan.
 All changes seen in one round (a robot that leaves takes many devices with it) lead to one new plan. Several losses
 at once, or a loss while the switch for an earlier one is announced, have no prepared plan; one is made then, and
 every lost part is restored at the one switch.
+
+## A solve by iteration (2026-12-28)
+
+A Poisson problem runs under the same self-healing run as the other problems; a step is one iteration there. What
+differs: it goes on while a device is missing, since an iteration reaches the same solution from any values. The
+missing units keep their last values, and there is no correction, because the coarse problem needs a sum from every
+part. The solve does not count as finished in that stretch. The fallback plan has other parts, so another coarse
+problem: after a loss the solution agrees within the tolerance, not bit for bit. Without a loss the bits and the
+number of iterations are those of the ordinary run.
+
+`--record` is refused: a record does not say in which iterations the correction was missing, so a replay could not
+follow it.

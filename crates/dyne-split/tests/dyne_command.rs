@@ -184,6 +184,13 @@ fn a_network_a_graph_and_a_poisson_problem() {
     assert!(ok(&["partition", s(&poisson), "--devices", "4", "-o", s(&solved)]).contains("global component: yes"));
     let ran = ok(&["run", s(&solved), "--verify-single"]);
     assert!(ran.contains("with the global component") && ran.contains("residual within the plan's tolerance: yes"), "{ran}");
+    // it is one solve, of a problem whose file states it: other steps and a seed would change nothing
+    assert_eq!(ok(&["run", s(&solved), "--steps", "1", "--verify-single"]), ran);
+    fails(&["run", s(&solved), "--steps", "5"], "E_BAD_INPUT");
+    for option in ["--input-seed", "--rate", "--target-seed"] {
+        fails(&["run", s(&solved), option, "3"], "E_BAD_INPUT");
+    }
+    fails(&["run", s(&solved), "--input-range", "x:0:1"], "E_BAD_INPUT");
     // on one device there is no global component, and the solve is the one-device iteration to the bit
     let alone = dir.join("alone");
     assert!(ok(&["partition", s(&poisson), "--devices", "1", "-o", s(&alone)]).contains("global component: none"));
@@ -284,19 +291,19 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
 }
 
 #[test]
-fn a_room_as_a_tiling_gives_the_digest_of_the_planned_run() {
+fn a_room_in_blocks_of_cells_gives_the_digest_of_the_planned_run() {
     let dir = scratch("room");
     let room = dir.join("room.toml");
     std::fs::write(&room, "[problem]\nkind = \"lbm\"\ngrid = [12, 10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 5\n\n[coefficients]\ntau = 0.8\n").unwrap();
     let printed = ok(&["run", s(&room), "--parts", "2x2x1", "--verify-single"]);
-    assert!(printed.contains("the tiling 2x2x1 = 4 regions") && printed.contains("node0 to node3"), "{printed}");
-    // it says plainly that nothing was matched
-    assert!(printed.contains("no coupling graph is built and the matcher is not run"), "{printed}");
+    // the edge of a block is halved from 16 cells until every device has eight to choose from
+    assert!(printed.contains("split by the matcher: 90 blocks of at most 2x2x2 cells over 4 devices"), "{printed}");
+    assert!(printed.contains("node0 to node3"), "{printed}");
     assert!(printed.trim_end().ends_with("equal to one device bit for bit: yes"), "{printed}");
     let report = commands::run_tiled_lbm(&room, [2, 2, 1], None, false).unwrap();
     assert!(printed.contains(&format!("sha256 of the final populations {}", report.sha256)));
     assert_eq!(report.device_yaml, DeviceMapInput::from_nodes(4).unwrap().yaml);
-    // another tiling, and the same problem planned cell by cell and run from its plan: the same final state
+    // more devices, and the same problem planned cell by cell and run from its plan: the same final state
     assert_eq!(commands::run_tiled_lbm(&room, [1, 2, 3], None, false).unwrap().sha256, report.sha256);
     let out = dir.join("planned");
     ok(&["partition", s(&room), "--devices", "4", "-o", s(&out)]);
@@ -375,9 +382,6 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "sharing=wired=pair,wireless=shared"],
         &["--allow-unverified"],
         &["--allow-suspended"],
-        &["--input-shape", "1,3,8,8"],
-        &["--fallback", "auto"],
-        &["--fallback", "forbid"],
     ]
     .iter()
     .enumerate()
@@ -421,6 +425,11 @@ fn the_settings_and_flags_of_partition() {
         &["--task", "learn"],
         &["--train-guarantee", "deterministic"],
         &["--task", "train", "--train-guarantee", "roughly"],
+        // what this input does not use is refused, not ignored
+        &["--input-shape", "1,3,8,8"],
+        &["--batch", "4"],
+        &["--batch", "1"],
+        &["--optimizer", "adam"],
         &["--input-shape", "1,x"],
         &["--input-shape", "1,0,8"],
     ] {
@@ -966,8 +975,9 @@ fn a_run_that_does_not_stay_finite_never_passes_the_comparison() {
     write(2.0);
     let fine = dir.join("fine");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&fine)]);
-    let ran = ok(&["run", s(&fine), "--steps", "0", "--verify-single"]);
-    assert!(ran.ends_with("largest absolute value: 2.0\nequal to one device bit for bit: yes\n"), "{ran}");
+    let ran = ok(&["run", s(&fine), "--steps", "1", "--verify-single"]);
+    let last: Vec<&str> = ran.lines().rev().take(2).collect();
+    assert!(last[0] == "equal to one device bit for bit: yes" && last[1].strip_prefix("largest absolute value: ").is_some_and(|v| v.parse::<f64>().unwrap() > 0.0), "{ran}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -991,5 +1001,132 @@ fn a_graph_given_directly_shows_its_messages_in_real_time() {
     assert!(plan.contains("no artifacts: a coupling graph given directly"), "{plan}");
     // nothing in it can be compared with one device
     fails(&["run", s(&out), "--verify-single"], "E_MODE_UNSUPPORTED");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A chain of 12 units at 100 Hz, a third on each of three devices, and one unit of a global component at 10 Hz that
+/// reads the first unit of every third and is read by it.
+fn chain_with_a_global_unit() -> String {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Kind, Reach, Timescale, Unit};
+    use dyne_split::rational::Rational;
+    let r = |n: u128| Rational::new(n, 1).unwrap();
+    let info = |s: u64, d: u64, hz: u128, bytes: u64| Coupling::new(s, d, Rational::ONE, Timescale::Seconds(r(hz)), Kind::Info, bytes);
+    let mut units: Vec<Unit> = (0..12).map(|u| Unit::new(u, 0, 1000, 100, r(100))).collect();
+    for (u, unit) in units.iter_mut().enumerate() {
+        unit.pin = Some(["a", "b", "c"][u / 4].to_string());
+    }
+    units.push(Unit::new(12, 1, 1000, 100, r(10)));
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let mut couplings: Vec<Coupling> = (0..11).flat_map(|u| [info(u, u + 1, 100, 8), info(u + 1, u, 100, 8)]).collect();
+    couplings.extend([0, 4, 8].into_iter().flat_map(|u| [info(u, 12, 10, 16), info(12, u, 10, 24)]));
+    dyne_split::dcg::to_text(&CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap())
+}
+
+#[test]
+fn a_directly_given_graph_exchanges_with_its_global_component_and_its_messages_take_the_plans_paths() {
+    let dir = scratch("graph-global");
+    let (graph, map, out, stats) = (dir.join("graph.dcg"), dir.join("device.yaml"), dir.join("out"), dir.join("stats.json"));
+    std::fs::write(&graph, chain_with_a_global_unit()).unwrap();
+    std::fs::write(&map, "networks:\n  - {id: left, kind: wired, latency_s: 0.004, devices: [a, b]}\n  - {id: right, kind: wired, latency_s: 0.012, devices: [b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    ok(&["partition", s(&graph), "--devices", s(&map), "--mode", "realtime", "-o", s(&out)]);
+    let text = ok(&["run", s(&out), "--stats", s(&stats)]);
+    // on b: a's summaries are in time (4 ms of a 10 ms step), c's and the answers to it a step late
+    let line = |part: usize| text.lines().find(|l| l.starts_with(&format!("part {part} and the global component on b: "))).unwrap_or_else(|| panic!("{text}"));
+    assert!(line(0).contains(" of 16 bytes, ") && line(0).contains(" answers of 24 bytes, 0 late, 0 lost"), "{text}");
+    assert!(line(1).contains(", 0 late, 0 lost") && !line(2).contains(", 0 late,") && line(2).contains(", 0 lost"), "{text}");
+    let (json, plan) = (read(&stats), read(&out.join("plan.json")));
+    assert!(plan.contains("\"global\":{") && between(&json, "\"traffic\":", ",\"values\":").contains("\"summary\":"), "{json}");
+    assert!(plan.contains(&format!("\"traffic\":{}", between(&json, "\"traffic\":", ",\"values\":"))), "{json}\n{plan}");
+
+    // two ways between the devices: the fast cable, and a radio that spends less and takes longer. A plan with a power
+    // budget only the radio keeps is run with the radio's latency
+    std::fs::write(&map, "networks:\n  - {id: cable, kind: wired, latency_s: 0.001, bandwidth_bps: 1000000000, energy_j_per_bit: 1.0e-6, devices: [a, b, c]}\n  - {id: radio, kind: wireless, latency_s: 0.02, bandwidth_bps: 1000000, energy_j_per_bit: 1.0e-9, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    for (name, budget, delay) in [("fast", None, "(delay 0.1 steps"), ("frugal", Some("power_budget_w=0.001"), "(delay 2 steps")] {
+        let out = dir.join(name);
+        let mut args = vec!["partition", s(&graph), "--devices", s(&map), "--mode", "realtime", "-o", s(&out)];
+        args.extend(budget.iter().flat_map(|b| ["--set", b]));
+        ok(&args);
+        let text = ok(&["run", s(&out), "--stats", s(&stats)]);
+        assert_eq!(text.matches(delay).count(), text.matches("(delay ").count(), "{name}: {text}");
+        assert!(read(&out.join("plan.json")).contains(&format!("\"traffic\":{}", between(&read(&stats), "\"traffic\":", ",\"values\":"))), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The criterion for the realtime run's difference from one device is a setting: the plan records it, a run says
+/// whether it is inside, and only a run that is asked to compare fails outside.
+#[test]
+fn the_realtime_tolerance_is_a_setting_that_the_plan_records() {
+    let dir = scratch("tolerance");
+    let (heat, map) = (dir.join("heat.toml"), dir.join("device.yaml"));
+    std::fs::write(&heat, HEAT).unwrap();
+    // a message takes some steps, so the realtime run differs from one device
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, latency_s: 0.0035, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let plan_of = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        ok(&[&["partition", s(&heat), "--devices", s(&map), "--mode", "realtime", "--set", "latency_factor=1", "-o", s(&out)][..], extra].concat());
+        ok(&["verify", s(&out)]);
+        out
+    };
+    let config = |out: &Path| between(&read(&out.join("plan.json")), "\"config_sha256\":\"", "\"").to_string();
+    let (plain, wide, narrow) = (plan_of("plain", &[]), plan_of("wide", &["--set", "tolerance=0.5"]), plan_of("narrow", &["--set", "tolerance=1e-12"]));
+    assert!(read(&plain.join("plan.json")).contains("1/100000\"") && read(&wide.join("plan.json")).contains("\"1/2\"") && read(&narrow.join("plan.json")).contains("\"1/1000000000000\""));
+    assert!(config(&plain) != config(&wide) && config(&wide) != config(&narrow));
+    assert!(ok(&["run", s(&wide), "--verify-single"]).trim_end().ends_with("within the tolerance 5e-1: yes"));
+    let outside = ok(&["run", s(&narrow)]);
+    assert!(outside.trim_end().ends_with("within the tolerance 1e-12: NO"), "{outside}");
+    fails(&["run", s(&narrow), "--verify-single"], "E_MODE_UNSUPPORTED");
+    // not a number between 0 and 1, and the exact mode has no such criterion
+    let none = dir.join("none");
+    for value in ["tolerance=0", "tolerance=1", "tolerance=small"] {
+        fails(&["partition", s(&heat), "--devices", s(&map), "--mode", "realtime", "--set", value, "-o", s(&none)], "E_BAD_INPUT");
+    }
+    fails(&["partition", s(&heat), "--devices", s(&map), "--set", "tolerance=0.1", "-o", s(&none)], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nothing computed is nothing compared, in every way of running; and an agreement of zeros says what it is.
+#[test]
+fn a_run_without_steps_or_of_zeros_alone_does_not_claim_an_agreement() {
+    let dir = scratch("nothing");
+    let (heat, zero, stats) = (dir.join("heat.toml"), dir.join("zero.toml"), dir.join("stats.json"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&zero, format!("{HEAT}\n[initial]\npattern = \"zero\"\n")).unwrap();
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+    for mode in ["exact", "realtime"] {
+        let out = dir.join(mode);
+        ok(&["partition", s(&heat), "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
+        let ran = ok(&["run", s(&out), "--steps", "0", "--verify-single", "--stats", s(&stats)]);
+        assert!(ran.ends_with("no step was computed: there is nothing to compare\n") && !ran.contains("yes"), "{ran}");
+        assert!(read(&stats).starts_with("{\"equal_to_single\":null"), "{}", read(&stats));
+        if mode == "exact" {
+            let ran = ok(&["run", s(&out), "--steps", "0", "--verify-single", "--runtime", s(&dir.join("runtime.yaml"))]);
+            assert!(ran.ends_with("no step was computed: there is nothing to compare\n") && !ran.contains("yes"), "{ran}");
+        }
+        let out = dir.join(format!("{mode}-zero"));
+        ok(&["partition", s(&zero), "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
+        let ran = ok(&["run", s(&out), "--steps", "2", "--verify-single"]);
+        assert!(ran.contains("every value is 0: that the runs agree proves nothing"), "{ran}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A setting that has no effect on this input is an error that names it.
+#[test]
+fn settings_without_effect_are_refused() {
+    let dir = scratch("no-effect");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let (out, none) = (dir.join("out"), dir.join("none"));
+    for extra in [["--batch", "7"], ["--optimizer", "adam"], ["--fallback", "auto"], ["--fallback", "forbid"]] {
+        let e = fails(&["partition", s(&heat), "--devices", "2", extra[0], extra[1], "-o", s(&none)], "E_BAD_INPUT");
+        assert!(e.contains(extra[0]) && !none.exists(), "{e}");
+    }
+    ok(&["partition", s(&heat), "--devices", "2", "-o", s(&out)]);
+    for extra in [["--input-seed", "5"], ["--target-seed", "5"], ["--rate", "1/7"]] {
+        let e = fails(&["run", s(&out), extra[0], extra[1]], "E_BAD_INPUT");
+        assert!(e.contains(extra[0]), "{e}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

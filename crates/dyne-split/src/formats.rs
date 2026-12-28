@@ -1,0 +1,38 @@
+//! Which number format a run computes in, against the formats of the devices its plan was made for (issue #561;
+//! requirements REQ-MAP-3 and REQ-DET-2 of the maintainer's instructions).
+//!
+//! A plan names per part the format it is generated for (`parts[].target.numeric`: the device's `numeric`, unless
+//! the model has a data type of its own). A run that computes in another format would give other bits than those
+//! devices do, and its comparison with one device would say nothing about them. So every run of a problem checks
+//! the plan first ([`check`]) and stops with `E_MODE_UNSUPPORTED`, naming the device and its format, if it does not
+//! compute in that format. Bits are the same only between devices of the same format (REQ-DET-2); an exact run
+//! over devices of different floating-point formats therefore stops as well.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+use std::format;
+
+use crate::device_map::Numeric;
+use crate::error::SplitError;
+use crate::plan::PartitionPlan;
+
+/// Every part's format must be one the run `what` computes in (`computes`); `formats` says them in words.
+pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(Numeric) -> bool) -> Result<(), SplitError> {
+    for part in &plan.parts {
+        let name = &part.target.1;
+        let numeric = Numeric::from_name(name)
+            .ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{}].target.numeric", part.id), format!("`{name}` is not a number format")))?;
+        if !computes(numeric) {
+            return Err(SplitError::mode_unsupported(
+                plan.mode.clone(),
+                format!("the device `{}` (part {}) computes in {name}, and {what} computes in {formats}; a run in another format would not give this device's values", part.device, part.id),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`check`] for a run that computes in 64-bit floating point only.
+pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
+    check(plan, what, "f64 only", &|n| n == Numeric::F64)
+}

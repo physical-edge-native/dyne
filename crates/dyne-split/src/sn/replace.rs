@@ -477,6 +477,7 @@ pub fn compensated_sum(values: &[f64]) -> f64 {
 pub fn run_dir(dir: &Path, steps: Option<u64>, verify_single: bool) -> SplitResult<Option<MixedReport>> {
     let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
     let Some(solvers) = solvers(dir, &plan)? else { return Ok(None) };
+    crate::formats::check_f64(&plan, "the run with a network in place of a solver")?;
     let file = crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?;
     let n: usize = file.instance.grid.iter().map(|&g| g as usize).product();
     let made = crate::entries::builtin("heat", &file.instance)?;
