@@ -847,6 +847,13 @@ fn a_sum_whose_inputs_fit_on_no_device_stops_the_split() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn load(bytes: &[u8]) -> Box<mlp_core::Mlp> {
+    let mut m = Box::new(mlp_core::new_mlp());
+    m.load_buf_mut()[..bytes.len()].copy_from_slice(bytes);
+    assert_eq!(m.model_load(bytes.len()), mlp_core::LOAD_OK);
+    m
+}
+
 /// One inference sends every value once, whatever the number of layers, and the statistics count the traffic per
 /// inference, as the plan does: for a network file, a chain of dense layers and a model of operators, also when several
 /// inputs are given.
@@ -863,6 +870,15 @@ fn an_inference_sends_what_the_plan_says_once() {
         let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
         let planned: u64 = plan.interfaces.iter().map(|i| i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a).sum();
         assert!(planned > 0, "{name}");
+        if name == "file" {
+            // the exchanges follow one another as often as the plan's rounds say
+            let m = load(&std::fs::read(model).unwrap());
+            let network = dyne_split::mlp_model::MlpVertices::new(&m, vec![0.0; m.n_in()]);
+            let graph = dyne_split::entries::mlp(&m, dyne_split::rational::Rational::ONE).unwrap();
+            let table = network.each_value_once(&plan.exchange_table(&dyne_split::matching::Demand::from_graph(&graph)).unwrap());
+            let at: std::collections::BTreeSet<u64> = table.flows.iter().map(|f| f.phase_steps).collect();
+            assert_eq!((at.len() as u64, network.steps()), (plan.rounds, 3));
+        }
         let mut runs = vec![(1, vec!["run", s(&out), "--verify-single", "--stats", s(&stats)])];
         let folder = dir.join(format!("{name}-in"));
         if name != "file" {
