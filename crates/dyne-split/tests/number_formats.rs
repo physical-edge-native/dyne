@@ -451,8 +451,9 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
 fn a_plan_with_fixed_point_states_what_its_run_sends() {
     for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
         for mode in ["exact", "realtime"] {
-            let conserved = name == "float" || mode == "exact";
-            let form = if conserved { "flux" } else { "values" };
+            // (in realtime mode the two sides can use a flux in different steps: no conservation is claimed)
+            let conserved = mode == "exact";
+            let form = if name == "float" || mode == "exact" { "flux" } else { "values" };
             let dir = scratch(&format!("form-{name}-{mode}"));
             let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
             let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");

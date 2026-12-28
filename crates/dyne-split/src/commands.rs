@@ -653,6 +653,8 @@ impl PartitionSettings {
         let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
         let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
+        plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
+        plan_options.fixed_point_modules = file.kind == "heat";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -1285,6 +1287,9 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             let bytes = std::fs::read(dir.join(name)).map_err(|e| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} cannot be read: {e}")))?;
             if *hash != sha256_hex(&bytes) {
                 return Err(SplitError::plan_invalid("REQ-OPS-2", place, format!("it is not the hash of {name}")));
+            }
+            if name.ends_with(".wasm") {
+                crate::part_module::check_memory(part, &bytes)?;
             }
         }
     }

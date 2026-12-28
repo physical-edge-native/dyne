@@ -119,6 +119,9 @@ impl Default for Analysis {
     }
 }
 
+/// The stack of a microcontroller's module (`build.rs` builds the solver with it).
+pub const MODULE_STACK: u64 = 8192;
+
 /// One part of the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanPart {
@@ -144,6 +147,31 @@ pub struct PlanPart {
     /// The devices that keep copies of this part's state for going back after a loss, nearest first
     /// ([`crate::heal`]). Written only when there are any.
     pub checkpoint_on: Vec<String>,
+    /// For a part that is a module of its own (a microcontroller's): what `memory_bytes` is made of. Written only
+    /// then.
+    pub module: Option<PartModuleMemory>,
+}
+
+/// What a part's module asks of its device, in bytes; the sum is the part's `memory_bytes`. The first four fill the
+/// linear memory the module declares, which is whole pages of 65536 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartModuleMemory {
+    /// The units' values.
+    pub state: u64,
+    /// The values that arrive from the neighbouring parts.
+    pub buffers: u64,
+    pub stack: u64,
+    /// The rest of the pages: tables, message areas, arrays for more units than the part has, and what is unused.
+    pub static_data: u64,
+    /// The module's code and constants, rounded up to 4096 bytes. The part's configuration, which the module's file
+    /// carries too, is not counted: it is read once and not kept.
+    pub code: u64,
+}
+
+impl PartModuleMemory {
+    pub fn total(&self) -> u64 {
+        self.state + self.buffers + self.stack + self.static_data + self.code
+    }
 }
 
 /// Which way values go on an interface.
@@ -600,6 +628,11 @@ pub struct PlanOptions {
     /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
     /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
     pub values_in_fixed_point: bool,
+    /// The parts on microcontrollers are modules that ask for this ([`crate::part_module`]); `None`: the model has
+    /// no modules, and a part needs what its units need.
+    pub modules: Option<crate::matching::ModuleSizes>,
+    /// Parts in fixed point are modules too, on any kind of device, and can be on microcontrollers.
+    pub fixed_point_modules: bool,
     /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
     pub fixed_point_bound_worked_out: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
@@ -641,6 +674,8 @@ impl Default for PlanOptions {
             fixed_point_run: None,
             fixed_point_bound_worked_out: None,
             values_in_fixed_point: false,
+            modules: None,
+            fixed_point_modules: false,
             realtime_tolerance: None,
             substeps: 1,
             unit_substeps: Vec::new(),
@@ -954,6 +989,14 @@ pub fn build_plan_with_means(
             artifact: options.artifacts.then(|| format!("parts/part-{:04}.json", p.id)),
             artifact_sha256: None,
             checkpoint_on: Vec::new(),
+            module: {
+                let units = p.units.iter().flat_map(|&(a, b)| a..=b);
+                supply.module(p.device, units.clone().count() as u64).map(|(_, linear, code)| {
+                    let state = units.map(|u| demand.units[u].memory).sum::<u64>();
+                    let buffers = m.interfaces.iter().map(|i| if i.a == p.id { i.b_to_a.bytes } else if i.b == p.id { i.a_to_b.bytes } else { 0 }).sum::<u64>();
+                    PartModuleMemory { state, buffers, stack: MODULE_STACK, static_data: linear.saturating_sub(state + buffers + MODULE_STACK), code }
+                })
+            },
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
@@ -1623,6 +1666,10 @@ impl PartitionPlan {
                     ("artifact", J::opt(&p.artifact)),
                     ("artifact_sha256", J::opt(&p.artifact_sha256)),
                 ];
+                if let Some(x) = &p.module {
+                    let figures = [("state", x.state), ("buffers", x.buffers), ("stack", x.stack), ("static_data", x.static_data), ("code", x.code)];
+                    keys.push(("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec())));
+                }
                 if p.substeps > 1 {
                     keys.push(("substeps", J::Num(p.substeps as u128)));
                 }
@@ -2213,7 +2260,7 @@ pub fn partition_graph(
     let resource = devices.resource()?.with_power_paths(power);
     let device_graph = resource.graph_with(&settings.sharing);
     let resource_yaml = resource.to_yaml_with(&device_graph);
-    let supply = Supply::from_device_graph(&device_graph);
+    let supply = with_modules(Supply::from_device_graph(&device_graph), options);
     let mut demand = Demand::from_graph(graph);
     demand.received_in_units = options.received_in_units;
     for f in demand.fields.iter_mut() {
@@ -2231,7 +2278,7 @@ pub fn partition_graph(
         if power {
             // the same matching over the paths of least power; the better of the two is taken (the fastest paths
             // when equal), and its failure is reported only if both fail
-            let frugal = Supply::from_device_graph_least_power(&device_graph);
+            let frugal = with_modules(Supply::from_device_graph_least_power(&device_graph), options);
             if frugal != supply {
                 let other = split(demand, &frugal, settings);
                 let take = match (&matching, &other) {
@@ -2246,7 +2293,22 @@ pub fn partition_graph(
         }
         Ok((matching?, supply.clone()))
     };
-    let (mut matching, mut supply_used) = matched(&demand)?;
+    // a device that no build of the module fits, or a problem too large for the modules: say so
+    let limit = |d: &crate::matching::SupplyDevice| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+    let least = |s: &crate::matching::ModuleSizes| s.builds.iter().map(|b| b.1 + b.2).min().unwrap_or(0);
+    let too_small: Vec<String> = supply
+        .devices
+        .iter()
+        .zip(&supply.modules)
+        .filter_map(|(d, m)| m.as_ref().filter(|m| d.alive && m.room(limit(d)) == 0).map(|m| format!("{} may use {} bytes and the smallest module needs {}", d.id, limit(d), least(m))))
+        .collect();
+    let (mut matching, mut supply_used) = matched(&demand).map_err(|mut e| {
+        if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
+            let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
+            e.message = format!("{} (these are bytes of the units' values; a part on a microcontroller is a module that holds at most {most} units{})", e.message, if too_small.is_empty() { String::new() } else { format!("; {}", too_small.join("; ")) });
+        }
+        e
+    })?;
     let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
     if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
         // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
@@ -2272,6 +2334,9 @@ pub fn partition_graph(
         config_sha256: sha256_hex(settings.canonical().as_bytes()),
         generated_device_yaml: devices.generated_from_nodes.map(|_| devices.yaml.clone()),
     };
+    if !too_small.is_empty() {
+        options.analysis.notes.push(format!("left out, because no module fits: {}", too_small.join("; ")));
+    }
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
     if provenance.stability != Stability::default() {
         options.stability = provenance.stability.clone();
@@ -2540,6 +2605,26 @@ pub fn partition_graph_with_weights(
     Ok(p)
 }
 
+/// The supply with what the parts on it ask for as modules ([`PlanOptions::modules`]).
+pub(crate) fn with_modules(mut supply: Supply, options: &PlanOptions) -> Supply {
+    use crate::device_map::{DeviceClass, Numeric};
+    if let Some(sizes) = &options.modules {
+        supply.modules = supply
+            .devices
+            .iter()
+            .map(|d| {
+                let runs = match crate::device_graph::target_numeric(d.numeric, options.model_dtype) {
+                    Numeric::Fixed { .. } => options.fixed_point_modules,
+                    Numeric::F16 => false,
+                    _ => d.class == DeviceClass::Mcu,
+                };
+                runs.then(|| sizes.clone())
+            })
+            .collect();
+    }
+    supply
+}
+
 /// Whether device `d` computes its part in fixed point.
 pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -> bool {
     matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
@@ -2766,6 +2851,13 @@ impl PartitionPlan {
                 checkpoint_on: match p.get("checkpoint_on") {
                     None => Vec::new(),
                     Some(_) => strings(p, "parts[]", "checkpoint_on")?,
+                },
+                module: match p.get("memory") {
+                    None => None,
+                    Some(x) => {
+                        let n = |key: &'static str| num(x, "parts[].memory", key);
+                        Some(PartModuleMemory { state: n("state")?, buffers: n("buffers")?, stack: n("stack")?, static_data: n("static_data")?, code: n("code")? })
+                    }
                 },
             });
         }

@@ -454,6 +454,60 @@ pub fn memory_for(units: usize) -> Result<Option<ModuleMemory>, SplitError> {
     module_memory(solver_for(units)?).map(Some)
 }
 
+/// The code of a module as a plan counts it: without the part's configuration, and rounded up to 4096 bytes, so that
+/// two compilers that differ by a few bytes give the same plan.
+fn counted_code(solver: u64) -> u64 {
+    solver.div_ceil(4096) * 4096
+}
+
+/// What a part of `file`'s problem asks for as a module, by its units: for the matcher and the plan. `None` when the
+/// solver does not compute the problem (then its parts on microcontrollers have no module, and the plan says so), or
+/// when this library was built without the solver.
+pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
+    let inst = &file.instance;
+    let computed = ["heat", "wave", "vibration"].contains(&file.kind.as_str()) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    if !computed {
+        return Ok(None);
+    }
+    let build = |units: usize, bytes: &[u8]| -> Result<(u64, u64, u64), SplitError> {
+        let m = module_memory(bytes)?;
+        Ok((units as u64, m.linear, counted_code(m.code)))
+    };
+    let builds = match actor {
+        Some(given) => std::vec![build(MAX_OWN, given)?],
+        None if built().is_err() => return Ok(None),
+        None => std::vec![build(SMALL_OWN, solver_for(SMALL_OWN)?)?, build(MAX_OWN, solver_for(MAX_OWN)?)?],
+    };
+    Ok(Some(crate::matching::ModuleSizes { builds }))
+}
+
+/// The sizes a finished plan states for its modules, for working the plan out again; the files are compared with
+/// them on their own ([`check_memory`]).
+pub(crate) fn sizes_of_plan(plan: &PartitionPlan) -> Option<crate::matching::ModuleSizes> {
+    let mut builds: Vec<(u64, u64, u64)> = Vec::new();
+    for p in &plan.parts {
+        let Some(m) = &p.module else { continue };
+        let (units, linear) = (p.units.iter().map(|(a, b)| b - a + 1).sum::<u64>(), m.total() - m.code);
+        match builds.iter_mut().find(|b| (b.1, b.2) == (linear, m.code)) {
+            Some(b) => b.0 = b.0.max(units),
+            None => builds.push((units, linear, m.code)),
+        }
+    }
+    builds.sort_unstable();
+    (!builds.is_empty()).then_some(crate::matching::ModuleSizes { builds })
+}
+
+/// Whether the plan's figures for `part` are what its module's file `bytes` asks for (`E_PLAN_INVALID` otherwise).
+pub(crate) fn check_memory(part: &crate::plan::PlanPart, bytes: &[u8]) -> Result<(), SplitError> {
+    let end = find_section(bytes)?.map_or(bytes.len(), |(at, _)| at);
+    let asks = module_memory(bytes)?;
+    let (linear, code) = (asks.linear, counted_code(end as u64));
+    match &part.module {
+        Some(m) if m.total() - m.code == linear && m.code == code && m.total() == part.memory_bytes => Ok(()),
+        _ => Err(SplitError::plan_invalid("REQ-SP-5", format!("parts[{}].memory", part.id), format!("the module declares {linear} bytes of memory and has {code} bytes of code (in steps of 4096), and the plan says otherwise"))),
+    }
+}
+
 /// The build of this library's solver for a part of `units` units: the smallest that holds it.
 pub fn solver_for(units: usize) -> Result<&'static [u8], SplitError> {
     static SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_actor_small.wasm"));

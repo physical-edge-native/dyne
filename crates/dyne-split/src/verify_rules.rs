@@ -212,7 +212,14 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
         demand.edges.edit(|e| e.span = 1);
     }
     let device_graph = given.resource.graph_with(&settings.sharing);
-    let supply = Supply::from_device_graph(&device_graph);
+    let with_modules = |supply: Supply| match given.source {
+        Source::Problem { file, .. } => {
+            let options = PlanOptions { modules: crate::part_module::sizes_of_plan(plan), fixed_point_modules: file.kind == "heat", ..PlanOptions::default() };
+            crate::plan::with_modules(supply, &options)
+        }
+        _ => supply,
+    };
+    let supply = with_modules(Supply::from_device_graph(&device_graph));
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
     let numeric = |d: usize| crate::device_graph::target_numeric(supply.devices[d].numeric, if let Source::Model { dtype, .. } = given.source { *dtype } else { None });
@@ -258,7 +265,7 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     };
     // with a power budget the split was made over the fastest paths or those of least power
     let mut result = again(&supply);
-    if result.is_err() && (settings.power_budget_w.is_some() || !settings.energy_weight.is_zero()) && again(&Supply::from_device_graph_least_power(&device_graph)).is_ok() {
+    if result.is_err() && (settings.power_budget_w.is_some() || !settings.energy_weight.is_zero()) && again(&with_modules(Supply::from_device_graph_least_power(&device_graph))).is_ok() {
         result = Ok(());
     }
     result?;
@@ -277,6 +284,8 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
     let mut options = match given.source {
         Source::Problem { file, .. } => {
             let mut o = settings.problem_options(file)?;
+            // (the figures of the modules that are there: `dyne partition --actor` can have made them from another solver)
+            o.modules = crate::part_module::sizes_of_plan(plan);
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
             if o.substeps > 1 {
                 let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
