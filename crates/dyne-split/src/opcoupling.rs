@@ -18,7 +18,8 @@
 //!   `tanh`, `erf`, `sigmoid`) 20 ([`crate::oprun::cost`]); with `train`, the backward computation is added.
 //! - **Memory.** A unit keeps its values and the stored numbers only it reads (a dense row's weights). A stored
 //!   tensor with elements that several points read (a convolution's kernel) is a shared block ([`SharedParams`]): a part keeps it
-//!   once if it has any unit that reads it ([`OpCoupling::part_memory`]); it is not in the units' `memory`.
+//!   once if it has any unit that reads it ([`OpCoupling::part_memory`]); it is not in the units' `memory`. A table
+//!   looked up by indices given at run time (an embedding) is needed whole by every unit that looks up.
 //! - **Graph networks.** The list of edges is stored in the model (a model that computes it is refused when it is
 //!   read, `E_DYNAMIC_SHAPE`). With [`Grain::Along`] over the axis of the nodes, a unit is (round, node): the
 //!   rows of one node at one operator; all units of one node, in every round, get the same constraint group, so
@@ -180,6 +181,51 @@ impl OpCoupling {
 
 const NONE: u32 = u32::MAX;
 
+/// The points that read the elements of a stored tensor: per element NONE, the one point that reads it, or MANY.
+/// A table is made only for a tensor some of whose elements differ in this; a weight of an attention, all of whose
+/// elements every token reads, takes no memory here.
+#[derive(Clone)]
+enum ReadBy {
+    /// Every element.
+    All(u32),
+    Each(Vec<u32>),
+}
+
+const MANY: u32 = u32::MAX - 1;
+
+impl ReadBy {
+    /// `count` readings of element `e` of `len`, the last of them by `point`.
+    fn mark(&mut self, len: usize, e: usize, count: usize, point: u32) {
+        if count == 0 || matches!(self, ReadBy::All(MANY)) {
+            return;
+        }
+        if let ReadBy::All(all) = *self {
+            *self = ReadBy::Each(vec![all; len]);
+        }
+        if let ReadBy::Each(each) = self {
+            let slot = &mut each[e];
+            *slot = if count == 1 && (*slot == NONE || *slot == point) { point } else { MANY };
+        }
+    }
+
+    /// How many of `len` elements are read.
+    fn elements(&self, len: usize) -> u64 {
+        match self {
+            ReadBy::All(NONE) => 0,
+            ReadBy::All(_) => len as u64,
+            ReadBy::Each(each) => each.iter().filter(|&&p| p != NONE).count() as u64,
+        }
+    }
+
+    /// The points that read one element each, one entry per element; `None` if several points read an element.
+    fn single(&self) -> Option<impl Iterator<Item = u32> + '_> {
+        match self {
+            ReadBy::Each(each) if !each.contains(&MANY) => Some(each.iter().copied().filter(|&p| p != NONE)),
+            _ => None,
+        }
+    }
+}
+
 fn graph_error(e: crate::coupling::GraphError) -> SplitError {
     SplitError::bad_input(e.place, e.reason)
 }
@@ -309,9 +355,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
     }
     // per stored value: which elements are read, and the units that read any of it
-    // (per element: NONE, the one point that reads it, or MANY)
-    const MANY: u32 = u32::MAX - 1;
-    let mut read: Vec<Vec<u32>> = g.values.iter().map(|v| if matches!(v.kind, Kind::Const { .. }) { vec![NONE; v.len()] } else { Vec::new() }).collect();
+    let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
     let mut readers: Vec<BTreeSet<UnitId>> = vec![BTreeSet::new(); g.values.len()];
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
@@ -541,21 +585,19 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         }
                     }
                     // which points read each stored number: one, or many
-                    let mark = |slot: &mut u32, count: usize, point: u32| {
-                        if count > 0 {
-                            *slot = if count == 1 && (*slot == NONE || *slot == point) { point } else { MANY };
-                        }
-                    };
+                    if used.iter().all(|u| u.0 * samples > 1) {
+                        read[*w] = ReadBy::All(MANY);
+                    }
                     for o in 0..m {
                         for kp in 0..ksz {
                             let count = used[kp].0 * samples;
                             let point = (first + o * osz + used[kp].1) as u32;
                             for c in 0..cg {
-                                mark(&mut read[*w][(o * cg + c) * ksz + kp], count, point);
+                                read[*w].mark(g.values[*w].len(), (o * cg + c) * ksz + kp, count, point);
                             }
                         }
                         if let Some(b) = b {
-                            mark(&mut read[*b][o], samples * osz, (first + o * osz) as u32);
+                            read[*b].mark(g.values[*b].len(), o, samples * osz, (first + o * osz) as u32);
                         }
                     }
                 }
@@ -624,8 +666,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                             b_used[lb] = (b_used[lb].0 + 1, point);
                             if let Some((c, ci)) = c {
                                 let (v, e) = g.root(*c, ci[i % ci.len()] as usize);
-                                let slot = &mut read[v][e];
-                                *slot = if *slot == NONE || *slot == point { point } else { MANY };
+                                read[v].mark(g.values[v].len(), e, 1, point);
                                 readers[v].insert(unit);
                             }
                         }
@@ -633,13 +674,17 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let stored_at: &dyn Fn(usize, usize) -> (usize, usize) = if a_stored { &a_at } else { &b_at };
                         if a_stored || b_stored {
                             let used = if a_stored { &a_used } else { &b_used };
+                            // a weight that is the whole operand, every line of it read by several elements
+                            let operand = if a_stored { *a } else { *b };
+                            if matches!(g.values[operand].kind, Kind::Const { .. }) && used.iter().all(|u| u.0 > 1) {
+                                read[operand] = ReadBy::All(MANY);
+                            }
                             let mut tensors: Vec<BTreeSet<usize>> = Vec::with_capacity(used.len());
                             for (l, &(count, point)) in used.iter().enumerate() {
                                 tensors.push((0..inner).map(|q| stored_at(l, q).0).collect());
                                 for q in 0..if count > 0 { inner } else { 0 } {
                                     let (v, e) = stored_at(l, q);
-                                    let slot = &mut read[v][e];
-                                    *slot = if count == 1 && (*slot == NONE || *slot == point) { point } else { MANY };
+                                    read[v].mark(g.values[v].len(), e, count, point);
                                 }
                             }
                             for o in &outputs {
@@ -672,9 +717,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     walked = false;
                     let mut row_position: BTreeMap<u32, u32> = BTreeMap::new();
                     for i in 0..len {
-                        let l = *row_position.entry(base[i]).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (base[i] + o) as usize))).unwrap_or(NONE));
+                        let row = base.at(i) as u32;
+                        let l = *row_position.entry(row).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (row + o) as usize))).unwrap_or(NONE));
                         label[out][i] = l;
-                        outputs.push((units.assign(g, &ranges, r, i, l, true), base[i], i as u32));
+                        outputs.push((units.assign(g, &ranges, r, i, l, true), row, i as u32));
                     }
                     let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
                     read_rows.push(of_softmax(offs, outputs, &|e| g.root(*x, e), &unit_of));
@@ -779,8 +825,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
             for &r in &raw {
                 if stored(r).is_some() {
-                    let slot = &mut read[r.0][r.1];
-                    *slot = if *slot == NONE || *slot == point { point } else { MANY };
+                    read[r.0].mark(g.values[r.0].len(), r.1, 1, point);
                     readers[r.0].insert(unit);
                 }
             }
@@ -816,6 +861,14 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 }
             }
         }
+        // a table looked up by indices given at run time: any row may be asked for, so whoever looks up keeps it whole
+        if let Op::Lookup { table, .. } = &node.op {
+            let looking: BTreeSet<UnitId> = home[out].iter().filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]).collect();
+            for v in roots_of(*table).into_iter().filter(|&v| matches!(g.values[v].kind, Kind::Const { .. })) {
+                read[v] = ReadBy::All(MANY);
+                readers[v].extend(looking.iter().copied());
+            }
+        }
         // what no later node reads
         for v in operands.iter().copied().flat_map(roots_of).chain([out]) {
             if last_reader[v].is_none_or(|last| last <= k) {
@@ -845,11 +898,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         let trainable = g.params.contains(&v);
         if units.len() == 1 {
             let u = *units.first().expect("one unit") as usize;
-            let kept = read[v].iter().filter(|&&p| p != NONE).count() as u64;
+            let kept = read[v].elements(value.len());
             memory[u] += bytes * kept;
             unit_params[u] += if trainable { kept } else { 0 };
-        } else if read[v].iter().all(|&p| p != MANY) {
-            for &p in read[v].iter().filter(|&&p| p != NONE) {
+        } else if let Some(points) = read[v].single() {
+            for p in points {
                 memory[unit_of_point[p as usize] as usize] += bytes;
                 unit_params[unit_of_point[p as usize] as usize] += u64::from(trainable);
             }

@@ -76,7 +76,19 @@ fn a_run_keeps_the_weights_of_one_node_and_not_the_models() {
     println!("{weights} bytes of weights, peak {peak} bytes held");
     assert!(peak <= weights / 2, "{peak} bytes held at one time for {weights} bytes of weights");
 
-    // `dyne run` on an output directory: the same bound, the model read again from the directory
+    // `dyne run` on an output directory: the same bound, the model read again from the directory. This model adds one
+    // row of each of eight tables of the same size, so it has as many weights and few couplings: planning it is quick
+    {
+        let (mut nodes, mut constants, mut cur) = (Vec::new(), Vec::new(), "x".to_string());
+        for l in 0..layers {
+            let (w, i, m, r, a) = (format!("w{l}"), format!("i{l}"), format!("m{l}"), format!("r{l}"), format!("a{l}"));
+            constants.push(tensor(&w, &[width, width], &numbers(l as u64, width * width), false));
+            constants.push(int_tensor(&i, &[1], &[(37 * l + 5) as i64]));
+            nodes.extend([node("Gather", &[&w, &i], &m, &[]), node("Mul", &[&cur, &m], &r, &[]), node("Add", &[&r, &m], &a, &[])]);
+            cur = a;
+        }
+        std::fs::write(&path, model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[Some(1), Some(width)] }], &[&cur], false, 17)).unwrap();
+    }
     let out = path.with_extension("out");
     let _ = std::fs::remove_dir_all(&out);
     {
