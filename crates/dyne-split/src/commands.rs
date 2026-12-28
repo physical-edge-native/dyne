@@ -2715,6 +2715,11 @@ pub fn partition_settings(options: &[(&str, &str)], set: &[&str]) -> Result<Part
     Ok(settings)
 }
 
+/// The error of a solve that used up its iterations: what it has is not the solution the plan promises.
+fn not_converged(text: &str) -> SplitError {
+    SplitError::mode_unsupported("exact", format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
+}
+
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.
 pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
@@ -2897,6 +2902,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 verify_to_run(&dir)?;
             }
             let text = crate::heal_cmd::run(&dir, &args)?;
+            if text.contains("residual within the plan's tolerance: NO") {
+                return Err(not_converged(&text));
+            }
             if text.contains("bit for bit: NO") {
                 return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
             }
@@ -2930,6 +2938,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // the statistics are written whatever the comparison says: they are what was run
             if let Some(stats) = option("--stats") {
                 crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
+            }
+            if report.solve.as_ref().is_some_and(|s| !s.converged) {
+                return Err(not_converged(&report.text));
             }
             if report.equal_to_single == Some(false) {
                 let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
