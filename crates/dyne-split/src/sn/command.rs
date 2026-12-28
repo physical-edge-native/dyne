@@ -479,7 +479,8 @@ pub(crate) fn with_saves(mut converted: Converted, options: &[(&str, &str)], fla
     if replaced && converted.state_bytes()?.is_none() {
         return Ok((converted, None));
     }
-    converted.save_state(&heal)?;
+    let resource = crate::resource::Resource::parse(&converted.resource_yaml)?;
+    converted.save_state(&heal, &resource)?;
     Ok((converted, Some(("healing.yaml".to_string(), crate::heal_cmd::healing_yaml(&heal, options, flags).into_bytes()))))
 }
 

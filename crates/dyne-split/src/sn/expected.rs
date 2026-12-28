@@ -122,7 +122,8 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
     }
     // the saves of its state, as healing.yaml asks for them
     if let Some(heal) = crate::heal_cmd::saving_of(dir)? {
-        c.save_state(&heal)?;
+        // (for the devices as device.yaml gives them: resource.yaml may have been changed by a run)
+        c.save_state(&heal, &resource)?;
     }
     Ok(c.plan)
 }

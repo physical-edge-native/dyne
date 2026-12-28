@@ -274,8 +274,8 @@ impl<C: Clock> LiveRun<C> {
         let mut written = self.plan_with_saves();
         self.written = written.clone();
         // what a lost device held of the last save is gone
-        let gone: Vec<&String> = rewrites.iter().filter_map(|r| if let Cause::DeviceLost(d) = &r.cause { Some(d) } else { None }).collect();
-        self.saved.2.iter_mut().for_each(|on| on.retain(|d| !gone.contains(&d)));
+        let there: Vec<&String> = self.resource.devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
+        self.saved.2.iter_mut().for_each(|on| on.retain(|d| there.contains(&d)));
         if lost && self.recurrent {
             let whole = self.saved.0 > 0 && self.saved.2.iter().all(|on| !on.is_empty());
             let (to, values) = if whole { (self.saved.0, self.saved.1.clone()) } else { (0, self.first.clone()) };

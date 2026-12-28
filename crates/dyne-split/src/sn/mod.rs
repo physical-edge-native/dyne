@@ -1151,15 +1151,15 @@ impl Converted {
         Ok(Some(out))
     }
 
-    /// Writes into the plan how the state is saved ([`crate::heal`]), for the devices the conversion was made for.
+    /// Writes into the plan how the state is saved ([`crate::heal`]); `resource`: the devices the conversion was made
+    /// for.
     /// `E_BAD_INPUT` when there is nothing to save, `E_INFEASIBLE_MEMORY` when the saves do not fit.
-    pub fn save_state(&mut self, heal: &crate::heal::HealSettings) -> SplitResult<()> {
+    pub fn save_state(&mut self, heal: &crate::heal::HealSettings, resource: &Resource) -> SplitResult<()> {
         let bytes = self.state_bytes()?.ok_or_else(|| {
             SplitError::bad_input("--recovery", "there is nothing to save: the model keeps no values from one use to the next (it does not read its own outputs, or repeating it was neither examined with --recurrent nor allowed with --allow-unverified)")
         })?;
-        let resource = Resource::parse(&self.resource_yaml)?;
         let share = self.settings.matcher.memory_share;
-        crate::heal::write_state_saves(&mut self.plan, &bytes, &resource, heal, share)
+        crate::heal::write_state_saves(&mut self.plan, &bytes, resource, heal, share)
     }
 
     pub(crate) fn from_loaded(dir: &std::path::Path, loaded: &run::Loaded) -> SplitResult<Converted> {

@@ -108,6 +108,14 @@ fn a_part_without_a_free_device_waits_and_goes_on_later() {
     let first = dyne_split::problem_file::parse(HEAT).unwrap().initial_state().unwrap();
     let (stopped, moving) = (values(&stats), values(&calm_stats));
     assert!(units.len() > 10 && units.iter().all(|&u| stopped[u].to_bits() == first[u].to_bits() && moving[u] != first[u]));
+    // the same when the user takes the device off the map, and puts it on again
+    let without = MAP.replace("[a, b, c]", "[a, c]").replace("  - {id: b, class: cpu}\n", "");
+    std::fs::write(dir.join("without.yaml"), without).unwrap();
+    std::fs::write(dir.join("again.yaml"), format!("{MAP}# again\n")).unwrap();
+    let (off, stats, _) = run(&dir, &out, "\n  - {step: 10, device_yaml: without.yaml}");
+    assert!(field(&stats, "degraded").contains("\"until_step\":null") && hash(&off) == hash(&never), "{stats}");
+    let (_, stats, _) = run(&dir, &out, "\n  - {step: 10, device_yaml: without.yaml}\n  - {at_s: 1.5, device_yaml: again.yaml}");
+    assert!(!field(&stats, "degraded").contains("null"), "{stats}");
     for back in ["\n  - {step: 25, start_device: b}", "\n  - {step: 25, heartbeat: d, declares: {class: cpu}, networks: [cable]}"] {
         let (t, stats, _) = run(&dir, &out, &format!("\n  - {{step: 10, stop_device: b}}{back}"));
         assert!(!field(&stats, "degraded").contains("null"), "{stats}");
