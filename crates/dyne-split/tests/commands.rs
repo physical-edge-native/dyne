@@ -299,7 +299,7 @@ fn a_problem_file_is_matched_planned_run_and_checked_against_one_device() {
 
     // another device map: another split, the same final values (where it is cut does not change the result)
     let map = dir.join("device.yaml");
-    std::fs::write(&map, "networks:\n  - {id: cable, kind: wired, devices: [big, small]}\ndevices:\n  - {id: big, class: cpu}\n  - {id: small, class: mcu, memory_bytes: 16384}\n").unwrap();
+    std::fs::write(&map, "networks:\n  - {id: cable, kind: wired, devices: [big, small]}\ndevices:\n  - {id: big, class: cpu}\n  - {id: small, class: mcu, memory_bytes: 262144}\n").unwrap();
     let (two, hash2, _) = go(&heat, map.to_str().unwrap(), "two");
     assert!(two.contains("\"device\":\"big\"") && two.contains("\"device\":\"small\""), "{two}");
     assert_eq!(hash2, hash4);

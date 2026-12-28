@@ -1,6 +1,5 @@
-# Not enough: two such microcontrollers cannot hold the model.
+# Not enough: one such microcontroller cannot hold the model (its module holds at most 2048 points of 3072).
 networks:
-  - {id: net, kind: wireless, devices: [mcu0, mcu1]}
+  - {id: net, kind: wireless, devices: [mcu0]}
 devices:
-  - {id: mcu0, class: mcu, memory_bytes: 4096}
-  - {id: mcu1, class: mcu, memory_bytes: 4096}
+  - {id: mcu0, class: mcu, memory_bytes: 262144}

@@ -70,3 +70,47 @@ fn every_part_gets_the_build_of_its_size() {
     assert!(ran.equal_to_single == Some(true) && ran.text.contains("the parts' modules on simulated boards give the same values bit for bit: yes"), "{}", ran.text);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The matcher and the plan count a module, not its units: a board holds 2048 units, 1024 where only the smaller
+/// build fits, or none; and the plan says what the bytes are.
+#[test]
+fn the_split_counts_modules() {
+    let split = |grid: usize, boards: &[u64], cpu: bool| {
+        let dir = std::env::temp_dir().join(format!("dyne-module-count-{}-{grid}-{}-{cpu}", std::process::id(), boards.iter().sum::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.toml"), format!("[problem]\nkind = \"heat\"\ngrid = [{grid}]\nspacing = 1\ndt = 1\nsteps = 3\n[coefficients]\nalpha = 0.2\n")).unwrap();
+        let mut names: Vec<String> = (0..boards.len()).map(|i| format!("b{i}")).collect();
+        let mut devices: String = boards.iter().enumerate().map(|(i, m)| format!("  - {{id: b{i}, class: mcu, memory_bytes: {m}}}\n")).collect();
+        if cpu {
+            names.push("pc".to_string());
+            devices += "  - {id: pc, class: cpu}\n";
+        }
+        let map = DeviceMapInput::from_yaml(&format!("networks:\n  - {{id: lan, kind: wired, devices: [{}]}}\ndevices:\n{devices}", names.join(", "))).unwrap();
+        let made = commands::partition(&Input::read(&dir.join("p.toml")).unwrap(), &map, &PartitionSettings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        made
+    };
+    let units = |p: &dyne_split::plan::PlanPart| p.units.iter().map(|(a, b)| b - a + 1).sum::<u64>();
+    // two boards hold two full modules, and not one unit more
+    let full = split(4096, &[262_144; 2], false).unwrap();
+    for p in &full.plan.parts {
+        let m = p.module.unwrap();
+        assert_eq!((units(p), m.state, m.buffers, m.stack), (2048, 2048 * 8, 8, 8192));
+        assert_eq!((m.total(), m.total() - m.code), (p.memory_bytes, 2 * PAGE));
+        assert!(m.code % 4096 == 0 && m.code >= memory_for(2048).unwrap().unwrap().code);
+    }
+    let text = full.plan.to_json();
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&text).unwrap(), full.plan);
+    let e = split(4097, &[262_144; 2], false).unwrap_err();
+    assert!(e.code.as_str() == "E_INFEASIBLE_MEMORY" && e.message.contains("at most 2048 units"), "{}", e.to_json());
+    // 100000 bytes: 90 % of it holds the build of one page
+    let half = split(2048, &[100_000; 2], false).unwrap();
+    assert!(half.plan.parts.iter().all(|p| units(p) == 1024 && p.module.unwrap().total() < 90_000));
+    assert!(split(2049, &[100_000; 2], false).is_err());
+    // 64000 bytes hold no module: the board gets no part, and the plan says why
+    let without = split(64, &[64_000], true).unwrap();
+    assert!(without.plan.parts.iter().all(|p| p.device == "pc" && p.module.is_none()));
+    assert!(without.plan.analysis.notes.iter().any(|n| n.contains("no module fits") && n.contains("b0")), "{:?}", without.plan.analysis.notes);
+    let e = split(64, &[64_000; 3], false).unwrap_err();
+    assert!(e.code.as_str() == "E_INFEASIBLE_MEMORY" && e.message.contains("the smallest module needs"), "{}", e.to_json());
+}

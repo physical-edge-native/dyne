@@ -392,9 +392,37 @@ pub struct Supply {
     pub networks: Vec<SupplyNetwork>,
     /// `paths[a][b]`: the path from device `a` to device `b` (`None` if there is none; unused for `a == b`).
     pub paths: Vec<Vec<Option<SupplyPath>>>,
+    /// Per device, when its part is a module of its own: what that asks for ([`ModuleSizes`]). Empty: no device's is.
+    pub modules: Vec<Option<ModuleSizes>>,
+}
+
+/// What a part costs on a device that runs it as a module with memory of its own (a microcontroller's
+/// WebAssembly module): not the sum over its units, but what the smallest build that holds it asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleSizes {
+    /// `(the most units it holds, the memory it declares, its code)` per build, smallest first; bytes.
+    pub builds: Vec<(u64, u64, u64)>,
+}
+
+impl ModuleSizes {
+    /// The build for a part of `units` units; `None`: no build holds it.
+    pub fn of(&self, units: u64) -> Option<(u64, u64, u64)> {
+        self.builds.iter().copied().find(|b| units <= b.0)
+    }
+
+    /// The most units a device with `limit` bytes to use can have; 0: no build fits it.
+    pub fn room(&self, limit: u64) -> u64 {
+        self.builds.iter().filter(|b| b.1.saturating_add(b.2) <= limit).map(|b| b.0).max().unwrap_or(0)
+    }
 }
 
 impl Supply {
+    /// What the part on device `d` asks for as a module, if it is one and a build holds `units` units.
+    pub fn module(&self, d: usize, units: u64) -> Option<(u64, u64, u64)> {
+        self.modules.get(d)?.as_ref()?.of(units)
+    }
+
+
     /// The device map `--nodes N` stands for: `n` identical devices on one wired network.
     pub fn uniform(n: usize, flops: u64, memory_bytes: u64, capacity_bps: u64, latency_ns: u64) -> Supply {
         let devices = (0..n)
@@ -410,7 +438,7 @@ impl Supply {
         let paths = (0..n)
             .map(|a| (0..n).map(|b| (a != b).then(|| SupplyPath { devices: vec![a, b], networks: vec![0] })).collect())
             .collect();
-        Supply { devices, networks, paths }
+        Supply { devices, networks, paths, modules: Vec::new() }
     }
 
     /// Paths over the fewest-time route for one byte, from which devices belong to which network
@@ -469,7 +497,7 @@ impl Supply {
                 row[to] = Some(SupplyPath { devices: ds, networks: ns });
             }
         }
-        Supply { devices, networks, paths }
+        Supply { devices, networks, paths, modules: Vec::new() }
     }
 }
 
@@ -1277,10 +1305,18 @@ impl<'a> Ctx<'a> {
 
     /// Device `d` needs room for `bytes` that unit `src` sends it.
     fn receive(&self, mem: &mut memory::Memory, src: usize, d: usize, bytes: u64) {
+        if self.is_module(d) {
+            return; // it arrives in the module's own message area
+        }
         match self.held_span.get(src) {
             Some(Some(span)) => mem.hold(d, bytes, *span),
             _ => mem.keep(d, bytes),
         }
+    }
+
+    /// Whether the part on device `d` is a module, whose memory is limited by its number of units alone.
+    fn is_module(&self, d: usize) -> bool {
+        self.supply.modules.get(d).is_some_and(Option::is_some)
     }
 
     /// Unit `u`'s rows in `Demand::held`.
@@ -2561,10 +2597,20 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     }
     drop(parent);
     let blocks = Lists::of_pairs(nb, || (0..n).map(|u| (block_of[u], u)));
+    // a module's memory does not grow with its units, but it holds only so many of them: the matcher counts units'
+    // memory, so there the limit is that of the most units (all alike in a problem that has modules)
+    let unit_memory = demand.units.iter().map(|u| u.memory).max().unwrap_or(0);
     let mem_limit: Vec<u64> = supply
         .devices
         .iter()
-        .map(|d| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64)
+        .enumerate()
+        .map(|(d, dev)| {
+            let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+            match supply.modules.get(d) {
+                Some(Some(m)) => m.room(limit).saturating_mul(unit_memory),
+                _ => limit,
+            }
+        })
         .collect();
     let mut block_compute = vec![0u128; nb];
     let mut block_memory = vec![0u64; nb];
@@ -4448,6 +4494,13 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             base_range: x.base,
         });
     }
+    // a part that is a module takes what the module asks for: the units' values and what arrives are inside it
+    for p in parts.iter_mut() {
+        let units = p.units.iter().map(|&(a, b)| (b - a + 1) as u64).sum();
+        if let Some((_, linear, code)) = supply.module(p.device, units) {
+            p.memory_bytes = linear + code;
+        }
+    }
     let mut networks: Vec<NetworkLoad> = Vec::new();
     for (nw, net) in supply.networks.iter().enumerate() {
         let load = net_bits[nw];
@@ -4650,7 +4703,7 @@ impl Supply {
                     .collect()
             })
             .collect();
-        Supply { devices, networks, paths }
+        Supply { devices, networks, paths, modules: Vec::new() }
     }
 }
 

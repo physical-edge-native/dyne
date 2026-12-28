@@ -346,10 +346,13 @@ fn the_three_levels_are_the_same_command_with_another_device_map() {
             assert_eq!(device.class.name(), class);
             assert!(part.memory_bytes * 10 <= device.memory_bytes * 9, "{map}: part {} needs {} of {}", part.id, part.memory_bytes, device.memory_bytes);
         }
+        assert_eq!(plan.parts.iter().filter(|p| p.module.is_some()).count(), if class == "mcu" { parts } else { 0 }, "{map}");
         // except on the one large device, no device could hold the model alone
         if parts > 1 {
             let whole: u64 = plan.parts.iter().map(|p| p.units.iter().map(|(a, b)| b - a + 1).sum::<u64>()).sum::<u64>() * 8;
-            assert!(resource.devices.iter().all(|d| whole * 10 > d.memory_bytes * 9), "{map}");
+            // (a microcontroller's part is a module, which holds at most 2048 units)
+            let most = |d: &dyne_split::resource::ResourceDevice| if class == "mcu" { 2048 * 8 } else { d.memory_bytes * 9 / 10 };
+            assert!(resource.devices.iter().all(|d| whole > most(d)), "{map}");
         }
         let report = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
         assert_eq!(report.equal_to_single, Some(true), "{map}");
@@ -477,7 +480,8 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
         assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
     }
     assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
-    assert!(plan.contains("\"magnitude\":\"1/1\"}"), "{plan}");
+    // with the short form, the bound worked out for the run's arithmetic, which holds
+    assert!(plan.contains("\"magnitude\":\"1/1\",\"bound_worked_out\":\""), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
