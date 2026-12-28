@@ -290,6 +290,7 @@ fn realtime_started(
     steps: u64,
     options: &RealtimeOptions<'_>,
 ) -> Result<(RealtimeRun, Vec<Channel>), SplitError> {
+    crate::template::check_stability_of_whole_steps(&crate::entries::builtin_template(kind).expect("checked by the reference run"), instance)?;
     let first = state.step;
     let initial: &[f64] = &state.values;
     let made = crate::entries::builtin(kind, instance)?;

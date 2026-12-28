@@ -86,6 +86,10 @@ impl MixedDiffusion {
             return Err(no(&format!("only the explicit heat step is converted to fixed point, with a bound of the error; \"{}\" has no such bound", file.kind)));
         }
         let inst = &file.instance;
+        if inst.local_time_steps {
+            // (an unstable problem without them is caught before the split; this model then stops at its format's edge)
+            crate::template::check_stability_of_whole_steps(&file.template(), inst)?;
+        }
         if inst.solid.is_some() {
             return Err(no("solid cells"));
         }

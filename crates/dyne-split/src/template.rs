@@ -1264,6 +1264,26 @@ pub struct StabilityCheck {
     pub max_substeps: u32,
 }
 
+/// [`check_stability`] for a run that takes one step of `dt` everywhere: a problem that is stable only with small
+/// steps of its own at some places ([`substeps`]) is `E_MODE_UNSUPPORTED` here, because this run would compute it
+/// with the whole step and blow up. [`crate::multirate_run`] takes the small steps (heat).
+pub fn check_stability_of_whole_steps(template: &Template, instance: &ProblemInstance) -> Result<StabilityCheck, crate::error::SplitError> {
+    let check = check_stability(template, instance, false)?;
+    refuse_small_steps(&check)?;
+    Ok(check)
+}
+
+/// `E_MODE_UNSUPPORTED` when `check` holds only with small steps at some places.
+pub(crate) fn refuse_small_steps(check: &StabilityCheck) -> Result<(), crate::error::SplitError> {
+    if check.max_substeps > 1 {
+        return Err(crate::error::SplitError::mode_unsupported(
+            "exact",
+            format!("some places need {} small steps within one step (local_time_steps), and this run takes whole steps only", check.max_substeps),
+        ));
+    }
+    Ok(())
+}
+
 /// How many small steps each grid point of each field takes within one step when the instance allows local time
 /// steps: `substeps[field][grid point]`. A place where a stability condition `value <= limit` does not hold with
 /// the whole time step is a fast place; every fast place of a field takes the same number `m` of steps of
