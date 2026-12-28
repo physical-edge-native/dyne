@@ -352,7 +352,9 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
             differs("REQ-MAP-6", at("power_w"), &i.power_w, &e.power_w)?;
         }
     }
-    differs("REQ-SN-1", "structure_native".to_string(), &plan.structure_native, &expected.structure_native)?;
+    // (whether there is a global component is checked with the component itself)
+    let of_parts = |s: &crate::plan::StructureNative| (s.device_mapping, s.matching, s.neighbor_only);
+    differs("REQ-SN-1", "structure_native (device_mapping, matching, neighbor_only)".to_string(), &of_parts(&plan.structure_native), &of_parts(&expected.structure_native))?;
     let (g, mut want) = (&plan.guarantees, expected.guarantees.clone());
     // parts another runtime runs: the graph's units say so, and then no bit is promised
     let handed_over = given.graph.is_some_and(|graph| graph.units().iter().any(|u| u.requires.is_some()));
