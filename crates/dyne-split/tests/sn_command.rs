@@ -54,6 +54,15 @@ fn a_heat_problem_is_converted_by_the_command_and_its_output_is_complete() {
     for file in ["parts/part-0000.json", "parts/part-0000.weights.json", "parts/part-0001.json", "global.json", "neighbors.json", "resource.yaml", "device.yaml", "graph.dcg", "problem.toml"] {
         assert!(out.join(file).is_file(), "{file}");
     }
+    // a step of the model is a step of the problem, and the traffic per second is for that rate, as the exact split's
+    let plan_of = |d: &Path| dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
+    let exact = dir.join("exact");
+    main(&["partition", s(&heat), "--devices", "2", "-o", s(&exact)].map(str::to_string)).unwrap();
+    assert_eq!(plan_of(&out).interfaces[0].rate_hz, plan_of(&exact).interfaces[0].rate_hz);
+    assert_ne!(plan_of(&out).interfaces[0].rate_hz, dyne_split::rational::Rational::ONE);
+    let slow = dir.join("slow");
+    main(&with(&["--rate-hz", "3"], &slow)).unwrap();
+    assert_eq!(plan_of(&slow).interfaces[0].rate_hz, dyne_split::rational::Rational::from_int(3));
     // the same command again gives the same bytes
     let again = dir.join("again");
     main(&with(&[], &again)).unwrap();
@@ -76,6 +85,9 @@ fn a_heat_problem_is_converted_by_the_command_and_its_output_is_complete() {
     let text = main(&with(&["--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"], &free)).unwrap();
     assert!(text.contains("(threshold none), 2 training steps"), "{text}");
     assert!(std::fs::read_to_string(free.join("plan.json")).unwrap().contains("\"threshold\":null"));
+    // small models trained on data are networks
+    assert!(plan_of(&free).parts.iter().all(|p| p.solver == "neural"));
+    run(&["verify", s(&free)]).unwrap();
     // a threshold out of reach of one training step
     let e = main(&with(&["--direct-conversion", "forbid", "--max-steps", "1", "--metric-threshold", "0.999999999"], &dir.join("no"))).unwrap_err();
     assert_eq!(e.code.as_str(), "E_TASK_METRIC");

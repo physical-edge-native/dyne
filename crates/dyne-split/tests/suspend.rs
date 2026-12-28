@@ -209,6 +209,42 @@ fn with_a_global_unit() -> CouplingGraph {
     CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap()
 }
 
+/// With a copy on a second device, the global unit goes on in every step when the component's device is lost, and so
+/// does everything that reads it; the next plan has the component on the copy's device.
+#[test]
+fn a_copy_of_the_global_component_goes_on_with_its_units() {
+    let graph = with_a_global_unit();
+    let input = Input::Graph { graph: graph.clone() };
+    let yaml = "networks:\n  - {id: cable, kind: wired, devices: [a, b, big, spare]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 1000000}\n  - {id: b, class: cpu, memory_bytes: 1000000}\n  - {id: big, class: gpu}\n  - {id: spare, class: gpu}\n";
+    let devices = DeviceMapInput::from_yaml(yaml).unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    let heal = HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, global_replica: true, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let plan = prepared.partitioned.plan.clone();
+    let global = plan.global.clone().expect("a global component");
+    let copy = global.replica.clone().expect("a copy").device;
+    assert!([global.device.as_str(), copy.as_str()].iter().all(|d| ["big", "spare"].contains(d)) && global.device != copy);
+    assert!(plan.parts.iter().all(|p| p.device != global.device));
+    let clock = MockClock::new();
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+    let (mut rounds, mut computed) = (0, 0);
+    while run.next_step() < 100 {
+        if run.next_step() == 20 {
+            run.lose(&global.device);
+        }
+        computed += u32::from(matches!(run.step().unwrap(), dyne_split::heal_run::Progress::Computed(_)));
+        clock.advance_ms(10);
+        rounds += 1;
+    }
+    // one round is the switch; no round waits, and every unit took part in every step
+    assert_eq!((rounds, computed), (101, 100));
+    assert!(run.state().iter().all(|&x| x == 100.0), "{:?}", run.state());
+    assert_eq!(run.plan().global.as_ref().map(|g| g.device.as_str()), Some(copy.as_str()));
+    assert!(run.stats().degraded.is_empty(), "{:?}", run.stats().degraded);
+}
+
 /// Losing the device of the global component is degraded operation, not a stop: the parts go on without it, and
 /// it is taken up again when the device is back.
 #[test]

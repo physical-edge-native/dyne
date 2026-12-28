@@ -76,6 +76,9 @@ pub struct Loaded {
     pub global: Option<GlobalModel>,
     /// Whether the global model reaches the part.
     pub reached: Vec<bool>,
+    /// The parts without a device at present ([`crate::sn::live`]): they compute nothing, and the outputs of their
+    /// places are not-a-number. None in a directory just read.
+    pub stopped: Vec<bool>,
 }
 
 /// What a split run gives.
@@ -359,7 +362,8 @@ impl Loaded {
         if parts.is_empty() || (global.is_none() && (free_in > 0 || free_out > 0)) || (rounds > 1 && ci != co) {
             return Err(SplitError::bad_input(LAYOUT, "the layout does not fit the plan"));
         }
-        Ok(Loaded { plan, arrangement, parts, global, reached })
+        let stopped = vec![false; parts.len()];
+        Ok(Loaded { plan, arrangement, parts, global, reached, stopped })
     }
 
     fn format(&self) -> Format {
@@ -390,7 +394,12 @@ impl Loaded {
             free_outputs = g.free_outputs(first.format, &summaries, free);
         }
         for _ in 0..first.rounds {
-            u = (0..first.len()).flat_map(|i| self.parts[first.part_of_place[i]].place_output(i, &u, corrections[first.part_of_place[i]])).collect();
+            u = (0..first.len())
+                .flat_map(|i| match first.part_of_place[i] {
+                    p if self.stopped[p] => vec![f64::NAN; first.values_out],
+                    p => self.parts[p].place_output(i, &u, corrections[p]),
+                })
+                .collect();
         }
         u.extend(free_outputs);
         Ok(self.arrangement.output_back(&u))
@@ -444,7 +453,7 @@ impl Loaded {
         let gone = || SplitError::plan_invalid("REQ-EXC-2", "interfaces", "a part stopped before the run ended");
         let format = first.format;
         type PartResult = SplitResult<(Vec<(usize, Vec<f64>)>, Vec<(usize, u64)>)>;
-        let (results, global): (Vec<PartResult>, SplitResult<(Vec<f64>, Vec<(usize, u64, u64)>)>) = std::thread::scope(|scope| {
+        let (results, global): (Vec<(usize, PartResult)>, SplitResult<(Vec<f64>, Vec<(usize, u64, u64)>)>) = std::thread::scope(|scope| {
             let global = scope.spawn(move || {
                 let Some(g) = &self.global else { return Ok((Vec::new(), Vec::new())) };
                 let mut summaries = Vec::with_capacity(up.len());
@@ -460,7 +469,10 @@ impl Loaded {
             let mut handles = Vec::new();
             for (p, ((out, inc), link)) in outgoing.into_iter().zip(incoming).zip(down).enumerate() {
                 let model = &self.parts[p];
-                handles.push(scope.spawn(move || -> PartResult {
+                if self.stopped[p] {
+                    continue;
+                }
+                handles.push((p, scope.spawn(move || -> PartResult {
                     let own = model.places_of(p);
                     let mut u = vec![f64::NAN; n * ci];
                     for &i in &own {
@@ -497,14 +509,15 @@ impl Loaded {
                         }
                     }
                     Ok((y, received))
-                }));
+                })));
             }
             let join = |r: std::thread::Result<PartResult>| r.unwrap_or_else(|_| Err(gone()));
-            (handles.into_iter().map(|h| join(h.join())).collect(), global.join().unwrap_or_else(|_| Err(gone())))
+            (handles.into_iter().map(|(p, h)| (p, join(h.join()))).collect(), global.join().unwrap_or_else(|_| Err(gone())))
         });
-        let mut u = vec![0.0; n * co];
+        // (what no part computes stays not-a-number)
+        let mut u = vec![f64::NAN; n * co];
         let mut exchanged = Vec::new();
-        for (p, r) in results.into_iter().enumerate() {
+        for (p, r) in results {
             let (y, received) = r?;
             for (i, v) in y {
                 u[i * co..(i + 1) * co].copy_from_slice(&v);
@@ -559,6 +572,7 @@ pub(crate) fn counted_traffic(dir: &Path, plan: &PartitionPlan, measured: &[(usi
     let supply = crate::matching::Supply::from_device_graph(&resource.graph());
     let measured: Vec<crate::exec::Measured> = measured
         .iter()
+        .filter(|m| plan.interfaces.get(m.0).is_none_or(|i| !i.networks.is_empty()))
         .map(|&(interface, from, to, bytes, n)| crate::exec::Measured { interface, from, to, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: n, period_steps: 1, bytes: bytes * n })
         .collect();
     let counts = crate::traffic::RunCounts { steps, measured: &measured, summaries: 0, corrections: 0 };

@@ -2,7 +2,8 @@
 //! issue #561, REQ-ST-5).
 //!
 //! Where the heat coefficient is so large that the whole time step `dt` breaks the stability condition, the
-//! places concerned (the fast places, [`crate::template::substeps`]) take `m` steps of `dt / m`; every other place
+//! places concerned (the fast places, [`crate::template::substeps`]) take `m` steps of `dt / m`, each region of
+//! touching fast places with a number `m` of its own; every other place
 //! (the slow places) takes one step of `dt`. Written by an AI assistant from the rules below.
 //!
 //! One step:
@@ -150,7 +151,7 @@ pub fn run_heat_multirate_single(instance: &ProblemInstance, initial: &[f64], st
         let mut sub = cur.clone();
         for j in 0..m {
             let mut next = sub.clone();
-            for v in (0..n).filter(|&v| fast(v)) {
+            for v in (0..n).filter(|&v| fast(v) && s.sub[v] > j) {
                 let u = sub[v];
                 let mut acc = 0.0f64;
                 for a in 0..ndim {
@@ -172,7 +173,7 @@ pub fn run_heat_multirate_single(instance: &ProblemInstance, initial: &[f64], st
             for lo in 0..n {
                 for a in 0..ndim {
                     let Some(hi) = nb(lo, a, true) else { continue };
-                    if fast(lo) != fast(hi) {
+                    if fast(lo) != fast(hi) && s.sub[lo].max(s.sub[hi]) > j {
                         let (ulo, uhi) = if fast(lo) { (sub[lo], cur[hi]) } else { (cur[lo], sub[hi]) };
                         let f = k_up[lo][a] * (uhi - ulo);
                         sum[lo][a] = if j == 0 { f } else { sum[lo][a] + f };
@@ -320,7 +321,7 @@ pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Op
         let mut sub = cur.clone();
         for j in 0..m {
             let mut next = sub.clone();
-            for v in (0..n).filter(|&v| fast(v)) {
+            for v in (0..n).filter(|&v| fast(v) && s.sub[v] > j) {
                 let u = sub[v];
                 let other = |w: usize| if fast(w) { sub[w] } else { slow(w, part[v], &halo) };
                 let mut acc = 0.0f64;
@@ -342,7 +343,7 @@ pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Op
             for lo in 0..n {
                 for a in 0..ndim {
                     let Some(hi) = upper[lo][a] else { continue };
-                    if fast(lo) != fast(hi) {
+                    if fast(lo) != fast(hi) && s.sub[lo].max(s.sub[hi]) > j {
                         // the fast unit's part adds up
                         let (ulo, uhi) = if fast(lo) { (sub[lo], slow(hi, part[lo], &halo)) } else { (slow(lo, part[hi], &halo), sub[hi]) };
                         let f = k_up[lo][a] * (uhi - ulo);
