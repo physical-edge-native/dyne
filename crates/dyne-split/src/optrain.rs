@@ -16,7 +16,7 @@
 //! - for every stored number in its memory that the step updates: its gradient, and the optimizer's state (none
 //!   for stochastic gradient descent, one value for momentum, two for Adam).
 //!
-//! The values and the error terms are the graph's [`CouplingGraph::held`], over the positions of a training step
+//! The values and the error terms are the graph's [`CouplingGraph::held`](crate::coupling::CouplingGraph::held), over the positions of a training step
 //! ([`schedule`]); the weights, their gradients and the optimizer's state are in the units' `memory`. A run of the
 //! step ([`crate::oprun::sgd_step_split`]) drops the error terms at the same places.
 //!
