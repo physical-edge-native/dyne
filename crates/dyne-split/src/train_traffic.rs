@@ -11,6 +11,14 @@
 //! - **after the update**: a stored number that several units read is sent from its home to the others, once to
 //!   each part.
 //!
+//! Under [`crate::train::TrainGuarantee::Deterministic`] a part sends one sum of terms for every element, whichever of its
+//! units give the terms ([`crate::opcoupling::Sums`]). The graph lists such a sum at the unit it is **for**, with the units
+//! that give the terms as readers: a coupling's bytes are then those of both directions, which is what a split is
+//! evaluated with (a link carries what its two devices exchange), and the room for the sums is counted where they are
+//! added up. The coupling back has no bytes of its own; it says that the two units wait for each other.
+//! In a plan the bytes from one part to the other (`bytes_a_to_b`, `bytes_b_to_a`) are listed the same way; their sum, and
+//! `training`, are what the step exchanges.
+//!
 //! Both are counted while the graph is built ([`crate::opcoupling`]), by whole rows where units hold rows, so that a model
 //! need not be walked product by product. [`with_training_traffic`] adds them to the graph: couplings from the reader back to the unit that computed the
 //! value, and between a stored number's home and its other readers. A unit then sends different things to
@@ -33,13 +41,12 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::format;
 use std::vec;
 use std::vec::Vec;
 
 use crate::coupling::{Coupling, CouplingGraph, Kind as CouplingKind, Sends, Timescale, UnitId};
 use crate::error::{SplitError, SplitResult};
-use crate::opcoupling::OpCoupling;
+use crate::opcoupling::{OpCoupling, UnitSends};
 use crate::rational::Rational;
 
 /// What unit `src` sends in the forward pass, from the couplings and the entries of a graph without blocks: bytes by the
@@ -74,21 +81,35 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     let before = c.graph.couplings();
     let mut couplings = crate::pair_list::Collector::after(crate::pair_list::PairList::default(), before.len());
     let mut sends: Vec<Sends> = Vec::new();
-    let mut training = c.training.iter().peekable();
+    // what a unit sends besides, with whether it only passes through the receiver, by the sending unit. A gradient term is
+    // added to its sum on arrival, an updated number takes the place of the old one; the forward values are kept for the
+    // backward pass. A sum is listed the other way round, at the unit it is for: what two parts exchange counts both ways
+    // together. Room for it is needed where it is added up, with the reader, so there it does not only pass through
+    let mut more: Vec<(&UnitSends, bool)> = c.training.iter().map(|s| (s, true)).collect();
+    more.extend(c.sums.values.iter().map(|s| (s, false)));
+    more.extend(c.sums.parameters.iter().map(|s| (s, true)));
+    more.sort_by_key(|s| s.0.src);
+    let mut more = more.into_iter().peekable();
+    // the sums still go back: the two units wait for each other in a step
+    let mut back: Vec<(UnitId, UnitId)> = c.sums.values.iter().flat_map(|s| s.readers.iter().map(|&r| (r, s.src))).collect();
+    back.sort_unstable();
+    back.dedup();
+    let mut back = back.into_iter().peekable();
     for src in 0..c.graph.len() as UnitId {
-        // bytes, and how many of them only pass through the receiver: a gradient term is added to its sum on arrival, an
-        // updated number takes the place of the old one; the forward values are kept for the backward pass
+        // bytes, and how many of them only pass through the receiver
         let mut sent: BTreeMap<Vec<UnitId>, (u64, u64)> = forward(&c.graph, src).into_iter().map(|(k, b)| (k, (b, 0))).collect();
-        // (sorted by the sending unit)
-        while let Some(s) = training.next_if(|s| s.src == src) {
+        while let Some((s, passes)) = more.next_if(|s| s.0.src == src) {
             let e = sent.entry(s.readers.clone()).or_insert((0, 0));
-            *e = (e.0 + s.bytes, e.1 + s.bytes);
+            *e = (e.0 + s.bytes, e.1 + if passes { s.bytes } else { 0 });
         }
         let mut bytes: BTreeMap<UnitId, u64> = BTreeMap::new();
         for (readers, (b, _)) in &sent {
             for &r in readers {
                 *bytes.entry(r).or_insert(0) += b;
             }
+        }
+        while let Some((_, dst)) = back.next_if(|x| x.0 == src) {
+            bytes.entry(dst).or_insert(0);
         }
         // a forward coupling that a run would not send anything for (it cannot be missing) must stay in the graph
         let mut to: BTreeMap<UnitId, Coupling> = c.graph.out_edges(src).map(|x| (x.dst, x)).collect();
@@ -103,9 +124,6 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
         // a unit that sends one thing only needs no entry: its couplings say it all, unless some of it passes through
         let several = sent.len() > 1;
         sends.extend(sent.into_iter().filter(|(_, (_, passing))| several || *passing > 0).map(|(readers, (b, passing))| Sends::of_units(src, b, readers).with_passing(passing)));
-    }
-    if let Some(s) = training.next() {
-        return Err(SplitError::bad_input("training", format!("the entries are not sorted by the sending unit, or unit {} does not exist", s.src)));
     }
     c.graph = c.graph.with_couplings(couplings.finish(), sends).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     Ok(c)
@@ -157,11 +175,13 @@ pub fn both_directions(c: &OpCoupling, part_of_unit: &[usize], parts: usize) -> 
         out
     };
     let (training, updates) = (between(&c.training), between(&c.updates));
+    let (to_values, to_parameters) = (between(&c.sums.values), between(&c.sums.parameters));
+    let sums = |k: usize| to_values[k] + to_parameters[k];
     let mut out = Vec::new();
     for a in 0..parts {
         for b in a + 1..parts {
             let (k, l) = (a * parts + b, b * parts + a);
-            let backward = training[k] + training[l] - updates[k] - updates[l];
+            let backward = training[k] + training[l] - updates[k] - updates[l] + sums(k) + sums(l);
             let total = all[k] + all[l];
             if total > 0 {
                 out.push((a, b, total - backward, backward));

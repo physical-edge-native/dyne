@@ -9,10 +9,10 @@ use common::*;
 use dyne_split::onnx_run::{Dtype, Tensor};
 use dyne_split::opcoupling::{coupling_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::sgd_step_split;
+use dyne_split::oprun::{sgd_step_split, sgd_step_split_in};
 use dyne_split::optrain::{training_coupling, training_coupling_with_blocks};
 use dyne_split::rational::Rational;
-use dyne_split::train::Optimizer;
+use dyne_split::train::{Optimizer, TrainGuarantee};
 use dyne_split::train_traffic::bytes_between;
 
 fn graph(bytes: Vec<u8>) -> OpGraph {
@@ -89,6 +89,23 @@ fn check(g: &OpGraph, grain: Grain, exact: bool) {
                 assert_eq!(forward, both(&step.forward_bytes, a, b) + both(&step.update_bytes, a, b), "{grain:?}, parts {a} and {b}");
                 let sent = both(&step.backward_bytes, a, b);
                 assert!(if exact { backward == sent } else { backward >= sent }, "{grain:?}, parts {a} and {b}: {backward}, {sent}");
+            }
+        }
+    }
+    // one sum per part and number instead of every term: what every two parts exchange
+    let c = training_coupling(g, &Options { guarantee: TrainGuarantee::Deterministic, ..options }, Optimizer::Sgd).unwrap();
+    for parts in [2, 3, 5] {
+        for part in assignments(c.graph.len(), parts) {
+            let run = |guarantee| sgd_step_split_in(g, &c.device_of_point(&part).unwrap(), &x, &t, 0.01, 0, guarantee).unwrap();
+            let (step, terms) = (run(TrainGuarantee::Deterministic), run(TrainGuarantee::BitExact));
+            assert!(step.backward_bytes.iter().sum::<u64>() <= terms.backward_bytes.iter().sum());
+            let counted = bytes_between(&c.graph, &part, parts);
+            let both = |m: &[u64], a: usize, b: usize, n: usize| if b < n { m[a * n + b] + m[b * n + a] } else { 0 };
+            for (a, b, forward, backward) in dyne_split::train_traffic::both_directions(&c, &part, parts) {
+                assert_eq!(forward + backward, both(&counted, a, b, parts), "{grain:?}, parts {a} and {b}, sums");
+                assert_eq!(forward, both(&step.forward_bytes, a, b, step.devices) + both(&step.update_bytes, a, b, step.devices), "{grain:?}, parts {a} and {b}, sums");
+                let sent = both(&step.backward_bytes, a, b, step.devices);
+                assert!(if exact { backward == sent } else { backward >= sent }, "{grain:?}, parts {a} and {b}, sums: {backward}, {sent}");
             }
         }
     }

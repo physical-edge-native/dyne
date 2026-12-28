@@ -156,7 +156,9 @@ fn resized_images() {
 /// the memory of the computation of one element after another.
 #[test]
 fn products_convolutions_and_softmax_by_blocks_are_those_by_elements() {
-    use dyne_split::oprun::{sgd_advance, sgd_advance_split, sgd_step, sgd_step_split, sgd_step_split_by_element};
+    use dyne_split::oprun::{sgd_advance, sgd_advance_split, sgd_step, sgd_step_split, sgd_step_split_by_element, sgd_step_split_in};
+    use dyne_split::train::TrainGuarantee::{BitExact, Deterministic};
+    let mut other_bits = 0;
     let w = |name: &str, dims: &[usize], seed: u64, wide: bool| tensor(name, dims, &numbers(seed, dims.iter().product()), wide);
     for wide in [true, false] {
         let one = |nodes: &[Vec<u8>], constants: &[Vec<u8>], dims: &[usize]| model(nodes, constants, dims, wide);
@@ -182,7 +184,7 @@ fn products_convolutions_and_softmax_by_blocks_are_those_by_elements() {
             let of = |v: usize, seed: u64| Tensor::new(dtype, g.values[v].dims.clone(), narrow(numbers(seed, g.values[v].len()))).unwrap();
             let inputs: Vec<Tensor> = g.inputs.iter().map(|&v| of(v, 31)).collect();
             let targets: Vec<Tensor> = g.outputs.iter().map(|&v| of(v, 41)).collect();
-            let slow = sgd_step_split_by_element(&g, &vec![0; g.points()], &inputs, &targets, 0.05).unwrap().step;
+            let slow = sgd_step_split_by_element(&g, &vec![0; g.points()], &inputs, &targets, 0.05, BitExact).unwrap().step;
             assert!(slow.gradients.iter().any(|t| t.data.iter().any(|&x| x != 0.0)), "{name}");
             assert!(sgd_step(&g, &inputs, &targets, 0.05).unwrap().same_bits(&slow), "{name}, one device");
             let kept = sgd_advance(&g, &inputs, &targets, 0.05).unwrap();
@@ -190,11 +192,26 @@ fn products_convolutions_and_softmax_by_blocks_are_those_by_elements() {
                 assert!(a.to_vec().unwrap().iter().zip(&b.data).all(|(x, y)| x.to_bits() == y.to_bits()), "{name}, without the gradients");
             }
             for (k, devices) in assignments(g.points()).iter().enumerate() {
-                let (a, b) = (sgd_step_split(&g, devices, &inputs, &targets, 0.05).unwrap(), sgd_step_split_by_element(&g, devices, &inputs, &targets, 0.05).unwrap());
+                let (a, b) = (sgd_step_split(&g, devices, &inputs, &targets, 0.05).unwrap(), sgd_step_split_by_element(&g, devices, &inputs, &targets, 0.05, BitExact).unwrap());
                 assert_eq!(a, b, "{name}, assignment {k}");
                 let (c, sent) = sgd_advance_split(&g, devices, &inputs, &targets, 0.05).unwrap();
                 assert!(c.same_bits(&kept) && (&sent.backward_bytes, &sent.update_bytes) == (&b.backward_bytes, &b.update_bytes), "{name}, assignment {k}");
+                // every device sends one sum per element: by blocks the bits and the messages of the elements one by one, the
+                // same every time and with values computed again; close to one device, and never more bytes
+                let sums = |segments| sgd_step_split_in(&g, devices, &inputs, &targets, 0.05, segments, Deterministic).unwrap();
+                let of_elements = sgd_step_split_by_element(&g, devices, &inputs, &targets, 0.05, Deterministic).unwrap();
+                let (first, again) = (sums(0), sums(3));
+                assert_eq!(first, of_elements, "{name}, assignment {k}");
+                assert!(again.step.same_bits(&first.step) && again.backward_bytes == first.backward_bytes, "{name}, assignment {k}");
+                assert_eq!((&first.forward_bytes, &first.update_bytes, first.step.loss.to_bits()), (&b.forward_bytes, &b.update_bytes, slow.loss.to_bits()), "{name}, assignment {k}");
+                assert!(first.backward_bytes.iter().zip(&b.backward_bytes).all(|(s, t)| s <= t && (*s > 0) == (*t > 0)), "{name}, assignment {k}");
+                let largest = slow.gradients.iter().flat_map(|t| &t.data).fold(0.0f64, |m, x| m.max(x.abs()));
+                for (x, y) in first.step.gradients.iter().zip(&slow.gradients).flat_map(|(x, y)| x.data.iter().zip(&y.data)) {
+                    assert!((x - y).abs() <= largest * if wide { 1e-13 } else { 1e-5 }, "{name}, assignment {k}: {x} and {y}");
+                }
+                other_bits += u32::from(!first.step.same_bits(&slow));
             }
         }
     }
+    assert!(other_bits > 0, "sums of sums round differently somewhere");
 }

@@ -12,9 +12,9 @@ use common::*;
 use dyne_split::coupling::Rational;
 use dyne_split::opcoupling::{coupling_graph, coupling_graph_with_blocks, Grain, OpCoupling, Options, UnitSends};
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::{infer_split, sgd_step_split};
+use dyne_split::oprun::{infer_split, sgd_step_split, sgd_step_split_in};
 use dyne_split::optrain::training_coupling;
-use dyne_split::train::Optimizer;
+use dyne_split::train::{Optimizer, TrainGuarantee};
 use std::collections::BTreeMap;
 
 /// The bytes between devices for an assignment of units, counted from the graph: a listed unit by its entries,
@@ -207,7 +207,21 @@ fn a_training_graph_states_the_bytes_of_the_step() {
         &[w("p", &[4, 3], 1), w("s", &[1], 2), w("w", &[3, 3], 3)],
         &[2, 4, 3],
     );
-    let models = [("convolutions", convolutions), ("tied weights", tied), ("encoder", encoder(4, false, true)), ("encoder, 64-bit", encoder(3, true, false)), ("graph network", graph_network(false))];
+    // a value that a comparison reads too, which gives it no terms
+    let compared = of(
+        &[
+            node("MatMul", &["x", "w"], "h", &[]),
+            node("MatMul", &["x", "v"], "k", &[]),
+            node("Greater", &["h", "k"], "c", &[]),
+            node("Cast", &["c"], "f", &[int_attr("to", 1)]),
+            node("Mul", &["f", "h"], "m", &[]),
+            node("MatMul", &["k", "w"], "n", &[]),
+            node("Add", &["m", "n"], "y", &[]),
+        ],
+        &[w("w", &[3, 3], 1), w("v", &[3, 3], 2)],
+        &[2, 4, 3],
+    );
+    let models = [("comparison", compared), ("convolutions", convolutions), ("tied weights", tied), ("encoder", encoder(4, false, true)), ("encoder, 64-bit", encoder(3, true, false)), ("graph network", graph_network(false))];
     for (name, bytes) in &models {
         let g = OpGraph::from_onnx(bytes, &[]).unwrap();
         let wide = g.format.bytes() == 8;
@@ -226,6 +240,28 @@ fn a_training_graph_states_the_bytes_of_the_step() {
                         }
                     }
                     assert_eq!(count_graph(&c.graph, &of_unit, devices), sent, "{name}, {grain:?}: {devices} devices, assignment {k}");
+                }
+            }
+            // sums of terms instead of terms: what every two devices exchange, forward and back
+            let c = training_coupling(&g, &Options { guarantee: TrainGuarantee::Deterministic, ..options(grain) }, Optimizer::Sgd).unwrap();
+            for devices in [2usize, 3, 5] {
+                for (k, of_unit) in assignments(c.graph.len(), devices).into_iter().enumerate() {
+                    let step = sgd_step_split_in(&g, &c.device_of_point(&of_unit).unwrap(), &inputs, &targets, 0.1, 0, TrainGuarantee::Deterministic).unwrap();
+                    let both = |bytes: &[u64], a: usize, b: usize| if b < step.devices { bytes[a * step.devices + b] + bytes[b * step.devices + a] } else { 0 };
+                    let mut sent = Vec::new();
+                    for a in 0..devices {
+                        for b in a + 1..devices {
+                            let (forward, back) = (both(&step.forward_bytes, a, b) + both(&step.update_bytes, a, b), both(&step.backward_bytes, a, b));
+                            if forward + back > 0 {
+                                sent.push((a, b, forward, back));
+                            }
+                        }
+                    }
+                    assert_eq!(dyne_split::train_traffic::both_directions(&c, &of_unit, devices), sent, "{name}, {grain:?}: {devices} devices, assignment {k}, sums");
+                    let of_graph = count_graph(&c.graph, &of_unit, devices);
+                    for &(a, b, forward, back) in &sent {
+                        assert_eq!(of_graph[a * devices + b] + of_graph[b * devices + a], forward + back, "{name}, {grain:?}: {devices} devices, assignment {k}, sums in the graph");
+                    }
                 }
             }
         }

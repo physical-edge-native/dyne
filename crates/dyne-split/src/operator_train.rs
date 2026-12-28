@@ -11,9 +11,8 @@
 //!
 //! **The two guarantees.** `bit_exact`: gradients, parameters and the optimizer's state have the bits of the step
 //! on one device. `deterministic` asks for less: the same plan and inputs give the same bits every time, and the
-//! difference from one device is measured. The operators have one form of the backward sums, the bit-exact one, and
-//! it is used for both; under `deterministic` the measured difference is therefore 0, and nothing is saved in
-//! bytes by asking for less. The report says so.
+//! difference from one device is measured. For that every part adds up its own gradient terms for a number that another
+//! part has and sends one sum instead of every term ([`crate::oprun::sgd_step_split_in`]).
 //!
 //! **What is sent.** The training graph the matcher splits holds everything a step sends
 //! ([`crate::train_traffic`]), so every two parts that exchange something have an interface. It carries
@@ -34,7 +33,7 @@ use crate::model_inputs::{drawn, drawn_inputs, float_of, given_batch};
 use crate::onnx_run::Tensor;
 use crate::opgraph::{Format, Kind, OpGraph, ValueId};
 use crate::numbers::Numbers;
-use crate::oprun::{advance, sgd_step, sgd_step_split, Advance, Kept, SplitStep, Step};
+use crate::oprun::{advance, sgd_step, sgd_step_split_in, Advance, Kept, SplitStep, Step};
 use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee};
 
 /// Tensors as the layers of a network, so that the optimizers are the ones of [`crate::train`], operation for
@@ -97,7 +96,9 @@ pub fn train_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64,
     Ok((step, next))
 }
 
-/// [`train_step`] with the points spread over devices (`device_of_point`): the same bits for every assignment.
+/// [`train_step`] with the points spread over devices (`device_of_point`) under `guarantee`: with
+/// [`TrainGuarantee::BitExact`] the same bits for every assignment.
+#[allow(clippy::too_many_arguments)]
 pub fn train_step_split<'a>(
     g: &OpGraph,
     device_of_point: impl Into<crate::oprun::Devices<'a>>,
@@ -106,8 +107,9 @@ pub fn train_step_split<'a>(
     rate: f64,
     hyper: &Hyper,
     state: &OptimizerState,
+    guarantee: TrainGuarantee,
 ) -> SplitResult<(SplitStep, OptimizerState)> {
-    let mut split = sgd_step_split(g, device_of_point, inputs, targets, rate)?;
+    let mut split = sgd_step_split_in(g, device_of_point, inputs, targets, rate, 0, guarantee)?;
     let next = with_optimizer(g, &mut split.step, rate, hyper, state)?;
     Ok((split, next))
 }
@@ -231,14 +233,14 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     for _ in 0..run.steps {
         // the state before the step is kept only if another run is to start from it
         let before = measured.then(|| state.clone());
-        let (step, sent) = advance(&model, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute)?;
+        let (step, sent) = advance(&model, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee)?;
         let next = &state;
         losses.push(step.loss);
         let not_finite = |ok: bool| if ok { None } else { Some(&f64::NAN) }.into_iter();
         finite.look(losses.len(), step.loss, not_finite(step.gradients_finite), not_finite(step.updated_finite));
         if let Some(before) = &before {
             let (m, mut single_next) = single_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next, settings.recompute)?;
+            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next, settings.recompute, guarantee)?;
             now = difference(&single, &step);
             worst = worst.or(&now);
             let equal = single.same_bits(&step) && single_next == *next;
@@ -252,7 +254,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (m, mut second_next) = again_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-                    let (second, _) = advance(m, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute)?;
+                    let (second, _) = advance(m, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute, guarantee)?;
                     let same = second.same_bits(&step) && second_next == *next;
                     again_run = match again_run.take() {
                         None if same => None,
@@ -291,7 +293,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         }
     }
     if guarantee == TrainGuarantee::Deterministic {
-        text += "the operators are trained with the bit-exact sums under this guarantee too: more than it asks for, at the same bytes\n";
+        text += "every part adds up its gradient terms for a number of another part and sends one sum\n";
     }
     let yes = |b: bool| if b { "yes" } else { "NO" };
     text += &finite.text();

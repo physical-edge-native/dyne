@@ -230,6 +230,8 @@ pub struct Training {
     pub optimizer: Optimizer,
     /// `--recompute`: in how many segments values are computed again ([`crate::optrain::schedule`]); 0 for none.
     pub recompute: usize,
+    /// `--train-guarantee`: whether single gradient terms are sent, or sums of them.
+    pub guarantee: crate::train::TrainGuarantee,
 }
 
 /// The coupling graphs already made of one model, by grain and by the training step (`None`: inference):
@@ -255,7 +257,7 @@ impl Made {
         if let Some((_, c)) = made.iter().find(|(o, _)| *o == (grain, training)) {
             return Ok(c.clone());
         }
-        let options = Options { grain, recompute: training.map_or(0, |t| t.recompute), ..Options::new(Rational::ONE) };
+        let options = Options { grain, recompute: training.map_or(0, |t| t.recompute), guarantee: training.map_or(crate::train::TrainGuarantee::BitExact, |t| t.guarantee), ..Options::new(Rational::ONE) };
         let c = Arc::new(match training {
             None => crate::opcoupling::coupling_graph(g, &options)?,
             Some(t) => crate::optrain::training_coupling(g, &options, t.optimizer)?,

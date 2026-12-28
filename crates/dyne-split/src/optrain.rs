@@ -107,6 +107,8 @@ pub struct Schedule {
     pub errors: Vec<Option<(u32, u32)>>,
     /// Per node: whether it is computed twice.
     pub again: Vec<bool>,
+    /// How many segments there are: the number asked for, or fewer.
+    pub segments: usize,
 }
 
 /// The [`Schedule`] of a training step of `g` in `segments` segments (0 and 1: nothing is computed twice). There may be
@@ -188,7 +190,7 @@ pub fn schedule(g: &OpGraph, segments: usize) -> Schedule {
             }
         }
     }
-    Schedule { tasks, values, errors, again }
+    Schedule { tasks, values, errors, again, segments: runs.len() }
 }
 
 /// Where the runs of nodes of [`schedule`] begin, and the number of nodes at the end: runs whose backward computations read
