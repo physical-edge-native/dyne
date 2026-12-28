@@ -2,7 +2,7 @@
 
     python -m dyne_export.graphcast --code graphcast-checkout --checkpoint params.npz --example example.nc \
         --stats stats-dir --out exported/graphcast [--opset 18] [--name "GraphCast small"]
-        [--revision TEXT] [--code-revision COMMIT]
+        [--revision TEXT] [--code-revision COMMIT] [--part all|processor] [--samples N] [--noise 0.1]
 
 Download yourself: the code (github.com/google-deepmind/graphcast; written with tag v0.1.1, the layout the
 checkpoint was published with) and, from the publisher's storage, the checkpoint (`params/GraphCast_small ...
@@ -22,6 +22,16 @@ edges are fixed at export and become constants; the mesh is also written as text
 positions on the unit sphere and the directed edges of the merged mesh). Outside the graph, to be done around it: packing the data into
 the feature tensor, the normalisation of inputs, undoing it and adding the predicted difference to the last
 state, and the loop over forecast steps (the repetition).
+
+`--part processor` exports the message passing on the mesh alone (`_run_mesh_gnn`):
+
+    mesh_nodes_in (mesh vertices, 1, latent values) -> mesh_nodes_out (mesh vertices, 1, latent values)
+
+Its input is what the encoder gives for the example. `--samples N` then also writes N pairs at its two ends,
+`sample_<k>_in.pb` and `sample_<k>_out.pb` (ONNX's serialised tensors), computed by JAX: pair 0 is the example
+itself, the others are the example's normalised features with seeded Gaussian noise of standard deviation
+`--noise` added before the encoder. They are made with the weights, so the weights' licence applies to them, and
+they are variations of ONE weather state, not a sample of the model's real inputs.
 
 Tool: `jax2onnx.to_onnx`. Written and run with Python 3.12, jax 0.12.1, dm-haiku 0.0.17, jax2onnx 0.23.0,
 xarray 2024.11.0, pandas 2.2.3 (newer xarray failed in the reference code's data helpers). The export needs
@@ -45,7 +55,7 @@ import os
 import shutil
 import sys
 
-from . import common
+from . import common, reference
 
 #: The element-wise operators that broadcast their inputs.
 BROADCASTING = {'Add', 'Sub', 'Mul', 'Div', 'Where', 'Greater', 'Less', 'Equal', 'Max', 'Min', 'Pow', 'And', 'Or'}
@@ -119,6 +129,10 @@ def main():
     p.add_argument('--stats', required=True, help='directory with mean_by_level.nc and stddev_by_level.nc')
     p.add_argument('--out', required=True)
     p.add_argument('--opset', type=int, default=18)
+    p.add_argument('--part', choices=('all', 'processor'), default='all', help='the whole step, or the message passing on the mesh alone')
+    p.add_argument('--samples', type=int, default=0, help="with --part processor: how many pairs at the processor's ends to write")
+    p.add_argument('--noise', type=float, default=0.1, help='with --samples: the noise on the normalised features')
+    p.add_argument('--seed', type=int, default=1)
     p.add_argument('--name', default='GraphCast')
     p.add_argument('--revision', default='not given', help="the checkpoint's identification, for the record")
     p.add_argument('--code-revision', default='not given', help="the code's commit, for the record")
@@ -158,20 +172,42 @@ def main():
         mesh_nodes = model._run_mesh_gnn(mesh_nodes)
         return model._run_mesh2grid_gnn(mesh_nodes, grid_nodes)
 
+    def built():
+        model = graphcast.GraphCast(model_config, task_config)
+        model._maybe_init(norm_inputs)
+        return model
+
     # step 1: the fixed input shape is the example's; step 2: one step, the loop over steps stays outside
     features = np.asarray(hk.without_apply_rng(hk.transform(features_fn)).apply({}), dtype=np.float32)
+    names = ('grid_node_features', 'grid_node_outputs')
     core = hk.without_apply_rng(hk.transform(core_fn))
+    if a.part == 'processor':
+        names = ('mesh_nodes_in', 'mesh_nodes_out')
+        encoder = hk.without_apply_rng(hk.transform(lambda x: built()._run_grid2mesh_gnn(x)[0]))
+        encode = jax.jit(lambda x: encoder.apply(params, x))
+        core = hk.without_apply_rng(hk.transform(lambda x: built()._run_mesh_gnn(x)))
+        grid_features = features
+        features = np.asarray(encode(grid_features), dtype=np.float32)
 
     def one_step(x):
         return core.apply(params, x)
 
-    expected = np.asarray(jax.jit(one_step)(features))
+    run = jax.jit(one_step)
+    expected = np.asarray(run(features))
+    os.makedirs(a.out, exist_ok=True)
+    if a.part == 'processor':
+        rng = np.random.default_rng(a.seed)
+        for k in range(a.samples):
+            noise = 0 if k == 0 else a.noise * rng.standard_normal(grid_features.shape)
+            x = np.asarray(encode((grid_features + noise).astype(np.float32)), dtype=np.float32)
+            reference.save_tensor(os.path.join(a.out, f'sample_{k}_in.pb'), x, names[0])
+            reference.save_tensor(os.path.join(a.out, f'sample_{k}_out.pb'), np.asarray(run(x)), names[1])
 
     raw_dir = os.path.join(a.out, 'raw_tmp')
     os.makedirs(raw_dir, exist_ok=True)
     raw_path = os.path.join(raw_dir, 'model.onnx')
     jax2onnx.to_onnx(one_step, [jax.ShapeDtypeStruct(features.shape, features.dtype)], model_name='graphcast', opset=a.opset,
-                     return_mode='file', output_path=raw_path, input_names=['grid_node_features'], output_names=['grid_node_outputs'])
+                     return_mode='file', output_path=raw_path, input_names=[names[0]], output_names=[names[1]])
     proto = onnx.load(raw_path, load_external_data=False)
     flat = not proto.functions and all(x.type not in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS) for n in proto.graph.node for x in n.attribute)
     if not flat:
@@ -187,9 +223,10 @@ def main():
     # step 4: the check against JAX and the record
     parameters = int(sum(v.size for m in params.values() for v in m.values()))
     record = common.check_and_record(
-        a.out, a.name, 'checkpoint and code as downloaded', f'checkpoint {a.revision}, code {a.code_revision}', [expected], {'grid_node_features': features},
+        a.out, a.name, 'checkpoint and code as downloaded', f'checkpoint {a.revision}, code {a.code_revision}', [expected], {names[0]: features},
         f'JAX {jax.__version__} in 32 bits',
         [f"jax2onnx {importlib.metadata.version('jax2onnx')}, jax {jax.__version__}, dm-haiku {hk.__version__}, opset {a.opset}",
+         f'part: {a.part}' + (f', {a.samples} sample pairs, noise {a.noise}, seed {a.seed}' if a.part == 'processor' else ''),
          f'{shrunk} constants reduced to the form that broadcasts', f'mesh_places.txt: {vertices} mesh vertices and {edges} directed mesh edges', f'{parameters} learned parameters',
          'the weights are for non-commercial use: this file is not to be passed on'])
     sys.exit(common.report(record))
