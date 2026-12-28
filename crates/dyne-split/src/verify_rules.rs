@@ -312,7 +312,8 @@ fn rebuilt_claims(plan: &PartitionPlan) -> Result<(), SplitError> {
     let g = &plan.guarantees;
     let kind = if g.conversion.is_some() { "tolerance" } else { "task_metric" };
     differs("REQ-SN-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &kind.to_string())?;
-    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &g.task_metric.is_some(), &g.conversion.is_none())
+    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &g.task_metric.is_some(), &g.conversion.is_none())?;
+    differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().map(|_| "f64"))
 }
 
 /// What `plan` says against `expected`, the plan its own inputs give. Left out: what a run or another command adds
@@ -371,8 +372,11 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
     if known {
         differs("REQ-EX-2", "guarantees.equivalence.tolerance".to_string(), &g.equivalence_tolerance, &want.equivalence_tolerance)?;
     }
-    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion), &(&None, &None))?;
+    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion, &g.sums), &(&None, &None, &None))?;
     differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation, &want.conservation)?;
+    if plan.mode == "realtime" && !plan.interfaces.is_empty() && g.stability.status == "verified" {
+        return Err(SplitError::plan_invalid("REQ-ST-1", "guarantees.stability", format!("a realtime split is not verified: {}", crate::plan::LATE_VALUES)));
+    }
     if !replaced {
         differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &want.stability)?;
     }

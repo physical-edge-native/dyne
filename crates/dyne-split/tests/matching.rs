@@ -913,3 +913,100 @@ fn bytes_that_pass_through_need_room_for_one_message() {
     d.sends.iter_mut().for_each(|x| x.passing = 0);
     assert_eq!(d.part_memory(&m.part, 2), [316, 48]);
 }
+
+/// Exact mode over devices of different number formats: the group with the shortest step is taken, fixed point goes
+/// with 64 bits, and a model that needs both groups stops.
+#[test]
+fn an_exact_split_stays_with_one_number_format() {
+    use dyne_split::device_map::Numeric;
+    let d = grid(12, 1, Some((1, 4)), None, false);
+    let mut s = Supply::uniform(4, 1_000_000, 1 << 20, 100_000_000, 100);
+    let formats = [Numeric::F32, Numeric::F64, Numeric::F32, Numeric::Fixed { int_bits: 15, frac_bits: 16 }];
+    s.devices.iter_mut().zip(formats).for_each(|(x, f)| x.numeric = f);
+    let settings = Settings::default();
+    let used = |m: &Matching| m.parts.iter().map(|p| p.device).collect::<Vec<_>>();
+    // two groups of two, equally fast: the one with the first device
+    let m = match_one_format(&d, &s, &settings).unwrap();
+    assert_eq!((used(&m), &m.other_format_devices[..]), (vec![0, 2], &[1, 3][..]));
+    assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 4);
+    // the other one when it is faster
+    s.devices[3].flops = 3_000_000;
+    let m = match_one_format(&d, &s, &Settings { balance_tolerance: (1, 2), ..settings.clone() }).unwrap();
+    assert_eq!((used(&m), &m.other_format_devices[..]), (vec![1, 3], &[0, 2][..]));
+    // realtime mode takes all
+    assert_eq!(match_one_format(&d, &s, &Settings { mode: Mode::Realtime, balance_tolerance: (1, 2), ..settings.clone() }).unwrap().parts.len(), 4);
+    // units fixed to devices of both groups
+    let mut both = d.clone();
+    both.units[0].pin = Some("node0".into());
+    both.units[11].pin = Some("node1".into());
+    let e = match_one_format(&both, &s, &settings).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED", "{}", e.to_json());
+    assert!(e.to_json().contains("f32") && e.to_json().contains("f64"));
+    // a model that fits no group and not all together keeps its own error
+    s.devices.iter_mut().for_each(|x| x.memory_bytes = 10);
+    assert_eq!(match_one_format(&d, &s, &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
+}
+
+/// Units and devices that have only a zone: a unit starts on a device of its zone, and a zone's units are divided
+/// among its devices; a unit without a device in its zone still gets one.
+#[test]
+fn zones_place_units_where_there_are_no_positions() {
+    // two zones of eight units, taken turn by turn, that exchange nothing: only the zones tell them apart
+    let mut d = Demand { units: vec![unit(0); 16], fields: vec![field("u")], ..Demand::default() };
+    for (u, x) in d.units.iter_mut().enumerate() {
+        x.zone = Some(["hall", "yard"][u % 2].to_string());
+    }
+    let mut s = Supply::uniform(4, 20_000_000, 1 << 20, 100_000_000, 1_000_000);
+    for (i, x) in s.devices.iter_mut().enumerate() {
+        x.zone = Some(["yard", "hall", "hall", "yard"][i].to_string());
+    }
+    let settings = Settings { parts: Parts::All, ..Settings::default() };
+    let all = candidates(&d, &s, &settings).unwrap();
+    let first = &all.iter().find(|c| c.0 == "every unit on its nearest device").expect("the first placement").2;
+    assert!((0..16).all(|u| s.devices[first[u]].zone == d.units[u].zone), "{first:?}");
+    assert!((0..4).all(|k| first.iter().filter(|&&x| x == k).count() == 4), "{first:?}");
+    // a zone without a device, and devices without any place
+    d.units[0].zone = Some("roof".to_string());
+    s.devices[3].zone = None;
+    assert!(match_split(&d, &s, &settings).is_ok());
+    // without zones on the units there is no such placement
+    d.units.iter_mut().for_each(|x| x.zone = None);
+    assert!(candidates(&d, &s, &settings).unwrap().iter().all(|c| !c.0.contains("nearest device")));
+}
+
+#[test]
+fn settings_read_small_quantities_as_the_device_map_does() {
+    let mut s = Settings::default();
+    for key in ["deadline_s", "power_budget_w", "energy_weight"] {
+        s.set(key, "1e-15").unwrap_or_else(|e| panic!("{key}: {}", e.to_json()));
+    }
+    let small = ratio(1, 1_000_000_000_000_000);
+    assert_eq!((s.deadline_s, s.power_budget_w, s.energy_weight), (Some(small), Some(small), small));
+    assert_eq!(Settings::from_canonical(&s.canonical()).unwrap(), s);
+    for (key, wrong) in [("deadline_s", "0"), ("deadline_s", "-1"), ("power_budget_w", "x"), ("energy_weight", "1e")] {
+        assert!(s.set(key, wrong).is_err(), "{key} {wrong}");
+    }
+}
+
+/// The first tie rule is exact between the last candidates: two sums that differ by less than the search's fixed
+/// point holds are told apart.
+#[test]
+fn equal_step_times_are_told_apart_by_the_exact_strengths() {
+    // four units in a ring, fixed so that two splits remain: {0, 1} and {2, 3}, or {0, 3} and {1, 2}; both cut two
+    // edges of equal bytes, and the strengths differ far below 2^-64
+    let tiny = 1u128 << 80;
+    for (weak, expected) in [((1, 2), [0, 0, 1, 1]), ((0, 1), [0, 1, 1, 0])] {
+        let mut d = Demand { units: vec![unit(0); 4], fields: vec![field("u")], ..Demand::default() };
+        d.units[0].pin = Some("node0".into());
+        d.units[2].pin = Some("node1".into());
+        for (a, b) in [(0usize, 1usize), (1, 2), (2, 3), (0, 3)] {
+            let strength = if (a, b) == weak { (tiny - 1, 4 * tiny) } else { (tiny, 4 * tiny) };
+            for (s, t) in [(a, b), (b, a)] {
+                d.edges.push(edge(s, t, Kind::Info, strength));
+            }
+        }
+        d.edges.sort();
+        let m = match_split(&d, &Supply::uniform(2, 20_000_000, 1 << 20, 100_000_000, 1_000_000), &Settings::default()).unwrap();
+        assert_eq!(m.device, expected, "weak edge {weak:?}");
+    }
+}

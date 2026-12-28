@@ -352,6 +352,8 @@ pub struct Guarantees {
     /// `inherit` for a model divided anew with its trained weights and formulas unchanged
     /// ([`crate::sn::inherit`]). `None` otherwise; written only when present.
     pub conversion: Option<String>,
+    /// The number format every sum is taken in (`f64`), rounded once to the format of the values. `None` when sums are in the format of the values; written only when present.
+    pub sums: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -935,15 +937,16 @@ pub fn build_plan_with_means(
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime {
-            let fixed = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
+            let fixed = m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
             Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
             global.as_ref().map(|_| options.tolerance)
         },
         task_metric: None,
         conversion: None,
+        sums: None,
         conservation,
-        stability: options.stability.clone(),
+        stability: if realtime && (!interfaces.is_empty() || global.is_some()) { with_late_values(&options.stability) } else { options.stability.clone() },
         recovery: None,
         training: if options.task == "train" { Some(options.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string())) } else { None },
         fixed_point: options.fixed_point_run.and_then(|(steps, operations, magnitude)| {
@@ -1257,6 +1260,18 @@ fn decisions(
             text: format!("Devices {} get no part: the mandatory rules leave them no unit (for a device in the cloud: every unit has a coupling too fast for the way there).", ids.join(", ")),
         });
     }
+    if !m.other_format_devices.is_empty() {
+        let ids: Vec<String> = m.other_format_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        let used = m.parts.first().map_or("", |p| supply.devices[p.device].id.as_str());
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-DET-2".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("other_format_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
+        });
+    }
     for (code, message, evidence) in &m.refused {
         // the rule behind the error: the latency rule, the deadline and memory, the bandwidth, the power budget
         let (rule, source) = match code.as_str() {
@@ -1277,7 +1292,7 @@ fn decisions(
             text: format!("A split over another number of devices was not possible: {message}."),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,
@@ -1389,6 +1404,21 @@ fn decisions(
                 text: format!("Flux edges are cut here: each of the {} faces has one flux, computed by part {}; one side subtracts it and the other adds the same value.", pi.variables, pi.a),
             });
         }
+        // realtime mode: the fastest cut edge against the latency of the way (REQ-SP-2 asks for `latency_factor` times)
+        let needed = pi.latency_s.checked_mul(Ratio::from_int(settings.latency_factor.max(1)));
+        let ample = needed.and_then(|x| x.checked_mul(Ratio::from_int(LATENCY_MARGIN)));
+        if let (true, Some(t), Some(needed), Some(ample)) = (settings.mode == crate::matching::Mode::Realtime, info.timescale_min, needed, ample) {
+            if t < ample {
+                out.push(Decision {
+                    interface: Some(pi.id),
+                    rule: "W_LATENCY_MARGIN".to_string(),
+                    source: vec!["equation".to_string(), "device".to_string()],
+                    evidence: vec![("timescale_min_s".to_string(), t.text()), ("latency_s".to_string(), pi.latency_s.text()), ("required_s".to_string(), needed.text())],
+                    alternatives: Vec::new(),
+                    text: format!("The fastest edge cut here has a time scale of {} s; the latency of the way asks for at least {} s, and less than {LATENCY_MARGIN} times that is a small margin.", t.to_f64(), needed.to_f64()),
+                });
+            }
+        }
         if fx(info.strength_max) / k >= mean_strength && fx(info.strength_max) != mean_strength && mean_strength > 0 {
             out.push(Decision {
                 interface: Some(pi.id),
@@ -1399,6 +1429,16 @@ fn decisions(
                 text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In exact mode this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
             });
         }
+    }
+    if settings.mode == crate::matching::Mode::Realtime && options.stability.status == "verified" && (!interfaces.is_empty() || global.is_some()) {
+        out.push(Decision {
+            interface: None,
+            rule: "W_STABILITY_UNVERIFIED".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), options.stability.method.clone())],
+            alternatives: Vec::new(),
+            text: format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound."),
+        });
     }
     for &(a, b) in &m.order {
         let id = |f: usize| options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]);
@@ -1605,6 +1645,7 @@ impl PartitionPlan {
                     (None, Some(t)) => {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
+                        members.extend(self.guarantees.sums.as_ref().map(|f| ("sums", J::s(f.clone()))));
                         J::Obj(members)
                     }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
@@ -2012,7 +2053,8 @@ pub struct Partitioned {
     pub resource_yaml: String,
     pub matching: Matching,
     /// The matcher's view of the graph and of the devices, for running the plan.
-    pub demand: Demand,
+    /// Shared: the fallback plans of a split are plans of the same graph ([`crate::heal`]).
+    pub demand: alloc::sync::Arc<Demand>,
     pub supply: Supply,
 }
 
@@ -2071,14 +2113,16 @@ pub fn partition_graph(
     if direct {
         demand.edges.edit(|e| e.span = 1);
     }
+    // a model with a format of its own is computed in that; a graph given directly has no arithmetic
+    let split = if options.model_dtype.is_some() || direct { crate::matching::match_split } else { crate::matching::match_one_format };
     let matched = |demand: &Demand| -> Result<(Matching, Supply), SplitError> {
-        let matching = crate::matching::match_split(demand, &supply, settings);
+        let matching = split(demand, &supply, settings);
         if power {
             // the same matching over the paths of least power; the better of the two is taken (the fastest paths
             // when equal), and its failure is reported only if both fail
             let frugal = Supply::from_device_graph_least_power(&device_graph);
             if frugal != supply {
-                let other = crate::matching::match_split(demand, &frugal, settings);
+                let other = split(demand, &frugal, settings);
                 let take = match (&matching, &other) {
                     (Ok(a), Ok(b)) => b.objective < a.objective,
                     (Err(_), Ok(_)) => true,
@@ -2096,11 +2140,14 @@ pub fn partition_graph(
     if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
         // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
         exchange_values(&mut demand);
-        let first = matching;
-        (matching, supply_used) = matched(&demand)?;
-        if !computes_in_fixed(&matching) {
-            // only a split without such a part is better now, and that one would exchange fluxes: keep the first
-            matching = crate::matching::describe_assignment(&demand, &supply_used, settings, &first.device)?;
+        match matched(&demand) {
+            Ok((again, over)) if computes_in_fixed(&again) => (matching, supply_used) = (again, over),
+            // only a split without such a part is better now, and that one would exchange fluxes (or none is found):
+            // keep the first, with what was recorded about it
+            _ => {
+                let counted = crate::matching::describe_assignment(&demand, &supply_used, settings, &matching.device)?;
+                matching = Matching { label: matching.label, unreachable_devices: matching.unreachable_devices, ruled_out_devices: matching.ruled_out_devices, other_format_devices: matching.other_format_devices, refused: matching.refused, ..counted };
+            }
         }
     }
     let supply = supply_used;
@@ -2123,7 +2170,7 @@ pub fn partition_graph(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2150,6 +2197,9 @@ fn partition_with_global_units(
     let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
     // the memory the global units need, and what each part sends them and reads from them (a unit once)
     let is_global = |u: u64| global_units.binary_search(&u).is_ok();
+    // an exact run stays with the parts' number format ([`crate::matching::match_one_format`])
+    let one_format = settings.mode != crate::matching::Mode::Realtime && options.model_dtype.is_none() && !provenance.given_directly;
+    let same_format = |d: &crate::matching::SupplyDevice| !one_format || part_device.iter().all(|&p| crate::matching::formats_go_together(supply.devices[p].numeric, d.numeric));
     let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum::<u64>()
         + graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| global_units.iter().any(|u| (a..=b).contains(u)))).map(|w| w.bytes).sum::<u64>();
     let part = out.plan.part_of_units_partial(graph.len());
@@ -2237,7 +2287,7 @@ fn partition_with_global_units(
                 && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
                 && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
         });
-        if !dev.alive || !allowed || held.saturating_add(needed) > limit {
+        if !dev.alive || !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;
@@ -2346,7 +2396,7 @@ fn partition_with_global_units(
             supply.devices[d].id
         ),
     });
-    out.demand = Demand::from_graph(graph);
+    out.demand = alloc::sync::Arc::new(Demand::from_graph(graph));
     Ok(out)
 }
 
@@ -2388,6 +2438,25 @@ pub(crate) fn exchange_values(demand: &mut Demand) {
         f.conserved = None;
     }
 }
+
+/// The stability record of a split that runs in realtime mode (REQ-ST-3): the condition was checked for a step that
+/// uses its neighbours' newest values. Here they can arrive late, and with that the same step can grow without bound
+/// (the wave equation does), so nothing is verified.
+pub(crate) fn with_late_values(exact: &Stability) -> Stability {
+    let mut s = exact.clone();
+    if s.status == "verified" {
+        s.status = "unverified".to_string();
+        s.evidence.push(("realtime".to_string(), LATE_VALUES.to_string()));
+    }
+    s
+}
+
+/// Why a realtime split's stability is not verified.
+pub(crate) const LATE_VALUES: &str = "neighbours' values arrive late; the condition was checked for a step with their newest values";
+
+/// A cut edge's time scale is close to what the latency allows when it is below this many times the required
+/// `latency_factor` times the latency (`W_LATENCY_MARGIN`).
+const LATENCY_MARGIN: u64 = 2;
 
 /// What a template's stability conditions give for a problem's values, and the most small steps a place takes
 /// within one step (REQ-ST-5; 1 without). `E_UNSTABLE` when a condition does not hold, `E_STABILITY_UNVERIFIED`
@@ -2721,6 +2790,10 @@ impl PartitionPlan {
             conversion: match eq.get("conversion") {
                 None => None,
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "conversion")?),
+            },
+            sums: match eq.get("sums") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "sums")?),
             },
             task_metric: match eq.get("metric") {
                 None => None,

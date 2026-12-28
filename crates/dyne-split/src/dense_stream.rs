@@ -1034,7 +1034,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             }
         }
     }
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), operators: None, graph: None, resource_yaml, matching, demand: rows, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(rows), supply })
 }
 
 /// The matcher's result on runs of rows, written out for the rows.

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! dyne analyze <input> [--grain auto|element|axis:K] [--input-shape [NAME=]N,N,...]... -o graph.dcg
-//! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
+//! dyne partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
 //!                [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam]
 //!                [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]...
 //!                [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm]
@@ -199,7 +199,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -816,6 +816,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             match split {
                 Ok(mut part) => {
                     if train {
+                        // what a step will send forward and backward (REQ-AI-2)
+                        let traffic = crate::train_traffic::both_directions(&units, &part.matching.part, part.plan.parts.len());
+                        part.plan.set_training(&traffic)?;
                         part.plan.task = "train".to_string();
                         part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
                     }
@@ -841,8 +844,11 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         };
         let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
         let mut part = crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?)?;
+        // what a step will send forward and backward (REQ-AI-2)
+        let guarantee = settings.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact);
+        part.plan.set_training(&crate::train::step_traffic(&net, &part.matching.part, settings.batch, guarantee))?;
         part.plan.task = "train".to_string();
-        part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
+        part.plan.guarantees.training = Some(guarantee.name().to_string());
         // the network's own data type wins over the devices' number formats, as for inference
         let dtype = net.numeric();
         for p in part.plan.parts.iter_mut() {
@@ -2081,9 +2087,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let Model::Problem(pf) = model else {
         return Err(unsupported("the realtime run is for the built-in heat, wave, vibration and lbm problems; this plan has no such problem"));
     };
-    if !matches!(pf.kind.as_str(), "heat" | "wave" | "vibration" | "lbm") {
-        return Err(unsupported(&format!("the realtime run is for the built-in heat, wave, vibration and lbm problems, not \"{}\"", pf.kind)));
-    }
+    crate::formats::problem_run(plan, &pf.kind)?;
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
     let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
     let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
@@ -2576,22 +2580,27 @@ pub struct TrainReport {
     /// and optimizer state had the bits of the step on one device; for `deterministic`, whether a second split
     /// run gave the same bits. Never true when a loss, a gradient or a parameter was not finite. `None` without it.
     pub verified: Option<bool>,
-    /// With `verify_single`: the largest difference from one device over the steps.
+    /// The difference from one device after the last step (REQ-TASK-3): measured with `verify_single`, and always
+    /// under the guarantee `deterministic`.
     pub difference: Option<crate::train::Difference>,
+    /// The largest difference from one device over the steps, measured when `difference` is.
+    pub largest_difference: Option<crate::train::Difference>,
     /// The lines the command prints.
     pub text: String,
 }
 
 impl TrainReport {
     /// The run as one line of JSON (`training.json` in the output directory): `batch`, `difference` (from one
-    /// device: `loss_relative` and `parameters_relative_l2`, or null when it was not measured), `guarantee`, `losses`, `optimizer`,
+    /// device after the last step: `loss_relative` and `parameters_relative_l2`, or null when it was not measured),
+    /// `guarantee`, `largest_difference` (the same over all steps), `losses`, `optimizer`,
     /// `parameters_sha256`, `steps`, `verified` (true, false or null), keys in alphabetical order.
     pub fn to_json(&self, settings: &PartitionSettings) -> String {
         let number = |x: f64| if x.is_finite() { format!("{x:?}") } else { "null".to_string() };
-        let difference = self.difference.as_ref().map_or("null".to_string(), |d| format!("{{\"loss_relative\":{},\"parameters_relative_l2\":{}}}", number(d.loss_relative), number(d.parameters_relative_l2)));
+        let of = |d: &Option<crate::train::Difference>| d.as_ref().map_or("null".to_string(), |d| format!("{{\"loss_relative\":{},\"parameters_relative_l2\":{}}}", number(d.loss_relative), number(d.parameters_relative_l2)));
+        let (difference, largest) = (of(&self.difference), of(&self.largest_difference));
         let losses: Vec<String> = self.losses.iter().map(|l| if l.is_finite() { format!("{l:?}") } else { "null".to_string() }).collect();
         format!(
-            "{{\"batch\":{},\"difference\":{difference},\"guarantee\":\"{}\",\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
+            "{{\"batch\":{},\"difference\":{difference},\"guarantee\":\"{}\",\"largest_difference\":{largest},\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
             settings.batch,
             settings.train_guarantee.as_deref().unwrap_or("bit_exact"),
             losses.join(","),
@@ -2601,6 +2610,12 @@ impl TrainReport {
             self.verified.map_or("null".to_string(), |v| v.to_string())
         )
     }
+}
+
+/// The lines on how far training under `deterministic` is from one device.
+pub(crate) fn differences_text(last: &crate::train::Difference, largest: &crate::train::Difference) -> String {
+    let line = |what: &str, d: &crate::train::Difference| format!("{what}: loss {:e} relative, parameters {:e} relative L2\n", d.loss_relative, d.parameters_relative_l2);
+    line("difference from one device after the last step", last) + &line("largest difference from one device", largest)
 }
 
 fn parameters_digest(net: &crate::dense::Network) -> String {
@@ -2621,7 +2636,9 @@ fn parameters_digest(net: &crate::dense::Network) -> String {
 /// With `verify_single` every step is also taken on one device ([`crate::train::train_step`]) from the same
 /// network and state: under the guarantee `bit_exact` the gradients, the updated parameters and the optimizer's
 /// state must have the same bits; under `deterministic` a second split run must give the same bits, and the
-/// difference from one device is reported ([`crate::train::difference`]).
+/// difference from one device is reported ([`crate::train::difference`]): after the last step, and the largest of
+/// the steps. Under `deterministic` that difference is measured without `verify_single` too (REQ-TASK-3), which
+/// takes the step on one device every time.
 ///
 /// `E_MODE_UNSUPPORTED` for an input that is not a network; the errors of the split and of the step otherwise
 /// (`E_INFEASIBLE_MEMORY` with what the training memory is made of, `E_UNSUPPORTED_OP` for an output clip).
@@ -2667,19 +2684,23 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
     let mut finite = Finite::default();
+    // the difference from one device is part of the weaker guarantee's report (REQ-TASK-3)
+    let measured = run.verify_single || guarantee == TrainGuarantee::Deterministic;
     let mut worst = crate::train::Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
+    let mut now = worst;
     for _ in 0..run.steps {
         let (step, next) = train_step_on_plan(&net, &mut part, &inputs, &targets, rate, &hyper, &state, guarantee)?;
         losses.push(step.step.loss);
         finite.look(losses.len(), step.step.loss, step.step.gradients.numbers(), step.step.updated.numbers());
-        if run.verify_single {
+        if measured {
             let (single, single_next) = train_step(&single_net, &inputs, &targets, rate, &hyper, &single_state)?;
-            let d = crate::train::difference(&single, &step.step);
-            worst = worst.or(&d);
+            now = crate::train::difference(&single, &step.step);
+            worst = worst.or(&now);
             let same = match guarantee {
                 TrainGuarantee::BitExact => {
                     single.loss.to_bits() == step.step.loss.to_bits() && single.gradients.same_bits(&step.step.gradients) && single.updated.same_bits(&step.step.updated) && single_next == next
                 }
+                TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (second, second_next) = train_step_on_plan(&again_net, &mut again_part, &inputs, &targets, rate, &hyper, &again_state, guarantee)?;
                     let same = second.step.loss.to_bits() == step.step.loss.to_bits() && second.step.updated.same_bits(&step.step.updated) && second_next == next;
@@ -2687,7 +2708,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                     same
                 }
             };
-            verified = Some(verified == Some(true) && same);
+            verified = verified.map(|v| v && same);
             (single_net, single_state) = (single.updated, single_next);
         }
         (net, state) = (step.step.updated, next);
@@ -2705,23 +2726,23 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         }
     }
     text += &finite.text();
+    if guarantee == TrainGuarantee::Deterministic {
+        text += &differences_text(&now, &worst);
+    }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
-            TrainGuarantee::Deterministic => {
-                text += &format!("largest difference from one device: loss {:e} relative, parameters {:e} relative L2\n", worst.loss_relative, worst.parameters_relative_l2);
-                text += &format!("the same bits when the split run is repeated: {}\n", yes(v));
-            }
+            TrainGuarantee::Deterministic => text += &format!("the same bits when the split run is repeated: {}\n", yes(v)),
         }
     }
-    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, difference: verified.is_some().then_some(worst), text })
+    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
 }
 
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
 /// commands print on the standard error output: `{"code":"W_…","message":…,"details":{…}}`.
 pub fn plan_warnings(plan: &PartitionPlan) -> Vec<Warning> {
-    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance, WarningCode::Fallback];
+    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance, WarningCode::Fallback, WarningCode::StabilityUnverified];
     plan.decisions
         .iter()
         .filter_map(|d| {
@@ -2826,7 +2847,15 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
-        if with_value.contains(&a) {
+        if a == "--from-graph" && (command == "partition" || command == "analyze") {
+            // the input as an option: a coupling graph's file, and nothing else (REQ-IR-6)
+            let v = rest.get(i + 1).ok_or_else(|| SplitError::bad_input("command line", format!("{a} needs a value")))?;
+            if !v.ends_with(".dcg") {
+                return Err(SplitError::bad_input(a, format!("the file of a coupling graph (.dcg), not {v:?}")));
+            }
+            positional.push(v);
+            i += 2;
+        } else if with_value.contains(&a) {
             let v = rest.get(i + 1).ok_or_else(|| SplitError::bad_input("command line", format!("{a} needs a value")))?;
             options.push((if a == "--output" { "-o" } else { a }, v.as_str()));
             i += 2;
@@ -2911,7 +2940,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
                 Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
                 None => {
-                    let part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
+                    let mut part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
+                    // the split is made: writing it needs the graph again, and no longer the matcher's copy of it
+                    part.demand = Default::default();
                     // a plan for training keeps the options its split was counted with, for `dyne run`
                     let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
                     // and one with other settings than the defaults keeps them, for `dyne verify`
@@ -2929,6 +2960,14 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);
+            } else if !matches!(input, Input::Graph { .. }) {
+                if part.plan.mode == "realtime" {
+                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems and for coupling graphs\n";
+                }
+                let small: Vec<&str> = part.plan.parts.iter().filter(|p| p.target.0 == "mcu").map(|p| p.device.as_str()).collect();
+                if !small.is_empty() {
+                    text += &format!("note: the parts on microcontrollers ({}) are written as descriptions, not as WebAssembly modules: only built-in problems have modules\n", small.join(", "));
+                }
             }
             Ok(text + &crate::part_module::modules_text(&part))
         }

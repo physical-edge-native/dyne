@@ -83,6 +83,13 @@ fn check(g: &OpGraph, grain: Grain, exact: bool) {
                     assert!(if exact { said == sent } else { said >= sent }, "{grain:?}, {parts} parts, {a} to {b}: the graph says {said}, the step sent {sent}");
                 }
             }
+            // forward and backward apart, both ways together
+            let both = |m: &[u64], a: usize, b: usize| if b < step.devices { m[a * step.devices + b] + m[b * step.devices + a] } else { 0 };
+            for (a, b, forward, backward) in dyne_split::train_traffic::both_directions(&c, &part, parts) {
+                assert_eq!(forward, both(&step.forward_bytes, a, b) + both(&step.update_bytes, a, b), "{grain:?}, parts {a} and {b}");
+                let sent = both(&step.backward_bytes, a, b);
+                assert!(if exact { backward == sent } else { backward >= sent }, "{grain:?}, parts {a} and {b}: {backward}, {sent}");
+            }
         }
     }
 }

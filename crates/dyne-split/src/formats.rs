@@ -91,6 +91,9 @@ pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Formats, SplitErr
         check(plan, &what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?;
         return Ok(Formats::WithFixed);
     }
+    if realtime && !matches!(kind, "heat" | "wave" | "vibration" | "lbm") {
+        return Err(SplitError::mode_unsupported("realtime", format!("the realtime run is for the built-in heat, wave, vibration and lbm problems, not \"{kind}\"")));
+    }
     if !realtime {
         one_float(plan, &what)?;
     }

@@ -36,9 +36,9 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
-use crate::boards_sim::{run_boards, BoardsRun};
+use crate::boards_sim::{run_boards_each, BoardsRun};
 use crate::builtin_run::Arithmetic;
-use crate::error::SplitError;
+use crate::error::{Json, SplitError};
 use crate::fixed::Q;
 use crate::fixed_run::MixedDiffusion;
 use crate::json::{parse, Value};
@@ -256,6 +256,49 @@ pub fn read_part_module(bytes: &[u8]) -> Result<BoardConfig, SplitError> {
     })
 }
 
+/// The solver in a part's module: the bytes before the section with its configuration.
+fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
+    let (at, _) = find_section(module)?.ok_or_else(|| bad("module", format!("it has no section {SECTION}: it is not a part of a plan")))?;
+    Ok(&module[..at])
+}
+
+/// The form a part's module exchanges in (REQ-OPS-2): the part, its units, its links, the grid the units' numbers are
+/// of, and which units go over which link each way. What the solver computes with (the equation, its coefficients,
+/// the initial values, the number format) is not in it: every message carries `f64` values.
+fn interface_form(c: &BoardConfig) -> Json {
+    use dyne_wire::abi::split::{CFG_CLEAR, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
+    let pair = |a: u64, b: u64| Json::Array(std::vec![Json::UInt(a), Json::UInt(b)]);
+    let mut units: Vec<(u64, u64)> = Vec::new();
+    for &v in &c.own {
+        match units.last_mut() {
+            Some((_, last)) if *last + 1 == v as u64 => *last = v as u64,
+            _ => units.push((v as u64, v as u64)),
+        }
+    }
+    let exchange = |k: u32| (CFG_SEND..CFG_CLEAR).contains(&k);
+    let grid = |k: u32| [CFG_NX, CFG_NY, CFG_NZ, CFG_NDIM].contains(&k);
+    let of = |chosen: &dyn Fn(u32) -> bool| Json::Array(c.cfg.iter().filter(|(k, _)| chosen(*k)).map(|&(k, v)| pair(k as u64, v as u64)).collect());
+    Json::object([
+        ("part", Json::UInt(c.idx as u64)),
+        ("units", Json::Array(units.into_iter().map(|(a, b)| pair(a, b)).collect())),
+        ("links", Json::Array(c.links.iter().map(|&(id, e)| pair(id as u64, e as u64)).collect())),
+        ("grid", of(&grid)),
+        ("exchange", of(&exchange)),
+    ])
+}
+
+/// Whether the module `new` can take the place of the part's module `old`: it must exchange in the same form
+/// (`E_INTERFACE_MISMATCH` with both forms otherwise) and start with its configuration (`E_BAD_INPUT`). The solver
+/// may be another build.
+pub fn check_replacement(old: &[u8], new: &[u8]) -> Result<(), SplitError> {
+    let config = read_part_module(new)?;
+    let (expected, actual) = (interface_form(&read_part_module(old)?), interface_form(&config));
+    if expected != actual {
+        return Err(SplitError::interface_mismatch(expected, actual));
+    }
+    crate::boards_sim::start_board(solver_of(new)?, &config).map_err(|e| bad("module", format!("it does not start as part {}: {e:?}", config.idx)))
+}
+
 /// Runs the modules of all parts of one plan for `steps` steps, one simulated board per part, their messages over
 /// the virtual network `net`. Returns every unit's value after the last step, in unit order, and what the boards
 /// did (its `all_expected` says nothing here: a part's module carries no expected checksum).
@@ -263,24 +306,19 @@ pub fn read_part_module(bytes: &[u8]) -> Result<BoardConfig, SplitError> {
 /// `E_BAD_INPUT` for modules that are not the parts of one plan, each once; `E_MODE_UNSUPPORTED` when a part stops,
 /// for one because a value left its fixed-point format.
 pub fn run_part_modules(modules: &[&[u8]], steps: u64, net: &NetOptions) -> Result<(Vec<f64>, BoardsRun), SplitError> {
-    let mut parts = Vec::with_capacity(modules.len());
-    let mut solver: Option<&[u8]> = None;
+    let mut read = Vec::with_capacity(modules.len());
     for m in modules {
-        let config = read_part_module(m)?;
-        let (at, _) = find_section(m)?.expect("read above");
-        if *solver.get_or_insert(&m[..at]) != &m[..at] {
-            return Err(bad("modules", "the parts were made from different builds of the solver"));
-        }
-        parts.push(config);
+        read.push((read_part_module(m)?, solver_of(m)?));
     }
-    parts.sort_by_key(|c| c.idx);
+    read.sort_by_key(|(c, _)| c.idx);
+    let (parts, solvers): (Vec<BoardConfig>, Vec<&[u8]>) = read.into_iter().unzip();
     let units: usize = parts.iter().map(|c| c.own.len()).sum();
     let mut seen = std::vec![false; units];
     let whole = parts.iter().enumerate().all(|(i, c)| c.idx == i) && parts.iter().flat_map(|c| &c.own).all(|&v| v < units && !core::mem::replace(&mut seen[v], true));
-    let Some(solver) = solver.filter(|_| whole) else {
+    if !whole || parts.is_empty() {
         return Err(bad("modules", "these are not all the parts of one plan, each once"));
-    };
-    let run = run_boards(solver, &parts, steps, net).map_err(|e| {
+    }
+    let run = run_boards_each(&solvers, &parts, steps, net).map_err(|e| {
         SplitError::mode_unsupported(
             "exact",
             match e {
