@@ -107,7 +107,9 @@ pub struct HealSettings {
     pub allow_no_fallback: bool,
     /// The first split may leave units suspended (no device can take them) in place of the usual error.
     pub allow_suspended: bool,
-    /// Keep a copy of the global component on a second device.
+    /// Keep a copy of the global component on a second device: the one that carries the component in the fallback
+    /// plan for the loss of its device ([`place_replica`]). The parts send their summaries to both; when the
+    /// component's device is lost, the copy's correction is used from the next step on.
     pub global_replica: bool,
 }
 
@@ -859,9 +861,6 @@ fn prepare(
     ahead: Option<SideBySide>,
 ) -> Result<Prepared, SplitError> {
     // units are left out only where the settings allow it (a first split: only on request)
-    if heal.global_replica {
-        return Err(SplitError::mode_unsupported("global_replica", "a copy of the global component on another device is not implemented; the fallback plan puts the component on another device after a loss"));
-    }
     let any_suspend = suspend;
     let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;
@@ -975,7 +974,26 @@ fn prepare(
         });
     }
     let suspended = partitioned.plan.suspended.iter().map(|(unit, reason, text)| Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
-    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended, matcher: any_suspend.map(|s| s.matcher.clone()) })
+    let mut prepared = Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended, matcher: any_suspend.map(|s| s.matcher.clone()) };
+    if heal.global_replica {
+        let Some(global) = prepared.partitioned.plan.global.as_ref().map(|g| g.device.clone()) else {
+            return Err(SplitError::bad_input("global_replica", "the plan has no global component to keep a copy of"));
+        };
+        if !place_replica(&mut prepared)? && !heal.allow_no_fallback {
+            return Err(SplitError::no_fallback(global, "no other device can hold a copy of the global component"));
+        }
+    }
+    Ok(prepared)
+}
+
+/// Puts a copy of the global component on the device that carries the component in the fallback plan for the loss of
+/// its device. Whether there is one: `false` without a global component, or if no other device can hold it.
+pub fn place_replica(prepared: &mut Prepared) -> Result<bool, SplitError> {
+    let Some(global) = &prepared.partitioned.plan.global else { return Ok(false) };
+    let after = prepared.fallbacks.iter().find(|f| f.failed_device == global.device).and_then(|f| f.partitioned.plan.global.as_ref());
+    let Some(device) = after.map(|g| g.device.clone()) else { return Ok(false) };
+    crate::plan::add_global_replica(&mut prepared.partitioned, &device)?;
+    Ok(true)
 }
 
 /// The matcher's settings of a split; realtime if either `--mode realtime` or `--set mode=realtime` asked for it.

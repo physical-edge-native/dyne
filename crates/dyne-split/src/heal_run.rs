@@ -47,7 +47,9 @@
 //!
 //! **The global component's device is lost**: from the moment it is noticed until the switch, the run reports
 //! `W_DEGRADED` ([`RunStats::degraded`], reason `no_global`). If no fallback plan exists (the device carried
-//! nothing else, or no other device can carry the global component) the degraded stretch stays open.
+//! nothing else, or no other device can carry the global component) the degraded stretch stays open. With a copy
+//! of the component ([`HealSettings::global_replica`]) nothing is missing: the copy's correction is used from the
+//! next step on, unless the lost device held a part as well, whose summary is then missing until the switch.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -514,10 +516,10 @@ fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
     Ok(owner)
 }
 
-/// Whether two plans keep the global component in the same place (or both have none).
+/// Whether two plans keep the global component and its copy in the same places (or both have none).
 fn same_global(a: &PartitionPlan, b: &PartitionPlan) -> bool {
     match (&a.global, &b.global) {
-        (Some(x), Some(y)) => x.device == y.device && x.units == y.units,
+        (Some(x), Some(y)) => x.device == y.device && x.units == y.units && x.replica.as_ref().map(|r| &r.device) == y.replica.as_ref().map(|r| &r.device),
         (None, None) => true,
         _ => false,
     }
@@ -704,6 +706,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.frozen[u] = true;
             }
         }
+        // (a copy of the global component goes on with the component's own units)
+        if self.replica_there() {
+            for u in self.plan().global.iter().flat_map(|g| g.units.clone()).flat_map(|(a, b)| a..=b) {
+                self.frozen[u as usize] = false;
+            }
+        }
     }
 
     /// The simulated device `device` is up again. (A device that `device.yaml` lists for the first time is up.)
@@ -740,9 +748,15 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         &self.record
     }
 
-    /// Whether the device of the plan's global component is down.
+    /// Whether a copy of the global component runs on a device that is there.
+    fn replica_there(&self) -> bool {
+        let replica = self.plan().global.as_ref().and_then(|g| g.replica.as_ref());
+        replica.is_some_and(|r| self.up.get(&r.device).copied().unwrap_or(false) && !self.cut_off.contains(&r.device))
+    }
+
+    /// Whether nothing computes the plan's global component: its device is down, and no copy is there.
     fn global_down(&self) -> bool {
-        self.plan().global.as_ref().is_some_and(|g| !self.up.get(&g.device).copied().unwrap_or(false))
+        self.plan().global.as_ref().is_some_and(|g| !self.up.get(&g.device).copied().unwrap_or(false)) && !self.replica_there()
     }
 
     /// Whether every device the running plan needs is there.
@@ -792,9 +806,14 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// The plan with its fallback plans for the devices as the keeper sees them now.
     fn prepare_now(&self) -> Result<Prepared, SplitError> {
         // while running, a unit nobody can take is suspended, never an error
-        let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), ..self.heal.clone() };
+        let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), global_replica: false, ..self.heal.clone() };
         let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, matcher: self.matcher.clone(), split: &**split });
-        prepare_with(&self.keeper.devices(), self.memory_share, &heal, &*self.split, suspend.as_ref())
+        let mut now = prepare_with(&self.keeper.devices(), self.memory_share, &heal, &*self.split, suspend.as_ref())?;
+        if self.heal.global_replica {
+            // (while running, a device too few for a copy is no error)
+            crate::heal::place_replica(&mut now)?;
+        }
+        Ok(now)
     }
 
     /// Puts `next` in place of the running plan at the current step.
@@ -823,7 +842,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.other_way = false;
         self.sums = self.part_sums();
         self.note_suspended();
-        if self.plan().global.as_ref().is_some_and(|g| self.up.get(&g.device).copied().unwrap_or(false)) {
+        if self.plan().global.is_some() && !self.global_down() {
             let at = self.step;
             self.close_degraded("no_global", at);
         }
@@ -912,7 +931,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// A device was lost, or a cloud device is out of reach; `cause` is what is reported.
     fn heal_loss(&mut self, device: &str, cause: Cause, at_ns: u64) -> Result<(), SplitError> {
         let plan = self.plan().clone();
-        if plan.global.as_ref().is_some_and(|g| g.device == device) {
+        if plan.global.as_ref().is_some_and(|g| g.device == device) && !self.replica_there() {
             self.open_degraded("no_global", Vec::new());
         }
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
@@ -1024,7 +1043,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// for that, so one is made now for all of them together.
     fn heal_losses(&mut self, lost: &[String], cause: Cause, at_ns: u64) -> Result<(), SplitError> {
         let plan = self.plan().clone();
-        if plan.global.as_ref().is_some_and(|g| lost.contains(&g.device)) {
+        if plan.global.as_ref().is_some_and(|g| lost.contains(&g.device)) && !self.replica_there() {
             self.open_degraded("no_global", Vec::new());
         }
         let next = self.prepare_now().and_then(|p| self.stepper.accepts(&p.partitioned.plan).map(|()| p)).map_err(|e| SplitError::no_fallback(lost.join(", "), alloc_format(&e)))?;

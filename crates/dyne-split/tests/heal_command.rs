@@ -491,6 +491,47 @@ fn a_solve_by_iteration_goes_on_when_a_device_is_lost() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// With a copy of the global component on a second device, the loss of the component's device changes no bit of the
+/// solve: the copy has the same summaries and gives the same correction from the next step on.
+#[test]
+fn a_copy_of_the_global_component_takes_over_without_a_gap() {
+    let dir = scratch("replica");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    // two parts on three devices: the component has a device of its own
+    let split = |out: &Path, more: &[&str]| {
+        ok(&[&["partition", s(&dir.join("poisson.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=2", "--recovery", "rollback", "-o", s(out)][..], more].concat());
+        ok(&["verify", s(out)]);
+        dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap()
+    };
+    let plain = split(&dir.join("plain"), &[]);
+    let plan = split(&out, &["--global-replica"]);
+    let global = plan.global.clone().unwrap();
+    let replica = global.replica.expect("a copy");
+    assert!(plain.global.unwrap().replica.is_none() && replica.device != global.device);
+    assert!(plan.parts.iter().all(|p| p.device != global.device));
+    let run = |out: &Path, yaml: &str| {
+        std::fs::write(&file, yaml).unwrap();
+        let o = dyne(&["run", s(out), "--runtime", s(&file), "--stats", s(&stats)]);
+        assert!(o.status.success(), "{yaml}: {}", text(&o.stderr));
+        (text(&o.stdout), read(&stats), text(&o.stderr))
+    };
+    let field = |t: &str, key: &str| t.split(&format!("\"{key}\":")).nth(1).unwrap().split(']').next().unwrap().to_string();
+    let lose = format!("step_s: 0.05\nevents:\n  - {{step: 12, stop_device: {}}}\n", global.device);
+    let (_, calm, _) = run(&out, "step_s: 0.05\n");
+    let (_, lost, warnings) = run(&out, &lose);
+    assert!(!warnings.contains("W_DEGRADED") && field(&lost, "degraded") == "[", "{warnings}");
+    assert!(lost.contains("\"cause\":\"device_lost\"") && lost.contains("\"rollbacks\":[]"));
+    for key in ["residual_norm", "values"] {
+        assert_eq!(field(&lost, key), field(&calm, key), "{key}");
+    }
+    // without the copy the same loss is a stretch without the correction
+    let (_, _, warnings) = run(&dir.join("plain"), &lose);
+    assert!(warnings.contains("W_DEGRADED"), "{warnings}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Heat in which some places take small steps of their own: whichever device is lost, the one with those places too,
 /// and given back later, every step has the bits of the undisturbed run.
 #[test]
