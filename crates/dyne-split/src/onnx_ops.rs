@@ -35,10 +35,11 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 /// activations that [`crate::dense`] and `scripts/onnx_import.py` take, and the operators of [`crate::opgraph`]
 /// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
-    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu", "Erf",
-    "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu",
-    "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu", "Reshape", "ScatterND", "Sigmoid",
-    "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose", "Unsqueeze",
+    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu",
+    "Equal", "Erf", "Expand", "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity",
+    "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu",
+    "Reshape", "ScatterND", "Shape", "Sigmoid", "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose",
+    "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -81,7 +82,9 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Conv", true, true),
     ("Div", true, true),
     ("Elu", true, true),
+    ("Equal", true, true),
     ("Erf", true, true),
+    ("Expand", true, true),
     ("Flatten", true, true),
     ("Gather", true, true),
     ("Gelu", true, true),
@@ -99,6 +102,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Relu", true, true),
     ("Reshape", true, true),
     ("ScatterND", true, true),
+    ("Shape", true, true),
     ("Sigmoid", true, true),
     ("Slice", true, true),
     ("Softmax", true, true),
@@ -108,6 +112,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Tanh", true, true),
     ("Transpose", true, true),
     ("Unsqueeze", true, true),
+    ("Where", true, true),
 ];
 
 fn entry(domain: &str, op: &str) -> Option<&'static (&'static str, bool, bool)> {
@@ -128,6 +133,70 @@ pub fn is_supported(domain: &str, op: &str) -> bool {
     entry(domain, op).is_some_and(|e| e.1)
 }
 
+/// The operators that are taken apart into operators of [`OPERATORS`] when a model is read, sorted. The
+/// single-device reference of a model that uses one is the graph after that.
+pub const DECOMPOSED: &[&str] = &[];
+
+/// Operators of the default domain that cannot be handed to ONNX Runtime as a unit of a split: they hold
+/// sub-graphs or values that are not tensors.
+const NOT_A_TENSOR_OPERATOR: &[&str] = &["If", "Loop", "Scan", "SequenceMap"];
+
+/// How Dyne treats an operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    /// Dyne's own implementation, forward and backward: split bit-exactly, and trained.
+    OwnTraining,
+    /// Dyne's own implementation of the forward computation only.
+    OwnInference,
+    /// Taken apart into operators Dyne implements when the model is read ([`DECOMPOSED`]).
+    Decomposed,
+    /// No implementation of Dyne's own: run by ONNX Runtime as a unit that is not cut ([`crate::fallback`]),
+    /// within a tolerance, not trained.
+    Fallback,
+    /// Not run at all: an operator of another domain than ONNX's default one, or one that holds sub-graphs or
+    /// sequences.
+    Impossible,
+}
+
+impl Status {
+    /// The word `dyne onnx-coverage` prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Status::OwnTraining => "own (training)",
+            Status::OwnInference => "own (inference)",
+            Status::Decomposed => "decomposed",
+            Status::Fallback => "fallback",
+            Status::Impossible => "impossible",
+        }
+    }
+}
+
+impl Status {
+    /// The same as one word without blanks, for a column of a table: `own_training`, `own_inference`,
+    /// `decomposed`, `fallback`, `impossible`.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Status::OwnTraining => "own_training",
+            Status::OwnInference => "own_inference",
+            Status::Decomposed => "decomposed",
+            Status::Fallback => "fallback",
+            Status::Impossible => "impossible",
+        }
+    }
+}
+
+/// The status of `op` of `domain` (the default domain is written `""` or `ai.onnx`).
+pub fn status(domain: &str, op: &str) -> Status {
+    let default_domain = domain.is_empty() || domain == "ai.onnx";
+    match entry(domain, op) {
+        Some(e) if e.1 && e.2 => Status::OwnTraining,
+        Some(e) if e.1 => Status::OwnInference,
+        _ if default_domain && DECOMPOSED.contains(&op) => Status::Decomposed,
+        _ if default_domain && !NOT_A_TENSOR_OPERATOR.contains(&op) && !op.starts_with("Sequence") && !op.starts_with("Optional") => Status::Fallback,
+        _ => Status::Impossible,
+    }
+}
+
 /// One operator of a model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpUse {
@@ -143,6 +212,8 @@ pub struct OpUse {
     pub supported: bool,
     /// Whether a model using it can also be trained (its backward computation exists).
     pub training: bool,
+    /// How Dyne treats it ([`status`]).
+    pub status: Status,
 }
 
 /// The operators of a model, sorted by name.
@@ -235,6 +306,29 @@ impl Coverage {
         let yes_no = |b: bool| if b { "yes" } else { "no" };
         for o in &self.ops {
             out.push_str(&std::format!("{}\t{}\tinference:{}\ttraining:{}\n", o.op, o.count, yes_no(o.supported), yes_no(o.training)));
+        }
+        let (s, k) = self.supported_kinds();
+        let t = self.ops.iter().filter(|o| o.training).count();
+        out.push_str(&std::format!("supported for inference: {s} of {k} kinds; for training: {t} of {k} kinds\n"));
+        out
+    }
+
+    /// The operators that stop a model whatever the fallback setting ([`Status::Impossible`]), sorted by name.
+    pub fn impossible(&self) -> Vec<UnsupportedOp> {
+        self.ops
+            .iter()
+            .filter(|o| o.status == Status::Impossible)
+            .map(|o| UnsupportedOp { op: o.op.clone(), count: o.count, first_node: o.first_node.clone(), first_node_index: o.first_node_index })
+            .collect()
+    }
+
+    /// One line per operator, sorted by name: `<op>\t<count>\t<supported|unsupported>\t<status>`, the status
+    /// being one of `own (inference)`, `own (training)`, `decomposed`, `fallback`, `impossible`; then the last
+    /// line of [`Coverage::to_text_by_task`]. The first three columns are those of [`Coverage::to_text`].
+    pub fn to_text_by_status(&self) -> String {
+        let mut out = String::new();
+        for o in &self.ops {
+            out.push_str(&std::format!("{}\t{}\t{}\t{}\n", o.op, o.count, if o.supported { "supported" } else { "unsupported" }, o.status.name()));
         }
         let (s, k) = self.supported_kinds();
         let t = self.ops.iter().filter(|o| o.training).count();
@@ -425,7 +519,7 @@ fn tensor_type<R: Read + Seek>(r: &mut Reader<R>, end: u64) -> SplitResult<(Stri
 
 /// A declared value: `ValueInfoProto` (name = 1, type = 2), `TypeProto.tensor_type` = 1, its `elem_type` = 1 and
 /// `shape` = 2, a shape's `dim` = 1, a dimension's `dim_value` = 1 (anything else is not a fixed number).
-fn value_info(bytes: &[u8]) -> SplitResult<ValueInfo> {
+pub(crate) fn value_info(bytes: &[u8]) -> SplitResult<ValueInfo> {
     use crate::onnx_run::{text, Pb, Val};
     let mut v = ValueInfo { name: String::new(), elem_type: 0, shape: None };
     let mut p = Pb::new(bytes);
@@ -524,18 +618,19 @@ fn node<R: Read + Seek>(r: &mut Reader<R>, end: u64, depth: u32, scan: &mut Scan
     }
     let supported = is_supported(&domain, &op);
     let training = is_trainable(&domain, &op);
+    let how = status(&domain, &op);
     let shown = if domain.is_empty() || domain == "ai.onnx" { op } else { std::format!("{domain}::{op}") };
-    record(scan, shown, 1, name, index, supported, training);
+    record(scan, shown, 1, name, index, supported, training, how);
     for run in inner_runs {
         for (_, o) in run.ops {
-            record(scan, o.op, o.count, o.first_node, scan.nodes + o.first_node_index, o.supported, o.training);
+            record(scan, o.op, o.count, o.first_node, scan.nodes + o.first_node_index, o.supported, o.training, o.status);
         }
         scan.nodes += run.nodes;
     }
     Ok(())
 }
 
-fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_node_index: u64, supported: bool, training: bool) {
+fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_node_index: u64, supported: bool, training: bool, status: Status) {
     match scan.ops.get_mut(&op) {
         Some(o) => {
             o.count += count;
@@ -545,7 +640,7 @@ fn record(scan: &mut Scan, op: String, count: u64, first_node: String, first_nod
             }
         }
         None => {
-            scan.ops.insert(op.clone(), OpUse { op, count, first_node, first_node_index, supported, training });
+            scan.ops.insert(op.clone(), OpUse { op, count, first_node, first_node_index, supported, training, status });
         }
     }
 }

@@ -381,12 +381,15 @@
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
-#  94. a large dense ONNX model with its weights in a separate file (issue #561): the test
+#  94. a part of a model without an implementation of Dyne's own (issue #561): tests/fallback_blocks.rs with the
+#      Cargo feature onnxruntime, which runs a block of two operators through ONNX Runtime (CPU, optimisations
+#      off) by way of a Python that has numpy, onnx and onnxruntime; skipped without them unless REQUIRE_ONNX=1
+#  96. a large dense ONNX model with its weights in a separate file (issue #561): the test
 #      crates/dyne-split/tests/dense_stream_memory.rs writes a model of 225 MiB of weights to the temporary
 #      directory, reads it in a stream, splits it over two devices and runs it, and counts every allocation: the
 #      peak must stay under 32 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
 #      device. Release build; the model is generated, nothing is downloaded.
-#  95. the export helpers and the reference from ONNX Runtime (python/dyne_export, issue #561): the rule
+#  97. the export helpers and the reference from ONNX Runtime (python/dyne_export, issue #561): the rule
 #      |got - expected| <= 1e-4 * (1 + |expected|) on written examples, the operator table, and, with onnx and
 #      onnxruntime installed (required when REQUIRE_ONNX=1), the export of a model made in the test (fixed shapes,
 #      weights in a separate file, check against the original, the record) and dyne-onnx-run against a reference
@@ -1964,14 +1967,27 @@ else
   echo "dyne-python      SKIP (no Python 3.8 or later)"
 fi
 
-echo "== [94] a dense ONNX model of 225 MiB of weights in a separate file, within 32 MiB (issue #561) =="
+echo "== [94] a part of a model without an implementation of Dyne's own, run by ONNX Runtime (issue #561) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx, onnxruntime" > /dev/null 2>&1; then
+  if FB_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-split --features onnxruntime --test fallback_blocks 2>&1); then
+    echo "onnx-fallback    PASS (the blocks are found and sized; ONNX Runtime runs one through the optional feature)"
+  else
+    printf '%s\n' "$FB_GOT"; echo "onnx-fallback    FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "onnx-fallback    FAIL (needs: pip install numpy onnx onnxruntime)"; fail=1
+else
+  echo "onnx-fallback    SKIP (numpy, onnx or onnxruntime not installed; the default build's tests of the blocks ran with cargo test)"
+fi
+
+echo "== [96] a dense ONNX model of 225 MiB of weights in a separate file, within 32 MiB (issue #561) =="
 if LM_GOT=$(cargo test -q --release -p dyne-split --test dense_stream_memory -- --ignored --nocapture 2>&1); then
   echo "onnx-large       PASS ($(printf '%s\n' "$LM_GOT" | grep '^memory-large:' | head -1))"
 else
   printf '%s\n' "$LM_GOT"; echo "onnx-large       FAIL (issue #561)"; fail=1
 fi
 
-echo "== [95] export helpers and the reference from ONNX Runtime (issue #561) =="
+echo "== [97] export helpers and the reference from ONNX Runtime (issue #561) =="
 cargo build -q --release -p dyne-split --bin dyne-onnx-run
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   if DE_GOT=$(cd python && "$PY" -m unittest tests/test_dyne_export.py 2>&1) \

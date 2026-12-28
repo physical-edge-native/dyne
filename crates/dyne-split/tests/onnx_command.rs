@@ -1,0 +1,174 @@
+//! An ONNX model of operators through the command (issue #561): `dyne partition model.onnx`, `dyne run`,
+//! `--input-shape`, `--task train`.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::*;
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-onnx-command-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn dyne(args: &[&str]) -> (Option<i32>, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap();
+    (o.status.code(), String::from_utf8_lossy(&o.stdout).replace('\r', ""), String::from_utf8_lossy(&o.stderr).replace('\r', ""))
+}
+
+fn ok(args: &[&str]) -> String {
+    let (code, out, err) = dyne(args);
+    assert_eq!(code, Some(0), "dyne {args:?}: {err}");
+    out
+}
+
+fn fails(args: &[&str], code: &str) -> String {
+    let (status, out, err) = dyne(args);
+    assert_eq!(status, Some(1), "dyne {args:?}: {out}");
+    assert!(err.starts_with(&format!("{{\"code\":\"{code}\",")), "dyne {args:?}: {err}");
+    err
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+/// A convolution, a rectifier, a pooling, a global average and a dense layer; the first dimension of the input is
+/// open when `open`.
+fn small_model(open: bool) -> Vec<u8> {
+    let constants = [tensor("w", &[4, 3, 3, 3], &numbers(1, 108), false), tensor("b", &[4], &numbers(2, 4), false), tensor("d", &[2, 4], &numbers(3, 8), false), tensor("e", &[2], &numbers(4, 2), false)];
+    let nodes = [
+        node("Conv", &["x", "w", "b"], "c", &[ints_attr("pads", &[1, 1, 1, 1])]),
+        node("Relu", &["c"], "r", &[]),
+        node("MaxPool", &["r"], "p", &[ints_attr("kernel_shape", &[2, 2]), ints_attr("strides", &[2, 2])]),
+        node("GlobalAveragePool", &["p"], "g", &[]),
+        node("Flatten", &["g"], "f", &[]),
+        node("Gemm", &["f", "d", "e"], "y", &[int_attr("transB", 1)]),
+    ];
+    let first = if open { None } else { Some(2) };
+    model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[first, Some(3), Some(6), Some(6)] }], &["y"], false, 20)
+}
+
+#[test]
+fn a_model_of_operators_is_split_run_and_equal_to_one_device() {
+    let dir = scratch("split");
+    let model = dir.join("net.onnx");
+    std::fs::write(&model, small_model(false)).unwrap();
+    let out = dir.join("out");
+    let text = ok(&["partition", s(&model), "--devices", "3", "-o", s(&out)]);
+    assert!(text.contains("3 parts"), "{text}");
+    // the output keeps the model, the graph of its points, and a plan whose parts are generated for the model's type
+    assert_eq!(std::fs::read(out.join("model.onnx")).unwrap(), std::fs::read(&model).unwrap());
+    let plan = read(&out.join("plan.json"));
+    assert_eq!(plan.matches("\"numeric\":\"f32\"").count(), 3, "{plan}");
+    assert!(plan.contains("\"task\":\"infer\""));
+    ok(&["verify", s(&out)]);
+    // analyze gives the same graph as the one the plan was made from
+    ok(&["analyze", s(&model), "-o", s(&dir.join("graph.dcg"))]);
+    assert_eq!(read(&dir.join("graph.dcg")), read(&out.join("graph.dcg")));
+    // one inference on the split: the outputs have the bits of one device, and something crossed between parts
+    let report = ok(&["run", s(&out), "--verify-single"]);
+    assert!(report.contains("model: one inference of the inputs of seed 1"), "{report}");
+    assert!(report.trim_end().ends_with("equal to one device bit for bit: yes"), "{report}");
+    assert!(report.contains(" bytes\n") && report.contains("part 0 to part "), "{report}");
+    // another input is another result; the same input the same bytes of output
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    assert_eq!(ok(&["run", s(&out), "--verify-single"]), report);
+    assert_ne!(sha(&ok(&["run", s(&out), "--input-seed", "9"])), sha(&report));
+    // the split does not change the result: one device gives the same outputs
+    let one = dir.join("one");
+    ok(&["partition", s(&model), "--devices", "1", "-o", s(&one)]);
+    assert_eq!(sha(&ok(&["run", s(&one)])), sha(&report));
+    // a model is one inference
+    fails(&["run", s(&out), "--steps", "5"], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_open_input_dimension_is_fixed_by_the_option() {
+    let dir = scratch("shape");
+    let model = dir.join("open.onnx");
+    std::fs::write(&model, small_model(true)).unwrap();
+    let none = dir.join("none");
+    assert!(fails(&["partition", s(&model), "--devices", "2", "-o", s(&none)], "E_DYNAMIC_SHAPE").contains("\"input\":\"x\""));
+    assert!(!none.exists());
+    // the bare shape is for the model's first input; naming the input is the same
+    let (bare, named) = (dir.join("bare"), dir.join("named"));
+    ok(&["partition", s(&model), "--devices", "2", "--input-shape", "2,3,6,6", "-o", s(&bare)]);
+    ok(&["partition", s(&model), "--devices", "2", "--input-shape", "x=2,3,6,6", "-o", s(&named)]);
+    for name in ["plan.json", "graph.dcg", "model.shapes"] {
+        assert_eq!(read(&bare.join(name)), read(&named.join(name)), "{name}");
+    }
+    assert_eq!(read(&bare.join("model.shapes")), "x=2,3,6,6\n");
+    // with the dimension fixed to the closed model's, it is the closed model's graph, and the run needs nothing more
+    let closed = dir.join("closed.onnx");
+    std::fs::write(&closed, small_model(false)).unwrap();
+    ok(&["analyze", s(&closed), "-o", s(&dir.join("closed.dcg"))]);
+    assert_eq!(read(&dir.join("closed.dcg")), read(&bare.join("graph.dcg")));
+    assert!(ok(&["run", s(&bare), "--verify-single"]).trim_end().ends_with("bit for bit: yes"));
+    // a larger batch is a larger graph
+    let larger = dir.join("larger");
+    ok(&["partition", s(&model), "--devices", "2", "--input-shape", "3,3,6,6", "-o", s(&larger)]);
+    assert!(read(&larger.join("graph.dcg")).len() > read(&bare.join("graph.dcg")).len());
+    // weights kept in a file next to the model go into the output directory with it, and the run finds them
+    let weights = numbers(1, 108);
+    let mut data = vec![0u8; 8];
+    data.extend(weights.iter().flat_map(|v| (*v as f32).to_le_bytes()));
+    std::fs::write(dir.join("conv.bin"), &data).unwrap();
+    let apart = dir.join("apart.onnx");
+    std::fs::write(&apart, common::model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[4, 3, 3, 3], "conv.bin", 8, 108 * 4)], &[1, 3, 6, 6], false)).unwrap();
+    let out_apart = dir.join("out-apart");
+    ok(&["partition", s(&apart), "--devices", "2", "-o", s(&out_apart)]);
+    assert_eq!(std::fs::read(out_apart.join("conv.bin")).unwrap(), data);
+    assert!(ok(&["run", s(&out_apart), "--verify-single"]).trim_end().ends_with("bit for bit: yes"));
+    // wrong shapes
+    for shape in ["2,x,6,6", "2,0,6,6", "=2,3,6,6"] {
+        fails(&["partition", s(&model), "--devices", "2", "--input-shape", shape, "-o", s(&none)], "E_BAD_INPUT");
+    }
+    fails(&["partition", s(&model), "--devices", "2", "--input-shape", "x=2,3,6,6", "--input-shape", "x=2,3,6,6", "-o", s(&none)], "E_BAD_INPUT");
+    fails(&["partition", s(&model), "--devices", "2", "--input-shape", "2,5,6,6", "-o", s(&none)], "E_BAD_INPUT");
+    assert!(!none.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unsupported_operators_and_the_training_task() {
+    let dir = scratch("other");
+    // an operator outside the table: every one is listed, nothing is written
+    let odd = dir.join("odd.onnx");
+    std::fs::write(&odd, model(&[node("Frobnicate", &["x"], "m", &[]), node("Relu", &["m"], "y", &[])], &[], &[1, 4], false)).unwrap();
+    let none = dir.join("none");
+    let err = fails(&["partition", s(&odd), "--devices", "2", "--fallback", "forbid", "-o", s(&none)], "E_UNSUPPORTED_OP");
+    assert!(err.contains("\"op\":\"Frobnicate\""), "{err}");
+    // by default such an operator may be handed to another runtime, which needs the shape of what it gives; this
+    // file does not declare it, and the error names the node
+    let err = fails(&["partition", s(&odd), "--devices", "2", "-o", s(&none)], "E_DYNAMIC_SHAPE");
+    assert!(err.contains("Frobnicate"), "{err}");
+    assert_eq!(dyne(&["partition", s(&odd), "--devices", "2", "--fallback", "auto", "-o", s(&none)]).2, err);
+    // for training nothing is handed over: the operator is listed
+    assert!(fails(&["partition", s(&odd), "--devices", "2", "--task", "train", "-o", s(&none)], "E_UNSUPPORTED_OP").contains("Frobnicate"));
+    assert!(!none.exists());
+    // the training task counts a training step: another graph and another plan than inference, recorded as such
+    let model = dir.join("net.onnx");
+    std::fs::write(&model, small_model(false)).unwrap();
+    let (infer, train) = (dir.join("infer"), dir.join("train"));
+    ok(&["partition", s(&model), "--devices", "2", "-o", s(&infer)]);
+    ok(&["partition", s(&model), "--devices", "2", "--task", "train", "--optimizer", "adam", "-o", s(&train)]);
+    assert_ne!(read(&infer.join("graph.dcg")), read(&train.join("graph.dcg")));
+    let plan = read(&train.join("plan.json"));
+    assert!(plan.contains("\"task\":\"train\"") && plan.contains("\"training\":\"bit_exact\""), "{plan}");
+    ok(&["verify", s(&train)]);
+    // running training steps of such a model is not in the command: it says so instead of running an inference
+    assert!(fails(&["run", s(&train)], "E_MODE_UNSUPPORTED").contains("train"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
