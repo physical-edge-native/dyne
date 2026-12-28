@@ -1036,8 +1036,8 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
 }
 
 /// A directory of the task `train` under `dyne run --runtime`: its training steps with the events of the file
-/// ([`crate::heal_train`]). With `--verify-single` and the guarantee `bit_exact`, the parameters and the optimizer's
-/// state at the end are compared with as many steps on one device, whatever was lost on the way.
+/// ([`crate::heal_train`]). With `--verify-single` and the guarantee `bit_exact`, the loss, the parameters and the optimizer's
+/// state after every step are compared with the same step on one device, whatever was lost on the way.
 fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let (plan, input, devices, settings) = crate::commands::training_of(dir)?;
     let (heal, _, prepared_with_healing) = healing_of(dir, &plan)?;
@@ -1069,7 +1069,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's model again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }
     check_names(&rt, &devices, prepared.partitioned.demand.units.len(), false)?;
-    let (stepper, header) = crate::heal_train::TrainStepper::new(&input, &prepared.partitioned, &settings, &args.training, heal.checkpoint_interval)?;
+    let (stepper, header) = crate::heal_train::TrainStepper::new(&input, &prepared.partitioned, &settings, &args.training, heal.checkpoint_interval, args.verify_single || !bit_exact)?;
     let stepper = Rc::new(stepper);
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
@@ -1099,12 +1099,16 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     if !finite {
         text += "a loss, a gradient or a parameter was not finite: the training blew up, so no comparison of it counts\n";
     }
-    let verified = if args.verify_single { Some(finite && end.same(&stepper.on_one_device(steps)?)?) } else { None };
+    let differences = stepper.differences(steps);
+    let verified = differences.filter(|_| args.verify_single).map(|d| finite && d.2);
+    if let (Some((now, worst, _)), false) = (differences, bit_exact) {
+        text += &crate::commands::differences_text(&now, &worst);
+    }
     if let Some(v) = verified {
         text += &std::format!("equal to one device bit for bit: {}\n", if v { "yes" } else { "NO" });
     }
     if let Some(path) = &args.stats {
-        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: None, largest_difference: None, text: String::new() };
+        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: differences.map(|d| d.0), largest_difference: differences.map(|d| d.1), text: String::new() };
         // the statistics of any run under self-healing, with those of the training in front; it has no unit values
         let rest = stats_json(&stats, &record, &[], &plans);
         let rest = rest.replacen(&std::format!("\"values_sha256\":\"{}\"", crate::sha256::sha256_hex(&[])), &std::format!("\"values_sha256\":\"{sha}\""), 1);

@@ -119,7 +119,8 @@ follow it.
 A run of training steps is a run under self-healing like any other: a step is one training step, and what is saved is
 the parameters and the optimizer's numbers. The bit-exact step does not depend on the split, so going back to a save
 and running on with another plan ends at the bits of an undisturbed run; tests check that for the three optimizers.
-Under the guarantee `deterministic` the sums depend on the split, so no such comparison is offered. `reconstruct` is
+Under the guarantee `deterministic` the sums depend on the split, so equality is not asked for; every step is also
+taken on one device, and the difference after the last step and the largest of all steps are reported. `reconstruct` is
 refused: parameters cannot be made up from the values at a part's interfaces.
 
 The memory for saves is an upper bound: of everything a unit holds, the share `(1 + s) / (2 + s)` is counted (`s`
