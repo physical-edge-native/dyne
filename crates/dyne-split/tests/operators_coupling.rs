@@ -8,9 +8,14 @@ mod common;
 
 use common::*;
 use dyne_split::coupling::{Kind, Rational};
-use dyne_split::opcoupling::{coupling_graph, coupling_graph_walked, point_graph, Grain, Options};
+use dyne_split::opcoupling::{coupling_graph, coupling_graph_walked, point_graph, Grain, OpCoupling, Options};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
+
+/// What a unit keeps, the values it holds for a time included.
+fn memory_of(c: &OpCoupling, u: u64) -> u64 {
+    c.graph.units()[u as usize].memory + c.graph.held().iter().filter(|h| h.unit == u).map(|h| h.bytes).sum::<u64>()
+}
 
 fn hz() -> Rational {
     Rational::new(10, 1).unwrap()
@@ -35,7 +40,7 @@ fn a_convolution_couples_each_output_to_its_window() {
     train.train = true;
     assert_eq!(coupling_graph(&g, &train).unwrap().graph.units()[4].compute, 4 + 8);
     // every unit keeps its own value; the kernel is shared by the three outputs and counted once per part
-    assert!(c.graph.units().iter().all(|u| u.memory == 8));
+    assert!(c.graph.units().iter().all(|u| memory_of(&c, u.id) == 8));
     assert_eq!(c.shared.len(), 1);
     assert_eq!((c.shared[0].name.as_str(), c.shared[0].bytes, &c.shared[0].units[..]), ("w", 16, &[4, 5, 6][..]));
     assert_eq!(c.part_memory(&[0, 0, 1, 1, 0, 1, 1], 2), [3 * 8 + 16, 4 * 8 + 16]);
@@ -77,7 +82,7 @@ fn a_small_convolutional_network_is_split_by_its_units() {
     let shared: Vec<(&str, u64)> = c.shared.iter().map(|s| (s.name.as_str(), s.bytes)).collect();
     assert_eq!(shared, [("w1", 36 * 4), ("b1", 16), ("w2", 144 * 4), ("b2", 16)]);
     // a dense output keeps its value, its 256 weights and its bias
-    assert_eq!(c.graph.units()[64 + 512].memory, 4 + 257 * 4);
+    assert_eq!(memory_of(&c, 64 + 512), 4 + 257 * 4);
     // the upper and the lower half of the image on two devices, the dense layer on the second
     let part: Vec<usize> = (0..g.points())
         .map(|p| match p {
@@ -87,8 +92,10 @@ fn a_small_convolutional_network_is_split_by_its_units() {
         })
         .collect();
     // both parts use both kernels: each is counted once in each part
-    let memory = c.part_memory(&part, 2);
-    let own: u64 = c.graph.units().iter().map(|u| u.memory).sum();
+    // (counted as in training, where a unit's values are in its memory: what two parts hold adds up)
+    let kept = coupling_graph(&g, &Options { train: true, ..Options::new(hz()) }).unwrap();
+    let memory = kept.part_memory(&part, 2);
+    let own: u64 = kept.graph.units().iter().map(|u| u.memory).sum();
     let kernels: u64 = c.shared.iter().map(|s| s.bytes).sum();
     assert_eq!(memory[0] + memory[1], own + 2 * kernels);
     // the plan's parts are the devices of the points: the split run has the bits of one device
@@ -256,13 +263,15 @@ fn an_embedding_table_is_in_the_memory_of_who_looks_it_up() {
     let g = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("tokens", 7, &[1, 3])], &["y"], false, 13), &[]).unwrap();
     for grain in [Grain::Element, Grain::Along { axis: 1 }] {
         let c = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: false }).unwrap();
+        let kept = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: true }).unwrap();
         let table = c.shared.iter().find(|s| s.name == "table").expect("a shared tensor");
         assert_eq!((table.bytes, table.units.len(), table.trainable), (160, 3, true));
         assert_eq!(c.graph.shared().iter().map(|s| s.bytes).max(), Some(160));
         // the three tokens on two devices: each holds the table; the products' device does not
         let parts: Vec<usize> = (0..c.graph.units().len()).map(|u| if u < 3 { u % 2 } else { 2 }).collect();
-        let memory = c.part_memory(&parts, 3);
-        let own = |p: usize| c.graph.units().iter().filter(|u| parts[u.id as usize] == p).map(|u| u.memory).sum::<u64>();
+        // (counted as in training, where a unit's values are in its memory)
+        let memory = kept.part_memory(&parts, 3);
+        let own = |p: usize| kept.graph.units().iter().filter(|u| parts[u.id as usize] == p).map(|u| u.memory).sum::<u64>();
         assert_eq!((memory[0] - own(0), memory[1] - own(1)), (160, 160));
         assert!(memory[2] - own(2) <= 32);
     }

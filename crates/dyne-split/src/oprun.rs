@@ -297,9 +297,29 @@ struct Split<'g> {
     backward: Vec<u64>,
     /// per device: the bytes it kept of the values already given back
     kept: Vec<u64>,
+    /// per value and device: the bytes of it held now; per device: of all values, and the most there was
+    now: Vec<Vec<u64>>,
+    held_now: Vec<u64>,
+    most: Vec<u64>,
 }
 
 impl Split<'_> {
+    /// After a node: what the devices hold now of the values it computed or read (`values`, no stored ones).
+    fn weigh(&mut self, values: impl IntoIterator<Item = usize>) {
+        for v in values {
+            let mut now = vec![0; self.nd];
+            self.count(v, &mut now);
+            let before = std::mem::replace(&mut self.now[v], now);
+            for d in 0..self.nd {
+                self.held_now[d] += self.now[v][d];
+                self.held_now[d] -= before.get(d).copied().unwrap_or(0);
+            }
+        }
+        for d in 0..self.nd {
+            self.most[d] = self.most[d].max(self.held_now[d]);
+        }
+    }
+
     /// Before value `v` of `len` elements is given or computed: who computes its elements, and that nobody else has
     /// them.
     fn open(&mut self, v: usize, len: usize) {
@@ -334,6 +354,9 @@ impl Split<'_> {
 
     /// After the last reader of value `v`.
     fn close(&mut self, v: usize) {
+        for (d, bytes) in std::mem::take(&mut self.now[v]).into_iter().enumerate() {
+            self.held_now[d] -= bytes;
+        }
         let mut kept = std::mem::take(&mut self.kept);
         self.count(v, &mut kept);
         self.kept = kept;
@@ -950,6 +973,9 @@ impl<'g> State<'g> {
     fn run_forward(&mut self) -> SplitResult<()> {
         let g = self.g;
         let done = if self.train { vec![Vec::new(); g.nodes.len()] } else { last_readers(g) };
+        if let Some(s) = self.split.as_mut().filter(|_| !self.train) {
+            s.weigh(g.inputs.iter().copied());
+        }
         for (k, node) in g.nodes.iter().enumerate() {
             let out = node.out;
             let elementwise = node.op.is_elementwise();
@@ -965,11 +991,13 @@ impl<'g> State<'g> {
                         self.forward(k, i, d);
                     }
                 }
+                self.weigh(k);
                 self.give_back(&done[k]);
                 continue;
             }
             if self.products(k) {
                 self.close_stored(k)?;
+                self.weigh(k);
                 self.give_back(&done[k]);
                 continue;
             }
@@ -991,9 +1019,27 @@ impl<'g> State<'g> {
                 return Err(e);
             }
             self.close_stored(k)?;
+            self.weigh(k);
             self.give_back(&done[k]);
         }
         Ok(())
+    }
+
+    /// What the devices hold after node `k` ([`Split::weigh`]).
+    fn weigh(&mut self, k: usize) {
+        let g = self.g;
+        // (a training step keeps everything)
+        let Some(s) = self.split.as_mut().filter(|_| !self.train) else { return };
+        let mut values: std::collections::BTreeSet<usize> = [g.nodes[k].out].into();
+        for v in g.nodes[k].op.operands() {
+            match &g.values[v].kind {
+                Kind::View(map) => values.extend(map.roots()),
+                _ => {
+                    values.insert(v);
+                }
+            }
+        }
+        s.weigh(values.into_iter().filter(|&v| !matches!(g.values[v].kind, Kind::Const { .. })));
     }
 
     /// Gives back the memory of values that nothing reads any more.
@@ -1257,7 +1303,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&'g [u
             let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
-            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd] };
+            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd] };
             g.inputs.iter().for_each(|&v| split.open(v, g.values[v].len()));
             Some(split)
         }
@@ -1312,6 +1358,9 @@ pub struct SplitRun {
     /// `memory_bytes[d]`: what device `d` keeps: the elements it owns, the elements it received, and the stored
     /// numbers (weights, constants) it reads.
     pub memory_bytes: Vec<u64>,
+    /// `most_held_bytes[d]`: the most bytes of given, computed and received values device `d` held at one time. A value is
+    /// given back after the last node that reads it. The stored numbers are not in it.
+    pub most_held_bytes: Vec<u64>,
 }
 
 fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
@@ -1349,7 +1398,7 @@ pub fn infer_split_with(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor
     let outputs = st.outputs();
     let s = st.split.expect("a split");
     let memory_bytes = memory(g, &s);
-    Ok(SplitRun { outputs, devices: s.nd, bytes: s.forward, memory_bytes })
+    Ok(SplitRun { outputs, devices: s.nd, bytes: s.forward, memory_bytes, most_held_bytes: s.most })
 }
 
 /// The result of one training step.
