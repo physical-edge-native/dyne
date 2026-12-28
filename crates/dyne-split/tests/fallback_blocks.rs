@@ -259,6 +259,9 @@ fn onnx_runtime_runs_a_block_and_gives_the_functions_values() {
     // a pinned version that is not the installed one stops the run; a wrong number of inputs too
     let pinned = OrtRunner::new(dir.join("model.onnx"), dir.join("work")).require_version("0.0.0");
     assert!(pinned.run(block, &[input.clone()]).unwrap_err().message.contains("0.0.0"));
+    // without being asked for, the version is the one the operators were compared with
+    assert!(versions.ends_with(dyne_split::fallback_ort::ORT_VERSION), "{versions}");
+    assert_eq!(Runner::versions(&runner), Some(versions));
     assert!(runner.run(block, &[]).is_err());
     // without the runner, the block is planned but not run
     let e = dyne_split::fallback::NoRunner.run(block, &[input]).unwrap_err();
