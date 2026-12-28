@@ -523,3 +523,54 @@ fn a_heavy_unit_goes_to_the_device_that_finishes_it_in_time() {
     // the planner fits the cloud device, planner and global unit together do not
     assert_eq!(go(&map(15_000_000_000)).err().expect("must stop").code.as_str(), "E_INFEASIBLE_COMPUTE");
 }
+
+/// A realtime split is not verified: its neighbours' values can arrive late, which the step's condition does not
+/// cover. The plan says so and warns; on one device nothing arrives late.
+#[test]
+fn a_realtime_split_does_not_claim_the_exact_steps_stability() {
+    let split = |t: &Template, mode: &str, devices: &str| {
+        let mut settings = Settings::default();
+        settings.set("mode", mode).unwrap();
+        // (a microcontroller here is too slow for the step's own rate)
+        settings.set("deadline_s", if mode == "realtime" { "1" } else { "none" }).unwrap();
+        partition_instance(t, &instance(&[16, 16]), &DeviceMapInput::from_yaml(devices).unwrap(), &settings, &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json())).plan
+    };
+    let two = "version: 1\nnetworks:\n  - {id: lan, kind: wired, latency_s: 0.0001, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n";
+    let one = "version: 1\nnetworks: []\ndevices:\n  - {id: a, class: cpu}\n";
+    for t in [equations::heat(), equations::wave()] {
+        let exact = split(&t, "exact", two).guarantees.stability;
+        let plan = split(&t, "realtime", two);
+        let late = &plan.guarantees.stability;
+        assert_eq!((exact.status.as_str(), late.status.as_str(), &late.method), ("verified", "unverified", &exact.method));
+        assert!(late.evidence.iter().any(|(k, v)| k == "realtime" && v.contains("arrive late")), "{:?}", late.evidence);
+        assert_eq!(plan.decisions.iter().filter(|d| d.rule == "W_STABILITY_UNVERIFIED").count(), 1);
+        let alone = split(&t, "realtime", one);
+        assert_eq!(alone.guarantees.stability.status, "verified");
+        assert!(alone.decisions.iter().all(|d| d.rule != "W_STABILITY_UNVERIFIED"));
+    }
+}
+
+/// `W_LATENCY_MARGIN`: a cut edge whose time scale is below twice what the latency asks for (10 times the latency).
+#[test]
+fn a_small_margin_over_the_latency_is_a_warning() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, Kind, Reach, Timescale, Unit};
+    use dyne_split::plan::{partition_graph, Provenance};
+    let made = |timescale: Rational, mode: &str| {
+        let units = (0..2u64).map(|u| {
+            let mut x = Unit::new(u, 0, 10, 10, r(1, 1));
+            x.pin = Some(["a", "b"][u as usize].to_string());
+            x
+        });
+        let c = |s, d| Coupling::new(s, d, r(1, 1), Timescale::Seconds(timescale), Kind::Info, 8);
+        let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units.collect(), vec![c(0, 1), c(1, 0)]).unwrap();
+        let y = "version: 1\nnetworks:\n  - {id: lan, kind: wired, latency_s: 0.01, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n";
+        let mut settings = Settings::default();
+        settings.set("mode", mode).unwrap();
+        partition_graph(&graph, &DeviceMapInput::from_yaml(y).unwrap(), &settings, &Provenance::direct(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json())).plan
+    };
+    let warned = |timescale, mode| made(timescale, mode).decisions.iter().filter(|d| d.rule == "W_LATENCY_MARGIN" && d.interface == Some(0)).count();
+    assert_eq!(warned(r(1, 10), "realtime"), 1, "0.1 s: just what 10 ms ask for");
+    assert_eq!(warned(r(199, 1000), "realtime"), 1);
+    assert_eq!(warned(r(2, 10), "realtime"), 0, "twice that");
+    assert_eq!(warned(r(1, 10), "exact"), 0, "the exact mode waits");
+}
