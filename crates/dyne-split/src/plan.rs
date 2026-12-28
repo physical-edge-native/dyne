@@ -1896,7 +1896,7 @@ impl PartitionPlan {
                 let i = &self.interfaces[f.interface];
                 let alone = table.flows.iter().filter(|g| (g.interface, g.from) == (f.interface, f.from)).count() == 1;
                 let bytes = if !alone {
-                    f.units.iter().map(|&u| value_bytes[u]).sum()
+                    f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum()
                 } else if f.from == i.a {
                     i.exchange.bytes_a_to_b
                 } else {
