@@ -62,6 +62,7 @@ use std::vec::Vec;
 
 pub use crate::dense::{Arithmetic, DenseLayer, Network};
 use crate::error::{SplitError, SplitResult};
+use crate::num::Format;
 
 /// The result of one training step.
 #[derive(Clone, Debug, PartialEq)]
@@ -829,6 +830,65 @@ fn same_shape(a: &Network, b: &Network) -> bool {
     a.layers.len() == b.layers.len() && a.layers.iter().zip(&b.layers).all(|(x, y)| x.n_in == y.n_in && x.n_out == y.n_out)
 }
 
+/// An optimizer's update of one number, for one step ([`apply_update`] has the formulas).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rule {
+    optimizer: Optimizer,
+    n: Format,
+    rate: f64,
+    momentum: f64,
+    /// Adam's `beta1`, `beta2` and `epsilon`; `1 - beta1` and `1 - beta2`; `1 - p1` and `1 - p2`.
+    betas: (f64, f64),
+    epsilon: f64,
+    rest: (f64, f64),
+    bias: (f64, f64),
+}
+
+impl Rule {
+    /// The rule of the next step, `powers` being [`OptimizerState::powers`] before it; second: the powers after it.
+    pub(crate) fn new(optimizer: Optimizer, n: Format, rate: f64, hyper: &Hyper, powers: (f64, f64)) -> SplitResult<(Rule, (f64, f64))> {
+        for (name, v, open_low) in [("momentum", hyper.momentum, false), ("beta1", hyper.beta1, false), ("beta2", hyper.beta2, false), ("epsilon", hyper.epsilon, true)] {
+            if !v.is_finite() || v < 0.0 || (!open_low && v >= 1.0) || (open_low && v == 0.0) {
+                return Err(SplitError::bad_input(name, "momentum, beta1 and beta2 are in [0, 1), epsilon is above 0"));
+            }
+        }
+        if !rate.is_finite() {
+            return Err(SplitError::bad_input("rate", "the learning rate must be a finite number"));
+        }
+        let betas = (n.round(hyper.beta1), n.round(hyper.beta2));
+        let after = if optimizer == Optimizer::Adam { (n.mul(powers.0, betas.0), n.mul(powers.1, betas.1)) } else { powers };
+        let rule = Rule {
+            optimizer,
+            n,
+            rate: n.round(rate),
+            momentum: n.round(hyper.momentum),
+            betas,
+            epsilon: n.round(hyper.epsilon),
+            rest: (n.sub(1.0, betas.0), n.sub(1.0, betas.1)),
+            bias: (n.sub(1.0, after.0), n.sub(1.0, after.1)),
+        };
+        Ok((rule, after))
+    }
+
+    /// The number after the step, from the number `w`, its gradient `g` and its state, which moves on.
+    #[inline]
+    pub(crate) fn each(&self, w: f64, g: f64, first: &mut f64, second: &mut f64) -> f64 {
+        let n = self.n;
+        match self.optimizer {
+            Optimizer::Sgd => n.sub(w, n.mul(self.rate, g)),
+            Optimizer::Momentum => {
+                *first = n.add(n.mul(self.momentum, *first), g);
+                n.sub(w, n.mul(self.rate, *first))
+            }
+            Optimizer::Adam => {
+                *first = n.add(n.mul(self.betas.0, *first), n.mul(self.rest.0, g));
+                *second = n.add(n.mul(self.betas.1, *second), n.mul(n.mul(self.rest.1, g), g));
+                n.sub(w, n.div(n.mul(self.rate, n.div(*first, self.bias.0)), n.add(n.sqrt(n.div(*second, self.bias.1)), self.epsilon)))
+            }
+        }
+    }
+}
+
 /// The optimizer's update of every weight and bias from its gradient: the network after the step and the state
 /// after it. Every value is updated by itself, from its own gradient and its own state, with single operations
 /// of the network's number format in this order (`g` the gradient, `r` the rate):
@@ -850,55 +910,33 @@ pub fn apply_update(net: &Network, gradients: &Network, rate: f64, hyper: &Hyper
     if !same_shape(gradients, net) || !fits {
         return Err(SplitError::bad_input("optimizer state", "the gradients and the optimizer's state must have the shape of the network"));
     }
-    for (name, v, open_low) in [("momentum", hyper.momentum, false), ("beta1", hyper.beta1, false), ("beta2", hyper.beta2, false), ("epsilon", hyper.epsilon, true)] {
-        if !v.is_finite() || v < 0.0 || (!open_low && v >= 1.0) || (open_low && v == 0.0) {
-            return Err(SplitError::bad_input(name, "momentum, beta1 and beta2 are in [0, 1), epsilon is above 0"));
-        }
-    }
-    if !rate.is_finite() {
-        return Err(SplitError::bad_input("rate", "the learning rate must be a finite number"));
-    }
     let n = net.arithmetic.format;
-    let r = n.round(rate);
+    let (rule, powers) = Rule::new(state.optimizer, n, rate, hyper, state.powers)?;
     let mut next = state.clone();
     next.steps += 1;
+    next.powers = powers;
     let mut out = net.clone();
     match state.optimizer {
         Optimizer::Sgd => out = update(net, gradients, rate),
         Optimizer::Momentum => {
-            let mu = n.round(hyper.momentum);
             let velocity = next.first.as_mut().expect("checked above");
-            let each = |w: &mut f64, g: f64, v: &mut f64| {
-                *v = n.add(n.mul(mu, *v), g);
-                *w = n.sub(*w, n.mul(r, *v));
-            };
             for ((ly, g), v) in out.layers.iter_mut().zip(&gradients.layers).zip(velocity.layers.iter_mut()) {
                 for k in 0..ly.w.len() {
-                    each(&mut ly.w[k], g.w[k], &mut v.w[k]);
+                    ly.w[k] = rule.each(ly.w[k], g.w[k], &mut v.w[k], &mut 0.0);
                 }
                 for k in 0..ly.bias.len() {
-                    each(&mut ly.bias[k], g.bias[k], &mut v.bias[k]);
+                    ly.bias[k] = rule.each(ly.bias[k], g.bias[k], &mut v.bias[k], &mut 0.0);
                 }
             }
         }
         Optimizer::Adam => {
-            let (b1, b2, eps) = (n.round(hyper.beta1), n.round(hyper.beta2), n.round(hyper.epsilon));
-            let (c1, c2) = (n.sub(1.0, b1), n.sub(1.0, b2));
-            next.powers = (n.mul(state.powers.0, b1), n.mul(state.powers.1, b2));
-            let (d1, d2) = (n.sub(1.0, next.powers.0), n.sub(1.0, next.powers.1));
             let (mean, square) = (next.first.as_mut().expect("checked above"), next.second.as_mut().expect("checked above"));
-            let each = |w: &mut f64, g: f64, m: &mut f64, s: &mut f64| {
-                *m = n.add(n.mul(b1, *m), n.mul(c1, g));
-                *s = n.add(n.mul(b2, *s), n.mul(n.mul(c2, g), g));
-                let step = n.div(n.mul(r, n.div(*m, d1)), n.add(n.sqrt(n.div(*s, d2)), eps));
-                *w = n.sub(*w, step);
-            };
             for (((ly, g), m), s) in out.layers.iter_mut().zip(&gradients.layers).zip(mean.layers.iter_mut()).zip(square.layers.iter_mut()) {
                 for k in 0..ly.w.len() {
-                    each(&mut ly.w[k], g.w[k], &mut m.w[k], &mut s.w[k]);
+                    ly.w[k] = rule.each(ly.w[k], g.w[k], &mut m.w[k], &mut s.w[k]);
                 }
                 for k in 0..ly.bias.len() {
-                    each(&mut ly.bias[k], g.bias[k], &mut m.bias[k], &mut s.bias[k]);
+                    ly.bias[k] = rule.each(ly.bias[k], g.bias[k], &mut m.bias[k], &mut s.bias[k]);
                 }
             }
         }
@@ -941,7 +979,6 @@ pub fn train_step_split(
 mod tests {
     use super::*;
     use crate::error::ErrorCode;
-    use crate::num::Format;
     use mlp_core::{ACT_ELU, ACT_LEAKY_RELU, ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_TANH};
 
     /// Deterministic numbers in (-1, 1) from a seed (a 64-bit linear congruential generator).
