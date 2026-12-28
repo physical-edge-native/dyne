@@ -68,7 +68,7 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
     }
     let wide = || SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions");
     let zero = |r: &TrafficRow| TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: r.centralized_baseline };
-    let mut out = Traffic { networks: plan.traffic.networks.iter().map(|(id, r)| (id.clone(), zero(r))).collect(), total: zero(&plan.traffic.total) };
+    let mut out = Traffic { networks: plan.traffic.networks.iter().map(|(id, r)| (id.clone(), zero(r))).collect(), total: zero(&plan.traffic.total), per_inference: None };
     for m in run.measured {
         let Some(i) = plan.interfaces.get(m.interface) else {
             return Err(SplitError::plan_invalid("REQ-TRAF-1", format!("interfaces[{}]", m.interface), "the run exchanged on an interface the plan does not have"));

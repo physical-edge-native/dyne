@@ -39,11 +39,13 @@ pub mod check;
 pub mod command;
 pub mod data;
 pub mod direct;
+pub mod inherit;
 pub mod kept;
 pub mod model;
 pub mod neighbors;
 pub mod places;
 pub mod replace;
+pub mod rows;
 pub mod run;
 pub mod stability;
 pub mod train;
@@ -1236,6 +1238,7 @@ impl Converted {
                 artifact: Some("global.json".to_string()),
                 artifact_sha256: self.model.global_text().map(|t| sha256_hex(t.as_bytes())),
                 form: Some("size_free".to_string()),
+                representative: None,
             });
             self.global_form = Some("size_free".to_string());
             global_ok = true;
