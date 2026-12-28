@@ -1,7 +1,7 @@
 # Public models converted into small models that talk only to their neighbours
 
-Status: 2026-12-28. GraphCast as a whole is converted with its trained weights (first section; the check on
-further real inputs is still running). The conversions by training that follow it are not usable in place of their originals.
+Status: 2026-12-28. GraphCast as a whole is converted with its trained weights (first section; on one of six
+real inputs one value misses the rule against ONNX Runtime, by that reference's own rounding). The conversions by training that follow it are not usable in place of their originals.
  Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
 GraphCast (not the whole of GraphCast) were converted by training.
 Written by an AI assistant (Claude Code) for issue #561.
@@ -16,18 +16,32 @@ its interfaces from its neighbours. A grid point is on the device of its nearest
 computes the 1,260 edges of the three coarsest levels of the mesh: in every round it receives the values of their
 162 vertices as they are, and returns the sums, which the small models add to their own before they update.
 
-Published weights (1 degree, 13 levels, mesh 2to5), 4 devices, one inference on a real ERA5 state. The rule is
-`|got - expected| <= 1e-4 (1 + |expected|)` for each of 5,408,280 values:
+Published weights (1 degree, 13 levels, mesh 2to5), 4 devices. The rule is `|got - expected| <= 1e-4 (1 + |expected|)`
+for each of 5,408,280 values, where "expected" is the original in ONNX Runtime 1.29.0 on one device with one thread.
+Six real ERA5 states of January 2022, close in time to each other:
 
-| compared with | largest `abs(got - expected) / (1 + abs(expected))` | values outside |
+| input | largest `abs(got - expected) / (1 + abs(expected))` | values outside |
 |---|---:|---:|
-| the original in ONNX Runtime 1.29.0, one device | 4.4e-5 | 0 |
-| the original in JAX, 32 bits | 6.4e-5 | 0 |
-| the original in JAX, 64 bits | 1.5e-5 | 0 |
+| the published one-step example (the one the export was checked on) | 2.4e-5 | 0 |
+| four-step example, window 1 | 4.4e-5 | 0 |
+| four-step example, window 3 | 3.5e-5 | 0 |
+| twelve-step example, window 5 | 7.0e-5 | 0 |
+| twelve-step example, window 8 | 2.6e-5 | 0 |
+| twelve-step example, window 11 | **1.13e-4** | **1** |
 
-An earlier version, which added up in 32 bits, failed on this input: 1.11e-4 from the 64-bit result, one value outside.
-Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once. Further real
-inputs are being checked, and this table is not complete until they are in it.
+**On the last input the rule is not met.** The original in 64 bits (JAX) says why, for the two inputs where it was run:
+
+| input | Dyne against 64 bits | ONNX Runtime against 64 bits |
+|---|---:|---:|
+| four-step example, window 1 | 1.5e-5 | 4.1e-5 |
+| twelve-step example, window 11 | 1.1e-5 | 1.11e-4 |
+
+The value outside is ONNX Runtime's own rounding error; the converted model is closer to the exact result than the
+reference is. Whether that counts as agreement depends on the reference chosen; the rule was not changed here.
+
+An earlier version, which added up in 32 bits, failed by its own error: 1.11e-4 from the 64-bit result on window 1.
+Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once. The same inputs
+on four devices in a line, another division, are still being run.
 
 Kind `structure_native`, all four conditions true. One inference sends 38.0 MB between the small models, 5.3 MB to the
 global model and 5.3 MB back. A cut of the vertices by their numbers would send 534 MB between them. An inference

@@ -75,6 +75,11 @@ pub struct HealSettings {
     pub checkpoint_interval: u64,
     /// On how many other devices a device saves its state. Default 1.
     pub replicas: usize,
+    /// The part of a unit's memory that is state to save, as a fraction. Default all of it. In training the
+    /// gradients are not state: of a parameter, its gradient and `s` numbers of the optimizer, `(1 + s) / (2 + s)`
+    /// is saved. That is taken of all a unit holds, so it is an upper bound (the values kept for the backward pass
+    /// are in it). Set by [`partition_with_fallbacks`] ([`HealSettings::for_split`]).
+    pub saved_share: (u64, u64),
     /// Every this many steps each part sends the sum of its values to the devices that keep its copies (used by
     /// [`Recovery::Reconstruct`]). Default 10.
     pub summary_interval: u64,
@@ -112,6 +117,7 @@ impl Default for HealSettings {
             recovery: None,
             checkpoint_interval: 100,
             replicas: 1,
+            saved_share: (1, 1),
             summary_interval: 10,
             switch_margin_steps: 3,
             heartbeat_interval_ns: 100 * NS_PER_MS,
@@ -129,6 +135,24 @@ impl Default for HealSettings {
 }
 
 impl HealSettings {
+    /// These settings for a split with `settings`: what is state to save depends on the task. Training goes back to
+    /// a save or starts again; parameters are not made up from their neighbours (`E_MODE_UNSUPPORTED`).
+    pub fn for_split(&self, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
+        let mut heal = self.clone();
+        if settings.task == "train" {
+            if heal.recovery == Some(Recovery::Reconstruct) {
+                return Err(SplitError::mode_unsupported("--recovery reconstruct", "the parameters of a lost part cannot be made up from the values at its interfaces; for --task train use rollback or none"));
+            }
+            let per_weight = match settings.optimizer.as_str() {
+                "momentum" => 1,
+                "adam" => 2,
+                _ => 0,
+            };
+            heal.saved_share = (1 + per_weight, 2 + per_weight);
+        }
+        Ok(heal)
+    }
+
     /// The silence after which a device is taken as lost.
     pub fn heartbeat_timeout(&self) -> u64 {
         self.heartbeat_timeout_ns.unwrap_or(3 * self.heartbeat_interval_ns)
@@ -364,7 +388,7 @@ pub fn fallback_path(device: &str) -> String {
 }
 
 /// The bytes of state of every part: the memory of its units.
-fn state_bytes(part: &Partitioned) -> Vec<u64> {
+fn state_bytes(part: &Partitioned, share: (u64, u64)) -> Vec<u64> {
     let mut out = alloc::vec![0u64; part.plan.parts.len()];
     // suspended units are on no part and hold no state to save
     if let Ok(of) = crate::suspend::part_of_units(&part.plan, part.demand.units.len()) {
@@ -373,8 +397,20 @@ fn state_bytes(part: &Partitioned) -> Vec<u64> {
                 out[p] = out[p].saturating_add(part.demand.units[u].memory);
             }
         }
+        // parameters that several units use are state only when they are trained
+        for (bytes, users) in part.demand.shared.iter().filter(|_| part.plan.task == "train").map(|s| (s.bytes, &s.units)) {
+            let mut on = alloc::vec![false; out.len()];
+            for u in users.iter().flat_map(|&(a, b)| a..=b) {
+                if let Some(seen) = on.get_mut(of[u]) {
+                    *seen = true;
+                }
+            }
+            for (o, _) in out.iter_mut().zip(on).filter(|x| x.1) {
+                *o = o.saturating_add(bytes);
+            }
+        }
     }
-    out
+    out.iter().map(|&b| (b as u128 * share.0 as u128).div_ceil(share.1.max(1) as u128) as u64).collect()
 }
 
 /// Where every part's state is saved: for the part's device, the alive devices it reaches directly, by the time
@@ -382,9 +418,10 @@ fn state_bytes(part: &Partitioned) -> Vec<u64> {
 ///
 /// With `count_memory` (the recovery goes back to saved state), a device also holds its own last save and the
 /// saves others send it, and all of that must fit in its share of memory: `E_INFEASIBLE_MEMORY` otherwise.
-pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, replicas: usize, memory_share: (u64, u64), count_memory: bool) -> Result<Vec<Vec<String>>, SplitError> {
+pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Vec<Vec<String>>, SplitError> {
     let graph = resource.graph();
-    let bytes = state_bytes(part);
+    let replicas = heal.replicas;
+    let bytes = state_bytes(part, heal.saved_share);
     let mut out = Vec::new();
     let mut held = alloc::vec![0u64; graph.devices.len()];
     for (p, pp) in part.plan.parts.iter().enumerate() {
@@ -781,7 +818,7 @@ pub fn prepare_with(
     let recovery = heal.recovery_in(&partitioned.plan.mode);
     let saves = recovery != Recovery::None;
     let rollback = recovery == Recovery::Rollback;
-    let checkpoint_on = if saves { checkpoint_devices(&partitioned, &base, heal.replicas, memory_share, rollback)? } else { alloc::vec![Vec::new(); partitioned.plan.parts.len()] };
+    let checkpoint_on = if saves { checkpoint_devices(&partitioned, &base, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); partitioned.plan.parts.len()] };
     let mut fallbacks = Vec::new();
     let mut single_points = Vec::new();
     for lost in base.devices.iter().filter(|d| d.observed.alive) {
@@ -806,7 +843,7 @@ pub fn prepare_with(
                 }
             }
             let mut part = part;
-            let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal.replicas, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
+            let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
             for (p, on) in checkpoint_on.iter().enumerate() {
                 part.plan.parts[p].checkpoint_on = on.clone();
             }
@@ -891,6 +928,7 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
+    let heal = heal.for_split(settings)?;
     let mut prepared = prepare_with(devices, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())?;
     prepared.matcher = Some(matcher_of(settings));
     Ok(prepared)
@@ -928,7 +966,7 @@ impl Prepared {
         // a graph given directly has no descriptions of parts, in the plan or in its fallback plans
         let mut more: Vec<(String, Vec<u8>)> = self.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
         more.extend(self.fallback_modules());
-        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, &crate::commands::graph_of(input, &crate::commands::PartitionSettings::default(), &self.partitioned)?)
+        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, crate::commands::graph_of(input, &crate::commands::PartitionSettings::default(), &self.partitioned)?.as_ref())
     }
 }
 

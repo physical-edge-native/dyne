@@ -26,7 +26,8 @@ mlp-core = { path = "../mlp-core", optional = true }
 # dyne-core's virtual network (loss, delay, partitions), for running a split over it (src/netrun.rs; std only)
 dyne-core = { path = "../dyne-core", optional = true }
 # runs split-actor.wasm on simulated boards (src/boards_sim.rs; std only); the version dyne-core uses
-wasmi = { version = "0.47", optional = true }
+# (without the default feature `wat`: the text form of WebAssembly is not read, and its parser is large)
+wasmi = { version = "0.47", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 dyne-native = { path = "../dyne-native" }

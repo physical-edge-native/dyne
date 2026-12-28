@@ -161,3 +161,79 @@ fn unknown_settings_are_said_and_the_other_claims_are_checked() {
     assert!(verify(&out).is_err());
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
+
+/// `dyne run` does not compute a plan that `dyne verify` refuses, unless it is told to leave the check out.
+#[test]
+fn a_run_refuses_a_plan_that_verify_refuses() {
+    let out = made("refuse", &["--checkpoint-interval", "2", "--allow-no-fallback"]);
+    let dir = out.to_str().unwrap();
+    dyne(&["run", dir]).unwrap();
+    let record = out.parent().unwrap().join("record");
+    dyne(&["run", dir, "--record", record.to_str().unwrap()]).unwrap();
+    edit(&out.join("plan.json"), |p| p.guarantees.stability.status = "unverified".to_string());
+    let refused = verify(&out).unwrap_err().to_json();
+    assert_eq!(dyne(&["run", dir]).unwrap_err(), refused);
+    assert_eq!(dyne(&["run", dir, "--record", record.to_str().unwrap()]).unwrap_err(), refused);
+    dyne(&["run", dir, "--skip-verify"]).unwrap();
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}
+
+/// What a self-healing run observed does not make its directory unusable; a resource.yaml changed by hand does.
+#[test]
+fn a_directory_can_be_run_again_after_a_run_that_lost_a_device() {
+    let out = made("again", &["--checkpoint-interval", "2", "--allow-no-fallback"]);
+    let dir = out.to_str().unwrap();
+    let events = out.parent().unwrap().join("runtime.yaml");
+    std::fs::write(&events, "version: 1\nstep_s: 1\nevents:\n  - {step: 1, stop_device: b}\n").unwrap();
+    let before = std::fs::read_to_string(out.join("resource.yaml")).unwrap();
+    dyne(&["run", dir, "--runtime", events.to_str().unwrap()]).unwrap();
+    assert_ne!(std::fs::read_to_string(out.join("resource.yaml")).unwrap(), before);
+    dyne(&["run", dir, "--verify-single"]).unwrap();
+    // verify is strict, and says which of the two it is
+    assert!(verify(&out).unwrap_err().to_json().contains("changed by observation since the split"));
+    std::fs::write(out.join("resource.yaml"), before.replacen("1000000", "9000000", 1)).unwrap();
+    assert!(dyne(&["run", dir]).unwrap_err().contains("resource.yaml"));
+    let e = verify(&out).unwrap_err().to_json();
+    assert!(!e.contains("changed by observation"), "{e}");
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}
+
+/// With a part in fixed point the run sends values both ways and each side works out the flux of a cut face for
+/// itself. The plan says that, and claims neither an owner of the flux nor conservation. On this grid the cut has
+/// more faces than units beside it, so the two ways of counting differ.
+#[test]
+fn a_plan_with_a_part_in_fixed_point_says_what_its_run_exchanges() {
+    let dir = std::env::temp_dir().join(format!("dyne-verify-rules-{}-fixed", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("heat.toml"), HEAT.replace("[16]", "[10, 6]").replace("[[0]]", "[[0, 0]]")).unwrap();
+    let map = |formats: [&str; 3]| {
+        let mut text = DEVICES.replace("id: b,", "id: b, sensors: [temperature],").replace("id: c,", "id: c, sensors: [temperature],");
+        for (id, format) in ["a", "b", "c"].iter().zip(formats) {
+            text = text.replace(&format!("id: {id}, "), &format!("id: {id}, numeric: {format}, "));
+        }
+        text
+    };
+    let mut bytes = Vec::new();
+    for (name, formats) in [("float", ["f64"; 3]), ("mixed", ["q15.16", "f64", "q7.24"]), ("one", ["f64", "f64", "q15.16"])] {
+        std::fs::write(dir.join("device.yaml"), map(formats)).unwrap();
+        let out = dir.join(name);
+        dyne(&["partition", dir.join("heat.toml").to_str().unwrap(), "--devices", dir.join("device.yaml").to_str().unwrap(), "-o", out.to_str().unwrap()]).unwrap();
+        let ran = dyne(&["run", out.to_str().unwrap(), "--verify-single"]).unwrap();
+        assert!(ran.trim_end().ends_with("yes"), "{ran}");
+        let plan = PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+        let fixed = name != "float";
+        for i in &plan.interfaces {
+            assert_eq!(i.exchange.form, if fixed { dyne_split::plan::Form::Values } else { dyne_split::plan::Form::Flux }, "{name}");
+            assert_eq!(i.owner.is_none(), fixed, "{name}");
+        }
+        assert_eq!(plan.guarantees.conservation.is_empty(), fixed, "{name}");
+        bytes.push(plan.interfaces.iter().map(|i| i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a).sum::<u64>());
+        // a claim of conservation put back is refused
+        if fixed {
+            edit(&out.join("plan.json"), |p| p.guarantees.conservation = vec![dyne_split::plan::Conservation { quantity: "heat".to_string(), method: "shared_flux".to_string() }]);
+            assert!(verify(&out).unwrap_err().to_json().contains("REQ-SP-3"));
+        }
+    }
+    assert!(bytes[1] < bytes[0], "{bytes:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

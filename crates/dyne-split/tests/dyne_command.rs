@@ -896,10 +896,10 @@ fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iteratio
     let (one, other) = (read(&dir.join("usual").join("plan.json")), read(&dir.join("close").join("plan.json")));
     assert!(other.contains("\"tolerance\":\"1/10000000000\""), "{other}");
     assert_ne!(between(&one, "\"config_sha256\":\"", "\""), between(&other, "\"config_sha256\":\"", "\""));
-    // too few exchanges: the run says it did not converge, and fails when it is to be verified
+    // too few exchanges: the run did not converge, and that is an error; what was run is in the statistics
     let few = dir.join("few");
     ok(&["partition", s(&poisson), "--devices", "4", "--set", "solve_max_exchanges=5", "-o", s(&few)]);
-    assert!(ok(&["run", s(&few), "--stats", s(&stats)]).contains("within the plan's tolerance: NO"));
+    assert!(fails(&["run", s(&few), "--stats", s(&stats)], "E_MODE_UNSUPPORTED").contains("within the plan's tolerance: NO"));
     assert!(read(&stats).contains("\"solve\":{\"converged\":false,"));
     assert!(!dyne(&["run", s(&few), "--verify-single"]).status.success());
     // values that mean nothing, a problem that is not solved by iteration, and a split without an interface
@@ -910,7 +910,11 @@ fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iteratio
     let heat = dir.join("heat.toml");
     std::fs::write(&heat, HEAT).unwrap();
     fails(&["partition", s(&heat), "--devices", "2", "--set", "solve_tolerance=1e-8", "-o", s(&none)], "E_BAD_INPUT");
-    fails(&["partition", s(&poisson), "--devices", "1", "--set", "solve_tolerance=1e-8", "-o", s(&none)], "E_MODE_UNSUPPORTED");
+    let one = dir.join("one");
+    ok(&["partition", s(&poisson), "--devices", "1", "--set", "solve_tolerance=1e-8", "-o", s(&one)]);
+    let stats = dir.join("one.json");
+    ok(&["run", s(&one), "--stats", s(&stats)]);
+    assert!(read(&stats).contains("\"tolerance\":1e-8"), "{}", read(&stats));
     // a heat run in the exact mode sends what its plan states, class by class
     let out = dir.join("heat");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
@@ -1131,5 +1135,22 @@ fn settings_without_effect_are_refused() {
         let e = fails(&["run", s(&out), extra[0], extra[1]], "E_BAD_INPUT");
         assert!(e.contains(extra[0]), "{e}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A solve that used up its iterations is not a success, whether or not it is compared with one device.
+#[test]
+fn a_solve_that_does_not_converge_is_an_error() {
+    let dir = scratch("not-converged");
+    let (poisson, few, stats) = (dir.join("poisson.toml"), dir.join("few"), dir.join("stats.json"));
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [8, 8]\nspacing = 1\ndt = 1\nsteps = 1\n\n[coefficients]\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+    ok(&["partition", s(&poisson), "--devices", "3", "--set", "solve_max_exchanges=5", "-o", s(&few)]);
+    for more in [&["--stats", s(&stats)][..], &["--verify-single"], &["--runtime", s(&dir.join("runtime.yaml"))]] {
+        let e = fails(&[&["run", s(&few)][..], more].concat(), "E_MODE_UNSUPPORTED");
+        assert!(e.contains("did not reach the plan's tolerance"), "{e}");
+    }
+    // the statistics of what was run are there all the same
+    assert!(read(&stats).contains("\"converged\":false"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

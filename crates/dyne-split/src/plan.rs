@@ -564,6 +564,9 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
+    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (a
+    /// problem's run does): the plan of such a split then says so, and claims no conservation.
+    pub values_in_fixed_point: bool,
     /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
     pub fixed_point_bound_worked_out: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
@@ -604,6 +607,7 @@ impl Default for PlanOptions {
             train_guarantee: None,
             fixed_point_run: None,
             fixed_point_bound_worked_out: None,
+            values_in_fixed_point: false,
             realtime_tolerance: None,
             substeps: 1,
             unit_substeps: Vec::new(),
@@ -728,6 +732,7 @@ pub fn build_plan_with_means(
     let step = m.step_rate_hz;
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
+    let both_compute = options.values_in_fixed_point && m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
     for i in &m.interfaces {
         let direction = match (i.a_to_b.bytes > 0, i.b_to_a.bytes > 0) {
             (true, false) => Flow::AToB,
@@ -761,7 +766,8 @@ pub fn build_plan_with_means(
             a: i.a,
             b: i.b,
             kind: i.kind,
-            owner: i.owner,
+            // (each side computes the flux for itself where a part is in fixed point: no owner)
+            owner: if both_compute { None } else { i.owner },
             variables: i.variables,
             bytes: i.a_to_b.bytes.max(i.b_to_a.bytes),
             rate_hz: i.rate_hz,
@@ -1364,7 +1370,16 @@ fn decisions(
             coefficient_note
         );
         out.push(Decision { interface: Some(pi.id), rule: "REQ-SP-7".to_string(), source, evidence, alternatives: alternatives.clone(), text });
-        if pi.kind == Kind::Flux {
+        if pi.kind == Kind::Flux && pi.owner.is_none() {
+            out.push(Decision {
+                interface: Some(pi.id),
+                rule: "REQ-SP-3".to_string(),
+                source: vec!["equation".to_string(), "device".to_string()],
+                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), "none".to_string())],
+                alternatives: Vec::new(),
+                text: format!("Flux edges are cut here ({} faces) and a part computes in fixed point: values go both ways and each side works out the flux for itself, so conservation is not claimed.", pi.variables),
+            });
+        } else if pi.kind == Kind::Flux {
             out.push(Decision {
                 interface: Some(pi.id),
                 rule: "REQ-SP-3".to_string(),
@@ -1990,6 +2005,9 @@ pub struct Partitioned {
     /// For a model of operators: the coupling graph that was split, with the unit of every point.
     #[cfg(feature = "std")]
     pub operators: Option<std::sync::Arc<crate::opcoupling::OpCoupling>>,
+    /// The coupling graph that was split, where making it again would read the whole model again (a dense network
+    /// read in a stream); `None` otherwise.
+    pub graph: Option<alloc::sync::Arc<crate::coupling::CouplingGraph>>,
     /// The canonical `resource.yaml` the split was made against.
     pub resource_yaml: String,
     pub matching: Matching,
@@ -2053,26 +2071,39 @@ pub fn partition_graph(
     if direct {
         demand.edges.edit(|e| e.span = 1);
     }
-    let mut matching = crate::matching::match_split(&demand, &supply, settings);
-    let mut supply = supply;
-    if power {
-        // the same matching over the paths of least power; the better of the two is taken (the fastest paths
-        // when equal), and its failure is reported only if both fail
-        let frugal = Supply::from_device_graph_least_power(&device_graph);
-        if frugal != supply {
-            let other = crate::matching::match_split(&demand, &frugal, settings);
-            let take = match (&matching, &other) {
-                (Ok(a), Ok(b)) => b.objective < a.objective,
-                (Err(_), Ok(_)) => true,
-                _ => false,
-            };
-            if take {
-                matching = other;
-                supply = frugal;
+    let matched = |demand: &Demand| -> Result<(Matching, Supply), SplitError> {
+        let matching = crate::matching::match_split(demand, &supply, settings);
+        if power {
+            // the same matching over the paths of least power; the better of the two is taken (the fastest paths
+            // when equal), and its failure is reported only if both fail
+            let frugal = Supply::from_device_graph_least_power(&device_graph);
+            if frugal != supply {
+                let other = crate::matching::match_split(demand, &frugal, settings);
+                let take = match (&matching, &other) {
+                    (Ok(a), Ok(b)) => b.objective < a.objective,
+                    (Err(_), Ok(_)) => true,
+                    _ => false,
+                };
+                if take {
+                    return Ok((other?, frugal));
+                }
             }
         }
+        Ok((matching?, supply.clone()))
+    };
+    let (mut matching, mut supply_used) = matched(&demand)?;
+    let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
+    if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
+        // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
+        exchange_values(&mut demand);
+        let first = matching;
+        (matching, supply_used) = matched(&demand)?;
+        if !computes_in_fixed(&matching) {
+            // only a split without such a part is better now, and that one would exchange fluxes: keep the first
+            matching = crate::matching::describe_assignment(&demand, &supply_used, settings, &first.device)?;
+        }
     }
-    let matching = matching?;
+    let supply = supply_used;
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),
@@ -2092,7 +2123,7 @@ pub fn partition_graph(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand, supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2340,6 +2371,22 @@ pub fn partition_graph_with_weights(
     let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
     p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
     Ok(p)
+}
+
+/// Whether device `d` computes its part in fixed point.
+pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -> bool {
+    matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
+}
+
+/// The demand of a problem with a part in fixed point. Its run ([`crate::fixed_run`]) and the parts' modules send
+/// values both ways, and each side works out the flux of a cut face for itself, in its own format. What one side
+/// loses is then not to the bit what the other gains, so nothing is claimed to be conserved. (REQ-SP-3 asks for
+/// one flux per face from the owner; in fixed point that is still to be made.)
+pub(crate) fn exchange_values(demand: &mut Demand) {
+    for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
+        f.flux_form = false;
+        f.conserved = None;
+    }
 }
 
 /// What a template's stability conditions give for a problem's values, and the most small steps a place takes

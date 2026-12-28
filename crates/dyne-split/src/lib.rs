@@ -79,6 +79,8 @@ pub mod heal;
 pub mod heal_cmd;
 #[cfg(feature = "std")]
 pub mod heal_run;
+#[cfg(feature = "std")]
+pub mod heal_train;
 pub mod instructions;
 pub mod json;
 #[cfg(feature = "std")]
