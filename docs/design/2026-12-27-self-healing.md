@@ -124,3 +124,10 @@ refused: parameters cannot be made up from the values at a part's interfaces.
 
 The memory for saves is an upper bound: of everything a unit holds, the share `(1 + s) / (2 + s)` is counted (`s`
 numbers of optimizer state per weight), since the gradient is not state.
+
+## Inference (2026-12-28)
+
+For a network or an ONNX model a step is one inference of an input of its own. An inference needs nothing of the
+ones before it, so nothing is saved, and after a loss the unfinished inference is computed under the fallback plan.
+Every answer has the bits of one device. A directory with a model that has no such run (a joint tree, a converted
+model) is refused; before, it could be taken for a graph given directly, whose units only count their steps.

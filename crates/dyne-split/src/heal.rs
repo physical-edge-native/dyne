@@ -135,6 +135,17 @@ impl Default for HealSettings {
 }
 
 impl HealSettings {
+    /// [`HealSettings::for_split`] for a given input. An inference has no state: nothing is saved and nothing can be
+    /// made up, whatever way of restoring was asked for.
+    pub fn for_input(&self, input: &crate::commands::Input, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
+        use crate::commands::Input;
+        let mut heal = self.for_split(settings)?;
+        if settings.task != "train" && matches!(input, Input::Network { .. } | Input::Onnx { .. } | Input::Operators { .. }) {
+            heal.recovery = Some(Recovery::None);
+        }
+        Ok(heal)
+    }
+
     /// These settings for a split with `settings`: what is state to save depends on the task. Training goes back to
     /// a save or starts again; parameters are not made up from their neighbours (`E_MODE_UNSUPPORTED`).
     pub fn for_split(&self, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
@@ -355,6 +366,8 @@ pub struct RunStats {
     pub direction_switches: Vec<u64>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
+    /// Heartbeats that came from devices the device map does not list, per sender. They change nothing.
+    pub strangers: Vec<(String, u64)>,
     /// What the parts sent in bytes per second, in the plan's classes ([`crate::traffic`]), over all plans that
     /// ran, each weighted by its steps; a step that was computed again counts again. Heartbeats, saved states and
     /// messages sent again (counted in `interfaces`) are not in it. `None` for a run of no steps.
@@ -846,6 +859,9 @@ fn prepare(
     ahead: Option<SideBySide>,
 ) -> Result<Prepared, SplitError> {
     // units are left out only where the settings allow it (a first split: only on request)
+    if heal.global_replica {
+        return Err(SplitError::mode_unsupported("global_replica", "a copy of the global component on another device is not implemented; the fallback plan puts the component on another device after a loss"));
+    }
     let any_suspend = suspend;
     let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;
@@ -988,7 +1004,7 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
-    let heal = heal.for_split(settings)?;
+    let heal = heal.for_input(input, settings)?;
     let split = |d: &DeviceMapInput| crate::commands::partition(input, d, settings);
     let side_by_side = |states: &[Resource]| -> Vec<Observed> {
         std::thread::scope(|scope| {

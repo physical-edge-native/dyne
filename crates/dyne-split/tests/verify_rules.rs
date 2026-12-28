@@ -131,6 +131,7 @@ fn the_guarantees_are_worked_out_again() {
         p.guarantees.equivalence_tolerance = Rational::new(1, 2);
     };
     assert_eq!(rule_after("tolerance", tolerance), "REQ-EX-1");
+    assert_eq!(rule_after("neighbours", |p| p.structure_native.neighbor_only = false), "REQ-SN-1");
     assert_eq!(rule_after("status", |p| p.guarantees.stability.status = "unverified".to_string()), "REQ-ST-1");
     assert_eq!(rule_after("evidence", |p| p.guarantees.stability.evidence[0].1 = "1/9".to_string()), "REQ-ST-1");
     assert_eq!(rule_after("conservation", |p| p.guarantees.conservation.clear()), "REQ-SP-3");
