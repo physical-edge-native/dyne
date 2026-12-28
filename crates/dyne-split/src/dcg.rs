@@ -32,6 +32,10 @@
 //! had. In the canonical form the weights' `file` and `offset` are left out: where a model's weights are stored
 //! is not part of the model, their SHA-256 is.
 //!
+//! Weights that several units use (a convolution's kernel, [`crate::coupling::SharedWeights`]) are in a last list,
+//! written only when there are any: `"shared":[{"bytes":B,"units":[[first,last],…]}]`. A part keeps them once if
+//! it has one of the units; they are not in the units' `memory`.
+//!
 //! `reach` is `{"kind":"finite","hops":N}`, `{"kind":"decaying","length":"n/d"}` or `{"kind":"global"}`;
 //! `timescale_s` is `"n/d"` or `"inf"`; `kind` is `flux`, `constraint` or `info`.
 //!
@@ -153,6 +157,15 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         for (i, b) in g.blocks().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
             o.push_str(&b.text(labels));
+        }
+    }
+    // likewise the weights that several units use
+    if !g.shared().is_empty() {
+        o.push_str("\n],\n\"shared\":[");
+        for (i, w) in g.shared().iter().enumerate() {
+            o.push_str(if i == 0 { "\n" } else { ",\n" });
+            let ranges: Vec<String> = w.units.iter().map(|&(a, b)| format!("[{a},{b}]")).collect();
+            let _ = write!(o, "{{\"bytes\":{},\"units\":[{}]}}", w.bytes, ranges.join(","));
         }
     }
     o.push_str("\n]}\n");
@@ -419,13 +432,30 @@ fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
     Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv })
 }
 
+fn shared_of(v: &Value, i: usize) -> Result<crate::coupling::SharedWeights, GraphError> {
+    let place = format!("shared[{i}]");
+    members(v, &place, &["bytes", "units"])?;
+    let expected = "expected a list of ranges [first, last]";
+    let Some(ranges) = need(v, &place, "units")?.as_arr() else {
+        return bad(&format!("{place}.units"), expected);
+    };
+    let mut units = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match r.as_arr().map(|a| a.iter().map(|x| x.as_u64()).collect::<Vec<_>>()).as_deref() {
+            Some([Some(a), Some(b)]) => units.push((*a, *b)),
+            _ => return bad(&format!("{place}.units"), expected),
+        }
+    }
+    Ok(crate::coupling::SharedWeights { bytes: int(v, &place, "bytes")?, units })
+}
+
 /// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
 pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     let v = match json::parse(text) {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -437,11 +467,16 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     let fields = list("fields")?.iter().enumerate().map(|(i, x)| field_of(x, i)).collect::<Result<Vec<_>, _>>()?;
     let units = list("units")?.iter().enumerate().map(|(i, x)| unit_of(x, i)).collect::<Result<Vec<_>, _>>()?;
     let couplings = list("couplings")?.iter().enumerate().map(|(i, x)| coupling_of(x, i)).collect::<Result<Vec<_>, _>>()?;
-    if v.get("blocks").is_none() {
-        return CouplingGraph::new(fields, units, couplings);
+    let g = if v.get("blocks").is_none() {
+        CouplingGraph::new(fields, units, couplings)?
+    } else {
+        let blocks = list("blocks")?.iter().enumerate().map(|(i, x)| block_of(x, i)).collect::<Result<Vec<_>, _>>()?;
+        CouplingGraph::with_blocks(fields, units, couplings, blocks)?
+    };
+    if v.get("shared").is_none() {
+        return Ok(g);
     }
-    let blocks = list("blocks")?.iter().enumerate().map(|(i, x)| block_of(x, i)).collect::<Result<Vec<_>, _>>()?;
-    CouplingGraph::with_blocks(fields, units, couplings, blocks)
+    g.with_shared(list("shared")?.iter().enumerate().map(|(i, x)| shared_of(x, i)).collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too.
@@ -585,5 +620,31 @@ mod tests {
         assert!(from_text(&text.replace("\"kind\": \"info\"", "\"kind\": \"heat\"")).is_err());
         assert!(from_text(&text.replace("\"id\": 1", "\"id\": 2")).is_err());
         assert!(from_text("{").unwrap_err().place.starts_with("line "));
+    }
+
+    #[test]
+    fn weights_that_several_units_use_are_written_read_and_hashed_only_when_there_are_any() {
+        use crate::coupling::{Coupling, Field, Kind, Reach, SharedWeights, Timescale, Unit};
+        use crate::rational::Rational;
+        let units = (0..6).map(|u| Unit::new(u, 0, 1, 8, Rational::ONE)).collect::<Vec<_>>();
+        let plain = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, vec![Coupling::new(0, 5, Rational::ONE, Timescale::Inf, Kind::Info, 8)]).unwrap();
+        let text = to_text(&plain);
+        assert!(!text.contains("shared"));
+        assert_eq!(to_text(&plain.clone().with_shared(Vec::new()).unwrap()), text);
+        let w = SharedWeights::of_units(100, [1, 2, 3, 5]);
+        assert_eq!(w.units, [(1, 3), (5, 5)]);
+        let small = SharedWeights { bytes: 7, units: vec![(0, 0)] };
+        let g = plain.clone().with_shared(vec![w.clone(), small.clone()]).unwrap();
+        assert_eq!(g.shared(), [small.clone(), w.clone()]);
+        assert!(to_text(&g).ends_with("\"shared\":[\n{\"bytes\":7,\"units\":[[0,0]]},\n{\"bytes\":100,\"units\":[[1,3],[5,5]]}\n]}\n"), "{}", to_text(&g));
+        assert_eq!(from_text(&to_text(&g)).unwrap(), g);
+        // part of the content, whatever order it is given in
+        assert_ne!(sha256_hex(&g), sha256_hex(&plain));
+        assert_eq!(sha256_hex(&g), sha256_hex(&plain.clone().with_shared(vec![small, w]).unwrap()));
+        assert_eq!(g.stripped().shared(), g.shared());
+        for wrong in [(0, vec![(0, 1)]), (8, vec![]), (8, vec![(2, 1)]), (8, vec![(4, 6)]), (8, vec![(0, 1), (2, 3)]), (8, vec![(3, 3), (0, 1)])] {
+            assert!(plain.clone().with_shared(vec![SharedWeights { bytes: wrong.0, units: wrong.1.clone() }]).is_err(), "{wrong:?}");
+        }
+        assert!(from_text(&to_text(&g).replace("[1,3]", "[1]")).is_err());
     }
 }

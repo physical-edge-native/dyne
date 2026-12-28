@@ -130,6 +130,24 @@ class Export(unittest.TestCase):
             self.assertFalse(wrong['check']['passed'])
             self.assertEqual(common.report(wrong), 1)
 
+    def test_an_export_whose_check_is_skipped_says_so(self):
+        from dyne_export import common, from_onnx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'published.onnx')
+            self.model(source)
+            out = os.path.join(tmp, 'out')
+            from_onnx.export(source, out, 'small', 'test', {'x': [1, 6]})
+            model = onnx.load(os.path.join(out, 'model.onnx'), load_external_data=False)
+            feeds = common.seeded_feeds(model, 1)
+            expected = common.run_onnx(os.path.join(out, 'model.onnx'), feeds)
+            record = common.check_and_record(out, 'small', 'published.onnx', 'test', expected, feeds, 'the original', skip_check=True)
+            self.assertIsNone(record['check']['passed'])
+            self.assertEqual(record['check']['worst'], [])
+            self.assertEqual(common.report(record), 2)
+            # what a later comparison needs is there
+            self.assertTrue(os.path.exists(os.path.join(out, 'input_0.pb')) and os.path.exists(os.path.join(out, 'expected_output_0.pb')))
+
     def test_an_open_dimension_left_open_and_sixteen_bit_weights(self):
         from dyne_export import common
         from onnx import TensorProto, numpy_helper

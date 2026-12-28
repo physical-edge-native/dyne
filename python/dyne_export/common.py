@@ -163,12 +163,17 @@ def seeded_feeds(model, seed=1, int_ranges=None):
     return feeds
 
 
-def check_and_record(out_dir, name, source, version, expected, feeds, original_framework, notes=()):
+def check_and_record(out_dir, name, source, version, expected, feeds, original_framework, notes=(), skip_check=False):
     """Step 4 of an export: runs out_dir/model.onnx in ONNX Runtime on `feeds`, compares every output with
     `expected` (the original framework's outputs on the same input, a list of arrays) by the rule of
     `dyne_export.reference`, and writes out_dir/export.json, the inputs and the expected outputs. Returns the
     record; `record['check']['passed']` says whether every output is within the rule. The ONNX Runtime version
-    must be the fixed one unless the environment variable DYNE_EXPORT_ANY_ORT is set."""
+    must be the fixed one unless the environment variable DYNE_EXPORT_ANY_ORT is set.
+
+    `skip_check`: the exported model is not run (for a model ONNX Runtime cannot load in this computer's
+    memory). The inputs and the expected outputs are still written, so that the comparison can be made on
+    another computer with `python -m dyne_export.reference`; the record then says `passed: null` and the
+    export counts as not checked."""
     import numpy as np
     import onnx
     import onnxruntime as ort
@@ -178,14 +183,15 @@ def check_and_record(out_dir, name, source, version, expected, feeds, original_f
                  f'(pip install onnxruntime=={reference.ORT_VERSION}, or set DYNE_EXPORT_ANY_ORT=1)')
     model_path = os.path.join(out_dir, 'model.onnx')
     data_path = os.path.join(out_dir, WEIGHTS_FILE)
-    got = run_onnx(model_path, feeds)
+    got = [None] * len(expected) if skip_check else run_onnx(model_path, feeds)
     if len(got) != len(expected):
         raise ValueError(f'the exported model has {len(got)} outputs and {len(expected)} expected values were given')
-    worst, passed = [], True
+    worst, passed = [], None if skip_check else True
     for k, (g, e) in enumerate(zip(got, expected)):
-        ok, w = reference.within(g, e, reference.MODEL_FACTOR)
-        passed &= ok
-        worst.append(w)
+        if not skip_check:
+            ok, w = reference.within(g, e, reference.MODEL_FACTOR)
+            passed &= ok
+            worst.append(w)
         reference.save_tensor(os.path.join(out_dir, f'expected_output_{k}.pb'), np.asarray(e))
     for k, (input_name, value) in enumerate(feeds.items()):
         reference.save_tensor(os.path.join(out_dir, f'input_{k}.pb'), value, input_name)
@@ -210,7 +216,7 @@ def check_and_record(out_dir, name, source, version, expected, feeds, original_f
             'against': original_framework,
             'rule': f'|got - expected| <= {reference.MODEL_FACTOR:g} * (1 + |expected|)',
             'worst': worst,
-            'passed': bool(passed),
+            'passed': None if passed is None else bool(passed),
             'onnxruntime': ort.__version__,
             'providers': ['CPUExecutionProvider'],
             'graph_optimization_level': 'ORT_DISABLE_ALL',
@@ -225,12 +231,16 @@ def check_and_record(out_dir, name, source, version, expected, feeds, original_f
 
 
 def report(record):
-    """Prints the record's main lines and returns the exit status (0 if the check passed)."""
+    """Prints the record's main lines and returns the exit status: 0 if the check passed, 1 if it failed or
+    16-bit values are left, 2 if the check was skipped."""
     print(f"{record['name']} ({record['version']}): model.onnx {record['model_bytes']} bytes, sha256 {record['model_sha256']}")
     print(f"  weights {record['weights_bytes']} bytes in {record['weights_file']}; opset {record['opset']}; inputs "
           + ', '.join(f"{k} {v['shape']}" for k, v in record['inputs'].items()))
     print(f"  {record['nodes']} nodes: " + ', '.join(f'{k} {v}' for k, v in record['operators'].items()))
     c = record['check']
+    if c['passed'] is None:
+        print(f"  NOT CHECKED: the exported model was not run in ONNX Runtime; compare on another computer against {c['against']}")
+        return 2
     print(f"  onnxruntime {c['onnxruntime']} against {c['against']}: worst |got - expected| / (1 + |expected|) = "
           f"{max(c['worst']):.3e}: {'PASS' if c['passed'] else 'FAIL'}")
     if record['float16_left']:

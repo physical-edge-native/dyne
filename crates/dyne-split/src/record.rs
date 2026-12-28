@@ -9,6 +9,10 @@
 //! it should, the replayed states equal the field's bit for bit. If one did not, [`first_difference`] names the
 //! smallest step, and at that step the smallest part, whose hash differs: the device to look at.
 //!
+//! In the realtime mode a part goes on with the last value that arrived. The record then also keeps the step at which
+//! every message arrived, and the replay runs the parts together with the messages arriving at those steps. Values
+//! that were made up after a loss are in the record too: they cannot be computed again.
+//!
 //! The hash of the state after step `k` is the SHA-256 of the values of all units after step `k`, in the order of
 //! the units' ids, each as its eight bytes, lowest first. A part's hash is the same over the part's units.
 //!
@@ -54,6 +58,9 @@ pub struct StepRecord {
     pub part_sha256: Vec<String>,
     /// The largest first value of a unit after the step.
     pub largest: f64,
+    /// Realtime mode: per message of [`StepRecord::messages`], the step at which it arrived (`None`: never). Empty
+    /// in the exact mode, where every message arrives in time.
+    pub arrivals: Vec<Option<u64>>,
 }
 
 fn largest(state: &[f64], width: usize) -> f64 {
@@ -99,6 +106,7 @@ impl StepRecord {
             state_sha256: hash_units(after, width, 0..after.len() / width.max(1)),
             part_sha256: part_hashes(after, width, &table.part, table.parts),
             largest: largest(after, width),
+            arrivals: Vec::new(),
         }
     }
 }
@@ -116,6 +124,9 @@ pub struct Record {
     /// The plans that ran: the first step of each and the part of every unit.
     pub plans: Vec<(u64, Vec<usize>)>,
     pub steps: Vec<StepRecord>,
+    /// Values that were not computed but made up after a loss: the step they were in place for, and per unit its
+    /// values.
+    pub made_up: Vec<(u64, Vec<(usize, Vec<f64>)>)>,
     /// Inputs of steps that were dropped by going back; they are used again when the steps are run again.
     kept_inputs: BTreeMap<u64, Vec<(usize, f64)>>,
 }
@@ -133,13 +144,18 @@ pub struct Difference {
 impl Record {
     /// An empty record of a run that starts from `initial` under a plan that puts unit `u` on part `part[u]`.
     pub fn new(units: usize, width: usize, initial: &[f64], part: &[usize]) -> Record {
-        Record { units, width, model: String::new(), initial: initial.to_vec(), plans: vec![(0, part.to_vec())], steps: Vec::new(), kept_inputs: BTreeMap::new() }
+        Record { units, width, model: String::new(), initial: initial.to_vec(), plans: vec![(0, part.to_vec())], steps: Vec::new(), made_up: Vec::new(), kept_inputs: BTreeMap::new() }
     }
 
     /// From step `step` on, unit `u` is on part `part[u]`.
     pub fn plan_changed(&mut self, step: u64, part: &[usize]) {
         self.plans.retain(|p| p.0 < step);
         self.plans.push((step, part.to_vec()));
+    }
+
+    /// Before step `step` the state of some units was made up (`(unit, its values)`).
+    pub fn made_up(&mut self, step: u64, units: Vec<(usize, Vec<f64>)>) {
+        self.made_up.push((step, units));
     }
 
     pub fn push(&mut self, s: StepRecord) {
@@ -155,6 +171,7 @@ impl Record {
             self.kept_inputs.insert(s.step, s.inputs);
         }
         self.plans.retain(|p| p.0 <= step);
+        self.made_up.retain(|m| m.0 <= step);
     }
 
     /// The recorded inputs of a step that is about to be run again; `None` for a step that runs for the first time.
@@ -184,6 +201,11 @@ impl Record {
             while let Some(p) = plans.next_if(|p| p.0 <= st.step) {
                 s += &std::format!("plan {} {}\n", p.0, list(&p.1));
             }
+            for (_, units) in self.made_up.iter().filter(|m| m.0 == st.step) {
+                for (u, values) in units {
+                    s += &std::format!("made-up {} {u} {}\n", st.step, values.iter().map(hex).collect::<Vec<_>>().join(" "));
+                }
+            }
             s += &std::format!("step {} {}\n", st.step, st.at_ns);
             for (u, v) in &st.inputs {
                 s += &std::format!("input {u} {}\n", hex(v));
@@ -193,6 +215,9 @@ impl Record {
             }
             for m in &st.messages {
                 s += &std::format!("message {} {} {} {}\n", m.from, m.to, list(&m.units), m.values.iter().map(hex).collect::<Vec<_>>().join(" "));
+            }
+            if !st.arrivals.is_empty() {
+                s += &std::format!("arrivals {}\n", st.arrivals.iter().map(|a| a.map_or("-".to_string(), |x| x.to_string())).collect::<Vec<_>>().join(","));
             }
             s += &std::format!("state {}\n", st.state_sha256);
             s += &std::format!("largest {}\n", hex(&st.largest));
@@ -206,7 +231,7 @@ impl Record {
     /// Reads [`Record::to_text`]. `E_BAD_INPUT` with the line for anything else.
     pub fn from_text(text: &str) -> Result<Record, SplitError> {
         let bad = |line: usize, why: &str| SplitError::bad_input(std::format!("record line {}", line + 1), why.to_string());
-        let mut r = Record { units: 0, width: 1, model: String::new(), initial: Vec::new(), plans: Vec::new(), steps: Vec::new(), kept_inputs: BTreeMap::new() };
+        let mut r = Record { units: 0, width: 1, model: String::new(), initial: Vec::new(), plans: Vec::new(), steps: Vec::new(), made_up: Vec::new(), kept_inputs: BTreeMap::new() };
         let mut rest = text;
         let mut n = 0usize;
         let mut first = true;
@@ -247,9 +272,18 @@ impl Record {
                     let (step, part) = value.split_once(' ').ok_or_else(|| bad(n, "`plan <step> <parts>`"))?;
                     r.plans.push((num(step)?, ids(part)?));
                 }
+                "made-up" => {
+                    let mut f = value.splitn(3, ' ');
+                    let (Some(step), Some(unit), Some(values)) = (f.next(), f.next(), f.next()) else { return Err(bad(n, "`made-up <step> <unit> <values>`")) };
+                    let (step, unit, values) = (num(step)?, num(unit)? as usize, floats(values)?);
+                    match r.made_up.last_mut() {
+                        Some((s, units)) if *s == step => units.push((unit, values)),
+                        _ => r.made_up.push((step, vec![(unit, values)])),
+                    }
+                }
                 "step" => {
                     let (step, at) = value.split_once(' ').ok_or_else(|| bad(n, "`step <number> <time>`"))?;
-                    r.steps.push(StepRecord { step: num(step)?, at_ns: num(at)?, inputs: Vec::new(), frozen: Vec::new(), messages: Vec::new(), state_sha256: String::new(), part_sha256: Vec::new(), largest: f64::NEG_INFINITY });
+                    r.steps.push(StepRecord { step: num(step)?, at_ns: num(at)?, inputs: Vec::new(), frozen: Vec::new(), messages: Vec::new(), state_sha256: String::new(), part_sha256: Vec::new(), largest: f64::NEG_INFINITY, arrivals: Vec::new() });
                 }
                 _ => {
                     let Some(st) = r.steps.last_mut() else { return Err(bad(n, "a line of a step before any `step` line")) };
@@ -265,6 +299,9 @@ impl Record {
                             let (Some(from), Some(to), Some(units)) = (f.next(), f.next(), f.next()) else { return Err(bad(n, "`message <from> <to> <units> <values>`")) };
                             st.messages.push(Message { from: num(from)? as usize, to: num(to)? as usize, units: ids(units)?, values: floats(f.next().unwrap_or(""))? });
                         }
+                        "arrivals" => {
+                            st.arrivals = value.split(',').map(|a| if a == "-" { Ok(None) } else { num(a).map(Some) }).collect::<Result<_, _>>()?;
+                        }
                         "state" => st.state_sha256 = value.to_string(),
                         "largest" => st.largest = *floats(value)?.first().ok_or_else(|| bad(n, "a value was expected"))?,
                         "part" => {
@@ -277,7 +314,7 @@ impl Record {
             }
             n += 1;
         }
-        if first || r.initial.len() != r.units * r.width || r.plans.iter().any(|p| p.1.len() != r.units) {
+        if first || r.initial.len() != r.units * r.width || r.plans.iter().any(|p| p.1.len() != r.units) || r.made_up.iter().flat_map(|m| &m.1).any(|(u, v)| *u >= r.units || v.len() != r.width) {
             return Err(bad(n, "the record is incomplete: its header, its initial state or a plan does not fit the number of units"));
         }
         Ok(r)
@@ -295,7 +332,14 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
     let alone = ExchangeTable { part: vec![0; n], parts: 1, flows: Vec::new(), interval: vec![1; n] };
     let mut out = Record { steps: Vec::new(), kept_inputs: BTreeMap::new(), ..record.clone() };
     let mut state = record.initial.clone();
+    let mut flight = None;
     for st in &record.steps {
+        for (u, values) in record.made_up.iter().filter(|m| m.0 == st.step).flat_map(|m| &m.1) {
+            state[u * w..(u + 1) * w].copy_from_slice(values);
+        }
+        if record.plans.iter().any(|p| p.0 == st.step) {
+            flight = None;
+        }
         let part = record.part_at(st.step);
         let parts = st.part_sha256.len().max(part.iter().copied().max().map_or(0, |m| m + 1));
         let mut before = state.clone();
@@ -306,7 +350,23 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
             before[u * w] += v;
         }
         let mut after = state.clone();
-        for p in 0..parts {
+        if !st.arrivals.is_empty() {
+            // the realtime mode: the same messages, arriving at the steps they arrived at in the field
+            let fits = st.arrivals.len() == st.messages.len() && st.messages.iter().all(|m| m.from < parts && m.to < parts && m.units.iter().all(|&u| u < n));
+            if !fits {
+                return Err(SplitError::bad_input("record", std::format!("step {}: its messages and their arrivals do not fit", st.step)));
+            }
+            let flows = st.messages.iter().enumerate().map(|(i, m)| crate::exec::Flow { interface: i, from: m.from, to: m.to, units: m.units.clone(), period_steps: 1, phase_steps: 0 }).collect();
+            let table = ExchangeTable { part: part.to_vec(), parts, flows, interval: vec![1; n] };
+            let (computed, next) = stepper
+                .step_realtime(st.step, &before, flight.take(), &table, &st.arrivals)
+                .ok_or_else(|| SplitError::bad_input("record", "a record of the realtime mode, and the model has no realtime form"))??;
+            flight = Some(next);
+            for u in (0..n).filter(|u| !st.frozen.contains(u)) {
+                after[u * w..(u + 1) * w].copy_from_slice(&computed[u * w..(u + 1) * w]);
+            }
+        }
+        for p in (0..parts).filter(|_| st.arrivals.is_empty()) {
             // the part's view: its own values, and what it received
             let mut view = before.clone();
             for m in st.messages.iter().filter(|m| m.to == p) {

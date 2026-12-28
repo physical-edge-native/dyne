@@ -128,6 +128,19 @@ fn weights_kept_in_a_separate_file_are_read_from_the_models_directory() {
     assert_eq!((blocks.len(), blocks[0].weights.clone(), blocks[0].weight_bytes), (1, names(&["slope"]), 12));
     assert_eq!(require_file(dir.join("model.onnx"), Policy::Auto, false).unwrap(), blocks);
     assert_eq!(require_file(dir.join("model.onnx"), Policy::Forbid, false).unwrap_err().code, ErrorCode::UnsupportedOp);
+    // on a map of microcontrollers only, that no device has the runtime is said first, also when the shape of a
+    // block's output is not declared; with a cpu in the map the missing shape is what stops it
+    let undeclared = [node("Relu", &["x"], "a", &[]), node("LSTM", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
+    std::fs::write(dir.join("undeclared.onnx"), model(&undeclared, &[], &["a"])).unwrap();
+    let on = |class: &str| {
+        let yaml = format!("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [d0, d1]\ndevices:\n  - id: d0\n    class: mcu\n    memory_bytes: 100000\n  - id: d1\n    class: {class}\n    memory_bytes: 100000\n");
+        let graph = dyne_split::device_map::DeviceMapInput::from_yaml(&yaml).unwrap().resource().unwrap().graph();
+        dyne_split::fallback::require_file_on(dir.join("undeclared.onnx"), Policy::Auto, false, &graph).unwrap_err()
+    };
+    let e = on("mcu");
+    assert_eq!(e.code, ErrorCode::UnsupportedOp);
+    assert!(js(&e.details).contains(r#""op":"LSTM""#) && js(&e.details).contains("no device of the device map runs ONNX Runtime"), "{}", js(&e.details));
+    assert_eq!(on("cpu").code, ErrorCode::DynamicShape);
     // the bytes alone do not say where the weights are
     assert!(find(&bytes).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -193,7 +206,7 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
 #[test]
 fn every_operator_has_one_status_and_the_coverage_prints_it() {
     assert_eq!(status("", "Relu"), Status::OwnTraining);
-    assert_eq!(status("ai.onnx", "Clip"), Status::OwnInference);
+    assert_eq!(status("ai.onnx", "Clip"), Status::OwnTraining);
     assert_eq!(status("", "Sinh"), Status::Fallback);
     assert_eq!(status("", "Loop"), Status::Impossible);
     assert_eq!(status("", "SequenceAt"), Status::Impossible);
@@ -201,7 +214,7 @@ fn every_operator_has_one_status_and_the_coverage_prints_it() {
     let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Clip", &["b"], "c", &[]), node("Loop", &["c"], "y", &[])];
     let coverage = scan_bytes(&model(&nodes, &[], &["a", "b", "c"])).unwrap();
     let text = coverage.to_text_by_status();
-    assert_eq!(text, "Clip\t1\tsupported\town (inference)\nLoop\t1\tunsupported\timpossible\nRelu\t1\tsupported\town (training)\nSinh\t1\tunsupported\tfallback\nsupported for inference: 2 of 4 kinds; for training: 1 of 4 kinds\n");
+    assert_eq!(text, "Clip\t1\tsupported\town (training)\nLoop\t1\tunsupported\timpossible\nRelu\t1\tsupported\town (training)\nSinh\t1\tunsupported\tfallback\nsupported for inference: 2 of 4 kinds; for training: 2 of 4 kinds\n");
     // the first three columns and the last line are the forms that existed before
     let first_three: String = text.lines().take(4).map(|l| l.rsplit_once('\t').unwrap().0.to_string() + "\n").collect();
     assert_eq!(first_three, coverage.to_text());

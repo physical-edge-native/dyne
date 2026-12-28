@@ -192,7 +192,7 @@ fn the_tolerance_is_the_plans() {
     assert_eq!(run.tolerance, TOLERANCE);
     assert_eq!(run.within, run.final_error <= TOLERANCE);
     // the plan's setting changes what the run reports against, not what it computes
-    let loose = split(&realtime, &PlanOptions { realtime_tolerance: r(1, 10), ..PlanOptions::default() });
+    let loose = split(&realtime, &PlanOptions { realtime_tolerance: Some(r(1, 10)), ..PlanOptions::default() });
     let run2 = run_builtin_realtime_plan(kind, &inst, &initial, &loose.plan, &loose.demand, 40, &late, None).unwrap();
     assert_eq!(run2.tolerance, 0.1);
     assert!(run2.within && run2.final_error > 0.0);
@@ -259,5 +259,53 @@ fn a_real_time_run_goes_on_from_a_saved_state() {
         // no steps: the state comes back
         let (none, same) = run_builtin_realtime_from(kind, &inst, &saved, &t, 0, &options).unwrap();
         assert!(none.states.is_empty() && same == saved);
+    }
+}
+
+/// A real-time run made one step at a time, with late and lost messages kept between the calls, gives the states
+/// of the run made in one call.
+#[test]
+fn one_step_at_a_time_keeps_the_messages_in_flight() {
+    use dyne_split::builtin_run::BuiltinState;
+    use dyne_split::realtime_run::{run_builtin_realtime_step, RealtimeState};
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let drops = Drops { rate: r(1, 4), seed: 3 };
+        // lost by the seed, else two or three steps on the way, by the exchange
+        let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(s + 2 + (i % 2) as u64) };
+        let options = RealtimeOptions { tolerance: 1.0, arrival: &arrival };
+        let whole = run_builtin_realtime(kind, &inst, &initial, &t, 25, &options).unwrap();
+        let mut state = RealtimeState::new(BuiltinState::initial(kind, &initial));
+        let mut flying = 0;
+        let (mut lost, mut sent) = (0, 0);
+        for step in 0..25usize {
+            let (piece, next) = run_builtin_realtime_step(kind, &inst, &state, &t, 1, &options).unwrap();
+            assert_eq!(piece.states[0], whole.states[step], "{kind}: step {}", step + 1);
+            flying = flying.max(next.in_flight());
+            lost += piece.deliveries.iter().map(|d| d.lost).sum::<u64>();
+            sent += piece.deliveries.iter().map(|d| d.sent).sum::<u64>();
+            state = next;
+        }
+        assert_eq!(state.state.step, 25);
+        assert!(flying > 0 && lost > 0);
+        assert_eq!((lost, sent), (whole.deliveries.iter().map(|d| d.lost).sum(), whole.deliveries.iter().map(|d| d.sent).sum()));
+        // the late messages matter: the run is not the exact one
+        let exact = run_builtin(kind, &inst, &initial, Some(&t), 25).unwrap();
+        assert_ne!(whole.states[24], exact.states[24], "{kind}");
+        // in pieces of several steps too
+        let mut state = RealtimeState::new(BuiltinState::initial(kind, &initial));
+        let mut at = 0;
+        for steps in [7u64, 0, 11, 7] {
+            let (piece, next) = run_builtin_realtime_step(kind, &inst, &state, &t, steps, &options).unwrap();
+            assert_eq!(piece.states[..], whole.states[at..at + steps as usize]);
+            at += steps as usize;
+            state = next;
+        }
+        // the messages belong to their table
+        let other = table(kind, &inst, 2);
+        if other.flows.len() != t.flows.len() {
+            let e = run_builtin_realtime_step(kind, &inst, &state, &other, 1, &options).unwrap_err();
+            assert_eq!(e.code, dyne_split::error::ErrorCode::PlanInvalid);
+        }
     }
 }

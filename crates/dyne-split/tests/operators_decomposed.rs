@@ -64,7 +64,7 @@ fn gelu_and_layer_normalisation_become_basic_operators() {
 
     // the coverage says which operators are taken apart
     assert_eq!((status("", "Gelu"), status("", "LayerNormalization"), status("", "ReduceSumSquare")), (Status::Decomposed, Status::Decomposed, Status::Decomposed));
-    assert_eq!((status("", "Conv"), status("", "Clip"), status("", "Softmax")), (Status::OwnTraining, Status::OwnInference, Status::OwnTraining));
+    assert_eq!((status("", "Conv"), status("", "Clip"), status("", "Softmax")), (Status::OwnTraining, Status::OwnTraining, Status::OwnTraining));
     let coverage = scan_bytes(&model(&[node("Gelu", &["x"], "a", &[]), node("Relu", &["a"], "y", &[])], &[], &[2, 3], true)).unwrap();
     let statuses: Vec<(&str, Status)> = coverage.ops.iter().map(|o| (o.op.as_str(), o.status)).collect();
     assert_eq!(statuses, [("Gelu", Status::Decomposed), ("Relu", Status::OwnTraining)]);

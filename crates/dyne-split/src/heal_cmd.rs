@@ -82,6 +82,12 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &Demand) -> Result<(Vec<f64>, bool), SplitError> {
         (**self).step_plan(step, state, table, plan, demand)
     }
+    fn step_seconds(&self) -> Option<crate::rational::Rational> {
+        (**self).step_seconds()
+    }
+    fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
+        (**self).step_realtime(step, state, flight, table, arrivals)
+    }
 }
 
 /// The clock of a command: the mock one or the machine's.
@@ -472,7 +478,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
 /// The stepper of a problem file: a built-in solver, or the transport by a flow.
 fn problem_stepper(file: &crate::problem_file::ProblemFile) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     if file.kind == "advection_upwind" {
-        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)));
+        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)?));
     }
     Ok(std::boxed::Box::new(BuiltinStepper::from_problem(file)?))
 }
@@ -486,7 +492,8 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     let problem = dir.join("problem.toml");
     if problem.exists() {
         let text = read(&problem)?;
-        let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+        // read_file also loads the file of initial values the problem names
+        let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         let stepper: std::boxed::Box<dyn Stepper> = problem_stepper(&file)?;
         let steps = file.steps;
         return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", "problem"), Some(steps)));
@@ -504,8 +511,9 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
     let plan = PartitionPlan::from_json(&plan_text)?;
-    if let Ok(text) = read(&dir.join("problem.toml")) {
-        let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+    let problem = dir.join("problem.toml");
+    if problem.exists() {
+        let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         if file.kind == "poisson" {
             return run_iterated(dir, &plan, &file, args);
         }
@@ -518,7 +526,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     // the plans made while running must continue the plan of the directory
-    let same = if prepared_with_healing { prepared.partitioned.plan.parts == plan.parts && prepared.partitioned.plan.interfaces == plan.interfaces && prepared.partitioned.plan.fallbacks == plan.fallbacks } else { prepared.partitioned.plan.parts == plan.parts && prepared.partitioned.plan.interfaces == plan.interfaces };
+    let same = prepared.partitioned.plan.same_split(&plan) && (!prepared_with_healing || prepared.partitioned.plan.fallbacks == plan.fallbacks);
     if !same {
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's input again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }
@@ -532,7 +540,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let current = Rc::new(RefCell::new(input.clone()));
     let splits = current.clone();
     let flow = match &input {
-        Input::Problem { file, .. } if file.kind == "advection_upwind" => Some((crate::heal_run::AdvectionStepper::from_problem(file), file.clone())),
+        Input::Problem { file, .. } if file.kind == "advection_upwind" => Some((crate::heal_run::AdvectionStepper::from_problem(file)?, file.clone())),
         _ => None,
     };
     let mut turn = flow.as_ref().map(|(f, _)| crate::flow_turn::FlowTurn::new(velocity_f64(&f.velocity(0)), &heal));
@@ -726,7 +734,13 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
 
 fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     match record.model.split_once('\n') {
-        Some(("problem", text)) => problem_stepper(&crate::problem_file::parse(text).map_err(SplitError::from)?),
+        Some(("problem", text)) => {
+            let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
+            // the record holds the state the run started from, so the replay does not need the file of initial
+            // values, only the model
+            file.initial_file = None;
+            problem_stepper(&file)
+        }
         Some(("counting", list)) => {
             let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();
             Ok(std::boxed::Box::new(CountingStepper { interval: interval.ok_or_else(|| bad("record", "the model's intervals are whole numbers"))? }))
