@@ -2028,7 +2028,8 @@ pub struct Partitioned {
     pub resource_yaml: String,
     pub matching: Matching,
     /// The matcher's view of the graph and of the devices, for running the plan.
-    pub demand: Demand,
+    /// Shared: the fallback plans of a split are plans of the same graph ([`crate::heal`]).
+    pub demand: alloc::sync::Arc<Demand>,
     pub supply: Supply,
 }
 
@@ -2144,7 +2145,7 @@ pub fn partition_graph(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2370,7 +2371,7 @@ fn partition_with_global_units(
             supply.devices[d].id
         ),
     });
-    out.demand = Demand::from_graph(graph);
+    out.demand = alloc::sync::Arc::new(Demand::from_graph(graph));
     Ok(out)
 }
 
