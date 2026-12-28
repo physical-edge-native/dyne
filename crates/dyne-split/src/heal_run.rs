@@ -104,11 +104,9 @@ pub struct AdvectionStepper {
 }
 
 impl AdvectionStepper {
-    pub fn from_problem(file: &crate::problem_file::ProblemFile) -> AdvectionStepper {
-        let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
-        let n = g(0) * g(1) * g(2);
-        let initial = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
-        AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial }
+    /// From a problem file, starting from [`crate::problem_file::ProblemFile::initial_state`].
+    pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<AdvectionStepper, SplitError> {
+        Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial: file.initial_state()? })
     }
 
     /// The velocity at `step`.
@@ -155,16 +153,17 @@ pub struct BuiltinStepper {
 }
 
 impl BuiltinStepper {
-    /// From a problem file: its solver, its values and its initial pattern.
+    /// From a problem file: its solver, its values and its initial state (the pattern, or the values of the file
+    /// it names, which must have been loaded).
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
             return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
         }
-        let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
-        let n = g(0) * g(1) * g(2);
-        let pattern = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]));
-        // the same initial values as `dyne run`: for lbm the pattern is a small change of the density 1
-        let initial = if file.kind == "lbm" { pattern.map(|x| 1.0 + 0.01 * x).collect() } else { pattern.collect() };
+        let mut initial = file.initial_state()?;
+        // the same initial values as `dyne run`: for lbm they are a small change of the density 1
+        if file.kind == "lbm" {
+            initial.iter_mut().for_each(|x| *x = 1.0 + 0.01 * *x);
+        }
         Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
     }
 

@@ -291,3 +291,54 @@ fn a_flow_that_reverses_switches_direction_and_one_that_stays_turned_is_split_ag
     assert!(read(&dir.join("slow.json")).contains("\"flow_resplits\":0"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A problem whose initial values come from a file starts from that file under self-healing too: in the run, in
+/// the run on one device it is compared with, after a lost device, and in the replay of the record.
+#[test]
+fn initial_values_from_a_file_are_the_start_under_self_healing() {
+    let dir = scratch("initial-file");
+    let run_in = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_dyne")).current_dir(&dir).args(args).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        text(&o.stdout)
+    };
+    let sha_line = |t: &str| t.lines().find_map(|l| l.split("sha256 of the final values ").nth(1).map(str::to_string)).expect("a hash of the final values");
+    let values = |name: &str| -> Vec<f64> { read(&dir.join(name)).split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect() };
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\nclock: mock\nstep_s: 0.01\nevents:\n  - {step: 12, stop_device: b}\n").unwrap();
+    let start: Vec<u8> = (0..18 * 12).flat_map(|p| (((p * 37 + 11) % 101) as f64 / 101.0).to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &start).unwrap();
+    let named = format!("\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&start));
+    let advection = "[problem]\nkind = \"advection_upwind\"\ngrid = [18, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 40\n[flow]\nvelocity = [1, 0]\n";
+    let poisson = "[problem]\nkind = \"poisson\"\ngrid = [18, 12]\nspacing = 0.05\ndt = 1\nsteps = 1\n[boundary]\nkind = \"fixed\"\n";
+    for (kind, problem) in [("heat", HEAT), ("wave", &HEAT.replace("\"heat\"", "\"wave\"").replace("alpha", "c")), ("lbm", &HEAT.replace("\"heat\"", "\"lbm\"").replace("alpha = 0.5", "tau = 0.8").replace("[18, 12]", "[18, 4, 3]")), ("flow", advection), ("poisson", poisson)] {
+        std::fs::write(dir.join("problem.toml"), format!("{problem}{named}")).unwrap();
+        let out = format!("out-{kind}");
+        run_in(&["partition", "problem.toml", "--devices", "device.yaml", "--recovery", "rollback", "--checkpoint-interval", "5", "-o", &out]);
+        let plain = run_in(&["run", &out, "--stats", "plain.json"]);
+        if kind == "poisson" {
+            std::fs::write(dir.join("still.yaml"), "version: 1\nclock: mock\n").unwrap();
+            assert_eq!(sha_line(&run_in(&["run", &out, "--runtime", "still.yaml"])), sha_line(&plain), "{kind}");
+            continue;
+        }
+        let healed = run_in(&["run", &out, "--runtime", "runtime.yaml", "--record", "record", "--verify-single", "--stats", "healed.json"]);
+        assert!(healed.contains("bit for bit: yes"), "{kind}: {healed}");
+        assert!(healed.contains("self-healing: ") && !healed.contains("self-healing: 0 switches"), "{kind}: {healed}");
+        if kind == "flow" {
+            // the plain run of a steady flow takes its terms in another order: the last bits may differ
+            let (a, b) = (values("plain.json"), values("healed.json"));
+            assert_eq!((a.len(), b.len()), (18 * 12, 18 * 12));
+            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-14), "{a:?} {b:?}");
+        } else {
+            assert_eq!(sha_line(&healed), sha_line(&plain), "{kind}");
+        }
+        // the record is replayed without the file
+        std::fs::rename(dir.join("start.f64"), dir.join("away")).unwrap();
+        assert!(run_in(&["replay", "record"]).contains("\"first_difference\":null"), "{kind}");
+        std::fs::rename(dir.join("away"), dir.join("start.f64")).unwrap();
+        // without the file of the output directory there is no run, not one from another start
+        std::fs::remove_file(dir.join(&out).join("start.f64")).unwrap();
+        fails(&["run", s(&dir.join(&out)), "--runtime", s(&dir.join("runtime.yaml"))], "E_BAD_INPUT");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
