@@ -712,6 +712,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         // memory and the work of a training step are counted (optrain)
         let train = settings.task == "train";
         let optimizer = if train { Some(settings.optimizer()?) } else { None };
+        if train {
+            crate::operator_train::check_batch(graph, settings.batch)?;
+        }
         let Input::Operators { grain, made, .. } = input else { unreachable!("matched above") };
         let mut tried: Vec<(Grain, SplitError)> = Vec::new();
         for grain in crate::opgrain::candidates(graph, *grain)? {
@@ -744,7 +747,11 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
                 Err(e) => return Err(e),
             }
         }
-        return Err(crate::opgrain::none_fits(tried));
+        let mut e = crate::opgrain::none_fits(tried);
+        if let (Some(optimizer), crate::error::ErrorCode::InfeasibleMemory) = (optimizer, e.code) {
+            crate::optrain::training_memory(graph, optimizer).add_to(&mut e, crate::operator_train::batch_of(graph));
+        }
+        return Err(e);
     }
     if settings.task == "train" {
         // counted for training (REQ-TASK-1): memory for gradients, optimizer state and kept activations, traffic
