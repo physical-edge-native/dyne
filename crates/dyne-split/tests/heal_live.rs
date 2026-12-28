@@ -102,8 +102,6 @@ fn a_part_without_a_free_device_waits_and_goes_on_later() {
     let (never, stats, warnings) = run(&dir, &out, "\n  - {step: 10, stop_device: b}");
     assert!(warnings.contains("W_DEGRADED") && field(&stats, "degraded").contains("\"until_step\":null"), "{warnings} {stats}");
     assert_ne!(hash(&never), hash(&calm));
-    // the run wrote the loss into resource.yaml: the ordinary run is for the devices of the plan
-    assert!(ok(&["run", s(&out), "--verify-single"]).contains(&hash(&calm)));
     // the values of the part that waited are the first ones
     let values = |t: &str| field(t, "values").split(',').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<_>>();
     let units: Vec<usize> = field(&stats, "degraded").split("\"units\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|u| u.parse().unwrap()).collect();
@@ -279,5 +277,23 @@ fn a_run_that_does_not_stay_finite_is_not_called_equal() {
         let e = text(&o.stderr);
         assert!(!o.status.success() && e.contains("did not stay finite") && e.contains("bit for bit: NO"), "{events}: {e} {}", text(&o.stdout));
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run that lost a device writes that into `resource.yaml`. The ordinary run of the same directory is for the devices
+/// the model was made for, and counts what goes to the global model over their networks.
+#[test]
+fn an_ordinary_run_after_a_loss_is_the_one_before_it() {
+    let dir = scratch("after");
+    let out = converted(&dir, &[]);
+    let plain = |name: &str| {
+        let stats = dir.join(name);
+        ok(&["run", s(&out), "--verify-single", "--stats", s(&stats)]);
+        std::fs::read_to_string(stats).unwrap()
+    };
+    let (before, written) = (plain("before.json"), std::fs::read_to_string(out.join("resource.yaml")).unwrap());
+    run(&dir, &out, "\n  - {step: 10, stop_device: b}");
+    assert_ne!(std::fs::read_to_string(out.join("resource.yaml")).unwrap(), written);
+    assert_eq!(plain("after.json"), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
