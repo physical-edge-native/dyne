@@ -529,3 +529,41 @@ fn a_device_lost_and_given_back_under_local_time_steps() {
     assert!(fast_lost, "the device with the small steps was lost once");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The statistics of a run under self-healing give the traffic in the plan's classes, the same as the ordinary run's
+/// when nothing happens.
+#[test]
+fn the_traffic_of_a_calm_run_is_the_ordinary_runs() {
+    let dir = scratch("traffic");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("calm.yaml"), "version: 1\n").unwrap();
+    std::fs::write(dir.join("clock.yaml"), "step_s: 0.01\n").unwrap();
+    std::fs::write(dir.join("loss.yaml"), "events:\n  - {step: 20, stop_device: b}\n").unwrap();
+    let small = "[problem]\nkind = \"heat\"\ngrid = [12]\nspacing = 1\ndt = 1\nsteps = 20\nlocal_time_steps = true\n\n[coefficients]\nalpha = { values = [0.1, 0.1, 0.1, 0.1, 1.5, 1.5, 1.5, 0.1, 0.1, 0.1, 0.1, 0.1] }\n";
+    let poisson = "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n";
+    let traffic = |path: &Path| read(path).split("\"traffic\":").nth(1).unwrap().split("}}").next().unwrap().to_string();
+    for (name, problem) in [("heat", HEAT), ("small", small), ("poisson", poisson)] {
+        std::fs::write(dir.join("problem.toml"), problem).unwrap();
+        let out = dir.join(name);
+        ok(&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "--recovery", "rollback", "-o", s(&out)]);
+        let run = |runtime: Option<&str>| {
+            let stats = dir.join("stats.json");
+            let runtime = runtime.map(|r| dir.join(r));
+            let mut args = vec!["run", s(&out), "--stats", s(&stats)];
+            if let Some(r) = &runtime {
+                args.extend_from_slice(&["--runtime", s(r)]);
+            }
+            ok(&args);
+            traffic(&stats)
+        };
+        let ordinary = run(None);
+        assert!(ordinary.contains("\"interface\":") && ordinary.contains("\"total\""), "{name}: {ordinary}");
+        assert_eq!(run(Some("calm.yaml")), ordinary, "{name}");
+        assert_eq!(run(Some("clock.yaml")), ordinary, "{name} with a clock");
+        if name == "heat" {
+            // two plans ran, with different interfaces
+            assert_ne!(run(Some("loss.yaml")), ordinary);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
