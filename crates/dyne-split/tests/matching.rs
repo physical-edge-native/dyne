@@ -1089,7 +1089,7 @@ fn random_small_problems_are_split_when_any_assignment_keeps_the_rules() {
         (state >> 33) % n
     };
     let (mut found, mut none) = (0, 0);
-    for case in 0..400 {
+    for case in 0..800 {
         let n = 2 + next(4) as usize;
         let mut d = units_of(&(0..n).map(|_| [8, 40, 200, 500][next(4) as usize]).collect::<Vec<_>>());
         for u in d.units.iter_mut() {
@@ -1104,6 +1104,10 @@ fn random_small_problems_are_split_when_any_assignment_keeps_the_rules() {
             }
         }
         d.edges.sort();
+        if case >= 400 {
+            // weights that all units share: every device that is used needs room for them
+            d.shared.push(DemandShared { bytes: [10, 60][next(2) as usize], units: vec![(0, n - 1)] });
+        }
         let s = with_memory(&[0; 3].map(|_: u64| [100, 300, 700, 1200][next(4) as usize]), &[0; 3].map(|_: u64| 1_000_000_000 * (1 + next(2))));
         for parts in [Parts::Auto, Parts::All] {
             let settings = Settings { parts, memory_share: (1, 1), explain: false, ..Settings::default() };
@@ -1129,7 +1133,7 @@ fn random_small_problems_are_split_when_any_assignment_keeps_the_rules() {
             }
         }
     }
-    assert!(found > 200 && none > 100, "{found} {none}");
+    assert!(found > 400 && none > 200, "{found} {none}");
 }
 
 /// The first tie rule holds to the last digit: over all assignments of equal step time the cut with the least sum of
@@ -1163,4 +1167,56 @@ fn the_weakest_cut_is_found_among_many_of_equal_time() {
         // the weaker coupling is cut
         assert!(if big { m.device[0] == m.device[1] } else { m.device[1] == m.device[2] }, "{i}: {:?}", m.device);
     }
+}
+
+/// A message that only passes through is counted in pieces, however long it is.
+#[test]
+fn a_long_passing_message_needs_room_for_one_piece() {
+    let long = 10 * PASSING_PIECE;
+    let mut d = units_of(&[16, 16]);
+    d.edges.push(DemandEdge { bytes: long + 7, ..edge(1, 0, Kind::Info, (1, 1)) });
+    d.sends.push(DemandSends { src: 1, bytes: long + 7, readers: vec![(0, 0)], passing: long });
+    (d.units[0].pin, d.units[1].pin) = (Some("node0".into()), Some("node1".into()));
+    let settings = Settings { memory_share: (1, 1), ..Settings::default() };
+    let room = 16 + 7 + PASSING_PIECE;
+    let m = match_split(&d, &with_memory(&[room, 16], &[1_000_000_000; 2]), &settings).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(m.parts[0].memory_bytes, room);
+    assert_eq!(d.part_memory(&m.part, 2), [room, 16]);
+    assert_eq!(match_split(&d, &with_memory(&[room - 1, 16], &[1_000_000_000; 2]), &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
+}
+
+/// Two graphs whose only splits leave a device empty because of its memory (24.1 item 6).
+#[test]
+fn devices_that_the_memory_leaves_empty_do_not_stop_the_split() {
+    let shared = |bytes: u64, n: usize| vec![DemandShared { bytes, units: vec![(0, n - 1)] }];
+    let info = |d: &mut Demand, e: &[(usize, usize, u64)]| {
+        e.iter().for_each(|&(a, b, bytes)| d.edges.push(DemandEdge { bytes, ..edge(a, b, Kind::Info, (1, 1)) }));
+        d.edges.sort();
+    };
+    let mut d = units_of(&[20, 1, 0, 1, 20]);
+    for (u, compute) in [10, 30, 30, 1, 30].into_iter().enumerate() {
+        d.units[u].compute = compute;
+    }
+    d.units[2..].iter_mut().for_each(|u| u.sensor = Some("cam".into()));
+    (d.units[2].zone, d.units[4].zone, d.units[3].group) = (Some("p".into()), Some("p".into()), Some(1));
+    info(&mut d, &[(0, 1, 1), (1, 0, 1), (1, 2, 1), (2, 1, 1), (2, 3, 1), (3, 2, 4), (3, 4, 1), (4, 3, 4)]);
+    d.shared = shared(10, 5);
+    let mut s = with_memory(&[120, 10, 90], &[2000, 2000, 1000]);
+    for (x, zone) in s.devices.iter_mut().zip(["q", "p", "p"]) {
+        (x.zone, x.sensors) = (Some(zone.into()), vec!["cam".into()]);
+    }
+    let settings = |parts| Settings { parts, memory_share: (1, 1), ..Settings::default() };
+    let m = match_split(&d, &s, &settings(Parts::Auto)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert!([2, 4].iter().all(|&u| m.device[u] == 2), "{:?}", m.device);
+
+    let mut d = units_of(&[5, 5, 0]);
+    for (u, compute) in [30, 10, 1].into_iter().enumerate() {
+        d.units[u].compute = compute;
+    }
+    (d.units[1].pin, d.units[2].group) = (Some("node2".into()), Some(1));
+    info(&mut d, &[(0, 1, 1), (1, 0, 4), (1, 2, 1), (2, 1, 4)]);
+    d.shared = shared(60, 3);
+    let m = match_split(&d, &with_memory(&[60, 90, 120], &[1000, 2000, 2000]), &settings(Parts::All)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(m.device[1], 2);
+    assert!(m.ruled_out_devices.contains(&0), "{:?}", m.ruled_out_devices);
 }

@@ -1090,6 +1090,12 @@ pub fn build_plan_with_means(
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    if demand.sends.chunk_by(|x, y| x.src == y.src).any(|of| of.iter().map(|x| x.passing).sum::<u64>() > crate::matching::PASSING_PIECE) {
+        analysis.notes.push(format!(
+            "memory_bytes counts gradient terms and updated numbers from other parts as they arrive, at most {} bytes at one time: a transport must hand them over in pieces of that size or smaller",
+            crate::matching::PASSING_PIECE
+        ));
+    }
     let parts_in_order = part_order(&interfaces, m.parts.len());
     // the four conditions of a structure-native model: the parts are on one device each and come from the matcher;
     // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk

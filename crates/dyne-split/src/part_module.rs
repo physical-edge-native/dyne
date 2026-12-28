@@ -577,6 +577,32 @@ fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]
     }
 }
 
+/// For `dyne verify`: whether the modules among `files` (what the plan's parts have, in order) are those of their parts
+/// ([`check_replacement`] against the module the split gives; `E_PLAN_INVALID`). `false`: this build has no solver to
+/// make them with, and only the part and its units were compared.
+pub fn are_the_parts(plan: &PartitionPlan, units: usize, file: &ProblemFile, files: &[Option<Vec<u8>>]) -> Result<bool, SplitError> {
+    let modules: Vec<(usize, &[u8])> = plan.parts.iter().zip(files).enumerate().filter(|(_, (p, _))| p.artifact.as_ref().is_some_and(|a| a.ends_with(".wasm"))).filter_map(|(i, (_, f))| Some((i, f.as_deref()?))).collect();
+    if modules.is_empty() {
+        return Ok(true);
+    }
+    let invalid = |i: usize, why: String| SplitError::plan_invalid("REQ-OPS-2", format!("parts[{i}].artifact"), why);
+    for &(i, bytes) in &modules {
+        let c = read_part_module(bytes).map_err(|e| invalid(i, e.message))?;
+        let own: Vec<usize> = plan.parts[i].units.iter().flat_map(|&(a, b)| a as usize..=b as usize).collect();
+        if (c.idx, &c.own) != (i, &own) {
+            return Err(invalid(i, format!("the module is of part {} with {} units, and not of this part with its {}", c.idx, c.own.len(), own.len())));
+        }
+    }
+    if solver(None).is_err() {
+        return Ok(false);
+    }
+    let made = modules_of(plan, units, file, Solver::Own)?;
+    for &(i, bytes) in &modules {
+        check_replacement(&made[i].bytes, bytes).map_err(|e| invalid(i, format!("the module is not one of this part: {}", e.message)))?;
+    }
+    Ok(true)
+}
+
 /// The module of every part of `plan`, a plan of the problem `file` with `units` units.
 fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: Solver<'_>) -> Result<Vec<PartModule>, SplitError> {
     let mut device = std::vec![0usize; units];
