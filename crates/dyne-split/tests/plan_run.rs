@@ -44,7 +44,7 @@ fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
 }
 
 fn chain(n: usize, upwind: bool, wide: bool) -> Demand {
-    let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0, 1000); n], edges: Vec::new(), fields: vec![field("field 0")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0, 1000); n], edges: Default::default(), fields: vec![field("field 0")] };
     for i in 0..n {
         for (off, span) in [(1usize, 1u32), (2, 2)] {
             if (span == 2 && !wide) || i + off >= n {
@@ -56,7 +56,7 @@ fn chain(n: usize, upwind: bool, wide: bool) -> Demand {
             }
         }
     }
-    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d.edges.sort();
     d
 }
 
@@ -128,7 +128,7 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     // a ring whose values go round one way: the one-way interfaces form a cycle, so no order of parts
     let mut ring = chain(12, true, false);
     ring.edges.push(edge(11, 0, Kind::Flux, 1));
-    ring.edges.sort_by_key(|e| (e.src, e.dst));
+    ring.edges.sort();
     let round = make(&ring, &wired(3));
     assert!(round.interfaces.len() == 3 && round.interfaces.iter().all(|i| i.exchange.direction != Flow::Both));
     assert!(round.part_order.is_empty());
@@ -151,7 +151,7 @@ fn one_way_pair(n: usize, pinned: bool) -> Demand {
         units[..n].iter_mut().for_each(|u| u.pin = Some("node0".into()));
         units[n..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
     }
-    let mut d = Demand { shared: vec![], sends: vec![], units, edges: Vec::new(), fields: vec![field("field 0"), DemandField { id: 1, ..field("field 1") }] };
+    let mut d = Demand { shared: vec![], sends: vec![], units, edges: Default::default(), fields: vec![field("field 0"), DemandField { id: 1, ..field("field 1") }] };
     for i in 0..n {
         d.edges.push(edge(i, n + i, Kind::Info, 1));
         if i + 1 < n {
@@ -161,7 +161,7 @@ fn one_way_pair(n: usize, pinned: bool) -> Demand {
             }
         }
     }
-    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d.edges.sort();
     d
 }
 
@@ -255,7 +255,7 @@ fn a_cut_flux_edge_gives_one_shared_flux_computed_by_the_lower_part() {
     use dyne_split::exec::run_flux;
     // an 8 by 6 grid of heat cells
     let (nx, ny) = (8usize, 6usize);
-    let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0, 1000); nx * ny], edges: Vec::new(), fields: vec![field("field 0")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0, 1000); nx * ny], edges: Default::default(), fields: vec![field("field 0")] };
     for j in 0..ny {
         for i in 0..nx {
             let k = j * nx + i;
@@ -269,7 +269,7 @@ fn a_cut_flux_edge_gives_one_shared_flux_computed_by_the_lower_part() {
             }
         }
     }
-    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d.edges.sort();
     let plan = make(&d, &wired(4));
     let problem = d.problem();
     let part = plan.part_of_units(d.units.len()).unwrap();

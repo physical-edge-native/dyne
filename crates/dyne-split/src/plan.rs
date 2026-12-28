@@ -1976,9 +1976,7 @@ pub fn partition_graph(
     }
     let direct = provenance.given_directly;
     if direct {
-        for e in demand.edges.iter_mut() {
-            e.span = 1;
-        }
+        demand.edges.edit(|e| e.span = 1);
     }
     let mut matching = crate::matching::match_split(&demand, &supply, settings);
     let mut supply = supply;
