@@ -38,6 +38,9 @@
 //! the units that hold several values send ([`crate::coupling::Sends`]):
 //! `"sends":[{"src":U,"bytes":B,"readers":[[first,last],…]}]`, for such a unit one entry per set of values with the
 //! same readers.
+//! Last, only when there are any, the values that a run holds only for a time ([`crate::coupling::Held`]):
+//! `"held":[{"unit":U,"bytes":B,"first":P,"last":Q}]`, from position P to position Q of the run, both included. They
+//! are not in the units' `memory` either.
 //!
 //! `reach` is `{"kind":"finite","hops":N}`, `{"kind":"decaying","length":"n/d"}` or `{"kind":"global"}`;
 //! `timescale_s` is `"n/d"` or `"inf"`; `kind` is `flux`, `constraint` or `info`.
@@ -176,6 +179,14 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         for (i, e) in g.sends().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
             let _ = write!(o, "{{\"src\":{},\"bytes\":{},\"readers\":[{}]}}", e.src, e.bytes, ranges_text(&e.readers));
+        }
+    }
+    // and the values that are held only for a time
+    if !g.held().is_empty() {
+        o.push_str("\n],\n\"held\":[");
+        for (i, h) in g.held().iter().enumerate() {
+            o.push_str(if i == 0 { "\n" } else { ",\n" });
+            let _ = write!(o, "{{\"unit\":{},\"bytes\":{},\"first\":{},\"last\":{}}}", h.unit, h.bytes, h.first, h.last);
         }
     }
     o.push_str("\n]}\n");
@@ -473,13 +484,20 @@ fn sends_of(v: &Value, i: usize) -> Result<crate::coupling::Sends, GraphError> {
     Ok(crate::coupling::Sends { src: int(v, &place, "src")?, bytes: int(v, &place, "bytes")?, readers: ranges_in(v, &place, "readers")? })
 }
 
+fn held_of(v: &Value, i: usize) -> Result<crate::coupling::Held, GraphError> {
+    let place = format!("held[{i}]");
+    members(v, &place, &["unit", "bytes", "first", "last"])?;
+    let position = |key: &str| u32::try_from(int(v, &place, key)?).or_else(|_| bad(&place, format!("\"{key}\" must fit in 32 bits")));
+    Ok(crate::coupling::Held { unit: int(v, &place, "unit")?, bytes: int(v, &place, "bytes")?, first: position("first")?, last: position("last")? })
+}
+
 /// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
 pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     let v = match json::parse(text) {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -503,6 +521,9 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     }
     if v.get("sends").is_some() {
         g = g.with_sends(list("sends")?.iter().enumerate().map(|(i, x)| sends_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
+    }
+    if v.get("held").is_some() {
+        g = g.with_held(list("held")?.iter().enumerate().map(|(i, x)| held_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
     }
     Ok(g)
 }
@@ -701,5 +722,22 @@ mod tests {
         assert!(refused(vec![Sends::of_units(1, 4, [2])]).contains("no coupling"));
         assert!(refused(vec![Sends::of_units(9, 4, [2])]).contains("existing sending unit"));
         assert!(refused(vec![Sends { src: 0, bytes: 4, readers: vec![(1, 1), (2, 2)] }]).contains("not touching"));
+    }
+
+    #[test]
+    fn values_held_for_a_time_are_written_last_and_read_back() {
+        use crate::coupling::Held;
+        let base = "{\"version\":1";
+        let units: Vec<crate::coupling::Unit> = (0..3).map(|u| crate::coupling::Unit::new(u, 0, 1, 0, crate::rational::Rational::ONE)).collect();
+        let plain = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, vec![]).unwrap();
+        assert!(to_text(&plain).starts_with(base) && !to_text(&plain).contains("held"));
+        let row = |unit, bytes, first, last| Held { unit, bytes, first, last };
+        let g = plain.clone().with_held(vec![row(2, 8, 1, 4), row(0, 16, 0, 0)]).unwrap();
+        assert!(to_text(&g).ends_with("\"held\":[\n{\"unit\":0,\"bytes\":16,\"first\":0,\"last\":0},\n{\"unit\":2,\"bytes\":8,\"first\":1,\"last\":4}\n]}\n"), "{}", to_text(&g));
+        assert_eq!(from_text(&to_text(&g)).unwrap(), g);
+        assert_ne!(sha256_hex(&g), sha256_hex(&plain));
+        for wrong in [vec![row(3, 8, 0, 1)], vec![row(0, 0, 0, 1)], vec![row(0, 8, 2, 1)], vec![row(0, 8, 0, 1), row(0, 4, 0, 1)]] {
+            assert!(plain.clone().with_held(wrong.clone()).is_err(), "{wrong:?}");
+        }
     }
 }
