@@ -140,7 +140,7 @@ pub fn part_of_units(plan: &PartitionPlan, units: usize) -> Result<Vec<usize>, S
 /// in the numbers of the whole graph; the suspended units are on one more part, after the plan's, that sends and
 /// receives nothing.
 pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeTable, SplitError> {
-    if plan.suspended.is_empty() {
+    if !plan.has_units_outside_parts() {
         return plan.exchange_table(demand);
     }
     // (the plan's own function comes here for a plan with suspended units; below it is called on a plan without)
@@ -165,6 +165,10 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
     };
     let mut reduced_plan = plan.clone();
     reduced_plan.suspended.clear();
+    // (the units of a global component are outside the parts in the same way)
+    if let Some(g) = reduced_plan.global.as_mut() {
+        g.units.clear();
+    }
     for p in reduced_plan.parts.iter_mut() {
         p.units = ranges(p.units.iter().flat_map(|&(a, b)| a..=b).map(|u| new[u as usize] as u64).collect());
     }

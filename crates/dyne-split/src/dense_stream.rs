@@ -890,6 +890,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
                 pin: None,
                 group: None,
                 sensor: None,
+                zone: None,
                 pos: None,
             });
             run_first.push(unit);

@@ -146,3 +146,47 @@ fn the_command_leaves_units_out_with_allow_suspended() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A device that is observed in another zone is used where it is: a unit that needs a sensor of its old zone
+/// waits, and goes on when the device is back.
+#[test]
+fn a_remade_plan_uses_where_a_device_was_observed() {
+    use dyne_split::keeper::Heartbeat;
+    let mut graph_units = chain();
+    // unit 0's thermometer must be in the hall
+    let mut units = graph_units.units().to_vec();
+    units[0].zone = Some("hall".to_string());
+    graph_units = CouplingGraph::new(graph_units.fields().to_vec(), units, graph_units.couplings().to_vec()).unwrap();
+    let graph = graph_units;
+    let input = Input::Graph { graph: graph.clone() };
+    let yaml = map(true).replace("sensors: [thermometer]", "sensors: [thermometer], zone: hall");
+    let devices = DeviceMapInput::from_yaml(&yaml).unwrap();
+    let settings = PartitionSettings::default();
+    let heal = HealSettings { allow_no_fallback: true, recovery: Some(Recovery::None), ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    assert!(prepared.partitioned.plan.parts.iter().any(|p| p.device == "a" && p.units.first().is_some_and(|r| r.0 == 0)));
+    let clock = MockClock::new();
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings)))
+        .unwrap()
+        .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)));
+    let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
+        while run.next_step() < until {
+            run.step().unwrap();
+            clock.advance_ms(10);
+        }
+    };
+    go(&mut run, 10);
+    run.heartbeat_from("a", &Heartbeat { pos: None, zone: Some("lab".to_string()) }).unwrap();
+    go(&mut run, 30);
+    assert_eq!(run.keeper().resource().revision, 2);
+    assert_eq!(run.plan().suspended.iter().map(|s| (s.0, s.1.as_str())).collect::<Vec<_>>(), [(0, "sensor")]);
+    assert!(run.stats().switches.iter().any(|s| s.changed && s.cause.name() == "device_moved"));
+    let stopped = run.state()[0];
+    assert!(stopped <= 11.0);
+    run.heartbeat_from("a", &Heartbeat { pos: None, zone: Some("hall".to_string()) }).unwrap();
+    go(&mut run, 50);
+    assert!(run.plan().suspended.is_empty());
+    assert!(run.state()[0] > stopped);
+    assert_eq!(run.state()[5], 50.0);
+}
