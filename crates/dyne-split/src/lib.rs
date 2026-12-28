@@ -84,6 +84,8 @@ pub mod num;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
+#[cfg(feature = "std")]
+pub mod traffic;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;

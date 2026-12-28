@@ -904,3 +904,32 @@ fn a_floating_point_model_keeps_its_data_type_on_every_device() {
     assert_eq!(target_numeric(q, None), q);
     assert_eq!(target_numeric(Numeric::F32, None), Numeric::F32);
 }
+
+#[test]
+fn the_runtimes_a_device_names_and_the_default_by_class() {
+    let text = "version: 1\nnetworks:\n  - {id: lan, kind: wired, devices: [board, box, card, old]}\ndevices:\n  - {id: board, class: mcu}\n  - {id: box, class: cpu}\n  - {id: card, class: gpu, runtimes: []}\n  - {id: old, class: mcu, runtimes: [tflite, onnxruntime, tflite]}\n";
+    let map = DeviceMap::parse(text).unwrap();
+    assert_eq!(DeviceMap::parse(&map.to_yaml()).unwrap(), map);
+    let resource = Resource::from_device_map(&map).unwrap();
+    let g = resource.graph();
+    let runs = |id: &str| g.devices[g.device(id).unwrap()].runs("onnxruntime");
+    // nothing named: by class; named: as named, also when that is nothing
+    assert_eq!((runs("board"), runs("box"), runs("card"), runs("old")), (false, true, false, true));
+    assert_eq!(g.with_runtime("onnxruntime"), vec![g.device("box").unwrap(), g.device("old").unwrap()]);
+    assert_eq!(g.with_runtime("tflite"), vec![g.device("old").unwrap()]);
+    // the resource file has the item only where the device map gave it, sorted and without repeats
+    let yaml = resource.to_yaml();
+    assert_eq!(yaml.matches("    runtimes: ").count(), 2);
+    assert!(yaml.contains("    runtimes: []\n") && yaml.contains("    runtimes: [onnxruntime, tflite]\n"), "{yaml}");
+    assert_eq!(Resource::parse(&yaml).unwrap(), resource);
+    // so a device map that does not use the item gives the file it gave before the item existed
+    let plain = Resource::from_device_map(&DeviceMap::parse(&text.replace(", runtimes: []", "").replace(", runtimes: [tflite, onnxruntime, tflite]", "")).unwrap()).unwrap();
+    assert!(!plain.to_yaml().contains("runtimes"));
+    assert_eq!(plain.to_yaml().lines().count() + 2, yaml.lines().count());
+    // a device that went silent runs nothing
+    let mut down = resource.clone();
+    down.set_alive("box", false).unwrap();
+    assert_eq!(down.graph().with_runtime("onnxruntime"), vec![g.device("old").unwrap()]);
+    // not a list of words
+    assert_eq!(DeviceMap::parse(&text.replace("runtimes: []", "runtimes: 3")).unwrap_err().code, ErrorCode::BadInput);
+}

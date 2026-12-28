@@ -223,3 +223,111 @@ fn onnx_runtime_runs_a_block_and_gives_the_functions_values() {
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+mod placing {
+    use super::js;
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, Kind, Rational, Reach, Timescale, Unit};
+    use dyne_split::dcg;
+    use dyne_split::device_map::DeviceMapInput;
+    use dyne_split::error::ErrorCode;
+    use dyne_split::fallback::{partition, FallbackBlock, RUNTIME};
+    use dyne_split::matching::Settings;
+    use dyne_split::plan::{partition_graph, PartitionPlan, PlanOptions, Provenance};
+
+    /// A chain of 8 units; with `block`, unit 5 stands for a part of the model that ONNX Runtime runs.
+    fn chain(block: bool) -> CouplingGraph {
+        let mut units: Vec<Unit> = (0..8).map(|u| Unit::new(u, 0, 1000, 64, Rational::new(10, 1).unwrap())).collect();
+        if block {
+            units[5].requires = Some(RUNTIME.to_string());
+            units[5].memory = 4096;
+        }
+        let couplings = (0..7).map(|u| Coupling::new(u, u + 1, Rational::ONE, Timescale::Inf, Kind::Info, 8)).collect();
+        CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, couplings).unwrap()
+    }
+
+    fn the_block() -> FallbackBlock {
+        FallbackBlock {
+            nodes: vec![7, 8],
+            node_names: vec!["Sin_b".into(), "Cos_c".into()],
+            operators: vec!["Cos".into(), "Sin".into()],
+            inputs: vec!["a".into()],
+            outputs: vec!["c".into()],
+            weights: Vec::new(),
+            weight_bytes: 0,
+            activation_bytes: 4096,
+            compute: 1000,
+        }
+    }
+
+    /// Three small microcontrollers and one device of the given class and memory, on one network.
+    fn devices(class: &str, memory_bytes: u64) -> DeviceMapInput {
+        let mut yaml = String::from("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [m0, m1, m2, big]\ndevices:\n");
+        for i in 0..3 {
+            yaml += &format!("  - id: m{i}\n    class: mcu\n    memory_bytes: 100000\n");
+        }
+        yaml += &format!("  - id: big\n    class: {class}\n    memory_bytes: {memory_bytes}\n");
+        DeviceMapInput::from_yaml(&yaml).unwrap()
+    }
+
+    fn settings() -> Settings {
+        Settings { explain: false, ..Settings::default() }
+    }
+
+    #[test]
+    fn a_block_goes_to_a_device_that_runs_onnx_runtime_and_the_plan_says_so() {
+        let blocks = [(5u64, the_block())];
+        let (p, warning) = partition(&chain(true), &blocks, &devices("cpu", 1_000_000), &settings(), &Provenance::default(), &PlanOptions::default()).unwrap();
+        // the required rule: the block's unit is on the one device that runs ONNX Runtime
+        assert_eq!(p.supply.devices[p.matching.device[5]].id, "big");
+        let plan = &p.plan;
+        assert_eq!(plan.fallback_blocks.len(), 1);
+        let b = &plan.fallback_blocks[0];
+        assert_eq!((b.unit, b.nodes.clone(), b.operators.join(" "), b.device.as_str()), (5, vec![7, 8], "Cos Sin".to_string(), "big"));
+        // equal to one device within a tolerance, not bit for bit
+        assert_eq!((plan.guarantees.equivalence.as_str(), plan.guarantees.equivalence_reference.clone()), ("tolerance", None));
+        let json = plan.to_json();
+        assert!(json.contains(r#""equivalence":{"kind":"tolerance","tolerance":"1/10000"}"#), "{json}");
+        assert!(json.contains(r#""fallback_blocks":[{"unit":5,"nodes":[7,8],"node_names":["Sin_b","Cos_c"],"operators":["Cos","Sin"],"device":"big"}]"#), "{json}");
+        // the warning, in the plan's decisions and for the command to print
+        assert_eq!(plan.decisions.iter().filter(|d| d.rule == "W_FALLBACK").count(), 1);
+        let warning = warning.unwrap();
+        assert!(warning.to_json().starts_with(r#"{"code":"W_FALLBACK""#) && js(&warning.details).contains("Sin"), "{}", warning.to_json());
+        // the plan is read back as it was written
+        assert_eq!(PartitionPlan::from_json(&json).unwrap().to_json(), json);
+        // the same graph without the block: nothing of this in the plan, and bit-exact
+        let plain = partition_graph(&chain(false), &devices("cpu", 1_000_000), &settings(), &Provenance::default(), &PlanOptions::default()).unwrap();
+        let text = plain.plan.to_json();
+        assert!(!text.contains("fallback_blocks") && !text.contains("W_FALLBACK") && text.contains(r#""kind":"bit_exact""#), "{text}");
+        let (same, none) = partition(&chain(false), &[], &devices("cpu", 1_000_000), &settings(), &Provenance::default(), &PlanOptions::default()).unwrap();
+        assert!(none.is_none() && same.plan.to_json() == text);
+        // the unit's requirement is in the graph's text and hash only where it is set
+        let with = dcg::to_text(&chain(true));
+        assert!(with.contains(r#""requires":"onnxruntime""#) && !dcg::to_text(&chain(false)).contains("requires"));
+        assert_eq!(dcg::from_text(&with).unwrap(), chain(true));
+    }
+
+    #[test]
+    fn a_block_no_device_can_take_stops_with_the_operators_and_the_reason() {
+        let blocks = [(5u64, the_block())];
+        let run = |devices: &DeviceMapInput, options: &PlanOptions| partition(&chain(true), &blocks, devices, &settings(), &Provenance::default(), options).map(|_| ()).unwrap_err();
+        // only microcontrollers: none runs ONNX Runtime
+        let e = run(&devices("mcu", 1_000_000), &PlanOptions::default());
+        assert_eq!(e.code, ErrorCode::UnsupportedOp);
+        assert!(js(&e.details).contains(r#""op":"Cos""#) && js(&e.details).contains("no device of the device map runs ONNX Runtime"), "{}", js(&e.details));
+        // the one that does is too small for the block's weights and activations
+        let e = run(&devices("gpu", 2000), &PlanOptions::default());
+        assert_eq!(e.code, ErrorCode::UnsupportedOp);
+        assert!(js(&e.details).contains("4096 bytes") && js(&e.details).contains("2000"), "{}", js(&e.details));
+        // training
+        let e = run(&devices("cpu", 1_000_000), &PlanOptions { task: "train".to_string(), ..PlanOptions::default() });
+        assert_eq!(e.code, ErrorCode::UnsupportedOp);
+        assert!(js(&e.details).contains("trained"), "{}", js(&e.details));
+        // a block whose unit does not carry the requirement is a mistake of the caller
+        let e = partition(&chain(false), &blocks, &devices("cpu", 1_000_000), &settings(), &Provenance::default(), &PlanOptions::default()).map(|_| ()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadInput);
+        // without the list of blocks the matcher itself still keeps the rule, with its own error
+        let e = partition_graph(&chain(true), &devices("mcu", 1_000_000), &settings(), &Provenance::default(), &PlanOptions::default()).map(|_| ()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedOp);
+        assert!(js(&e.details).contains(r#""unit":5"#), "{}", js(&e.details));
+    }
+}

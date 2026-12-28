@@ -137,6 +137,10 @@ pub struct ResourceDevice {
     pub zone: Option<String>,
     /// Sensor kinds in increasing order, without repeats.
     pub sensors: Vec<String>,
+    /// The runtimes besides Dyne's own, in increasing order without repeats, if the `device.yaml` named them.
+    /// `None` (nothing in the file): by the device's class. The item is written to `resource.yaml` only when it
+    /// was given, so a device map without it gives the same file as before the item existed.
+    pub runtimes: Option<Vec<String>>,
     pub location: Location,
     /// The names of the items that were blank and hold a default, in the order of the file's keys. `pos` and `zone`
     /// have no default: a blank one stays `null`.
@@ -221,6 +225,11 @@ impl Resource {
                     pos: x.pos,
                     zone: x.zone.clone(),
                     sensors,
+                    runtimes: x.runtimes.clone().map(|mut r| {
+                        r.sort();
+                        r.dedup();
+                        r
+                    }),
                     location: x.location.unwrap_or(Location::Site),
                     defaulted: DEVICE_ITEMS.into_iter().zip(blanks).filter(|(_, b)| *b).map(|(k, _)| k).collect(),
                     observed: Observed { alive: true, last_heartbeat_s: None, pos: None, zone: None },
@@ -250,6 +259,9 @@ impl Resource {
             }
             if !sorted(d.sensors.iter().collect()) {
                 return Err(bad_input(&format!("{place}.sensors"), None, "must be in increasing order, without repeats"));
+            }
+            if d.runtimes.as_ref().is_some_and(|r| !sorted(r.iter().collect())) {
+                return Err(bad_input(&format!("{place}.runtimes"), None, "must be in increasing order, without repeats"));
             }
         }
         for n in &self.networks {
@@ -321,6 +333,9 @@ impl Resource {
             s.push_str(&format!("    pos: {}\n", pos_text(&d.pos)));
             s.push_str(&format!("    zone: {}\n", opt_str(&d.zone)));
             s.push_str(&format!("    sensors: {}\n", yaml_list(d.sensors.iter().map(|x| yaml_str(x)))));
+            if let Some(r) = &d.runtimes {
+                s.push_str(&format!("    runtimes: {}\n", yaml_list(r.iter().map(|x| yaml_str(x)))));
+            }
             s.push_str(&format!("    location: {}\n", d.location.name()));
             s.push_str(&format!("    defaulted: {}\n", yaml_list(d.defaulted.iter().map(|k| k.to_string()))));
             s.push_str(&format!(
@@ -482,6 +497,7 @@ impl Resource {
                 pos: f.position("pos")?,
                 zone: f.string("zone")?,
                 sensors: f.strings("sensors")?.unwrap_or_default(),
+                runtimes: f.strings("runtimes")?,
                 location: need(f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?, &place, "location")?,
                 defaulted: marks(f.strings("defaulted")?.unwrap_or_default(), &DEVICE_ITEMS, &format!("{place}.defaulted"))?,
                 observed,
