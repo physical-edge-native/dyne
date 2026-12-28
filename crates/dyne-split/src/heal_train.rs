@@ -35,7 +35,7 @@ use crate::onnx_run::Tensor;
 use crate::opcoupling::OpCoupling;
 use crate::opgraph::OpGraph;
 use crate::plan::{PartitionPlan, Partitioned, Traffic};
-use crate::train::{Hyper, Optimizer, TrainGuarantee};
+use crate::train::{Difference, Hyper, Optimizer, TrainGuarantee};
 
 /// What is trained, with the optimizer's state, before some step.
 #[derive(Clone)]
@@ -51,6 +51,24 @@ impl Trained {
             Trained::Dense(net, _) => Ok(crate::sha256::sha256_hex(&net.numbers().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())),
             Trained::Operators(g, _) => crate::operator_train::digest(g),
         }
+    }
+
+    /// How far the parameters are from `reference`'s, and `loss` from its loss, as [`crate::train::difference`]
+    /// measures it.
+    fn difference(&self, reference: &Trained, loss: (f64, f64)) -> Result<Difference, SplitError> {
+        let numbers = |t: &Trained| -> Result<Vec<f64>, SplitError> {
+            Ok(match t {
+                Trained::Dense(net, _) => net.numbers().copied().collect(),
+                Trained::Operators(g, _) => crate::operator_train::parameters(g)?.into_iter().flat_map(|t| t.data).collect(),
+            })
+        };
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (x, y) in numbers(reference)?.iter().zip(&numbers(self)?) {
+            num += (y - x) * (y - x);
+            den += x * x;
+        }
+        let rel = |d: f64, r: f64| if d == 0.0 { 0.0 } else { d / r };
+        Ok(Difference { loss_relative: rel((loss.0 - loss.1).abs(), loss.1.abs()), parameters_relative_l2: rel(num.sqrt(), den.sqrt()) })
     }
 
     /// Whether the parameters and the optimizer's state are the same, bit for bit.
@@ -83,12 +101,16 @@ pub struct TrainStepper {
     losses: RefCell<BTreeMap<u64, (f64, bool)>>,
     /// The sum of the traffic per second of the steps computed, and their number.
     sent: RefCell<(Option<Traffic>, u64)>,
+    /// With a comparison: the same training on one device, kept for the same steps as `at`, and for every step how
+    /// far the split run was from it and whether it had the same bits.
+    alone: Option<RefCell<BTreeMap<u64, Rc<Trained>>>>,
+    compared: RefCell<BTreeMap<u64, (Difference, bool)>>,
 }
 
 impl TrainStepper {
     /// For `input` split as `part` says, with the settings of the split and of the training. Returns also the text
-    /// that says what is trained.
-    pub fn new(input: &Input, part: &Partitioned, settings: &PartitionSettings, run: &TrainSettings, interval: u64) -> Result<(TrainStepper, String), SplitError> {
+    /// that says what is trained. `compare`: every step is also taken on one device ([`TrainStepper::differences`]).
+    pub fn new(input: &Input, part: &Partitioned, settings: &PartitionSettings, run: &TrainSettings, interval: u64, compare: bool) -> Result<(TrainStepper, String), SplitError> {
         let optimizer = match settings.optimizer.as_str() {
             "sgd" => Optimizer::Sgd,
             "momentum" => Optimizer::Momentum,
@@ -128,12 +150,15 @@ impl TrainStepper {
         };
         let given = run.inputs.as_ref().map_or_else(|| format!("inputs of seed {}", run.input_seed), |f| format!("inputs in {}", f.display()));
         let text = format!("training: {} on a batch of {samples} ({given}, targets of seed {}), rate {}, guarantee {}\n{held}", settings.optimizer, run.target_seed, run.rate.text(), guarantee.name());
+        let start = Rc::new(start);
         let stepper = TrainStepper {
+            alone: compare.then(|| RefCell::new(BTreeMap::from([(0, start.clone())]))),
+            compared: RefCell::default(),
             units: part.demand.units.len(),
             batch,
             rate: run.rate.to_f64(),
             guarantee,
-            at: RefCell::new(BTreeMap::from([(0, Rc::new(start))])),
+            at: RefCell::new(BTreeMap::from([(0, start)])),
             interval: interval.max(1),
             losses: RefCell::default(),
             sent: RefCell::default(),
@@ -160,13 +185,20 @@ impl TrainStepper {
         sum.as_ref()?.per(*steps)
     }
 
-    /// `steps` steps on one device from the first parameters.
-    pub fn on_one_device(&self, steps: u64) -> Result<Trained, SplitError> {
-        let mut now = self.before(0).expect("the first parameters are kept");
-        for _ in 0..steps {
-            now = Rc::new(self.one(&now, None)?.0);
-        }
-        Ok((*now).clone())
+    /// With a comparison, over the first `steps` steps: how far the last one was from the run on one device, the
+    /// largest difference of all, and whether every step had the same bits (loss, parameters, optimizer's state).
+    pub fn differences(&self, steps: u64) -> Option<(Difference, Difference, bool)> {
+        let compared = self.compared.borrow();
+        let last = compared.get(&steps.checked_sub(1)?)?.0;
+        let taken = || compared.range(..steps).map(|x| x.1);
+        Some((last, taken().fold(last, |worst, x| worst.or(&x.0)), taken().count() as u64 == steps && taken().all(|x| x.1)))
+    }
+
+    /// What is kept of the parameters when `step` is being computed: the first, and the last two saves. The run goes
+    /// back to the newest save at most.
+    fn keep(&self, at: &mut BTreeMap<u64, Rc<Trained>>, step: u64) {
+        let save = step / self.interval * self.interval;
+        at.retain(|&k, _| k == 0 || k == save || k + self.interval == save);
     }
 
     /// One step from `from`; `part`: the part of every unit (`None`: one device). Returns the result, the loss, what
@@ -212,10 +244,17 @@ impl TrainStepper {
         if let Some((plan, demand)) = plan {
             add_traffic(&mut self.sent.borrow_mut(), plan, demand, &sent)?;
         }
+        if let Some(alone) = &self.alone {
+            let from = alone.borrow().get(&step).cloned().ok_or_else(|| SplitError::mode_unsupported("self-healing run", format!("the parameters of one device before step {step} are not kept")))?;
+            let (single, single_loss, _, _) = self.one(&from, None)?;
+            let same = loss.to_bits() == single_loss.to_bits() && next.same(&single)?;
+            self.compared.borrow_mut().insert(step, (next.difference(&single, (loss, single_loss))?, same));
+            let mut alone = alone.borrow_mut();
+            self.keep(&mut alone, step);
+            alone.insert(step + 1, Rc::new(single));
+        }
         let mut at = self.at.borrow_mut();
-        // the run goes back to the newest save at most; that is one of the last two multiples of the interval
-        let save = step / self.interval * self.interval;
-        at.retain(|&k, _| k == 0 || k == save || k + self.interval == save);
+        self.keep(&mut at, step);
         at.insert(step + 1, Rc::new(next));
         Ok(vec![(step + 1) as f64; self.units])
     }
