@@ -599,9 +599,30 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     Ok(rt)
 }
 
-/// Whether an output directory's self-healing makes lost state up from the neighbours' values.
+/// The settings of [`healing_of`] as the split used them, which depend on the task ([`HealSettings::for_split`]) and on
+/// whether there is state at all ([`HealSettings::for_input`]).
+fn healing_used(dir: &Path, plan: &PartitionPlan) -> Result<HealSettings, SplitError> {
+    let (heal, settings, _) = healing_of(dir, plan)?;
+    let mut heal = heal.for_split(&PartitionSettings { task: plan.task.clone(), ..settings })?;
+    if plan.task != "train" && (dir.join("model.dynm").exists() || crate::commands::onnx_of(dir)?.is_some()) {
+        heal.recovery = Some(Recovery::None);
+    }
+    Ok(heal)
+}
+
+/// Whether the state of a lost part is made up from its neighbours' in a directory with `healing.yaml`.
 pub(crate) fn reconstructs(dir: &Path, plan: &PartitionPlan) -> Result<bool, SplitError> {
-    Ok(healing_of(dir, plan)?.0.recovery_in(&plan.mode) == Recovery::Reconstruct)
+    Ok(healing_used(dir, plan)?.recovery_in(&plan.mode) == Recovery::Reconstruct)
+}
+
+/// How a directory made for the loss of a device saves the parts' state; `None` for any other directory.
+pub(crate) fn saves_of(dir: &Path, plan: &PartitionPlan) -> Result<Option<crate::verify_rules::Saves>, SplitError> {
+    if !dir.join("healing.yaml").exists() {
+        return Ok(None);
+    }
+    let settings = healing_used(dir, plan)?;
+    let recovery = settings.recovery_in(&plan.mode);
+    Ok(Some(crate::verify_rules::Saves { settings, rollback: recovery == Recovery::Rollback, none: recovery == Recovery::None }))
 }
 
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for

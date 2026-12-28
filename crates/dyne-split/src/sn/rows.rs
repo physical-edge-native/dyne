@@ -167,6 +167,8 @@ pub struct Program {
     /// The number of inputs, and the values that are the outputs.
     pub inputs: usize,
     pub outputs: Vec<usize>,
+    /// The SHA-256 of the ONNX file (as `model.onnx`) and of every file with weights beside it.
+    pub files: Vec<(String, String)>,
     /// For every operation the values no later one reads.
     drop_after: Vec<Vec<usize>>,
 }
@@ -582,6 +584,11 @@ impl Program {
     /// `E_UNSUPPORTED_DTYPE` for a model in 64-bit floating point.
     pub fn from_onnx(path: &Path) -> SplitResult<Program> {
         let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+        let mut files = vec![("model.onnx".to_string(), crate::sha256::sha256_hex(&bytes))];
+        for name in crate::opgraph::OpGraph::external_files_of(path)? {
+            let beside = path.parent().unwrap_or(Path::new(".")).join(&name);
+            files.push((name, crate::sha256::sha256_hex(&std::fs::read(&beside).map_err(|e| SplitError::io(&beside, &e))?)));
+        }
         let mut model = Model::parse_in(&bytes, path.parent())?;
         if model.constants.values().any(|t| t.dtype == Dtype::F64) || model.declared.values().any(|v| v.elem_type == 11) {
             return Err(SplitError::unsupported_dtype("DOUBLE", "a model whose weights are inherited (32-bit only)"));
@@ -614,7 +621,7 @@ impl Program {
         for n in &nodes {
             r.read(n)?;
         }
-        r.finish(inputs.len(), &outputs)
+        Ok(Program { files, ..r.finish(inputs.len(), &outputs)? })
     }
 
     /// The vertex spaces, in the order in which the graph first names them.
@@ -1071,7 +1078,7 @@ impl Reader {
                 drop_after[k].push(v);
             }
         }
-        Ok(Program { spaces, value_space, value_row: row, constants, ops, inputs, outputs, drop_after })
+        Ok(Program { spaces, value_space, value_row: row, constants, ops, inputs, outputs, files: Vec::new(), drop_after })
     }
 }
 

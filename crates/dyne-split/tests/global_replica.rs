@@ -150,6 +150,7 @@ fn the_replica_of_a_coarse_component_is_stated_in_the_plan_and_the_parts_and_ver
     let mut good = given.clone();
     good.global = p.plan.global.clone();
     good.traffic = p.plan.traffic.clone();
+    good.networks = p.plan.networks.clone();
     write(&good);
     verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
     let rule = |change: &dyn Fn(&mut PartitionPlan)| {
@@ -160,6 +161,7 @@ fn the_replica_of_a_coarse_component_is_stated_in_the_plan_and_the_parts_and_ver
         json.split("\"rule\":\"").nth(1).unwrap_or_else(|| panic!("no rule in {json}")).split('"').next().unwrap().to_string()
     };
     assert_eq!(rule(&|p| p.traffic = plain.traffic.clone()), "REQ-TRAF-1");
+    assert_eq!(rule(&|p| p.networks = plain.networks.clone()), "REQ-MAP-7");
     assert_eq!(rule(&|p| p.global.as_mut().unwrap().replica = None), "REQ-TRAF-1");
     assert_eq!(rule(&|p| p.global.as_mut().unwrap().replica.as_mut().unwrap().links[0].clear()), "REQ-MAP-2");
     assert_eq!(rule(&|p| p.global.as_mut().unwrap().replica.as_mut().unwrap().device = first.clone()), "REQ-HEAL-4");

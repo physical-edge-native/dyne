@@ -9,8 +9,8 @@
 //! or an error is returned and the model runs on as it was.
 //!
 //! A device holds one part (REQ-SP-7). A part whose device was lost and that no free device takes is **stopped**: it
-//! computes nothing, no other part reads its places (they are no neighbours while its device is gone), its last
-//! values stay in the state, and it goes on when its device is back or another takes it.
+//! computes nothing, sends nothing and has no interface; the places that read it go on with its last values, which stay
+//! in the state; and it goes on when its device is back or another takes it.
 //!
 //! A part that the global model does not reach runs with a correction of zero and is reported (`W_DEGRADED`). Who
 //! notices a change, which device takes over a part, and how the values of a lost device are restored is not decided
@@ -51,6 +51,8 @@ pub struct Live {
     converted: Converted,
     loaded: Loaded,
     state: Option<Vec<f64>>,
+    /// The input of the last use: the last values of a part that is stopped now.
+    last: Option<Vec<f64>>,
 }
 
 impl Live {
@@ -61,7 +63,7 @@ impl Live {
         }
         let loaded = Loaded::from_dir(dir)?;
         let converted = Converted::from_loaded(dir, &loaded)?;
-        Ok(Live { converted, loaded, state: None })
+        Ok(Live { converted, loaded, state: None, last: None })
     }
 
     pub fn plan(&self) -> &PartitionPlan {
@@ -84,6 +86,7 @@ impl Live {
         if values.len() != n {
             return Err(SplitError::bad_input("state", format!("{} values for a model of {n} inputs", values.len())));
         }
+        self.last = Some(values.clone());
         self.state = Some(values);
         Ok(())
     }
@@ -93,15 +96,36 @@ impl Live {
         (0..self.loaded.stopped.len()).filter(|&p| self.loaded.stopped[p]).collect()
     }
 
+    /// `input` with the last values in place of what belongs to a stopped part: nobody reads its sensors. `E_BAD_INPUT`
+    /// when a part is stopped and the model was not used before.
+    fn as_known(&self, input: &[f64]) -> SplitResult<Vec<f64>> {
+        let mut x = input.to_vec();
+        if self.loaded.stopped.contains(&true) {
+            let last = self.last.as_ref().ok_or_else(|| SplitError::bad_input("input", "a part is stopped and has no last values: the model was not used before"))?;
+            let (model, ci) = (&self.converted.model, self.loaded.arrangement.values_in);
+            for i in (0..model.len()).filter(|&i| self.loaded.stopped[model.part_of_place[i]]) {
+                for &e in &self.loaded.arrangement.inputs[i * ci..(i + 1) * ci] {
+                    if let (Some(x), Some(v)) = (x.get_mut(e), last.get(e)) {
+                        *x = *v;
+                    }
+                }
+            }
+        }
+        Ok(x)
+    }
+
     /// One use of the model, split over the parts; the state stays as it is. The outputs of a stopped part's places
-    /// are not-a-number.
-    pub fn run(&self, input: &[f64]) -> SplitResult<SplitOutput> {
-        self.loaded.run_split(input)
+    /// are not-a-number, and its inputs are those of the last use before it stopped, whatever `input` says there.
+    pub fn run(&mut self, input: &[f64]) -> SplitResult<SplitOutput> {
+        let x = self.as_known(input)?;
+        let out = self.loaded.run_split(&x)?;
+        self.last = Some(x);
+        Ok(out)
     }
 
     /// The same on one device: the reference of [`Live::run`], bit for bit.
     pub fn run_single(&self, input: &[f64]) -> SplitResult<Vec<f64>> {
-        self.loaded.run_single(input)
+        self.loaded.run_single(&self.as_known(input)?)
     }
 
     /// One step of a model that reads its own output: the outputs become the state, where a stopped part's places keep
@@ -124,6 +148,7 @@ impl Live {
                 next[e] = state[e];
             }
         }
+        self.last = Some(next.clone());
         self.state = Some(next);
         Ok(out)
     }
@@ -191,8 +216,15 @@ impl Live {
         let after = pairs(&next);
         let mut loaded = self.loaded.clone();
         loaded.plan = next.plan.clone();
+        // the neighbours of now, and those whose part is stopped: read as long as it is, from the values held
+        let part_of_place = &next.model.part_of_place;
+        let mut read = next.model.neighbors.clone();
+        for (i, list) in read.iter_mut().enumerate().filter(|(i, _)| !stopped[part_of_place[*i]]) {
+            list.extend(self.loaded.parts[0].neighbors[i].iter().filter(|&&j| stopped[part_of_place[j]]));
+            list.sort_unstable();
+        }
         for part in &mut loaded.parts {
-            part.neighbors.clone_from(&next.model.neighbors);
+            part.neighbors.clone_from(&read);
         }
         loaded.reached = (0..loaded.parts.len()).map(|p| next.plan.global.as_ref().is_some_and(|g| !g.links[p].is_empty())).collect();
         loaded.stopped = stopped;

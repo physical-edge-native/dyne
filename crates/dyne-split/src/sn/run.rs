@@ -44,7 +44,7 @@ pub const LAYOUT: &str = "layout.json";
 /// The content of [`LAYOUT`]. `inputs` and `outputs` ([`Arrangement`]) are `null` when the elements stand place by
 /// place in the model's own order; in them `null` is a value the place does not have and `true` the mark of its
 /// kind.
-pub(crate) fn layout_text(model: &Model, a: &Arrangement) -> String {
+pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32) -> String {
     let order = |list: &[usize]| if a.is_plain() { J::Null } else { J::Arr(list.iter().map(|&e| match e { ABSENT => J::Null, MARK => J::Bool(true), e => J::Num(e as u128) }).collect()) };
     let mut s = J::Obj(vec![
         ("values_in", J::Num(a.values_in as u128)),
@@ -54,6 +54,7 @@ pub(crate) fn layout_text(model: &Model, a: &Arrangement) -> String {
         ("elements_in", J::Num(a.elements_in as u128)),
         ("elements_out", J::Num(a.elements_out as u128)),
         ("rounds", J::Num(u128::from(model.rounds))),
+        ("halo", J::Num(u128::from(halo))),
         ("positions", J::Arr(model.places.pos.iter().map(|p| super::nums(p)).collect())),
         ("boundary", J::Arr(model.places.boundary.iter().map(|&b| J::Num(u128::from(b))).collect())),
         ("inputs", order(&a.inputs)),
@@ -77,8 +78,11 @@ pub struct Loaded {
     /// Whether the global model reaches the part.
     pub reached: Vec<bool>,
     /// The parts without a device at present ([`crate::sn::live`]): they compute nothing, and the outputs of their
-    /// places are not-a-number. None in a directory just read.
+    /// places are not-a-number. What others read of them is what the input of the run says there: their last values,
+    /// which every reader holds, so nothing is sent. None in a directory just read.
     pub stopped: Vec<bool>,
+    /// How many steps of the places' graph a place reads.
+    pub halo: u32,
 }
 
 /// What a split run gives.
@@ -223,6 +227,7 @@ impl Loaded {
         let o = Obj { file: LAYOUT, v: &v };
         let (ci, co, free_in, free_out) = (o.count("values_in")?, o.count("values_out")?, o.count("inputs_without_place")?, o.count("outputs_without_place")?);
         let rounds = u32::try_from(o.count("rounds")?).map_err(|_| o.bad("rounds"))?;
+        let halo = u32::try_from(o.count("halo")?).map_err(|_| o.bad("halo"))?;
         let pos: Option<Vec<[f64; 3]>> = o.list("positions")?.iter().map(|p| numbers(p).and_then(|p| <[f64; 3]>::try_from(p).ok())).collect();
         let pos = pos.ok_or_else(|| o.bad("positions"))?;
         let n = pos.len();
@@ -363,7 +368,7 @@ impl Loaded {
             return Err(SplitError::bad_input(LAYOUT, "the layout does not fit the plan"));
         }
         let stopped = vec![false; parts.len()];
-        Ok(Loaded { plan, arrangement, parts, global, reached, stopped })
+        Ok(Loaded { plan, arrangement, parts, global, reached, stopped, halo })
     }
 
     fn format(&self) -> Format {
@@ -393,13 +398,20 @@ impl Loaded {
             }
             free_outputs = g.free_outputs(first.format, &summaries, free);
         }
-        for _ in 0..first.rounds {
+        let start = u.clone();
+        let ci = first.values_in;
+        for round in 0..first.rounds {
             u = (0..first.len())
                 .flat_map(|i| match first.part_of_place[i] {
                     p if self.stopped[p] => vec![f64::NAN; first.values_out],
                     p => self.parts[p].place_output(i, &u, corrections[p]),
                 })
                 .collect();
+            if round + 1 < first.rounds {
+                for i in (0..first.len()).filter(|&i| self.stopped[first.part_of_place[i]]) {
+                    u[i * ci..(i + 1) * ci].copy_from_slice(&start[i * ci..(i + 1) * ci]);
+                }
+            }
         }
         u.extend(free_outputs);
         Ok(self.arrangement.output_back(&u))
@@ -414,10 +426,14 @@ impl Loaded {
         let (placed, free) = all.split_at(n * ci);
         // what part `a` sends part `b`: the places of `a` a place of `b` reads
         let mut reads: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        // the places of stopped parts whose last values a part goes on with
+        let mut held: Vec<Vec<usize>> = vec![Vec::new(); self.parts.len()];
         for i in 0..n {
             for &j in &first.neighbors[i] {
                 let (from, to) = (first.part_of_place[j], first.part_of_place[i]);
-                if from != to {
+                if from != to && self.stopped[from] {
+                    held[to].push(j);
+                } else if from != to {
                     reads.entry((from, to)).or_default().push(j);
                 }
             }
@@ -468,14 +484,14 @@ impl Loaded {
             });
             let mut handles = Vec::new();
             for (p, ((out, inc), link)) in outgoing.into_iter().zip(incoming).zip(down).enumerate() {
-                let model = &self.parts[p];
+                let (model, held) = (&self.parts[p], &held[p]);
                 if self.stopped[p] {
                     continue;
                 }
                 handles.push((p, scope.spawn(move || -> PartResult {
                     let own = model.places_of(p);
                     let mut u = vec![f64::NAN; n * ci];
-                    for &i in &own {
+                    for &i in own.iter().chain(held) {
                         u[i * ci..(i + 1) * ci].copy_from_slice(&placed[i * ci..(i + 1) * ci]);
                     }
                     let g = match &link {
@@ -505,6 +521,9 @@ impl Loaded {
                             u.fill(f64::NAN);
                             for (i, v) in &y {
                                 u[i * ci..(i + 1) * ci].copy_from_slice(v);
+                            }
+                            for &i in held {
+                                u[i * ci..(i + 1) * ci].copy_from_slice(&placed[i * ci..(i + 1) * ci]);
                             }
                         }
                     }
@@ -622,7 +641,9 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunRepo
         text += &format!("part {from} to part {to}: {} exchanges of {} bytes\n", rounds * steps, values * bytes);
     }
     if let (Some(g), Some(p)) = (&loaded.global, &loaded.plan.global) {
-        text += &format!("global model on {}: per step {} summaries of {} bytes and {} corrections of {bytes} bytes\n", p.device, last.summaries, g.dim as u64 * bytes, last.corrections);
+        // what goes over a network, as the plan and the statistics count it
+        let away = last.with_global.iter().filter(|(part, _, _)| loaded.plan.parts[*part].device != p.device).count();
+        text += &format!("global model on {}: per step {away} summaries of {} bytes and {away} corrections of {bytes} bytes from and to other devices\n", p.device, g.dim as u64 * bytes);
     }
     if let Some(e) = equal {
         text += &format!("equal to the same converted model on one device, every step, bit for bit: {}\n", if e { "yes" } else { "no" });

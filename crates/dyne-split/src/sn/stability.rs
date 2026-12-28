@@ -191,7 +191,7 @@ pub fn record(gain: &Result<Gain, String>) -> Stability {
 pub const METHOD: &str = "small_gain";
 
 /// The name of the entry that says an unverified result was allowed when the conversion was made.
-const ALLOWED: &str = "allowed";
+pub(crate) const ALLOWED: &str = "allowed";
 
 /// Records in a plan that is not verified that this was allowed (`--allow-unverified`).
 pub fn allow(stability: &mut Stability) {

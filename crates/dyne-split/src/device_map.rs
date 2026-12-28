@@ -388,7 +388,7 @@ impl<'a> Fields<'a> {
             Value::Scalar { text, quoted: false } => Rational::parse(text).filter(|r| r.den() == 1).and_then(|r| u64::try_from(r.num()).ok()),
             _ => None,
         };
-        v.map(Some).ok_or_else(|| bad_input(&self.at(key), Some(node.line), "expected a whole number"))
+        v.map(Some).ok_or_else(|| bad_input(&self.at(key), Some(node.line), if key.ends_with("_bytes") { "expected a whole number of bytes, without a unit" } else { "expected a whole number" }))
     }
 
     pub(crate) fn boolean(&mut self, key: &str) -> Result<Option<bool>, SplitError> {
