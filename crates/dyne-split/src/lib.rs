@@ -50,6 +50,7 @@ pub mod clock;
 pub mod commands;
 pub mod device_graph;
 pub mod device_map;
+pub mod pair_list;
 pub mod coupling;
 #[cfg(feature = "std")]
 pub mod dense;
