@@ -225,6 +225,18 @@ class Pairs(unittest.TestCase):
         with self.assertRaises(ValueError):
             smolvla_pairs.declaration(1, 16, 16, 3, 4, 2, 4, 3, [(0, 3)])
 
+    def test_the_places_of_a_model_with_a_grid_and_a_mesh_are_numbered_grid_first(self):
+        from dyne_export import graphcast
+
+        grid = graphcast.grid_positions([-90, 0], [0, 90])
+        np.testing.assert_allclose(grid, [[0, 0, -1], [0, 0, -1], [1, 0, 0], [0, 1, 0]], atol=1e-15)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'places.txt')
+            graphcast.write_all_places(grid, np.array([[0.0, 0.0, 1.0]]), path)
+            with open(path) as f:
+                lines = f.read().splitlines()
+        self.assertEqual((len(lines), lines[2].split()[:2], lines[4]), (5, ['place', '2'], 'place 4 0.0 0.0 1.0'))
+
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:
             from PIL import Image
