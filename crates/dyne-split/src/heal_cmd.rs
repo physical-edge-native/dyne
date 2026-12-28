@@ -724,10 +724,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     };
     let mut turn = flow.as_ref().map(|(f, _)| crate::flow_turn::FlowTurn::new(velocity_f64(&f.velocity(0)), &heal));
     let mut watched: Option<u64> = None;
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?;
     // a graph given directly can leave units out while running
     if let Input::Graph { graph } = &input {
-        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref))).with_matcher(crate::heal::matcher_of(settings_ref));
+        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
     }
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
@@ -963,7 +963,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let settings_ref = &settings;
     let input_ref = &input;
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
     run.keeper().set_source(std::boxed::Box::new(move || {

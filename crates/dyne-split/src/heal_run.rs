@@ -464,6 +464,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let table = crate::suspend::exchange_table(plan, &prepared.partitioned.demand)?;
         let owner = owners(plan, n)?;
         let mode = plan.mode.clone();
+        let matcher = prepared.matcher.clone().unwrap_or_else(|| {
+            let mut m = crate::matching::Settings::default();
+            if mode == "realtime" {
+                m.mode = crate::matching::Mode::Realtime;
+            }
+            m
+        });
         let keeper = ResourceKeeper::new(devices, heal.clone(), clock)?;
         let up: BTreeMap<String, bool> = keeper.resource().devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
         // a unit the first split suspended, or one on a device that is not alive, is not computed from the start
@@ -476,7 +483,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             keeper,
             split,
             mode,
-            memory_share: (9, 10),
+            memory_share: matcher.memory_share,
             heal,
             table,
             owner,
@@ -501,7 +508,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             installed: Vec::new(),
             suspend: None,
             other_way: false,
-            matcher: crate::matching::Settings::default(),
+            matcher,
             flight: None,
             delay: Vec::new(),
             prepared,
@@ -512,7 +519,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         Ok(run)
     }
 
-    /// The matcher's share of memory a part may use, if it is not the default 9/10 (for the saves' memory).
+    /// The matcher's share of memory a part may use (for the saves' memory), in place of the prepared split's.
     pub fn with_memory_share(mut self, share: (u64, u64)) -> Self {
         self.memory_share = share;
         self
@@ -527,8 +534,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self
     }
 
-    /// The matcher's settings the plans are made with ([`crate::heal::matcher_of`]): in the realtime mode a unit
-    /// that no alive device finishes within the deadline is then suspended too.
+    /// The matcher's settings the plans are made with ([`crate::heal::matcher_of`]), in place of the ones the
+    /// prepared split carries ([`Prepared::matcher`]). They say, among others, which units no device finishes in
+    /// time: in the realtime mode those are suspended.
     pub fn with_matcher(mut self, matcher: crate::matching::Settings) -> Self {
         self.matcher = matcher;
         self
@@ -625,7 +633,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
     }
 
-    /// The simulated device `device` is up (again, or for the first time: a device that joins).
+    /// The simulated device `device` is up again. (A device that `device.yaml` lists for the first time is up.)
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
     }
@@ -834,7 +842,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
             // it held the global component only, and nothing else can hold it: the others go on without it
             if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
-                let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new() };
+                let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new(), matcher: None };
                 if self.mode == "realtime" {
                     self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: Vec::new(), decided_ns: at_ns });
                     return Ok(());
@@ -856,7 +864,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         };
         let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
         // the fallback plan as the plan to run; its own fallback plans are made after the switch
-        let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new() };
+        let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new(), matcher: None };
         match self.prepared.recovery {
             Recovery::Rollback | Recovery::None => {
                 let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
@@ -1016,7 +1024,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         let partitioned = Partitioned { plan, ..self.prepared.partitioned.clone() };
         let checkpoint_on = partitioned.plan.parts.iter().map(|p| p.checkpoint_on.clone()).collect();
-        let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new() };
+        let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new(), matcher: None };
         if self.mode == "realtime" {
             self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: now });
         } else {
@@ -1050,6 +1058,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         rewrites.extend(self.keeper.tick()?);
+        // a device the map lists for the first time is there, like the devices listed at the start (`lose` takes
+        // one away)
+        for d in &self.keeper.resource().devices {
+            self.up.entry(d.id.clone()).or_insert(true);
+        }
         self.handle(&rewrites)?;
         self.stats.bad_device_maps = self.keeper.bad_device_maps();
         while self.handled < self.keeper.reports().len() {
