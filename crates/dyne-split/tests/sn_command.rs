@@ -333,3 +333,22 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     assert_eq!(run(&["replace", s(&exact), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_BAD_INPUT");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--batch` is a conversion's own setting (the samples of one training step), and stays refused for a split that
+/// trains nothing.
+#[test]
+fn a_conversion_takes_a_batch() {
+    let dir = std::env::temp_dir().join(format!("dyne-sn-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let run = |name: &str, more: &[&str]| {
+        let out = dir.join(name);
+        let mut args = vec!["partition", heat.to_str().unwrap(), "--devices", "2", "--batch", "4", "-o", out.to_str().unwrap()];
+        args.extend(more);
+        dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    };
+    run("converted", &["--ai-mode", "structure-native", "--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"]).unwrap();
+    assert_eq!(run("split", &[]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
