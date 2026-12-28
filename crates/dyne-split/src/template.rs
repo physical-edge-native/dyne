@@ -237,6 +237,26 @@ fn reach_text(r: Reach) -> String {
 }
 
 impl Template {
+    /// The coefficients the template's formulas read (strengths, time scales, stability conditions), each once in
+    /// alphabetical order, on a grid of `ndim` dimensions (entries along other axes are left out, as in
+    /// [`instantiate`]): what a problem of this equation can set.
+    pub fn coefficient_names(&self, ndim: usize) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut take = |f: &Formula| names.extend(f.powers.iter().map(|(n, _)| n.clone()));
+        for e in self.fields.iter().flat_map(|f| &f.stencil).chain(self.links.iter().map(|l| &l.entry)).filter(|e| e.offset.iter().skip(ndim).all(|&c| c == 0)) {
+            take(&e.strength);
+            e.timescale.iter().for_each(&mut take);
+        }
+        for s in self.fields.iter().flat_map(|f| &f.stability).filter(|s| s.axis.is_none_or(|a| (a as usize) < ndim)) {
+            take(&s.value);
+            take(&s.limit);
+        }
+        names.retain(|n| !["dt", "dx", "ndim"].contains(&n.as_str()));
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// A template of one field.
     pub fn single(field: FieldTemplate) -> Template {
         Template { fields: vec![field], links: Vec::new(), groups: Vec::new() }

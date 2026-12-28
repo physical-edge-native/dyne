@@ -950,6 +950,15 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Every used device must get a part, and device `d` gets none.
+    fn no_unit_for(&self, d: usize) -> MatchError {
+        let mut e = bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", self.supply.devices[d].id));
+        if let crate::error::Json::Object(details) = &mut e.details {
+            details.insert("empty_device".to_string(), crate::error::Json::UInt(d as u64));
+        }
+        e
+    }
+
     /// Adds what unit `src` on device `ds` sends to the devices in `seen` (device, bytes, steps between
     /// exchanges): to the bytes per pair of devices, to their rate, and to the receivers' memory.
     #[allow(clippy::too_many_arguments)]
@@ -981,11 +990,7 @@ impl<'a> Ctx<'a> {
         }
         if self.all_used {
             if let Some(&d) = self.used.iter().find(|&&d| count[d] == 0) {
-                let mut e = bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", s.devices[d].id));
-                if let crate::error::Json::Object(details) = &mut e.details {
-                    details.insert("empty_device".to_string(), crate::error::Json::UInt(d as u64));
-                }
-                return Err(e);
+                return Err(self.no_unit_for(d));
             }
         }
         // shared weights: once on every device that has a unit using them
@@ -2509,6 +2514,56 @@ fn walk_runs(ctx: &Ctx, order: &[usize], walk: &[usize]) -> Vec<usize> {
     a
 }
 
+/// A used device that cannot get a group of its own whatever the assignment, when every used device must get one:
+/// the devices are given groups they may hold, each group to one device, the fastest devices first (lower number
+/// first among equals). `None` when all of them can have one.
+fn device_without_group(ctx: &Ctx) -> Option<usize> {
+    let nb = ctx.blocks.len();
+    let mut holder = vec![usize::MAX; nb];
+    let mut devices = ctx.used.clone();
+    devices.sort_by(|&a, &b| ctx.supply.devices[b].flops.cmp(&ctx.supply.devices[a].flops).then(a.cmp(&b)));
+    let mut seen = vec![usize::MAX; nb]; // the round in which a group was looked at
+    let mut first_free = 0; // no group before it is free
+    for (round, &d) in devices.iter().enumerate() {
+        while first_free < nb && holder[first_free] != usize::MAX {
+            first_free += 1;
+        }
+        if first_free < nb && ctx.allowed(first_free, d) {
+            holder[first_free] = d;
+            continue;
+        }
+        // breadth first over groups: a free one, or one whose holder can move on
+        let mut from = vec![usize::MAX; nb]; // the group whose holder would take this one
+        let mut queue: Vec<(usize, usize)> = vec![(d, usize::MAX)]; // (device that needs a group, the one it gives up)
+        let mut at = 0;
+        let mut end = None;
+        'search: while at < queue.len() {
+            let (dev, gives) = queue[at];
+            at += 1;
+            for b in 0..nb {
+                if seen[b] == round || !ctx.allowed(b, dev) {
+                    continue;
+                }
+                seen[b] = round;
+                from[b] = gives;
+                if holder[b] == usize::MAX {
+                    end = Some(b);
+                    break 'search;
+                }
+                queue.push((holder[b], b));
+            }
+        }
+        let Some(mut b) = end else { return Some(d) };
+        // hand the groups on along the way back
+        while from[b] != usize::MAX {
+            holder[b] = holder[from[b]];
+            b = from[b];
+        }
+        holder[b] = d;
+    }
+    None
+}
+
 /// All candidates for the used devices of `ctx`, best first.
 fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> {
     let nb = ctx.blocks.len();
@@ -2519,6 +2574,12 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             nb
         );
         return Err(bad_input("settings.parts", reason));
+    }
+    if ctx.all_used {
+        // no search can find what does not exist
+        if let Some(d) = device_without_group(ctx) {
+            return Err(ctx.no_unit_for(d));
+        }
     }
     let mut cands: Vec<Candidate> = Vec::new();
     let add = |label: String, assign: Vec<usize>, objective: Objective, cands: &mut Vec<Candidate>| {
@@ -2855,9 +2916,19 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         if realtime {
             // first with the edges that no pair of these devices can cut held together, which finds the splits
             // that exist; if that finds none, without, so that the error names the rule that stands in the way
-            if let Ok(ctx) = context(demand, supply, settings, used.clone(), true) {
-                if let Ok(cands) = search(&ctx, settings) {
-                    return Ok((ctx, cands));
+            let held = context(demand, supply, settings, used.clone(), true);
+            if let Ok(ctx) = held {
+                match search(&ctx, settings) {
+                    Ok(cands) => return Ok((ctx, cands)),
+                    Err(e) => {
+                        // when no edge had to be held, the search without would be the same one
+                        let ctx2 = context(demand, supply, settings, used, false)?;
+                        if ctx2.blocks == ctx.blocks {
+                            return Err(e);
+                        }
+                        let cands = search(&ctx2, settings)?;
+                        return Ok((ctx2, cands));
+                    }
                 }
             }
         }

@@ -255,5 +255,5 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
             }
         }
     }
-    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, text })
+    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference: verified.is_some().then_some(worst), text })
 }

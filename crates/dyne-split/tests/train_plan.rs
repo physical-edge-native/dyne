@@ -64,9 +64,10 @@ fn the_memory_of_training_is_weights_gradients_optimizer_state_and_kept_values()
     let inference = dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), rate).unwrap();
     assert_eq!(g.units().iter().map(|u| u.memory).collect::<Vec<_>>(), m);
     assert_eq!(g.units().iter().map(|u| u.compute).collect::<Vec<_>>(), training_unit_compute(&net));
-    // every coupling and its reverse: the gradient goes back along the same edges
-    assert_eq!(g.couplings().len(), 2 * inference.couplings().len());
-    for c in inference.couplings() {
+    // every coupling and its reverse: the gradient goes back along the same edges, except towards the network's
+    // inputs, which have no error to compute (sgd_step_split sends them nothing)
+    assert_eq!(g.couplings().len(), 2 * inference.couplings().len() - 3 * 5);
+    for c in inference.couplings().iter().filter(|c| c.src >= 3) {
         let back = g.coupling(c.dst, c.src).expect("the reverse coupling");
         assert_eq!((back.strength(), back.bytes), (c.strength(), 8));
         assert!(g.coupling(c.src, c.dst).is_some());
@@ -182,5 +183,28 @@ fn momentum_and_adam_run_on_a_plan_with_the_bits_of_one_device() {
         let other = network(&[8, 4]);
         let e = train_step_on_plan(&other, &mut p, &inputs, &targets, 0.01, &hyper, &OptimizerState::new(optimizer, &other), TrainGuarantee::BitExact).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanInvalid);
+    }
+}
+
+#[test]
+fn a_training_plan_states_the_bytes_of_the_step_before_it_runs() {
+    let settings = Settings { explain: false, ..Settings::default() };
+    let rate = Rational::new(10, 1).unwrap();
+    for widths in [vec![8, 16, 16, 4], vec![6, 12, 5], vec![5, 9, 7, 8, 3]] {
+        let net = network(&widths);
+        // a step on one sample: the plan's figures are per sample
+        let (x, t) = (vec![numbers(200, widths[0])], vec![numbers(300, *widths.last().unwrap())]);
+        let need = training_memory(&net, 1, Optimizer::Sgd).total();
+        let mut p = partition_for_training(&net, &two_devices(need * 3 / 4), &settings, rate, 1, Optimizer::Sgd).unwrap();
+        assert_eq!((p.plan.task.as_str(), p.plan.interfaces.len()), ("train", 1));
+        let (exchange, on) = (p.plan.interfaces[0].exchange.clone(), p.matching.device.clone());
+        let step = sgd_step_on_plan(&net, &mut p, &x, &t, 0.01).unwrap();
+        let sent = step.interfaces();
+        // per direction; part 0 is on the device of a unit of part 0
+        let device = |part: usize| on[p.matching.part.iter().position(|&q| q == part).unwrap()];
+        let one_way = |a: usize, b: usize| step.forward_bytes[device(a) * step.devices + device(b)] + step.backward_bytes[device(a) * step.devices + device(b)];
+        assert_eq!((exchange.bytes_a_to_b, exchange.bytes_b_to_a), (one_way(0, 1), one_way(1, 0)), "{widths:?}");
+        assert_eq!(exchange.bytes_a_to_b + exchange.bytes_b_to_a, sent[0].forward_bytes + sent[0].backward_bytes);
+        assert!(sent[0].backward_bytes > sent[0].forward_bytes, "one term per weight, not one per value");
     }
 }

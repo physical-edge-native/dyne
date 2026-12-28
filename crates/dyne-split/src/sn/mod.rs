@@ -182,7 +182,9 @@ impl Elements {
     /// (the elements of its first input, row-major, then of the next; the outputs likewise),
     ///
     /// ```text
-    /// input image <channels> <height> <width> <patch>   # an image, colour by colour; patches row by row
+    /// input image <channels> <height> <width> <patch> [<first>]
+    ///                                                   # an image, colour by colour; patches row by row, the first
+    ///                                                   # of them place <first> (0 if not given)
     /// input places <first> <count> <values>             # <count> places from <first> on, <values> elements each
     /// input none <count>                                # elements without a place
     /// output ...                                        # the same three forms
@@ -213,6 +215,11 @@ impl Elements {
                     size(&[channels, height, width])?;
                     side.extend(Elements::image(channels, height, width, patch).map_err(|e| wrong(e.message.clone()))?);
                 }
+                (Some("image"), &[channels, height, width, patch, first]) => {
+                    size(&[channels, height, width])?;
+                    first.checked_add(height * width).ok_or_else(|| wrong("the counts are too large".to_string()))?;
+                    side.extend(Elements::image(channels, height, width, patch).map_err(|e| wrong(e.message.clone()))?.into_iter().map(|p| p.map(|p| p + first)));
+                }
                 (Some("places"), &[first, count, values]) => {
                     size(&[count, values])?;
                     let end = first.checked_add(count).ok_or_else(|| wrong("the counts are too large".to_string()))?;
@@ -222,7 +229,7 @@ impl Elements {
                     size(&[count])?;
                     side.extend(core::iter::repeat_n(None, count));
                 }
-                _ => return Err(wrong("a line is `input|output image <channels> <height> <width> <patch>`, `... places <first> <count> <values>` or `... none <count>`".to_string())),
+                _ => return Err(wrong("a line is `input|output image <channels> <height> <width> <patch> [<first>]`, `... places <first> <count> <values>` or `... none <count>`".to_string())),
             }
         }
         Ok(Elements { inputs, outputs })
@@ -241,10 +248,20 @@ pub struct Arrangement {
     pub values_out: usize,
     pub free_in: usize,
     pub free_out: usize,
+    /// The numbers of input and output elements of the model.
+    pub elements_in: usize,
+    pub elements_out: usize,
 }
 
+/// In [`Arrangement::inputs`] and [`Arrangement::outputs`]: a value the place does not have
+/// ([`Settings::uneven_places`]). It is zero as an input; as an output it is not compared with anything.
+pub const ABSENT: usize = usize::MAX;
+/// In [`Arrangement::inputs`]: a value that is always one, the mark of the place's kind.
+pub const MARK: usize = usize::MAX - 1;
+
 impl Arrangement {
-    fn side(place_of: &[Option<usize>], places: usize, what: &str) -> SplitResult<(Vec<usize>, usize, usize)> {
+    /// The elements of every place in the model's order, and the elements without one.
+    fn side(place_of: &[Option<usize>], places: usize, what: &str) -> SplitResult<(Vec<Vec<usize>>, Vec<usize>)> {
         let mut by_place: Vec<Vec<usize>> = vec![Vec::new(); places];
         let mut free = Vec::new();
         for (k, p) in place_of.iter().enumerate() {
@@ -254,25 +271,21 @@ impl Arrangement {
                 None => free.push(k),
             }
         }
-        let per = by_place[0].len();
-        if per == 0 || by_place.iter().any(|l| l.len() != per) {
-            return Err(SplitError::bad_input(format!("elements.{what}"), "every place needs the same number of elements, at least one"));
-        }
-        let free_count = free.len();
-        let mut order: Vec<usize> = by_place.into_iter().flatten().collect();
-        order.extend(free);
-        Ok((order, per, free_count))
+        Ok((by_place, free))
     }
 
     /// The arrangement of a model of `inputs` and `outputs` elements over `places` places: by `elements` if
-    /// given, else place by place as the elements stand.
-    pub fn new(elements: Option<&Elements>, places: usize, inputs: usize, outputs: usize) -> SplitResult<Arrangement> {
+    /// given, else place by place as the elements stand. With `uneven` the places may hold different numbers of
+    /// elements: a place with fewer than the most is filled up ([`ABSENT`]), and when there is more than one kind
+    /// of place (a kind is a pair of numbers of inputs and outputs) every place reads one more value per kind, one
+    /// for its own ([`MARK`]) and zero for the others, so that the functions all places share can tell them apart.
+    pub fn new(elements: Option<&Elements>, places: usize, inputs: usize, outputs: usize, uneven: bool) -> SplitResult<Arrangement> {
         match elements {
             None => {
                 if places == 0 || inputs % places != 0 || outputs % places != 0 {
                     return Err(SplitError::bad_input("places", format!("{places} places for a model of {inputs} inputs and {outputs} outputs: every place needs the same number of values")));
                 }
-                Ok(Arrangement { inputs: (0..inputs).collect(), outputs: (0..outputs).collect(), values_in: inputs / places, values_out: outputs / places, free_in: 0, free_out: 0 })
+                Ok(Arrangement { inputs: (0..inputs).collect(), outputs: (0..outputs).collect(), values_in: inputs / places, values_out: outputs / places, free_in: 0, free_out: 0, elements_in: inputs, elements_out: outputs })
             }
             Some(e) => {
                 if e.inputs.len() != inputs || e.outputs.len() != outputs {
@@ -281,9 +294,31 @@ impl Arrangement {
                 if places == 0 {
                     return Err(SplitError::bad_input("places", "a model needs at least one place"));
                 }
-                let (i, values_in, free_in) = Arrangement::side(&e.inputs, places, "inputs")?;
-                let (o, values_out, free_out) = Arrangement::side(&e.outputs, places, "outputs")?;
-                Ok(Arrangement { inputs: i, outputs: o, values_in, values_out, free_in, free_out })
+                let (mut i, free_in) = Arrangement::side(&e.inputs, places, "inputs")?;
+                let (mut o, free_out) = Arrangement::side(&e.outputs, places, "outputs")?;
+                let most = |l: &[Vec<usize>]| l.iter().map(Vec::len).max().unwrap_or(0);
+                let (mut values_in, values_out) = (most(&i), most(&o));
+                for (what, list, per) in [("inputs", &i, values_in), ("outputs", &o, values_out)] {
+                    if per == 0 || (!uneven && list.iter().any(|l| l.len() != per)) {
+                        return Err(SplitError::bad_input(format!("elements.{what}"), "every place needs the same number of elements, at least one"));
+                    }
+                }
+                let mut kinds: Vec<(usize, usize)> = i.iter().zip(&o).map(|(i, o)| (i.len(), o.len())).collect();
+                let kind_of = kinds.clone();
+                kinds.sort_unstable();
+                kinds.dedup();
+                for (list, per) in [(&mut i, values_in), (&mut o, values_out)] {
+                    list.iter_mut().for_each(|l| l.resize(per, ABSENT));
+                }
+                if kinds.len() > 1 {
+                    for (l, own) in i.iter_mut().zip(&kind_of) {
+                        l.extend(kinds.iter().map(|k| if k == own { MARK } else { ABSENT }));
+                    }
+                    values_in += kinds.len();
+                }
+                let (free_i, free_o) = (free_in.len(), free_out.len());
+                let flat = |l: Vec<Vec<usize>>, free: Vec<usize>| l.into_iter().flatten().chain(free).collect();
+                Ok(Arrangement { inputs: flat(i, free_in), outputs: flat(o, free_out), values_in, values_out, free_in: free_i, free_out: free_o, elements_in: inputs, elements_out: outputs })
             }
         }
     }
@@ -293,30 +328,41 @@ impl Arrangement {
         self.free_in == 0 && self.free_out == 0 && self.inputs.iter().enumerate().all(|(k, &e)| k == e) && self.outputs.iter().enumerate().all(|(k, &e)| k == e)
     }
 
-    /// A model input laid out for the converted model, and a model output likewise.
-    pub fn input(&self, x: &[f64]) -> Vec<f64> {
-        self.inputs.iter().map(|&e| x[e]).collect()
+    /// Whether every value of every place is an element of the model.
+    pub fn is_even(&self) -> bool {
+        self.inputs.len() == self.elements_in && self.outputs.len() == self.elements_out
     }
 
+    /// A model input laid out for the converted model.
+    pub fn input(&self, x: &[f64]) -> Vec<f64> {
+        let value = |e: usize| match e {
+            ABSENT => 0.0,
+            MARK => 1.0,
+            e => x[e],
+        };
+        self.inputs.iter().map(|&e| value(e)).collect()
+    }
+
+    /// A model output laid out for the converted model; what a place does not have is not a number.
     pub fn output(&self, y: &[f64]) -> Vec<f64> {
-        self.outputs.iter().map(|&e| y[e]).collect()
+        self.outputs.iter().map(|&e| if e == ABSENT { f64::NAN } else { y[e] }).collect()
     }
 
     /// The converted model's output put back in the model's own order.
     pub fn output_back(&self, arranged: &[f64]) -> Vec<f64> {
-        let mut y = vec![0.0; arranged.len()];
-        for (k, &e) in self.outputs.iter().enumerate() {
-            y[e] = arranged[k];
-        }
-        y
+        Arrangement::back(&self.outputs, self.elements_out, arranged)
     }
 
     fn input_back(&self, arranged: &[f64]) -> Vec<f64> {
-        let mut x = vec![0.0; arranged.len()];
-        for (k, &e) in self.inputs.iter().enumerate() {
-            x[e] = arranged[k];
+        Arrangement::back(&self.inputs, self.elements_in, arranged)
+    }
+
+    fn back(order: &[usize], elements: usize, arranged: &[f64]) -> Vec<f64> {
+        let mut v = vec![0.0; elements];
+        for (&e, &a) in order.iter().zip(arranged).filter(|(&e, _)| e < MARK) {
+            v[e] = a;
         }
-        x
+        v
     }
 }
 
@@ -401,6 +447,9 @@ pub struct Settings {
     /// Which place every element belongs to, when the model's elements are not laid out place by place or some
     /// have no place ([`Elements`]). `None`: place by place, every element with a place.
     pub elements: Option<Elements>,
+    /// Places may hold different numbers of elements, and some of them no input or no output at all
+    /// ([`Arrangement::new`]). `false` (the default): that is `E_BAD_INPUT`.
+    pub uneven_places: bool,
     /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
     /// the order of its identifiers, gets part `k`). The result then does not meet the matching condition and is
     /// not a structure-native model.
@@ -430,6 +479,7 @@ impl Default for Settings {
             solver: "neural".to_string(),
             matcher: crate::matching::Settings::default(),
             elements: None,
+            uneven_places: false,
             assignment: None,
         }
     }
@@ -754,7 +804,7 @@ fn eval_arranged(original: &Original, arrangement: &Arrangement, x: &[f64]) -> S
 
 /// The data, laid out for the converted model (they come in the model's own order).
 fn arranged_samples(data: &Data, arrangement: &Arrangement) -> SplitResult<data::Samples> {
-    let mut samples = data::samples(data, arrangement.inputs.len(), arrangement.outputs.len())?;
+    let mut samples = data::samples(data, arrangement.elements_in, arrangement.elements_out)?;
     if !arrangement.is_plain() {
         for list in [&mut samples.train, &mut samples.held_out] {
             for x in list.iter_mut() {
@@ -773,23 +823,29 @@ fn arranged_samples(data: &Data, arrangement: &Arrangement) -> SplitResult<data:
 /// The outputs of the original and of the converted model on the data set aside, and the measure. The samples
 /// are laid out for the converted model.
 fn measure(original: &Original, arrangement: &Arrangement, model: &Model, samples: &data::Samples) -> SplitResult<(String, f64)> {
+    // a value a place does not have counts for nothing: zero on both sides
+    let present = |mut y: Vec<f64>| {
+        y.iter_mut().zip(&arrangement.outputs).filter(|(_, &e)| e == ABSENT).for_each(|(v, _)| *v = 0.0);
+        y
+    };
+    let answers: Option<Vec<Vec<f64>>> = samples.held_out_answers.as_ref().map(|a| a.iter().cloned().map(present).collect());
     let mut got = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
         let run = model.run(x)?;
         let mut y = run.outputs;
         y.extend(run.free_outputs);
-        got.push(y);
+        got.push(present(y));
     }
     if matches!(original, Original::Recorded { .. }) {
         // the recorded outputs are the original's outputs
-        let recorded = samples.held_out_answers.as_ref().ok_or_else(|| SplitError::bad_input("data", "a recorded model needs data with its outputs"))?;
+        let recorded = answers.as_ref().ok_or_else(|| SplitError::bad_input("data", "a recorded model needs data with its outputs"))?;
         return Ok(("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, recorded)));
     }
     let mut want = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
-        want.push(eval_arranged(original, arrangement, x)?);
+        want.push(present(eval_arranged(original, arrangement, x)?));
     }
-    Ok(match &samples.held_out_answers {
+    Ok(match &answers {
         None => ("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, &want)),
         Some(answers) => {
             let ours = data::one_minus_relative_l2(&got, answers);
@@ -889,7 +945,7 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
 pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
     let n = places.len();
     let (inputs, outputs) = original.elements()?;
-    let arrangement = Arrangement::new(settings.elements.as_ref(), n, inputs, outputs)?;
+    let arrangement = Arrangement::new(settings.elements.as_ref(), n, inputs, outputs, settings.uneven_places)?;
     let (values_in, values_out) = (arrangement.values_in, arrangement.values_out);
     if (arrangement.free_in > 0 || arrangement.free_out > 0) && settings.global == GlobalSetting::Forbid {
         // elements without a place have nowhere to go but the global model
@@ -1336,7 +1392,10 @@ impl Converted {
         if solver.constant.len() != solver.rows.len() {
             return Err(SplitError::bad_input("solver", "one constant per output is needed"));
         }
-        if original.elements()? != (self.arrangement.inputs.len(), self.arrangement.outputs.len()) {
+        if !self.arrangement.is_even() {
+            return Err(SplitError::mode_unsupported("structure-native", "a part is not replaced by a classical solver in a model whose places hold different numbers of elements"));
+        }
+        if original.elements()? != (self.arrangement.elements_in, self.arrangement.elements_out) {
             return Err(SplitError::bad_input("model", "not the model this was converted from: it has other numbers of inputs or outputs"));
         }
         let form = |inputs: usize, outputs: usize, format: Format| Json::object([("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("format", Json::from(format.name()))]);
@@ -1443,7 +1502,7 @@ impl Converted {
             degraded: Vec::new(),
             warnings: Vec::new(),
             settings: settings.clone(),
-            arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1)?,
+            arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1, false)?,
             deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
         };
         out.plan.guarantees.stability = self.plan.guarantees.stability.clone();
@@ -1480,8 +1539,8 @@ impl Converted {
     /// Runs the model on an input in the original model's own order and gives the output in that order
     /// (elements with a place and without).
     pub fn run_original(&self, x: &[f64]) -> SplitResult<Vec<f64>> {
-        if x.len() != self.arrangement.inputs.len() {
-            return Err(SplitError::bad_input("input", format!("{} values for a model of {} inputs", x.len(), self.arrangement.inputs.len())));
+        if x.len() != self.arrangement.elements_in {
+            return Err(SplitError::bad_input("input", format!("{} values for a model of {} inputs", x.len(), self.arrangement.elements_in)));
         }
         let run = self.run(&self.arrangement.input(x))?;
         let mut y = run.outputs;

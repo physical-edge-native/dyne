@@ -550,15 +550,30 @@ pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: 
         u.memory = memory[u.id as usize];
         u.compute = compute[u.id as usize];
     }
-    let value = net.arithmetic.format.bytes();
+    // backward: a row sends every unit it reads the term `w * delta` of that weight, a number of its own for each,
+    // so its values are listed by reader; the network's inputs have no error to compute and are sent none
+    let n_in = net.layers[0].n_in as u64;
     let mut couplings = inference.couplings().to_vec();
-    for c in inference.couplings() {
+    let mut above: Vec<(u64, u64)> = Vec::new(); // (row, unit of the layer above that reads its value)
+    let mut sends: Vec<crate::coupling::Sends> = Vec::new();
+    for c in inference.couplings().iter().filter(|c| c.src >= n_in) {
         let mut back = c.clone();
         (back.src, back.dst) = (c.dst, c.src);
-        back.bytes = value;
+        sends.push(crate::coupling::Sends::of_units(back.src, back.bytes, [back.dst]));
         couplings.push(back);
+        above.push((c.src, c.dst));
     }
-    Ok(crate::coupling::CouplingGraph::new(inference.fields().to_vec(), units, couplings)?)
+    // a row that sends terms down and is read by the layer above lists that value too: one for all its readers
+    let value = inference.couplings().first().map_or(0, |c| c.bytes);
+    let last_hidden = net.layers.len() > 2;
+    above.sort_unstable();
+    for of_row in above.chunk_by(|a, b| a.0 == b.0) {
+        let first_layer = of_row[0].0 < n_in + net.layers[0].n_out as u64;
+        if last_hidden && !first_layer {
+            sends.push(crate::coupling::Sends::of_units(of_row[0].0, value, of_row.iter().map(|r| r.1)));
+        }
+    }
+    Ok(crate::coupling::CouplingGraph::new(inference.fields().to_vec(), units, couplings)?.with_sends(sends)?)
 }
 
 /// What a whole network keeps in training, in bytes, by kind: the sum of [`training_unit_memory`] over the units,
@@ -616,8 +631,7 @@ pub fn partition_for_training(
 ) -> SplitResult<crate::plan::Partitioned> {
     use crate::error::{ErrorCode, Json};
     let graph = training_graph(net, rate_hz, batch, optimizer)?;
-    let options = crate::plan::PlanOptions { task: "train".to_string(), ..crate::plan::PlanOptions::default() };
-    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &options) {
+    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { task: "train".to_string(), ..Default::default() }) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
             let m = training_memory(net, batch, optimizer);
             if let Json::Object(map) = &mut e.details {

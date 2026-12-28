@@ -86,6 +86,32 @@ impl Kept {
     }
 }
 
+/// The options and flags of a command as the text of a file: a device map given as a file is left out (it is the
+/// directory's device.yaml), and so is the output.
+pub(crate) fn options_text(options: &[(&str, &str)], flags: &[&str]) -> String {
+    let text = |s: &str| Json::Str(s.to_string());
+    let json = Json::object([
+        ("options", Json::Array(options.iter().filter(|(k, v)| keeps(k, v)).map(|(k, v)| Json::Array([text(k), text(v)].into())).collect())),
+        ("flags", Json::Array(flags.iter().map(|f| text(f)).collect())),
+    ]);
+    format!("{}\n", json.to_json())
+}
+
+/// Reads [`options_text`] back; `file` is its name, for the errors.
+pub(crate) fn options_of(file: &str, text: &str) -> SplitResult<(Vec<(String, String)>, Vec<String>)> {
+    let bad = || SplitError::bad_input(file, "an object with `options`, a list of pairs of texts, and `flags`, a list of texts");
+    let v = crate::json::parse(text).map_err(|_| bad())?;
+    let string = |x: &crate::json::Value| x.as_str().map(str::to_string).ok_or_else(bad);
+    let list = |key: &str| v.get(key).and_then(|x| x.as_arr()).ok_or_else(bad);
+    let options = list("options")?.iter().map(|p| match p.as_arr() { Some([k, x]) => Ok((string(k)?, string(x)?)), _ => Err(bad()) }).collect::<SplitResult<_>>()?;
+    Ok((options, list("flags")?.iter().map(string).collect::<SplitResult<_>>()?))
+}
+
+/// Whether an option is kept: not the output, and a device map only as a number of devices.
+fn keeps(k: &str, v: &str) -> bool {
+    k != "-o" && (!["--devices", "--nodes"].contains(&k) || (!v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())))
+}
+
 /// The files that keep a conversion made with these options; none for an input the directory does not hold.
 pub fn files_of(options: &[(&str, &str)], flags: &[&str], input: &Input) -> SplitResult<Vec<(String, Vec<u8>)>> {
     if !matches!(input, Input::Problem { .. } | Input::Network { .. }) {
@@ -94,8 +120,7 @@ pub fn files_of(options: &[(&str, &str)], flags: &[&str], input: &Input) -> Spli
     let mut kept = Kept { options: Vec::new(), flags: flags.iter().map(|f| f.to_string()).collect(), replaced: Vec::new(), copies: Vec::new() };
     // the output is the directory itself, and a device map given as a file is its device.yaml; a map generated
     // from a number of devices is another input in the plan, so the number is kept
-    let number = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
-    for &(k, v) in options.iter().filter(|(k, v)| *k != "-o" && (!["--devices", "--nodes"].contains(k) || number(v))) {
+    for &(k, v) in options.iter().filter(|(k, v)| keeps(k, v)) {
         match FILES.iter().find(|(option, _)| *option == k) {
             Some((_, name)) => {
                 kept.copies.push((name.to_string(), std::fs::read(v).map_err(|e| SplitError::io(Path::new(v), &e))?));

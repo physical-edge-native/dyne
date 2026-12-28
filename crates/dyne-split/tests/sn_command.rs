@@ -259,10 +259,13 @@ fn a_recorded_model_needs_no_file_and_its_outputs_may_differ_in_size() {
 
 #[test]
 fn the_places_of_elements_are_read_from_text() {
+    use dyne_split::num::Format;
     use dyne_split::sn::Elements;
     let e = Elements::from_text("# two inputs\ninput image 1 2 4 2\ninput none 1\n\noutput places 0 2 3 # vertices\n").unwrap();
     assert_eq!(e.inputs, [0, 0, 1, 1, 0, 0, 1, 1].map(Some).into_iter().chain([None]).collect::<Vec<_>>());
     assert_eq!(e.outputs, [0, 0, 0, 1, 1, 1].map(Some));
+    assert_eq!(Elements::from_text("input image 1 2 4 2 5\n").unwrap().inputs, [5, 5, 6, 6, 5, 5, 6, 6].map(Some));
+    assert_eq!(dyne_split::sn::train::free_deviations(Format::F64, &[vec![9.0, 1.0, 7.0], vec![8.0, 5.0, 7.0]], 1), [2.0, 0.0]);
     for wrong in ["x none 1", "input", "input none", "input none -1", "input none 0", "input image 1 3 4 2", "input image 1 4 4", "output places 0 2", "output places 0 99999999 99999999", "input places 18446744073709551615 2 1"] {
         let e = Elements::from_text(&format!("input none 1\n{wrong}\n")).unwrap_err();
         assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains("line 2"), "{wrong}: {}", e.to_json());

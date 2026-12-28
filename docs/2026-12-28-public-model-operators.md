@@ -186,6 +186,21 @@ layers and 1 camera of 128 x 128, with the published weights. Against PyTorch 2.
 time step in 64 bits; Dyne computes a model in one format, that of its inputs and weights, so here in 32 bits,
 and names the nodes that ask for the other one.
 
+GraphCast has not been run as a whole either: written element by element it has billions of points (an estimate), more
+than fits in 15 GB. A cut was run, which is NOT the published model: a 10 degree grid, mesh level 2 and 2 of the 16
+rounds, with the published weights (which do not depend on the grid or the mesh). Against JAX 0.12.1 its largest
+difference is 1.5e-5 (362 computing nodes, 14.6 million points). It needed operators that compute from stored
+tensors alone: the fixed geometry of the mesh, embedded by the network. The weights and the files made from them
+were deleted after the run.
+
+The coupling graph of the whole models, with one unit per token or image row (reading included):
+
+| model | units | couplings | time | highest memory |
+|---|---:|---:|---:|---:|
+| ResNet-18, along the image rows | 837 | 2,377 | 19 s | 187 MiB |
+| DistilBERT SST-2, 16 tokens, along the tokens | 1,314 | 6,498 | 2.5 s | 304 MiB |
+| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 37 s | 1,710 MiB |
+
 ## Reproducing
 
 ```
