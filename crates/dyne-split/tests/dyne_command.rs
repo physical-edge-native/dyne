@@ -775,3 +775,51 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     fails(&["replace", s(&out), "--part", "0", "--artifact", s(&artifact), "--allow-unverified"], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn initial_values_from_a_file_go_with_the_problem() {
+    let dir = scratch("initial-file");
+    // a start that no pattern gives: a ramp along x on the 18 x 12 grid
+    let values: Vec<f64> = (0..18 * 12).map(|p| (p % 18) as f64 / 4.0).collect();
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+    let sha = dyne_split::sha256::sha256_hex(&bytes);
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, format!("{HEAT}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{sha}\"\n")).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+    // the file is in the output directory, so the run needs nothing else
+    assert_eq!(std::fs::read(out.join("start.f64")).unwrap(), bytes);
+    std::fs::remove_file(dir.join("start.f64")).unwrap();
+    let stats = dir.join("stats.json");
+    let report = ok(&["run", s(&out), "--steps", "1", "--verify-single", "--stats", s(&stats)]);
+    assert!(report.starts_with("problem: heat, 1 steps, initial values from the file \"start.f64\"\n"), "{report}");
+    assert!(report.trim_end().ends_with("bit for bit: yes"), "{report}");
+    // one step of diffusion of a ramp with insulated edges: the inner columns stay where they were (the two
+    // neighbours along x cancel), the two edge columns move towards their one neighbour
+    let json = read(&stats);
+    let after: Vec<f64> = json.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect();
+    for (p, (a, b)) in after.iter().zip(&values).enumerate() {
+        match p % 18 {
+            0 => assert!(a > b, "{p}"),
+            17 => assert!(a < b, "{p}"),
+            _ => assert!((a - b).abs() < 1e-12, "{p}: {a} {b}"),
+        }
+    }
+    // the pattern's run is another run
+    let plain = dir.join("plain.toml");
+    std::fs::write(&plain, HEAT).unwrap();
+    let out_plain = dir.join("out-plain");
+    ok(&["partition", s(&plain), "--devices", "3", "-o", s(&out_plain)]);
+    assert!(ok(&["run", s(&out_plain), "--steps", "1"]).starts_with("problem: heat, 1 steps, initial pattern \""));
+    // a file that is not the one the problem states is refused: at the split, and again at the run
+    let mut wrong = bytes.clone();
+    wrong[0] ^= 1;
+    std::fs::write(out.join("start.f64"), &wrong).unwrap();
+    fails(&["run", s(&out)], "E_BAD_INPUT");
+    std::fs::write(dir.join("start.f64"), &wrong).unwrap();
+    let none = dir.join("none");
+    fails(&["partition", s(&heat), "--devices", "3", "-o", s(&none)], "E_BAD_INPUT");
+    assert!(!none.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
