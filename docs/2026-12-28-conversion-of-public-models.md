@@ -1,8 +1,8 @@
 # Public models converted into small models that talk only to their neighbours
 
 Status: 2026-12-28. GraphCast as a whole is converted with its trained weights (first section; on one of six
-real inputs one value misses the rule against ONNX Runtime, by that reference's own rounding). The conversions by training that follow it are not usable in place of their originals.
- Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
+real inputs one value misses the rule against ONNX Runtime, by that reference's own rounding). The conversions by
+training that follow it are not usable in place of their originals. Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
 GraphCast (not the whole of GraphCast) were converted by training.
 Written by an AI assistant (Claude Code) for issue #561.
 
@@ -18,38 +18,37 @@ computes the 1,260 edges of the three coarsest levels of the mesh: in every roun
 
 Published weights (1 degree, 13 levels, mesh 2to5), 4 devices. The rule is `|got - expected| <= 1e-4 (1 + |expected|)`
 for each of 5,408,280 values, where "expected" is the original in ONNX Runtime 1.29.0 on one device with one thread.
-Six real ERA5 states of January 2022, close in time to each other:
+Six real ERA5 states of January 2022, close in time to each other. The table gives the largest
+`|got - expected| / (1 + |expected|)`; "64 bits" is the original in JAX with every value and sum in 64 bits.
 
-| input | largest `abs(got - expected) / (1 + abs(expected))` | values outside |
-|---|---:|---:|
-| the published one-step example (the one the export was checked on) | 2.4e-5 | 0 |
-| four-step example, window 1 | 4.4e-5 | 0 |
-| four-step example, window 3 | 3.5e-5 | 0 |
-| twelve-step example, window 5 | 7.0e-5 | 0 |
-| twelve-step example, window 8 | 2.6e-5 | 0 |
-| twelve-step example, window 11 | **1.13e-4** | **1** |
+| input | Dyne against ONNX Runtime | Dyne against 64 bits | ONNX Runtime against 64 bits |
+|---|---:|---:|---:|
+| the published one-step example (the one the export was checked on) | 2.4e-5 | 3.9e-6 | 2.4e-5 |
+| four-step example, window 1 | 4.4e-5 | 1.5e-5 | 4.1e-5 |
+| four-step example, window 3 | 3.5e-5 | 1.3e-5 | 2.7e-5 |
+| twelve-step example, window 5 | 7.0e-5 | 1.1e-5 | 5.9e-5 |
+| twelve-step example, window 8 | 2.6e-5 | 9.3e-6 | 2.5e-5 |
+| twelve-step example, window 11 | **1.13e-4** (1 value outside) | 1.1e-5 | 1.11e-4 |
 
-**On the last input the rule is not met.** The original in 64 bits (JAX) says why, for the two inputs where it was run:
-
-| input | Dyne against 64 bits | ONNX Runtime against 64 bits |
-|---|---:|---:|
-| four-step example, window 1 | 1.5e-5 | 4.1e-5 |
-| twelve-step example, window 11 | 1.1e-5 | 1.11e-4 |
-
-The value outside is ONNX Runtime's own rounding error; the converted model is closer to the exact result than the
-reference is. Whether that counts as agreement depends on the reference chosen; the rule was not changed here.
+The six inputs were run on two device maps, four devices that all talk to each other and four in a line; the figures
+are the same to the digits shown. **On the last input the rule is not met** against ONNX Runtime, by one value. That
+value is ONNX Runtime's own rounding error: on all six inputs the converted model is closer to the 64-bit result than
+ONNX Runtime is. Whether that counts as agreement depends on the reference chosen; the rule was not changed here.
 
 An earlier version, which added up in 32 bits, failed by its own error: 1.11e-4 from the 64-bit result on window 1.
 Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once.
 
-These runs used a division made before the partitioner's graph held the grid points as units of their own (38.0 MB
-between the small models instead of 37.9). The six inputs on the present division, and on four devices in a line, are
-still being run.
+Kind `structure_native`, all four conditions true; `dyne verify` accepts both directories. Bytes of one inference over
+the networks:
 
-Kind `structure_native`, all four conditions true. One inference sends 37.9 MB between the small models, 5.3 MB to the
-global model and 5.3 MB back. A cut of the vertices by their numbers would send 534 MB between them. An inference
-took about 4 minutes on four cores; making the plan took 5 s.
-`dyne verify` accepts the directory.
+| device map | between small models | to the global model | back from it |
+|---|---:|---:|---:|
+| four devices that all talk to each other | 37.9 MB | 3.9 MB | 3.9 MB |
+| four devices in a line | 49.8 MB | 4.1 MB | 4.1 MB |
+
+The small model on the global model's own device exchanges with it without a network, which is not counted. A cut of
+the vertices by their numbers would send 534 MB between the small models. An inference took about 4 minutes on four
+cores; making the plan took 5 s.
 
 ```text
 python -m dyne_export.graphcast … --out exported/graphcast       # also writes places.txt
@@ -212,8 +211,8 @@ rule: 768 patches of 14 x 14 pixels in three images and 6 joints. Of the 32 stat
 were taken as joints, in a row; **the base model does not say what they are**. The same synthetic inputs as above.
 
 The pairs are PyTorch's: 24 of them in under 6 minutes on a machine of 15 GB, with the weights mapped from the file.
-The ONNX export of pi0 was not used and has not been checked against PyTorch, because ONNX Runtime needs more memory
-for it. 21 pairs train, 3 are set aside; 8 devices, 50 steps of 4 pairs, 34 seconds.
+The ONNX export of pi0 was not used here. It has been checked against PyTorch in seven pieces and not as a whole,
+because ONNX Runtime needs more memory for that (`docs/2026-12-28-public-model-operators.md`). 21 pairs train, 3 are set aside; 8 devices, 50 steps of 4 pairs, 34 seconds.
 
 | answer | the joints' velocities | the padding's | all outputs |
 |---|---:|---:|---:|

@@ -88,6 +88,8 @@ pub struct SplitOutput {
     /// How many summaries the global model received and how many corrections it sent.
     pub summaries: u64,
     pub corrections: u64,
+    /// `(part, values of its summary, values of its correction)`, as counted by the global model.
+    pub with_global: Vec<(usize, u64, u64)>,
 }
 
 fn read(dir: &Path, name: &str) -> SplitResult<String> {
@@ -432,7 +434,7 @@ impl Loaded {
         for p in 0..self.parts.len() {
             if self.global.is_some() && self.reached[p] {
                 let ((s_tx, s_rx), (c_tx, c_rx)) = (mpsc::channel(), mpsc::channel());
-                up.push((s_rx, c_tx));
+                up.push((p, s_rx, c_tx));
                 down.push(Some((s_tx, c_rx)));
             } else {
                 down.push(None);
@@ -442,17 +444,18 @@ impl Loaded {
         let gone = || SplitError::plan_invalid("REQ-EXC-2", "interfaces", "a part stopped before the run ended");
         let format = first.format;
         type PartResult = SplitResult<(Vec<(usize, Vec<f64>)>, Vec<(usize, u64)>)>;
-        let (results, global): (Vec<PartResult>, SplitResult<(Vec<f64>, u64)>) = std::thread::scope(|scope| {
+        let (results, global): (Vec<PartResult>, SplitResult<(Vec<f64>, Vec<(usize, u64, u64)>)>) = std::thread::scope(|scope| {
             let global = scope.spawn(move || {
-                let Some(g) = &self.global else { return Ok((Vec::new(), 0)) };
+                let Some(g) = &self.global else { return Ok((Vec::new(), Vec::new())) };
                 let mut summaries = Vec::with_capacity(up.len());
-                for (rx, _) in &up {
+                for (_, rx, _) in &up {
                     summaries.push(rx.recv().map_err(|_| gone())?);
                 }
-                for ((_, tx), c) in up.iter().zip(g.corrections(format, &summaries, free)) {
+                for ((_, _, tx), c) in up.iter().zip(g.corrections(format, &summaries, free)) {
                     tx.send(c).map_err(|_| gone())?;
                 }
-                Ok((g.free_outputs(format, &summaries, free), summaries.len() as u64))
+                let counted = up.iter().zip(&summaries).map(|((p, _, _), s)| (*p, s.len() as u64, 1)).collect();
+                Ok((g.free_outputs(format, &summaries, free), counted))
             });
             let mut handles = Vec::new();
             for (p, ((out, inc), link)) in outgoing.into_iter().zip(incoming).zip(down).enumerate() {
@@ -509,9 +512,9 @@ impl Loaded {
             exchanged.extend(received.into_iter().map(|(from, values)| (from, p, values)));
         }
         exchanged.sort_unstable();
-        let (free_outputs, summaries) = global?;
+        let (free_outputs, with_global) = global?;
         u.extend(free_outputs);
-        Ok(SplitOutput { outputs: self.arrangement.output_back(&u), exchanged, summaries, corrections: summaries })
+        Ok(SplitOutput { outputs: self.arrangement.output_back(&u), exchanged, summaries: with_global.len() as u64, corrections: with_global.len() as u64, with_global })
     }
 }
 
@@ -543,8 +546,27 @@ fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Ve
     Ok(((0..n).map(|_| rng.symmetric()).collect(), settings.steps.unwrap_or(1), format!("input from the seed {}", settings.input_seed)))
 }
 
-/// `dyne run out/` for the output of a conversion; `None` for any other directory. The caller fills
-/// [`RunReport::traffic`].
+/// The traffic a run of a conversion's directory counted, in the plan's classes and bytes per second: `measured` as in
+/// [`RunReport::measured`], and `with_global` the bytes every part sent to and got from the global model, both over
+/// `steps` steps. A step is one use of the model.
+pub(crate) fn counted_traffic(dir: &Path, plan: &PartitionPlan, measured: &[(usize, usize, usize, u64, u64)], with_global: &[(usize, u128)], steps: u64) -> SplitResult<crate::plan::Traffic> {
+    let rate = match plan.interfaces.first() {
+        Some(i) => i.rate_hz,
+        // the parts only talk to the global model: the graph says how often the model is used
+        None => crate::dcg::read_file(&dir.join("graph.dcg"))?.units().iter().map(|u| u.rate_hz).max().unwrap_or(crate::rational::Rational::ZERO),
+    };
+    let resource = crate::resource::Resource::parse(&read(dir, "resource.yaml")?)?;
+    let supply = crate::matching::Supply::from_device_graph(&resource.graph());
+    let measured: Vec<crate::exec::Measured> = measured
+        .iter()
+        .map(|&(interface, from, to, bytes, n)| crate::exec::Measured { interface, from, to, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: n, period_steps: 1, bytes: bytes * n })
+        .collect();
+    let counts = crate::traffic::RunCounts { steps, measured: &measured, summaries: 0, corrections: 0 };
+    let out = crate::traffic::measured_traffic_at(plan, &counts, rate)?;
+    crate::traffic::with_summaries(out, plan, with_global, steps, &supply, rate)
+}
+
+/// `dyne run out/` for the output of a conversion; `None` for any other directory.
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunReport>> {
     if crate::sn::inherit::is_inherited(dir) {
         return crate::sn::inherit::run_dir(dir, settings).map(Some);
@@ -562,7 +584,7 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunRepo
         crate::sn::stability::repeated(&loaded.plan.guarantees.stability)?;
     }
     let mut equal = settings.verify_single.then_some(true);
-    let mut last = SplitOutput { outputs: Vec::new(), exchanged: Vec::new(), summaries: 0, corrections: 0 };
+    let mut last = SplitOutput { outputs: Vec::new(), exchanged: Vec::new(), summaries: 0, corrections: 0, with_global: Vec::new() };
     for _ in 0..steps {
         last = loaded.run_split(&x)?;
         if let Some(e) = &mut equal {
@@ -592,5 +614,8 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunRepo
         text += &format!("equal to the same converted model on one device, every step, bit for bit: {}\n", if e { "yes" } else { "no" });
     }
     let values_sha256 = sha256_hex(&last.outputs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-    Ok(Some(RunReport { values: last.outputs, values_sha256, steps, measured, equal_to_single: equal, text, ..RunReport::default() }))
+    // every step sends the same
+    let with_global: Vec<(usize, u128)> = last.with_global.iter().map(|&(p, up, down)| (p, u128::from((up + down) * bytes) * u128::from(steps))).collect();
+    let traffic = Some(counted_traffic(dir, &loaded.plan, &measured, &with_global, steps)?);
+    Ok(Some(RunReport { values: last.outputs, values_sha256, steps, measured, equal_to_single: equal, text, traffic, ..RunReport::default() }))
 }

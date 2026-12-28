@@ -324,7 +324,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
-    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, ..PlanOptions::default() };
+    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
     let mut part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
     let of_place = part.plan.part_of_units(n)?;
     let mut part_of_unit: Vec<usize> = of_mesh.iter().map(|&i| of_place[i]).collect();
@@ -609,8 +609,8 @@ impl Inherited {
         plan.part_order.clear();
         plan.rounds = self.program.rounds() as u64;
         // the global model
-        let up: u64 = 4 * self.planned.summaries.values().sum::<u64>();
-        let down: u64 = 4 * self.planned.corrections.values().sum::<u64>();
+        // what goes over a network: the part on the global model's device exchanges with it on the device
+        let (mut up_sent, mut down_sent) = (4 * self.planned.summaries.values().sum::<u64>(), 4 * self.planned.corrections.values().sum::<u64>());
         plan.global = None;
         if self.division.global.is_some() {
             let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
@@ -620,6 +620,8 @@ impl Inherited {
             for (k, &p) in part_devices.iter().enumerate() {
                 if p == d {
                     links.push(vec![supply.devices[d].id.clone()]);
+                    up_sent -= 4 * self.planned.summaries.get(&k).copied().unwrap_or(0);
+                    down_sent -= 4 * self.planned.corrections.get(&k).copied().unwrap_or(0);
                     continue;
                 }
                 let path = supply.paths[p][d].as_ref().ok_or_else(|| SplitError::global_without_coarse("places"))?;
@@ -658,8 +660,8 @@ impl Inherited {
             (row.interface, row.summary) = (*interface, *summary);
         }
         let between = 4 * self.planned.between.values().sum::<u64>();
-        (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up + down));
-        plan.traffic.per_inference = Some(PerInference { interface: between, summary: up, correction: down });
+        (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
+        plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
         // the parts: units are places from here on
         for part in &mut plan.parts {
             let own: Vec<u64> = self.part_of_place.iter().enumerate().filter(|(_, &q)| q == part.id).map(|(i, _)| i as u64).collect();
@@ -932,7 +934,11 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
         text += &format!("against the original model on one device: largest |got - expected| / (1 + |expected|) = {worst:e}, within {TOLERANCE:e}: {}\n", if worst <= TOLERANCE { "yes" } else { "no" });
     }
     let values_sha256 = sha256_hex(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-    Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None, traffic_error: None, training: None })
+    // every inference sends the same; one is a step
+    let of = |m: &BTreeMap<usize, u64>, p: usize| u128::from(m.get(&p).copied().unwrap_or(0));
+    let with_global: Vec<(usize, u128)> = (0..plan.parts.len()).map(|p| (p, 4 * u128::from(count) * (of(&sent.summaries, p) + of(&sent.corrections, p)))).collect();
+    let traffic = Some(super::run::counted_traffic(dir, &plan, &measured, &with_global, count)?);
+    Ok(RunReport { values, values_sha256, steps: count, measured, equal_to_single: equal, text, traffic, ..RunReport::default() })
 }
 
 #[cfg(test)]

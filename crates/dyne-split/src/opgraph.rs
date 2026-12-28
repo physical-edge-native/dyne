@@ -257,6 +257,14 @@ impl Even {
         }
     }
 
+    /// Whether these are all of `len` elements, each once, in some order of the dimensions: a tensor that is only
+    /// transposed or reshaped.
+    fn is_all_of(&self, len: usize) -> bool {
+        let mut along: Vec<(isize, usize)> = self.steps.iter().copied().zip(self.dims.iter().copied()).collect();
+        along.sort_unstable();
+        self.first == 0 && self.len() == len && along.iter().try_fold(1usize, |next, &(step, d)| (step == next as isize).then_some(next * d)) == Some(len)
+    }
+
     /// The distance between neighbours along each dimension of a tensor of shape `dims` whose elements, in
     /// order, are these; `None` if along some dimension they are not at one distance.
     fn steps_over(&self, dims: &[usize]) -> Option<Vec<isize>> {
@@ -939,6 +947,16 @@ impl OpGraph {
             None => std::fs::read(path).map_err(|e| SplitError::io(path, &e))?,
         };
         OpGraph::from_onnx_in(&bytes, path.parent(), input_shapes, &[], leave_from)
+    }
+
+    /// The stored tensor that `v` holds every element of exactly once: `v` itself, or the one it is a transposed or
+    /// reshaped view of.
+    pub fn whole_stored(&self, v: ValueId) -> Option<ValueId> {
+        match &self.values[v].kind {
+            Kind::Const { .. } => Some(v),
+            Kind::View(Elements::Even(root, at)) if matches!(self.values[*root].kind, Kind::Const { .. }) => at.is_all_of(self.values[*root].len()).then_some(*root),
+            _ => None,
+        }
     }
 
     /// Whether any element of `v` is given at run time or computed (not stored in the model).

@@ -491,3 +491,20 @@ pub fn graph_network(wide: bool) -> Vec<u8> {
     nodes.push(node("MatMul", &[&h, "wr"], "y", &[]));
     model(&nodes, &constants, &[5, 4], wide)
 }
+
+/// Holds the traffic a run of a conversion counted against its plan's, class by class, per network and in total, and
+/// the load of every network against both.
+pub fn assert_traffic_as_planned(plan: &dyne_split::plan::PartitionPlan, run: &dyne_split::commands::RunReport) {
+    use dyne_split::rational::Rational;
+    let counted = run.traffic.as_ref().unwrap();
+    let planned = &plan.traffic;
+    assert_eq!((counted.total.interface, counted.total.summary), (planned.total.interface, planned.total.summary));
+    assert_eq!(counted.networks.len(), planned.networks.len());
+    assert_eq!(planned.networks.len(), plan.networks.len());
+    for (((id, c), (planned_id, p)), net) in counted.networks.iter().zip(&planned.networks).zip(&plan.networks) {
+        assert_eq!((id, id), (planned_id, &net.id));
+        assert_eq!((c.interface, c.summary), (p.interface, p.summary), "{id}");
+        let bits = p.interface.checked_add(p.summary).unwrap().checked_mul(Rational::from_int(8)).unwrap();
+        assert_eq!(u128::from(net.load_bps), bits.num().div_ceil(bits.den()), "{id}");
+    }
+}

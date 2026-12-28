@@ -16,9 +16,9 @@
 //! (`E_UNSUPPORTED_OPSET` outside [`OPSET_MIN`]..=[`OPSET_MAX`]), the data types of its inputs, outputs and
 //! constants (`E_UNSUPPORTED_DTYPE`), and the shapes of its inputs (`E_DYNAMIC_SHAPE`).
 //!
-//! Supported means: the operator is one that the importer `scripts/onnx_import.py` can turn into a `.dynm` file.
-//! The importer accepts some of them only in some positions (for example `Clip` only at the output); those
-//! refusals are the importer's and are not `E_UNSUPPORTED_OP`.
+//! Supported means: a model with the operator can be split and run, for inference and for training, by code of
+//! Dyne's own ([`crate::opgraph`]). `scripts/onnx_import.py`, which turns a chain of dense layers into a `.dynm`
+//! file, takes fewer operators, and some only in some positions (`Clip` only at the output).
 //!
 //! Needs the `std` feature (on by default).
 //!
