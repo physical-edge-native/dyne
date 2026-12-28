@@ -57,6 +57,7 @@ use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::clock::Clock;
 use crate::device_map::DeviceMapInput;
 use crate::error::SplitError;
@@ -101,8 +102,8 @@ pub trait Stepper {
     fn goes_on_without_all(&self) -> bool {
         false
     }
-    /// Whether the plan's global component takes part in the steps.
-    fn corrects(&self) -> bool {
+    /// Whether the plan's global component takes part in step `_step`.
+    fn corrects(&self, _step: u64) -> bool {
         true
     }
     /// The time one step stands for, in seconds: a message's latency divided by it is its delay in steps. `None`:
@@ -131,8 +132,9 @@ fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> 
     Ok(())
 }
 
-/// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one iteration, the correction of the
-/// global component and one sweep ([`crate::global::Iteration`]). It goes on while a device is missing.
+/// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one round, the correction of the global
+/// component that ends the iteration before and one sweep ([`crate::global::Iteration`]). The first round has no
+/// sweep before it and so no correction, as in [`crate::global::solve_plan`]. It goes on while a device is missing.
 pub struct IterationStepper {
     pub iteration: crate::global::Iteration,
     /// The grid's dimensions with more than one point, for the values fixed outside the grid.
@@ -148,11 +150,14 @@ impl Stepper for IterationStepper {
     fn initial(&self) -> Vec<f64> {
         vec![0.0; self.iteration.units()]
     }
+    fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        crate::formats::check_f64(plan, "the self-healing solve of \"poisson\"")
+    }
     fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.iteration.round(state, table, false)
     }
-    fn step_plan(&self, _step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        Ok((self.iteration.round(state, table, plan.global.is_some() && !self.actor_stopped.get())?, false))
+    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        Ok((self.iteration.round(state, table, plan.global.is_some() && self.corrects(step))?, false))
     }
     fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
         vec![0.0; (2 * self.axes).saturating_sub(self.iteration.inputs(unit))]
@@ -160,8 +165,8 @@ impl Stepper for IterationStepper {
     fn goes_on_without_all(&self) -> bool {
         true
     }
-    fn corrects(&self) -> bool {
-        !self.actor_stopped.get()
+    fn corrects(&self, step: u64) -> bool {
+        step > 0 && !self.actor_stopped.get()
     }
 }
 
@@ -203,6 +208,9 @@ impl Stepper for AdvectionStepper {
     fn initial(&self) -> Vec<f64> {
         self.initial.clone()
     }
+    fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        crate::formats::check_f64(plan, "the self-healing run of \"advection_upwind\"")
+    }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.one(step, state, table)
     }
@@ -225,9 +233,12 @@ pub struct BuiltinStepper {
     pub instance: crate::template::ProblemInstance,
     /// One value per unit, as the problem gives them (`lbm`: the density).
     pub initial: Vec<f64>,
+    /// The floating-point format every device computes in; a plan with another one is not accepted.
+    pub arithmetic: Arithmetic,
 }
 
 impl BuiltinStepper {
+
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
@@ -237,7 +248,7 @@ impl BuiltinStepper {
         let given = file.initial_state().map_err(SplitError::from)?;
         // the same initial values as `dyne run`: for lbm the values given are a small change of the density 1
         let initial = if file.kind == "lbm" { given.iter().map(|x| 1.0 + 0.01 * x).collect() } else { given };
-        Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
+        Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial, arithmetic: Arithmetic::F64 })
     }
 
     fn leapfrog(&self) -> bool {
@@ -273,13 +284,15 @@ impl Stepper for BuiltinStepper {
         }
     }
     fn initial(&self) -> Vec<f64> {
-        self.pack(&crate::builtin_run::BuiltinState::initial(&self.kind, &self.initial))
+        self.pack(&crate::builtin_run::BuiltinState::initial_in(self.arithmetic, &self.kind, &self.initial))
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
-        crate::builtin_run::check_form(&self.kind, plan)
+        crate::builtin_run::check_form(&self.kind, plan)?;
+        let what = std::format!("the self-healing run of \"{}\"", self.kind);
+        crate::formats::check(plan, &what, self.arithmetic.name(), &|n| n.name() == self.arithmetic.name())
     }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
+        let (_, after) = crate::builtin_run::run_builtin_from_in(self.arithmetic, &self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
         Ok(self.pack(&after))
     }
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
@@ -297,7 +310,7 @@ impl Stepper for BuiltinStepper {
         };
         let arrival = |flow: usize, _send: u64| arrivals.get(flow).copied().flatten();
         let options = crate::realtime_run::RealtimeOptions { tolerance: f64::INFINITY, arrival: &arrival };
-        Some(crate::realtime_run::run_builtin_realtime_step(&self.kind, &self.instance, &flight, table, 1, &options).map(|(_, after)| (self.pack(&after.state), after)))
+        Some(crate::realtime_run::run_builtin_realtime_step_in(&std::vec![self.arithmetic; table.parts], &self.kind, &self.instance, &flight, table, 1, &options).map(|(_, after)| (self.pack(&after.state), after)))
     }
 }
 
@@ -1191,7 +1204,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
         self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
         self.state = after;
-        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects();
+        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects(s);
         if goes_on {
             // an iteration: what its check exchanged is counted by `count_check`
             self.sent_under.last_mut().expect("there is always one").corrections += u64::from(corrected);
@@ -1225,7 +1238,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Counts what one check of an iterative solve exchanges: the interfaces' values and, if every part and the
     /// global component are there, the sums.
     pub fn count_check(&mut self) {
-        let with_global = self.plan().global.is_some() && self.complete() && self.stepper.corrects();
+        // the first check sends its sums as well (they hold the residual), though no correction follows it
+        let with_global = self.plan().global.is_some() && self.complete() && self.stepper.corrects(self.step.max(1));
         self.count_exchanges(self.step, with_global);
     }
 

@@ -684,6 +684,8 @@ fn shared_weights_count_once_on_every_device_that_uses_them() {
     let m = match_split(&d, &small, &settings).unwrap();
     assert_eq!(m.device, [0, 0, 0, 0, 0, 0, 1, 1]);
     assert_eq!(match_split(&chain, &small, &settings).unwrap().device, plain.device);
+    // the public count is the parts' own
+    assert_eq!(d.part_memory(&m.part, 2), memory(&m));
     // weights no device has room for
     d.shared[0].bytes = 2000;
     assert_eq!(match_split(&d, &small, &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
@@ -698,7 +700,7 @@ fn different_values_of_one_unit_are_each_sent_once() {
     let set = Settings { parts: Parts::Auto, ..Settings::default() };
     let bytes = |d: &Demand, a: &[usize]| evaluate_assignment(d, &s, &set, a).unwrap().bytes;
     assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (4, 8, 4));
-    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)] }).to_vec();
+    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)], passing: 0 }).to_vec();
     assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (8, 8, 4));
     // the readers fixed to one device, the sender to another
     d.units[0].pin = Some("node0".to_string());
@@ -843,6 +845,7 @@ fn values_held_for_a_time_count_only_while_they_are_alive() {
     let m = match_split(&d, &s(450), &Settings::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert!((0..(ops - 1) * wide).all(|u| m.device[u] == m.device[u + wide]), "no chain is cut: {:?}", m.device);
     assert_eq!(m.parts.iter().map(|p| p.memory_bytes).collect::<Vec<_>>(), [400, 400]);
+    assert_eq!(d.part_memory(&m.part, 2), [400, 400]);
     // the same values in the units' memory do not fit
     let mut all = d.clone();
     all.held.clear();
@@ -855,6 +858,58 @@ fn values_held_for_a_time_count_only_while_they_are_alive() {
     // four values of operator 3 beside those of operator 4 at position 4
     let cut: Vec<usize> = (0..ops * wide).map(|u| usize::from(u >= 4 * wide)).collect();
     assert!(evaluate_assignment(&d, &s(889), &Settings::default(), &cut).is_ok());
+    assert_eq!(d.part_memory(&cut, 2), [800, 800]);
     let e = evaluate_assignment(&d, &s(888), &Settings::default(), &cut).unwrap_err().to_json();
     assert!(e.contains(r#""required_bytes":800"#), "{e}");
+}
+
+/// A regular grid given without positions: its axes are read from the couplings, and the split is at least as good as
+/// the even boxes along them (before, it was worse).
+#[test]
+fn a_grid_without_positions_is_split_along_its_axes() {
+    let (nx, ny, nz) = (16i64, 8i64, 4i64);
+    let mut d = Demand { units: vec![DemandUnit { compute: 400_000, rate_hz: ratio(1, 1), ..unit(0) }; (nx * ny * nz) as usize], fields: vec![field("u")], ..Demand::default() };
+    for k in 0..nx * ny * nz {
+        let at = [k % nx, k / nx % ny, k / (nx * ny)];
+        // the 18 neighbours across a face or an edge
+        for (dx, dy, dz) in (0..27i64).map(|m| (m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1)) {
+            let far = dx.abs() + dy.abs() + dz.abs();
+            let (x, y, z) = (at[0] + dx, at[1] + dy, at[2] + dz);
+            if (1..=2).contains(&far) && (0..nx).contains(&x) && (0..ny).contains(&y) && (0..nz).contains(&z) {
+                let to = (x + nx * (y + ny * z)) as usize;
+                d.edges.push(DemandEdge { bytes: if far == 1 { 10_240 } else { 128 }, ..edge(k as usize, to, Kind::Info, (1, 18)) });
+            }
+        }
+    }
+    d.edges.sort();
+    // 32 equal devices on one network, and boxes of 4 by 2 by 2
+    let s = Supply::uniform(32, 100_000_000, 1 << 30, 100_000_000, 100_000);
+    let boxes: Vec<usize> = (0..nx * ny * nz).map(|k| (k % nx / 4 + 4 * (k / nx % ny / 2) + 16 * (k / (nx * ny) / 2)) as usize).collect();
+    let even = evaluate_assignment(&d, &s, &Settings::default(), &boxes).unwrap();
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert!(m.objective <= even, "step {} as against {} as for the even boxes; {}", m.objective.t_as, even.t_as, m.label);
+}
+
+/// Bytes that only pass through a device need room for the largest message, not for all of them; the traffic counts
+/// them all.
+#[test]
+fn bytes_that_pass_through_need_room_for_one_message() {
+    // unit 0 on one device reads from units 1 to 3 on the other: 100 bytes each, all but 10 of them passing
+    let mut d = Demand { units: vec![unit(0); 4], fields: vec![field("u")], ..Demand::default() };
+    for u in 1..4 {
+        d.edges.push(DemandEdge { bytes: 100, ..edge(u, 0, Kind::Info, (1, 1)) });
+        d.sends.push(DemandSends { src: u, bytes: 100, readers: vec![(0, 0)], passing: 90 });
+    }
+    d.units[0].pin = Some("node0".into());
+    d.units[1..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
+    let s = |bytes: u64| Supply::uniform(2, 20_000_000, bytes, 100_000_000, 1_000_000);
+    let m = match_split(&d, &s(1 << 20), &Settings::default()).unwrap();
+    // 16 bytes of its own, 10 from each of the three, and one message of 90
+    assert_eq!(m.parts.iter().map(|p| p.memory_bytes).collect::<Vec<_>>(), [16 + 30 + 90, 48]);
+    assert_eq!(d.part_memory(&m.part, 2), [136, 48]);
+    assert_eq!(m.interfaces[0].b_to_a.bytes, 300);
+    assert!(match_split(&d, &s(152), &Settings::default()).is_ok() && match_split(&d, &s(150), &Settings::default()).is_err());
+    // all of them kept: 316 bytes
+    d.sends.iter_mut().for_each(|x| x.passing = 0);
+    assert_eq!(d.part_memory(&m.part, 2), [316, 48]);
 }
