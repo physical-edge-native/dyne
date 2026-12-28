@@ -249,3 +249,33 @@ fn a_conversion_without_a_state_has_nothing_to_save() {
     refused(&["--global-replica"], "E_BAD_INPUT", "--global-replica");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two runs that blow up in the same way have the same bits and are wrong: that is never called equal.
+#[test]
+fn a_run_that_does_not_stay_finite_is_not_called_equal() {
+    use dyne_split::num::Format;
+    use dyne_split::sn::{self, Data, Distribution, LinearModel, Original, Places, Settings};
+    let dir = scratch("overflow");
+    let n = 12;
+    let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().map(|j| (j, if i == j { 1e200 } else { -1e200 })).collect()).collect();
+    let step = LinearModel { format: Format::F64, inputs: n, rows, constant: vec![0.0; n] };
+    let devices = dyne_split::device_map::DeviceMapInput::from_yaml(MAP).unwrap();
+    let settings = Settings { recurrent: true, allow_unverified: true, metric_threshold: None, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
+    let c = sn::convert(&Original::Linear(step), &Places::sequence(n).unwrap(), &devices, &settings).unwrap();
+    let (out, file) = (dir.join("out"), dir.join("runtime.yaml"));
+    c.write(&out).unwrap();
+    std::fs::write(out.join("graph.dcg"), dyne_split::dcg::to_text(&c.coupling)).unwrap();
+    std::fs::write(out.join("device.yaml"), MAP).unwrap();
+    let go = |events: &str, steps: &str| {
+        std::fs::write(&file, format!("step_s: 0.05\nevents:{events}\n")).unwrap();
+        dyne(&["run", s(&out), "--skip-verify", "--runtime", s(&file), "--verify-single", "--steps", steps])
+    };
+    assert!(text(&go(" []", "1").stdout).contains("bit for bit: yes"));
+    // with every part, and with one that waits: its places alone may be without a value
+    for events in [" []", "\n  - {at_s: 0, stop_device: b}"] {
+        let o = go(events, "6");
+        let e = text(&o.stderr);
+        assert!(!o.status.success() && e.contains("did not stay finite") && e.contains("bit for bit: NO"), "{events}: {e} {}", text(&o.stdout));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

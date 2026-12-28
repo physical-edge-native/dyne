@@ -123,6 +123,20 @@ impl Live {
         (self.loaded.format().bytes(), u64::from(self.loaded.parts[0].rounds))
     }
 
+    /// Whether every output of a part that computes at present is finite.
+    pub fn finite(&self, outputs: &[f64]) -> bool {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        let mut waits = vec![false; outputs.len()];
+        for i in (0..model.len()).filter(|&i| self.loaded.stopped[model.part_of_place[i]]) {
+            for &e in &a.outputs[i * a.values_out..(i + 1) * a.values_out] {
+                if let Some(w) = waits.get_mut(e) {
+                    *w = true;
+                }
+            }
+        }
+        outputs.iter().zip(waits).all(|(x, w)| w || x.is_finite())
+    }
+
     /// The parts that compute nothing at present.
     pub fn stopped(&self) -> Vec<usize> {
         (0..self.loaded.stopped.len()).filter(|&p| self.loaded.stopped[p]).collect()

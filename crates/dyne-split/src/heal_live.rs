@@ -70,8 +70,8 @@ pub struct LiveRun<C: Clock> {
     stats: RunStats,
     handled: usize,
     installed: Vec<(usize, PartitionPlan)>,
-    /// Per step whether the split run had the bits of one device, if that is compared.
-    compared: Option<BTreeMap<u64, bool>>,
+    /// Per step whether the split run had the bits of one device, if that is compared, and whether its values were finite.
+    compared: Option<BTreeMap<u64, (bool, bool)>>,
     sent: Sent,
     /// The traffic of the plans that ended, summed over their steps, and the state of the devices of the running one.
     traffic: Option<Traffic>,
@@ -198,9 +198,20 @@ impl<C: Clock> LiveRun<C> {
     }
 
     /// With a comparison: whether every one of `steps` steps had the bits of the same model, with the same neighbours,
-    /// on one device.
+    /// on one device. Never for a run that did not stay finite: two runs that blow up in the same way are equal and wrong.
     pub fn equal_to_single(&self, steps: u64) -> Option<bool> {
-        self.compared.as_ref().map(|c| c.range(..steps).count() as u64 == steps && c.range(..steps).all(|x| *x.1))
+        self.compared.as_ref().map(|c| c.range(..steps).count() as u64 == steps && c.range(..steps).all(|x| x.1 .0 && x.1 .1))
+    }
+
+    /// With a comparison: the first step whose values were not all finite, but for parts that wait.
+    pub fn not_finite(&self) -> Option<u64> {
+        self.compared.iter().flatten().find(|x| !x.1 .1).map(|x| *x.0)
+    }
+
+    /// The share of a device's memory a part and the saves may take (the setting `memory_share` of the split).
+    pub fn with_memory_share(mut self, share: (u64, u64)) -> LiveRun<C> {
+        self.memory_share = share;
+        self
     }
 
     /// The simulated device `device` stops: no heartbeats, no computing, its values are gone.
@@ -390,7 +401,8 @@ impl<C: Clock> LiveRun<C> {
                 }
             }
         }
-        let same = |single: &[f64], out: &[f64]| single.iter().zip(out).all(|(a, b)| b.is_nan() || a.to_bits() == b.to_bits());
+        // (the outputs of a waiting part are the same not-a-number on both sides)
+        let same = |single: &[f64], out: &[f64]| single.len() == out.len() && single.iter().zip(out).all(|(a, b)| a.to_bits() == b.to_bits());
         let (out, equal) = if self.recurrent {
             let from = self.live.state().expect("given at the start").to_vec();
             let out = self.live.step()?;
@@ -419,7 +431,7 @@ impl<C: Clock> LiveRun<C> {
             (out, equal)
         };
         if let (Some(c), Some(e)) = (self.compared.as_mut(), equal) {
-            c.insert(s, e);
+            c.insert(s, (e, self.live.finite(&out.outputs)));
         }
         self.count(&out);
         self.step = s + 1;

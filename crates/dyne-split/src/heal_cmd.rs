@@ -1173,8 +1173,9 @@ fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
     let rate = crate::sn::run::rate_of(dir, plan)?;
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
-    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, steps, args.verify_single)?.saving(saving)?;
+    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, steps, args.verify_single)?.with_memory_share(healing_of(dir, plan)?.1.matcher.memory_share).saving(saving)?;
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
+    let overflow = run.not_finite();
     let (values, equal, parts, recurrent) = (run.values().to_vec(), run.equal_to_single(steps), run.plan().parts.len(), run.recurrent());
     let mut stats = run.finish()?;
     stats.without_effect = unreached.clone();
@@ -1195,6 +1196,9 @@ fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
         std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
     }
     text += &std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n");
+    if let Some(k) = overflow {
+        text += &std::format!("a value after step {k} was not finite: the run did not stay finite, so no comparison of it counts\n");
+    }
     if let Some(e) = equal {
         text += &std::format!("equal to the same converted model on one device, every step, bit for bit: {}\n", if e { "yes" } else { "NO" });
     }
