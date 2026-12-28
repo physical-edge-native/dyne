@@ -29,7 +29,7 @@ pub const TAKEN_OVER: [&str; 8] = [
     "guarantees.stability.method: which of the checks was asked for (each is made again)",
     "structure_native.matching",
     "input.generated_device_yaml: that the device map was generated from a number",
-    "decisions",
+    "decisions: the texts, the alternatives and what is about the whole plan, but for the warnings",
     "analysis.notes",
 ];
 
@@ -46,6 +46,8 @@ pub fn expected_plan(dir: &Path, plan: &PartitionPlan) -> SplitResult<PartitionP
     } else {
         return Err(SplitError::bad_input("plan.json", "the directory is not the output of a conversion"));
     };
+    // the warnings, and what is said of every interface, are figures; the rest of the reasons are the search's words
+    crate::verify_rules::same_reasons(plan, &made)?;
     made.decisions.clone_from(&plan.decisions);
     made.analysis.notes.clone_from(&plan.analysis.notes);
     Ok(made)

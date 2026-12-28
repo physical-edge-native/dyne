@@ -75,7 +75,7 @@ fn setup(inst: &ProblemInstance, initial: &[f64]) -> Result<Setup, SplitError> {
     if initial.len() != n {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
     }
-    let c = inst.coefficients.get("alpha").ok_or_else(|| SplitError::bad_input("coefficients.alpha", "this coefficient is required"))?;
+    let c = inst.coefficients.get("alpha").ok_or_else(|| SplitError::bad_input("[coefficients] alpha", "this coefficient is required"))?;
     let alpha = match &c.values {
         Some(v) => v.clone(),
         None => vec![c.reference; n],

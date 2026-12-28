@@ -279,3 +279,21 @@ fn a_run_that_does_not_stay_finite_is_not_called_equal() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A run that lost a device writes that into `resource.yaml`. The ordinary run of the same directory is for the devices
+/// the model was made for, and counts what goes to the global model over their networks.
+#[test]
+fn an_ordinary_run_after_a_loss_is_the_one_before_it() {
+    let dir = scratch("after");
+    let out = converted(&dir, &[]);
+    let plain = |name: &str| {
+        let stats = dir.join(name);
+        ok(&["run", s(&out), "--verify-single", "--stats", s(&stats)]);
+        std::fs::read_to_string(stats).unwrap()
+    };
+    let (before, written) = (plain("before.json"), std::fs::read_to_string(out.join("resource.yaml")).unwrap());
+    run(&dir, &out, "\n  - {step: 10, stop_device: b}");
+    assert_ne!(std::fs::read_to_string(out.join("resource.yaml")).unwrap(), written);
+    assert_eq!(plain("after.json"), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

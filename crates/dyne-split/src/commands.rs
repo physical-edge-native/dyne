@@ -704,9 +704,10 @@ impl PartitionSettings {
         // what a run on fixed-point devices will do, for the bound the plan records (it is written only when a
         // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
         // itself, and the largest magnitude of an initial value
-        let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
-        let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
+        let fixed_point_run = crate::fixed_run::assumed_magnitude(file)?.map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
+        plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
+        plan_options.fixed_point_modules = file.kind == "heat";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -925,6 +926,10 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         Input::Problem { file, .. } => {
             let plan_options = settings.problem_options(file)?;
             let mut part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
+            let worked_out = crate::fixed_run::plan_bound(file, &part.plan)?;
+            if let Some(f) = part.plan.guarantees.fixed_point.as_mut() {
+                f.bound_worked_out = worked_out;
+            }
             if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
                 // a plan states them on its interfaces; one part has none
                 crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);
@@ -1059,7 +1064,7 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
             }
         }
     }
-    staged.commit()
+    staged.commit_output()
 }
 
 /// `E_BAD_INPUT` unless a file of initial values is named by a path that stays below the problem's directory.
@@ -1222,7 +1227,7 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
     // a network's graph holds blocks; the demand is counted on the single couplings
     let model_path = dir.join("model.dynm");
     let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
-    let demand = Demand::from_graph(&expanded(&graph, model.as_deref())?);
+    let demand = if graph.blocks().is_empty() { Demand::from_graph(&graph) } else { Demand::from_graph(&expanded(&graph, model.as_deref())?) };
     Ok(Output { plan, graph, demand, blocks_only: false })
 }
 
@@ -1341,6 +1346,11 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         }
     }
     let files = descriptions_are_the_plans(dir, &out.plan)?;
+    for (part, bytes) in out.plan.parts.iter().zip(&files) {
+        if let (Some(_), Some(bytes)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), bytes) {
+            crate::part_module::check_memory(part, bytes)?;
+        }
+    }
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
     let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);

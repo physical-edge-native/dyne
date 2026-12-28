@@ -334,6 +334,8 @@ fn ranges_of(units: impl IntoIterator<Item = UnitId>) -> Vec<(UnitId, UnitId)> {
             _ => ranges.push((u, u)),
         }
     }
+    // there may be millions of these lists, most with one range
+    ranges.shrink_to_fit();
     ranges
 }
 

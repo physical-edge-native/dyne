@@ -34,7 +34,7 @@ use crate::model_inputs::{drawn, drawn_inputs, float_of, given_batch};
 use crate::onnx_run::Tensor;
 use crate::opgraph::{Format, Kind, OpGraph, ValueId};
 use crate::numbers::Numbers;
-use crate::oprun::{sgd_advance, sgd_advance_split, sgd_step, sgd_step_split, Advance, SplitStep, Step};
+use crate::oprun::{advance, sgd_step, sgd_step_split, Advance, Kept, SplitStep, Step};
 use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee};
 
 /// Tensors as the layers of a network, so that the optimizers are the ones of [`crate::train`], operation for
@@ -110,28 +110,6 @@ pub fn train_step_split<'a>(
     let mut split = sgd_step_split(g, device_of_point, inputs, targets, rate)?;
     let next = with_optimizer(g, &mut split.step, rate, hyper, state)?;
     Ok((split, next))
-}
-
-/// The result of [`train_step`] without the gradients; plain gradient descent then needs less memory.
-fn advance(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Advance, OptimizerState)> {
-    if state.optimizer == Optimizer::Sgd {
-        let next = with_optimizer(g, &mut Step { gradients: Vec::new(), updated: Vec::new(), loss: 0.0 }, rate, hyper, state)?;
-        return Ok((sgd_advance(g, inputs, targets, rate)?, next));
-    }
-    let (step, next) = train_step(g, inputs, targets, rate, hyper, state)?;
-    Ok((Advance::of(step, g.format), next))
-}
-
-/// [`advance`] with the points spread over devices, and what the devices sent.
-fn advance_split(g: &OpGraph, part: &crate::run_list::RunList<usize>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Advance, SplitStep, OptimizerState)> {
-    if state.optimizer == Optimizer::Sgd {
-        let next = with_optimizer(g, &mut Step { gradients: Vec::new(), updated: Vec::new(), loss: 0.0 }, rate, hyper, state)?;
-        let (step, sent) = sgd_advance_split(g, part, inputs, targets, rate)?;
-        return Ok((step, sent, next));
-    }
-    let (mut split, next) = train_step_split(g, part, inputs, targets, rate, hyper, state)?;
-    let step = std::mem::replace(&mut split.step, Step { gradients: Vec::new(), updated: Vec::new(), loss: 0.0 });
-    Ok((Advance::of(step, g.format), split, next))
 }
 
 /// How far a step's result is from a reference step's: the relative difference of the loss and the relative L2
@@ -239,9 +217,9 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     // the split run and, to compare, one device and (deterministic) the split run again, each from its own result
     // (a run to compare with that is as the split run so far, bit for bit, has no copy of its own: `None`)
     let mut model = (**graph).clone();
-    let mut state = optimizer_state(&model, optimizer)?;
-    let mut single_run: Option<(OpGraph, OptimizerState)> = None;
-    let mut again_run: Option<(OpGraph, OptimizerState)> = None;
+    let mut state = Kept::new(&model, optimizer);
+    let mut single_run: Option<(OpGraph, Kept)> = None;
+    let mut again_run: Option<(OpGraph, Kept)> = None;
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
     let mut finite = crate::commands::Finite::default();
@@ -251,16 +229,19 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut now = worst;
     let mut last: Option<SplitStep> = None;
     for _ in 0..run.steps {
-        let (step, sent, next) = advance_split(&model, &part, &inputs, &targets, rate, &hyper, &state)?;
+        // the state before the step is kept only if another run is to start from it
+        let before = measured.then(|| state.clone());
+        let (step, sent) = advance(&model, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut state)?;
+        let next = &state;
         losses.push(step.loss);
         let not_finite = |ok: bool| if ok { None } else { Some(&f64::NAN) }.into_iter();
         finite.look(losses.len(), step.loss, not_finite(step.gradients_finite), not_finite(step.updated_finite));
-        if measured {
-            let (m, s) = single_run.as_ref().map_or((&model, &state), |r| (&r.0, &r.1));
-            let (single, single_next) = advance(m, &inputs, &targets, rate, &hyper, s)?;
+        if let Some(before) = &before {
+            let (m, mut single_next) = single_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
+            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next)?;
             now = difference(&single, &step);
             worst = worst.or(&now);
-            let equal = single.same_bits(&step) && single_next == next;
+            let equal = single.same_bits(&step) && single_next == *next;
             // its parameters go before the next step starts, unless they are to be kept
             single_run = match (single_run.take(), single.updated) {
                 (None, _) if equal => None,
@@ -270,9 +251,9 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                 TrainGuarantee::BitExact => equal,
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
-                    let (m, s) = again_run.as_ref().map_or((&model, &state), |r| (&r.0, &r.1));
-                    let (second, _, second_next) = advance_split(m, &part, &inputs, &targets, rate, &hyper, s)?;
-                    let same = second.same_bits(&step) && second_next == next;
+                    let (m, mut second_next) = again_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
+                    let (second, _) = advance(m, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut second_next)?;
+                    let same = second.same_bits(&step) && second_next == *next;
                     again_run = match again_run.take() {
                         None if same => None,
                         before => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), second.updated), second_next)),
@@ -283,8 +264,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
             verified = verified.map(|v| v && same);
         }
         model = advanced(model, step.updated);
-        state = next;
-        last = Some(sent);
+        last = sent;
     }
 
     // what the last step sent, on the plan's interfaces

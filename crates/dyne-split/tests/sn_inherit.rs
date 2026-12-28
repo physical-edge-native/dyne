@@ -428,6 +428,12 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         let mut other = plan.clone();
         other.parts[0].memory_bytes -= 1;
         assert_ne!(expected_plan(d, &other).unwrap(), other);
+        let d_of = d;
+        if let Some(d) = plan.decisions.iter().position(|d| d.interface.is_some()) {
+            let mut other = plan.clone();
+            other.decisions[d].evidence[0].1 += "0";
+            assert!(expected_plan(d_of, &other).is_err());
+        }
         // a file of a part, which no run reads
         let file = d.join("parts/part-0002.json");
         let text = std::fs::read_to_string(&file).unwrap();
@@ -435,6 +441,13 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         assert_eq!(expected_plan(d, &plan).unwrap_err().code.as_str(), "E_PLAN_INVALID");
         std::fs::write(&file, text).unwrap();
     }
+    // a device that was observed to be lost since does not stop an ordinary run
+    let written = std::fs::read_to_string(out.join("resource.yaml")).unwrap();
+    let mut resource = dyne_split::resource::Resource::parse(&written).unwrap();
+    resource.set_alive("node3", false).unwrap();
+    std::fs::write(out.join("resource.yaml"), resource.to_yaml()).unwrap();
+    main(&["run", &s(&out)]).unwrap();
+    std::fs::write(out.join("resource.yaml"), written).unwrap();
     // another model in the place of the one that was converted
     let model = std::fs::read(out.join("model.onnx")).unwrap();
     std::fs::write(&path, on_the_mesh(2, true)).unwrap();

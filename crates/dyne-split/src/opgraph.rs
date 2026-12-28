@@ -270,6 +270,14 @@ impl Even {
         }
     }
 
+    /// [`Even::at`] of `e` and of those after it as far as they are at one distance: `(which, distance, how many)`.
+    pub(crate) fn stretch(&self, e: usize) -> (usize, isize, usize) {
+        match (self.dims.last(), self.steps.last()) {
+            (Some(&d), Some(&s)) => (self.at(e), s, d - e % d),
+            _ => (self.first, 0, 1),
+        }
+    }
+
     /// Whether these are all of `len` elements, each once, in some order of the dimensions: a tensor that is only
     /// transposed or reshaped.
     fn is_all_of(&self, len: usize) -> bool {
@@ -324,6 +332,53 @@ impl Elements {
             }
             Elements::Chosen { of, at, .. } => of.get(at.at(e)),
             Elements::Either { from, second, .. } => from[(second[e / 64] >> (e % 64) & 1) as usize].get(e),
+        }
+    }
+
+    /// [`Elements::get`] of `e` and of those after it as far as they are elements of one value at one distance:
+    /// `(value, element, distance, how many)`.
+    pub(crate) fn stretch(&self, e: usize) -> (ValueId, usize, isize, usize) {
+        match self {
+            Elements::List(list) => (list[e].0 as usize, list[e].1 as usize, 0, 1),
+            Elements::Even(root, v) => {
+                let (at, step, n) = v.stretch(e);
+                (*root, at, step, n)
+            }
+            Elements::Rows { of, row, rows } => {
+                let (v, at, step, n) = of.stretch(rows[e / row] as usize * row + e % row);
+                (v, at, step, n.min(row - e % row))
+            }
+            Elements::Parts { width, parts } => {
+                let (run, mut at) = (e / width, e % width);
+                for (n, part) in parts {
+                    if at < *n {
+                        let (v, first, step, count) = part.stretch(run * n + at);
+                        return (v, first, step, count.min(n - at));
+                    }
+                    at -= n;
+                }
+                unreachable!("the parts fill the width")
+            }
+            Elements::Chosen { of, at, .. } => of.stretch_of(at.stretch(e)),
+            Elements::Either { from, second, .. } => {
+                // as far as the word says the same
+                let rest = second[e / 64] >> (e % 64);
+                let same = if rest & 1 == 1 { rest.trailing_ones() } else { rest.trailing_zeros() } as usize;
+                let (v, at, step, n) = from[(rest & 1) as usize].stretch(e);
+                (v, at, step, n.min(same.min(64 - e % 64)))
+            }
+        }
+    }
+
+    /// [`Elements::stretch`] for the elements `places` names: `(the first, distance, how many)`.
+    fn stretch_of(&self, places: (usize, isize, usize)) -> (ValueId, usize, isize, usize) {
+        let (e, step, n) = places;
+        if step == 1 {
+            let (v, at, step, m) = self.stretch(e);
+            (v, at, step, n.min(m))
+        } else {
+            let (v, at) = self.get(e);
+            (v, at, 0, if step == 0 { n } else { 1 })
         }
     }
 
@@ -725,6 +780,17 @@ impl OpGraph {
         match &self.values[v].kind {
             Kind::View(map) => map.get(e),
             _ => (v, e),
+        }
+    }
+
+    /// What an element-by-element operator reads of its operand `v` for its output element `i` and those after it, `at`
+    /// being its places in `v` (`None`: its own): `(value, element, distance, how many)`, as [`OpGraph::root`] gives
+    /// them one by one.
+    pub(crate) fn root_stretch(&self, v: ValueId, at: Option<&Even>, i: usize) -> (ValueId, usize, isize, usize) {
+        let (e, step, n) = at.map_or_else(|| (i, 1, self.values[v].len() - i), |at| at.stretch(i));
+        match &self.values[v].kind {
+            Kind::View(map) => map.stretch_of((e, step, n)),
+            _ => (v, e, step, n),
         }
     }
 
@@ -3004,4 +3070,40 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
         b.g.outputs.push(out);
     }
     crate::oprun::infer(&b.g, &given)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stretch of a view is the elements one by one, in every form a view has, and is as long as its rows allow.
+    #[test]
+    fn stretches_are_the_elements_one_by_one() {
+        // 6 x 8 elements of value 3, and the forms made of them
+        let plain = || Elements::Even(3, Even::new(0, &[6, 8], &[8, 1]));
+        let turned = || Elements::Even(3, Even::new(0, &[8, 6], &[1, 8]));
+        let joined = || Elements::Parts { width: 10, parts: vec![(8, plain()), (2, Elements::Even(5, Even::new(1, &[6, 2], &[0, 0])))] };
+        let list = Elements::List((0..48).map(|e| (e % 5, e / 2)).collect());
+        let forms = [
+            (plain(), 8),
+            (turned(), 6),
+            (Elements::Even(3, Even::new(47, &[48], &[-1])), 48),
+            (Elements::Rows { of: Box::new(plain()), row: 16, rows: vec![2, 0, 1, 1] }, 16),
+            (joined(), 8),
+            (Elements::Chosen { of: Arc::new(joined()), at: Even::new(3, &[4, 5, 3], &[10, 0, 1]), roots: vec![3, 5] }, 3),
+            (Elements::Chosen { of: Arc::new(joined()), at: Even::new(59, &[60], &[-1]), roots: vec![3, 5] }, 1),
+            (Elements::Either { from: Box::new([plain(), list.clone()]), second: vec![0x0000_00ff_0f00_0000], roots: vec![0, 1, 2, 3, 4] }, 8),
+            (list, 1),
+        ];
+        for (k, (form, longest)) in forms.iter().enumerate() {
+            let mut most = 0;
+            for e in 0..form.len() {
+                let (v, at, step, n) = form.stretch(e);
+                assert!(n >= 1 && e + n <= form.len(), "form {k}, element {e}: {n}");
+                assert!((0..n).all(|i| form.get(e + i) == (v, at.wrapping_add_signed(i as isize * step))), "form {k}, element {e}");
+                most = most.max(n);
+            }
+            assert!(most >= *longest, "form {k}: {most}");
+        }
+    }
 }

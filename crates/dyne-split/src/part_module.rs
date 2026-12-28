@@ -286,10 +286,11 @@ fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
 }
 
 /// The form a part's module exchanges in (REQ-OPS-2): the part, its units, its links, the grid the units' numbers are
-/// of, and which units go over which link each way. What the solver computes with (the equation, its coefficients,
-/// the initial values, the number format) is not in it: every message carries `f64` values.
+/// of, which units go over which link each way, and what decides the flux of a cut face, which both sides work out for
+/// themselves: the solver's model, the part's number format and its neighbours'. The coefficients and the initial
+/// values are not in it.
 fn interface_form(c: &BoardConfig) -> Json {
-    use dyne_wire::abi::split::{CFG_CLEAR, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
+    use dyne_wire::abi::split::{CFG_CLEAR, CFG_FRAC_BITS, CFG_INT_BITS, CFG_MODEL, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
     let pair = |a: u64, b: u64| Json::Array(std::vec![Json::UInt(a), Json::UInt(b)]);
     let mut units: Vec<(u64, u64)> = Vec::new();
     for &v in &c.own {
@@ -300,12 +301,14 @@ fn interface_form(c: &BoardConfig) -> Json {
     }
     let exchange = |k: u32| (CFG_SEND..CFG_CLEAR).contains(&k);
     let grid = |k: u32| [CFG_NX, CFG_NY, CFG_NZ, CFG_NDIM].contains(&k);
+    let format = |k: u32| [CFG_MODEL, CFG_INT_BITS, CFG_FRAC_BITS].contains(&k);
     let of = |chosen: &dyn Fn(u32) -> bool| Json::Array(c.cfg.iter().filter(|(k, _)| chosen(*k)).map(|&(k, v)| pair(k as u64, v as u64)).collect());
     Json::object([
         ("part", Json::UInt(c.idx as u64)),
         ("units", Json::Array(units.into_iter().map(|(a, b)| pair(a, b)).collect())),
         ("links", Json::Array(c.links.iter().map(|&(id, e)| pair(id as u64, e as u64)).collect())),
         ("grid", of(&grid)),
+        ("format", of(&format)),
         ("exchange", of(&exchange)),
     ])
 }
@@ -452,6 +455,82 @@ pub fn memory_for(units: usize) -> Result<Option<ModuleMemory>, SplitError> {
         return Ok(None);
     }
     module_memory(solver_for(units)?).map(Some)
+}
+
+/// The code of a module as a plan counts it: without the part's configuration, and rounded up to 4096 bytes, so that
+/// two compilers that differ by a few bytes give the same plan.
+fn counted_code(solver: u64) -> u64 {
+    solver.div_ceil(4096) * 4096
+}
+
+/// What a part of `file`'s problem asks for as a module, by its units: for the matcher and the plan. `None` when the
+/// solver does not compute the problem (then its parts on microcontrollers have no module, and the plan says so), or
+/// when this library was built without the solver.
+pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
+    let inst = &file.instance;
+    let computed = ["heat", "wave", "vibration"].contains(&file.kind.as_str()) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    if !computed {
+        return Ok(None);
+    }
+    let build = |units: usize, bytes: &[u8]| -> Result<(u64, u64, u64), SplitError> {
+        let m = module_memory(bytes)?;
+        Ok((units as u64, m.linear, counted_code(m.code)))
+    };
+    let builds = match actor {
+        Some(given) => std::vec![build(MAX_OWN, given)?],
+        None if built().is_err() => return Ok(None),
+        None => std::vec![build(SMALL_OWN, solver_for(SMALL_OWN)?)?, build(MAX_OWN, solver_for(MAX_OWN)?)?],
+    };
+    Ok(Some(crate::matching::ModuleSizes { builds }))
+}
+
+/// The sizes a finished plan states for its modules, for working the plan out again; the files are compared with
+/// them on their own ([`check_memory`]).
+pub(crate) fn sizes_of_plan(plan: &PartitionPlan) -> Option<crate::matching::ModuleSizes> {
+    let mut builds: Vec<(u64, u64, u64)> = Vec::new();
+    for p in &plan.parts {
+        let Some(m) = &p.module else { continue };
+        let (units, linear) = (p.units.iter().map(|(a, b)| b - a + 1).sum::<u64>(), m.total() - m.code);
+        match builds.iter_mut().find(|b| (b.1, b.2) == (linear, m.code)) {
+            Some(b) => b.0 = b.0.max(units),
+            None => builds.push((units, linear, m.code)),
+        }
+    }
+    builds.sort_unstable();
+    (!builds.is_empty()).then_some(crate::matching::ModuleSizes { builds })
+}
+
+/// The solver the modules of an output directory were made from, when it was given by the user (`--actor`): for
+/// splitting the directory's input again in the same way. `None` when they ask for what this library's own builds
+/// ask for, or there are none.
+pub(crate) fn given_solver(dir: &std::path::Path, plan: &PartitionPlan) -> Result<Option<Vec<u8>>, SplitError> {
+    for part in &plan.parts {
+        let (Some(name), Some(m)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), &part.module) else { continue };
+        let units = part.units.iter().map(|(a, b)| b - a + 1).sum::<u64>() as usize;
+        if let Ok(Some(own)) = memory_for(units) {
+            if (own.linear, counted_code(own.code)) == (m.total() - m.code, m.code) {
+                continue;
+            }
+        }
+        let path = dir.join(name);
+        let mut bytes = std::fs::read(&path).map_err(|e| SplitError::io(&path, &e))?;
+        if let Some((at, _)) = find_section(&bytes)? {
+            bytes.truncate(at);
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
+/// Whether the plan's figures for `part` are what its module's file `bytes` asks for (`E_PLAN_INVALID` otherwise).
+pub(crate) fn check_memory(part: &crate::plan::PlanPart, bytes: &[u8]) -> Result<(), SplitError> {
+    let end = find_section(bytes)?.map_or(bytes.len(), |(at, _)| at);
+    let asks = module_memory(bytes)?;
+    let (linear, code) = (asks.linear, counted_code(end as u64));
+    match &part.module {
+        Some(m) if m.total() - m.code == linear && m.code == code && m.total() == part.without_saves().memory_bytes => Ok(()),
+        _ => Err(SplitError::plan_invalid("REQ-SP-5", format!("parts[{}].memory", part.id), format!("the module declares {linear} bytes of memory and has {code} bytes of code (in steps of 4096), and the plan says otherwise"))),
+    }
 }
 
 /// The build of this library's solver for a part of `units` units: the smallest that holds it.

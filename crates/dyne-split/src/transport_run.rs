@@ -211,7 +211,7 @@ fn check(instance: &ProblemInstance, density: &[f64], scalar: &[f64], n: usize) 
         return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
     }
     crate::template::check_stability(&crate::template::equations::lbm(), instance, false)?;
-    let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("coefficients.tau", "this coefficient is required"))?;
+    let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
     if tau.values.is_some() {
         return Err(unsupported("a coefficient given per place"));
     }

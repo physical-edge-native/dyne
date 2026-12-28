@@ -655,34 +655,45 @@ impl State {
         if q.frac == 0 {
             return Some(self.r * (hi - lo));
         }
-        Some(q.from_fixed(q.mul(q.to_fixed(self.r)?, q.to_fixed(hi)? - q.to_fixed(lo)?)?))
+        // the nearest number, but for a stable step not more than the limit of one
+        let (mut r, faces) = (q.to_fixed(self.r)?, 2 * self.ndim as i64);
+        if self.r * faces as f64 <= 1.0 {
+            r = r.min((1i64 << q.frac) / faces);
+        }
+        Some(q.from_fixed(q.mul(r, q.to_fixed(hi)? - q.to_fixed(lo)?)?))
     }
 
     /// The new value of the `k`-th own vertex ([`MODEL_HEAT_FIXED`]); `None` if a value left a format.
     fn fixed_update(&self, k: usize) -> Option<f64> {
         let (v, u, own) = (self.own[k] as usize, self.u[k], self.format());
-        let mut acc = 0.0f64;
+        // in fixed point a sum of whole numbers of units: one large flux can cancel another
+        let units = |x: f64| x * (1u64 << own.frac) as f64;
+        let (mut acc, mut sum) = (0.0f64, units(u) as i128);
         for a in 0..self.ndim {
             for up in [false, true] {
-                let (x, q) = match self.across(v, a, up) {
-                    Ok(w) => (self.value(w), own.of_face(self.format_of(w))),
-                    Err(true) => (0.0, own),
-                    Err(false) => (u, own),
-                };
                 let gained = match self.across(v, a, up) {
                     Err(false) => 0.0,
-                    _ if up => self.fixed_flux(q, u, x)?,
-                    _ => -self.fixed_flux(q, x, u)?,
+                    face => {
+                        let (x, q) = match face {
+                            Ok(w) => (self.value(w), own.of_face(self.format_of(w))),
+                            Err(_) => (0.0, own),
+                        };
+                        if up { self.fixed_flux(q, u, x)? } else { -self.fixed_flux(q, x, u)? }
+                    }
                 };
-                // sums of whole numbers of units are exact in f64: at most 52 bits
                 acc = if a == 0 && !up { gained } else { acc + gained };
+                if own.frac > 0 {
+                    sum += units(gained) as i128;
+                }
             }
         }
-        let next = u + acc;
-        if own.frac > 0 {
-            own.to_fixed(next)?;
+        if own.frac == 0 {
+            return Some(u + acc);
         }
-        Some(next)
+        if sum.unsigned_abs() >= 1u128 << (own.int + own.frac) {
+            return None;
+        }
+        Some(own.from_fixed(sum as i64))
     }
 
     fn step(&mut self) -> i32 {

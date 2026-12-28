@@ -196,10 +196,9 @@ pub(crate) trait FluxRule {
     fn face(&self, lo: usize, axis: usize, hi: usize, u_lo: f64, u_hi: f64, first: bool) -> f64;
     /// The flux of a face of `v` on a fixed edge, from the value on its lower side to the one on its upper side.
     fn edge(&self, v: usize, u_lo: f64, u_hi: f64, first: bool) -> f64;
-    /// The sum of two fluxes in unit `v`.
-    fn add(&self, v: usize, a: f64, b: f64) -> f64;
-    /// Unit `v` after the step ([`Arithmetic::advance`]).
-    fn advance(&self, v: usize, u: f64, before: Option<f64>, acc: f64) -> f64;
+    /// Unit `v` after the step, from its value `u`, the one before (`None`: not used, [`Arithmetic::advance`]) and what
+    /// it gains through its faces, axis by axis, the lower one first.
+    fn step(&self, v: usize, u: f64, before: Option<f64>, gained: &[f64]) -> f64;
 }
 
 /// Every unit in one floating-point format.
@@ -225,10 +224,8 @@ impl FluxRule for FloatRule<'_> {
     fn edge(&self, v: usize, u_lo: f64, u_hi: f64, first: bool) -> f64 {
         self.arithmetic.flux(self.of_step(self.k.own[v], first), u_lo, u_hi)
     }
-    fn add(&self, _v: usize, a: f64, b: f64) -> f64 {
-        self.arithmetic.add(a, b)
-    }
-    fn advance(&self, _v: usize, u: f64, before: Option<f64>, acc: f64) -> f64 {
+    fn step(&self, _v: usize, u: f64, before: Option<f64>, gained: &[f64]) -> f64 {
+        let acc = gained[1..].iter().fold(gained[0], |acc, &g| self.arithmetic.add(acc, g));
         self.arithmetic.advance(u, before, acc)
     }
 }
@@ -285,7 +282,7 @@ pub(crate) fn invalid(place: impl Into<String>, reason: impl Into<String>) -> Sp
 /// The step's coefficient `k` of a flux-form solver, exactly, then as the nearest `f64`.
 pub(crate) fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, SplitError> {
     let coef = |name: &str| -> Result<Rational, SplitError> {
-        let c = inst.coefficients.get(name).ok_or_else(|| SplitError::bad_input(format!("coefficients.{name}"), "this coefficient is required"))?;
+        let c = inst.coefficients.get(name).ok_or_else(|| SplitError::bad_input(format!("[coefficients] {name}"), "this coefficient is required"))?;
         if c.values.is_some() {
             return Err(unsupported("a coefficient given per place"));
         }
@@ -540,7 +537,9 @@ pub fn run_heat_fixed(model: &crate::fixed_run::MixedDiffusion, instance: &Probl
     // (a problem with solid cells or a coefficient per place has no such model: the units are the grid points)
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of: (0..n).collect() };
     let k = face_coefficients("heat", instance, &grid, n)?;
-    run_flux(model, &k, false, instance, &grid, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
+    let run = run_flux(model, &k, false, instance, &grid, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)?;
+    model.check_states(&run.states)?;
+    Ok(run)
 }
 
 /// [`run_builtin`] from a partition plan: the exchange table is the plan's, and the plan must have been made for
@@ -623,7 +622,7 @@ pub fn run_builtin_single_in(arithmetic: Arithmetic, kind: &str, instance: &Prob
         if instance.boundary == Boundary::Fixed {
             return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
         }
-        let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("coefficients.tau", "this coefficient is required"))?;
+        let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
         if tau.values.is_some() {
             return Err(unsupported("a coefficient given per place"));
         }
@@ -837,7 +836,7 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
         let mut next = vec![0.0f64; n];
         for v in 0..n {
             let u = cur[v];
-            let mut acc = 0.0f64;
+            let mut gained = [0.0f64; 6];
             for a in 0..ndim {
                 let low = match lower[v][a] {
                     Nb::Unit(w) if k.closed(w, a) => 0.0,
@@ -851,9 +850,9 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
                     Nb::None if inst.boundary == Boundary::Fixed => rule.edge(v, u, 0.0, first),
                     _ => 0.0,
                 };
-                acc = rule.add(v, if a == 0 { low } else { rule.add(v, acc, low) }, high);
+                (gained[2 * a], gained[2 * a + 1]) = (low, high);
             }
-            next[v] = rule.advance(v, u, (leapfrog && step > 0).then(|| prev[v]), acc);
+            next[v] = rule.step(v, u, (leapfrog && step > 0).then(|| prev[v]), &gained[..2 * ndim]);
         }
         for (record, bits) in applied {
             flux_log[record].receiver_bits = bits;
@@ -873,7 +872,7 @@ fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, star
     if inst.boundary == Boundary::Fixed {
         return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
     }
-    let tau = inst.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("coefficients.tau", "this coefficient is required"))?;
+    let tau = inst.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
     if tau.values.is_some() {
         return Err(unsupported("a coefficient given per place"));
     }
