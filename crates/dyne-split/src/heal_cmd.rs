@@ -1238,7 +1238,7 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", plan.parts.len(), args.steps.unwrap_or(file.steps));
     if args.verify_single {
         // the reference: the same iteration with every value on one device
-        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single(&demand, &rhs, crate::global::convergence_of(plan).0, crate::global::convergence_of(plan).1 - 1).0 };
+        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single_in(crate::formats::one_float(plan, "the solve by iteration")?, &demand, &rhs, crate::global::convergence_of(plan).0, crate::global::convergence_of(plan).1 - 1).0 };
         let (line, finite) = crate::commands::largest_line(&solved.values);
         let equal = finite && single.iter().zip(&solved.values).all(|(a, b)| a.to_bits() == b.to_bits());
         text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });

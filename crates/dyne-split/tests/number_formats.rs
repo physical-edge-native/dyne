@@ -367,12 +367,13 @@ fn an_exact_split_takes_devices_of_one_format() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// With a part in fixed point the run sends values both ways: the plan counts those, claims no shared flux, and the
-/// run and `dyne verify` agree with it. Without one it counts fluxes as before.
+/// With a part in fixed point the realtime run sends values both ways: the plan counts those, claims no shared flux,
+/// and the run and `dyne verify` agree with it. The exact run has one flux per face, as without such a part.
 #[test]
 fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
     for mode in ["exact", "realtime"] {
-        for (format, form) in [("q15.16", "values"), ("f64", "flux")] {
+        for format in ["q15.16", "f64"] {
+            let form = if mode == "realtime" && format != "f64" { "values" } else { "flux" };
             let dir = scratch(&format!("form-{mode}-{format}"));
             let out = split(&dir, "heat", &devices("cpu", [None, Some(format)]), &["--mode", mode]);
             let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
@@ -439,5 +440,150 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
     let largest = a.states.last().unwrap().iter().zip(b.states.last().unwrap()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
     assert!(largest > 0.0 && largest <= mixed.error_bound(20).unwrap(), "{largest:e} {:e}", mixed.error_bound(20).unwrap());
     assert!(b.final_error > 0.0 && a.deliveries.iter().all(|d| d.lost == 5 && d.late == 15), "{:?}", a.deliveries);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
+/// mode a plan with a part in fixed point exchanges values, says so, and does not claim conservation. The cut has
+/// corners, where values and fluxes are different numbers of bytes.
+#[test]
+fn a_plan_with_fixed_point_states_what_its_run_sends() {
+    for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
+        for mode in ["exact", "realtime"] {
+            let conserved = name == "float" || mode == "exact";
+            let form = if conserved { "flux" } else { "values" };
+            let dir = scratch(&format!("form-{name}-{mode}"));
+            let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
+            let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");
+            let out = split(&dir, "heat", &map, &["--mode", mode]);
+            let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+            assert!(!plan.interfaces.is_empty() && plan.interfaces.iter().all(|i| i.exchange.form.name() == form), "{form} {mode}");
+            assert_eq!(!plan.guarantees.conservation.is_empty(), conserved, "{form} {mode}");
+            let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+            assert_eq!(report.equal_to_single, Some(true), "{}", report.text);
+            for (interface, from, _, bytes, _) in &report.measured {
+                let i = plan.interfaces.iter().find(|i| i.id == *interface).unwrap();
+                assert_eq!(*bytes, if *from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, "{form} {mode}");
+            }
+            assert!(dyne(&["verify", s(&out)]).status.success(), "{form} {mode}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// The transport step by a constant flow along both axes, insulated edges, written here in `f32`.
+fn advection_in_f32(start: &[f64], nx: usize, c: [f32; 2], steps: u64) -> Vec<f32> {
+    let mut u: Vec<f32> = start.iter().map(|&x| x as f32).collect();
+    for _ in 0..steps {
+        let old = u.clone();
+        for v in 0..u.len() {
+            let west = if v % nx > 0 { old[v - 1] } else { old[v] };
+            let south = if v >= nx { old[v - nx] } else { old[v] };
+            u[v] = old[v] - ((0.0 + c[0] * (old[v] - west)) + c[1] * (old[v] - south));
+        }
+    }
+    u
+}
+
+/// Jacobi sweeps for `u = c + sum of the four neighbours / 4`, 0 outside, in `f32`.
+fn poisson_in_f32(rhs: &[f64], nx: usize, sweeps: u64) -> Vec<f32> {
+    let rhs: Vec<f32> = rhs.iter().map(|&x| x as f32).collect();
+    let (mut u, n) = (vec![0.0f32; rhs.len()], rhs.len());
+    for _ in 0..sweeps {
+        let old = u.clone();
+        for v in 0..n {
+            let mut x = rhs[v];
+            // the neighbours in the order of their numbers
+            if v >= nx {
+                x += 0.25 * old[v - nx];
+            }
+            if v % nx > 0 {
+                x += 0.25 * old[v - 1];
+            }
+            if v % nx + 1 < nx {
+                x += 0.25 * old[v + 1];
+            }
+            if v + nx < n {
+                x += 0.25 * old[v + nx];
+            }
+            u[v] = x;
+        }
+    }
+    u
+}
+
+#[test]
+fn advection_and_the_poisson_solve_have_the_bits_of_plain_32_bit_loops() {
+    use dyne_split::builtin_run::Arithmetic;
+    let dir = scratch("loops-others");
+    let model = dir.join("problem.toml");
+    std::fs::write(&model, problem("advection_upwind")).unwrap();
+    let file = dyne_split::problem_file::read_file(&model).unwrap();
+    let start = file.initial_state().unwrap();
+    let got = dyne_split::flow_run::run_advection_single_in(Arithmetic::F32, &file.instance, &file.velocity_schedule, &start, 20).unwrap();
+    // 1.0 * 0.01 / 0.05 and 0.5 * 0.01 / 0.05
+    let expected = advection_in_f32(&start, 12, [0.2, 0.1], 20);
+    assert!(got.last().unwrap().iter().zip(&expected).all(|(a, &b)| a.to_bits() == f64::from(b).to_bits()));
+
+    std::fs::write(&model, problem("poisson")).unwrap();
+    let file = dyne_split::problem_file::read_file(&model).unwrap();
+    let demand = dyne_split::matching::Demand::from_graph(&file.graph().unwrap().graph);
+    let rhs = dyne_split::solvers::poisson_rhs(&file);
+    // more sweeps than this tolerance allows are never done: it is 0
+    let (got, sweeps, converged) = dyne_split::global::solve_single_in(Arithmetic::F32, &demand, &rhs, 0.0, 30);
+    assert!(sweeps == 30 && !converged);
+    let expected = poisson_in_f32(&rhs, 12, 30);
+    assert!(got.iter().zip(&expected).all(|(a, &b)| a.to_bits() == f64::from(b).to_bits()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every other equation on GPUs at their own format: the split gives one device's bits, all of them `f32`.
+#[test]
+fn the_other_equations_run_in_32_bits_too() {
+    let others = [
+        ("advection_upwind", problem("advection_upwind")),
+        ("flow", problem("advection_upwind").replace("[coefficients]\nu_x = 1.0\nu_y = 0.5\n", "[flow]\nvelocity_schedule = [[0, 1.0, 0.5], [10, -1.0, 0.5]]\n")),
+        ("anisotropic_diffusion", problem("heat").replace("\"heat\"", "\"anisotropic_diffusion\"").replace("alpha = 0.5", "alpha_x = 0.5\nalpha_y = 0.2")),
+        ("fourth_order", problem("heat").replace("\"heat\"", "\"fourth_order\"").replace("alpha = 0.5", "kappa = 0.0001")),
+        ("poisson", problem("poisson")),
+    ];
+    for (name, text_of) in others {
+        let dir = scratch(&format!("others-{name}"));
+        let model = dir.join("problem.toml");
+        std::fs::write(&model, text_of).unwrap();
+        let mut hashes = Vec::new();
+        for format in [None, Some("f64")] {
+            let (map, out) = (dir.join("device.yaml"), dir.join(format.unwrap_or("own")));
+            std::fs::write(&map, devices("gpu", [format, format])).unwrap();
+            runs(&["partition", s(&model), "--devices", s(&map), "-o", s(&out)]);
+            let ran = runs(&["run", s(&out), "--verify-single"]);
+            assert_eq!(ran.contains("compared with: f32\n"), format.is_none(), "{name}: {ran}");
+            let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+            assert_eq!(report.equal_to_single, Some(true), "{name}: {ran}");
+            assert_eq!(report.values.iter().all(|&x| f64::from(x as f32).to_bits() == x.to_bits()), format.is_none(), "{name}");
+            hashes.push(hash(&ran));
+        }
+        assert_ne!(hashes[0], hashes[1], "{name}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// In `f32` the residual of a larger problem stops falling above the default tolerance; the run says so, says what
+/// to do, and with a larger tolerance it converges.
+#[test]
+fn a_solve_that_32_bits_cannot_bring_within_the_tolerance_says_what_to_do() {
+    let dir = scratch("poisson-32");
+    let (model, map) = (dir.join("problem.toml"), dir.join("device.yaml"));
+    std::fs::write(&model, problem("poisson").replace("[12, 8]", "[24, 24]")).unwrap();
+    std::fs::write(&map, devices("gpu", [None, None])).unwrap();
+    let mut ran = Vec::new();
+    for (name, more) in [("small", &["--set", "solve_max_exchanges=3000"][..]), ("large", &["--set", "solve_tolerance=1e-4"][..])] {
+        let out = dir.join(name);
+        runs(&[&["partition", s(&model), "--devices", s(&map), "-o", s(&out)][..], more].concat());
+        ran.push(dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap());
+    }
+    let hint = "--set solve_tolerance=";
+    assert!(ran[0].equal_to_single == Some(false) && ran[0].text.contains(hint) && ran[0].text.contains("within the plan's tolerance: NO"), "{}", ran[0].text);
+    assert!(ran[1].equal_to_single == Some(true) && !ran[1].text.contains(hint), "{}", ran[1].text);
     std::fs::remove_dir_all(&dir).unwrap();
 }
