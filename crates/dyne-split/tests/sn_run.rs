@@ -105,7 +105,7 @@ fn a_classical_part_exact_coefficients_and_a_missing_global_model_run_as_in_memo
     let step = LinearModel { format: Format::F64, inputs: n, rows, constant: (0..n).map(|i| if i == 0 { 0.1 } else { 0.0 }).collect() };
     let original = Original::Linear(step.clone());
     let (places, devices) = (Places::sequence(n).unwrap(), DeviceMapInput::from_nodes(3).unwrap());
-    let base = Settings { direct_conversion: false, metric_threshold: None, max_steps: 10, hidden: 4, batch: 4, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
+    let base = Settings { allow_unverified: true, direct_conversion: false, metric_threshold: None, max_steps: 10, hidden: 4, batch: 4, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
     let trained = sn::convert(&original, &places, &devices, &base).unwrap();
     let x: Vec<f64> = (0..n).map(|k| ((k * 5 % 7) as f64 - 3.0) / 3.0).collect();
     let mixed = trained.replace_solver(1, &step, &original).unwrap();
@@ -141,7 +141,15 @@ fn a_converted_directory_runs_split_before_and_after_dyne_replace() {
     std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [6, 4]\nspacing = 0.05\ndt = 0.001\nsteps = 4\n\n[coefficients]\nalpha = 0.5\n").unwrap();
     let command = |args: &[&str]| dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
     let (heat, at) = (heat.to_str().unwrap(), out.to_str().unwrap());
-    command(&["partition", heat, "--devices", "2", "--ai-mode", "structure-native", "--direct-conversion", "forbid", "--metric-threshold", "none", "--max-steps", "5", "--data-gen", "seed=3,count=16", "-o", at]);
+    let trained = ["partition", heat, "--devices", "2", "--ai-mode", "structure-native", "--direct-conversion", "forbid", "--metric-threshold", "none", "--max-steps", "5", "--data-gen", "seed=3,count=16", "-o", at];
+    // four steps of a trained model whose stability nobody showed are refused, one is not
+    command(&trained);
+    assert_eq!(run_dir(&out, &settings()).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
+    assert_eq!(run_dir(&out, &RunSettings { steps: Some(1), ..settings() }).unwrap().unwrap().equal_to_single, Some(true));
+    // the problem's own coefficients inherit its stability condition
+    command(&["partition", heat, "--devices", "2", "--ai-mode", "structure-native", "-o", at]);
+    assert_eq!((stats(&out).steps, Loaded::from_dir(&out).unwrap().plan.guarantees.stability.status.as_str()), (4, "verified"));
+    command(&[&trained[..], &["--allow-unverified"]].concat());
     let before = stats(&out);
     // the problem's own steps, from its own initial values
     assert_eq!((before.steps, before.equal_to_single), (4, Some(true)));

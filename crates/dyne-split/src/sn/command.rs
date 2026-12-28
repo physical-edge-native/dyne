@@ -274,7 +274,16 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
 pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
     let declared = arguments.places_file.as_ref().map(|path| Places::from_text(&read_text(path)?)).transpose()?;
     let (model, places, solver) = original(input, arguments.places, declared)?;
-    convert_given(&model, &places, solver, devices, arguments, matcher)
+    let mut converted = convert_given(&model, &places, solver, devices, arguments, matcher)?;
+    // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
+    if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
+        converted.plan.guarantees.stability = crate::plan::Stability {
+            status: "verified".to_string(),
+            method: "explicit-step-limit".to_string(),
+            evidence: vec![("inherited".to_string(), "the weights are the coefficients of the problem's own step, which meets its stability condition".to_string())],
+        };
+    }
+    Ok(converted)
 }
 
 /// The conversion with the files `--elements-file` and `--data` name.
@@ -441,6 +450,9 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
 fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult<()> {
     if settings.mode != "exact" || settings.task != "infer" {
         return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
+    }
+    if settings.prune_zero_weights {
+        return Err(SplitError::mode_unsupported("--set prune_zero_weights", "the conversion does not leave out single weights"));
     }
     Ok(())
 }

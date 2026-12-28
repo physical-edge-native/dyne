@@ -1027,7 +1027,7 @@ impl Prepared {
         // a graph given directly has no descriptions of parts, in the plan or in its fallback plans
         let mut more: Vec<(String, Vec<u8>)> = self.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
         more.extend(self.fallback_modules());
-        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, &crate::commands::graph_of(input, &crate::commands::PartitionSettings::default(), &self.partitioned)?)
+        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, crate::commands::graph_of(input, &crate::commands::PartitionSettings::default(), &self.partitioned)?.as_ref())
     }
 }
 

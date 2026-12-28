@@ -255,7 +255,7 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
         more.push((crate::commands::TASK_FILE.to_string(), crate::sn::kept::options_text(options, flags).into_bytes()));
     }
     more.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
-    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, crate::commands::graph_of(input, settings, &prepared.partitioned)?.as_ref())?;
     Ok(prepared.partitioned)
 }
 
@@ -1013,6 +1013,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
 /// largest residual magnitude at every check), `parts[] = {id, sweeps}`, `global_lost_after`, and `status[]`
 /// and `degraded[]` as the other runs have them, counted in iterations.
 fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs) -> Result<String, SplitError> {
+    crate::formats::problem_run(plan, &file.kind)?;
     if file.instance.boundary != crate::template::Boundary::Fixed {
         return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
     }

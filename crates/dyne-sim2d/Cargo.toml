@@ -7,7 +7,7 @@ repository = "https://github.com/physical-edge-native/dyne"
 description = "Deterministic 2D multi-node simulator with packet loss, latency, pauses and partitions"
 
 [dependencies]
-wasmi = "0.47"
+wasmi = { version = "0.47", default-features = false, features = ["std"] }
 dyne-core = { path = "../dyne-core" }
 dyne-wire = { path = "../dyne-wire" }
 # The splitting rule and uneven blocks (issue #350).

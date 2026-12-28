@@ -88,11 +88,14 @@ fn settings_of(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<Partit
 /// has the plan's hash. What the plan itself shows is taken from it: whether units were left out, and whether a
 /// stability that is not verified was accepted. `E_PLAN_INVALID` for a file that is not the plan's.
 pub fn split_settings(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<PartitionSettings>, SplitError> {
-    Ok(settings_of(plan, file)?.map(|settings| PartitionSettings {
+    let Some(settings) = settings_of(plan, file)? else { return Ok(None) };
+    let settings = PartitionSettings {
+        mode: plan.mode.clone(),
         allow_suspended: !plan.suspended.is_empty(),
         allow_unverified: plan.guarantees.stability.status == "unverified",
         ..settings
-    }))
+    };
+    Ok(Some(settings))
 }
 
 /// The rule an evaluation's error is about.

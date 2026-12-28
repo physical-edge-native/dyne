@@ -17,7 +17,8 @@
 //! `--inputs FOLDER` with `input_0.pb`, `input_1.pb`, … (ONNX tensor files, one after the other); or, for a
 //! converted heat problem, its initial values. `--outputs FOLDER` writes all outputs as one flat tensor,
 //! `output_0.pb` (the output's shapes are the original's and are not in the directory). More than one step feeds
-//! the output back as the input, for a model with as many outputs as inputs.
+//! the output back as the input, for a model with as many outputs as inputs whose stability was verified or which
+//! was converted with `--allow-unverified`.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -556,6 +557,9 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunRepo
     let (mut x, steps, named) = input(dir, &loaded, settings)?;
     if steps == 0 || (steps > 1 && a.elements_in != a.elements_out) {
         return Err(SplitError::bad_input("--steps", format!("{steps} steps: at least one, and more than one only for a model with as many outputs ({}) as inputs ({})", a.elements_out, a.elements_in)));
+    }
+    if steps > 1 {
+        crate::sn::stability::repeated(&loaded.plan.guarantees.stability)?;
     }
     let mut equal = settings.verify_single.then_some(true);
     let mut last = SplitOutput { outputs: Vec::new(), exchanged: Vec::new(), summaries: 0, corrections: 0 };

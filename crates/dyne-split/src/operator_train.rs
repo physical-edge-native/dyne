@@ -95,9 +95,9 @@ pub fn train_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64,
 }
 
 /// [`train_step`] with the points spread over devices (`device_of_point`): the same bits for every assignment.
-pub fn train_step_split(
+pub fn train_step_split<'a>(
     g: &OpGraph,
-    device_of_point: &[usize],
+    device_of_point: impl Into<crate::oprun::Devices<'a>>,
     inputs: &[Tensor],
     targets: &[Tensor],
     rate: f64,
