@@ -140,3 +140,37 @@ fn what_cannot_be_trained_is_an_error() {
     assert_eq!(train(&source, &small, &settings("adam", "bit_exact"), &TrainSettings::default()).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
     std::fs::remove_file(path).unwrap();
 }
+
+/// The split alone (`dyne partition --task train`) counts the batch of the model's input shape: another batch is an
+/// error, not a plan for the wrong batch. The memory error says how the amount is made up.
+#[test]
+fn a_split_for_training_refuses_another_batch_and_itemises_the_memory() {
+    use dyne_split::commands::partition;
+    use dyne_split::error::Json;
+    let (path, source) = model("partition-batch");
+    let mut s = settings("adam", "bit_exact");
+    s.task = "train".to_string();
+    s.batch = 3;
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    assert_eq!(partition(&source, &devices, &s).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    s.batch = 2;
+    partition(&source, &devices, &s).unwrap();
+    // without training the setting has no meaning and is not looked at
+    partition(&source, &devices, &PartitionSettings { batch: 3, ..PartitionSettings::default() }).unwrap();
+
+    let small = DeviceMapInput::from_yaml("networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 512}\n  - {id: b, class: mcu, memory_bytes: 512}\n").unwrap();
+    let e = partition(&source, &small, &s).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_MEMORY");
+    let Json::Object(details) = &e.details else { panic!("{:?}", e.details) };
+    let bytes = |key: &str| match details.get(key) {
+        Some(Json::UInt(v)) => *v,
+        other => panic!("{key}: {other:?} in {:?}", e.details),
+    };
+    // 54 + 3 + 6 + 2 = 65 parameters of 4 bytes; Adam keeps two numbers for each
+    assert_eq!([bytes("weights_bytes"), bytes("gradients_bytes"), bytes("optimizer_state_bytes")], [260, 260, 520]);
+    assert!(bytes("activations_bytes") > 0);
+    let kinds = ["weights_bytes", "gradients_bytes", "optimizer_state_bytes", "activations_bytes", "backward_pass_bytes"];
+    assert_eq!(bytes("training_total_bytes"), kinds.iter().map(|k| bytes(k)).sum::<u64>());
+    assert_eq!(bytes("batch"), 2);
+    std::fs::remove_file(path).unwrap();
+}

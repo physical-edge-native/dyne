@@ -148,6 +148,27 @@ class Export(unittest.TestCase):
             # what a later comparison needs is there
             self.assertTrue(os.path.exists(os.path.join(out, 'input_0.pb')) and os.path.exists(os.path.join(out, 'expected_output_0.pb')))
 
+    def test_a_model_run_in_pieces_gives_the_same_bytes(self):
+        from dyne_export import common, from_onnx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'published.onnx')
+            self.model(source)
+            out = os.path.join(tmp, 'out')
+            from_onnx.export(source, out, 'small', 'test', {'x': [2, 6]})
+            path = os.path.join(out, 'model.onnx')
+            feeds = common.seeded_feeds(onnx.load(path, load_external_data=False), 1)
+            whole = common.run_onnx(path, feeds)
+            # the MatMul's weight alone is above the first limit; the second holds both weights
+            for limit, count in ((1, 2), (4 * (6 * 300 + 300), 1)):
+                got, pieces = common.run_onnx_in_pieces(path, feeds, limit)
+                self.assertEqual(pieces, count)
+                self.assertEqual([v.tobytes() for v in got], [v.tobytes() for v in whole])
+            record = common.check_and_record(out, 'small', 'published.onnx', 'test', whole, feeds, 'the original', piece_bytes=1)
+            self.assertTrue(record['check']['passed'])
+            self.assertIn('checked in 2 pieces', record['notes'][-1])
+            self.assertFalse([f for f in os.listdir(out) if f.startswith('piece')])
+
     def test_an_open_dimension_left_open_and_sixteen_bit_weights(self):
         from dyne_export import common
         from onnx import TensorProto, numpy_helper

@@ -50,6 +50,7 @@ pub mod clock;
 pub mod commands;
 pub mod device_graph;
 pub mod device_map;
+pub mod pair_list;
 pub mod coupling;
 #[cfg(feature = "std")]
 pub mod dense;
@@ -138,6 +139,8 @@ pub mod optrain;
 pub mod fallback;
 #[cfg(feature = "onnxruntime")]
 pub mod fallback_ort;
+#[cfg(feature = "std")]
+pub mod model_inputs;
 #[cfg(feature = "std")]
 pub mod opgrain;
 #[cfg(feature = "std")]

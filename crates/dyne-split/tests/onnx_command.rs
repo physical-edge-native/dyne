@@ -10,6 +10,9 @@ use std::process::Command;
 
 use common::*;
 
+/// A network file: 67 inputs, two layers of 48, 8 outputs.
+const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm");
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dyne-onnx-command-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -428,12 +431,122 @@ fn a_plan_for_training_is_run_by_training_steps() {
         assert!(json.contains(&format!("\"values_sha256\":\"{}\"", parameters(&ran))) && json.contains("\"steps\":3,"), "{json}");
         // one step without more options; another plan in the directory is found out
         assert_ne!(parameters(&ok(&["run", s(&out)])), parameters(&ran));
-        fails(&["run", s(&out), "--inputs", s(&dir)], "E_MODE_UNSUPPORTED");
+        fails(&["run", s(&out), "--outputs", s(&dir)], "E_MODE_UNSUPPORTED");
         let plan = read(&out.join("plan.json"));
         std::fs::write(out.join("task.json"), read(&out.join("task.json")).replace("axis:2", "axis:3")).unwrap();
         fails(&["run", s(&out)], "E_PLAN_INVALID");
         assert_eq!(read(&out.join("plan.json")), plan);
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Six token numbers and a mask of whole numbers; each token is a row of a 10 x 4 table, then a layer.
+fn token_model() -> Vec<u8> {
+    let constants = [tensor("table", &[10, 4], &numbers(1, 40), false), tensor("w", &[4, 2], &numbers(2, 8), false)];
+    let nodes = [node("Gather", &["table", "ids:0"], "e", &[]), node("MatMul", &["e", "w"], "h", &[]), node("Cast", &["mask"], "m", &[int_attr("to", 1)]), node("Mul", &["h", "m"], "y", &[])];
+    let inputs = [Input { name: "ids:0", int: true, dims: &[Some(1), Some(6)] }, Input { name: "mask", int: true, dims: &[Some(6), Some(1)] }];
+    model_with(&nodes, &constants, &inputs, &["y"], false, 20)
+}
+
+#[test]
+fn whole_number_inputs_and_a_training_batch_are_given_or_drawn_from_a_stated_range() {
+    use dyne_split::onnx_run::{Dtype, Tensor};
+    let dir = scratch("ranges");
+    let model = dir.join("tokens.onnx");
+    std::fs::write(&model, token_model()).unwrap();
+    let (out, train) = (dir.join("out"), dir.join("train"));
+    ok(&["partition", s(&model), "--devices", "2", "-o", s(&out)]);
+    ok(&["partition", s(&model), "--devices", "2", "--task", "train", "-o", s(&train)]);
+    // without a range the numbers are 0, and the text says so
+    let zeros = ok(&["run", s(&out), "--verify-single"]);
+    assert!(zeros.contains("input ids:0: whole numbers, all 0 (") && zeros.contains("largest absolute value: 0.0\n"), "{zeros}");
+    let ranges = ["--input-range", "ids:0:3:9", "--input-range", "mask:1:1", "--verify-single"];
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    let run = |dir: &Path, more: &[&str]| ok(&[&["run", s(dir)][..], more].concat());
+    let drawn = run(&out, &ranges);
+    assert!(drawn.contains("input ids:0: whole numbers drawn from 3 to 9\n") && drawn.contains("input mask: whole numbers drawn from 1 to 1\n") && !drawn.contains("largest absolute value: 0.0\n"), "{drawn}");
+    // the same from files: the seed is stated, so the numbers can be written down
+    let g = dyne_split::opgraph::OpGraph::from_onnx(&token_model(), &[]).unwrap();
+    let parsed = dyne_split::model_inputs::InputRange::parse_all(["ids:0:3:9", "mask:1:1"].into_iter()).unwrap();
+    let (batch, _) = dyne_split::model_inputs::drawn_inputs(&g, 1, &parsed).unwrap();
+    assert!(batch[0].data.iter().all(|x| (3.0..=9.0).contains(x) && x.fract() == 0.0) && batch[1].data == [1.0; 6], "{batch:?}");
+    let folder = dir.join("in").join("a");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (k, t) in batch.iter().enumerate() {
+        std::fs::write(folder.join(format!("input_{k}.pb")), t.to_bytes()).unwrap();
+    }
+    assert_eq!(sha(&run(&out, &["--inputs", s(&folder)])), sha(&drawn));
+    // training steps on both, by `dyne run` and by `dyne train`
+    let parameters = |text: &str| text.split("sha256 of the parameters after the last step ").nth(1).unwrap()[..64].to_string();
+    let steps = ["--steps", "2", "--verify-single"];
+    let by_range = run(&train, &[&ranges[..4], &steps].concat());
+    assert!(by_range.trim_end().ends_with("equal to one device bit for bit: yes") && by_range.contains("whole numbers drawn from 3 to 9\n"), "{by_range}");
+    assert_ne!(parameters(&by_range), parameters(&run(&train, &steps)));
+    for given in [&folder, &dir.join("in")] {
+        assert_eq!(parameters(&run(&train, &[&["--inputs", s(given)][..], &steps].concat())), parameters(&by_range));
+    }
+    for (n, batch) in [&["--inputs", s(&folder)][..], &ranges[..4]].into_iter().enumerate() {
+        let made = dir.join(format!("trained-{n}"));
+        let text = ok(&[&["train", s(&model), "--devices", "2", "-o", s(&made)][..], batch, &steps].concat());
+        assert_eq!(parameters(&text), parameters(&by_range));
+        // how the batch was given is not part of the split: the directory runs with another one
+        assert_eq!(read(&made.join("task.json")), read(&dir.join("trained-0").join("task.json")));
+        ok(&["run", s(&made)]);
+    }
+    // ranges that are none, inputs that are not there or not whole numbers, both ways at once
+    for wrong in ["ids:0", "ids:0:9:3", "ids:0:a:3", ":0:3", "other:0:3", "ids:0:0:99999999999999999"] {
+        fails(&["run", s(&out), "--input-range", wrong], "E_BAD_INPUT");
+        fails(&["run", s(&train), "--input-range", wrong], "E_BAD_INPUT");
+    }
+    fails(&["run", s(&out), "--input-range", "mask:0:1", "--input-range", "mask:0:1"], "E_BAD_INPUT");
+    fails(&["run", s(&out), "--input-range", "mask:0:1", "--inputs", s(&folder)], "E_BAD_INPUT");
+    let none = dir.join("none");
+    fails(&["train", s(&model), "--devices", "2", "--inputs", s(&folder), "--input-seed", "2", "-o", s(&none)], "E_BAD_INPUT");
+    let image = dir.join("image.onnx");
+    std::fs::write(&image, small_model(false)).unwrap();
+    let floats = fails(&["train", s(&image), "--devices", "2", "--input-range", "x:0:1", "-o", s(&none)], "E_BAD_INPUT");
+    assert!(floats.contains("floating-point"), "{floats}");
+    fails(&["train", MODEL, "--devices", "2", "--input-range", "x:0:1", "-o", s(&none)], "E_BAD_INPUT");
+    // a batch is one set, of the model's shapes and kinds of numbers
+    let other = dir.join("in").join("b");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("input_1.pb"), batch[1].to_bytes()).unwrap();
+    std::fs::write(other.join("input_0.pb"), batch[0].to_bytes()).unwrap();
+    assert!(fails(&["run", s(&train), "--inputs", s(&dir.join("in"))], "E_BAD_INPUT").contains("2 sets of inputs"));
+    std::fs::write(other.join("input_0.pb"), Tensor { dtype: Dtype::F32, ..batch[0].clone() }.to_bytes()).unwrap();
+    assert!(fails(&["run", s(&train), "--inputs", s(&other)], "E_BAD_INPUT").contains("floating-point numbers"));
+    std::fs::write(other.join("input_0.pb"), Tensor { dims: vec![6, 1], ..batch[0].clone() }.to_bytes()).unwrap();
+    assert!(fails(&["run", s(&train), "--inputs", s(&other)], "E_BAD_INPUT").contains("shape"));
+    // the option is for these models only
+    let chained = dir.join("chain.onnx");
+    std::fs::write(&chained, chain(0.5, 2)).unwrap();
+    ok(&["partition", s(&chained), "--devices", "2", "-o", s(&none)]);
+    fails(&["run", s(&none), "--input-range", "x:0:1"], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_training_step_that_is_not_finite_never_passes() {
+    let dir = scratch("not-finite");
+    let model = dir.join("chain.onnx");
+    // 32-bit weights of 1e30: the output is finite, its square is not
+    std::fs::write(&model, chain(1e30, 2)).unwrap();
+    for guarantee in ["bit_exact", "deterministic"] {
+        let out = dir.join(guarantee);
+        let train = ["train", s(&model), "--devices", "2", "--train-guarantee", guarantee, "--steps", "3", "-o", s(&out)];
+        // (such a model's split also has warnings on standard error, so the code is looked for)
+        let (code, _, err) = dyne(&[&train[..], &["--verify-single"]].concat());
+        assert!(code != Some(0) && err.contains("{\"code\":\"E_MODE_UNSUPPORTED\""), "{err}");
+        assert!(err.contains("not finite: ") && !err.contains(": yes"), "{err}");
+        assert!(read(&out.join("training.json")).contains("\"verified\":false"));
+        // without the comparison the text still says so
+        assert!(ok(&train).contains("not finite: "));
+        fails(&["run", s(&out), "--steps", "3", "--verify-single"], "E_MODE_UNSUPPORTED");
+    }
+    // the same for a network file
+    let out = dir.join("network");
+    let err = fails(&["train", MODEL, "--devices", "3", "--steps", "9", "--rate", "1000000000000000000000000000000", "--verify-single", "-o", s(&out)], "E_MODE_UNSUPPORTED");
+    assert!(err.contains("not finite: ") && !err.contains(": yes"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -518,9 +631,45 @@ fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
     assert_eq!(read(&healed.join("model.units")), read(&dir.join("rows").join("model.units")));
     // no axis fits: the error is the first one's and lists all that were tried
     let none = fails(&["partition", s(&model), "--devices", s(&tiny), "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
-    for grain in ["axis:2", "axis:1", "axis:3"] {
+    for grain in ["axis:2", "axis:1", "axis:3", "axis:0"] {
         assert!(none.contains(&format!("\"grain\":\"{grain}\"")), "{none}");
     }
     assert!(!dir.join("none").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With one sample the first axis has length 1 and still makes units of its own: every operator is one, so a model
+/// whose tokens each need all weights can be divided by layers. It is tried last, also for token numbers.
+#[test]
+fn one_unit_per_operator_is_tried_last_also_for_one_sample() {
+    use dyne_split::opcoupling::Grain::Along;
+    use dyne_split::opgrain::{candidates, GrainSetting};
+    let dir = scratch("layers");
+    // 64 tokens through four layers of 64 x 64 weights: above the limit up to which units are points. (Without the
+    // square it would be a chain of dense layers, which is read in a stream.)
+    let layers = |first: Vec<Vec<u8>>, inputs: &[Input<'_>], table: bool| {
+        let mut constants: Vec<Vec<u8>> = (0..4).map(|k| tensor(&format!("w{k}"), &[64, 64], &numbers(k + 1, 64 * 64), false)).collect();
+        if table {
+            constants.push(tensor("table", &[30, 64], &numbers(9, 30 * 64), false));
+        }
+        let mut nodes = first;
+        nodes.extend((0..4).map(|k| node("MatMul", &[&format!("h{k}"), &format!("w{k}")], &format!("h{}", k + 1), &[])));
+        nodes.push(node("Mul", &["h4", "h4"], "y", &[]));
+        model_with(&nodes, &constants, inputs, &["y"], false, 20)
+    };
+    let values = layers(vec![], &[Input { name: "h0", int: false, dims: &[Some(1), Some(64), Some(64)] }], false);
+    let tokens = layers(vec![node("Gather", &["table", "ids"], "h0", &[])], &[Input { name: "ids", int: true, dims: &[Some(1), Some(64)] }], true);
+    let tried = |bytes: &[u8]| candidates(&dyne_split::opgraph::OpGraph::from_onnx(bytes, &[]).unwrap(), GrainSetting::Auto).unwrap();
+    assert_eq!(tried(&values), [Along { axis: 1 }, Along { axis: 2 }, Along { axis: 0 }]);
+    assert_eq!(tried(&tokens), [Along { axis: 1 }, Along { axis: 0 }]);
+    // where nothing fits the error says that it was tried
+    let (model, map, out) = (dir.join("tokens.onnx"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&model, &tokens).unwrap();
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 20000}\n  - {id: b, class: cpu, memory_bytes: 20000}\n").unwrap();
+    let e = fails(&["partition", s(&model), "--devices", s(&map), "-o", s(&out)], "E_INFEASIBLE_MEMORY");
+    assert!(e.contains("\"grain\":\"axis:1\"") && e.contains("\"grain\":\"axis:0\""), "{e}");
+    // and its split runs with the bits of one device
+    ok(&["partition", s(&model), "--devices", "2", "--grain", "axis:0", "-o", s(&out)]);
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

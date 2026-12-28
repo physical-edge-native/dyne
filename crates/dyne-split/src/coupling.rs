@@ -125,7 +125,7 @@ impl Ord for Timescale {
 }
 
 /// A dependency: computing `dst` needs the value of `src`. Directed; a dependency both ways is two couplings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Coupling {
     pub src: UnitId,
     pub dst: UnitId,
@@ -145,6 +145,19 @@ pub struct Coupling {
     /// How many units away `src` is from `dst` along the field's structure (1 for a neighbour, 2 for the far point
     /// of a wide stencil). The halo an interface needs is the largest span among the couplings that cross it.
     pub span: u32,
+}
+
+/// Couplings in a compact form: reads as a list of [`Coupling`]s by value.
+pub type CouplingList = crate::pair_list::PairList<Coupling>;
+
+impl crate::pair_list::Pair for Coupling {
+    fn ends(&self) -> (usize, usize) {
+        (self.src as usize, self.dst as usize)
+    }
+
+    fn with_ends(self, src: usize, dst: usize) -> Coupling {
+        Coupling { src: src as UnitId, dst: dst as UnitId, ..self }
+    }
 }
 
 impl Coupling {
@@ -367,16 +380,102 @@ impl Sends {
     }
 }
 
+/// The fields and units of a graph in order of their numbers, checked.
+fn check_parts(mut fields: Vec<Field>, mut units: Vec<Unit>) -> Result<(Vec<Field>, Vec<Unit>), GraphError> {
+    fields.sort_by_key(|f| f.id);
+    for w in fields.windows(2) {
+        if w[0].id == w[1].id {
+            return Err(GraphError::new(format!("fields[{}]", w[0].id), "the field id is used twice"));
+        }
+    }
+    for f in &fields {
+        match f.reach {
+            Reach::Finite { hops: 0 } => {
+                return Err(GraphError::new(format!("fields[{}]", f.id), "a finite reach needs at least 1 hop"))
+            }
+            Reach::Decaying { length } if length.is_zero() => {
+                return Err(GraphError::new(format!("fields[{}]", f.id), "a decaying reach needs a positive length"))
+            }
+            _ => {}
+        }
+    }
+    units.sort_by_key(|u| u.id);
+    for (i, u) in units.iter().enumerate() {
+        let place = || format!("units[{}]", u.id);
+        if u.id != i as u64 {
+            return Err(GraphError::new(place(), format!("unit ids must be 0..{} without gaps or repeats", units.len())));
+        }
+        if fields.binary_search_by_key(&u.field, |f| f.id).is_err() {
+            return Err(GraphError::new(place(), format!("field {} is not in the graph", u.field)));
+        }
+        if u.rate_hz.is_zero() {
+            return Err(GraphError::new(place(), "rate_hz must be positive"));
+        }
+        if let Some(p) = u.pos {
+            if p.iter().any(|x| !x.is_finite()) {
+                return Err(GraphError::new(place(), "pos must be finite"));
+            }
+        }
+    }
+    Ok((fields, units))
+}
+
+/// What is wrong with what a coupling says, whatever units it joins.
+fn said_wrong(c: &Coupling) -> Option<&'static str> {
+    if c.base.checked_mul(c.factor).is_none() {
+        Some("base * factor does not fit in an exact rational")
+    } else if c.timescale_s == Timescale::Seconds(Rational::ZERO) {
+        Some("timescale_s must be positive")
+    } else if c.span == 0 {
+        Some("span must be at least 1")
+    } else {
+        None
+    }
+}
+
+/// The first error among couplings in order of (src, dst), for a graph of `n` units.
+fn check_couplings(n: usize, couplings: &mut dyn Iterator<Item = Coupling>) -> Result<(), GraphError> {
+    let mut before = None;
+    for c in couplings {
+        let wrong = if c.src >= n as u64 || c.dst >= n as u64 {
+            Some("an end is not a unit of the graph")
+        } else if c.src == c.dst {
+            Some("a coupling joins a unit to itself")
+        } else if before == Some((c.src, c.dst)) {
+            Some("the pair (src, dst) is given twice")
+        } else {
+            said_wrong(&c)
+        };
+        if let Some(reason) = wrong {
+            return Err(GraphError::new(format!("couplings[({},{})]", c.src, c.dst), reason));
+        }
+        before = Some((c.src, c.dst));
+    }
+    Ok(())
+}
+
+/// Values of a unit that a run holds only for a time: from position `first` to position `last`, both included. A
+/// position is an operator's place in the order in which the run computes them; `first` is that of the operator that
+/// makes the values (0 for what is given to the model), `last` that of their last reader anywhere (the last
+/// position of all for the model's outputs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub unit: UnitId,
+    pub bytes: u64,
+    pub first: u32,
+    pub last: u32,
+}
+
 /// The coupling graph. Build it with [`CouplingGraph::new`]; it is then immutable and in canonical order.
 #[derive(Clone, Debug)]
 pub struct CouplingGraph {
     fields: Vec<Field>,
     units: Vec<Unit>,
-    couplings: Vec<Coupling>,
+    couplings: CouplingList,
     /// `out_start[u]..out_start[u + 1]`: the couplings out of `u` (couplings are sorted by `(src, dst)`).
     out_start: Vec<usize>,
     /// Coupling indices sorted by `(dst, src)`, and `in_start[u]..in_start[u + 1]` into it.
-    in_order: Vec<usize>,
+    in_order: Vec<u32>,
     in_start: Vec<usize>,
     /// Couplings held as blocks ([`crate::blocks::Block`]), sorted by `(dst_first, src_first)`. Empty unless the
     /// graph was made with [`CouplingGraph::with_blocks`].
@@ -385,12 +484,14 @@ pub struct CouplingGraph {
     shared: Vec<SharedWeights>,
     /// What the units that hold several values send, sorted. Empty unless set with [`CouplingGraph::with_sends`].
     sends: Vec<Sends>,
+    /// Values that are held only for a time, sorted. Empty unless set with [`CouplingGraph::with_held`].
+    held: Vec<Held>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends && self.held == o.held
     }
 }
 
@@ -399,78 +500,53 @@ impl CouplingGraph {
     /// that every unit's field and every coupling's ends exist, that no coupling joins a unit to itself or repeats
     /// a `(src, dst)` pair, that rates and time scales are positive, positions finite, spans at least 1, and that
     /// every strength (`base * factor`) fits.
-    pub fn new(mut fields: Vec<Field>, mut units: Vec<Unit>, mut couplings: Vec<Coupling>) -> Result<CouplingGraph, GraphError> {
-        fields.sort_by_key(|f| f.id);
-        for w in fields.windows(2) {
-            if w[0].id == w[1].id {
-                return Err(GraphError::new(format!("fields[{}]", w[0].id), "the field id is used twice"));
-            }
+    pub fn new(fields: Vec<Field>, units: Vec<Unit>, mut couplings: Vec<Coupling>) -> Result<CouplingGraph, GraphError> {
+        let n = units.len() as u64;
+        if couplings.iter().any(|c| c.src >= n || c.dst >= n) {
+            // an end outside the graph cannot be held in the compact form: the errors are looked for here, in the
+            // order in which they are reported
+            check_parts(fields, units)?;
+            couplings.sort_by_key(|c| (c.src, c.dst));
+            check_couplings(n as usize, &mut couplings.iter().copied())?;
+            unreachable!("an end is outside the graph");
         }
-        for f in &fields {
-            match f.reach {
-                Reach::Finite { hops: 0 } => {
-                    return Err(GraphError::new(format!("fields[{}]", f.id), "a finite reach needs at least 1 hop"))
-                }
-                Reach::Decaying { length } if length.is_zero() => {
-                    return Err(GraphError::new(format!("fields[{}]", f.id), "a decaying reach needs a positive length"))
-                }
-                _ => {}
-            }
-        }
-        units.sort_by_key(|u| u.id);
-        for (i, u) in units.iter().enumerate() {
-            let place = || format!("units[{}]", u.id);
-            if u.id != i as u64 {
-                return Err(GraphError::new(place(), format!("unit ids must be 0..{} without gaps or repeats", units.len())));
-            }
-            if fields.binary_search_by_key(&u.field, |f| f.id).is_err() {
-                return Err(GraphError::new(place(), format!("field {} is not in the graph", u.field)));
-            }
-            if u.rate_hz.is_zero() {
-                return Err(GraphError::new(place(), "rate_hz must be positive"));
-            }
-            if let Some(p) = u.pos {
-                if p.iter().any(|x| !x.is_finite()) {
-                    return Err(GraphError::new(place(), "pos must be finite"));
-                }
-            }
-        }
+        CouplingGraph::from_list(fields, units, couplings.into())
+    }
+
+    /// [`CouplingGraph::new`] from couplings in the compact form, for a caller that makes many: the written-out list
+    /// need not exist.
+    pub fn from_list(fields: Vec<Field>, units: Vec<Unit>, mut couplings: CouplingList) -> Result<CouplingGraph, GraphError> {
+        let (fields, units) = check_parts(fields, units)?;
         let n = units.len();
-        couplings.sort_by_key(|c| (c.src, c.dst));
-        for (i, c) in couplings.iter().enumerate() {
-            let place = || format!("couplings[({},{})]", c.src, c.dst);
-            if c.src >= n as u64 || c.dst >= n as u64 {
-                return Err(GraphError::new(place(), "an end is not a unit of the graph"));
-            }
-            if c.src == c.dst {
-                return Err(GraphError::new(place(), "a coupling joins a unit to itself"));
-            }
-            if i > 0 && (couplings[i - 1].src, couplings[i - 1].dst) == (c.src, c.dst) {
-                return Err(GraphError::new(place(), "the pair (src, dst) is given twice"));
-            }
-            if c.base.checked_mul(c.factor).is_none() {
-                return Err(GraphError::new(place(), "base * factor does not fit in an exact rational"));
-            }
-            if c.timescale_s == Timescale::Seconds(Rational::ZERO) {
-                return Err(GraphError::new(place(), "timescale_s must be positive"));
-            }
-            if c.span == 0 {
-                return Err(GraphError::new(place(), "span must be at least 1"));
-            }
+        couplings.sort();
+        // what is said once is looked at once; the whole list only to find the coupling an error is about
+        let sound = couplings.said().iter().all(|c| said_wrong(c).is_none())
+            && (0..couplings.len()).all(|i| {
+                let (src, dst) = (couplings.src(i), couplings.dst(i));
+                src < n && dst < n && src != dst && (i == 0 || (couplings.src(i - 1), couplings.dst(i - 1)) != (src, dst))
+            });
+        if !sound {
+            check_couplings(n, &mut couplings.iter())?;
         }
         let mut out_start = vec![0usize; n + 1];
         let mut in_start = vec![0usize; n + 1];
-        for c in &couplings {
-            out_start[c.src as usize + 1] += 1;
-            in_start[c.dst as usize + 1] += 1;
+        for i in 0..couplings.len() {
+            out_start[couplings.src(i) + 1] += 1;
+            in_start[couplings.dst(i) + 1] += 1;
         }
         for u in 0..n {
             out_start[u + 1] += out_start[u];
             in_start[u + 1] += in_start[u];
         }
-        let mut in_order: Vec<usize> = (0..couplings.len()).collect();
-        in_order.sort_by_key(|&i| (couplings[i].dst, couplings[i].src));
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new() })
+        // by (dst, src): the list is in order of src, so filing it by dst keeps that order
+        let mut next = in_start.clone();
+        let mut in_order = vec![0u32; couplings.len()];
+        for i in 0..couplings.len() {
+            let at = &mut next[couplings.dst(i)];
+            in_order[*at] = i as u32;
+            *at += 1;
+        }
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new(), held: Vec::new() })
     }
 
     /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
@@ -555,19 +631,23 @@ impl CouplingGraph {
             if i > 0 && (sends[i - 1].src, &sends[i - 1].readers) == (e.src, &e.readers) {
                 return wrong("two entries of one unit have the same readers: they are one entry");
             }
-            let out = self.out_edges(e.src);
-            let coupled = |u: UnitId| out.binary_search_by_key(&u, |c| c.dst).is_ok() || self.blocks.iter().any(|b| b.covers(e.src, u));
+            let coupled = |u: UnitId| self.couplings.find(e.src as usize, u as usize).is_some() || self.blocks.iter().any(|b| b.covers(e.src, u));
             if !e.readers.iter().all(|&(a, b)| (a..=b).all(coupled)) {
                 return wrong("a reader has no coupling from the sending unit");
             }
         }
+        // what each unit reads of the sender looked at: filled from the entries, emptied again after each sender
+        let mut reads = vec![0u64; self.units.len()];
         for of_unit in sends.chunk_by(|a, b| a.src == b.src) {
+            let readers = || of_unit.iter().flat_map(|e| e.readers.iter().flat_map(|&(a, b)| a..=b).map(|u| (u as usize, e.bytes)));
+            readers().for_each(|(u, bytes)| reads[u] += bytes);
             for c in self.out_edges(of_unit[0].src) {
-                let read: u64 = of_unit.iter().filter(|e| e.read_by(c.dst)).map(|e| e.bytes).sum();
+                let read = reads[c.dst as usize];
                 if read != c.bytes {
                     return Err(GraphError::new(format!("couplings[({},{})]", c.src, c.dst), format!("it carries {} bytes and the entries of what unit {} sends give it {read}", c.bytes, c.src)));
                 }
             }
+            readers().for_each(|(u, _)| reads[u] = 0);
         }
         self.sends = sends;
         Ok(self)
@@ -576,6 +656,32 @@ impl CouplingGraph {
     /// What the units that hold several values send, sorted by the sending unit and then the readers.
     pub fn sends(&self) -> &[Sends] {
         &self.sends
+    }
+
+    /// The graph with values that are held only for a time, in any order ([`Held`]). They are in no unit's `memory`.
+    /// Checked: existing units, at least one byte, the last position not before the first; rows of one unit over
+    /// the same positions are one row.
+    pub fn with_held(mut self, mut held: Vec<Held>) -> Result<CouplingGraph, GraphError> {
+        held.sort_unstable_by_key(|h| (h.unit, h.first, h.last));
+        for (i, h) in held.iter().enumerate() {
+            let wrong = |reason: &str| Err(GraphError::new(format!("held[{i}]"), reason));
+            if h.unit >= self.units.len() as u64 || h.bytes == 0 {
+                return wrong("a row needs an existing unit and at least one byte");
+            }
+            if h.first > h.last || h.last == u32::MAX {
+                return wrong("the last position is not before the first, and below 4294967295");
+            }
+            if i > 0 && (held[i - 1].unit, held[i - 1].first, held[i - 1].last) == (h.unit, h.first, h.last) {
+                return wrong("two rows of one unit over the same positions: they are one row");
+            }
+        }
+        self.held = held;
+        Ok(self)
+    }
+
+    /// The values that are held only for a time, by `(unit, first, last)`.
+    pub fn held(&self) -> &[Held] {
+        &self.held
     }
 
     /// The couplings held as blocks, sorted by `(dst_first, src_first)`.
@@ -607,7 +713,7 @@ impl CouplingGraph {
     }
 
     /// The couplings, by `(src, dst)`.
-    pub fn couplings(&self) -> &[Coupling] {
+    pub fn couplings(&self) -> &CouplingList {
         &self.couplings
     }
 
@@ -620,19 +726,18 @@ impl CouplingGraph {
     }
 
     /// The couplings out of `u` (those with `src == u`), by `dst`.
-    pub fn out_edges(&self, u: UnitId) -> &[Coupling] {
-        &self.couplings[self.out_start[u as usize]..self.out_start[u as usize + 1]]
+    pub fn out_edges(&self, u: UnitId) -> impl Iterator<Item = Coupling> + Clone + '_ {
+        (self.out_start[u as usize]..self.out_start[u as usize + 1]).map(move |i| self.couplings.get(i))
     }
 
     /// The couplings into `u` (those with `dst == u`: what `u` needs), by `src`.
-    pub fn in_edges(&self, u: UnitId) -> impl Iterator<Item = &Coupling> + '_ {
-        self.in_order[self.in_start[u as usize]..self.in_start[u as usize + 1]].iter().map(move |&i| &self.couplings[i])
+    pub fn in_edges(&self, u: UnitId) -> impl Iterator<Item = Coupling> + '_ {
+        self.in_order[self.in_start[u as usize]..self.in_start[u as usize + 1]].iter().map(move |&i| self.couplings.get(i as usize))
     }
 
     /// The coupling `src -> dst`, if there is one.
-    pub fn coupling(&self, src: UnitId, dst: UnitId) -> Option<&Coupling> {
-        let out = self.out_edges(src);
-        out.binary_search_by_key(&dst, |c| c.dst).ok().map(|i| &out[i])
+    pub fn coupling(&self, src: UnitId, dst: UnitId) -> Option<Coupling> {
+        self.couplings.find(src as usize, dst as usize).map(|i| self.couplings.get(i))
     }
 
     /// The units of field `id`, in increasing order.
@@ -752,6 +857,7 @@ impl CouplingGraph {
         let mut g = CouplingGraph::new(fields, self.units.clone(), couplings).expect("a valid graph stays valid");
         g.shared = self.shared.clone();
         g.sends = self.sends.clone();
+        g.held = self.held.clone();
         g
     }
 
@@ -763,7 +869,7 @@ impl CouplingGraph {
     pub fn to_problem(&self) -> Problem {
         let mut p = Problem::default();
         for u in &self.units {
-            let out_bytes = self.out_edges(u.id).iter().map(|c| c.bytes).max().unwrap_or(0);
+            let out_bytes = self.out_edges(u.id).map(|c| c.bytes).max().unwrap_or(0);
             p.add(Vertex { ops: u.compute as f64, memory: u.memory, out_bytes, raw_owner: None });
         }
         for u in 0..self.units.len() {
@@ -888,7 +994,7 @@ mod tests {
         u[2].pos = Some([0.1, 0.0, 0.0]);
         c[0].raw = true;
         let g = CouplingGraph::new(f, u, c).unwrap();
-        assert_eq!(g.out_edges(1).iter().map(|c| c.dst).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(g.out_edges(1).map(|c| c.dst).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(g.in_edges(1).map(|c| c.src).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(g.in_edges(0).map(|c| c.src).collect::<Vec<_>>(), [1]);
         assert_eq!(g.coupling(1, 2).unwrap().strength(), r(1, 4));

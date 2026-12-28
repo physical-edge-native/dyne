@@ -838,5 +838,5 @@ pub fn expand(graph: &crate::coupling::CouplingGraph, weight: &dyn Fn(usize, u64
     for (k, block) in graph.blocks().iter().enumerate() {
         couplings.extend(block.couplings(&|row, column| weight(k, row, column))?);
     }
-    Ok(crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?.with_shared(graph.shared().to_vec())?.with_sends(graph.sends().to_vec())?)
+    Ok(crate::coupling::CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), couplings)?.with_shared(graph.shared().to_vec())?.with_sends(graph.sends().to_vec())?.with_held(graph.held().to_vec())?)
 }

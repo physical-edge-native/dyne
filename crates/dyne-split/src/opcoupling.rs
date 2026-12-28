@@ -49,7 +49,8 @@ use crate::coupling::{Coupling, CouplingGraph, Field, Kind as CouplingKind, Reac
 use crate::error::{SplitError, SplitResult};
 use crate::numbers::Reader;
 use crate::opgraph::{Kind, Op, OpGraph, ValueId};
-use crate::oprun::{cost, NodeOperator};
+use crate::ops::Operator;
+use crate::oprun::{cost, NodeOperator, Zeros};
 use crate::rational::Rational;
 
 /// What a unit is.
@@ -132,6 +133,10 @@ pub struct OpCoupling {
     /// which every unit's values are read together, a convolutional network for one. The graph carries the same
     /// list ([`CouplingGraph::sends`]).
     pub sends: Vec<UnitSends>,
+    /// With [`Options::train`]: what the units send in one training step besides the values of the forward pass, sorted:
+    /// gradient terms and updated parameters. [`crate::train_traffic`] defines them and puts them into the graph.
+    /// Empty for inference and with blocks.
+    pub training: Vec<UnitSends>,
 }
 
 impl OpCoupling {
@@ -226,6 +231,140 @@ impl ReadBy {
     }
 }
 
+/// Who adds the gradient of each number of a parameter: the unit that reads it first in the forward order.
+#[derive(Clone)]
+enum AddedBy {
+    /// One unit for all numbers (NONE: read by no unit yet).
+    All(u32),
+    Each(Vec<u32>),
+}
+
+/// The gradient terms units give each other in a training step and who reads each parameter, noted while the nodes
+/// are walked. The definitions are in [`crate::train_traffic`].
+struct Terms<'g> {
+    g: &'g OpGraph,
+    /// Whether they are counted at all.
+    on: bool,
+    added_by: Vec<AddedBy>,
+    count: BTreeMap<(UnitId, UnitId), u64>,
+    /// Bytes of terms that go to one of several units, which one being known only in the run.
+    chosen: BTreeMap<(UnitId, Vec<UnitId>), u64>,
+    /// Per parameter: the numbers each unit reads.
+    param_reads: BTreeMap<ValueId, BTreeMap<UnitId, Runs>>,
+}
+
+impl Terms<'_> {
+    fn trained(&self, v: ValueId) -> bool {
+        self.on && matches!(self.g.values[v].kind, Kind::Const { param: true, .. })
+    }
+
+    /// Whether elements of `v` take gradient terms on the device that computed them.
+    fn graded(&self, v: ValueId) -> bool {
+        self.on && !self.g.values[v].int && matches!(self.g.values[v].kind, Kind::Node(_))
+    }
+
+    /// `unit` reads number `e` of the stored tensor `v`: if it is the first, the gradient is added there.
+    fn read(&mut self, v: ValueId, e: usize, unit: UnitId) {
+        if !self.trained(v) {
+            return;
+        }
+        self.reads(v, unit, &Runs::one(v as u32, e as u32));
+        if let AddedBy::All(all) = self.added_by[v] {
+            if all == unit as u32 {
+                return;
+            }
+            self.added_by[v] = AddedBy::Each(vec![all; self.g.values[v].len()]);
+        }
+        if let AddedBy::Each(each) = &mut self.added_by[v] {
+            if each[e] == NONE {
+                each[e] = unit as u32;
+            }
+        }
+    }
+
+    fn reads(&mut self, v: ValueId, unit: UnitId, numbers: &Runs) {
+        if self.trained(v) {
+            self.param_reads.entry(v).or_default().entry(unit).or_default().insert_all(numbers);
+        }
+    }
+
+    /// The unit that takes the terms for element `e` of `v`, `home` being that of a computed value.
+    fn taker(&self, v: ValueId, e: usize, home: impl FnOnce() -> Option<UnitId>) -> Option<UnitId> {
+        if self.graded(v) {
+            home()
+        } else if self.trained(v) {
+            Some(self.adder(v, e)).filter(|&u| u != NONE).map(u64::from)
+        } else {
+            None
+        }
+    }
+
+    /// Everything as [`OpCoupling::training`]: the terms, and every number of a parameter after the update, from the
+    /// unit that adds its gradient to the others that read it.
+    fn finish(self) -> Vec<UnitSends> {
+        let bytes = self.g.format.bytes();
+        let mut sent: BTreeMap<(UnitId, Vec<UnitId>), u64> = BTreeMap::new();
+        for (&(from, to), &n) in &self.count {
+            *sent.entry((from, vec![to])).or_insert(0) += n * bytes;
+        }
+        for (key, b) in &self.chosen {
+            *sent.entry(key.clone()).or_insert(0) += b;
+        }
+        for (&v, by_unit) in self.param_reads.iter().filter(|p| p.1.len() > 1) {
+            let sets: Vec<(Vec<UnitId>, &Runs)> = by_unit.iter().map(|(&u, r)| (vec![u], r)).collect();
+            Runs::by_members(&sets, |_, of, who| {
+                let mut from = of.start;
+                while from < of.end {
+                    // numbers next to each other whose gradient one unit adds
+                    let adder = self.adder(v, from as usize);
+                    let to = match &self.added_by[v] {
+                        AddedBy::All(_) => of.end,
+                        AddedBy::Each(each) => (from..of.end).find(|&e| each[e as usize] != adder).unwrap_or(of.end),
+                    };
+                    let others: Vec<UnitId> = who.iter().copied().filter(|&u| u != u64::from(adder)).collect();
+                    if !others.is_empty() {
+                        *sent.entry((u64::from(adder), others)).or_insert(0) += u64::from(to - from) * bytes;
+                    }
+                    from = to;
+                }
+            });
+        }
+        sent.into_iter().map(|((src, readers), bytes)| UnitSends { src, bytes, readers }).collect()
+    }
+
+    /// `unit` reads all of `v`, which nothing has read before.
+    fn read_all(&mut self, v: ValueId, unit: UnitId) -> bool {
+        let first = matches!(self.added_by[v], AddedBy::All(NONE));
+        if first {
+            self.added_by[v] = AddedBy::All(unit as u32);
+        }
+        first
+    }
+
+    fn adder(&self, v: ValueId, e: usize) -> u32 {
+        match &self.added_by[v] {
+            AddedBy::All(all) => *all,
+            AddedBy::Each(each) => each[e],
+        }
+    }
+
+    /// `n` terms from `unit` to a number of a parameter.
+    fn to_param(&mut self, unit: UnitId, v: ValueId, e: usize, n: u64) {
+        if self.trained(v) {
+            let to = self.adder(v, e);
+            if to != NONE {
+                self.to_unit(unit, u64::from(to), n);
+            }
+        }
+    }
+
+    fn to_unit(&mut self, from: UnitId, to: UnitId, n: u64) {
+        if self.on && from != to && n > 0 {
+            *self.count.entry((from, to)).or_insert(0) += n;
+        }
+    }
+}
+
 fn graph_error(e: crate::coupling::GraphError) -> SplitError {
     SplitError::bad_input(e.place, e.reason)
 }
@@ -288,7 +427,7 @@ fn unit_sends<E>(
         });
         let sets: Vec<(Vec<UnitId>, &Runs)> = reads.iter().map(|&(dst, values)| (vec![dst], values)).chain(of_blocks).collect();
         let mut grouped: BTreeMap<Vec<UnitId>, u64> = BTreeMap::new();
-        Runs::by_members(&sets, |v, count, who| *grouped.entry(who).or_insert(0) += count * bytes(v));
+        Runs::by_members(&sets, |v, of, who| *grouped.entry(who).or_insert(0) += of.len() as u64 * bytes(v));
         out.extend(grouped.into_iter().map(|(readers, bytes)| UnitSends { src, bytes, readers }));
     }
     out
@@ -356,6 +495,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
+    let mut terms = Terms { g, on: options.train && !as_blocks, added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new() };
     let mut readers: Vec<BTreeSet<UnitId>> = vec![BTreeSet::new(); g.values.len()];
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
@@ -540,6 +680,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     let first = ranges[r].first;
                     let listed = as_block.is_none();
                     let mut counted: BTreeSet<(UnitId, u32)> = BTreeSet::new();
+                    // the kernel's numbers a unit has read: per output channel and kernel position, all input channels
+                    let mut kernel_read = vec![false; if terms.on { m * ksz } else { 0 }];
+                    // and which of these each unit reads (the unit last seen saves most of the look-ups)
+                    let mut kernel_last: Vec<UnitId> = vec![UnitId::MAX; kernel_read.len()];
+                    let mut kernel_units: BTreeMap<UnitId, BTreeSet<u32>> = BTreeMap::new();
                     for i in 0..len {
                         let (n, o, sp) = (i / (m * osz), (i / osz) % m, i % osz);
                         let gi = o / (m / group);
@@ -566,6 +711,30 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         if let Some(b) = b {
                             readers[*b].insert(unit);
                         }
+                        if terms.on {
+                            for &(kp, at) in &taps[sp] {
+                                let kernel_at = |c: usize| (o * cg + c) * ksz + kp;
+                                if !std::mem::replace(&mut kernel_read[o * ksz + kp], true) {
+                                    (0..cg).for_each(|c| terms.read(*w, kernel_at(c), unit));
+                                }
+                                if std::mem::replace(&mut kernel_last[o * ksz + kp], unit) != unit {
+                                    kernel_units.entry(unit).or_default().insert((o * ksz + kp) as u32);
+                                }
+                                if matches!(terms.added_by[*w], AddedBy::All(_)) {
+                                    terms.to_param(unit, *w, kernel_at(0), cg as u64);
+                                } else {
+                                    (0..cg).for_each(|c| terms.to_param(unit, *w, kernel_at(c), 1));
+                                }
+                                let at_input = (n * group + gi) * isz + at;
+                                if terms.graded(g.root(*x, (n * channels + gi * cg) * isz + at).0) {
+                                    terms.to_unit(unit, source_unit[at_input], cg as u64);
+                                }
+                            }
+                            if let Some(b) = b {
+                                terms.read(*b, o, unit);
+                                terms.to_param(unit, *b, o, 1);
+                            }
+                        }
                         if !listed {
                             continue;
                         }
@@ -583,6 +752,14 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 }
                             }
                         }
+                    }
+                    for (&unit, positions) in &kernel_units {
+                        let numbers = if positions.len() == m * ksz {
+                            Runs::whole(*w as u32, g.values[*w].len() as u32)
+                        } else {
+                            Runs::of(positions.iter().flat_map(|&p| (0..cg).map(move |c| (*w as u32, ((p as usize / ksz * cg + c) * ksz + p as usize % ksz) as u32))).collect())
+                        };
+                        terms.reads(*w, unit, &numbers);
                     }
                     // which points read each stored number: one, or many
                     if used.iter().all(|u| u.0 * samples > 1) {
@@ -668,6 +845,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 let (v, e) = g.root(*c, ci[i % ci.len()] as usize);
                                 read[v].mark(g.values[v].len(), e, 1, point);
                                 readers[v].insert(unit);
+                                terms.read(v, e, unit);
+                                terms.to_param(unit, v, e, 1);
                             }
                         }
                         // the stored operand: which points read each number (one, or many) and each tensor
@@ -687,6 +866,48 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                     read[v].mark(g.values[v].len(), e, count, point);
                                 }
                             }
+                            if terms.on {
+                                let line_of = |o: &(UnitId, u32, u32)| if a_stored { o.1 } else { o.2 };
+                                // the first reader of every line, in the order of the output elements
+                                let mut first_of: Vec<Option<UnitId>> = vec![None; used.len()];
+                                outputs.iter().for_each(|o| {
+                                    first_of[line_of(o) as usize].get_or_insert(o.0);
+                                });
+                                let whole = matches!(g.values[operand].kind, Kind::Const { .. });
+                                let one = first_of[0].filter(|&u| first_of.iter().all(|&f| f == Some(u)));
+                                if !(whole && one.is_some_and(|u| terms.read_all(operand, u))) {
+                                    for (l, unit) in first_of.iter().enumerate().filter_map(|(l, u)| u.map(|u| (l, u))) {
+                                        for q in 0..inner {
+                                            let (v, e) = stored_at(l, q);
+                                            terms.read(v, e, unit);
+                                        }
+                                    }
+                                }
+                                let mut readings: Vec<(UnitId, u32)> = outputs.iter().map(|o| (o.0, line_of(o))).collect();
+                                readings.sort_unstable();
+                                for of_unit in readings.chunk_by(|a, b| a.0 == b.0) {
+                                    let lines: BTreeSet<u32> = of_unit.iter().map(|r| r.1).collect();
+                                    if whole && lines.len() == used.len() {
+                                        terms.reads(operand, of_unit[0].0, &Runs::whole(operand as u32, g.values[operand].len() as u32));
+                                    } else {
+                                        let numbers = lines.iter().flat_map(|&l| (0..inner).map(move |q| stored_at(l as usize, q))).collect::<Vec<_>>();
+                                        for v in numbers.iter().map(|n| n.0).collect::<BTreeSet<_>>() {
+                                            terms.reads(v, of_unit[0].0, &Runs::of(numbers.iter().filter(|n| n.0 == v).map(|&(v, e)| (v as u32, e as u32)).collect()));
+                                        }
+                                    }
+                                }
+                                for same in readings.chunk_by(|a, b| a == b) {
+                                    let (unit, l, n) = (same[0].0, same[0].1 as usize, same.len() as u64);
+                                    if whole && matches!(terms.added_by[operand], AddedBy::All(_)) {
+                                        terms.to_param(unit, operand, 0, n * inner as u64);
+                                    } else {
+                                        for q in 0..inner {
+                                            let (v, e) = stored_at(l, q);
+                                            terms.to_param(unit, v, e, n);
+                                        }
+                                    }
+                                }
+                            }
                             for o in &outputs {
                                 for &v in &tensors[if a_stored { o.1 } else { o.2 } as usize] {
                                     readers[v].insert(o.0);
@@ -703,7 +924,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         };
                         let left = Side { element: &a_at, stored: a_stored.then_some(&number as _) };
                         let right = Side { element: &b_at, stored: b_stored.then_some(&number as _) };
-                        let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
+                        let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| (units.of_point[h as usize], terms.graded(v)));
                         if !b_stored {
                             let turned = outputs.iter().map(|&(u, la, lb)| (u, lb, la)).collect();
                             read_rows.push(of_products(&right, &left, inner, turned, &unit_of));
@@ -722,7 +943,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         label[out][i] = l;
                         outputs.push((units.assign(g, &ranges, r, i, l, true), row, i as u32));
                     }
-                    let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
+                    let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| (units.of_point[h as usize], terms.graded(v)));
                     read_rows.push(of_softmax(offs, outputs, &|e| g.root(*x, e), &unit_of));
                 }
                 _ => {}
@@ -746,6 +967,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             })?;
             for (dst, from) in reads {
                 for read in from.iter().filter(|read| read.src != dst) {
+                    terms.to_unit(dst, read.src, read.terms);
                     add_edge(&mut edges, read.src, dst, read.strength)?.insert_all(&read.elements);
                 }
             }
@@ -829,8 +1051,31 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     readers[r.0].insert(unit);
                 }
             }
+            // a look-up by indices known only in the run: which row it reads is not known here, nothing is counted
+            if terms.on && !g.values[out].int && !matches!(node.op, Op::Lookup { .. }) {
+                raw.iter().for_each(|&(v, e)| terms.read(v, e, unit));
+                let home_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
+                // the gradient goes to one of several elements, by their values: to every unit with a candidate, once
+                let candidates: Option<Vec<(usize, usize)>> = match &node.op {
+                    Op::Pool { max: true, .. } | Op::Extreme { .. } => Some(raw.clone()),
+                    Op::Where { a, b, ia, ib, .. } => Some(vec![g.root(*a, ia.at(i)), g.root(*b, ib.at(i))]),
+                    _ => None,
+                };
+                if let Some(candidates) = candidates {
+                    let takers: BTreeSet<UnitId> = candidates.iter().filter_map(|&(v, e)| terms.taker(v, e, || home_of((v, e)))).filter(|&u| u != unit).collect();
+                    if !takers.is_empty() {
+                        *terms.chosen.entry((unit, takers.into_iter().collect())).or_insert(0) += g.format.bytes();
+                    }
+                } else {
+                    operator.backward(g.format, &[], i, 0.0, 0.0, &Zeros, &mut |input, e, _| {
+                        let (v, e) = g.root(operands[input], e);
+                        if let Some(to) = terms.taker(v, e, || home_of((v, e))) {
+                            terms.to_unit(unit, to, 1);
+                        }
+                    });
+                }
+            }
         }
-        left_in_file.into_values().try_for_each(|r| r.into_inner().finish())?;
         if let (Some((_, sample_first)), Op::Conv { x, w, group, win, .. }) = (&as_block, &node.op) {
             let Kind::Const { data: kernel, .. } = &g.values[*w].kind else { unreachable!("checked above") };
             let kernel = kernel.slice()?;
@@ -952,7 +1197,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         .and_then(|g| g.with_sends(sends.iter().map(|s| crate::coupling::Sends::of_units(s.src, s.bytes, s.readers.iter().copied())).collect()))
         .map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends })
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training: terms.finish() })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the

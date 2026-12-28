@@ -202,6 +202,11 @@ impl Network {
         self.widths().iter().sum()
     }
 
+    /// Every weight and bias, layer by layer.
+    pub fn numbers(&self) -> impl Iterator<Item = &f64> {
+        self.layers.iter().flat_map(|l| l.w.iter().chain(&l.bias))
+    }
+
     /// Whether every weight and bias has the same bits as in `other`.
     pub fn same_bits(&self, other: &Network) -> bool {
         self.layers.len() == other.layers.len()
