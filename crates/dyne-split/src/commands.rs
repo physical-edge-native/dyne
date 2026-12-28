@@ -794,16 +794,24 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
             .collect();
         return Ok(RunReport { values_sha256: digest(&r.values), values: r.values, steps: r.steps, measured, equal_to_single: r.equal_to_single, text: r.text });
     }
+    // An ONNX model: the plan and the model are all the run needs. The coupling graph is not read (for a model of
+    // some thousand points it is by far the largest file of the directory, and reading it was most of the time
+    // of a run).
+    if dir.join("model.onnx").exists() {
+        let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
+        if plan.mode != "exact" {
+            return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
+        }
+        let shapes = shapes_of(&std::fs::read_to_string(dir.join("model.shapes")).unwrap_or_default())?;
+        let Input::Operators { graph, .. } = Input::read_onnx(&dir.join("model.onnx"), &shapes)? else { unreachable!("read_onnx gives an operator graph") };
+        return run_operators(&plan, &graph, settings);
+    }
     let out = read_output(dir)?;
     let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
     let model = if problem_path.exists() {
         Model::Problem(crate::problem_file::read_file(&problem_path).map_err(SplitError::from)?)
     } else if model_path.exists() {
         Model::Network(std::fs::read(&model_path).map_err(|e| SplitError::io(&model_path, &e))?)
-    } else if dir.join("model.onnx").exists() {
-        let shapes = shapes_of(&std::fs::read_to_string(dir.join("model.shapes")).unwrap_or_default())?;
-        let Input::Operators { graph, .. } = Input::read_onnx(&dir.join("model.onnx"), &shapes)? else { unreachable!("read_onnx gives an operator graph") };
-        Model::Operators(graph)
     } else {
         Model::None
     };
