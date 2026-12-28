@@ -134,3 +134,13 @@ For a network or an ONNX model a step is one inference of an input of its own. A
 ones before it, so nothing is saved, and after a loss the unfinished inference is computed under the fallback plan.
 Every answer has the bits of one device. A directory with a model that has no such run (a joint tree, a converted
 model) is refused; before, it could be taken for a graph given directly, whose units only count their steps.
+
+## A copy of the global component (2026-12-28)
+
+With `--global-replica` a second device gets every part's summary as well. It is the device that carries the component
+in the fallback plan for the loss of the component's device, so the switch that follows moves nothing. Both compute
+the same correction from the same sums; only the first sends it, and after its loss the copy's is used from the next
+step on, without `W_DEGRADED`. If the lost device held a part too, that part's summary is missing, and the run goes on
+without the correction until the switch, as without a copy. The summaries are sent twice, and the plan counts that.
+While running, too few devices for a copy is no error: the run goes on without one.
+*Not taken:* a device chosen anew by the shortest way, which could differ from the one the fallback plan uses.
