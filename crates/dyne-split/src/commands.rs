@@ -1205,7 +1205,12 @@ impl RunReport {
         let solve = self.solve.as_ref().map_or(String::new(), |s| format!("\"solve\":{},", s.to_json()));
         let training = self.training.as_ref().map_or(String::new(), |t| format!("\"training\":{},", t.trim_end()));
         let substeps = self.substeps.map_or(String::new(), |m| format!("\"substeps\":{m},"));
-        let traffic = self.traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json);
+        // a count that failed is its error, never a bare null
+        let traffic = match (&self.traffic, &self.traffic_error) {
+            (Some(t), _) => t.to_json(),
+            (None, Some(e)) => format!("{{\"error\":{}}}", e.to_json()),
+            (None, None) => "null".to_string(),
+        };
         format!(
             "{{\"equal_to_single\":{},\"interfaces\":[{}],{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
             self.equal_to_single.map_or("null".to_string(), |e| e.to_string()),
@@ -1244,6 +1249,8 @@ pub struct RunReport {
     pub substeps: Option<u32>,
     /// What was sent, in the plan's classes and bytes per second.
     pub traffic: Option<crate::plan::Traffic>,
+    /// Why there is no `traffic`, when counting it failed.
+    pub traffic_error: Option<SplitError>,
     /// For a plan of the task `train`: the training steps ([`TrainReport::to_json`]). `values` is then empty, and
     /// `values_sha256` is the hash of the parameters after the last step.
     pub training: Option<String>,
@@ -1333,11 +1340,21 @@ fn finished(plan: &PartitionPlan, step_rate: Option<crate::matching::Ratio>, mut
         .collect();
     let (steps, summaries, corrections) = report.solve.as_ref().map_or((report.steps, 0, 0), |s| (1, s.summaries, s.corrections));
     let counts = crate::traffic::RunCounts { steps, measured: &measured, summaries, corrections };
-    report.traffic = match step_rate {
+    let traffic = match step_rate {
         Some(rate) => crate::traffic::measured_traffic_at(plan, &counts, rate),
         None => crate::traffic::measured_traffic(plan, &counts),
+    };
+    match traffic {
+        Ok(t) => report.traffic = Some(t),
+        Err(e) => {
+            // a run of no steps already says so
+            if report.steps > 0 {
+                let last = report.text.trim_end().rfind('\n').map_or(0, |i| i + 1);
+                report.text.insert_str(last, &format!("the traffic could not be counted: {}\n", e.message));
+            }
+            report.traffic_error = Some(e);
+        }
     }
-    .ok();
     report
 }
 
@@ -1387,6 +1404,18 @@ fn exec_error(e: crate::exec::ExecError) -> SplitError {
 /// `dyne run out/`: runs the plan of an output directory. See the module's description for what runs and what
 /// `verify_single` compares. A comparison that does not hold is reported in the result, not as an error.
 pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    // a setting this directory has no use for is refused, not ignored
+    let plain = RunSettings::default();
+    if !dir.join(TASK_FILE).exists() {
+        for (name, given) in [("--target-seed", settings.target_seed != plain.target_seed), ("--rate", settings.rate != plain.rate)] {
+            if given {
+                return Err(SplitError::bad_input(name, "it applies to a plan for training (--task train), and this one is for inference"));
+            }
+        }
+    }
+    if settings.input_seed != plain.input_seed && (dir.join("problem.toml").exists() || !(dir.join("model.dynm").exists() || dir.join(ONNX_DIR).exists() || crate::sn::run::is_converted(dir))) {
+        return Err(SplitError::bad_input("--input-seed", "it draws the input of a network; this directory holds none (a problem starts from its initial values)"));
+    }
     // the output of a conversion: the small models and the global model, each on its own values
     if let Some(r) = crate::sn::run::run_dir(dir, settings)? {
         let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
@@ -1404,18 +1433,6 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     }
     if dir.join(TASK_FILE).exists() {
         return run_training(dir, settings);
-    // a setting this directory has no use for is refused, not ignored
-    let plain = RunSettings::default();
-    if !dir.join(TASK_FILE).exists() {
-        for (name, given) in [("--target-seed", settings.target_seed != plain.target_seed), ("--rate", settings.rate != plain.rate)] {
-            if given {
-                return Err(SplitError::bad_input(name, "it applies to a plan for training (--task train), and this one is for inference"));
-            }
-        }
-    }
-    if settings.input_seed != plain.input_seed && (dir.join("problem.toml").exists() || !(dir.join("model.dynm").exists() || dir.join(ONNX_DIR).exists() || crate::sn::run::is_converted(dir))) {
-        return Err(SplitError::bad_input("--input-seed", "it draws the input of a network; this directory holds none (a problem starts from its initial values)"));
-    }
     }
     // An ONNX model: the plan and the model are all the run needs. The coupling graph is not read (for a model of
     // some thousand points it is by far the largest file of the directory, and reading it was most of the time
@@ -2714,5 +2731,27 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
         }
         "--help" | "-h" | "help" => Ok(format!("{USAGE}\n")),
         other => Err(SplitError::bad_input("command line", format!("unknown command {other:?} (usage: {USAGE})"))),
+    }
+}
+
+#[cfg(test)]
+mod traffic_tests {
+    use super::*;
+
+    /// A count of the traffic that fails is shown with its reason, in the text and in the statistics.
+    #[test]
+    fn a_failed_traffic_count_is_shown() {
+        let input = Input::Problem {
+            text: String::new(),
+            file: crate::problem_file::parse("[problem]\nkind = \"heat\"\ngrid = [16]\nspacing = 1\ndt = 1\nsteps = 1\n\n[coefficients]\nalpha = 0.2\n").unwrap(),
+        };
+        let part = partition(&input, &DeviceMapInput::from_nodes(2).unwrap(), &PartitionSettings::default()).unwrap();
+        // an exchange on an interface the plan does not have
+        let sent = |interface| finished(&part.plan, None, RunReport { steps: 1, measured: vec![(interface, 0, 1, 8, 1)], text: "first\nlast\n".to_string(), ..RunReport::default() });
+        let good = sent(0);
+        assert!(good.traffic.is_some() && good.traffic_error.is_none() && good.text == "first\nlast\n");
+        let bad = sent(7);
+        assert!(bad.traffic.is_none() && bad.text.contains("the traffic could not be counted: "), "{}", bad.text);
+        assert!(bad.stats_json().contains("\"traffic\":{\"error\":{\"code\":\"E_PLAN_INVALID\""), "{}", bad.stats_json());
     }
 }
