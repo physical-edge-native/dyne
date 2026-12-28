@@ -80,3 +80,45 @@ fn what_has_no_bound_is_refused() {
     // with no fixed-point unit there is nothing to bound
     assert_eq!(MixedDiffusion::new(&heat, vec![None; 20]).unwrap().error_bound(1000).unwrap(), 0.0);
 }
+
+/// The split run with one flux per cut face: the bits of the model on one device, for splits with corners and parts
+/// of different formats. With every part in fixed point the total does not change by a single unit, whatever the
+/// formats; a face between two formats has its flux in the coarser one.
+#[test]
+fn the_owners_flux_is_applied_on_both_sides_and_nothing_is_lost() {
+    use dyne_split::builtin_run::run_heat_fixed;
+    use dyne_split::exec::ExchangeTable;
+    use dyne_split::fixed_run::face_format;
+    let (a, b, c) = (Q { int_bits: 15, frac_bits: 16 }, Q { int_bits: 3, frac_bits: 24 }, Q { int_bits: 7, frac_bits: 9 });
+    assert_eq!(face_format(Some(a), Some(b)), Some(Q { int_bits: 15, frac_bits: 16 }));
+    assert_eq!((face_format(None, Some(b)), face_format(None, None)), (Some(b), None));
+    for (grid, dims, alpha) in [("[40]", [40usize, 1], "alpha = 1.1"), ("[16, 12]", [16, 12], "alpha = 0.6")] {
+        for boundary in ["insulated", "periodic", "fixed"] {
+            let pf = problem("heat", grid, alpha, boundary, 60);
+            let p = pf.graph().unwrap().graph.to_problem();
+            let units = dims[0] * dims[1];
+            // a staircase: cuts with corners
+            let device: Vec<usize> = (0..units).map(|v| ((v % dims[0] + v / dims[0]) * 3 / (dims[0] + dims[1])).min(2)).collect();
+            for formats in [[Some(a), Some(b), Some(c)], [Some(a); 3], [Some(a), None, Some(c)], [None; 3]] {
+                let model = MixedDiffusion::new(&pf, device.iter().map(|&d| formats[d]).collect()).unwrap();
+                let table = ExchangeTable::from_split(&p, &Split { device: device.clone() }).unwrap();
+                let start = pf.initial_state().unwrap();
+                let split = run_heat_fixed(&model, &pf.instance, &start, &table, pf.steps).unwrap();
+                let one = run_single(&p, &model, pf.steps).unwrap().values;
+                assert!(split.states.last().unwrap().iter().zip(&one).all(|(x, y)| x.to_bits() == y.to_bits()), "{grid} {boundary} {formats:?}");
+                // every flux is the same number on both sides
+                assert!(!split.flux.is_empty() && split.flux.iter().all(|f| f.owner_bits == f.receiver_bits));
+                if formats == [None; 3] {
+                    let built_in = dyne_split::builtin_run::run_builtin_single("heat", &pf.instance, &start, pf.steps).unwrap();
+                    assert_eq!(&one, built_in.last().unwrap(), "without fixed point it is the built-in step");
+                }
+                if formats.iter().all(Option::is_some) && boundary != "fixed" {
+                    // in units of the finest format, whole numbers
+                    let total = |x: &[f64]| x.iter().map(|&x| (x * (1u64 << 24) as f64) as i128).sum::<i128>();
+                    let first = total(&split.states[0]);
+                    assert!(first != 0 && split.states.iter().all(|s| total(s) == first), "{grid} {boundary} {formats:?}");
+                }
+            }
+        }
+    }
+}

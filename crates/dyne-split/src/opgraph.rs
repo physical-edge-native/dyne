@@ -1205,6 +1205,19 @@ impl Builder {
         self.push(name, dims, int, Kind::View(elements))
     }
 
+    /// `v` repeated to the shape `dims`, which it broadcasts to.
+    fn expanded(&mut self, v: ValueId, name: &str, dims: Vec<usize>) -> ValueId {
+        if self.dims(v).iter().product::<usize>() == dims.iter().product() {
+            return self.reshaped(name, v, dims);
+        }
+        if let Some((root, first, steps)) = self.even(v) {
+            let steps = broadcast_steps(self.dims(v), &dims, &steps);
+            return self.even_view(v, name, dims, first, &steps, root);
+        }
+        let index = broadcast_index(self.dims(v), &dims);
+        self.view(v, name, dims, index.into_iter().map(|e| (v, e as usize)).collect())
+    }
+
     /// Which elements `v` consists of.
     fn elements(&self, v: ValueId) -> Elements {
         match &self.g.values[v].kind {
@@ -1622,13 +1635,7 @@ impl Builder {
                 let v = self.arg(n, 0)?;
                 let shape = sizes(&at, "size", self.ints(self.arg(n, 1)?)?, 0)?;
                 let dims = broadcast(&at, self.dims(v), &shape)?;
-                if let Some((root, first, steps)) = self.even(v) {
-                    let steps = broadcast_steps(self.dims(v), &dims, &steps);
-                    self.even_view(v, &out_name, dims, first, &steps, root);
-                    return Ok(());
-                }
-                let index = broadcast_index(self.dims(v), &dims);
-                self.view(v, &out_name, dims, index.into_iter().map(|e| (v, e as usize)).collect());
+                self.expanded(v, &out_name, dims);
                 Ok(())
             }
             "Where" => {
@@ -1644,6 +1651,12 @@ impl Builder {
                 let (ic, ia, ib) = (broadcast_even(self.dims(c), &dims), broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
                 let out = match self.g.stored(c) {
                     // a stored condition only chooses elements: no node
+                    // the same everywhere (a test that every index of a list is in range): one of the two, repeated if
+                    // it is smaller, without a list
+                    Some(cond) if !cond.is_empty() && cond.iter().all(|&x| (x != 0.0) == (cond[0] != 0.0)) => {
+                        let one = if cond[0] != 0.0 { a } else { b };
+                        self.expanded(one, &out_name, dims)
+                    }
                     Some(cond) => {
                         let src = (0..ic.len()).map(|i| if cond[ic.at(i)] != 0.0 { (a, ia.at(i)) } else { (b, ib.at(i)) }).collect();
                         self.view(a, &out_name, dims, src)

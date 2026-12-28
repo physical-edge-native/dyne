@@ -306,3 +306,62 @@ fn a_transposed_or_reshaped_weight_is_the_whole_weight() {
         assert_eq!(g.whole_stored(of(other)), None, "{other}");
     }
 }
+
+/// Weights that do not fit on all devices together rule out every split; for a model whose units take minutes to make
+/// `dyne partition` looks at this first. Counted: the weights of products, also behind a Transpose, and a table looked up in
+/// the run, each once; not a weight of which only a part is read.
+#[test]
+fn weights_that_fit_on_no_devices_rule_out_every_split() {
+    use dyne_split::opgrain::{weights_every_split_holds, weights_fit};
+    let (tokens, width) = (64usize, 128usize);
+    let nodes = [
+        node("Gather", &["table", "ids"], "x", &[]),
+        node("MatMul", &["x", "w"], "h", &[]),
+        node("Transpose", &["w"], "turned", &[]),
+        node("MatMul", &["h", "turned"], "i", &[]),
+        node("Slice", &["v", "zero", "end", "zero"], "part", &[]),
+        node("MatMul", &["i", "part"], "y", &[]),
+    ];
+    let constants = [
+        tensor("table", &[300, width], &numbers(1, 300 * width), false),
+        tensor("w", &[width, width], &numbers(2, width * width), false),
+        tensor("v", &[2 * width, width], &numbers(3, 2 * width * width), false),
+        int_tensor("zero", &[1], &[0]),
+        int_tensor("end", &[1], &[width as i64]),
+    ];
+    let bytes = model_with(&nodes, &constants, &[Input { name: "ids", int: true, dims: &[Some(1), Some(tokens)] }], &["y"], false, 17);
+    let graph = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let need = 4 * (300 * width + width * width) as u64;
+    assert_eq!(weights_every_split_holds(&graph), need);
+    weights_fit(&graph, need, 2).unwrap();
+    let e = weights_fit(&graph, need - 1, 2).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasibleMemory);
+    assert!(e.message.starts_with(&format!("{need} bytes are needed by the model's weights alone and {} are available on the 2 devices", need - 1)), "{}", e.message);
+    assert!(e.to_json().contains("\"proved\":true"));
+}
+
+/// A `Where` whose stored condition is the same everywhere is one of its two sides, repeated if it is smaller, without
+/// a list of elements; any other stored condition still chooses element by element.
+#[test]
+fn a_condition_that_is_the_same_everywhere_takes_one_side() {
+    let run = |cond: [i64; 3]| {
+        let nodes = [
+            node("Gather", &["x", "rows"], "g", &[]),
+            node("Equal", &["c", "ones"], "is_one", &[]),
+            node("Where", &["is_one", "g", "small"], "h", &[]),
+            node("MatMul", &["h", "w"], "y", &[]),
+        ];
+        let constants = [int_tensor("rows", &[3], &[2, 0, 2]), int_tensor("c", &[3, 1], &cond), int_tensor("ones", &[1], &[1]), tensor("small", &[1, 4], &numbers(4, 4), true), tensor("w", &[4, 1], &[1.0, 10.0, 100.0, 1000.0], true)];
+        let g = OpGraph::from_onnx(&model(&nodes, &constants, &[3, 4], true), &[]).unwrap();
+        let x = input(&[3, 4], 6, true);
+        let (small, rows) = (numbers(4, 4), [2usize, 0, 2]);
+        let want: Vec<f64> = (0..3).map(|r| (0..4).fold(0.0, |sum, c| sum + if cond[r] == 1 { x.data[rows[r] * 4 + c] } else { small[c] } * [1.0, 10.0, 100.0, 1000.0][c])).collect();
+        assert_eq!(infer(&g, &[x]).unwrap()[0].data, want);
+        let h = g.values.iter().find(|v| v.name == "h").unwrap();
+        (matches!(h.kind, Kind::View(Elements::List(_))), h.dims.clone())
+    };
+    // (three rows of four are few: rows chosen from an input are a list here, a repeated constant is not)
+    assert_eq!(run([1, 1, 1]), (true, vec![3, 4]));
+    assert_eq!(run([0, 0, 0]), (false, vec![3, 4]));
+    assert_eq!(run([1, 0, 1]), (true, vec![3, 4]));
+}

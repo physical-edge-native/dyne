@@ -29,6 +29,7 @@
 use alloc::format;
 use alloc::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::error::SplitError;
 use crate::exec::VertexModel;
 use crate::problem_file::ProblemFile;
@@ -64,6 +65,8 @@ pub struct GridSolver {
     source_r: f64,
     source_every: u64,
     drive: f64,
+    /// The floating-point format of every unit.
+    arithmetic: Arithmetic,
 }
 
 fn unsupported(why: &str) -> SplitError {
@@ -113,6 +116,7 @@ impl GridSolver {
             source_r: 0.0,
             source_every: file.source_every.max(1) as u64,
             drive: 0.0,
+            arithmetic: Arithmetic::F64,
         };
         for a in 0..3 {
             s.dims[a] = inst.grid.get(a).copied().unwrap_or(1) as usize;
@@ -158,6 +162,18 @@ impl GridSolver {
         Ok(s)
     }
 
+    /// The same step in the format `arithmetic`: the initial values, the coefficients and every operation are
+    /// rounded to it.
+    pub fn in_arithmetic(mut self, arithmetic: Arithmetic) -> GridSolver {
+        let r = |x: f64| arithmetic.round(x);
+        self.initial = arithmetic.all(&self.initial);
+        self.k = self.k.map(r);
+        self.source_r = r(self.source_r);
+        self.drive = r(self.drive);
+        self.arithmetic = arithmetic;
+        self
+    }
+
     /// Grid points of one field.
     fn points(&self) -> usize {
         self.dims[0] * self.dims[1] * self.dims[2]
@@ -191,6 +207,7 @@ impl GridSolver {
 
     /// `sum over axes of r_a * ((lower - u) + (upper - u))`, leaving out the axes whose `r_a` is zero.
     fn diffuse(&self, r: [f64; 3], base: usize, c: [usize; 3], u: f64, input: &dyn Fn(usize) -> f64) -> f64 {
+        let f = self.arithmetic;
         let mut total = 0.0;
         for a in 0..self.ndim {
             if r[a] == 0.0 {
@@ -201,7 +218,7 @@ impl GridSolver {
             let lower = self.at(base, c, off, u, input);
             off[a] = 1;
             let upper = self.at(base, c, off, u, input);
-            total += r[a] * ((lower - u) + (upper - u));
+            total = f.add(total, f.mul(r[a], f.add(f.sub(lower, u), f.sub(upper, u))));
         }
         total
     }
@@ -220,13 +237,14 @@ impl VertexModel for GridSolver {
     }
 
     fn update(&self, v: usize, step: u64, own: &(f64, f64), input: &dyn Fn(usize) -> f64) -> (f64, f64) {
+        let f = self.arithmetic;
         let u = own.0;
         let n = self.points();
         let (field, p) = (v / n, v % n);
         let c = self.coords(p);
         let base = field * n;
         let new = match self.step {
-            Step::Diffusion => u + self.diffuse(self.k, base, c, u, input),
+            Step::Diffusion => f.add(u, self.diffuse(self.k, base, c, u, input)),
             Step::Leapfrog => {
                 if self.k[0] == 0.0 {
                     u
@@ -234,9 +252,9 @@ impl VertexModel for GridSolver {
                     // the same coefficient on every axis: one sum, then one product
                     let sum = self.diffuse([1.0; 3], base, c, u, input);
                     if step == 0 {
-                        u + (0.5 * self.k[0]) * sum
+                        f.add(u, f.mul(f.mul(0.5, self.k[0]), sum))
                     } else {
-                        2.0 * u - own.1 + self.k[0] * sum
+                        f.add(f.sub(f.mul(2.0, u), own.1), f.mul(self.k[0], sum))
                     }
                 }
             }
@@ -248,9 +266,9 @@ impl VertexModel for GridSolver {
                     }
                     let mut off = [0i32; 3];
                     off[a] = if self.flow_negative[a] { 1 } else { -1 };
-                    total += self.k[a] * (u - self.at(base, c, off, u, input));
+                    total = f.add(total, f.mul(self.k[a], f.sub(u, self.at(base, c, off, u, input))));
                 }
-                u - total
+                f.sub(u, total)
             }
             Step::FourthOrder => {
                 if self.k[0] == 0.0 {
@@ -266,7 +284,7 @@ impl VertexModel for GridSolver {
                             let mut off = [0i32; 3];
                             off[a] = sa;
                             off[b] = sb;
-                            diagonal += self.at(base, c, off, u, input) - u;
+                            diagonal = f.add(diagonal, f.sub(self.at(base, c, off, u, input), u));
                         }
                     }
                     let mut far = 0.0;
@@ -274,27 +292,28 @@ impl VertexModel for GridSolver {
                         for sign in [-2, 2] {
                             let mut off = [0i32; 3];
                             off[a] = sign;
-                            far += self.at(base, c, off, u, input) - u;
+                            far = f.add(far, f.sub(self.at(base, c, off, u, input), u));
                         }
                     }
-                    u - self.k[0] * (-4.0 * self.ndim as f64 * near + 2.0 * diagonal + far)
+                    let sum = f.add(f.add(f.mul(-4.0 * self.ndim as f64, near), f.mul(2.0, diagonal)), far);
+                    f.sub(u, f.mul(self.k[0], sum))
                 }
             }
             Step::Pair => {
                 if field == 0 {
                     // the last step of each period, as the executor's update intervals count them
                     if (step + 1) % self.source_every == 0 {
-                        u + self.diffuse([self.source_r; 3], base, c, u, input)
+                        f.add(u, self.diffuse([self.source_r; 3], base, c, u, input))
                     } else {
                         u
                     }
                 } else {
-                    let heat = u + self.diffuse(self.k, base, c, u, input);
+                    let heat = f.add(u, self.diffuse(self.k, base, c, u, input));
                     if self.drive == 0.0 {
                         heat
                     } else {
                         // the source's unit at the same grid point
-                        heat + self.drive * input(p)
+                        f.add(heat, f.mul(self.drive, input(p)))
                     }
                 }
             }

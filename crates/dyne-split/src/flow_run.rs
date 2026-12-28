@@ -32,6 +32,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
 use crate::rational::Rational;
@@ -122,13 +123,15 @@ struct Setup {
     start: Velocity,
     /// `dt / dx`, exact.
     dt_over_dx: Rational,
+    /// The floating-point format of the run.
+    arithmetic: Arithmetic,
 }
 
 fn unsupported(why: &str) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the advection run has no arithmetic for this problem ({why})"))
 }
 
-fn setup(instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], steps: u64) -> Result<Setup, SplitError> {
+fn setup(arithmetic: Arithmetic, instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], steps: u64) -> Result<Setup, SplitError> {
     if instance.solid.is_some() {
         return Err(unsupported("solid cells"));
     }
@@ -158,7 +161,7 @@ fn setup(instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], s
         }
     }
     let dt_over_dx = instance.dt.checked_div(instance.spacing).ok_or_else(|| SplitError::bad_input("spacing, dt", "dt / dx does not fit an exact 128-bit fraction"))?;
-    Ok(Setup { dims, ndim: instance.grid.len(), boundary: instance.boundary, start, dt_over_dx })
+    Ok(Setup { dims, ndim: instance.grid.len(), boundary: instance.boundary, start, dt_over_dx, arithmetic })
 }
 
 /// What is upstream of a unit along an axis.
@@ -175,7 +178,7 @@ impl Setup {
     fn courant(&self, v: &Velocity) -> Result<[f64; 3], SplitError> {
         let mut c = [0.0f64; 3];
         for (a, slot) in c.iter_mut().enumerate().take(self.ndim) {
-            *slot = v.speed[a].checked_mul(self.dt_over_dx).ok_or_else(|| SplitError::bad_input("flow", "a Courant number does not fit an exact 128-bit fraction"))?.to_f64();
+            *slot = self.arithmetic.round(v.speed[a].checked_mul(self.dt_over_dx).ok_or_else(|| SplitError::bad_input("flow", "a Courant number does not fit an exact 128-bit fraction"))?.to_f64());
         }
         Ok(c)
     }
@@ -206,6 +209,7 @@ impl Setup {
 
     /// One unit's step: `u - sum C_a * (u - upstream_a)`, axes in order, zero terms left out.
     fn step(&self, p: usize, u: f64, courant: &[f64; 3], v: &Velocity, read: &dyn Fn(usize) -> f64) -> f64 {
+        let f = self.arithmetic;
         let mut total = 0.0;
         for a in 0..self.ndim {
             if courant[a] == 0.0 {
@@ -216,17 +220,22 @@ impl Setup {
                 Up::Own => u,
                 Up::Zero => 0.0,
             };
-            total += courant[a] * (u - up);
+            total = f.add(total, f.mul(courant[a], f.sub(u, up)));
         }
-        u - total
+        f.sub(u, total)
     }
 }
 
 /// The advection of `instance` on one device, as a plain loop over the grid: the reference of [`run_advection`].
 /// Returns the value of every unit after every step.
 pub fn run_advection_single(instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], steps: u64) -> Result<Vec<Vec<f64>>, SplitError> {
-    let s = setup(instance, schedule, initial, steps)?;
-    let mut cur = initial.to_vec();
+    run_advection_single_in(Arithmetic::F64, instance, schedule, initial, steps)
+}
+
+/// [`run_advection_single`] in the given floating-point format.
+pub fn run_advection_single_in(arithmetic: Arithmetic, instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], steps: u64) -> Result<Vec<Vec<f64>>, SplitError> {
+    let s = setup(arithmetic, instance, schedule, initial, steps)?;
+    let mut cur = arithmetic.all(initial);
     let mut states = Vec::with_capacity(steps as usize);
     for step in 0..steps {
         let v = schedule.at(step, s.start);
@@ -263,7 +272,20 @@ pub fn run_advection_tables(
     reversed: Option<&ExchangeTable>,
     steps: u64,
 ) -> Result<FlowRun, SplitError> {
-    let s = setup(instance, schedule, initial, steps)?;
+    run_advection_tables_in(Arithmetic::F64, instance, schedule, initial, table, reversed, steps)
+}
+
+/// [`run_advection_tables`] in the given floating-point format; the reference is [`run_advection_single_in`]'s.
+pub fn run_advection_tables_in(
+    arithmetic: Arithmetic,
+    instance: &ProblemInstance,
+    schedule: &FlowSchedule,
+    initial: &[f64],
+    table: &ExchangeTable,
+    reversed: Option<&ExchangeTable>,
+    steps: u64,
+) -> Result<FlowRun, SplitError> {
+    let s = setup(arithmetic, instance, schedule, initial, steps)?;
     let n = initial.len();
     if table.part.len() != n || table.part.iter().any(|&p| p >= table.parts) {
         return Err(SplitError::plan_invalid("REQ-EXC-2", "parts", "the table does not give every unit a part"));
@@ -305,7 +327,7 @@ pub fn run_advection_tables(
     let mut both: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut switches = Vec::new();
     let mut measured: BTreeMap<(usize, usize), FlowMeasured> = BTreeMap::new();
-    let mut cur = initial.to_vec();
+    let mut cur = arithmetic.all(initial);
     let mut states = Vec::with_capacity(steps as usize);
     for step in 0..steps {
         let v = schedule.at(step, s.start);
