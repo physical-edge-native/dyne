@@ -588,18 +588,20 @@ fn the_coverage_list_has_one_line_form() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
     // per operator, sorted by name: name, count, the word, and the two tasks
-    assert_eq!(lines[0], "Frobnicate\t1\tunsupported\tinference:no\ttraining:no");
-    assert_eq!(lines[1], "Gemm\t2\tsupported\tinference:yes\ttraining:yes");
+    // an operator of ONNX's own domain that Dyne does not have is one another runtime could be handed
+    assert_eq!(lines[0], "Frobnicate\t1\tunsupported\tinference:no\ttraining:no\tfallback");
+    assert_eq!(lines[1], "Gemm\t2\tsupported\tinference:yes\ttraining:yes\town_training");
     let relu: Vec<&str> = lines[2].split('\t').collect();
     assert_eq!(relu[..4], ["Relu", "1", "supported", "inference:yes"]);
     assert!(relu[4] == "training:yes" || relu[4] == "training:no");
     for line in &lines[..3] {
         let cols: Vec<&str> = line.split('\t').collect();
-        assert_eq!(cols.len(), 5);
+        assert_eq!(cols.len(), 6);
+        assert!(["own_training", "own_inference", "decomposed", "fallback", "impossible"].contains(&cols[5]), "{line}");
         assert_eq!(cols[2] == "supported", cols[3] == "inference:yes");
     }
     // the shares: per task on a line of their own, and the last line as it has always been
-    let trained = lines[..3].iter().filter(|l| l.ends_with("training:yes")).count();
+    let trained = lines[..3].iter().filter(|l| l.contains("\ttraining:yes\t")).count();
     assert_eq!(lines[3], format!("supported for inference: 2 of 3 kinds; for training: {trained} of 3 kinds"));
     assert_eq!(lines[4], "supported kinds: 2/3");
     std::fs::remove_dir_all(&dir).unwrap();

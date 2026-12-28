@@ -34,10 +34,9 @@
 //!
 //! An `.onnx` model with an operator outside Dyne's table stops with `E_UNSUPPORTED_OP`, which lists them all; an
 //! input whose shape the model leaves open stops with `E_DYNAMIC_SHAPE` unless `--input-shape` fixes it
-//! (`--input-shape NAME=N,N,...` per input, or the bare `N,N,...` for the one open input). Weights the model keeps
-//! in separate files are read from the model's directory. The output directory holds `model.onnx` and
-//! `model.shapes` (the shapes that were fixed), not the separate weight files: keep those next to `model.onnx`
-//! before `dyne run`. `run` does one inference of inputs drawn from `--input-seed` on the plan's split
+//! (`--input-shape NAME=N,N,...` per input, or the bare `N,N,...` for the model's first input). Weights the model keeps
+//! in separate files are read from the model's directory. The output directory holds `model.onnx`, the separate
+//! weight files under their names, and `model.shapes` (the shapes that were fixed). `run` does one inference of inputs drawn from `--input-seed` on the plan's split
 //! ([`crate::oprun::infer_split`]) and, with `--verify-single`, compares every output with
 //! [`crate::oprun::infer`] bit for bit. With `--task train` the graph that is split counts a training step
 //! ([`crate::optrain::training_coupling`]); running training steps of such a model is not in the command yet.
@@ -125,8 +124,8 @@
 //! **A plan of the mode `realtime`** (heat, wave, vibration, lbm) runs with [`crate::realtime_run`]: every part
 //! goes on with the newest values that have arrived, a message arrives after the latency of its path in
 //! `resource.yaml`, and the output gives per interface and direction what was sent, late and lost, and the relative
-//! L2 difference of the final state from one device against the tolerance
-//! ([`crate::realtime_run::TOLERANCE`]); with `--verify-single` a run outside the tolerance fails.
+//! L2 difference of the final state from one device against the plan's tolerance
+//! (`guarantees.equivalence.tolerance`); with `--verify-single` a run outside the tolerance fails.
 //!
 //! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `dyne run` on a
 //! realtime plan of another input, `deadline_s` in the exact mode (it is the realtime mode's setting),
@@ -174,7 +173,14 @@ pub enum Input {
     Graph { graph: CouplingGraph },
     /// An ONNX model read as a graph of operators ([`crate::opgraph::OpGraph`]): the file's bytes, the shapes
     /// that fix its open input dimensions (by input name), and the graph.
-    Operators { bytes: Vec<u8>, shapes: Vec<(String, Vec<usize>)>, graph: std::boxed::Box<crate::opgraph::OpGraph> },
+    Operators {
+        bytes: Vec<u8>,
+        shapes: Vec<(String, Vec<usize>)>,
+        graph: std::boxed::Box<crate::opgraph::OpGraph>,
+        /// The files next to the model that hold weights (ONNX's external data): `(path below the model's
+        /// directory, content)`.
+        external: Vec<(String, Vec<u8>)>,
+    },
 }
 
 fn read_text(path: &Path) -> Result<String, SplitError> {
@@ -235,7 +241,7 @@ impl Input {
     }
 
     /// Reads an ONNX model as a graph of operators. `shapes` fixes open input dimensions: `(input name, shape)`;
-    /// an empty name stands for the one input whose shape is open (the bare form of `--input-shape`).
+    /// an empty name stands for the model's first input (the bare form of `--input-shape`).
     ///
     /// `E_UNSUPPORTED_OP` lists every operator outside Dyne's table, `E_DYNAMIC_SHAPE` names an input whose shape
     /// is still open; the other errors are [`crate::opgraph::OpGraph::from_onnx_file`]'s. Weights the model keeps
@@ -261,9 +267,19 @@ impl Input {
                 Err(e) => return Err(e),
             }
         };
+        // a shape given without a name was taken for the model's first input: record it under that input's name
+        let first = graph.inputs.first().map(|&v| graph.values[v].name.clone()).unwrap_or_default();
+        for shape in shapes.iter_mut().filter(|(n, _)| n.is_empty()) {
+            shape.0 = first.clone();
+        }
         shapes.retain(|(n, _)| !n.is_empty());
         let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
-        Ok(Input::Operators { bytes, shapes, graph: std::boxed::Box::new(graph) })
+        let mut external = Vec::new();
+        for name in crate::opgraph::OpGraph::external_files(&bytes)? {
+            let file = path.parent().unwrap_or(Path::new(".")).join(&name);
+            external.push((name, std::fs::read(&file).map_err(|e| SplitError::io(&file, &e))?));
+        }
+        Ok(Input::Operators { bytes, shapes, graph: std::boxed::Box::new(graph), external })
     }
 
     /// `dyne analyze`: the input's coupling graph.
@@ -334,8 +350,7 @@ pub struct PartitionSettings {
     /// another runtime. No such runtime is built in yet, so both stop with `E_UNSUPPORTED_OP` listing every
     /// unsupported operator.
     pub fallback: String,
-    /// The dimensions of an ONNX model's input (`--input-shape` in its bare form `N,N,...`): the shape of the one
-    /// input the model leaves open.
+    /// The dimensions of an ONNX model's first input (`--input-shape` in its bare form `N,N,...`).
     pub input_shape: Option<Vec<u64>>,
     /// The shapes of an ONNX model's inputs by name (`--input-shape NAME=N,N,...`, as often as needed).
     pub input_shapes: Vec<(String, Vec<u64>)>,
@@ -375,7 +390,18 @@ impl PartitionSettings {
         if let Some(d) = &self.input_shape {
             shapes.push((String::new(), usizes(d)));
         }
-        Input::read_onnx(path, &shapes)
+        let policy = crate::fallback::Policy::from_name(&self.fallback).ok_or_else(|| SplitError::bad_input("--fallback", format!("auto or forbid, not {:?}", self.fallback)))?;
+        match Input::read_onnx(path, &shapes) {
+            // An operator Dyne has no implementation of. With `forbid`, and for training, that is the answer: every
+            // such operator is listed. With `auto` the operators may be handed to another runtime as blocks
+            // (fallback::require says whether they can, and stops with its own reason if not); a model with such
+            // blocks cannot be placed by this reading yet, so the list of operators is still what is reported.
+            Err(e) if e.code == crate::error::ErrorCode::UnsupportedOp && self.fallback == "auto" && self.task != "train" => {
+                crate::fallback::require(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, policy, false)?;
+                Err(e)
+            }
+            other => other,
+        }
     }
 
     /// One setting by its name (the table in the module's description), as `--set KEY=VALUE` gives it.
@@ -571,8 +597,12 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
         Input::Network { bytes } => staged.write("model.dynm", bytes)?,
         Input::Body { xml } => staged.write("body.xml", xml.as_bytes())?,
         Input::Graph { .. } => {}
-        Input::Operators { bytes, shapes, .. } => {
+        Input::Operators { bytes, shapes, external, .. } => {
             staged.write("model.onnx", bytes)?;
+            // weights the model keeps in separate files go next to it, under the same relative names
+            for (name, content) in external {
+                staged.write(name, content)?;
+            }
             staged.write("model.shapes", shapes_text(shapes).as_bytes())?;
         }
     }
@@ -857,7 +887,8 @@ fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
 /// The run of a plan of the mode `realtime` (REQ-EX-2): every part advances by its own clock and uses the newest
 /// values that have arrived; a message sent for a step arrives after the latency of the path between the two
 /// devices, as `resource.yaml` gives it ([`crate::realtime_run::arrival_after`]). The final state is compared with
-/// the run on one device by its relative L2 difference against [`crate::realtime_run::TOLERANCE`].
+/// the run on one device by its relative L2 difference against the plan's tolerance
+/// (`guarantees.equivalence.tolerance`).
 fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let unsupported = |why: &str| SplitError::mode_unsupported("realtime", why.to_string());
     let Model::Problem(pf) = model else {
@@ -890,7 +921,9 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         delay.push(latency.checked_div(pf.instance.dt).ok_or_else(|| SplitError::bad_input("problem.dt", "latency / dt does not fit an exact 128-bit fraction"))?);
     }
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_after(delay[exchange], s));
-    let options = crate::realtime_run::RealtimeOptions { tolerance: crate::realtime_run::TOLERANCE, arrival: &arrival };
+    // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
+    let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
+    let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
     let run = crate::realtime_run::run_builtin_realtime(&pf.kind, &pf.instance, &initial, &table, steps, &options)?;
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
@@ -1170,8 +1203,12 @@ pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, veri
 /// `dyne onnx-coverage <model.onnx>`: one line per operator the model uses, sorted by name,
 ///
 /// ```text
-/// <operator>\t<count>\t<supported|unsupported>\tinference:<yes|no>\ttraining:<yes|no>
+/// <operator>\t<count>\t<supported|unsupported>\tinference:<yes|no>\ttraining:<yes|no>\t<status>
 /// ```
+///
+/// The sixth column is how the operator is carried out ([`crate::onnx_ops::Status`]): `own_training` (Dyne's
+/// own implementation, inference and training), `own_inference` (Dyne's own, inference only), `decomposed` (into
+/// operators Dyne has), `fallback` (handed to another runtime) or `impossible`.
 ///
 /// The third column says whether a split runs the operator's inference (the same as the fourth; it is the column
 /// the command has always had). The fifth says whether a split also runs its training (REQ-TASK-2). Then two
@@ -1185,7 +1222,22 @@ pub fn onnx_coverage(path: &Path) -> Result<String, SplitError> {
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     let mut text = String::new();
     for o in &coverage.ops {
-        text += &format!("{}\t{}\t{}\tinference:{}\ttraining:{}\n", o.op, o.count, if o.supported { "supported" } else { "unsupported" }, yes_no(o.supported), yes_no(o.training));
+        text += &format!(
+            "{}\t{}\t{}\tinference:{}\ttraining:{}\t{}\n",
+            o.op,
+            o.count,
+            if o.supported { "supported" } else { "unsupported" },
+            yes_no(o.supported),
+            yes_no(o.training),
+            // one word each, so that the columns stay separated by tabs alone
+            match o.status {
+                crate::onnx_ops::Status::OwnTraining => "own_training",
+                crate::onnx_ops::Status::OwnInference => "own_inference",
+                crate::onnx_ops::Status::Decomposed => "decomposed",
+                crate::onnx_ops::Status::Fallback => "fallback",
+                crate::onnx_ops::Status::Impossible => "impossible",
+            }
+        );
     }
     let kinds = coverage.ops.len();
     let supported = coverage.ops.iter().filter(|o| o.supported).count();

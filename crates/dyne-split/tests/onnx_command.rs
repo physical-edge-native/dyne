@@ -102,7 +102,7 @@ fn an_open_input_dimension_is_fixed_by_the_option() {
     let none = dir.join("none");
     assert!(fails(&["partition", s(&model), "--devices", "2", "-o", s(&none)], "E_DYNAMIC_SHAPE").contains("\"input\":\"x\""));
     assert!(!none.exists());
-    // the bare shape is for the input the model leaves open; naming the input is the same
+    // the bare shape is for the model's first input; naming the input is the same
     let (bare, named) = (dir.join("bare"), dir.join("named"));
     ok(&["partition", s(&model), "--devices", "2", "--input-shape", "2,3,6,6", "-o", s(&bare)]);
     ok(&["partition", s(&model), "--devices", "2", "--input-shape", "x=2,3,6,6", "-o", s(&named)]);
@@ -120,6 +120,17 @@ fn an_open_input_dimension_is_fixed_by_the_option() {
     let larger = dir.join("larger");
     ok(&["partition", s(&model), "--devices", "2", "--input-shape", "3,3,6,6", "-o", s(&larger)]);
     assert!(read(&larger.join("graph.dcg")).len() > read(&bare.join("graph.dcg")).len());
+    // weights kept in a file next to the model go into the output directory with it, and the run finds them
+    let weights = numbers(1, 108);
+    let mut data = vec![0u8; 8];
+    data.extend(weights.iter().flat_map(|v| (*v as f32).to_le_bytes()));
+    std::fs::write(dir.join("conv.bin"), &data).unwrap();
+    let apart = dir.join("apart.onnx");
+    std::fs::write(&apart, common::model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[4, 3, 3, 3], "conv.bin", 8, 108 * 4)], &[1, 3, 6, 6], false)).unwrap();
+    let out_apart = dir.join("out-apart");
+    ok(&["partition", s(&apart), "--devices", "2", "-o", s(&out_apart)]);
+    assert_eq!(std::fs::read(out_apart.join("conv.bin")).unwrap(), data);
+    assert!(ok(&["run", s(&out_apart), "--verify-single"]).trim_end().ends_with("bit for bit: yes"));
     // wrong shapes
     for shape in ["2,x,6,6", "2,0,6,6", "=2,3,6,6"] {
         fails(&["partition", s(&model), "--devices", "2", "--input-shape", shape, "-o", s(&none)], "E_BAD_INPUT");
@@ -137,10 +148,15 @@ fn unsupported_operators_and_the_training_task() {
     let odd = dir.join("odd.onnx");
     std::fs::write(&odd, model(&[node("Frobnicate", &["x"], "m", &[]), node("Relu", &["m"], "y", &[])], &[], &[1, 4], false)).unwrap();
     let none = dir.join("none");
-    for fallback in ["auto", "forbid"] {
-        let err = fails(&["partition", s(&odd), "--devices", "2", "--fallback", fallback, "-o", s(&none)], "E_UNSUPPORTED_OP");
-        assert!(err.contains("\"op\":\"Frobnicate\""), "{err}");
-    }
+    let err = fails(&["partition", s(&odd), "--devices", "2", "--fallback", "forbid", "-o", s(&none)], "E_UNSUPPORTED_OP");
+    assert!(err.contains("\"op\":\"Frobnicate\""), "{err}");
+    // by default such an operator may be handed to another runtime, which needs the shape of what it gives; this
+    // file does not declare it, and the error names the node
+    let err = fails(&["partition", s(&odd), "--devices", "2", "-o", s(&none)], "E_DYNAMIC_SHAPE");
+    assert!(err.contains("Frobnicate"), "{err}");
+    assert_eq!(dyne(&["partition", s(&odd), "--devices", "2", "--fallback", "auto", "-o", s(&none)]).2, err);
+    // for training nothing is handed over: the operator is listed
+    assert!(fails(&["partition", s(&odd), "--devices", "2", "--task", "train", "-o", s(&none)], "E_UNSUPPORTED_OP").contains("Frobnicate"));
     assert!(!none.exists());
     // the training task counts a training step: another graph and another plan than inference, recorded as such
     let model = dir.join("net.onnx");
