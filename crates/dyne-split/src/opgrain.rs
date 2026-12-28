@@ -119,6 +119,14 @@ pub fn grain_of(g: &OpGraph, setting: GrainSetting) -> SplitResult<Grain> {
 
 /// What the plan records about its units.
 pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
+    let mut text = units_note(g, grain, c);
+    if let Some(first) = g.other_format.first() {
+        text += &format!("; {} node(s) asking for the other floating-point format are computed in the model's ({} bytes a number), the first: {first}", g.other_format.len(), g.format.bytes());
+    }
+    text
+}
+
+fn units_note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
     match grain {
         Grain::Element if g.fallback.is_empty() => format!("ONNX model read as a graph of operators: one unit per point, {} points", g.points()),
         Grain::Element => format!(

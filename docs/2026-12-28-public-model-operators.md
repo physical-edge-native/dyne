@@ -178,6 +178,14 @@ and `Where` on whole numbers stored in the model; `Resize` with `mode = cubic`, 
 embedding, that is, to weights alone; and, for a training step, `Clip`. None of the exported models uses an
 `Einsum` with `...` or a `ConvTranspose` with `auto_pad`, and these stay refused.
 
+SmolVLA (393 million weights in the graph) is not run as a whole yet: reading it needs more than 14 GB, because every
+weight is held as a 64-bit number. A cut of it was run instead, which is NOT the published model: 2 of the 16
+layers and 1 camera of 128 x 128, with the published weights. Against PyTorch 2.12.1 its largest difference is 2.3e-6
+(792 computing nodes, 9.0 million points, 78 s). It needed whole numbers computed at run time (`Add`, `Sub`,
+`CumSum`, `ReduceSum`, `ReduceMin`: token positions counted from the mask). The model computes the embedding of its
+time step in 64 bits; Dyne computes a model in one format, that of its inputs and weights, so here in 32 bits,
+and names the nodes that ask for the other one.
+
 ## Reproducing
 
 ```
