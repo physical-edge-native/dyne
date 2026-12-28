@@ -237,25 +237,29 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     }
     let is_coarse = |i: usize| (coarse..coarse + settings.representatives).contains(&i);
 
-    // the partitioner's graph: one unit per vertex of a mesh, with the vertices that go with it and all edges in
+    // the partitioner's graph: one unit per place, with the edges into it; a vertex of another set is in one
+    // constraint group with the vertex of the mesh it goes with
     let (work, held) = (p.work_per_row(), p.held_per_row());
-    let space_of = |i: usize| *first.iter().rev().find(|(_, &f)| f <= i).expect("a place of a set").0;
-    let mut compute = vec![0u64; of_mesh.len()];
-    let mut memory = vec![0u64; of_mesh.len()];
-    for i in 0..n {
-        let s = space_of(i);
-        compute[with[i]] += work[s];
-        memory[with[i]] += 4 * held[s];
+    let mut unit_compute = vec![0u64; n];
+    let mut unit_memory = vec![0u64; n];
+    for (&s, &f) in &first {
+        for i in f..f + p.spaces[s].rows {
+            unit_compute[i] = work[s];
+            unit_memory[i] = 4 * held[s];
+        }
     }
+    let read_bytes: BTreeMap<usize, u64> = p.edge_spaces().into_iter().map(|e| (e, 4 * p.read_width(e))).collect();
+    let mut between: BTreeMap<(usize, usize), u64> = BTreeMap::new();
     let mut mesh_adj: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); of_mesh.len()];
     let mut place_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (s, _, to, from) in edges_of(p, &first) {
         if !from.is_empty() && is_coarse(to) && from.iter().all(|&f| is_coarse(f)) {
             continue;
         }
-        compute[with[to]] += work[s];
-        memory[with[to]] += 4 * held[s];
+        unit_compute[to] += work[s];
+        unit_memory[to] += 4 * held[s];
         for f in from {
+            *between.entry((f, to)).or_default() += read_bytes[&s];
             place_adj[to].push(f);
             place_adj[f].push(to);
             if with[f] != with[to] {
@@ -268,29 +272,39 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         l.sort_unstable();
         l.dedup();
     }
-    let resource = devices.resource()?;
-    let mut field = Field::new(0, Reach::Finite { hops: 1 });
-    field.label = "vertices".to_string();
-    let bytes = 4 * p.rounds() as u64 * meshes.iter().map(|&s| widest_gathered(p, s)).max().unwrap_or(1);
-    let mut units = Vec::with_capacity(of_mesh.len());
-    let mut couplings = Vec::new();
-    for (k, &i) in of_mesh.iter().enumerate() {
-        let mut u = Unit::new(k as u64, 0, compute[k], memory[k], settings.rate_hz);
-        if !positions.is_empty() {
-            u.pos = Some(position(i));
-        }
-        units.push(u);
-        couplings.extend(mesh_adj[k].keys().map(|&j| Coupling::new(j as u64, k as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)));
+    let mut compute = vec![0u64; of_mesh.len()];
+    let mut memory = vec![0u64; of_mesh.len()];
+    let mut members = vec![0usize; of_mesh.len()];
+    for i in 0..n {
+        compute[with[i]] += unit_compute[i];
+        memory[with[i]] += unit_memory[i];
+        members[with[i]] += 1;
     }
-    let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, of_mesh.len() as u64 - 1)] }])?;
+    let resource = devices.resource()?;
+    let units: Vec<Unit> = (0..n)
+        .map(|i| {
+            let mut u = Unit::new(i as u64, 0, unit_compute[i], unit_memory[i], settings.rate_hz);
+            u.pos = (!positions.is_empty()).then(|| position(i));
+            u.group = (members[with[i]] > 1).then_some(with[i] as u64);
+            u
+        })
+        .collect();
+    let graph_of = |between: &BTreeMap<(usize, usize), u64>| -> SplitResult<CouplingGraph> {
+        let mut field = Field::new(0, Reach::Finite { hops: 1 });
+        field.label = "vertices".to_string();
+        let couplings = between.iter().map(|(&(from, to), &bytes)| Coupling::new(from as u64, to as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)).collect();
+        Ok(CouplingGraph::new(vec![field], units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, n as u64 - 1)] }])?)
+    };
+    let mut coupling = graph_of(&between)?;
     let notes = vec![
-        "structure conversion that keeps the original's weights: one unit per vertex of the mesh with the vertices nearest to it and the edges into them".to_string(),
+        "structure conversion that keeps the original's weights: one unit per vertex with the edges into it; a vertex outside the mesh is grouped with the nearest vertex of the mesh".to_string(),
         "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
     let options = PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
     let mut part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
-    let mut part_of_unit = part.plan.part_of_units(of_mesh.len())?;
+    let of_place = part.plan.part_of_units(n)?;
+    let mut part_of_unit: Vec<usize> = of_mesh.iter().map(|&i| of_place[i]).collect();
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     settle(&mut part.plan, &mut part_of_unit, &part.supply, &resource, &mesh_adj, &compute, &memory, settings)?;
     let part_of_place: Vec<usize> = with.iter().map(|&k| part_of_unit[k]).collect();
@@ -299,6 +313,13 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
 
     // who computes which edge
     let apart: BTreeSet<(usize, usize)> = decided.dropped.iter().copied().collect();
+    if !apart.is_empty() {
+        // the graph of the plan holds what the small models compute: these edges are the global model's
+        between.retain(|&(f, t), _| !apart.contains(&(f.min(t), f.max(t))));
+        coupling = graph_of(&between)?;
+        part.plan.input.graph_sha256 = crate::dcg::sha256_hex(&coupling);
+        part.plan.analysis.notes.push(format!("{} pairs of vertices are joined by an edge and on devices that do not talk to each other directly: the global model computes these edges, and graph.dcg leaves them out", apart.len()));
+    }
     let empty = || Share { rows: vec![Vec::new(); p.spaces.len()] };
     let mut division = Division { parts: vec![empty(); parts], global: None };
     let mut global = empty();
@@ -435,11 +456,6 @@ fn same_list(p: &Program, e: usize, list: &std::sync::Arc<Vec<u32>>) -> bool {
     matches!(&p.spaces[e].kind, Rows::Edges { to, .. } if std::sync::Arc::ptr_eq(to, list))
 }
 
-/// The most numbers of one row of the vertex space `s` that an edge reads.
-fn widest_gathered(p: &Program, s: usize) -> u64 {
-    p.held_per_row()[s].min(p.gathered_width(s))
-}
-
 impl Inherited {
     fn fill_plan(&mut self, resource: &Resource, supply: &Supply, device_of_part: &[String], global_edges: u64, rate_hz: Rational) -> SplitResult<()> {
         let plan = &mut self.plan;
@@ -566,6 +582,7 @@ impl Inherited {
         plan.guarantees.equivalence_reference = None;
         plan.guarantees.equivalence_tolerance = Rational::parse("0.0001");
         plan.guarantees.conversion = Some("inherit".to_string());
+        plan.guarantees.sums = Some("f64".to_string());
         // the files
         let list = |r: &[u32]| ranges(&r.iter().map(|&e| e as usize).collect::<Vec<_>>());
         let edges = |share: &Share| J::Arr(self.program.edge_spaces().iter().map(|&s| list(&share.rows[s])).collect());

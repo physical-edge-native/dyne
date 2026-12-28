@@ -366,6 +366,8 @@ pub struct Guarantees {
     /// `inherit` for a model divided anew with its trained weights and formulas unchanged
     /// ([`crate::sn::inherit`]). `None` otherwise; written only when present.
     pub conversion: Option<String>,
+    /// The number format every sum is taken in (`f64`), rounded once to the format of the values. `None` when sums are in the format of the values; written only when present.
+    pub sums: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -956,6 +958,7 @@ pub fn build_plan_with_means(
         },
         task_metric: None,
         conversion: None,
+        sums: None,
         conservation,
         stability: options.stability.clone(),
         recovery: None,
@@ -1631,6 +1634,7 @@ impl PartitionPlan {
                     (None, Some(t)) => {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
+                        members.extend(self.guarantees.sums.as_ref().map(|f| ("sums", J::s(f.clone()))));
                         J::Obj(members)
                     }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
@@ -2766,6 +2770,10 @@ impl PartitionPlan {
             conversion: match eq.get("conversion") {
                 None => None,
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "conversion")?),
+            },
+            sums: match eq.get("sums") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "sums")?),
             },
             task_metric: match eq.get("metric") {
                 None => None,
