@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! dyne analyze <input> [--grain auto|element|axis:K] [--input-shape [NAME=]N,N,...]... -o graph.dcg
-//! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
+//! dyne partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
 //!                [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam]
 //!                [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]...
 //!                [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm]
@@ -199,7 +199,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -1005,7 +1005,7 @@ pub(crate) fn below(file: &str) -> Result<(), SplitError> {
 pub const ONNX_DIR: &str = "model";
 
 /// The one `.onnx` file of an output directory's [`ONNX_DIR`], if the directory holds one.
-fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
+pub(crate) fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
     let model_dir = dir.join(ONNX_DIR);
     let Ok(entries) = std::fs::read_dir(&model_dir) else {
         return Ok(None);
@@ -1639,17 +1639,6 @@ fn run_read(dir: &Path, out: &Output, settings: &RunSettings) -> Result<RunRepor
         if report.solve.is_some() {
             let one: Vec<_> = report.measured.iter().map(|&(i, from, to, bytes, n)| (i, from, to, bytes, n.min(1))).collect();
             crate::verify_rules::exchanged_as_planned(&out.plan, &one, &expected(1)?)?;
-        } else if out.plan.parts.iter().any(|p| p.target.1.starts_with('q')) {
-            // a run with parts in fixed point exchanges values both ways (`fixed_run`) where the plan counts one flux
-            // per face: an interface may carry less than the plan states, never more
-            let planned: Vec<_> = expected(report.steps)?;
-            let sum = |list: &[(usize, usize, usize, u64, u64)], i: usize, from: usize| list.iter().filter(|m| (m.0, m.1) == (i, from)).map(|m| m.3 as u128 * m.4 as u128).sum::<u128>();
-            for &(i, from, ..) in &report.measured {
-                let (sent, stated) = (sum(&report.measured, i, from), sum(&planned, i, from));
-                if sent > stated {
-                    return Err(SplitError::plan_invalid("REQ-EXC-2", format!("interfaces[{i}]"), format!("the run sent {sent} bytes from part {from}, more than the {stated} the plan's settings give")));
-                }
-            }
         } else {
             crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
         }
@@ -2092,9 +2081,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let Model::Problem(pf) = model else {
         return Err(unsupported("the realtime run is for the built-in heat, wave, vibration and lbm problems; this plan has no such problem"));
     };
-    if !matches!(pf.kind.as_str(), "heat" | "wave" | "vibration" | "lbm") {
-        return Err(unsupported(&format!("the realtime run is for the built-in heat, wave, vibration and lbm problems, not \"{}\"", pf.kind)));
-    }
+    crate::formats::problem_run(plan, &pf.kind)?;
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
     let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
     let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
@@ -2105,8 +2092,8 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
-    // (with a part in fixed point the run sends values, whatever the kind's own form)
-    if matches!(formats, crate::formats::Formats::Floats(_)) {
+    // (in fixed point the run sends values, whatever the form)
+    if formats != crate::formats::Formats::WithFixed {
         crate::builtin_run::check_form(&pf.kind, plan)?;
     }
     let table = plan.exchange_table(&out.demand)?;
@@ -2834,7 +2821,15 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
-        if with_value.contains(&a) {
+        if a == "--from-graph" && (command == "partition" || command == "analyze") {
+            // the input as an option: a coupling graph's file, and nothing else (REQ-IR-6)
+            let v = rest.get(i + 1).ok_or_else(|| SplitError::bad_input("command line", format!("{a} needs a value")))?;
+            if !v.ends_with(".dcg") {
+                return Err(SplitError::bad_input(a, format!("the file of a coupling graph (.dcg), not {v:?}")));
+            }
+            positional.push(v);
+            i += 2;
+        } else if with_value.contains(&a) {
             let v = rest.get(i + 1).ok_or_else(|| SplitError::bad_input("command line", format!("{a} needs a value")))?;
             options.push((if a == "--output" { "-o" } else { a }, v.as_str()));
             i += 2;
@@ -2939,6 +2934,14 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);
+            } else if !matches!(input, Input::Graph { .. }) {
+                if part.plan.mode == "realtime" {
+                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems and for coupling graphs\n";
+                }
+                let small: Vec<&str> = part.plan.parts.iter().filter(|p| p.target.0 == "mcu").map(|p| p.device.as_str()).collect();
+                if !small.is_empty() {
+                    text += &format!("note: the parts on microcontrollers ({}) are written as descriptions, not as WebAssembly modules: only built-in problems have modules\n", small.join(", "));
+                }
             }
             Ok(text + &crate::part_module::modules_text(&part))
         }

@@ -466,6 +466,16 @@ fn check_couplings(n: usize, couplings: &mut dyn Iterator<Item = Coupling>) -> R
     Ok(())
 }
 
+/// The numbers of a model that its units read, named by their content: two models of the same form with different
+/// weights have graphs of different hashes also where the couplings hold only the sum of the weights' magnitudes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredNumbers {
+    pub count: u64,
+    pub dtype: crate::num::Format,
+    /// The SHA-256 of the numbers in the model's order, each in `dtype`, little-endian, as 64 hexadecimal digits.
+    pub sha256: String,
+}
+
 /// Values of a unit that a run holds only for a time: from position `first` to position `last`, both included. A
 /// position is an operator's place in the order in which the run computes them; `first` is that of the operator that
 /// makes the values (0 for what is given to the model), `last` that of their last reader anywhere (the last
@@ -498,12 +508,15 @@ pub struct CouplingGraph {
     sends: Vec<Sends>,
     /// Values that are held only for a time, sorted. Empty unless set with [`CouplingGraph::with_held`].
     held: Vec<Held>,
+    /// The stored numbers the units read, in the order of the model. Empty unless set with
+    /// [`CouplingGraph::with_weights`].
+    weights: Vec<StoredNumbers>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends && self.held == o.held
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends && self.held == o.held && self.weights == o.weights
     }
 }
 
@@ -558,7 +571,7 @@ impl CouplingGraph {
             in_order[*at] = i as u32;
             *at += 1;
         }
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new(), held: Vec::new() })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new(), held: Vec::new(), weights: Vec::new() })
     }
 
     /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
@@ -692,6 +705,23 @@ impl CouplingGraph {
         }
         self.held = held;
         Ok(self)
+    }
+
+    /// The graph with the stored numbers its units read, in the order of the model ([`StoredNumbers`]). They are part
+    /// of the content hash and of nothing else. Checked: at least one number, and a hash of 64 hexadecimal digits.
+    pub fn with_weights(mut self, weights: Vec<StoredNumbers>) -> Result<CouplingGraph, GraphError> {
+        for (i, w) in weights.iter().enumerate() {
+            if w.count == 0 || w.sha256.len() != 64 || !w.sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                return Err(GraphError::new(format!("weights[{i}]"), "an entry needs at least one number and a SHA-256 of 64 hexadecimal digits in lower case"));
+            }
+        }
+        self.weights = weights;
+        Ok(self)
+    }
+
+    /// The stored numbers the units read.
+    pub fn weights(&self) -> &[StoredNumbers] {
+        &self.weights
     }
 
     /// The values that are held only for a time, by `(unit, first, last)`.
@@ -873,6 +903,7 @@ impl CouplingGraph {
         g.shared = self.shared.clone();
         g.sends = self.sends.clone();
         g.held = self.held.clone();
+        g.weights = self.weights.clone();
         g
     }
 
