@@ -1,6 +1,6 @@
 //! The conversion of a message-passing model that keeps its weights (`dyne_split::sn::inherit`, issue #561).
 //!
-//! The models here are generated: seeded weights on the vertices of an icosahedron refined twice, with the edges of
+//! The models here are generated: seeded weights on the vertices of an octahedron refined three times, with the edges of
 //! every level, alone or with a second set of points that only exchanges with the mesh. The reference is Dyne's
 //! run of the same ONNX file as a graph of operators, which shares no code with the run by rows.
 //!
@@ -20,35 +20,31 @@ use dyne_split::sn::inherit::{self, convert, worst_difference, Settings, TOLERAN
 use dyne_split::sn::rows::{self, Block, Division, Options, Program, Rows};
 use dyne_split::sn::{Conditions, PlanKind};
 
-const WIDTH: usize = 12;
+const WIDTH: usize = 10;
 
-/// The vertices of an icosahedron refined twice (coarse ones first) and the edges of all three levels, both ways.
+/// The vertices of an octahedron refined three times (coarse ones first) and the edges of all four levels, both ways.
 fn mesh() -> (Vec<[f64; 3]>, Vec<(i64, i64)>) {
     let unit = |p: [f64; 3]| {
         let r = p.iter().map(|c| c * c).sum::<f64>().sqrt();
         p.map(|c| c / r)
     };
-    let g = (1.0 + 5f64.sqrt()) / 2.0;
-    let mut v: Vec<[f64; 3]> = Vec::new();
-    for (a, b) in [(-1.0, -g), (-1.0, g), (1.0, -g), (1.0, g)] {
-        v.extend([unit([0.0, a, b]), unit([a, b, 0.0]), unit([b, 0.0, a])]);
-    }
+    let mut v: Vec<[f64; 3]> = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
     let d2 = |a: [f64; 3], b: [f64; 3]| (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f64>();
-    let near = |a: usize, b: usize| d2(v[a], v[b]) < 1.3;
+    let near = |a: usize, b: usize| d2(v[a], v[b]) < 3.0;
     let mut faces = Vec::new();
-    for a in 0..12 {
-        for b in a + 1..12 {
-            faces.extend((b + 1..12).filter(|&c| near(a, b) && near(b, c) && near(a, c)).map(|c| [a, b, c]));
+    for a in 0..6 {
+        for b in a + 1..6 {
+            faces.extend((b + 1..6).filter(|&c| near(a, b) && near(b, c) && near(a, c)).map(|c| [a, b, c]));
         }
     }
     let mut edges = std::collections::BTreeSet::new();
-    for level in 0..3 {
+    for level in 0..4 {
         for f in &faces {
             for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
                 edges.extend([(a as i64, b as i64), (b as i64, a as i64)]);
             }
         }
-        if level == 2 {
+        if level == 3 {
             break;
         }
         let mut middle: BTreeMap<(usize, usize), usize> = BTreeMap::new();
@@ -145,14 +141,14 @@ impl Graph {
     }
 }
 
-/// `rounds` rounds on the mesh alone: 5 values in and 2 out per vertex. With `keep_edges` the edges' values go on
+/// `rounds` rounds on the mesh alone: 4 values in and 3 out per vertex. With `keep_edges` the edges' values go on
 /// from round to round; without, every round starts from its own features of the edges.
 fn on_the_mesh(rounds: usize, keep_edges: bool) -> Vec<u8> {
     let (v, edges) = mesh();
     let mut g = Graph::default();
     g.lists("mesh", &edges);
     g.zeros(v.len());
-    let mut x = g.network("x", 5, WIDTH, true);
+    let mut x = g.network("x", 4, WIDTH, true);
     let features = g.weights(&[edges.len(), 4], 1.0);
     let mut e = g.network(&features, 4, WIDTH, true);
     for _ in 0..rounds {
@@ -165,13 +161,13 @@ fn on_the_mesh(rounds: usize, keep_edges: bool) -> Vec<u8> {
             e = g.op("Tanh", &[&features], &[]);
         }
     }
-    let y = g.network(&x, WIDTH, 2, false);
-    model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(v.len()), Some(5)] }], &[&y], false, 18)
+    let y = g.network(&x, WIDTH, 3, false);
+    model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(v.len()), Some(4)] }], &[&y], false, 18)
 }
 
-/// 300 points around the mesh, 5 values in and 2 out each: to the mesh, two rounds on it, and back.
+/// 410 points around the mesh, 4 values in and 3 out each: to the mesh, two rounds on it, and back.
 fn with_points() -> (Vec<u8>, Vec<[f64; 3]>) {
-    let ((v, edges), p) = (mesh(), points(300));
+    let ((v, edges), p) = (mesh(), points(410));
     let d2 = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f64>();
     let mut there = Vec::new();
     for (k, q) in p.iter().enumerate() {
@@ -186,7 +182,7 @@ fn with_points() -> (Vec<u8>, Vec<[f64; 3]>) {
     g.lists("back", &back);
     g.zeros(v.len());
     g.zeros(p.len());
-    let mut q = g.network("x", 5, WIDTH, true);
+    let mut q = g.network("x", 4, WIDTH, true);
     let own = g.weights(&[v.len(), 3], 1.0);
     let mut x = g.network(&own, 3, WIDTH, true);
     let f = g.weights(&[there.len(), 4], 1.0);
@@ -204,8 +200,8 @@ fn with_points() -> (Vec<u8>, Vec<[f64; 3]>) {
     let e = g.network(&f, 4, WIDTH, true);
     let (_, sum) = g.round(&e, &x, &q, "back", p.len());
     q = g.update(&q, &sum);
-    let y = g.network(&q, WIDTH, 2, false);
-    let bytes = model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(p.len()), Some(5)] }], &[&y], false, 18);
+    let y = g.network(&q, WIDTH, 3, false);
+    let bytes = model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(p.len()), Some(4)] }], &[&y], false, 18);
     (bytes, p.into_iter().chain(v).collect())
 }
 
@@ -234,26 +230,27 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     let program = Program::from_onnx(&path).unwrap();
     let (vertices, edges) = (program.vertex_spaces(), program.edge_spaces());
     assert_eq!((vertices.len(), edges.len(), program.rounds()), (1, 1, 3));
-    assert_eq!((program.spaces[vertices[0]].rows, program.spaces[edges[0]].rows), (162, 1260));
-    let x = input(&[162, 5], 7, false);
+    assert_eq!((program.spaces[vertices[0]].rows, program.spaces[edges[0]].rows), (258, 2040));
+    let x = input(&[258, 4], 21, false);
     let want = original(&path, &x);
     let single = rows::run(&program, &Division::single(&program), &[block(&x)], Options::default()).unwrap().0;
     assert!(worst_difference(&single, &want) < 1e-5, "{}", worst_difference(&single, &want));
 
-    let s = Settings { representatives: 12, ..Settings::default() };
+    let s = Settings { representatives: 18, ..Settings::default() };
     let c = convert(program.clone(), &[], &DeviceMapInput::from_nodes(4).unwrap(), &s).unwrap();
     assert_eq!((c.kind, c.conditions), (PlanKind::StructureNative, Conditions { device_mapping: true, matching: true, neighbor_only: true, global_model: true }));
     let global = c.plan.global.as_ref().unwrap();
-    assert_eq!(global.representative.map(|r| (r.vertices, r.edges)), Some((12, 60)));
+    assert_eq!(global.representative.map(|r| (r.vertices, r.edges)), Some((18, 120)));
     assert_eq!((c.plan.guarantees.equivalence.as_str(), c.plan.guarantees.conversion.as_deref()), ("tolerance", Some("inherit")));
+    assert_eq!(c.plan.guarantees.sums.as_deref(), Some("f64"));
     let (got, sent) = c.run(&[block(&x)], Options::default()).unwrap();
     assert!(worst_difference(&got, &want) <= TOLERANCE, "{}", worst_difference(&got, &want));
     // what was sent is what the plan says, and only between its interfaces
     assert_eq!(sent, c.planned);
     assert!(sent.between.keys().all(|&(a, b)| c.plan.interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b)))));
     let t = c.plan.traffic.per_inference.unwrap();
-    // the 12 vertices' values up and the 12 sums down, in each of the 3 rounds
-    assert_eq!((t.summary, t.correction), (3 * 12 * WIDTH as u64 * 4, 3 * 12 * WIDTH as u64 * 4));
+    // the 18 vertices' values up and the 18 sums down, in each of the 3 rounds
+    assert_eq!((t.summary, t.correction), (3 * 18 * WIDTH as u64 * 4, 3 * 18 * WIDTH as u64 * 4));
     assert_eq!(t.interface, 4 * sent.between.values().sum::<u64>());
     // the same division gives the same bits; without the corrections the output is another one
     assert_eq!(c.run(&[block(&x)], Options::default()).unwrap().0, got);
@@ -262,7 +259,7 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
 
     // too many representatives, and none at all: then nothing is global and the kind says so
-    let limit = Settings { representative_limit: Rational::new(1, 20).unwrap(), ..s.clone() };
+    let limit = Settings { representative_limit: Rational::new(1, 15).unwrap(), ..s.clone() };
     let e = convert(program.clone(), &[], &DeviceMapInput::from_nodes(4).unwrap(), &limit).unwrap_err();
     assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains("representative_limit"));
     let c = convert(program, &[], &DeviceMapInput::from_nodes(4).unwrap(), &Settings::default()).unwrap();
@@ -270,27 +267,32 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A device map of four devices in a row, each wired to the next.
+fn row() -> String {
+    let mut yaml = "version: 1\nnetworks:\n".to_string();
+    (0..3).for_each(|k| yaml += &format!("  - id: w{k}\n    kind: wired\n    devices: [d{k}, d{}]\n", k + 1));
+    yaml += "devices:\n";
+    (0..4).for_each(|k| yaml += &format!("  - id: d{k}\n    class: cpu\n"));
+    yaml
+}
+
 #[test]
 fn edges_between_devices_that_do_not_talk_go_to_the_global_model() {
     let dir = scratch("row");
     let path = dir.join("m.onnx");
     std::fs::write(&path, on_the_mesh(2, false)).unwrap();
-    // four devices in a row, each wired to the next
-    let mut yaml = "version: 1\nnetworks:\n".to_string();
-    (0..3).for_each(|k| yaml += &format!("  - id: w{k}\n    kind: wired\n    devices: [d{k}, d{}]\n", k + 1));
-    yaml += "devices:\n";
-    (0..4).for_each(|k| yaml += &format!("  - id: d{k}\n    class: cpu\n"));
-    // the limit is one on the declared vertices: 12 of 162, whatever the devices add
-    let s = Settings { representatives: 12, ..Settings::default() };
+    let yaml = row();
+    // the limit is one on the declared vertices: 18 of 258, whatever the devices add
+    let s = Settings { representatives: 18, ..Settings::default() };
     let c = convert(Program::from_onnx(&path).unwrap(), &[], &DeviceMapInput::from_yaml(&yaml).unwrap(), &s).unwrap();
-    let x = input(&[162, 5], 8, false);
+    let x = input(&[258, 4], 22, false);
     let (got, sent) = c.run(&[block(&x)], Options::default()).unwrap();
     assert!(worst_difference(&got, &original(&path, &x)) <= TOLERANCE);
     let beyond = c.plan.global.as_ref().unwrap().representative.unwrap();
     // each round has rows of its own for the edges, and an edge still counts once
     assert_eq!(c.program.edge_spaces().len(), 2);
     let apart: usize = c.decided.dropped.len();
-    assert!(beyond.edges <= 60 + 2 * apart as u64 && beyond.edges >= 60, "{} edges, {apart} pairs apart", beyond.edges);
+    assert!(beyond.edges <= 120 + 2 * apart as u64 && beyond.edges >= 120, "{} edges, {apart} pairs apart", beyond.edges);
     assert_eq!(c.kind, PlanKind::StructureNative);
     assert!(sent.between.keys().all(|&(a, b)| c.decided.are_neighbors(a, b)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -306,22 +308,33 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     std::fs::write(&places, text).unwrap();
     let s = |p: &Path| p.to_str().unwrap().to_string();
     let command = |more: &[&str]| {
-        let args = ["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--representatives", "12", "-o", &s(&out)].iter().chain(more).map(|a| a.to_string()).collect::<Vec<_>>();
+        let args = ["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--representatives", "18", "-o", &s(&out)].iter().chain(more).map(|a| a.to_string()).collect::<Vec<_>>();
         dyne_split::commands::main(&args)
     };
     // the positions say which vertex of the mesh a point is nearest to
     assert_eq!(command(&[]).unwrap_err().code.as_str(), "E_BAD_INPUT");
     let printed = command(&["--places-file", &s(&places)]).unwrap();
-    assert!(printed.contains("kind structure_native") && printed.contains("60 edges between 12 vertices"), "{printed}");
+    assert!(printed.contains("kind structure_native") && printed.contains("120 edges between 18 vertices"), "{printed}");
     let (plan, program, division) = inherit::read_dir(&out).unwrap();
-    assert_eq!(program.vertex_spaces().iter().map(|&s| program.spaces[s].rows).collect::<Vec<_>>(), [300, 162]);
+    assert_eq!(program.vertex_spaces().iter().map(|&s| program.spaces[s].rows).collect::<Vec<_>>(), [410, 258]);
     // every point is where its nearest vertex is
-    let part = plan.part_of_units(462).unwrap();
+    let part = plan.part_of_units(668).unwrap();
     let d2 = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f64>();
-    for k in 0..300 {
-        let near = (300..462).min_by(|&a, &b| d2(&positions[k], &positions[a]).total_cmp(&d2(&positions[k], &positions[b]))).unwrap();
+    for k in 0..410 {
+        let near = (410..668).min_by(|&a, &b| d2(&positions[k], &positions[a]).total_cmp(&d2(&positions[k], &positions[b]))).unwrap();
         assert_eq!(part[k], part[near], "point {k}");
     }
+    // the graph beside the plan holds every vertex of both sets, and the plan passes the check of its directory
+    let graph = dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap();
+    assert_eq!(graph.units().len(), 668);
+    let checked = dyne_split::commands::main(&["verify", &s(&out)].map(str::to_string)).unwrap();
+    assert!(checked.contains("4 parts"), "{checked}");
+    // so does one whose devices do not all talk to each other: the edges the global model takes are not in its graph
+    let (map, in_row) = (dir.join("row.yaml"), dir.join("in-row"));
+    std::fs::write(&map, row()).unwrap();
+    let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    main(&["partition", &s(&path), "--devices", &s(&map), "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "-o", &s(&in_row)]).unwrap();
+    main(&["verify", &s(&in_row)]).unwrap();
     // every edge is computed once
     for e in program.edge_spaces() {
         let mut all: Vec<u32> = division.parts.iter().chain(&division.global).flat_map(|w| w.rows[e].iter().copied()).collect();
@@ -329,7 +342,7 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         assert_eq!(all, (0..program.spaces[e].rows as u32).collect::<Vec<_>>());
         assert!(matches!(program.spaces[e].kind, Rows::Edges { .. }));
     }
-    let x = input(&[300, 5], 9, false);
+    let x = input(&[410, 4], 23, false);
     std::fs::write(dir.join("input_0.pb"), x.to_bytes()).unwrap();
     let printed = dyne_split::commands::main(&["run", &s(&out), "--inputs", &s(&dir), "--outputs", &s(&dir), "--verify-single"].map(str::to_string)).unwrap();
     assert!(printed.contains("weights inherited: 4 small models, 4 rounds") && printed.trim_end().ends_with("yes"), "{printed}");
@@ -344,7 +357,6 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     assert!(printed.contains("2 inferences"), "{printed}");
     assert_eq!(std::fs::read(dir.join("res/10/output_0.pb")).unwrap(), std::fs::read(dir.join("output_0.pb")).unwrap());
     // the parts compute with the model's own weights: there is nothing to put another solver for
-    let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
     for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {
         let e = main(&["replace", &s(&out), "--part", "0", option[0], option[1]]).unwrap_err();
         assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("inherit"), "{}", e.message);
