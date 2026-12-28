@@ -85,6 +85,7 @@ pub fn run_builtin_realtime_plan(
     tolerance: Option<f64>,
 ) -> Result<RealtimeRun, SplitError> {
     crate::builtin_run::check_form(kind, plan)?;
+    crate::formats::check_f64(plan, &format!("the realtime run of \"{kind}\""))?;
     let tolerance = match tolerance {
         Some(t) => t,
         None => plan_tolerance(plan)?,

@@ -1797,6 +1797,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
+    crate::formats::check_f64(plan, &format!("the realtime run of \"{}\"", pf.kind))?;
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
@@ -1851,6 +1852,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let mut fixed_check: Option<bool> = None;
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     if let Model::Problem(pf) = model {
+        // a problem has no data type of its own: every part computes in its device's format, or nothing runs
+        crate::formats::check(plan, &format!("the run of \"{}\"", pf.kind), "f64 or fixed point", &|n| matches!(n, crate::device_map::Numeric::F64 | crate::device_map::Numeric::Fixed { .. }))?;
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
