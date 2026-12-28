@@ -157,6 +157,8 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
     let bad = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let reduced = if sends.is_empty() { reduced } else { reduced.with_sends(sends).map_err(bad)? };
     let reduced = if shared.is_empty() { reduced } else { reduced.with_shared(shared).map_err(|e| SplitError::bad_input(e.place.clone(), e.reason.clone()))? };
+    let held: Vec<crate::coupling::Held> = graph.held().iter().filter_map(|h| Some(crate::coupling::Held { unit: *new.get(&h.unit)?, ..*h })).collect();
+    let reduced = if held.is_empty() { reduced } else { reduced.with_held(held).map_err(bad)? };
     Ok((reduced, old))
 }
 
@@ -222,6 +224,7 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
         // (memory and bytes only: which units are exchanged does not depend on them)
         shared: Vec::new(),
         sends: Vec::new(),
+        held: Vec::new(),
         received_in_units: false,
     };
     let mut reduced_plan = plan.clone();
