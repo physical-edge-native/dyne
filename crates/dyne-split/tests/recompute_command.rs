@@ -76,6 +76,10 @@ fn a_plan_with_values_computed_again_needs_less_memory_and_trains_with_the_same_
             .collect();
         assert!(parameters.iter().all(|p| *p == parameters[0]), "{parameters:?}");
     }
+    // there are no more segments than the operators give room for, and the plan says how many
+    let many = dir.join("many");
+    split(&many, &["--recompute", "100000"]).unwrap();
+    assert!(notes(&many).contains("segments (100000 were asked for"), "{}", notes(&many));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

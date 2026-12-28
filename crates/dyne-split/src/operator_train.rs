@@ -33,7 +33,7 @@ use crate::model_inputs::{drawn, drawn_inputs, float_of, given_batch};
 use crate::onnx_run::Tensor;
 use crate::opgraph::{Format, Kind, OpGraph, ValueId};
 use crate::numbers::Numbers;
-use crate::oprun::{advance, sgd_step, sgd_step_split, Advance, Kept, SplitStep, Step};
+use crate::oprun::{advance, sgd_step, sgd_step_split_in, Advance, Kept, SplitStep, Step};
 use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee};
 
 /// Tensors as the layers of a network, so that the optimizers are the ones of [`crate::train`], operation for
@@ -96,7 +96,9 @@ pub fn train_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64,
     Ok((step, next))
 }
 
-/// [`train_step`] with the points spread over devices (`device_of_point`): the same bits for every assignment.
+/// [`train_step`] with the points spread over devices (`device_of_point`) under `guarantee`: with
+/// [`TrainGuarantee::BitExact`] the same bits for every assignment.
+#[allow(clippy::too_many_arguments)]
 pub fn train_step_split<'a>(
     g: &OpGraph,
     device_of_point: impl Into<crate::oprun::Devices<'a>>,
@@ -105,8 +107,9 @@ pub fn train_step_split<'a>(
     rate: f64,
     hyper: &Hyper,
     state: &OptimizerState,
+    guarantee: TrainGuarantee,
 ) -> SplitResult<(SplitStep, OptimizerState)> {
-    let mut split = sgd_step_split(g, device_of_point, inputs, targets, rate)?;
+    let mut split = sgd_step_split_in(g, device_of_point, inputs, targets, rate, 0, guarantee)?;
     let next = with_optimizer(g, &mut split.step, rate, hyper, state)?;
     Ok((split, next))
 }

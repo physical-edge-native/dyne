@@ -58,7 +58,7 @@ fn both_guarantees(optimizer: &str) {
         assert!(guarantee == "deterministic" || three.difference == three.largest_difference);
         assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
         if guarantee == "deterministic" {
-            // sums of sums: near one device, and the report says how near
+            // sums of sums: near one device (measured: Adam's parameters 1.6e-8, all else 0), and the report says so
             let off = three.largest_difference.unwrap();
             assert!(off.loss_relative < 1e-5 && off.parameters_relative_l2 < 1e-5, "{}", three.text);
             assert!(three.text.contains("sends one sum") && three.text.contains("a second split run gave the same bits: yes"), "{}", three.text);

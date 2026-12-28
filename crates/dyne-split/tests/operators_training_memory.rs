@@ -11,8 +11,8 @@ use dyne_split::coupling::Rational;
 use dyne_split::matching::{Demand, PASSING_PIECE};
 use dyne_split::opcoupling::{coupling_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::{sgd_step, sgd_step_split, sgd_step_split_in};
-use dyne_split::optrain::{training_coupling, training_memory};
+use dyne_split::oprun::{cost, sgd_step, sgd_step_split, sgd_step_split_in};
+use dyne_split::optrain::{schedule, training_coupling, training_memory};
 use dyne_split::train::{Optimizer, TrainGuarantee};
 
 fn hz() -> Rational {
@@ -239,6 +239,41 @@ fn values_computed_again_give_the_same_step_in_less_memory() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The work of a training step is that of its operators, forward as often as they are computed, whichever way the graph is
+/// made: the units of a sum and of a scatter with addition are counted without walking their elements.
+#[test]
+fn the_work_of_operators_computed_twice_is_counted_twice() {
+    use dyne_split::opgraph::Op;
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
+    // twice over: a product, a scatter with addition and a sum
+    let mut nodes = Vec::new();
+    for (from, to, k) in [("x", "m", 0), ("m", "n", 1), ("n", "o", 2)] {
+        let (h, u, s) = (format!("h{k}"), format!("u{k}"), format!("s{k}"));
+        nodes.push(node("MatMul", &[from, "w"], &h, &[]));
+        nodes.push(node("ScatterND", &["zeros", "to", &h], &u, &[str_attr("reduction", "add")]));
+        nodes.push(node("ReduceSum", &[&u, "axis"], &s, &[int_attr("keepdims", 1)]));
+        nodes.push(node("Mul", &[&u, &s], to, &[]));
+    }
+    let constants = [w("w", &[3, 3], 1), tensor("zeros", &[4, 3], &[0.0; 12], false), int_tensor("to", &[4, 1], &[1, 0, 1, 3]), int_tensor("axis", &[1], &[1])];
+    let g = OpGraph::from_onnx(&model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[Some(4), Some(3)] }], &["o"], false, 17), &[]).unwrap();
+    assert!(g.nodes.iter().any(|n| matches!(n.op, Op::Reduce { .. })) && g.nodes.iter().any(|n| matches!(n.op, Op::ScatterAdd { .. })));
+    for recompute in [0, 3] {
+        let again = schedule(&g, recompute).again;
+        let work: u64 = (0..g.nodes.len()).flat_map(|k| (0..g.values[g.nodes[k].out].len()).map(move |i| (k, i))).map(|(k, i)| {
+            let (forward, backward) = cost(&g, k, i);
+            forward * if again[k] { 2 } else { 1 } + backward
+        }).sum();
+        if recompute > 0 {
+            let twice = |of: fn(&Op) -> bool| g.nodes.iter().zip(&again).any(|(n, &a)| a && of(&n.op));
+            assert!(twice(|op| matches!(op, Op::Reduce { .. })) && twice(|op| matches!(op, Op::ScatterAdd { .. })), "{again:?}");
+        }
+        for grain in [Grain::Element, Grain::Along { axis: 0 }, Grain::Along { axis: 1 }] {
+            let t = training_coupling(&g, &Options { grain, recompute, ..Options::new(hz()) }, Optimizer::Sgd).unwrap();
+            assert_eq!(t.graph.units().iter().map(|u| u.compute).sum::<u64>(), work, "{grain:?}, {recompute} segments");
         }
     }
 }

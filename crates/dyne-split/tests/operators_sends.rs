@@ -207,7 +207,21 @@ fn a_training_graph_states_the_bytes_of_the_step() {
         &[w("p", &[4, 3], 1), w("s", &[1], 2), w("w", &[3, 3], 3)],
         &[2, 4, 3],
     );
-    let models = [("convolutions", convolutions), ("tied weights", tied), ("encoder", encoder(4, false, true)), ("encoder, 64-bit", encoder(3, true, false)), ("graph network", graph_network(false))];
+    // a value that a comparison reads too, which gives it no terms
+    let compared = of(
+        &[
+            node("MatMul", &["x", "w"], "h", &[]),
+            node("MatMul", &["x", "v"], "k", &[]),
+            node("Greater", &["h", "k"], "c", &[]),
+            node("Cast", &["c"], "f", &[int_attr("to", 1)]),
+            node("Mul", &["f", "h"], "m", &[]),
+            node("MatMul", &["k", "w"], "n", &[]),
+            node("Add", &["m", "n"], "y", &[]),
+        ],
+        &[w("w", &[3, 3], 1), w("v", &[3, 3], 2)],
+        &[2, 4, 3],
+    );
+    let models = [("comparison", compared), ("convolutions", convolutions), ("tied weights", tied), ("encoder", encoder(4, false, true)), ("encoder, 64-bit", encoder(3, true, false)), ("graph network", graph_network(false))];
     for (name, bytes) in &models {
         let g = OpGraph::from_onnx(bytes, &[]).unwrap();
         let wide = g.format.bytes() == 8;
