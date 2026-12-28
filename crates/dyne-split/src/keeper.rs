@@ -310,12 +310,15 @@ impl<C: Clock> ResourceKeeper<C> {
             self.last_bad = None;
             return Ok(None);
         }
+        // the declared part is replaced and what was observed is carried over, with a continued revision
+        // (Resource::refresh); a file whose text changed but declares the same changes nothing
         let read = text.and_then(|t| {
             let input = DeviceMapInput::from_yaml(&t)?;
-            let resource = input.resource()?;
-            Ok((input, resource))
+            let mut resource = self.resource.clone();
+            let changed = resource.refresh(&input.map)?;
+            Ok((input, resource, changed))
         });
-        let (input, mut resource) = match read {
+        let (input, resource, changed) = match read {
             Ok(x) => x,
             Err(e) => {
                 // the run goes on with the last valid content; the same bad content is reported once
@@ -328,24 +331,15 @@ impl<C: Clock> ResourceKeeper<C> {
             }
         };
         self.last_bad = None;
-        // the observed state of what is still listed is carried over; the revision continues
-        for d in resource.devices.iter_mut() {
-            match self.resource.devices.iter().find(|o| o.id == d.id) {
-                Some(old) => d.observed = old.observed.clone(),
-                None => {
-                    self.heard_ns.insert(d.id.clone(), now);
-                }
-            }
+        for d in &resource.devices {
+            self.heard_ns.entry(d.id.clone()).or_insert(now);
         }
-        for n in resource.networks.iter_mut() {
-            if let Some(old) = self.resource.networks.iter().find(|o| o.id == n.id) {
-                n.observed_strength = old.observed_strength;
-            }
-        }
-        resource.revision = self.resource.revision + 1;
         self.heard_ns.retain(|id, _| resource.devices.iter().any(|d| &d.id == id));
         self.resource = resource;
         self.devices = input;
+        if !changed {
+            return Ok(None);
+        }
         Ok(Some(self.changed(cause)?))
     }
 }
