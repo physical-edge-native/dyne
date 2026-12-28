@@ -635,3 +635,92 @@ fn both_ways_to_ask_for_the_realtime_mode_prepare_the_same() {
     assert_eq!(by_set.partitioned.plan.to_json(), by_mode.partitioned.plan.to_json());
     assert_eq!(by_set.fallback_files(), by_mode.fallback_files());
 }
+
+/// Six devices on one cable and a chain of twelve units, in the realtime mode.
+fn six_on_a_cable() -> (CouplingGraph, DeviceMapInput, PartitionSettings) {
+    let rate = Rational::new(100, 1).unwrap();
+    let units = (0..12).map(|u| Unit::new(u, 0, 1_000, 64, rate)).collect();
+    let couplings = (0..11)
+        .flat_map(|u| [(u, u + 1), (u + 1, u)])
+        .map(|(a, b)| Coupling::new(a, b, Rational::new(1, 4).unwrap(), Timescale::Seconds(Rational::ONE), Kind::Info, 8))
+        .collect();
+    let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, couplings).unwrap();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let list: String = names.iter().map(|n| format!("  - {{id: {n}, class: cpu}}\n")).collect();
+    let devices = DeviceMapInput::from_yaml(&format!("networks:\n  - {{id: cable, kind: wired, devices: [{}]}}\ndevices:\n{list}", names.join(", "))).unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.set("mode", "realtime").unwrap();
+    (graph, devices, settings)
+}
+
+/// Several devices that go in one round, or one more before the switch for the first: one new plan for all of
+/// them, and every lost part is made up.
+#[test]
+fn several_losses_make_one_new_plan_and_every_lost_part_is_made_up() {
+    let (graph, devices, settings) = six_on_a_cable();
+    let input = Input::Graph { graph: graph.clone() };
+    for apart in [false, true] {
+        let heal = HealSettings::default();
+        let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+        assert_eq!(prepared.partitioned.plan.parts.len(), 6);
+        let clock = MockClock::new();
+        let splits = std::cell::Cell::new(0);
+        let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+        let split = |d: &DeviceMapInput| {
+            splits.set(splits.get() + 1);
+            partition(&input, d, &settings)
+        };
+        let mut run = HealRun::new(prepared, devices.clone(), heal, stepper, clock.clone(), Box::new(split)).unwrap();
+        let round = |run: &mut HealRun<MockClock, CountingStepper>| {
+            run.step().unwrap();
+            clock.advance_ms(10);
+        };
+        (0..10).for_each(|_| round(&mut run));
+        run.lose("b");
+        if apart {
+            // the second goes while the switch for the first is announced
+            while run.stats().rewrites.is_empty() {
+                round(&mut run);
+            }
+            run.lose("d");
+            run.keeper().tick().unwrap();
+        } else {
+            run.lose("d");
+            run.lose("e");
+        }
+        (0..80).for_each(|_| round(&mut run));
+        let left: Vec<&str> = run.plan().parts.iter().map(|p| p.device.as_str()).collect();
+        assert_eq!(left, if apart { vec!["a", "c", "e", "f"] } else { vec!["a", "c", "f"] });
+        let made_up = run.stats().reconstructed.len();
+        assert_eq!(made_up, if apart { 2 } else { 3 }, "{:?}", run.stats().reconstructed);
+        if !apart {
+            assert_eq!(run.stats().switches.iter().filter(|s| s.changed).count(), 1, "{:?}", run.stats().switches);
+            // the plan for three devices and one for the loss of each of them
+            assert_eq!(splits.get(), 4);
+        }
+    }
+}
+
+/// A device that takes no part in the plan: nothing moves when it is lost, and nothing is searched again.
+#[test]
+fn the_loss_of_an_unused_device_keeps_the_plan() {
+    let (graph, devices, mut settings) = six_on_a_cable();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    let input = Input::Graph { graph };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &HealSettings::default()).unwrap();
+    let plan = &prepared.partitioned.plan;
+    let used: Vec<&str> = plan.parts.iter().map(|p| p.device.as_str()).collect();
+    assert!(used.len() < 6, "{used:?}");
+    assert_eq!(prepared.fallbacks.len(), 6);
+    for f in &prepared.fallbacks {
+        let p = &f.partitioned.plan;
+        p.verify(&f.partitioned.demand).unwrap();
+        assert!(p.parts.iter().all(|x| x.device != f.failed_device));
+        assert_eq!(dyne_split::sha256::sha256_hex(f.partitioned.resource_yaml.as_bytes()), p.input.devices_sha256);
+        if !used.contains(&f.failed_device.as_str()) {
+            assert_eq!(p.parts.iter().map(|x| (&x.device, &x.units)).collect::<Vec<_>>(), plan.parts.iter().map(|x| (&x.device, &x.units)).collect::<Vec<_>>());
+            assert_eq!(p.interfaces, plan.interfaces);
+            assert!(p.decisions.iter().any(|d| d.evidence.contains(&("holds".to_string(), "nothing".to_string()))));
+        }
+    }
+}

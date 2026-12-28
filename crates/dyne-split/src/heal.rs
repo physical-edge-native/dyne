@@ -547,7 +547,7 @@ fn suspended_decision(left_out: &[Suspended]) -> Decision {
 ///
 /// If the alive devices fall into two or more groups that cannot reach each other, the plan is made for the group
 /// with the largest total speed (`flops`; for equal totals, the one with the device of the smallest id;
-/// [`running_group`]). A group of cloud devices only is never chosen over one with a device on site: the cloud
+/// `running_group`). A group of cloud devices only is never chosen over one with a device on site: the cloud
 /// helps, and what is on site goes on without it (REQ-MAP-10). The
 /// alive devices outside it are returned and recorded in the plan's `decisions`. The plan's `resource.yaml` is
 /// `resource` as it is: those devices stay alive in it.
@@ -667,6 +667,37 @@ fn degraded_without(main: &Partitioned, devices: &DeviceMapInput, without: &Reso
     split_without_global(devices, without, suspend?, Some(device), why)
 }
 
+/// The plan `main` itself, as the plan for the loss of a device that takes no part in it: a device that holds
+/// neither a part nor the global component, and that is on one network at most, so that no way leads over it.
+/// Nothing the plan uses is lost, so nothing moves and nothing is searched again. `None` for any other device.
+/// Devices on a network with a cloud device are not taken either: the way to the nearest device on site, which
+/// says what may be in the cloud, can change with them.
+fn same_without(main: &Partitioned, without: &Resource, lost: &str) -> Option<Partitioned> {
+    let plan = &main.plan;
+    if plan.parts.iter().any(|p| p.device == lost) || plan.global.as_ref().is_some_and(|g| g.device == lost) {
+        return None;
+    }
+    let cloud = |id: &String| without.devices.iter().any(|d| &d.id == id && d.location == crate::device_map::Location::Cloud);
+    let mut on = without.networks.iter().filter(|n| n.devices.iter().any(|d| d == lost));
+    if let Some(net) = on.next() {
+        if on.next().is_some() || net.devices.iter().any(cloud) {
+            return None;
+        }
+    }
+    let mut part = main.clone();
+    part.resource_yaml = without.to_yaml();
+    part.plan.input.devices_sha256 = without.sha256();
+    part.plan.decisions.push(Decision {
+        interface: None,
+        rule: "REQ-HEAL-1".to_string(),
+        source: alloc::vec!["device".to_string()],
+        evidence: alloc::vec![("failed_device".to_string(), lost.to_string()), ("holds".to_string(), "nothing".to_string())],
+        alternatives: Vec::new(),
+        text: alloc::format!("device {lost} holds no part and no way leads over it: the plan stays as it is"),
+    });
+    Some(part)
+}
+
 /// The split of the other units when nothing can hold the global component the graph names: its units are
 /// listed as suspended with the reason `global`, and the plan is that of a lost global component. `None` if the
 /// graph names none, or if the other units cannot be split either.
@@ -702,7 +733,7 @@ fn mark_global_lost(plan: &mut crate::plan::PartitionPlan, device: Option<&str>,
 /// [`crate::plan::partition_graph`] with the caller's arguments) and prepares for the loss of any one device.
 ///
 /// For every alive device, the split is made again for the same device map with that device observed as not
-/// alive ([`partition_observed`]). When that fails, when the recovery is `rollback` and no device of the fallback
+/// alive ([`partition_observed`]); a device that takes no part in the plan keeps the plan as it is. When that fails, when the recovery is `rollback` and no device of the fallback
 /// plan holds a save of the lost device's part, or when the saves do not fit in memory, the device is a single
 /// point of failure: `E_NO_FALLBACK`, or an entry of [`Prepared::single_points`] with
 /// [`HealSettings::allow_no_fallback`]. Losing the global component alone is not a failure: if no other device
@@ -766,7 +797,9 @@ pub fn prepare_with(
             }
             Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
         };
-        let made = if without.devices.iter().any(|d| d.observed.alive) {
+        let made = if let Some(part) = same_without(&partitioned, &without, &lost.id) {
+            as_fallback((part, Vec::new()))
+        } else if without.devices.iter().any(|d| d.observed.alive) {
             partition_observed(devices, &without, split, suspend).and_then(&as_fallback).or_else(|e| {
                 // the global component alone has nowhere to go: degraded operation, not a stop
                 match degraded_without(&partitioned, devices, &without, &lost.id, &e, any_suspend) {
