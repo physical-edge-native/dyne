@@ -177,8 +177,8 @@ class DyneFromPython(unittest.TestCase):
             (dict(mode="realtime", tolerance="1/2", settings={"latency_factor": 1}),
              ["--mode", "realtime", "--set", "latency_factor=1", "--set", "tolerance=1/2"]),
             (dict(recovery="rollback", checkpoint_interval=5), ["--recovery", "rollback", "--checkpoint-interval", "5"]),
-            (dict(ai_mode="structure-native", places="4x2", global_model="require", seed=3, share_weights=True, metric_threshold="none"),
-             ["--ai-mode", "structure-native", "--places", "4x2", "--global", "require", "--seed", "3", "--share-weights", "true",
+            (dict(ai_mode="structure-native", global_model="require", seed=3, share_weights=True, metric_threshold="none"),
+             ["--ai-mode", "structure-native", "--global", "require", "--seed", "3", "--share-weights", "true",
               "--metric-threshold", "none"]),
         ]
         for k, (named, words) in enumerate(cases):
