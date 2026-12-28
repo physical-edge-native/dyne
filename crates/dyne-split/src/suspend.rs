@@ -144,17 +144,17 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
         .filter(|w| !w.units.is_empty())
         .collect();
     // what the remaining units send to the remaining readers; values that no reader is left to tell apart are one
-    let mut sends: BTreeMap<(u64, Vec<u64>), (u64, u64)> = BTreeMap::new();
+    let mut sends: BTreeMap<(u64, Vec<u64>), (u64, u64, u64)> = BTreeMap::new();
     for x in graph.sends() {
         if let Some(&src) = new.get(&x.src) {
             let readers: Vec<u64> = x.readers.iter().flat_map(|&(a, b)| a..=b).filter_map(|u| new.get(&u).copied()).collect();
             if !readers.is_empty() {
-                let e = sends.entry((src, readers)).or_insert((0, 0));
-                *e = (e.0 + x.bytes, e.1 + x.passing);
+                let e = sends.entry((src, readers)).or_insert((0, 0, 0));
+                *e = (e.0 + x.bytes, e.1 + x.passing, e.2 + x.returned);
             }
         }
     }
-    let sends: Vec<crate::coupling::Sends> = sends.into_iter().map(|((src, readers), (bytes, passing))| crate::coupling::Sends::of_units(src, bytes, readers).with_passing(passing)).collect();
+    let sends: Vec<crate::coupling::Sends> = sends.into_iter().map(|((src, readers), (bytes, passing, returned))| crate::coupling::Sends::of_units(src, bytes, readers).with_passing(passing).with_returned(returned)).collect();
     let bad = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let reduced = if sends.is_empty() { reduced } else { reduced.with_sends(sends).map_err(bad)? };
     let reduced = if shared.is_empty() { reduced } else { reduced.with_shared(shared).map_err(|e| SplitError::bad_input(e.place.clone(), e.reason.clone()))? };

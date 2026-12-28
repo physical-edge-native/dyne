@@ -37,7 +37,8 @@
 //! it has one of the units; they are not in the units' `memory`. After it, also only when there are any, comes what
 //! the units that hold several values send ([`crate::coupling::Sends`]):
 //! `"sends":[{"src":U,"bytes":B,"readers":[[first,last],…]}]`, for such a unit one entry per set of values with the
-//! same readers, with `"passing":B` after the readers when B of its bytes only pass through the receiver.
+//! same readers, with `"passing":B` after the readers when B of its bytes only pass through the receiver,
+//! and then `"returned":B` when B of its bytes go from the readers' parts to the unit's.
 //! Last, only when there are any, the values that a run holds only for a time ([`crate::coupling::Held`]):
 //! `"held":[{"unit":U,"bytes":B,"first":P,"last":Q}]`, from position P to position Q of the run, both included. They
 //! are not in the units' `memory` either.
@@ -195,6 +196,9 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
             // only when there are any, as every later addition
             if e.passing > 0 {
                 let _ = write!(o, ",\"passing\":{}", e.passing);
+            }
+            if e.returned > 0 {
+                let _ = write!(o, ",\"returned\":{}", e.returned);
             }
             o.push('}');
             written(&mut o);
@@ -539,9 +543,10 @@ fn shared_of(v: &Value, i: usize) -> Result<crate::coupling::SharedWeights, Grap
 
 fn sends_of(v: &Value, i: usize) -> Result<crate::coupling::Sends, GraphError> {
     let place = format!("sends[{i}]");
-    members(v, &place, &["src", "bytes", "readers", "passing"])?;
+    members(v, &place, &["src", "bytes", "readers", "passing", "returned"])?;
     let passing = if v.get("passing").is_some() { int(v, &place, "passing")? } else { 0 };
-    Ok(crate::coupling::Sends { src: int(v, &place, "src")?, bytes: int(v, &place, "bytes")?, readers: ranges_in(v, &place, "readers")?, passing })
+    let returned = if v.get("returned").is_some() { int(v, &place, "returned")? } else { 0 };
+    Ok(crate::coupling::Sends { src: int(v, &place, "src")?, bytes: int(v, &place, "bytes")?, readers: ranges_in(v, &place, "readers")?, passing, returned })
 }
 
 fn held_of(v: &Value, i: usize) -> Result<crate::coupling::Held, GraphError> {
@@ -1009,8 +1014,12 @@ mod tests {
         assert!(refused(vec![first.clone().with_passing(5), second.clone()]).contains("pass through"));
         let part = plain.clone().with_sends(vec![first.clone().with_passing(3), second.clone()]).unwrap();
         assert!(to_text(&part).contains("\"readers\":[[1,2]],\"passing\":3}"), "{}", to_text(&part));
+        assert!(refused(vec![first.clone().with_returned(5), second.clone()]).contains("the other way"));
+        let back = plain.clone().with_sends(vec![first.clone().with_returned(3), second.clone()]).unwrap();
+        assert!(to_text(&back).contains("\"readers\":[[1,2]],\"returned\":3}"), "{}", to_text(&back));
+        assert_eq!(from_text(&to_text(&back)).unwrap(), back);
         assert_eq!(from_text(&to_text(&part)).unwrap(), part);
-        assert!(refused(vec![Sends { src: 0, bytes: 4, readers: vec![(1, 1), (2, 2)], passing: 0 }]).contains("not touching"));
+        assert!(refused(vec![Sends { src: 0, bytes: 4, readers: vec![(1, 1), (2, 2)], passing: 0, returned: 0 }]).contains("not touching"));
     }
 
     #[test]

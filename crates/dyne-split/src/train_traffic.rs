@@ -16,8 +16,8 @@
 //! that give the terms as readers: a coupling's bytes are then those of both directions, which is what a split is
 //! evaluated with (a link carries what its two devices exchange), and the room for the sums is counted where they are
 //! added up. The coupling back has no bytes of its own; it says that the two units wait for each other.
-//! In a plan the bytes from one part to the other (`bytes_a_to_b`, `bytes_b_to_a`) are listed the same way; their sum, and
-//! `training`, are what the step exchanges.
+//! The entry says how many of its bytes go back ([`crate::coupling::Sends::returned`]), so that a plan states what each part
+//! sends the other.
 //!
 //! Both are counted while the graph is built ([`crate::opcoupling`]), by whole rows where units hold rows, so that a model
 //! need not be walked product by product. [`with_training_traffic`] adds them to the graph: couplings from the reader back to the unit that computed the
@@ -81,13 +81,13 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     let before = c.graph.couplings();
     let mut couplings = crate::pair_list::Collector::after(crate::pair_list::PairList::default(), before.len());
     let mut sends: Vec<Sends> = Vec::new();
-    // what a unit sends besides, with whether it only passes through the receiver, by the sending unit. A gradient term is
+    // what a unit sends besides, with whether it only passes through the receiver and whether it is a sum, by the unit. A gradient term is
     // added to its sum on arrival, an updated number takes the place of the old one; the forward values are kept for the
     // backward pass. A sum is listed the other way round, at the unit it is for: what two parts exchange counts both ways
     // together. Room for it is needed where it is added up, with the reader, so there it does not only pass through
-    let mut more: Vec<(&UnitSends, bool)> = c.training.iter().map(|s| (s, true)).collect();
-    more.extend(c.sums.values.iter().map(|s| (s, false)));
-    more.extend(c.sums.parameters.iter().map(|s| (s, true)));
+    let mut more: Vec<(&UnitSends, bool, bool)> = c.training.iter().map(|s| (s, true, false)).collect();
+    more.extend(c.sums.values.iter().map(|s| (s, false, true)));
+    more.extend(c.sums.parameters.iter().map(|s| (s, true, true)));
     more.sort_by_key(|s| s.0.src);
     let mut more = more.into_iter().peekable();
     // the sums still go back: the two units wait for each other in a step
@@ -96,14 +96,14 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     back.dedup();
     let mut back = back.into_iter().peekable();
     for src in 0..c.graph.len() as UnitId {
-        // bytes, and how many of them only pass through the receiver
-        let mut sent: BTreeMap<Vec<UnitId>, (u64, u64)> = forward(&c.graph, src).into_iter().map(|(k, b)| (k, (b, 0))).collect();
-        while let Some((s, passes)) = more.next_if(|s| s.0.src == src) {
-            let e = sent.entry(s.readers.clone()).or_insert((0, 0));
-            *e = (e.0 + s.bytes, e.1 + if passes { s.bytes } else { 0 });
+        // bytes, and how many of them only pass through the receiver, and how many go the other way
+        let mut sent: BTreeMap<Vec<UnitId>, (u64, u64, u64)> = forward(&c.graph, src).into_iter().map(|(k, b)| (k, (b, 0, 0))).collect();
+        while let Some((s, passes, sum)) = more.next_if(|s| s.0.src == src) {
+            let e = sent.entry(s.readers.clone()).or_insert((0, 0, 0));
+            *e = (e.0 + s.bytes, e.1 + if passes { s.bytes } else { 0 }, e.2 + if sum { s.bytes } else { 0 });
         }
         let mut bytes: BTreeMap<UnitId, u64> = BTreeMap::new();
-        for (readers, (b, _)) in &sent {
+        for (readers, (b, _, _)) in &sent {
             for &r in readers {
                 *bytes.entry(r).or_insert(0) += b;
             }
@@ -121,9 +121,10 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
             x.bytes = b;
         }
         to.into_values().for_each(|x| couplings.push(x));
-        // a unit that sends one thing only needs no entry: its couplings say it all, unless some of it passes through
+        // a unit that sends one thing only needs no entry: its couplings say it all, unless some of it passes through or goes the
+        // other way
         let several = sent.len() > 1;
-        sends.extend(sent.into_iter().filter(|(_, (_, passing))| several || *passing > 0).map(|(readers, (b, passing))| Sends::of_units(src, b, readers).with_passing(passing)));
+        sends.extend(sent.into_iter().filter(|(_, (_, passing, returned))| several || *passing > 0 || *returned > 0).map(|(readers, (b, passing, returned))| Sends::of_units(src, b, readers).with_passing(passing).with_returned(returned)));
     }
     c.graph = c.graph.with_couplings(couplings.finish(), sends).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     Ok(c)
@@ -148,7 +149,10 @@ pub fn bytes_between(graph: &CouplingGraph, part_of_unit: &[usize], parts: usize
         for s in mine {
             let reached: BTreeSet<usize> = s.readers.iter().flat_map(|&(a, b)| a..=b).map(|r| part_of_unit[r as usize]).collect();
             for p in reached {
-                to[p] += s.bytes;
+                to[p] += s.bytes - s.returned;
+                if p != from {
+                    out[p * parts + from] += s.returned;
+                }
             }
         }
         for (p, b) in to.into_iter().enumerate().filter(|x| x.0 != from) {
