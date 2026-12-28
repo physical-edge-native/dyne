@@ -103,7 +103,7 @@ def analyze(input, output):
 
 
 def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
-              allow_unverified=False, allow_suspended=False, settings=None):
+              allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
     command refuses with E_NO_DEVICE_MAP. `settings` is a dict of the command's `--set KEY=VALUE` settings (for
@@ -122,6 +122,10 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
         args += ["--train-guarantee", train_guarantee]
     if input_shape is not None:
         args += ["--input-shape", ",".join(str(d) for d in input_shape)]
+    if grain is not None:
+        args += ["--grain", grain]
+    if recurrent:
+        args += ["--recurrent"]
     if allow_unverified:
         args += ["--allow-unverified"]
     if allow_suspended:
@@ -191,6 +195,6 @@ def onnx_coverage_by_task(model):
     rows = []
     for line in _call("onnx-coverage", model).splitlines():
         if "\t" in line:  # the last lines are the shares of supported kinds
-            op, count, state, _, training = line.split("\t")
+            op, count, state, _, training = line.split("\t")[:5]  # a sixth column says how it is carried out
             rows.append((op, int(count), state == "supported", training == "training:yes"))
     return rows
