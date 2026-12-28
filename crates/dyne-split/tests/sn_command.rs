@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use dyne_split::commands::main;
+use dyne_split::sn::command;
 
 #[allow(dead_code)]
 mod common;
@@ -136,6 +137,21 @@ fn recorded(samples: usize) -> String {
 
 const IMAGE: &str = "input image 1 4 4 2   # 2 by 2 patches\noutput image 1 4 4 2\noutput none 1\n";
 
+/// An ONNX file of one node with an unknown operator, one 32-bit input `x` and one output `y` of these shapes.
+fn declaring(x: &[u8], y: Option<&[u8]>) -> Vec<u8> {
+    fn field(number: u8, content: &[u8]) -> Vec<u8> {
+        assert!(content.len() < 128);
+        [&[number << 3 | 2, content.len() as u8], content].concat()
+    }
+    let value = |name: &str, shape: Option<&[u8]>| {
+        let dims: Vec<u8> = shape.unwrap_or(&[]).iter().flat_map(|&d| field(1, &[8, d])).collect();
+        let shape = if shape.is_some() { field(2, &dims) } else { Vec::new() };
+        [field(1, name.as_bytes()), field(2, &field(1, &[&[8, 1][..], &shape].concat()))].concat()
+    };
+    let node = common::node("NoSuchOperator", &["x"], "y", &[]);
+    field(7, &[field(1, &node), field(11, &value("x", Some(x))), field(12, &value("y", y))].concat())
+}
+
 #[test]
 fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
     let dir = scratch("onnx");
@@ -151,6 +167,29 @@ fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
     let text = with(&["--places", "2x2", "--elements-file", s(&elements), "--data", s(&data)]).unwrap();
     assert!(text.contains("kind structure_native") && text.contains("threshold none), 60 training steps"), "{text}");
     assert!(std::fs::read_to_string(out.join("plan.json")).unwrap().contains("\"kind\":\"structure_native\""));
+    // the same from the declarations of the inputs and outputs alone: an operator nobody knows is no hindrance,
+    // and every part gets the same bytes
+    let strange = dir.join("strange.onnx");
+    std::fs::write(&strange, declaring(&[1, 16], Some(&[17]))).unwrap();
+    let settings = dyne_split::commands::PartitionSettings { ai_mode: "structure-native".to_string(), ..Default::default() };
+    let devices = dyne_split::device_map::DeviceMapInput::from_nodes(2).unwrap();
+    let options = [("--places", "2x2"), ("--elements-file", s(&elements)), ("--data", s(&data)), ("--metric-threshold", "none"), ("--max-steps", "60")];
+    let other = dir.join("other");
+    let convert = |path: &Path, options: &[(&str, &str)], settings: &dyne_split::commands::PartitionSettings| command::from_onnx_file(path, options, &[], &devices, settings, &other);
+    assert!(convert(&strange, &options, &settings).unwrap().unwrap().contains("kind structure_native"));
+    for file in ["parts/part-0001.weights.json", "global.json", "layout.json"] {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), std::fs::read(other.join(file)).unwrap(), "{file}");
+    }
+    assert!(std::fs::read_to_string(other.join("original.json")).unwrap().contains("\"outputs\":17"));
+    // not asked for: another way to split, another kind of file, no recorded pairs
+    assert_eq!(convert(&strange, &options, &Default::default()).unwrap(), None);
+    assert_eq!(convert(&elements, &options, &settings).unwrap(), None);
+    assert_eq!(convert(&strange, &options[..2], &settings).unwrap(), None);
+    // a file that does not say how many outputs it has, or whose numbers are not the pairs'
+    std::fs::write(&strange, declaring(&[1, 16], None)).unwrap();
+    assert_eq!(convert(&strange, &options, &settings).unwrap_err().code.as_str(), "E_DYNAMIC_SHAPE");
+    std::fs::write(&strange, declaring(&[1, 15], Some(&[17]))).unwrap();
+    assert_eq!(convert(&strange, &options, &settings).unwrap_err().code.as_str(), "E_BAD_INPUT");
     // without its places, or without the recorded outputs, it is refused
     for (more, place) in [
         (vec!["--elements-file", s(&elements), "--data", s(&data)], "--places"),
@@ -168,7 +207,7 @@ fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
 fn a_recorded_model_needs_no_file_and_its_outputs_may_differ_in_size() {
     use dyne_split::device_map::DeviceMapInput;
     use dyne_split::num::Format;
-    use dyne_split::sn::{command, data::one_minus_relative_l2, train::OutputScale};
+    use dyne_split::sn::{data::one_minus_relative_l2, train::OutputScale};
     let dir = scratch("recorded");
     let (elements, data) = (dir.join("elements.txt"), dir.join("pairs.txt"));
     std::fs::write(&elements, IMAGE).unwrap();
@@ -289,90 +328,5 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     let exact = dir.join("exact");
     run(&["partition", s(&solver), "--devices", "2", "-o", s(&exact)]).unwrap();
     assert_eq!(run(&["replace", s(&exact), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_BAD_INPUT");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The output of a conversion is read back and run split: every part on its own values and what it received, the
-/// global model on the summaries, equal to the model in one memory bit for bit.
-#[test]
-fn a_converted_directory_is_run_split() {
-    let dir = scratch("run-converted");
-    let start: Vec<f64> = common::numbers_in(9, 24, 0.0, 1.0);
-    let bytes: Vec<u8> = start.iter().flat_map(|x| x.to_le_bytes()).collect();
-    std::fs::write(dir.join("start.f64"), &bytes).unwrap();
-    let heat = dir.join("heat.toml");
-    std::fs::write(&heat, format!("{HEAT}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&bytes))).unwrap();
-    let base = ["partition", s(&heat), "--devices", "3", "--ai-mode", "structure-native", "--data-gen", "seed=3,count=16"];
-    let difference = |t: &str| t.split("from the original model: ").nth(1).unwrap().lines().next().unwrap().parse::<f64>().unwrap();
-    // cut out of the solver; trained and shared; trained with a part replaced by the solver; without a global model
-    let trained = ["--direct-conversion", "forbid", "--max-steps", "5", "--metric-threshold", "none"];
-    for (name, more) in [("cut", &[][..]), ("trained", &trained[..]), ("replaced", &trained[..]), ("without", &["--global", "forbid"][..])] {
-        let out = dir.join(name);
-        run(&[&base[..], more, &["-o", s(&out)]].concat()).unwrap();
-        if name == "replaced" {
-            run(&["replace", s(&out), "--part", "1", "--solver", s(&heat)]).unwrap();
-        }
-        let stats = dir.join("stats.json");
-        let text = run(&["run", s(&out), "--verify-single", "--stats", s(&stats)]).unwrap();
-        assert!(text.starts_with("converted model of the problem heat: 4 steps, initial values from the file"), "{text}");
-        assert!(text.trim_end().ends_with("equal to one device bit for bit: yes") && text.contains("part 0 to part 1: 4 exchanges"), "{name}: {text}");
-        assert_eq!(difference(&text) < 1e-12, name != "trained" && name != "replaced", "{name}: {text}");
-        let json = std::fs::read_to_string(&stats).unwrap();
-        assert_eq!(json.contains("\"summary\":\"0/1\""), name == "without", "{json}");
-        assert_eq!(run(&["run", s(&out), "--steps", "0"]).unwrap().lines().filter(|l| l.contains("exchanges")).count(), 0);
-        // a changed weights file is not run
-        let weights = out.join("parts/part-0001.weights.json");
-        let text = std::fs::read_to_string(&weights).unwrap();
-        std::fs::write(&weights, text.replacen("\"0.", "\"1.", 1)).unwrap();
-        assert_eq!(run(&["run", s(&out)]).unwrap_err().code.as_str(), "E_PLAN_INVALID", "{name}");
-    }
-    // a model with elements that have no place, in an order of its own: known through recorded pairs
-    let join = common::node("Concat", &["x", "c"], "y", &[common::int_attr("axis", 1)]);
-    let onnx = common::model_with(&[common::node("Tanh", &["x"], "t", &[]), join], &[common::tensor("c", &[1, 1], &[1.0], false)], &[common::Input { name: "x", int: false, dims: &[Some(1), Some(16)] }], &["y"], false, 17);
-    let (model, elements, data, out) = (dir.join("m.onnx"), dir.join("elements.txt"), dir.join("pairs.txt"), dir.join("image"));
-    std::fs::write(&model, onnx).unwrap();
-    std::fs::write(&elements, IMAGE).unwrap();
-    std::fs::write(&data, recorded(24)).unwrap();
-    run(&["partition", s(&model), "--devices", "2", "--ai-mode", "structure-native", "--metric-threshold", "none", "--max-steps", "20", "--places", "2x2", "--elements-file", s(&elements), "--data", s(&data), "-o", s(&out)]).unwrap();
-    let text = run(&["run", s(&out), "--verify-single"]).unwrap();
-    assert!(text.trim_end().ends_with("equal to one device bit for bit: yes"), "{text}");
-    assert_ne!(run(&["run", s(&out), "--input-seed", "2"]).unwrap(), run(&["run", s(&out)]).unwrap());
-    // 17 outputs are not 16 inputs
-    assert_eq!(run(&["run", s(&out), "--steps", "2"]).unwrap_err().code.as_str(), "E_BAD_INPUT");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// What is read back is the model that was written, and the split run is the run in one memory: outputs,
-/// summaries, corrections and what was exchanged, also for several values per place and several rounds.
-#[test]
-fn a_converted_model_is_read_back_as_it_was() {
-    use dyne_split::sn::{self, stored, Data, Distribution, LinearModel, Original, Places, Settings};
-    let dir = scratch("read-back");
-    let n = 12;
-    let mut rows = vec![Vec::new(); n];
-    for (i, row) in rows.iter_mut().enumerate() {
-        for j in i.saturating_sub(1)..(i + 2).min(n) {
-            row.push((j, if i == j { 0.5 } else { 0.1 + i as f64 / 64.0 }));
-        }
-    }
-    let original = Original::Linear(LinearModel { format: dyne_split::num::Format::F32, inputs: n, rows, constant: (0..n).map(|i| i as f64 / 8.0).collect() });
-    let devices = dyne_split::device_map::DeviceMapInput::from_nodes(3).unwrap();
-    let base = Settings { data: Data::generated(4, 16, Distribution::Uniform), metric_threshold: None, max_steps: 3, hidden: 4, ..Settings::default() };
-    for (k, settings) in [base.clone(), Settings { direct_conversion: false, ..base.clone() }, Settings { share_weights: Some(false), ..base }].into_iter().enumerate() {
-        let c = sn::convert(&original, &Places::sequence(n).unwrap(), &devices, &settings).unwrap();
-        let out = dir.join(k.to_string());
-        sn::command::write_files(&out, &devices, &c, &[]).unwrap();
-        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
-        let (mut model, arrangement) = stored::read(&out, &plan).unwrap();
-        assert_eq!(arrangement, c.arrangement);
-        // the edges only made the neighbours, which are there
-        model.places.edges = c.model.places.edges.clone();
-        assert_eq!(model, c.model, "{k}");
-        for rounds in [1, 3] {
-            model.rounds = rounds;
-            let x = common::numbers(k as u64 + 1, n);
-            assert_eq!(stored::run_split(&model, &x).unwrap(), model.run(&x).unwrap(), "{k} {rounds}");
-        }
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }

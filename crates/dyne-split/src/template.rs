@@ -1264,24 +1264,17 @@ pub struct StabilityCheck {
     pub max_substeps: u32,
 }
 
-/// [`check_stability`] for a run that takes one step of `dt` everywhere: a problem that is stable only with small
-/// steps of its own at some places ([`substeps`]) is `E_MODE_UNSUPPORTED` here, because this run would compute it
-/// with the whole step and blow up. [`crate::multirate_run`] takes the small steps (heat).
-pub fn check_stability_of_whole_steps(template: &Template, instance: &ProblemInstance) -> Result<StabilityCheck, crate::error::SplitError> {
-    let check = check_stability(template, instance, false)?;
-    refuse_small_steps(&check)?;
-    Ok(check)
-}
-
-/// `E_MODE_UNSUPPORTED` when `check` holds only with small steps at some places.
-pub(crate) fn refuse_small_steps(check: &StabilityCheck) -> Result<(), crate::error::SplitError> {
-    if check.max_substeps > 1 {
-        return Err(crate::error::SplitError::mode_unsupported(
-            "exact",
-            format!("some places need {} small steps within one step (local_time_steps), and this run takes whole steps only", check.max_substeps),
-        ));
+/// For a run that takes whole steps everywhere: `E_MODE_UNSUPPORTED` when places of the instance need small steps
+/// of their own ([`substeps`]); with whole steps such a run would not be stable. Those problems run with
+/// [`crate::multirate_run`].
+pub fn whole_steps_only(template: &Template, instance: &ProblemInstance) -> Result<(), crate::error::SplitError> {
+    if !instance.local_time_steps {
+        return Ok(());
     }
-    Ok(())
+    match check_stability(template, instance, true)?.max_substeps {
+        1 => Ok(()),
+        m => Err(crate::error::SplitError::mode_unsupported("exact", format!("some places need {m} small steps within one step (local_time_steps), and this run takes whole steps only: multirate_run is for them"))),
+    }
 }
 
 /// How many small steps each grid point of each field takes within one step when the instance allows local time

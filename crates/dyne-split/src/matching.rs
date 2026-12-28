@@ -826,15 +826,19 @@ struct Ctx<'a> {
     block_dist: Option<Vec<u128>>,
     /// undirected neighbours between blocks
     block_nb: Vec<Vec<usize>>,
-    /// edge strengths as fixed point
-    edge_fixed: Vec<u128>,
     /// the block every edge's target is in: what the evaluation reads for every edge, kept apart from the edges
     /// themselves, which it reads only where an edge is cut
     edge_block: Vec<u32>,
     /// every block's neighbours by its outgoing edges, each once, with what cutting the edges to it costs the
     /// halving (bytes, or in realtime mode their weight in the error estimate): `near_start[b]..near_start[b + 1]`
     near_start: Vec<usize>,
-    near: Vec<(u32, u128)>,
+    near: Vec<u32>,
+    /// the cost of each of `near`; empty when all are the same, `near_same`
+    near_cost: Vec<u128>,
+    near_same: u128,
+    /// units whose edges all carry the same bytes, at the same period, between the same two fields, and none a
+    /// shared flux, outside realtime mode: the evaluation then reads no edge record but the first
+    alike: Vec<bool>,
     /// `edge_start[u]..edge_start[u + 1]`: the edges whose source is unit `u` (edges are sorted by src)
     edge_start: Vec<usize>,
     limit: u64,
@@ -946,6 +950,23 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Adds what unit `src` on device `ds` sends to the devices in `seen` (device, bytes, steps between
+    /// exchanges): to the bytes per pair of devices, to their rate, and to the receivers' memory.
+    #[allow(clippy::too_many_arguments)]
+    fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], pair: &mut [u64], rated: &mut [u128], mem: &mut [u64]) {
+        let nd = self.supply.devices.len();
+        for (dd, b, p) in seen.iter_mut() {
+            if !self.demand.sends.is_empty() {
+                if let Some(listed) = self.demand.listed_bytes(src, *dd, &|u| dev_of_block[self.block_of[u]]) {
+                    *b = listed;
+                }
+            }
+            pair[ds * nd + *dd] += *b;
+            rated[ds * nd + *dd] += *b as u128 * (self.interval_lcm / *p) as u128;
+            mem[*dd] = mem[*dd].saturating_add(*b);
+        }
+    }
+
     fn eval_why(&self, dev_of_block: &[usize]) -> Result<Eval, MatchError> {
         self.evals.set(self.evals.get() + 1);
         let nd = self.supply.devices.len();
@@ -994,7 +1015,28 @@ impl<'a> Ctx<'a> {
         for src in 0..self.block_of.len() {
             let ds = dev_of_block[self.block_of[src]];
             seen.clear();
-            for i in self.edge_start[src]..self.edge_start[src + 1] {
+            let own = self.edge_start[src]..self.edge_start[src + 1];
+            if self.alike[src] {
+                // all edges carry the same and differ in strength at most: the first one tells the rest
+                let first = own.start;
+                for i in own {
+                    let dd = dev_of_block[self.edge_block[i] as usize];
+                    if dd != ds {
+                        cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
+                        if !seen.iter().any(|x| x.0 == dd) {
+                            seen.push((dd, edges[first].bytes, self.interval[src].max(self.interval[edges[first].dst])));
+                        }
+                    }
+                }
+                if let (false, Some(&k)) = (seen.is_empty(), self.edge_link.get(first)) {
+                    if k != u32::MAX {
+                        link_cut[k as usize] = true;
+                    }
+                }
+                self.count_sent(src, ds, dev_of_block, &mut seen, &mut pair, &mut rated, &mut mem);
+                continue;
+            }
+            for i in own {
                 let dd = dev_of_block[self.edge_block[i] as usize];
                 if dd != ds {
                     let e = &edges[i];
@@ -1030,18 +1072,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
-            if !self.demand.sends.is_empty() {
-                for x in seen.iter_mut() {
-                    if let Some(b) = self.demand.listed_bytes(src, x.0, &|u| dev_of_block[self.block_of[u]]) {
-                        x.1 = b;
-                    }
-                }
-            }
-            for &(dd, b, p) in &seen {
-                pair[ds * nd + dd] += b;
-                rated[ds * nd + dd] += b as u128 * (self.interval_lcm / p) as u128;
-                mem[dd] = mem[dd].saturating_add(b);
-            }
+            self.count_sent(src, ds, dev_of_block, &mut seen, &mut pair, &mut rated, &mut mem);
         }
         for &d in &self.used {
             if mem[d] > self.mem_limit[d] {
@@ -1781,16 +1812,29 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
                 // (counted from both ends when the edges go both ways, which is the same for every choice)
                 for &b in &set {
                     let own = side[b];
-                    for &(ob, amount) in &ctx.near[ctx.near_start[b]..ctx.near_start[b + 1]] {
-                        let per_byte = match side[ob as usize] {
-                            0 => {
-                                let g = group_of[ob as usize];
-                                *to_group[g][own as usize - 1].get_or_insert_with(|| reach(if own == 1 { left } else { right }, &groups[g]))
+                    let range = ctx.near_start[b]..ctx.near_start[b + 1];
+                    let mut toward = |g: usize| *to_group[g][own as usize - 1].get_or_insert_with(|| reach(if own == 1 { left } else { right }, &groups[g]));
+                    if ctx.near_cost.is_empty() {
+                        // all alike: count the neighbours on the other side; those outside one by one
+                        let mut across = 0u128;
+                        for &ob in &ctx.near[range] {
+                            let x = side[ob as usize];
+                            if x == 0 {
+                                cost = cost.saturating_add(ctx.near_same.saturating_mul(toward(group_of[ob as usize])));
+                            } else {
+                                across += (x != own) as u128;
                             }
-                            x if x != own => between,
-                            _ => continue,
-                        };
-                        cost = cost.saturating_add(amount.saturating_mul(per_byte));
+                        }
+                        cost = cost.saturating_add((across * ctx.near_same).saturating_mul(between));
+                    } else {
+                        for (&ob, &amount) in ctx.near[range.clone()].iter().zip(&ctx.near_cost[range]) {
+                            let per_byte = match side[ob as usize] {
+                                0 => toward(group_of[ob as usize]),
+                                x if x != own => between,
+                                _ => continue,
+                            };
+                            cost = cost.saturating_add(amount.saturating_mul(per_byte));
+                        }
                     }
                     // no better than the best way so far: the rest cannot make it better
                     if best.as_ref().is_some_and(|(c, _, _)| cost >= *c) {
@@ -1989,7 +2033,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             })
             .unzip()
     } else {
-        (vec![0; demand.edges.len()], vec![u128::MAX; demand.edges.len()])
+        (Vec::new(), Vec::new())
     };
     for (i, e) in demand.edges.iter().enumerate() {
         // an edge that is too fast for the shortest latency between any two of the devices cannot be cut at all
@@ -2214,7 +2258,6 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         v.sort_unstable();
         v.dedup();
     }
-    let edge_fixed = demand.edges.iter().map(|e| fixed(e.strength)).collect();
     let step_rate = demand.units.iter().map(|u| u.rate_hz).fold(Ratio::ZERO, |m, r| if r > m { r } else { m });
     let mut interval = Vec::with_capacity(n);
     let mut interval_lcm: u64 = 1;
@@ -2317,6 +2360,18 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         }
         near_start.push(near.len());
     }
+    let alike: Vec<bool> = (0..n)
+        .map(|u| {
+            let own = edge_start[u]..edge_start[u + 1];
+            let first = own.start;
+            !realtime
+                && own.into_iter().all(|i| {
+                    let (e, f) = (&demand.edges[i], &demand.edges[first]);
+                    (edge_face[i] == 0 || !demand.fields[demand.units[u].field].flux_form) && e.bytes == f.bytes && interval[e.dst] == interval[f.dst] && edge_link.get(i) == edge_link.get(first)
+                })
+        })
+        .collect();
+    let near_same: Option<u128> = near.first().map(|x| x.1).filter(|c| near.iter().all(|x| x.1 == *c));
     let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for b in 0..nb {
         let fits = |d: usize| {
@@ -2364,10 +2419,12 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         edge_link,
         block_dist,
         block_nb,
-        edge_fixed,
         edge_block,
         near_start,
-        near,
+        near: near.iter().map(|&(o, _)| o).collect(),
+        near_cost: if near_same.is_some() { Vec::new() } else { near.iter().map(|&(_, c)| c).collect() },
+        near_same: near_same.unwrap_or(0),
+        alike,
         edge_start,
         limit: settings.exhaustive_limit,
         interval,
@@ -3000,11 +3057,19 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                 n0.map_or(100_000_000, |n| n.capacity_bps),
                 n0.map_or(1_000_000, |n| n.latency_ns),
             );
-            let mut d2 = demand.clone();
-            for u in d2.units.iter_mut() {
-                u.pin = None;
-                u.sensor = None;
-            }
+            // (the model without fixed units and sensors: a copy only when it has some)
+            let free;
+            let d2: &Demand = if demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some()) {
+                let mut copy = demand.clone();
+                for u in copy.units.iter_mut() {
+                    u.pin = None;
+                    u.sensor = None;
+                }
+                free = copy;
+                &free
+            } else {
+                demand
+            };
             let mut p2 = plain.clone();
             p2.parts = Parts::All;
             // When the device map already is that one (every device alive and used, all alike, one wired network
@@ -3023,7 +3088,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             m.device_dependent = Some(if same_map {
                 false
             } else {
-                match match_split(&d2, &flat, &p2) {
+                match match_split(d2, &flat, &p2) {
                     Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
                     Err(_) => true,
                 }
@@ -3241,7 +3306,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         a.fields.insert(demand.units[e.src].field);
         a.fields.insert(demand.units[e.dst].field);
         a.cut_edges += 1;
-        a.cut_sb = a.cut_sb.saturating_add(ctx.edge_fixed[i].saturating_mul(e.bytes as u128));
+        a.cut_sb = a.cut_sb.saturating_add(fixed(e.strength).saturating_mul(e.bytes as u128));
         widen(&mut a.strength, e.strength);
         if let Some(f) = e.factor {
             widen(&mut a.factor, f);

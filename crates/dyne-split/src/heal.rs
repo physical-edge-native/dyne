@@ -739,11 +739,21 @@ impl Prepared {
         out
     }
 
+    /// The modules of the fallback plans' parts on microcontrollers, beside those plans' descriptions.
+    pub fn fallback_modules(&self) -> Vec<(String, Vec<u8>)> {
+        let of = |f: &Fallback| {
+            let stem = f.path.strip_suffix(".json").unwrap_or(&f.path).to_string();
+            f.partitioned.modules.iter().map(move |(name, bytes)| (alloc::format!("{stem}/{name}"), bytes.clone())).collect::<Vec<_>>()
+        };
+        self.fallbacks.iter().flat_map(of).collect()
+    }
+
     /// Writes the output directory of `dyne partition` with the fallback plans in it, all of it or nothing.
     pub fn write(&self, dir: &std::path::Path, input: &crate::commands::Input, devices: &DeviceMapInput) -> Result<(), SplitError> {
         // a graph given directly has no descriptions of parts, in the plan or in its fallback plans
-        let more = self.fallback_files();
-        crate::commands::write_output_with(dir, input, devices, &self.partitioned, &more)
+        let mut more: Vec<(String, Vec<u8>)> = self.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
+        more.extend(self.fallback_modules());
+        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, &input.graph()?)
     }
 }
 

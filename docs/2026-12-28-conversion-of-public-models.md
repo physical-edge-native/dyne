@@ -1,6 +1,7 @@
 # Public models converted into small models that talk only to their neighbours
 
-Status: 2026-12-28. GraphCast's mesh processor and Depth Anything 3 small are converted; SmolVLA is not yet.
+Status: 2026-12-28. Depth Anything 3 small and the mesh processor of GraphCast (not the whole of GraphCast) are
+converted; SmolVLA is not yet.
 Written by an AI assistant (Claude Code) for issue #561.
 
 The conversion (`dyne_split::sn`) replaces a model by small models, one per device, that read the values of
@@ -50,6 +51,10 @@ Because it directly follows the training windows, the measure says little about 
 It took 8 minutes on one thread of a cloud machine; an earlier run with two pairs stayed under 1 GB of memory.
 Kind `structure_native`, all four conditions true. The converted model does no better than repeating the output
 of six hours before. One round of exchange reaches one edge, the original's 16 steps reach 16.
+
+**This is not a conversion of GraphCast as a whole.** Its encoder and decoder pass messages between 65,160 grid
+points and the mesh vertices. The conversion knows one kind of place, with the same numbers in and out at each; it
+has no form for a step from one set of places to another.
 
 The weights are published for non-commercial use: the pairs and the converted model are not passed on.
 
@@ -113,5 +118,10 @@ divide time, not the robot, and points 2 and 3 remain for the pictures.
 ## Limits
 
 - One round of exchange, weights shared by all places, a trained part of one hidden layer of 32: the defaults.
-- A converted directory of a trained model is run through the library (`sn::Converted::run`), not by `dyne run`.
+- `sn::run::run_dir` runs a converted directory split, one thread per small model with its own files. Both
+  models above, converted from their ONNX files (`sn::command::from_onnx_file`), ran so on one input of the real
+  model, with the bits of the same converted model on one device, and with the same kind and conditions as from the
+  pairs alone. `dyne run` does not call it yet.
+- Dyne does not read the exported GraphCast processor as a graph of operators (a `Mul` of stored values only); the
+  conversion does not need that.
 - Few, related samples in both cases. No statement about quality on other weather or other images follows.

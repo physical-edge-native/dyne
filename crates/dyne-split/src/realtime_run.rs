@@ -290,7 +290,7 @@ fn realtime_started(
     steps: u64,
     options: &RealtimeOptions<'_>,
 ) -> Result<(RealtimeRun, Vec<Channel>), SplitError> {
-    crate::template::check_stability_of_whole_steps(&crate::entries::builtin_template(kind).expect("checked by the reference run"), instance)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("checked by the reference run"), instance)?;
     let first = state.step;
     let initial: &[f64] = &state.values;
     let made = crate::entries::builtin(kind, instance)?;
@@ -676,4 +676,121 @@ pub fn run_builtin_resending(
         out.push(r);
     }
     Ok((run, out))
+}
+
+/// The realtime run of a plan whose graph was given directly, without the model it describes ([`run_graph_realtime`]).
+#[cfg(feature = "std")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphRun {
+    pub steps: u64,
+    /// Every unit's output after the last step: how many times it was updated.
+    pub values: Vec<f64>,
+    /// What was sent over every exchange of the plan's table, in its order. The bytes are those of the values in
+    /// each message as it was sent, not the plan's figures.
+    pub measured: Vec<crate::exec::Measured>,
+    /// What happened to the messages, in the same order.
+    pub deliveries: Vec<Delivery>,
+}
+
+/// The smallest number of steps after which every exchange of `table` has gone through whole periods. A run of a
+/// multiple of it measures the plan's traffic per second exactly; another length counts part of a period as a
+/// whole exchange. `None` when it does not fit 64 bits.
+#[cfg(feature = "std")]
+pub fn whole_period(table: &ExchangeTable) -> Option<u64> {
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    table.flows.iter().map(|f| f.period_steps.max(1)).try_fold(1u64, |l, p| (l / gcd(l, p)).checked_mul(p))
+}
+
+/// Runs a plan whose coupling graph was given directly for `steps` steps in the realtime mode. Such a graph has no
+/// update rule, so every unit takes the provisional one (24.3 item 16 of the instructions, and
+/// [`crate::heal_run::CountingStepper`]): at its own rate it puts out the number of its step. The messages are real:
+/// at every step an exchange is due, the sending part sends its units' newest outputs; `arrival` says when they
+/// arrive, as for [`run_builtin_realtime`]; each message's bytes and fate are counted. No unit's output depends on
+/// what it receives, so there is no error to measure: this run shows the split, the times and the traffic.
+///
+/// [`crate::traffic::measured_traffic_at`] turns `measured` into the plan's classes; over a multiple of
+/// [`whole_period`] steps the two agree when the plan counts its bytes right.
+///
+/// `E_MODE_UNSUPPORTED` for a plan with a global component (its summaries have no provisional form) or for an
+/// interface counted in flux form; `E_BAD_INPUT` for an arrival before the send step.
+#[cfg(feature = "std")]
+pub fn run_graph_realtime(plan: &crate::plan::PartitionPlan, demand: &crate::matching::Demand, steps: u64, arrival: &dyn Fn(usize, u64) -> Option<u64>) -> Result<GraphRun, SplitError> {
+    let no = |why: &str| SplitError::mode_unsupported("realtime", format!("a coupling graph given directly runs with a provisional update, which has no {why}"));
+    if plan.global.is_some() {
+        return Err(no("summaries for the plan's global component"));
+    }
+    if plan.interfaces.iter().any(|i| i.exchange.form == crate::plan::Form::Flux) {
+        return Err(no("fluxes, and the plan counts an interface in flux form"));
+    }
+    let table = plan.exchange_table(demand)?;
+    let interval = demand.intervals()?;
+    // the bytes of one value of unit `u` on its way to part `to`
+    let mut largest = vec![0u64; demand.units.len()];
+    for e in &demand.edges {
+        largest[e.src] = largest[e.src].max(e.bytes);
+    }
+    let value_bytes = |u: usize, to: usize| demand.listed_bytes(u, to, &|w| table.part[w]).unwrap_or(largest[u]);
+    let mut measured: Vec<crate::exec::Measured> = table
+        .flows
+        .iter()
+        .map(|f| crate::exec::Measured {
+            interface: f.interface,
+            from: f.from,
+            to: f.to,
+            bytes_per_exchange: f.units.iter().map(|&u| value_bytes(u, f.to)).sum(),
+            values_per_exchange: f.units.len() as u64,
+            exchanges: 0,
+            period_steps: f.period_steps,
+            bytes: 0,
+        })
+        .collect();
+    let mut deliveries: Vec<Delivery> = table
+        .flows
+        .iter()
+        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
+        .collect();
+    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+    let mut stale_run = vec![0u64; table.flows.len()];
+    let mut values = vec![0.0f64; demand.units.len()];
+    for step in 0..steps {
+        for (i, f) in table.flows.iter().enumerate() {
+            let period = f.period_steps.max(1);
+            if step % period == f.phase_steps {
+                deliveries[i].sent += 1;
+                measured[i].exchanges += 1;
+                measured[i].bytes += measured[i].bytes_per_exchange;
+                match arrival(i, step) {
+                    None => deliveries[i].lost += 1,
+                    Some(at) if at < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {at}"))),
+                    Some(at) => {
+                        deliveries[i].late += u64::from(at > step);
+                        channels[i].pending.push((at, step, f.units.iter().map(|&u| values[u]).collect()));
+                    }
+                }
+            }
+            channels[i].deliver(step);
+            // the newest message that was due by now, against the newest that is there
+            if step >= f.phase_steps {
+                let due = step - (step - f.phase_steps) % period;
+                if channels[i].latest.as_ref().is_some_and(|(sent, _)| *sent == due) {
+                    stale_run[i] = 0;
+                } else {
+                    deliveries[i].stale_steps += 1;
+                    stale_run[i] += 1;
+                    deliveries[i].longest_stale_run = deliveries[i].longest_stale_run.max(stale_run[i]);
+                }
+            }
+        }
+        for (x, &i) in values.iter_mut().zip(&interval) {
+            if (step + 1) % i.max(1) == 0 {
+                *x += 1.0;
+            }
+        }
+    }
+    Ok(GraphRun { steps, values, measured, deliveries })
 }
