@@ -152,29 +152,40 @@ Sorted by the number of models that use the operator, then by occurrences.
   1.8e-4, within the rule): 4865 nodes and the same operator kinds as the small model, with more occurrences.
   It is not a column of the table. Its licence is stated differently in two official places (the model card
   and the code's README); it was treated as non-commercial and deleted after counting.
-- **SmolVLA and pi0 through Dyne.** Run by Dyne's own operators on one device (`dyne-onnx-run --graph`, release build,
-  one thread, 4-core x86-64 with 15 GiB), on the export's input, compared with PyTorch by the rule above:
+- **SmolVLA, pi0 and GraphCast through Dyne.** Each whole model was run by Dyne's own operators on one device
+  (`dyne-onnx-run --graph`), split with `dyne partition --fallback forbid` over CPUs of 16 GB, and the split was run with
+  `dyne run --verify-single`, which also computes the model on one device and compares the bits. Release build, one
+  thread, in a container with 4 cores (x86-64) and 15 GiB. Other work ran on the machine at the same time, so the times
+  are upper values, not a measurement of speed. The input is that of the export; the difference is the largest
+  `|got - expected| / (1 + |expected|)` against the framework the model comes from (PyTorch, JAX).
 
-  | model | points | time | peak memory | largest difference |
-  |---|---:|---:|---:|---:|
-  | SmolVLA | 1,269,096,759 | 237 s | 1.7 GiB | 3.4e-6 |
-  | pi0 | 1,188,931,906 | 482 s | 3.3 GiB | 3.2e-6 |
+  | model | points | one device: time, peak memory | largest difference |
+  |---|---:|---:|---:|
+  | SmolVLA | 1,269,096,759 | 237 s, 1.7 GiB | 3.4e-6 |
+  | pi0 | 1,188,931,906 | 482 s, 3.3 GiB | 3.2e-6 |
+  | GraphCast, 1 degree | 2,605,731,864 | 1,006 s, 1.7 GiB | 4.3e-5 |
 
-  **`dyne partition` does not fit pi0 into 15 GiB.** It stops in the building of the coupling graph. On three cuts of
-  pi0 that step took about 102 bytes per point and 4 bytes per weight, which gives roughly 130 GB for the whole model (an
-  extrapolation, not a measurement). The cuts (`--layers`, `--vision-layers`, `--cameras`) have published weights and
-  fewer layers; **they are not pi0** and their outputs mean nothing. Each was split over two devices with
-  `--fallback forbid`, run with `dyne run --verify-single` (the same bits as one device, and the bytes the plan states)
-  and compared with ONNX Runtime:
+  | model | devices | `dyne partition`: time, peak memory | bytes sent | split run and run on one device: time, peak memory | same bits |
+  |---|---:|---:|---:|---:|---|
+  | SmolVLA | 2 | 465 s, 2.0 GiB | 208,453,888 | 802 s, 1.7 GiB | yes |
+  | pi0 | 2 | 841 s, 3.7 GiB | 353,954,624 | 1,536 s, 3.7 GiB | yes |
+  | GraphCast, 1 degree | 4 | 476 s, 5.4 GiB | 6,219,679,684 | 2,407 s, 6.9 GiB | yes |
 
-  | cut: language layers, vision layers, cameras (of 18, 27, 3) | points | partition | run and the run on one device | largest difference |
-  |---|---:|---:|---:|---:|
-  | 1, 1, 1 | 7,306,124 | 25 s, 2.8 GiB | 15 s, 0.25 GiB | 2.8e-6 |
-  | 1, 1, 3 | 19,866,508 | 70 s, 4.0 GiB | 41 s, 0.5 GiB | 2.8e-6 |
-  | 4, 4, 1 | 67,634,318 | 112 s, 10.3 GiB | 93 s, 1.6 GiB | 6.5e-6 |
+  GraphCast's partition was timed after the making of the coupling graph had been sped up, the other two before.
+  The bytes sent are those the plan states. pi0's parts keep 4.95 and 8.26 GB. Two devices with Dyne's default of 4 GiB
+  each cannot hold its weights; `dyne partition` says so after 6 s. ONNX Runtime computed pi0 in seven pieces, and the
+  split differs from it by 3.2e-6. GraphCast's four parts keep 1.07 to 1.57 GB.
+  Its split has 3,479,161 units (an operator at one node or edge) and 7,871,480 couplings; `graph.dcg` takes 2.7 GB on disk.
+  The peak memory of its split run is that of checking the plan first; computing held at most 2.6 GiB.
 
-  In these runs the memory the plan states for the parts is too small: the table of token embeddings (2.1 GB), which is
-  read by numbers given at run time, was not counted then. It is counted now, on every device that looks something up.
+  A limit: what `dyne partition` and the check of a plan hold grows with the number of units, not only with the size of
+  the model. For GraphCast that is about 5.5 GB: millions of units, couplings and rows that say how long values are kept,
+  held once as the graph and once more in the matcher. The models with tokens or image rows as units stay far below it
+  (SmolVLA 17,595 units, pi0 20,899).
+
+  Earlier on the same day `dyne partition` did not fit pi0 into 15 GiB, and three cuts of it were split instead
+  (published weights, fewer layers; **they are not pi0**, and their outputs mean nothing). With 1, 1 and 4 language
+  layers they differed from ONNX Runtime by 2.8e-6, 2.8e-6 and 6.5e-6.
 - **Operators of Dyne's first list that none of the six models uses:** `AveragePool`, `Elu`, `LeakyRelu`, and
   `Gelu` as an operator (GELU always arrives as `Erf`, `Tanh` or their decomposition).
 - **Batched `MatMul`.** In DistilBERT and Depth Anything 3 small, `MatMul` multiplies tensors of three and four
@@ -210,8 +221,8 @@ SmolVLA needed whole numbers computed at run time (`Add`, `Sub`, `CumSum`, `Redu
 counted from the mask). The model computes the embedding of its time step in 64 bits; Dyne computes a model in one
 format, that of its inputs and weights, so here in 32 bits, and names the nodes that ask for the other one.
 
-GraphCast has not been run as a whole: by an estimate it has about 2.6 billion points, twice as many as SmolVLA. A cut was run, which is NOT the published model: a 10 degree grid, mesh level 2 and 2 of the 16
-rounds, with the published weights (which do not depend on the grid or the mesh). Against JAX 0.12.1 its largest
+GraphCast was run as a whole later (see the notes above). First a cut was run, which is NOT the published model:
+a 10 degree grid, mesh level 2 and 2 of the 16 rounds, with the published weights (which do not depend on the grid or the mesh). Against JAX 0.12.1 its largest
 difference is 1.5e-5 (362 computing nodes, 14.6 million points). It needed operators that compute from stored
 tensors alone: the fixed geometry of the mesh, embedded by the network. The weights and the files made from them
 were deleted after the run.

@@ -86,7 +86,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
     write_in_pieces(g, labels, &mut |_| {})
 }
 
-/// Writes the text; after every unit and coupling `written` may take what is there and empty the string. Gives back
+/// Writes the text; after every row of a list that may be long `written` may take what is there and empty the string. Gives back
 /// what is left at the end.
 fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut String)) -> String {
     let mut o = String::new();
@@ -183,6 +183,7 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
         for (i, w) in g.shared().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
             let _ = write!(o, "{{\"bytes\":{},\"units\":[{}]}}", w.bytes, ranges_text(&w.units));
+            written(&mut o);
         }
     }
     // and what the units that hold several values send
@@ -196,6 +197,7 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
                 let _ = write!(o, ",\"passing\":{}", e.passing);
             }
             o.push('}');
+            written(&mut o);
         }
     }
     // and the values that are held only for a time
@@ -204,6 +206,7 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
         for (i, h) in g.held().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
             let _ = write!(o, "{{\"unit\":{},\"bytes\":{},\"first\":{},\"last\":{}}}", h.unit, h.bytes, h.first, h.last);
+            written(&mut o);
         }
     }
     // and which numbers the model stores
@@ -1024,11 +1027,18 @@ mod tests {
         let units: Vec<crate::coupling::Unit> = (0..3000).map(|u| crate::coupling::Unit::new(u, 0, 1, u, crate::rational::Rational::ONE)).collect();
         let links = (0..2999).map(|u| Coupling::new(u, u + 1, crate::rational::Rational::new(1, 3 + u as u128).unwrap(), Timescale::Inf, Kind::Info, 8)).collect();
         let g = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, links).unwrap();
-        assert!(canonical(&g).len() > 5 << 16);
+        let row = |u: u64| crate::coupling::Held { unit: u, bytes: 9, first: 0, last: 2 };
+        let sent = |u: u64| crate::coupling::Sends::of_units(u, 8, [u + 1]);
+        let g = g.with_sends((0..2999).map(sent).collect()).and_then(|g| g.with_held((0..3000).map(row).collect())).unwrap();
+        assert!(canonical(&g).len() > 8 << 16);
         assert_eq!(sha256_hex(&g), crate::sha256::sha256_hex(canonical(&g).as_bytes()));
         {
             let mut written = String::new();
-            text_in_pieces(&g, &mut |t| written.push_str(t));
+            text_in_pieces(&g, &mut |t| {
+                // no list is one piece
+                assert!(t.len() < (1 << 16) + 1000);
+                written.push_str(t);
+            });
             assert_eq!(written, to_text(&g));
         }
     }
