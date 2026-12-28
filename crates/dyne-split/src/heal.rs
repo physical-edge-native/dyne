@@ -415,6 +415,8 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, replicas: usi
 /// the units that stay) over a device map.
 pub struct Suspend<'a> {
     pub graph: &'a crate::coupling::CouplingGraph,
+    /// The matcher's settings of the split (its mode and deadline say which units no device finishes in time).
+    pub matcher: crate::matching::Settings,
     #[allow(clippy::type_complexity)]
     pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
 }
@@ -452,7 +454,7 @@ pub fn partition_observed(
     for &d in &outside {
         reachable.devices[d].observed.alive = false;
     }
-    let left_out = suspend.map(|s| crate::suspend::suspended_units(s.graph, &reachable)).unwrap_or_default();
+    let left_out = suspend.map(|s| crate::suspend::suspended_units(s.graph, &reachable, Some(&s.matcher))).unwrap_or_default();
     let mut part = match suspend {
         Some(s) if !left_out.is_empty() => {
             let (reduced, old) = crate::suspend::without(s.graph, &left_out)?;
@@ -471,6 +473,12 @@ pub fn partition_observed(
                 alternatives: Vec::new(),
                 text: alloc::format!("{} units are suspended: no alive device that can be reached can take them; their neighbours go on with the last values", left_out.len()),
             });
+            if left_out.iter().any(|x| x.reason == "global") {
+                // the model has a global component; it is only away
+                part.plan.structure_native.global_model = true;
+                part.plan.kind = part.plan.structure_native.kind(part.plan.mode == "exact" && part.plan.guarantees.task_metric.is_none()).to_string();
+                part.plan.decisions.push(global_lost_decision(None, "E_INFEASIBLE_COMPUTE"));
+            }
             part
         }
         _ => split(&devices.with_observed(reachable))?,
@@ -515,14 +523,24 @@ fn lose_global(plan: &mut crate::plan::PartitionPlan, device: &str, why: &SplitE
         row.summary = Rational::ZERO;
     }
     plan.traffic.total.summary = Rational::ZERO;
-    plan.decisions.push(Decision {
+    plan.decisions.push(global_lost_decision(Some(device), why.code.as_str()));
+}
+
+/// The decision that says a plan goes on without its global component: `device` is the device that was lost, if
+/// the plan is made for its loss; `code` is why no other device can hold the component.
+fn global_lost_decision(device: Option<&str>, code: &str) -> Decision {
+    let mut evidence = alloc::vec![("global_component".to_string(), "lost".to_string())];
+    evidence.extend(device.map(|d| ("failed_device".to_string(), d.to_string())));
+    evidence.push(("no_other_place".to_string(), code.to_string()));
+    let without = device.map(|d| alloc::format!("without device {d} ")).unwrap_or_default();
+    Decision {
         interface: None,
         rule: "W_DEGRADED".to_string(),
         source: alloc::vec!["device".to_string()],
-        evidence: alloc::vec![("global_component".to_string(), "lost".to_string()), ("failed_device".to_string(), device.to_string()), ("no_other_place".to_string(), why.code.as_str().to_string())],
+        evidence,
         alternatives: Vec::new(),
-        text: alloc::format!("without device {device} the global component has no device ({}); the parts go on without it, with reduced accuracy, until it is back", why.code.as_str()),
-    });
+        text: alloc::format!("{without}the global component has no device ({code}); the parts go on without it, with reduced accuracy, until one that can hold it is there"),
+    }
 }
 
 /// The plan to go on with when the device of the global component is lost and the split without it failed with
@@ -657,6 +675,15 @@ pub fn prepare_with(
     Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended })
 }
 
+/// The matcher's settings of a split, with the mode of the command (`--mode`).
+pub fn matcher_of(settings: &crate::commands::PartitionSettings) -> crate::matching::Settings {
+    let mut m = settings.matcher.clone();
+    if settings.mode == "realtime" {
+        m.mode = crate::matching::Mode::Realtime;
+    }
+    m
+}
+
 /// `dyne partition` with fallback plans: [`crate::commands::partition`] for `input`, prepared for the loss of any
 /// one device ([`prepare_with`]).
 pub fn partition_with_fallbacks(
@@ -669,7 +696,7 @@ pub fn partition_with_fallbacks(
     let heal = HealSettings { allow_suspended: heal.allow_suspended || settings.allow_suspended, ..heal.clone() };
     let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&crate::commands::Input::Graph { graph: g.clone() }, d, settings);
     let suspend = match input {
-        crate::commands::Input::Graph { graph } => Some(Suspend { graph, split: &split_graph }),
+        crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
     prepare_with(devices, &settings.mode, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
