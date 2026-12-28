@@ -1238,6 +1238,56 @@ fn rule_rank(code: crate::error::ErrorCode) -> u8 {
     }
 }
 
+/// The units that no alive device can take on their own because of time (REQ-SP-5, REQ-MAP-10), in realtime mode:
+/// `(unit, reason, text)` in increasing order of unit. The reason is `cloud` when a device in the cloud would
+/// finish the unit in time and only the unit's couplings are too fast for the way there, else `deadline`. A unit
+/// of a field with the role `global` may be in the cloud whatever its couplings. Sensors, fixed devices and
+/// memory are not looked at, nor units that must share a device: this is for a caller that leaves out what cannot
+/// run and splits the rest. In exact mode there is no deadline and the list is empty.
+pub fn units_out_of_time(graph: &crate::coupling::CouplingGraph, supply: &Supply, settings: &Settings) -> Vec<(u64, &'static str, String)> {
+    let mut out = Vec::new();
+    if settings.mode != Mode::Realtime {
+        return out;
+    }
+    let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    // for a cloud device: the latency of the way to the nearest device that is not in the cloud
+    let way = |c: usize| -> u128 {
+        let ways = alive.iter().filter(|&&d| !supply.devices[d].cloud).filter_map(|&d| supply.paths[c][d].as_ref());
+        ways.map(|p| p.networks.iter().map(|&n| supply.networks[n].latency_ns as u128).sum()).min().unwrap_or(0)
+    };
+    let ways: Vec<u128> = (0..supply.devices.len()).map(|d| if supply.devices[d].cloud && supply.devices[d].alive { way(d) } else { 0 }).collect();
+    let k = settings.latency_factor.max(1) as u128;
+    let mut tolerates = vec![u128::MAX; graph.len()];
+    for c in graph.couplings() {
+        if let Timescale::Seconds(t) = c.timescale_s {
+            let ns = t.num().saturating_mul(1_000_000_000) / (t.den().saturating_mul(k)).max(1);
+            for u in [c.src as usize, c.dst as usize] {
+                tolerates[u] = tolerates[u].min(ns);
+            }
+        }
+    }
+    let global = graph.global_fields();
+    for u in graph.units() {
+        let in_time = |d: usize| {
+            let flops = supply.devices[d].flops.max(1) as u128;
+            match settings.deadline_s {
+                Some(t) => mul_wide(u.compute as u128, t.den()) <= mul_wide(flops, t.num()),
+                None => mul_wide(u.compute as u128, u.rate_hz.num()) <= mul_wide(flops, u.rate_hz.den()),
+            }
+        };
+        let may = |d: usize| ways[d] <= tolerates[u.id as usize] || global.contains(&u.field);
+        if alive.iter().any(|&d| in_time(d) && may(d)) {
+            continue;
+        }
+        let deadline = settings.deadline_s.unwrap_or(ratio(u.rate_hz.den(), u.rate_hz.num().max(1)));
+        out.push(match alive.iter().find(|&&d| in_time(d)) {
+            Some(&d) => (u.id, "cloud", format!("only {} in the cloud finishes unit {} within {} s, and its couplings are too fast for the way there", supply.devices[d].id, u.id, deadline.text())),
+            None => (u.id, "deadline", format!("no alive device that can be reached finishes unit {} within {} s", u.id, deadline.text())),
+        });
+    }
+    out
+}
+
 /// The groups of devices that no network joins, as lists of device identifiers.
 fn components(s: &Supply) -> Vec<Vec<String>> {
     let nd = s.devices.len();
