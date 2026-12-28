@@ -241,7 +241,7 @@ fn failures_are_structured_and_leave_nothing() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     // the library returns the same errors as values
     assert_eq!(commands::main(&["partition".to_string(), s(&heat).to_string(), "-o".to_string(), s(&out).to_string()]).unwrap_err().code, ErrorCode::NoDeviceMap);
-    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), format!("{}\n", commands::USAGE));
+    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), commands::help_text());
     // the resource command is the library's converter
     let (map, res) = (dir.join("device.yaml"), dir.join("resource.yaml"));
     std::fs::write(&map, MAP).unwrap();
@@ -1300,5 +1300,41 @@ fn a_network_runs_in_real_time() {
     let whole = ok(&["run", s(&slow), "--verify-single"]);
     assert!(whole.trim_end().ends_with(": yes") && !whole.contains(" 0 late, "), "{whole}");
     assert_eq!(sha(&whole), sha(&fast));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a user gets wrong most often is answered with what to do, in a line or two.
+#[test]
+fn likely_mistakes_are_answered_shortly() {
+    let dir = scratch("mistakes");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("map.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, "devices:\n  - {id: a, class: cpu, memory_bytes: 8GB}\n").unwrap();
+    for (args, said) in [
+        (&["partition", s(&heat), "--device", "2", "-o", s(&out)][..], "(did you mean --devices?)"),
+        (&["partion", s(&heat)][..], "(did you mean partition?)"),
+        (&["colour"][..], "unknown command \\\"colour\\\"; `dyne --help`"),
+        (&["run", s(&dir)][..], "it has no plan.json"),
+        (&["verify", s(&heat)][..], "it has no plan.json"),
+        (&["run"][..], "takes one output directory, and 0 were given"),
+        (&[][..], "a command is missing: analyze, partition"),
+        (&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)][..], "a whole number of bytes, without a unit"),
+    ] {
+        let error = fails(args, "E_BAD_INPUT");
+        assert!(error.contains(said) && error.len() < 700, "{args:?}: {error}");
+    }
+    // the help names every command on a line of its own and loses no word of the usage
+    let help = commands::help_text();
+    for command in ["analyze", "partition", "train", "resource", "run", "verify", "onnx-coverage", "replay", "replace"] {
+        assert!(help.lines().any(|l| l.starts_with(&format!("dyne {command} "))), "{command}: {help}");
+    }
+    let words = |t: &str| -> Vec<String> { t.split_whitespace().filter(|w| !["dyne", "|"].contains(w)).map(str::to_string).collect() };
+    let (own, conversion) = help.split_once("\nWith --ai-mode structure-native").unwrap();
+    assert_eq!(words(own), words(commands::USAGE));
+    assert!(conversion.contains("--representatives"), "{conversion}");
+    // devices without a part are named, with the plan's reason
+    std::fs::write(&map, "devices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let said = ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    assert!(said.contains("note: Devices b get no part: no network joins them"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

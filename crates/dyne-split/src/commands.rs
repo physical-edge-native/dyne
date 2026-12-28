@@ -201,7 +201,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -224,6 +224,59 @@ pub enum Input {
     /// A dense network in an ONNX file, read without its weights: they stay in the file, or in the separate
     /// file the model names, and are read in a stream ([`crate::dense_stream`]).
     Onnx { path: PathBuf, net: crate::dense_stream::DenseStream },
+}
+
+/// The commands, as an unknown one is answered with.
+const COMMANDS: [&str; 9] = ["analyze", "partition", "train", "resource", "run", "verify", "onnx-coverage", "replay", "replace"];
+/// Where the errors of the command line point.
+const HELP: &str = "`dyne --help` lists the commands and their options";
+
+/// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
+/// allow, and the options of the conversion after them.
+pub fn help_text() -> String {
+    folded(USAGE) + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
+}
+
+fn folded(usage: &str) -> String {
+    let mut commands = vec![String::new()];
+    let mut depth = 0i32;
+    let words: Vec<&str> = usage.split(' ').collect();
+    for w in &words {
+        if *w == "|" && depth == 0 {
+            commands.push("dyne".to_string());
+            continue;
+        }
+        depth += w.matches(['[', '(']).count() as i32 - w.matches([']', ')']).count() as i32;
+        let line = commands.last_mut().expect("one at least");
+        let width = line.rsplit('\n').next().map_or(0, |l| l.chars().count());
+        if width + 1 + w.chars().count() > 110 {
+            *line += "\n       ";
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        *line += w;
+    }
+    commands.join("\n") + "\n"
+}
+
+/// ` (did you mean X?)` for the known word nearest to `given`, if one is near enough to be a slip of the hand.
+fn nearest<'a>(given: &str, known: impl Iterator<Item = &'a str>) -> String {
+    let distance = |a: &str, b: &str| {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.chars().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            for (j, y) in b.iter().enumerate() {
+                let next = (diagonal + usize::from(x != *y)).min(row[j] + 1).min(row[j + 1] + 1);
+                diagonal = std::mem::replace(&mut row[j + 1], next);
+            }
+        }
+        row[b.len()]
+    };
+    let best = known.map(|k| (distance(given, k), k)).min();
+    best.filter(|&(d, k)| d <= 2 && d < k.len() / 2).map_or(String::new(), |(_, k)| format!(" (did you mean {k}?)"))
 }
 
 fn read_text(path: &Path) -> Result<String, SplitError> {
@@ -2905,7 +2958,7 @@ fn not_converged(text: &str) -> SplitError {
 
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.
 pub fn main(args: &[String]) -> Result<String, SplitError> {
-    let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
+    let usage = || SplitError::bad_input("command line", format!("a command is missing: {}; {HELP}", COMMANDS.join(", ")));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
     let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range"];
@@ -2933,7 +2986,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             set.push(a);
             i += 1;
         } else if a.starts_with('-') && a.len() > 1 {
-            return Err(SplitError::bad_input("command line", format!("unknown option {a} (usage: {USAGE})")));
+            return Err(SplitError::bad_input("command line", format!("unknown option {a}{}; {HELP}", nearest(a, with_value.iter().chain(&flags).copied()))));
         } else {
             positional.push(a);
             i += 1;
@@ -2942,14 +2995,17 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
     let allowed = |names: &[&str]| -> Result<(), SplitError> {
         match options.iter().map(|(k, _)| *k).chain(set.iter().copied()).find(|k| !names.contains(k)) {
-            Some(k) => Err(SplitError::bad_input("command line", format!("{k} is not an option of `dyne {command}` (usage: {USAGE})"))),
+            Some(k) => Err(SplitError::bad_input("command line", format!("{k} is not an option of `dyne {command}`; {HELP}"))),
             None => Ok(()),
         }
     };
     let one = |what: &str| -> Result<PathBuf, SplitError> {
         match positional.as_slice() {
+            [p] if what == "output directory" && !Path::new(p).join("plan.json").exists() => {
+                Err(SplitError::bad_input(p.to_string(), "it is not an output directory of `dyne partition` or `dyne train`: it has no plan.json"))
+            }
             [p] => Ok(PathBuf::from(p)),
-            _ => Err(SplitError::bad_input("command line", format!("`dyne {command}` takes one {what} (usage: {USAGE})"))),
+            _ => Err(SplitError::bad_input("command line", format!("`dyne {command}` takes one {what}, and {} were given; {HELP}", positional.len()))),
         }
     };
     let number = |name: &str| -> Result<Option<u64>, SplitError> {
@@ -3027,6 +3083,10 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             for p in &part.plan.parts {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
+            }
+            // devices the split leaves out, with the plan's reason
+            for d in part.plan.decisions.iter().filter(|d| d.interface.is_none() && d.text.contains(" get no part: ")) {
+                text += &format!("note: {}\n", d.text);
             }
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);
@@ -3217,8 +3277,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let artifact = option("--artifact").ok_or_else(|| SplitError::bad_input("--artifact", "the new description's file (or --solver, a network in place of the part's solver) is required"))?;
             crate::heal_cmd::replace(&one("output directory")?, part, Path::new(artifact))
         }
-        "--help" | "-h" | "help" => Ok(format!("{USAGE}\n")),
-        other => Err(SplitError::bad_input("command line", format!("unknown command {other:?} (usage: {USAGE})"))),
+        "--help" | "-h" | "help" => Ok(help_text()),
+        other => Err(SplitError::bad_input("command line", format!("unknown command {other:?}{}; {HELP}", nearest(other, COMMANDS.iter().copied())))),
     }
 }
 
