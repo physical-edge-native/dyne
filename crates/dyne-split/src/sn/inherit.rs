@@ -241,28 +241,13 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         out.plan.analysis.notes.push(format!("{moved} vertices of the mesh moved between parts after the matching, so that fewer edges join devices that do not talk to each other directly; every part stays within the balance tolerance of its work"));
     } else if out.coupling == coupling {
         // the division is the matcher's own: so are its reasons and what it compared
-        let kept: Vec<_> = out.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
-        out.plan.decisions = follow(&part.plan, &kept);
+        out.plan.decisions = crate::plan::follow_interfaces(&part.plan.decisions, &part.plan.interfaces, &out.plan.interfaces, 4);
     }
     Ok(out)
 }
 
 fn options() -> PlanOptions {
     PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() }
-}
-
-/// The decisions of `plan` with the numbers its interfaces have among `kept` (pairs of parts); those of an interface
-/// that is not there are left out.
-fn follow(plan: &PartitionPlan, kept: &[(usize, usize)]) -> Vec<crate::plan::Decision> {
-    let mut decisions = plan.decisions.clone();
-    decisions.retain_mut(|d| match d.interface {
-        None => true,
-        Some(k) => {
-            d.interface = plan.interfaces.get(k).and_then(|i| kept.iter().position(|&pair| pair == (i.a, i.b)));
-            d.interface.is_some()
-        }
-    });
-    decisions
 }
 
 /// What the model says of its vertices before anything is divided.
@@ -731,7 +716,7 @@ impl Inherited {
             interfaces.push(i);
         }
         // the reasons recorded per interface follow the interfaces to their new numbers
-        plan.decisions = follow(plan, &interfaces.iter().map(|i| (i.a, i.b)).collect::<Vec<_>>());
+        plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &interfaces, 4);
         let covered = self.planned.between.keys().all(|&(a, b)| interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b))));
         plan.interfaces = interfaces;
         plan.part_order.clear();
