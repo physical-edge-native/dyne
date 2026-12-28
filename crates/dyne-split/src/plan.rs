@@ -1141,7 +1141,7 @@ pub(crate) fn coarse_memory(parts: u64, summary: u64, value_bytes: u64) -> u64 {
     value_bytes * (parts * parts + parts + summary * parts)
 }
 
-/// The name of the basis of the figures of a plan whose field is solved by iteration ([`state_iteration_basis`]).
+/// The name of the basis of the figures of a plan whose field is solved by iteration.
 pub const ONE_ITERATION: &str = "one_iteration_per_step";
 
 /// For a plan with a field solved by iteration: states on what basis its figures per second are (one iteration per

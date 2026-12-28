@@ -497,6 +497,28 @@ pub(crate) fn sizes_of_plan(plan: &PartitionPlan) -> Option<crate::matching::Mod
     (!builds.is_empty()).then_some(crate::matching::ModuleSizes { builds })
 }
 
+/// The solver the modules of an output directory were made from, when it was given by the user (`--actor`): for
+/// splitting the directory's input again in the same way. `None` when they ask for what this library's own builds
+/// ask for, or there are none.
+pub(crate) fn given_solver(dir: &std::path::Path, plan: &PartitionPlan) -> Result<Option<Vec<u8>>, SplitError> {
+    for part in &plan.parts {
+        let (Some(name), Some(m)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), &part.module) else { continue };
+        let units = part.units.iter().map(|(a, b)| b - a + 1).sum::<u64>() as usize;
+        if let Ok(Some(own)) = memory_for(units) {
+            if (own.linear, counted_code(own.code)) == (m.total() - m.code, m.code) {
+                continue;
+            }
+        }
+        let path = dir.join(name);
+        let mut bytes = std::fs::read(&path).map_err(|e| SplitError::io(&path, &e))?;
+        if let Some((at, _)) = find_section(&bytes)? {
+            bytes.truncate(at);
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
 /// Whether the plan's figures for `part` are what its module's file `bytes` asks for (`E_PLAN_INVALID` otherwise).
 pub(crate) fn check_memory(part: &crate::plan::PlanPart, bytes: &[u8]) -> Result<(), SplitError> {
     let end = find_section(bytes)?.map_or(bytes.len(), |(at, _)| at);
