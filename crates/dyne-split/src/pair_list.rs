@@ -136,33 +136,64 @@ impl<T: Pair> PairList<T> {
     }
 }
 
+/// A [`PairList`] while it is filled one by one: a thing said before is found again among the first 4096 different
+/// ones; beyond that every new one gets a place of its own.
+pub struct Collector<T> {
+    list: PairList<T>,
+    known: BTreeMap<T, usize>,
+    last: Option<(T, usize)>,
+}
+
+impl<T: Pair> Collector<T> {
+    /// Goes on with `list`, with room for `more`.
+    pub fn after(mut list: PairList<T>, more: usize) -> Collector<T> {
+        list.src.reserve(more);
+        list.dst.reserve(more);
+        list.what.reserve(more);
+        let known = list.table.iter().take(4096).enumerate().map(|(k, x)| (*x, k)).rev().collect();
+        Collector { list, known, last: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn push(&mut self, e: T) {
+        let said = e.with_ends(0, 0);
+        let k = match self.last {
+            Some((x, k)) if x == said => k,
+            _ => match self.known.get(&said) {
+                Some(&k) => k,
+                None => {
+                    self.list.table.push(said);
+                    let k = self.list.table.len() - 1;
+                    if self.known.len() < 4096 {
+                        self.known.insert(said, k);
+                    }
+                    k
+                }
+            },
+        };
+        self.last = Some((said, k));
+        self.list.add(&e, k);
+    }
+
+    pub fn finish(self) -> PairList<T> {
+        self.list
+    }
+}
+
 impl<T: Pair> FromIterator<T> for PairList<T> {
     fn from_iter<I: IntoIterator<Item = T>>(edges: I) -> PairList<T> {
         let edges = edges.into_iter();
-        let n = edges.size_hint().0;
-        let mut out = PairList { src: Vec::with_capacity(n), dst: Vec::with_capacity(n), what: Vec::with_capacity(n), table: Vec::new() };
-        // looked up among the first 4096 different ones; beyond that every new one gets its own place
-        let mut known: BTreeMap<T, usize> = BTreeMap::new();
-        let mut last: Option<(T, usize)> = None;
-        for e in edges {
-            let said = e.with_ends(0, 0);
-            let k = match last {
-                Some((x, k)) if x == said => k,
-                _ => match known.get(&said) {
-                    Some(&k) => k,
-                    None => {
-                        out.table.push(said);
-                        if known.len() < 4096 {
-                            known.insert(said, out.table.len() - 1);
-                        }
-                        out.table.len() - 1
-                    }
-                },
-            };
-            last = Some((said, k));
-            out.add(&e, k);
-        }
-        out
+        let empty = PairList { src: Vec::new(), dst: Vec::new(), what: Vec::new(), table: Vec::new() };
+        let mut out = Collector::after(empty, edges.size_hint().0);
+        edges.for_each(|e| out.push(e));
+        out.finish()
     }
 }
 

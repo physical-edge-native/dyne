@@ -220,6 +220,10 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let supply = Supply::from_device_graph(&device_graph);
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
+    let numeric = |d: usize| crate::device_graph::target_numeric(supply.devices[d].numeric, if let Source::Model { dtype, .. } = given.source { *dtype } else { None });
+    if matches!(given.source, Source::Problem { .. }) && device_of.iter().any(|&d| matches!(numeric(d), crate::device_map::Numeric::Fixed { .. })) {
+        crate::plan::exchange_values(&mut demand);
+    }
     let mut assignment = Vec::with_capacity(number.len());
     for &u in &number {
         match device_of.get(part_of[u as usize]) {
@@ -308,7 +312,8 @@ fn rebuilt_claims(plan: &PartitionPlan) -> Result<(), SplitError> {
     let g = &plan.guarantees;
     let kind = if g.conversion.is_some() { "tolerance" } else { "task_metric" };
     differs("REQ-SN-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &kind.to_string())?;
-    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &g.task_metric.is_some(), &g.conversion.is_none())
+    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &g.task_metric.is_some(), &g.conversion.is_none())?;
+    differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().map(|_| "f64"))
 }
 
 /// What `plan` says against `expected`, the plan its own inputs give. Left out: what a run or another command adds
@@ -367,7 +372,7 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
     if known {
         differs("REQ-EX-2", "guarantees.equivalence.tolerance".to_string(), &g.equivalence_tolerance, &want.equivalence_tolerance)?;
     }
-    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion), &(&None, &None))?;
+    differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion, &g.sums), &(&None, &None, &None))?;
     differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation, &want.conservation)?;
     if !replaced {
         differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &want.stability)?;

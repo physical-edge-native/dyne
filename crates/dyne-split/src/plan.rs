@@ -352,6 +352,8 @@ pub struct Guarantees {
     /// `inherit` for a model divided anew with its trained weights and formulas unchanged
     /// ([`crate::sn::inherit`]). `None` otherwise; written only when present.
     pub conversion: Option<String>,
+    /// The number format every sum is taken in (`f64`), rounded once to the format of the values. `None` when sums are in the format of the values; written only when present.
+    pub sums: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -564,6 +566,9 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
+    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (a
+    /// problem's run does): the plan of such a split then says so, and claims no conservation.
+    pub values_in_fixed_point: bool,
     /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
     pub fixed_point_bound_worked_out: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
@@ -604,6 +609,7 @@ impl Default for PlanOptions {
             train_guarantee: None,
             fixed_point_run: None,
             fixed_point_bound_worked_out: None,
+            values_in_fixed_point: false,
             realtime_tolerance: None,
             substeps: 1,
             unit_substeps: Vec::new(),
@@ -728,6 +734,7 @@ pub fn build_plan_with_means(
     let step = m.step_rate_hz;
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
+    let both_compute = options.values_in_fixed_point && m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
     for i in &m.interfaces {
         let direction = match (i.a_to_b.bytes > 0, i.b_to_a.bytes > 0) {
             (true, false) => Flow::AToB,
@@ -761,7 +768,8 @@ pub fn build_plan_with_means(
             a: i.a,
             b: i.b,
             kind: i.kind,
-            owner: i.owner,
+            // (each side computes the flux for itself where a part is in fixed point: no owner)
+            owner: if both_compute { None } else { i.owner },
             variables: i.variables,
             bytes: i.a_to_b.bytes.max(i.b_to_a.bytes),
             rate_hz: i.rate_hz,
@@ -929,13 +937,14 @@ pub fn build_plan_with_means(
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime {
-            let fixed = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
+            let fixed = m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
             Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
             global.as_ref().map(|_| options.tolerance)
         },
         task_metric: None,
         conversion: None,
+        sums: None,
         conservation,
         stability: options.stability.clone(),
         recovery: None,
@@ -1251,6 +1260,18 @@ fn decisions(
             text: format!("Devices {} get no part: the mandatory rules leave them no unit (for a device in the cloud: every unit has a coupling too fast for the way there).", ids.join(", ")),
         });
     }
+    if !m.other_format_devices.is_empty() {
+        let ids: Vec<String> = m.other_format_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        let used = m.parts.first().map_or("", |p| supply.devices[p.device].id.as_str());
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-DET-2".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("other_format_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
+        });
+    }
     for (code, message, evidence) in &m.refused {
         // the rule behind the error: the latency rule, the deadline and memory, the bandwidth, the power budget
         let (rule, source) = match code.as_str() {
@@ -1271,7 +1292,7 @@ fn decisions(
             text: format!("A split over another number of devices was not possible: {message}."),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,
@@ -1364,7 +1385,16 @@ fn decisions(
             coefficient_note
         );
         out.push(Decision { interface: Some(pi.id), rule: "REQ-SP-7".to_string(), source, evidence, alternatives: alternatives.clone(), text });
-        if pi.kind == Kind::Flux {
+        if pi.kind == Kind::Flux && pi.owner.is_none() {
+            out.push(Decision {
+                interface: Some(pi.id),
+                rule: "REQ-SP-3".to_string(),
+                source: vec!["equation".to_string(), "device".to_string()],
+                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), "none".to_string())],
+                alternatives: Vec::new(),
+                text: format!("Flux edges are cut here ({} faces) and a part computes in fixed point: values go both ways and each side works out the flux for itself, so conservation is not claimed.", pi.variables),
+            });
+        } else if pi.kind == Kind::Flux {
             out.push(Decision {
                 interface: Some(pi.id),
                 rule: "REQ-SP-3".to_string(),
@@ -1590,6 +1620,7 @@ impl PartitionPlan {
                     (None, Some(t)) => {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
+                        members.extend(self.guarantees.sums.as_ref().map(|f| ("sums", J::s(f.clone()))));
                         J::Obj(members)
                     }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
@@ -1990,6 +2021,9 @@ pub struct Partitioned {
     /// For a model of operators: the coupling graph that was split, with the unit of every point.
     #[cfg(feature = "std")]
     pub operators: Option<std::sync::Arc<crate::opcoupling::OpCoupling>>,
+    /// The coupling graph that was split, where making it again would read the whole model again (a dense network
+    /// read in a stream); `None` otherwise.
+    pub graph: Option<alloc::sync::Arc<crate::coupling::CouplingGraph>>,
     /// The canonical `resource.yaml` the split was made against.
     pub resource_yaml: String,
     pub matching: Matching,
@@ -2053,26 +2087,44 @@ pub fn partition_graph(
     if direct {
         demand.edges.edit(|e| e.span = 1);
     }
-    let mut matching = crate::matching::match_split(&demand, &supply, settings);
-    let mut supply = supply;
-    if power {
-        // the same matching over the paths of least power; the better of the two is taken (the fastest paths
-        // when equal), and its failure is reported only if both fail
-        let frugal = Supply::from_device_graph_least_power(&device_graph);
-        if frugal != supply {
-            let other = crate::matching::match_split(&demand, &frugal, settings);
-            let take = match (&matching, &other) {
-                (Ok(a), Ok(b)) => b.objective < a.objective,
-                (Err(_), Ok(_)) => true,
-                _ => false,
-            };
-            if take {
-                matching = other;
-                supply = frugal;
+    // a model with a format of its own is computed in that; a graph given directly has no arithmetic
+    let split = if options.model_dtype.is_some() || direct { crate::matching::match_split } else { crate::matching::match_one_format };
+    let matched = |demand: &Demand| -> Result<(Matching, Supply), SplitError> {
+        let matching = split(demand, &supply, settings);
+        if power {
+            // the same matching over the paths of least power; the better of the two is taken (the fastest paths
+            // when equal), and its failure is reported only if both fail
+            let frugal = Supply::from_device_graph_least_power(&device_graph);
+            if frugal != supply {
+                let other = split(demand, &frugal, settings);
+                let take = match (&matching, &other) {
+                    (Ok(a), Ok(b)) => b.objective < a.objective,
+                    (Err(_), Ok(_)) => true,
+                    _ => false,
+                };
+                if take {
+                    return Ok((other?, frugal));
+                }
+            }
+        }
+        Ok((matching?, supply.clone()))
+    };
+    let (mut matching, mut supply_used) = matched(&demand)?;
+    let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
+    if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
+        // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
+        exchange_values(&mut demand);
+        match matched(&demand) {
+            Ok((again, over)) if computes_in_fixed(&again) => (matching, supply_used) = (again, over),
+            // only a split without such a part is better now, and that one would exchange fluxes (or none is found):
+            // keep the first, with what was recorded about it
+            _ => {
+                let counted = crate::matching::describe_assignment(&demand, &supply_used, settings, &matching.device)?;
+                matching = Matching { label: matching.label, unreachable_devices: matching.unreachable_devices, ruled_out_devices: matching.ruled_out_devices, other_format_devices: matching.other_format_devices, refused: matching.refused, ..counted };
             }
         }
     }
-    let matching = matching?;
+    let supply = supply_used;
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),
@@ -2092,7 +2144,7 @@ pub fn partition_graph(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand, supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2119,6 +2171,9 @@ fn partition_with_global_units(
     let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
     // the memory the global units need, and what each part sends them and reads from them (a unit once)
     let is_global = |u: u64| global_units.binary_search(&u).is_ok();
+    // an exact run stays with the parts' number format ([`crate::matching::match_one_format`])
+    let one_format = settings.mode != crate::matching::Mode::Realtime && options.model_dtype.is_none() && !provenance.given_directly;
+    let same_format = |d: &crate::matching::SupplyDevice| !one_format || part_device.iter().all(|&p| crate::matching::formats_go_together(supply.devices[p].numeric, d.numeric));
     let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum::<u64>()
         + graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| global_units.iter().any(|u| (a..=b).contains(u)))).map(|w| w.bytes).sum::<u64>();
     let part = out.plan.part_of_units_partial(graph.len());
@@ -2206,7 +2261,7 @@ fn partition_with_global_units(
                 && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
                 && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
         });
-        if !dev.alive || !allowed || held.saturating_add(needed) > limit {
+        if !dev.alive || !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;
@@ -2340,6 +2395,22 @@ pub fn partition_graph_with_weights(
     let mut p = partition_graph(&plain, devices, settings, provenance, options)?;
     p.plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
     Ok(p)
+}
+
+/// Whether device `d` computes its part in fixed point.
+pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -> bool {
+    matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
+}
+
+/// The demand of a problem with a part in fixed point. Its run ([`crate::fixed_run`]) and the parts' modules send
+/// values both ways, and each side works out the flux of a cut face for itself, in its own format. What one side
+/// loses is then not to the bit what the other gains, so nothing is claimed to be conserved. (REQ-SP-3 asks for
+/// one flux per face from the owner; in fixed point that is still to be made.)
+pub(crate) fn exchange_values(demand: &mut Demand) {
+    for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
+        f.flux_form = false;
+        f.conserved = None;
+    }
 }
 
 /// What a template's stability conditions give for a problem's values, and the most small steps a place takes
@@ -2674,6 +2745,10 @@ impl PartitionPlan {
             conversion: match eq.get("conversion") {
                 None => None,
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "conversion")?),
+            },
+            sums: match eq.get("sums") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "sums")?),
             },
             task_metric: match eq.get("metric") {
                 None => None,
