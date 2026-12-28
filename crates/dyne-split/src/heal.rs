@@ -576,7 +576,7 @@ fn split_leaving_out(devices: &DeviceMapInput, resource: &Resource, s: &Suspend,
     left_out.extend(part.plan.suspended.iter().map(|(u, reason, text)| Suspended { unit: old[*u as usize], reason: reason.clone(), text: text.clone() }));
     left_out.sort_by_key(|x| x.unit);
     crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
-    part.demand = crate::matching::Demand::from_graph(s.graph);
+    part.demand = std::sync::Arc::new(crate::matching::Demand::from_graph(s.graph));
     if !part.plan.decisions.iter().any(|d| d.rule == "W_DEGRADED") {
         part.plan.decisions.push(suspended_decision(&left_out));
     }
@@ -635,7 +635,7 @@ pub fn partition_observed(
             }
             let mut part = (s.split)(&reduced, &devices.with_observed(reachable))?;
             crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
-            part.demand = crate::matching::Demand::from_graph(s.graph);
+            part.demand = std::sync::Arc::new(crate::matching::Demand::from_graph(s.graph));
             part.plan.decisions.push(suspended_decision(&left_out));
             if left_out.iter().any(|x| x.reason == "global") {
                 mark_global_lost(&mut part.plan, None, "E_INFEASIBLE_COMPUTE");
@@ -772,7 +772,7 @@ fn split_without_global(devices: &DeviceMapInput, resource: &Resource, s: &Suspe
     left_out.extend(part.plan.suspended.iter().map(|(u, reason, text)| Suspended { unit: old[*u as usize], reason: reason.clone(), text: text.clone() }));
     left_out.sort_by_key(|x| x.unit);
     crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
-    part.demand = crate::matching::Demand::from_graph(s.graph);
+    part.demand = std::sync::Arc::new(crate::matching::Demand::from_graph(s.graph));
     mark_global_lost(&mut part.plan, device, why.code.as_str());
     Some((part, unreachable))
 }
@@ -826,6 +826,13 @@ struct SideBySide<'a> {
 fn splits_at_once(units: usize) -> usize {
     let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
     processors.min((2_000_000 / units.max(1)).max(1))
+}
+
+/// Lets `part` use the matcher's view of the graph that `main` has, if it is the same: one copy for all plans.
+fn share_demand(part: &mut Partitioned, main: &Partitioned) {
+    if !std::sync::Arc::ptr_eq(&part.demand, &main.demand) && part.demand == main.demand {
+        part.demand = main.demand.clone();
+    }
 }
 
 /// [`prepare_with`]; `ahead`: the ordinary splits of the fallback plans are made side by side. The result is the
@@ -895,6 +902,7 @@ fn prepare(
                 }
             }
             let mut part = part;
+            share_demand(&mut part, &partitioned);
             let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
             for (p, on) in checkpoint_on.iter().enumerate() {
                 part.plan.parts[p].checkpoint_on = on.clone();

@@ -910,9 +910,11 @@ pub fn build_plan_with_means(
         }
     }
     // guarantees
+    let in_fixed_point = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
     let mut conservation: Vec<Conservation> = Vec::new();
     for i in &m.interfaces {
-        if i.kind != Kind::Flux {
+        // (a part in fixed point rounds the other side's value and works out the flux itself: nothing is shared)
+        if i.kind != Kind::Flux || in_fixed_point {
             continue;
         }
         for &f in &i.fields {
@@ -929,8 +931,7 @@ pub fn build_plan_with_means(
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime {
-            let fixed = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
-            Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
+            Some(options.realtime_tolerance.unwrap_or(if in_fixed_point { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
             global.as_ref().map(|_| options.tolerance)
         },
@@ -1251,6 +1252,18 @@ fn decisions(
             text: format!("Devices {} get no part: the mandatory rules leave them no unit (for a device in the cloud: every unit has a coupling too fast for the way there).", ids.join(", ")),
         });
     }
+    if !m.other_format_devices.is_empty() {
+        let ids: Vec<String> = m.other_format_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        let used = m.parts.first().map_or("", |p| supply.devices[p.device].id.as_str());
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-DET-2".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("other_format_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
+        });
+    }
     for (code, message, evidence) in &m.refused {
         // the rule behind the error: the latency rule, the deadline and memory, the bandwidth, the power budget
         let (rule, source) = match code.as_str() {
@@ -1271,7 +1284,7 @@ fn decisions(
             text: format!("A split over another number of devices was not possible: {message}."),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,
@@ -1997,7 +2010,8 @@ pub struct Partitioned {
     pub resource_yaml: String,
     pub matching: Matching,
     /// The matcher's view of the graph and of the devices, for running the plan.
-    pub demand: Demand,
+    /// Shared: the fallback plans of a split are plans of the same graph ([`crate::heal`]).
+    pub demand: alloc::sync::Arc<Demand>,
     pub supply: Supply,
 }
 
@@ -2056,14 +2070,16 @@ pub fn partition_graph(
     if direct {
         demand.edges.edit(|e| e.span = 1);
     }
-    let mut matching = crate::matching::match_split(&demand, &supply, settings);
+    // a model with a format of its own is computed in that; a graph given directly has no arithmetic
+    let split = if options.model_dtype.is_some() || direct { crate::matching::match_split } else { crate::matching::match_one_format };
+    let mut matching = split(&demand, &supply, settings);
     let mut supply = supply;
     if power {
         // the same matching over the paths of least power; the better of the two is taken (the fastest paths
         // when equal), and its failure is reported only if both fail
         let frugal = Supply::from_device_graph_least_power(&device_graph);
         if frugal != supply {
-            let other = crate::matching::match_split(&demand, &frugal, settings);
+            let other = split(&demand, &frugal, settings);
             let take = match (&matching, &other) {
                 (Ok(a), Ok(b)) => b.objective < a.objective,
                 (Err(_), Ok(_)) => true,
@@ -2075,7 +2091,22 @@ pub fn partition_graph(
             }
         }
     }
-    let matching = matching?;
+    let mut matching = matching?;
+    // a run with a fixed-point device sends values, not fluxes: the split is made again for what it sends (or, if
+    // that one has no such device, the split found is counted so)
+    let mut values = demand.clone();
+    let formats = |m: &Matching| -> Vec<crate::device_map::Numeric> { m.parts.iter().map(|p| supply.devices[p.device].numeric).collect() };
+    if options.model_dtype.is_none() && values.exchange_for(formats(&matching)) {
+        matching = match split(&values, &supply, settings) {
+            Ok(m) if demand.clone().exchange_for(formats(&m)) => m,
+            _ => {
+                let counted = crate::matching::describe_assignment(&values, &supply, settings, &matching.device)?;
+                Matching { label: matching.label, unreachable_devices: matching.unreachable_devices, ruled_out_devices: matching.ruled_out_devices, other_format_devices: matching.other_format_devices, refused: matching.refused, ..counted }
+            }
+        };
+        demand = values;
+    }
+    let matching = matching;
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),
@@ -2095,7 +2126,7 @@ pub fn partition_graph(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2122,6 +2153,9 @@ fn partition_with_global_units(
     let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
     // the memory the global units need, and what each part sends them and reads from them (a unit once)
     let is_global = |u: u64| global_units.binary_search(&u).is_ok();
+    // an exact run stays with the parts' number format ([`crate::matching::match_one_format`])
+    let one_format = settings.mode != crate::matching::Mode::Realtime && options.model_dtype.is_none() && !provenance.given_directly;
+    let same_format = |d: &crate::matching::SupplyDevice| !one_format || part_device.iter().all(|&p| crate::matching::formats_go_together(supply.devices[p].numeric, d.numeric));
     let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum::<u64>()
         + graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| global_units.iter().any(|u| (a..=b).contains(u)))).map(|w| w.bytes).sum::<u64>();
     let part = out.plan.part_of_units_partial(graph.len());
@@ -2209,7 +2243,7 @@ fn partition_with_global_units(
                 && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
                 && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
         });
-        if !dev.alive || !allowed || held.saturating_add(needed) > limit {
+        if !dev.alive || !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;
@@ -2318,7 +2352,7 @@ fn partition_with_global_units(
             supply.devices[d].id
         ),
     });
-    out.demand = Demand::from_graph(graph);
+    out.demand = alloc::sync::Arc::new(Demand::from_graph(graph));
     Ok(out)
 }
 

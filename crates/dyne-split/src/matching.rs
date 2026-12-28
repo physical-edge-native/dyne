@@ -311,6 +311,18 @@ impl Demand {
         (0..parts).map(|p| m.most(p)).collect()
     }
 
+    /// The form of exchange of a run over devices of these number formats: with a fixed-point one among them every
+    /// part sends its values, in its own format, over every interface, and no flux ([`crate::fixed_run`]). Says
+    /// whether that changed something.
+    pub fn exchange_for(&mut self, formats: impl IntoIterator<Item = crate::device_map::Numeric>) -> bool {
+        let fixed = formats.into_iter().any(|n| matches!(n, crate::device_map::Numeric::Fixed { .. }));
+        let changes = fixed && self.fields.iter().any(|f| f.flux_form);
+        if changes {
+            self.fields.iter_mut().for_each(|f| f.flux_form = false);
+        }
+        changes
+    }
+
     /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
     pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
         let own = self.entries(src);
@@ -865,6 +877,9 @@ pub struct Matching {
     /// Those of `unused_devices` that the mandatory rules leave without a unit: no unit is allowed on them (the
     /// cloud rule, REQ-MAP-10), or every split tried that keeps the rules leaves them empty.
     pub ruled_out_devices: Vec<usize>,
+    /// The devices that would be alive for this model but compute in another number format than the ones used
+    /// ([`match_one_format`]), in increasing order.
+    pub other_format_devices: Vec<usize>,
     /// With `parts = auto`: why splits over other numbers of devices were not possible, one entry per rule that
     /// stood in the way: the error's code, its message and its details as (name, value in JSON).
     pub refused: Vec<(String, String, Vec<(String, String)>)>,
@@ -3379,6 +3394,64 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
     }
 }
 
+/// Whether two devices can take part in one exact run: their formats give the same bits (REQ-DET-2), or one is a
+/// fixed-point format, whose exact run goes with 64-bit floating point under a stated bound.
+pub(crate) fn formats_go_together(a: crate::device_map::Numeric, b: crate::device_map::Numeric) -> bool {
+    use crate::device_map::Numeric as N;
+    let wide = |n: N| matches!(n, N::F64 | N::Fixed { .. });
+    a == b || (wide(a) && wide(b))
+}
+
+/// [`match_split`] in exact mode for a model that has no number format of its own, so that every device computes in
+/// its own: only devices whose formats go together get parts. Of several such groups the one with the shortest step
+/// is taken (the one with the first device among equals); the devices of the others are recorded.
+///
+/// Errors: `E_MODE_UNSUPPORTED` when only a split over devices of different formats keeps the rules; the error of
+/// [`match_split`] when none does.
+pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (d, x) in supply.devices.iter().enumerate().filter(|(_, x)| x.alive) {
+        match groups.iter_mut().find(|g| formats_go_together(supply.devices[g[0]].numeric, x.numeric)) {
+            Some(g) => g.push(d),
+            None => groups.push(vec![d]),
+        }
+    }
+    if groups.len() < 2 || settings.mode == Mode::Realtime {
+        return match_split(demand, supply, settings);
+    }
+    let mut best: Option<Matching> = None;
+    for g in &groups {
+        let mut only = supply.clone();
+        only.devices.iter_mut().enumerate().for_each(|(d, x)| x.alive = g.contains(&d));
+        let Ok(mut m) = match_split(demand, &only, settings) else { continue };
+        m.other_format_devices = groups.iter().filter(|o| *o != g).flatten().copied().collect();
+        m.other_format_devices.sort_unstable();
+        // (the time before the balance: a group of one device is always in balance)
+        let key = |m: &Matching| (m.objective.weighted, m.objective.t_exact.clone(), m.objective.clone());
+        if best.as_ref().is_none_or(|b| key(&m) < key(b)) {
+            best = Some(m);
+        }
+    }
+    if let Some(m) = best {
+        return Ok(m);
+    }
+    let mixed = match_split(demand, supply, settings)?;
+    let of = |p: &PartInfo| &supply.devices[p.device];
+    let first = of(&mixed.parts[0]);
+    let other = mixed.parts.iter().map(of).find(|d| !formats_go_together(d.numeric, first.numeric));
+    let Some(other) = other else { return Ok(mixed) };
+    Err(SplitError::mode_unsupported(
+        "exact",
+        format!(
+            "the model needs devices of different number formats together (`{}` computes in {}, `{}` in {}), and no exact run gives the bits of one device over them: use one format on all of them (`numeric` in the device map) or the realtime mode",
+            first.id,
+            first.numeric.name(),
+            other.id,
+            other.numeric.name()
+        ),
+    ))
+}
+
 /// [`match_split`] with the first search, or with `by_memory` the second one ([`packing`]).
 fn match_groups(demand: &Demand, supply: &Supply, settings: &Settings, by_memory: bool) -> Result<Matching, MatchError> {
     let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
@@ -4097,6 +4170,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         unused_devices,
         unreachable_devices: Vec::new(),
         ruled_out_devices: Vec::new(),
+        other_format_devices: Vec::new(),
         refused: Vec::new(),
         global_fields,
         t_denominator: ctx.t_den,
