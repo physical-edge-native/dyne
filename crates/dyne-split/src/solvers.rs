@@ -327,3 +327,25 @@ pub fn poisson_constants(instance: &crate::template::ProblemInstance, f: &[f64])
     let scale = dx * dx / (2.0 * instance.grid.len() as f64);
     f.iter().map(|x| scale * x).collect()
 }
+
+/// Solves `-laplace(u) = f` on `instance`'s grid as `plan` says, from the source term at every grid point: the
+/// checked way to [`crate::global::solve_plan`], which sees only the graph. In the graph an edge that is kept at 0
+/// and an insulated edge look the same (no coupling leaves the grid), and the solve treats both as 0 outside; so
+/// a problem with another boundary than `fixed`, or with solid cells, is `E_MODE_UNSUPPORTED` here.
+#[cfg(feature = "std")]
+pub fn solve_poisson(instance: &crate::template::ProblemInstance, demand: &crate::matching::Demand, plan: &crate::plan::PartitionPlan, source: &[f64], use_global: bool) -> Result<crate::global::GlobalRun, SplitError> {
+    check_poisson(instance)?;
+    crate::global::solve_plan(demand, plan, &poisson_constants(instance, source), use_global)
+}
+
+/// Whether [`crate::global`]'s solves compute this Poisson problem: `E_MODE_UNSUPPORTED` when its boundary is not
+/// `fixed` (0 outside the grid) or it has solid cells.
+pub fn check_poisson(instance: &crate::template::ProblemInstance) -> Result<(), SplitError> {
+    if instance.boundary != Boundary::Fixed {
+        return Err(unsupported("a Poisson problem whose edge is not kept at 0 (boundary \"fixed\"): the solve would take 0 outside all the same"));
+    }
+    if instance.solid.is_some() {
+        return Err(unsupported("a Poisson problem with solid cells"));
+    }
+    Ok(())
+}
