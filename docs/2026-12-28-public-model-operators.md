@@ -222,7 +222,7 @@ The coupling graph of the whole models, with one unit per token or image row (re
 |---|---:|---:|---:|---:|
 | ResNet-18, along the image rows | 837 | 2,377 | 3 s | 125 MiB |
 | DistilBERT SST-2, 16 tokens, along the tokens | 1,314 | 6,498 | 2 s | 19 MiB |
-| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 14 s | 903 MiB |
+| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 14 s | 325 MiB |
 
 `dyne partition` of the whole SmolVLA over four devices of 16 GB: 17,595 units, 433 s (with other programs running),
 at most 1,142 MiB. The split run of that plan on the exported inputs has the bits of one device and held at most
