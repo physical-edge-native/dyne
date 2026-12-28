@@ -2443,13 +2443,24 @@ fn partition_or_describe(
         .zip(&supply.modules)
         .filter_map(|(d, m)| m.as_ref().filter(|m| d.alive && m.room(limit(d)) == 0).map(|m| format!("{} may use {} bytes and the smallest module needs {}", d.id, limit(d), least(m))))
         .collect();
-    let (mut matching, mut supply_used) = matched(&demand).map_err(|mut e| {
+    let explained = |mut e: SplitError| {
         if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
             let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
             e.message = format!("{} (these are bytes of the units' values; a part on a microcontroller is a module that holds at most {most} units{})", e.message, if too_small.is_empty() { String::new() } else { format!("; {}", too_small.join("; ")) });
         }
         e
-    })?;
+    };
+    // the hash of a large graph takes as long as a part of the matching: beside it, on a thread of its own
+    let (found, graph_sha256) = if graph.len() + graph.couplings().len() > 200_000 {
+        std::thread::scope(|scope| {
+            let hash = scope.spawn(|| crate::dcg::sha256_hex(graph));
+            let found = matched(&demand);
+            (found, hash.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        })
+    } else {
+        (matched(&demand), String::new())
+    };
+    let (mut matching, mut supply_used) = found.map_err(explained)?;
     let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
     if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
         // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
@@ -2467,7 +2478,7 @@ fn partition_or_describe(
     let supply = supply_used;
     let mut options = options.clone();
     options.input = PlanInput {
-        graph_sha256: crate::dcg::sha256_hex(graph),
+        graph_sha256: if graph_sha256.is_empty() { crate::dcg::sha256_hex(graph) } else { graph_sha256 },
         template_sha256: provenance.template_sha256.clone(),
         instance_sha256: provenance.instance_sha256.clone(),
         device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),

@@ -343,7 +343,6 @@ impl<'a> From<&'a RunList<usize>> for Devices<'a> {
 /// What the devices of a split hold and have sent.
 struct Split<'g> {
     nd: usize,
-    words: usize,
     /// the device of every point, and per value the first of its points
     device_of_point: Devices<'g>,
     points: Vec<Option<usize>>,
@@ -352,7 +351,8 @@ struct Split<'g> {
     /// per value given or computed: the device of each element (empty before it is computed and after its last
     /// reader, then counted in `kept`)
     owner: Vec<Vec<u32>>,
-    /// per value given or computed: for each element, one bit per device that holds a copy without owning it
+    /// per value given or computed: for each element, one bit per device that holds a copy without owning it (bit
+    /// `element * nd + device`; empty until there is a copy)
     held: Vec<Vec<u64>>,
     /// per stored value: the elements every device has read
     marks: Vec<Marks>,
@@ -399,7 +399,7 @@ impl Split<'_> {
             }
             None => vec![FREE; len],
         };
-        self.held[v] = vec![0; len * self.words];
+        self.held[v] = Vec::new();
     }
 
     /// The error terms of value `v` are there from now on: each on the device that computed the element.
@@ -434,7 +434,7 @@ impl Split<'_> {
         for (w, &word) in self.held[v].iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
-                let d = (w % self.words) * 64 + bits.trailing_zeros() as usize;
+                let d = (w * 64 + bits.trailing_zeros() as usize) % self.nd;
                 out[d] += self.bytes[v];
                 bits &= bits - 1;
             }
@@ -467,15 +467,19 @@ impl Split<'_> {
             }
             return;
         }
-        let (word, bit) = (re * self.words + d as usize / 64, 1u64 << (d % 64));
         let owner = self.owner[rv].get(re).copied().unwrap_or(FREE);
         if owner == d {
             return;
         }
-        if self.held[rv][word] & bit != 0 {
+        let at = re * self.nd + d as usize;
+        if self.held[rv].is_empty() {
+            self.held[rv] = vec![0; (self.owner[rv].len() * self.nd).div_ceil(64)];
+        }
+        let (word, bit) = (&mut self.held[rv][at / 64], 1u64 << (at % 64));
+        if *word & bit != 0 {
             return;
         }
-        self.held[rv][word] |= bit;
+        *word |= bit;
         if owner != FREE {
             self.forward[owner as usize * self.nd + d as usize] += self.bytes[rv];
         }
@@ -574,6 +578,36 @@ impl<'g> Held<'g> {
             Held::Wide(x) => x.len(),
             Held::Narrow(x) => x.len(),
         }
+    }
+}
+
+/// The parts of the input a convolution's outputs read: per output position, the kernel positions inside the input and the
+/// input positions under them ([`crate::opgraph::Window::taps`]).
+struct Patches {
+    taps: Vec<Vec<(u32, u32)>>,
+}
+
+impl Patches {
+    /// The input's numbers under the kernel for the `width` output positions from `s0` on, zero outside the input: a row per
+    /// (input channel, kernel position) and a column per output position, or the other way round (`turned`).
+    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), s0: usize, width: usize, turned: bool) {
+        let line = channels * ksz;
+        into.clear();
+        into.resize(line * width, T::default());
+        for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
+            for c in 0..channels {
+                for &(kp, at) in taps {
+                    let q = c * ksz + kp as usize;
+                    into[if turned { s * line + q } else { q * width + s }] = input[c * isz + at as usize];
+                }
+            }
+        }
+    }
+
+    /// `count` rows of output positions with their taps: (row, (position, taps)...).
+    #[allow(clippy::type_complexity)]
+    fn rows(&self, count: usize) -> impl Iterator<Item = (usize, std::iter::Enumerate<std::slice::Iter<'_, Vec<(u32, u32)>>>)> {
+        (0..count).map(|row| (row, self.taps.iter().enumerate()))
     }
 }
 
@@ -1162,7 +1196,7 @@ impl<'g> State<'g> {
                 self.give_back(&done[k]);
                 continue;
             }
-            if self.products(k) {
+            if self.products(k) || self.convolution(k) {
                 self.close_stored(k)?;
                 self.weigh(k);
                 self.give_back(&done[k]);
@@ -1480,6 +1514,210 @@ impl<'g> State<'g> {
         true
     }
 
+    /// What convolution `k` needs to be computed by blocks; `None` if it is to be computed element by element.
+    fn patches(&self, k: usize) -> Option<Patches> {
+        let g = self.g;
+        let Op::Conv { x, w, b, win, .. } = &g.nodes[k].op else { return None };
+        if self.by_element || self.outside.is_some() || g.values[g.nodes[k].out].int {
+            return None;
+        }
+        // each sum is one operand's, and of one element of it
+        let (rx, rw) = (self.roots(*x), self.roots(*w));
+        let rb = b.map_or(Vec::new(), |b| self.roots(b));
+        if rx.iter().any(|r| rw.contains(r)) || rb.iter().any(|r| rx.contains(r) || rw.contains(r)) || !self.each_once(*x) || !self.each_once(*w) {
+            return None;
+        }
+        // a position of the kernel over the padding counts as a zero in the products below, which leaves a sum as it is
+        // (no sum is -0, since each begins at +0) unless it is multiplied by a number that is not finite
+        if !(0..g.values[*w].len()).all(|e| self.pk(*w, e).is_finite()) {
+            return None;
+        }
+        let taps = (0..win.out_len())
+            .map(|sp| {
+                let mut of = Vec::new();
+                win.taps(sp, |kp, at| of.push((kp as u32, at as u32)));
+                of
+            })
+            .collect();
+        Some(Patches { taps })
+    }
+
+    /// Computes convolution `k` as products of its kernels with patches of the input, with the bits and, on a split, the
+    /// readings of [`State::forward`]. `false`: the node is to be computed element by element.
+    fn convolution(&mut self, k: usize) -> bool {
+        let Some(patches) = self.patches(k) else { return false };
+        let done = match self.f {
+            Format::F32 => self.convolution_in::<f32>(k, &patches).map(|x| Held::Narrow(Cow::Owned(x))),
+            Format::F64 => self.convolution_in::<f64>(k, &patches).map(|x| Held::Wide(Cow::Owned(x))),
+        };
+        let Some(out) = done else { return false };
+        self.val[self.g.nodes[k].out] = out;
+        true
+    }
+
+    fn convolution_in<T: Real>(&mut self, k: usize, patches: &Patches) -> Option<Vec<T>> {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::Conv { x, w, b, group, win } = &g.nodes[k].op else { return None };
+        let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+        let (m, cg, per_group) = (wd[0], wd[1], wd[0] / group);
+        let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+        let line = cg * ksz;
+        let mut result = vec![T::default(); g.values[out].len()];
+        let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let mut patch: Vec<T> = Vec::new();
+        for gi in 0..*group {
+            let kernels: Vec<T> = (0..per_group * line).map(|e| T::of(self.pk(*w, gi * per_group * line + e))).collect::<Option<_>>()?;
+            for n in 0..xd[0] {
+                let input: Vec<T> = (0..cg * isz).map(|e| T::of(self.pk(*x, (n * xd[1] + gi * cg) * isz + e))).collect::<Option<_>>()?;
+                let first = (n * m + gi * per_group) * osz;
+                for s0 in (0..osz).step_by(step) {
+                    let width = step.min(osz - s0);
+                    // row (channel, kernel position), column (output position)
+                    patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
+                    add_products(&kernels, line, 0, &patch, width, &mut result[first..first + per_group * osz], osz, s0);
+                }
+            }
+        }
+        if self.split.is_some() {
+            let nd = self.split.as_ref().map_or(0, |s| s.nd);
+            let mut by_input = vec![usize::MAX; nd * isz];
+            let mut by_kernel = vec![usize::MAX; nd * ksz];
+            for (row, of_row) in patches.rows(xd[0] * m) {
+                let (n, o) = (row / m, row % m);
+                let (gi, set) = (o / per_group, n * group + o / per_group);
+                for (sp, taps) in of_row {
+                    let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][row * osz + sp]);
+                    if d == FREE {
+                        continue;
+                    }
+                    for &(kp, at) in taps {
+                        let (kp, at) = (kp as usize, at as usize);
+                        if std::mem::replace(&mut by_kernel[d as usize * ksz + kp], row) != row {
+                            for c in 0..cg {
+                                let (rv, re) = g.root(*w, (o * cg + c) * ksz + kp);
+                                self.split.as_mut().expect("a split").read(d, rv, re);
+                            }
+                        }
+                        if std::mem::replace(&mut by_input[d as usize * isz + at], set) != set {
+                            for c in 0..cg {
+                                let (rv, re) = g.root(*x, (n * xd[1] + gi * cg + c) * isz + at);
+                                self.split.as_mut().expect("a split").read(d, rv, re);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(b) = b {
+            for (i, y) in result.iter_mut().enumerate() {
+                let d = self.split.as_ref().map_or(0, |s| s.owner[out][i]);
+                *y = *y + T::of(self.rd(d, *b, i / osz % m))?;
+            }
+        }
+        Some(result)
+    }
+
+    /// The backward computation of convolution `k` by blocks, as [`State::products_back`] for products.
+    fn convolution_back(&mut self, k: usize) -> bool {
+        let out = self.g.nodes[k].out;
+        // (a term of an error that is not finite: see [`State::patches`])
+        if !matches!(self.g.nodes[k].op, Op::Conv { .. }) || !(0..self.grad[out].len()).all(|e| self.grad[out].get(e).is_finite()) {
+            return false;
+        }
+        let Some(patches) = self.patches(k) else { return false };
+        match self.f {
+            Format::F32 => self.convolution_back_in::<f32>(k, &patches),
+            Format::F64 => self.convolution_back_in::<f64>(k, &patches),
+        }
+        true
+    }
+
+    fn convolution_back_in<T: Real>(&mut self, k: usize, patches: &Patches) {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::Conv { x, w, b, group, win } = &g.nodes[k].op else { return };
+        let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+        let (m, cg, per_group) = (wd[0], wd[1], wd[0] / group);
+        let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+        let line = cg * ksz;
+        let of = |x: f64| T::of(x).expect("a number of the format");
+        let takes = |st: &Self, v: usize| st.roots(v).iter().any(|&r| st.grad[r].len() > 0);
+        let (to_w, to_x) = (takes(self, *w), takes(self, *x));
+        let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let mut patch: Vec<T> = Vec::new();
+        for n in 0..xd[0] {
+            for gi in 0..*group {
+                let (w0, x0) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz);
+                let errors: Vec<T> = (0..per_group * osz).map(|e| of(self.grad[out].get((n * m + gi * per_group) * osz + e))).collect();
+                if to_w {
+                    // a kernel's number sums over the output positions: error * input
+                    let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
+                    let mut sums: Vec<T> = (0..per_group * line).map(|e| of(self.error_at(*w, w0 + e))).collect();
+                    for s0 in (0..osz).step_by(step) {
+                        patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(osz - s0), true);
+                        add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
+                    }
+                    sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(*w, w0 + e, v.into()));
+                }
+                if to_x {
+                    // an input's number sums over the output channels, then over the output positions: kernel * error; all
+                    // input channels at one position at the same time
+                    let kernels: Vec<T> = (0..per_group * line).map(|e| (e / line, e % line)).map(|(o, e)| of(self.pk(*w, w0 + (o * cg + e % cg) * ksz + e / cg))).collect();
+                    let mut sums: Vec<T> = (0..cg * isz).map(|e| of(self.error_at(*x, x0 + e % cg * isz + e / cg))).collect();
+                    for (kernel, errors) in kernels.chunks_exact(line.max(1)).zip(errors.chunks_exact(osz.max(1))) {
+                        for (taps, &error) in patches.taps.iter().zip(errors) {
+                            for &(kp, at) in taps {
+                                let (kp, at) = (kp as usize * cg, at as usize * cg);
+                                for (s, &w) in sums[at..at + cg].iter_mut().zip(&kernel[kp..kp + cg]) {
+                                    *s = *s + w * error;
+                                }
+                            }
+                        }
+                    }
+                    sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(*x, x0 + e % cg * isz + e / cg, v.into()));
+                }
+            }
+        }
+        let Some(nd) = self.split.as_ref().map(|s| s.nd) else {
+            if let Some(b) = b {
+                (0..g.values[out].len()).for_each(|i| self.put(0, *b, i / osz % m, self.grad[out].get(i)));
+            }
+            return;
+        };
+        // the terms every device gives: to a kernel's number per output channel, to an input's number per group
+        let mut to_kernel = vec![0u64; nd * ksz];
+        let mut to_input = vec![0u64; nd * isz];
+        for (row, of_row) in patches.rows(xd[0] * m) {
+            let (n, o) = (row / m, row % m);
+            let gi = o / per_group;
+            for (sp, taps) in of_row {
+                let i = row * osz + sp;
+                let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][i]);
+                if let Some(b) = b {
+                    self.put(d, *b, o, self.grad[out].get(i));
+                }
+                if d == FREE {
+                    continue;
+                }
+                for &(kp, at) in taps {
+                    to_kernel[kp as usize * nd + d as usize] += 1;
+                    to_input[at as usize * nd + d as usize] += 1;
+                }
+            }
+            for (kp, count) in to_kernel.chunks_exact(nd).enumerate() {
+                (0..cg).for_each(|c| self.count_terms(count, *w, (o * cg + c) * ksz + kp));
+            }
+            to_kernel.fill(0);
+            if (o + 1) % per_group == 0 {
+                for (at, count) in to_input.chunks_exact(nd).enumerate() {
+                    (0..cg).for_each(|c| self.count_terms(count, *x, (n * xd[1] + gi * cg + c) * isz + at));
+                }
+                to_input.fill(0);
+            }
+        }
+    }
+
     /// The backward computation of `Softmax` node `k` row by row, as [`State::products_back`] for products.
     fn softmax_back(&mut self, k: usize) -> bool {
         match self.f {
@@ -1664,7 +1902,6 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             if nd > u32::MAX as usize / 2 {
                 return Err(bad("device_of_point", "a device number is too large"));
             }
-            let words = nd.div_ceil(64);
             let mut points = vec![None; g.values.len()];
             for r in &ranges {
                 points[r.value] = Some(r.first);
@@ -1673,7 +1910,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
-            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
+            let mut split = Split { nd, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
             g.inputs.iter().for_each(|&v| split.open(v, g.values[v].len()));
             Some(split)
         }
@@ -1843,7 +2080,7 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
         }
         st.open_errors(out);
         node.op.operands().into_iter().for_each(|v| st.open_errors(v));
-        let by_blocks = !st.by_element && (st.products_back(k) || st.softmax_back(k));
+        let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
         for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
             let (y, gi) = (st.val[out].get(i), st.grad[out].get(i));
             let d = match &st.split {

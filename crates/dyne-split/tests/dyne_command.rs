@@ -638,14 +638,18 @@ fn the_split_says_what_its_plan_does_not_have() {
     let (advection, boards) = (dir.join("advection.toml"), dir.join("boards.yaml"));
     std::fs::write(&advection, "[problem]\nkind = \"advection_upwind\"\ngrid = [24, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 3\n\n[flow]\nvelocity = [1, 0]\n").unwrap();
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
+    let poisson = dir.join("poisson.toml");
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
     let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
     std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
-    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    for (k, (input, mode, noted)) in [(s(&poisson), "realtime", true), (s(&advection), "realtime", false), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
         if noted {
             assert!(fails(&["run", s(&out)], "E_MODE_UNSUPPORTED").contains("the realtime run is for"));
+        } else if mode == "realtime" {
+            ok(&["run", s(&out)]);
         } else {
             ok(&["run", s(&out), "--verify-single"]);
         }
@@ -1338,14 +1342,14 @@ fn a_microcontrollers_module_is_replaced_by_one_of_the_same_interface() {
     ok(&["verify", s(&out)]);
     // the two builds run together
     assert!(ok(&["run", s(&out), "--verify-single"]).contains("the parts' modules on simulated boards give the same values bit for bit: yes"));
-    // a module of another coefficient exchanges in the same form too; the run then says that its values differ
+    // a module of another coefficient is refused: both sides of a cut work out its flux, and would get different ones
     let warm = dir.join("warm");
     std::fs::write(&heat, HEAT.replace("alpha = 0.5", "alpha = 0.25")).unwrap();
     ok(&["partition", s(&heat), "--devices", s(&boards), "-o", s(&warm)]);
-    assert!(replace(&std::fs::read(warm.join("parts/part-0001.wasm")).unwrap()).status.success());
+    let o = replace(&std::fs::read(warm.join("parts/part-0001.wasm")).unwrap());
+    assert!(!o.status.success() && text(&o.stderr).contains("E_INTERFACE_MISMATCH"), "{}", text(&o.stderr));
     ok(&["verify", s(&out)]);
-    let o = dyne(&["run", s(&out), "--verify-single"]);
-    assert!(!o.status.success(), "{}", text(&o.stdout));
+    ok(&["run", s(&out), "--verify-single"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

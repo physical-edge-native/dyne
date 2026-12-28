@@ -107,8 +107,8 @@ impl Load {
 
     /// `bytes` more (or fewer) are received from unit `from`.
     fn receive(&mut self, ctx: &Ctx, s: &mut Stamps, from: usize, bytes: i128) {
-        match ctx.held_span.get(from) {
-            Some(Some((first, last))) => s.all.add(bytes, *first, *last),
+        match ctx.spans.of_unit(from).map(|k| ctx.spans.span(k)) {
+            Some((first, last)) => s.all.add(bytes, first, last),
             _ => self.received = (self.received as i128 + bytes) as u64,
         }
     }

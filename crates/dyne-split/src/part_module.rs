@@ -315,10 +315,10 @@ fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
 
 /// The form a part's module exchanges in (REQ-OPS-2): the part, its units, its links, the grid the units' numbers are
 /// of, which units go over which link each way, and what decides the flux of a cut face, which both sides work out for
-/// themselves: the solver's model, the part's number format and its neighbours'. The coefficients and the initial
-/// values are not in it.
+/// themselves: the solver's model, its coefficient, the part's number format and its neighbours'. (Transport by a
+/// flow exchanges values alone: its coefficients are not in it.) The initial values are not in it.
 fn interface_form(c: &BoardConfig) -> Json {
-    use dyne_wire::abi::split::{CFG_CLEAR, CFG_FRAC_BITS, CFG_INT_BITS, CFG_MODEL, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
+    use dyne_wire::abi::split::{CFG_BITS_HI, CFG_CLEAR, CFG_EXACT, CFG_FRAC_BITS, CFG_INT_BITS, CFG_LEAPFROG, CFG_MODEL, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_R, CFG_SEND, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
     let pair = |a: u64, b: u64| Json::Array(std::vec![Json::UInt(a), Json::UInt(b)]);
     let mut units: Vec<(u64, u64)> = Vec::new();
     for &v in &c.own {
@@ -329,14 +329,29 @@ fn interface_form(c: &BoardConfig) -> Json {
     }
     let exchange = |k: u32| (CFG_SEND..CFG_CLEAR).contains(&k);
     let grid = |k: u32| [CFG_NX, CFG_NY, CFG_NZ, CFG_NDIM].contains(&k);
-    let format = |k: u32| [CFG_MODEL, CFG_INT_BITS, CFG_FRAC_BITS].contains(&k);
+    let format = |k: u32| [CFG_MODEL, CFG_LEAPFROG, CFG_INT_BITS, CFG_FRAC_BITS].contains(&k);
     let of = |chosen: &dyn Fn(u32) -> bool| Json::Array(c.cfg.iter().filter(|(k, _)| chosen(*k)).map(|&(k, v)| pair(k as u64, v as u64)).collect());
+    // the coefficient of a flux, given exactly as the two halves of its bits (`CFG_BITS_HI`, then `CFG_EXACT + key`)
+    let model = c.cfg.iter().find(|(k, _)| *k == CFG_MODEL).map_or(0, |x| x.1 as u32);
+    let mut coefficient = Vec::new();
+    if model != MODEL_UPWIND && model != MODEL_UPWIND_SINGLE {
+        let mut high = 0u64;
+        for &(k, v) in &c.cfg {
+            match k {
+                CFG_BITS_HI => high = v as u64,
+                k if k == CFG_EXACT + CFG_R => coefficient = std::vec![Json::UInt(high << 32 | v as u64)],
+                CFG_R => coefficient = std::vec![Json::UInt(v.to_bits())],
+                _ => {}
+            }
+        }
+    }
     Json::object([
         ("part", Json::UInt(c.idx as u64)),
         ("units", Json::Array(units.into_iter().map(|(a, b)| pair(a, b)).collect())),
         ("links", Json::Array(c.links.iter().map(|&(id, e)| pair(id as u64, e as u64)).collect())),
         ("grid", of(&grid)),
         ("format", of(&format)),
+        ("coefficient_bits", Json::Array(coefficient)),
         ("exchange", of(&exchange)),
     ])
 }
