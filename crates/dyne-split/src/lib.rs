@@ -111,6 +111,8 @@ pub(crate) mod yaml;
 pub mod structure;
 #[cfg(feature = "std")]
 pub mod suspend;
+#[cfg(feature = "std")]
+pub mod verify_rules;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;

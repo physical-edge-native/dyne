@@ -569,7 +569,7 @@ impl PartitionSettings {
     }
 
     /// The settings of an iterative solve that were given, as canonical text; `None` when none was.
-    fn solve_text(&self) -> Option<String> {
+    pub(crate) fn solve_text(&self) -> Option<String> {
         let mut text = String::new();
         if let Some(t) = self.solve_tolerance {
             text += &format!("solve_tolerance={}\n", t.text());
@@ -1062,6 +1062,18 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
     Ok(Output { plan, graph, demand, blocks_only: false })
 }
 
+/// The graph of an output directory with every coupling written out.
+fn expanded_of(dir: &Path, out: &Output) -> Result<CouplingGraph, SplitError> {
+    if out.graph.blocks().is_empty() {
+        return Ok(out.graph.clone());
+    }
+    if let Some(onnx) = onnx_of(dir)? {
+        let full = crate::dense_stream::DenseStream::from_onnx_file(&onnx)?.to_network()?;
+        return crate::blocks::expand(&out.graph, &|block, row, col| full.weight(block, row as usize, col as usize));
+    }
+    expanded(&out.graph, std::fs::read(dir.join("model.dynm")).ok().as_deref())
+}
+
 /// `dyne verify out/`: the plan against the graph it was made from and against the files next to it.
 ///
 /// `E_PLAN_VERSION`, or `E_PLAN_INVALID` naming the rule and the place: the plan's exchange settings contradict
@@ -1104,8 +1116,23 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
             }
         }
     }
+    // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
+    let resource = crate::resource::Resource::parse(&read_text(&dir.join("resource.yaml"))?)?;
+    let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, &out)?) };
+    let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
+    let settings = if settings_path.exists() { Some(read_text(&settings_path)?) } else { None };
+    let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
+    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units };
+    let rules = crate::verify_rules::check(&out.plan, &given)?;
+    for (failed, file) in &out.plan.fallbacks {
+        let named = |e: SplitError| SplitError::plan_invalid("REQ-HEAL-1", file.clone(), format!("the plan without {failed}: {}", e.message));
+        let plan = read_text(&dir.join(file)).and_then(|t| PartitionPlan::from_json(&t)).map_err(named)?;
+        let mut without = resource.clone();
+        without.set_alive(failed, false)?;
+        crate::verify_rules::check(&plan, &crate::verify_rules::Given { resource: &without, ..given }).map_err(named)?;
+    }
     Ok(format!(
-        "plan in {}: {} parts, {} interfaces; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
+        "plan in {}: {} parts, {} interfaces; {rules}; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
         dir.display(),
         out.plan.parts.len(),
         out.plan.interfaces.len()
@@ -1383,6 +1410,17 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     let resource_path = dir.join("resource.yaml");
     let resource = if resource_path.exists() { Some(read_text(&resource_path)?) } else { None };
     let mut report = run_plan(&out.plan, &out.graph, &model, resource.as_deref(), settings)?;
+    // what was sent is what the plan's settings give (REQ-EXC-2). A solve ends when it has converged, not after a
+    // number of steps the plan could know: there one exchange is compared
+    if report.steps > 0 && !report.measured.is_empty() {
+        let expected = |steps: u64| Ok::<_, SplitError>(out.plan.expected_exchange(&out.demand, &out.plan.exchange_table(&out.demand)?, steps));
+        if report.solve.is_some() {
+            let one: Vec<_> = report.measured.iter().map(|&(i, from, to, bytes, n)| (i, from, to, bytes, n.min(1))).collect();
+            crate::verify_rules::exchanged_as_planned(&out.plan, &one, &expected(1)?)?;
+        } else {
+            crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
+        }
+    }
     if settings.verify_single && out.plan.mode == "exact" {
         // the parts' own modules, on simulated boards, must give the run's values
         if let Some(values) = crate::part_module::run_modules_of(dir, &out.plan, report.steps)? {
@@ -2488,8 +2526,10 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 None => {
                     let part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
                     // a plan for training keeps the options its split was counted with, for `dyne run`
-                    let task = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
-                    write_output_of(&out, &input, &devices, &part, &task, &graph_of(&input, &settings, &part)?)?;
+                    let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
+                    // and one with other settings than the defaults keeps them, for `dyne verify`
+                    kept.extend(crate::verify_rules::settings_file(&settings));
+                    write_output_of(&out, &input, &devices, &part, &kept, &graph_of(&input, &settings, &part)?)?;
                     part
                 }
             };
@@ -2518,7 +2558,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let report = train(&input, &devices, &settings, &run)?;
             let split_only: Vec<(&str, &str)> = options.iter().copied().filter(|(k, _)| !["--steps", "--rate", "--input-seed", "--target-seed"].contains(k)).collect();
             let flags: Vec<&str> = set.iter().copied().filter(|f| *f != "--verify-single").collect();
-            let more = [("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&split_only, &flags))];
+            let mut more = vec![("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&split_only, &flags))];
+            more.extend(crate::verify_rules::settings_file(&settings));
             write_output_of(&out, &input, &devices, &report.partitioned, &more, &graph_of(&input, &settings, &report.partitioned)?)?;
             report_warnings(&report.partitioned.plan);
             if report.verified == Some(false) {
