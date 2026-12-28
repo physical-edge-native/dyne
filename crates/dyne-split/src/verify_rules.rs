@@ -363,6 +363,9 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
         want.equivalence_reference = None;
         want.equivalence_tolerance = crate::rational::Rational::new(crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1);
     }
+    if replaced {
+        want.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
+    }
     differs("REQ-OPC-3", "fallback_blocks".to_string(), &!plan.fallback_blocks.is_empty(), &handed_over)?;
     differs("REQ-EX-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &want.equivalence)?;
     differs("REQ-EX-1", "guarantees.equivalence.reference".to_string(), &g.equivalence_reference, &want.equivalence_reference)?;

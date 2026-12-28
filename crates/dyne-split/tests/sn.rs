@@ -709,3 +709,23 @@ fn a_classical_part_that_misses_the_threshold_or_the_stability_check_is_refused(
     assert_eq!(c.replace_solver(2, &scaled(0.9), &decaying).unwrap().plan.guarantees.stability.status, "verified");
     assert_eq!(c.replace_solver(2, &scaled(1.5), &decaying).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
 }
+
+#[test]
+fn stability_is_worked_out_again_on_a_larger_domain() {
+    // half of the own value and 0.4 of each neighbour's: two places cannot grow (0.9), a longer line can (1.3)
+    let line = |n: usize| {
+        let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().map(|j| (j, if i == j { 0.5 } else { 0.4 })).collect()).collect();
+        Original::Linear(LinearModel { format: Format::F64, inputs: n, rows, constant: vec![0.0; n] })
+    };
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let s = Settings { recurrent: true, ..settings() };
+    let small = sn::convert(&line(2), &Places::sequence(2).unwrap(), &devices, &s).unwrap();
+    assert_eq!(small.plan.guarantees.stability.status, "verified");
+    let long = Places::sequence(20).unwrap();
+    assert_eq!(small.deploy(&long, &devices).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
+    let mut allowed = small.clone();
+    allowed.settings.allow_unverified = true;
+    assert_eq!(allowed.deploy(&long, &devices).unwrap().plan.guarantees.stability.status, "unverified");
+    // still two places: the same record as before
+    assert_eq!(small.deploy(&Places::sequence(2).unwrap(), &devices).unwrap().plan.guarantees.stability, small.plan.guarantees.stability);
+}

@@ -357,7 +357,8 @@ pub struct Guarantees {
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
     /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
-    /// which it reaches the solution of the plain single-device iteration. `None` otherwise.
+    /// which it reaches the solution of the plain single-device iteration. With a part whose solver was replaced by
+    /// a network: [`SAME_SOLVERS`], and no tolerance to the solver it had. `None` otherwise.
     pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
     /// For a model that was rebuilt and is compared by a measure (`equivalence` is `task_metric`): the measure.
@@ -1510,7 +1511,17 @@ fn decisions(
     out
 }
 
+/// The reference of a split with a replaced solver: the same solvers at the same units, run on one device.
+pub const SAME_SOLVERS: &str = "same_solvers_single_device";
+
 impl PartitionPlan {
+    /// Whether the parts compute the original's own steps with one device's result: an exact split of a model or
+    /// solver that was not made anew, in no part (REQ-SN-1).
+    pub fn keeps_the_original(&self) -> bool {
+        let g = &self.guarantees;
+        self.mode == "exact" && g.task_metric.is_none() && g.conversion.is_none() && g.equivalence_reference.as_deref() != Some(SAME_SOLVERS)
+    }
+
     /// The plan as a JSON value with the keys in the order of the instructions.
     pub fn json(&self) -> J {
         let pairs = |v: &[(String, String)]| J::Arr(v.iter().map(|(a, b)| J::Obj(vec![("name", J::s(a.clone())), ("value", J::s(b.clone()))])).collect());
@@ -1660,6 +1671,7 @@ impl PartitionPlan {
                         ("reference", J::s(r.clone())),
                         ("tolerance_to_plain_single_device", J::s(t.text())),
                     ]),
+                    (Some(r), None) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("reference", J::s(r.clone()))]),
                     (None, Some(t)) => {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
@@ -2012,7 +2024,7 @@ impl PartitionPlan {
             return Err(invalid("structure_native.global_model", "it must say whether the plan has a global component"));
         }
         // a rebuilt model (one compared by a measure) is never an exact partition
-        if self.kind != self.structure_native.kind(self.mode == "exact" && self.guarantees.task_metric.is_none()) {
+        if self.kind != self.structure_native.kind(self.keeps_the_original()) {
             return Err(invalid("kind", "it does not follow from the four conditions in structure_native and the mode"));
         }
         if self.task != "infer" && self.task != "train" {

@@ -23,7 +23,7 @@
 //! for such a model, and `train` for every other. `--representatives N`: the first N vertices of the mesh are its
 //! coarse ones, whose edges the global model computes; at most `--representative-limit` (1/10) of all vertices.
 //! `--places-file` gives the position of every vertex, set after set, when there are several sets. `--rate-hz`: how
-//! often the model runs, for the plan's traffic (default 1/3600).
+//! often the model runs, for the plan's traffic (default 1/3600 with the weights kept, otherwise 1).
 //!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
@@ -172,12 +172,9 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     if let Some(v) = option("--seed") {
         s.seed = whole("--seed", &v)?;
     }
-    if let Some(v) = option("--global") {
-        s.global = match v.as_str() {
-            "require" => GlobalSetting::Required,
-            "forbid" => GlobalSetting::Forbid,
-            _ => return Err(bad("--global", format!("require or forbid, not {v:?}"))),
-        };
+    s.global = global_setting(option)?;
+    if let Some(v) = option("--rate-hz") {
+        s.rate_hz = Rational::parse(&v).ok_or_else(|| bad("--rate-hz", format!("a number, not {v:?}")))?;
     }
     if let Some(v) = option("--direct-conversion") {
         s.direct_conversion = match v.as_str() {
@@ -392,8 +389,45 @@ fn may_pass_messages(path: &Path) -> SplitResult<bool> {
     Ok(has("ScatterND") && has("Gather") && !has("Softmax"))
 }
 
+/// What a conversion that keeps the weights reads, besides the files and the devices.
+const INHERIT: [&str; 13] =
+    ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file"];
+
+/// `E_BAD_INPUT` with the name of an option or flag that no conversion reads: the parts of a conversion have no
+/// fallback plans, no checkpoints and no replicas, and are not made of operators or for a problem's own solver.
+fn refuse_for_all(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
+    let unread = ["--recovery", "--checkpoint-interval", "--replicas", "--allow-no-fallback", "--fallback", "--grain", "--actor", "--train-guarantee", "--optimizer", "--allow-suspended"];
+    match options.iter().map(|(k, _)| k).chain(flags).find(|k| unread.contains(k)) {
+        Some(k) => Err(bad(k, "it has no effect with --ai-mode structure-native")),
+        None => Ok(()),
+    }
+}
+
+/// The same for the way the conversion is made: with the weights kept (`keeps`), or by training.
+fn refuse_for(keeps: bool, options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
+    let mut given = options.iter().map(|(k, _)| k).chain(flags);
+    if keeps {
+        return match given.find(|k| !INHERIT.contains(k) && **k != "--global") {
+            Some(k) => Err(bad(k, "it has no effect on a conversion that keeps the weights (--convert-mode inherit, the default for a model of message passing); it may be for --convert-mode train")),
+            None => Ok(()),
+        };
+    }
+    match given.find(|k| ["--representatives", "--representative-limit"].contains(k)) {
+        Some(k) => Err(bad(k, "it is for a conversion that keeps the weights of a model of message passing (--convert-mode inherit)")),
+        None => Ok(()),
+    }
+}
+
+fn global_setting(option: &dyn Fn(&str) -> Option<String>) -> SplitResult<GlobalSetting> {
+    match option("--global").as_deref() {
+        None | Some("require") => Ok(GlobalSetting::Required),
+        Some("forbid") => Ok(GlobalSetting::Forbid),
+        Some(v) => Err(bad("--global", format!("require or forbid, not {v:?}"))),
+    }
+}
+
 fn inherit_settings(option: &dyn Fn(&str) -> Option<String>, settings: &crate::commands::PartitionSettings) -> SplitResult<inherit::Settings> {
-    let mut s = inherit::Settings { matcher: settings.matcher.clone(), ..Default::default() };
+    let mut s = inherit::Settings { matcher: settings.matcher.clone(), global: global_setting(option)?, ..Default::default() };
     let number = |name: &str, v: &str| Rational::parse(v).ok_or_else(|| bad(name, format!("a number, not {v:?}")));
     if let Some(v) = option("--representatives") {
         s.representatives = whole("--representatives", &v)?;
@@ -413,6 +447,9 @@ fn inherit_settings(option: &dyn Fn(&str) -> Option<String>, settings: &crate::c
 /// not given.
 pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<Option<String>> {
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    if settings.ai_mode == "structure-native" {
+        refuse_for_all(options, flags)?;
+    }
     if settings.ai_mode != "structure-native" || path.extension().and_then(|e| e.to_str()) != Some("onnx") {
         return Ok(None);
     }
@@ -424,7 +461,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         exact_inference(settings)?;
         let s = inherit_settings(&option, settings)?;
         let positions = option("--places-file").map(|p| Places::from_text(&read_text(&p)?)).transpose()?;
-        if let Some(c) = inherit::convert_file(path, positions.as_ref(), devices, &s, mode.is_some(), out)? {
+        if let Some(c) = inherit::convert_file(path, positions.as_ref(), devices, &s, mode.is_some(), &|| refuse_for(true, options, flags), out)? {
             for w in crate::commands::plan_warnings(&c.plan) {
                 std::eprintln!("{}", w.to_json());
             }
@@ -434,6 +471,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     if option("--data").is_none() {
         return Ok(None);
     }
+    refuse_for(false, options, flags)?;
     exact_inference(settings)?;
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
@@ -533,6 +571,11 @@ pub fn from_command_line(
             Some(k) => Err(bad(k, "an option of --ai-mode structure-native")),
             None => Ok(None),
         };
+    }
+    refuse_for_all(options, flags)?;
+    refuse_for(false, options, flags)?;
+    if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
+        return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing can keep its weights", m.1)));
     }
     exact_inference(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
