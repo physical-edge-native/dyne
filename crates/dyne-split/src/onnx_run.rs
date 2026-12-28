@@ -651,6 +651,12 @@ impl Model {
         Ok(Model { nodes, constants, left, inputs, outputs, opset, declared })
     }
 
+    /// The number type and shape of the stored tensor `name`, in memory or left in its file.
+    pub(crate) fn stored(&self, name: &str) -> Option<(Dtype, &[usize])> {
+        let held = self.constants.get(name).map(|t| (t.dtype, &t.dims[..]));
+        held.or_else(|| self.left.get(name).map(|t| (t.dtype, &t.dims[..])))
+    }
+
     /// [`Model::from_bytes`] of a file.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> SplitResult<Model> {
         let path = path.as_ref();
