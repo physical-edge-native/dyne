@@ -109,6 +109,7 @@ pub mod run_list;
 pub mod realtime_run;
 #[cfg(feature = "std")]
 pub mod record;
+#[cfg(feature = "std")]
 pub mod replica;
 pub mod resource;
 pub mod sha256;
