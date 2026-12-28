@@ -1,0 +1,291 @@
+//! A part of a plan as a WebAssembly module of its own: the artifact for a microcontroller, and for a device that
+//! computes in fixed point (issue #561; requirements REQ-MAP-3 and REQ-DET-2 of the maintainer's instructions).
+//!
+//! The solver is `split-actor` (no `std`, static memory), the same for every part. What a part computes is its
+//! configuration: the pairs a host passes to `dyne_cfg`, and its links. [`part_modules`] puts the two in one file
+//! per part: the solver's module with one more custom section, named [`SECTION`], that holds the configuration as
+//! JSON. WebAssembly runtimes skip custom sections they do not know, so the file runs wherever the solver runs; each
+//! part has its own file and its own SHA-256, and the same plan gives the same bytes.
+//!
+//! The step is the linear heat update of [`crate::fixed_run::MixedDiffusion`] in the number format of each part's
+//! device, fixed point or `f64`; [`run_part_modules`] runs the files on simulated boards ([`crate::boards_sim`])
+//! and gives that model's bits. The solver's bytes come from the caller: they are built from `crates/split-actor`
+//! (`cargo build --release --target wasm32-unknown-unknown`).
+//!
+//! A plan whose parts all compute in `f64` has [`flux_part_modules`] instead: the built-in heat, wave and vibration
+//! solvers ([`crate::builtin_run`]) in their own order of operations, so the parts give the bits of the run on one
+//! device (REQ-MAP-3 asks this of an `f64` microcontroller). In a plan that mixes fixed point and `f64` the `f64`
+//! parts compute the linear update, and the run is compared by its bound. The parts exchange values both ways; both
+//! sides of a cut face compute the same flux from the same two values.
+//!
+//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no solid cells; fixed point for heat only. `node-esp32`
+//! does not read the section: it takes the same configuration as a message, of at most 4 KB
+//! ([`crate::board::MAX_CONFIG_BYTES`]).
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+use std::format;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
+use crate::boards_sim::{run_boards, BoardsRun};
+use crate::error::SplitError;
+use crate::fixed_run::MixedDiffusion;
+use crate::json::{parse, Value};
+use crate::netrun::NetOptions;
+use crate::plan::PartitionPlan;
+use crate::problem_file::ProblemFile;
+use crate::sha256::sha256_hex;
+use crate::{Problem, Split};
+
+/// The name of the custom section with the part's configuration.
+pub const SECTION: &str = "dyne.split.part";
+
+/// One part's module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartModule {
+    pub part: usize,
+    /// Relative to the plan's output directory: `parts/part-0000.wasm`.
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+fn bad(place: &str, why: impl Into<String>) -> SplitError {
+    SplitError::bad_input(place, why)
+}
+
+fn leb(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let byte = (n & 0x7F) as u8;
+        n >>= 7;
+        if n == 0 {
+            return out.push(byte);
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn read_leb(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    let mut n = 0usize;
+    for shift in (0..35).step_by(7) {
+        let b = *bytes.get(*at)?;
+        *at += 1;
+        n |= ((b & 0x7F) as usize) << shift;
+        if b & 0x80 == 0 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Where the configuration's section starts and its JSON text, if the module has one.
+fn find_section(bytes: &[u8]) -> Result<Option<(usize, &[u8])>, SplitError> {
+    if !bytes.starts_with(b"\0asm\x01\0\0\0") {
+        return Err(bad("module", "not a WebAssembly module (version 1)"));
+    }
+    let short = || bad("module", "the module ends inside a section");
+    let mut at = 8;
+    while at < bytes.len() {
+        let start = at;
+        let id = bytes[at];
+        at += 1;
+        let size = read_leb(bytes, &mut at).ok_or_else(short)?;
+        let end = at.checked_add(size).filter(|&e| e <= bytes.len()).ok_or_else(short)?;
+        if id == 0 {
+            let len = read_leb(bytes, &mut at).ok_or_else(short)?;
+            let name_end = at.checked_add(len).filter(|&e| e <= end).ok_or_else(short)?;
+            if &bytes[at..name_end] == SECTION.as_bytes() {
+                return Ok(Some((start, &bytes[name_end..end])));
+            }
+        }
+        at = end;
+    }
+    Ok(None)
+}
+
+/// The modules of every part of `model` split by `split` (part by part, in order), from the solver's module
+/// `actor`. The units of a part must have one number format.
+///
+/// `E_BAD_INPUT` when `actor` is not a module of its own; `E_MODE_UNSUPPORTED` when a part is beyond the solver's
+/// limits or mixes number formats.
+pub fn part_modules(actor: &[u8], model: &MixedDiffusion, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    let mut first = std::vec![None; nd];
+    for (v, &d) in split.device.iter().enumerate().take(model.problem().len()) {
+        let format = *first[d].get_or_insert(model.format(v));
+        if format != model.format(v) {
+            return Err(no(format!("part {d} has units of different number formats")));
+        }
+    }
+    modules(actor, &model.problem(), split, &|own| model.actor_values(own))
+}
+
+/// The modules of every part of the built-in problem `file` (`heat`, `wave` or `vibration`) split by `split`, every
+/// part in `f64`: [`run_part_modules`] then gives the bits of [`crate::builtin_run::run_builtin_single`].
+///
+/// Errors as [`part_modules`], and `E_MODE_UNSUPPORTED` for another equation, solid cells or a coefficient per place.
+pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX};
+    let inst = &file.instance;
+    if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
+        return Err(no(format!("the solver \"{}\" is not one of heat, wave and vibration", file.kind)));
+    }
+    if inst.solid.is_some() {
+        return Err(no("solid cells".to_string()));
+    }
+    let r = crate::builtin_run::coefficient(&file.kind, inst)?;
+    let grid = crate::fixed_run::grid_only(inst, file.initial_state()?, r);
+    modules(actor, &grid.problem(), split, &|own| {
+        let mut values = grid.actor_values(own);
+        values[0] = (CFG_MODEL, Val::Int(MODEL_FLUX as u64));
+        values.insert(1, (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))));
+        values
+    })
+}
+
+fn no(why: String) -> SplitError {
+    SplitError::mode_unsupported("exact", format!("the parts cannot run as WebAssembly modules: {why}"))
+}
+
+fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>) -> Result<Vec<PartModule>, SplitError> {
+    if find_section(actor)?.is_some() {
+        return Err(bad("actor", "this module is a part already; give the solver as it was built"));
+    }
+    if split.device.len() != p.len() {
+        return Err(bad("split", format!("{} units are given a part, the problem has {}", split.device.len(), p.len())));
+    }
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    let peers = std::vec![String::new(); nd];
+    let zeros = std::vec![0.0; p.len()];
+    let list = configs(p, split, 0, &zeros, &|_, own| pairs(&values(own), Floats::Exact), &peers, 0, MAX_OWN, usize::MAX).map_err(|e| no(e.to_string()))?;
+    Ok(list
+        .iter()
+        .map(|c| {
+            let text = section_text(c);
+            let mut content = Vec::new();
+            leb(SECTION.len(), &mut content);
+            content.extend_from_slice(SECTION.as_bytes());
+            content.extend_from_slice(text.as_bytes());
+            let mut bytes = actor.to_vec();
+            bytes.push(0);
+            leb(content.len(), &mut bytes);
+            bytes.extend_from_slice(&content);
+            PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes }
+        })
+        .collect())
+}
+
+/// `cfg`: the pairs for `dyne_cfg`, in order, every value a whole number; `links`: per face, the link's number and
+/// the part at its other end; `units`: the part's units as `[first, last]` runs.
+fn section_text(c: &BoardConfig) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &v in &c.own {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == v => *last = v,
+            _ => runs.push((v, v)),
+        }
+    }
+    let join = |xs: Vec<String>| xs.join(",");
+    format!(
+        "{{\"version\":1,\"part\":{},\"units\":[{}],\"links\":[{}],\"cfg\":[{}]}}",
+        c.idx,
+        join(runs.iter().map(|(a, b)| format!("[{a},{b}]")).collect()),
+        join(c.links.iter().map(|(id, e)| format!("[{id},{e}]")).collect()),
+        join(c.cfg.iter().map(|(k, v)| format!("[{k},{v}]")).collect()),
+    )
+}
+
+/// The configuration in a part's module.
+pub fn read_part_module(bytes: &[u8]) -> Result<BoardConfig, SplitError> {
+    let place = format!("section {SECTION}");
+    let wrong = |why: &str| bad(&place, why);
+    let (_, text) = find_section(bytes)?.ok_or_else(|| wrong("the module has no such section: it is not a part of a plan"))?;
+    let text = core::str::from_utf8(text).map_err(|_| wrong("not UTF-8 text"))?;
+    let v = parse(text).map_err(|e| wrong(&format!("{e:?}")))?;
+    if v.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err(wrong("not version 1"));
+    }
+    let two = |key: &str| -> Result<Vec<(u64, u64)>, SplitError> {
+        let malformed = || wrong(&format!("`{key}` is not a list of pairs of whole numbers"));
+        let list = v.get(key).and_then(Value::as_arr).ok_or_else(malformed)?;
+        list.iter()
+            .map(|x| match x.as_arr() {
+                Some([a, b]) => a.as_u64().zip(b.as_u64()).ok_or_else(malformed),
+                _ => Err(malformed()),
+            })
+            .collect()
+    };
+    let mut own = Vec::new();
+    for (a, b) in two("units")? {
+        if b < a || b - a >= MAX_OWN as u64 || own.len() > MAX_OWN {
+            return Err(wrong("`units` is not a list of runs within the solver's limit"));
+        }
+        own.extend(a as usize..=b as usize);
+    }
+    Ok(BoardConfig {
+        idx: v.get("part").and_then(Value::as_u64).ok_or_else(|| wrong("`part` is missing"))? as usize,
+        json: String::new(),
+        expected_crc32: 0,
+        own,
+        links: two("links")?.into_iter().map(|(id, e)| (id as u32, e as usize)).collect(),
+        cfg: two("cfg")?.into_iter().map(|(k, x)| (k as u32, x as f64)).collect(),
+    })
+}
+
+/// Runs the modules of all parts of one plan for `steps` steps, one simulated board per part, their messages over
+/// the virtual network `net`. Returns every unit's value after the last step, in unit order, and what the boards
+/// did (its `all_expected` says nothing here: a part's module carries no expected checksum).
+///
+/// `E_BAD_INPUT` for modules that are not the parts of one plan, each once; `E_MODE_UNSUPPORTED` when a part stops,
+/// for one because a value left its fixed-point format.
+pub fn run_part_modules(modules: &[&[u8]], steps: u64, net: &NetOptions) -> Result<(Vec<f64>, BoardsRun), SplitError> {
+    let mut parts = Vec::with_capacity(modules.len());
+    let mut solver: Option<&[u8]> = None;
+    for m in modules {
+        let config = read_part_module(m)?;
+        let (at, _) = find_section(m)?.expect("read above");
+        if *solver.get_or_insert(&m[..at]) != &m[..at] {
+            return Err(bad("modules", "the parts were made from different builds of the solver"));
+        }
+        parts.push(config);
+    }
+    parts.sort_by_key(|c| c.idx);
+    let units: usize = parts.iter().map(|c| c.own.len()).sum();
+    let mut seen = std::vec![false; units];
+    let whole = parts.iter().enumerate().all(|(i, c)| c.idx == i) && parts.iter().flat_map(|c| &c.own).all(|&v| v < units && !core::mem::replace(&mut seen[v], true));
+    let Some(solver) = solver.filter(|_| whole) else {
+        return Err(bad("modules", "these are not all the parts of one plan, each once"));
+    };
+    let run = run_boards(solver, &parts, steps, net).map_err(|e| {
+        SplitError::mode_unsupported(
+            "exact",
+            match e {
+                crate::boards_sim::BoardsError::Step { board, code } if code == dyne_wire::abi::split::STEP_OUT_OF_RANGE => format!("a value left the fixed-point format of part {board}"),
+                e => format!("the modules did not run: {e:?}"),
+            },
+        )
+    })?;
+    let mut values = std::vec![0.0; units];
+    for (c, mine) in parts.iter().zip(&run.values) {
+        for (&v, &x) in c.own.iter().zip(mine) {
+            values[v] = x;
+        }
+    }
+    Ok((values, run))
+}
+
+/// Records `modules` as their parts' artifacts in `plan` (path and SHA-256) and takes those parts' descriptions out
+/// of `artifacts` (the text files of [`crate::plan::Partitioned`]). Give only the parts that are to be modules, as
+/// those on microcontrollers; the others keep what they have.
+pub fn record_modules(plan: &mut PartitionPlan, artifacts: &mut Vec<(String, String)>, modules: &[PartModule]) -> Result<(), SplitError> {
+    for m in modules {
+        let part = plan.parts.get_mut(m.part).ok_or_else(|| bad("modules", format!("the plan has no part {}", m.part)))?;
+        if let Some(old) = part.artifact.replace(m.path.clone()) {
+            artifacts.retain(|(path, _)| *path != old);
+        }
+        part.artifact_sha256 = Some(m.sha256.clone());
+    }
+    Ok(())
+}
