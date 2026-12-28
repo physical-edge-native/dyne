@@ -206,6 +206,9 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     }
     s.recurrent = flag("--recurrent");
     s.uneven_places = flag("--uneven-places");
+    if s.uneven_places && option("--elements-file").is_none() {
+        return Err(bad("--uneven-places", "it is for --elements-file, which says how many elements every place has"));
+    }
     s.allow_unverified = flag("--allow-unverified");
     let places = option("--places").map(|v| grid_shape(&v)).transpose()?;
     let places_file = option("--places-file");
@@ -291,13 +294,20 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
     }
     // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
     if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
-        converted.plan.guarantees.stability = crate::plan::Stability {
-            status: "verified".to_string(),
-            method: "explicit_step_limit".to_string(),
-            evidence: vec![("inherited".to_string(), "the weights are the coefficients of the problem's own step, which meets its stability condition".to_string())],
-        };
+        converted.plan.guarantees.stability = own_step();
     }
     Ok(converted)
+}
+
+pub(crate) const STEP_LIMIT: &str = "explicit_step_limit";
+
+/// The stability record of a model whose weights are the coefficients of a problem's step, for one step.
+pub(crate) fn own_step() -> crate::plan::Stability {
+    crate::plan::Stability {
+        status: "verified".to_string(),
+        method: STEP_LIMIT.to_string(),
+        evidence: vec![("inherited".to_string(), "the weights are the coefficients of the problem's own step, which meets its stability condition".to_string())],
+    }
 }
 
 /// The plan's note when nobody said how often the model is used.
@@ -514,6 +524,9 @@ fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult
     if settings.mode != "exact" || settings.task != "infer" {
         return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
     }
+    if settings.matcher.deadline_s.is_some() {
+        return Err(SplitError::mode_unsupported("--set deadline_s", "a deadline is for the realtime mode, and a conversion is made for --mode exact"));
+    }
     if settings.prune_zero_weights {
         return Err(SplitError::mode_unsupported("--set prune_zero_weights", "the conversion does not leave out single weights"));
     }
@@ -547,10 +560,20 @@ pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, 
     staged.write("resource.yaml", converted.resource_yaml.as_bytes())?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(&converted.coupling).as_bytes())?;
+    write_settings(&staged, &converted.settings.matcher)?;
     for (name, bytes) in more {
         staged.write(name, bytes)?;
     }
     staged.commit()
+}
+
+/// The settings of the split when they are not the defaults, for `dyne verify`.
+pub(crate) fn write_settings(staged: &StagedDir, matcher: &crate::matching::Settings) -> SplitResult<()> {
+    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), ..Default::default() };
+    match crate::verify_rules::settings_file(&settings) {
+        Some((name, text)) => staged.write(&name, text.as_bytes()),
+        None => Ok(()),
+    }
 }
 
 /// What `dyne partition` prints for a conversion.

@@ -141,6 +141,24 @@ devices:
   - {id: c, class: cpu, memory_bytes: 1000000, flops: 1000000}
 ";
 
+/// Places a change is accepted at in the plan of a conversion, beside [`WORDS`]: the measure it is judged by needs the
+/// data, which are not in the directory, and a few statements about the weights are nowhere else.
+const NEEDS_THE_DATA: &[&str] = &[
+    "guarantees.equivalence.metric",
+    "guarantees.equivalence.value",
+    "guarantees.equivalence.threshold",
+    "guarantees.equivalence.data_sha256",
+    "guarantees.equivalence.seed",
+    "guarantees.equivalence.batch",
+    "guarantees.equivalence.steps",
+    "structure_native.matching",
+    // read from the plan alone: how the weights are shared and why, in words, not in the figures the run uses
+    "weights.shared",
+    "weights.reason",
+    "weights.form",
+    "weights.direct_conversion",
+];
+
 fn check(name: &str, file: &str, content: &[u8], more: &[&str]) {
     let dir = scratch(name);
     let (input, devices, out) = (dir.join(file), dir.join("device.yaml"), dir.join("out"));
@@ -152,6 +170,9 @@ fn check(name: &str, file: &str, content: &[u8], more: &[&str]) {
     let mut bad = accepted(&out, "plan.json");
     if out.join("fallback/without-b.json").exists() {
         bad.extend(accepted(&out, "fallback/without-b.json"));
+    }
+    if more.contains(&"structure-native") {
+        bad.retain(|b| !NEEDS_THE_DATA.iter().any(|w| b.starts_with(w)));
     }
     assert!(bad.is_empty(), "{name}: {} changes accepted:\n{}", bad.len(), bad.join("\n"));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -232,4 +253,12 @@ fn a_model_of_operators() {
     let bytes = model(&nodes, &constants, &[3, 4], false);
     check("operators", "m.onnx", &bytes, &[]);
     check("operators-train", "m.onnx", &bytes, &["--task", "train", "--optimizer", "momentum"]);
+}
+
+/// A conversion whose weights are cut out of the problem, and one that is trained.
+#[test]
+fn a_converted_model() {
+    let data = ["--ai-mode", "structure-native", "--data-gen", "seed=1,count=16"];
+    check("converted", "p.toml", &problem("heat", "alpha = 0.2"), &data);
+    check("converted-trained", "p.toml", &problem("heat", "alpha = 0.2"), &[&data[..], &["--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"]].concat());
 }
