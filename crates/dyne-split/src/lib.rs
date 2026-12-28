@@ -85,6 +85,8 @@ pub mod lbm_digest;
 pub mod matching;
 pub mod measures;
 pub mod num;
+#[cfg(feature = "std")]
+pub mod numbers;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;

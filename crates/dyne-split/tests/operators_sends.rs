@@ -132,3 +132,15 @@ fn a_convolutional_network_lists_nothing_unless_two_values_of_a_unit_are_read() 
         check("convolutions as blocks", &g, &blocks);
     }
 }
+
+#[test]
+fn the_graph_carries_the_list_in_its_text_and_in_training() {
+    let g = OpGraph::from_onnx(&encoder(4, false, true), &[]).unwrap();
+    let c = coupling_graph(&g, &options(Grain::Along { axis: 1 })).unwrap();
+    assert!(!c.sends.is_empty());
+    assert_eq!(c.graph.sends().len(), c.sends.len());
+    assert_eq!(c.graph.sends().iter().map(|s| s.bytes).sum::<u64>(), c.sends.iter().map(|s| s.bytes).sum::<u64>());
+    assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&c.graph)).unwrap(), c.graph);
+    let t = dyne_split::optrain::training_coupling(&g, &options(Grain::Along { axis: 1 }), dyne_split::train::Optimizer::Sgd).unwrap();
+    assert_eq!(t.graph.sends(), c.graph.sends());
+}

@@ -198,3 +198,36 @@ fn the_flux_modules_give_the_bits_of_the_built_in_solver_on_one_device() {
     let lbm = parse("[problem]\nkind = \"lbm\"\ngrid = [4, 4, 4]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\ntau = 0.8\n").unwrap();
     assert!(flux_part_modules(&actor, &lbm, &Split { device: vec![0; 64] }).is_err());
 }
+
+/// What the modules send against what the flux form counts: the same on a straight cut, fewer bytes where a unit has
+/// two cut faces to the same part.
+#[test]
+fn the_modules_never_send_more_than_the_flux_form_counts() {
+    use dyne_split::builtin_run::run_builtin;
+    use dyne_split::exec::ExchangeTable;
+    use dyne_split::part_module::flux_part_modules;
+    use dyne_wire::abi::split::{CFG_SEND_RUN, RUN_SCALE};
+    let file = parse("[problem]\nkind = \"heat\"\ngrid = [10, 8]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\nalpha = 0.2\n").unwrap();
+    let initial = file.initial_state().unwrap();
+    let bytes_of = |device: Vec<usize>| {
+        let split = Split { device };
+        let modules = flux_part_modules(&actor(), &file, &split).unwrap();
+        // values per step in the parts' send lists, 8 bytes each
+        let sent: u64 = modules
+            .iter()
+            .flat_map(|m| read_part_module(&m.bytes).unwrap().cfg)
+            .filter(|(k, _)| (CFG_SEND_RUN..CFG_SEND_RUN + 4).contains(k))
+            .map(|(_, x)| 8 * (x as u64 / RUN_SCALE as u64))
+            .sum();
+        let problem = dyne_split::entries::builtin("heat", &file.instance).unwrap().graph.to_problem();
+        let table = ExchangeTable::from_split(&problem, &split).unwrap();
+        let counted: u64 = run_builtin("heat", &file.instance, &initial, Some(&table), 1).unwrap().measured.iter().map(|m| m.bytes).sum();
+        (sent, counted)
+    };
+    assert_eq!(bytes_of((0..80).map(|v| usize::from(v % 10 >= 5)).collect()), (128, 128));
+    // a 5 x 4 block in the corner: 9 cut faces; the block's corner unit has two of them
+    let block = |inside: usize| (0..80).map(|v| if v % 10 < 5 && v / 10 < 4 { inside } else { 1 - inside }).collect::<Vec<usize>>();
+    assert_eq!(bytes_of(block(0)), (8 * (8 + 9), 8 * (9 + 9)));
+    // the other way round the faces' fluxes come from the outer part, whose units have one cut face each
+    assert_eq!(bytes_of(block(1)), (8 * (8 + 9), 8 * (8 + 9)));
+}

@@ -122,7 +122,8 @@ pub struct OpCoupling {
     /// if and only if the sets of values its couplings read form a chain (each contains the next). The units for
     /// which they do not are listed here, with ALL their values grouped by their readers; the bytes such a unit
     /// sends to a device are the sum over its entries with a reader there. Sorted by unit; empty for a model in
-    /// which every unit's values are read together, a convolutional network for one.
+    /// which every unit's values are read together, a convolutional network for one. The graph carries the same
+    /// list ([`CouplingGraph::sends`]).
     pub sends: Vec<UnitSends>,
 }
 
@@ -723,6 +724,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
         .collect();
     let graph = if blocks.is_empty() { CouplingGraph::new(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings, blocks) }
         .and_then(|g| g.with_shared(shared_weights(&shared)))
+        .and_then(|g| g.with_sends(sends.iter().map(|s| crate::coupling::Sends::of_units(s.src, s.bytes, s.readers.iter().copied())).collect()))
         .map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
     Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends })
