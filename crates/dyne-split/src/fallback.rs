@@ -15,9 +15,13 @@
 //!   run both before and after those operators). Such a node starts or joins another block. The grouping follows
 //!   the order of the nodes in the file and is the same for the same file.
 //! - **Memory.** The stored tensors a block's nodes read (its weights), and every value its nodes compute (its
-//!   activations), in bytes of their declared element types. The shape of every value a block computes must be
-//!   declared in the file (`value_info`, as ONNX's shape inference writes it); a missing or open shape is
-//!   `E_DYNAMIC_SHAPE` naming the value.
+//!   activations), in bytes of their declared element types. The shape of a value a block computes is the one
+//!   declared in the file (`value_info`, as ONNX's shape inference writes it). Where none is declared, it follows
+//!   from the shapes of the node's inputs for the recurrent operators (`LSTM`, `GRU`, `RNN`) and for operators
+//!   whose result has the shape of their first input; for any other operator a missing or open shape is
+//!   `E_DYNAMIC_SHAPE` naming the value. The inputs' shapes are known only when the model is read as a graph of
+//!   operators ([`crate::opgraph::OpGraph::from_onnx_with_fallback`]), which completes the figures; until then
+//!   [`find`] leaves such a value out of `activation_bytes` and `compute`.
 //! - **Work.** An estimate from the shapes, in the units of the coupling graph (a multiply-add counts 2, another
 //!   operation on an element 1): per node, 2 for every element of the stored tensors it reads and 1 for every
 //!   element it computes. It is an estimate: Dyne does not know what the operator does with its weights.
@@ -323,7 +327,14 @@ pub(crate) fn find_in(model: &Model) -> SplitResult<Vec<FallbackBlock>> {
             for o in n.outputs.iter().filter(|o| !o.is_empty()) {
                 let declared = model.declared.get(o);
                 let shape = declared.and_then(|d| d.shape.as_ref()).and_then(|s| s.iter().copied().collect::<Option<Vec<u64>>>());
+                let read_outside = readers.get(o.as_str()).is_some_and(|r| r.iter().any(|k| !inside.contains(k)));
+                if read_outside || model.outputs.contains(o) {
+                    block.outputs.push(o.clone());
+                }
                 let (Some(shape), Some(d)) = (shape, declared) else {
+                    if shape_follows(&n.op) {
+                        continue; // sized when the shapes of its inputs are known
+                    }
                     return Err(with_reason(SplitError::dynamic_shape(o.clone()), format!("{} is run by ONNX Runtime and the file does not declare the fixed shape of its output {o}: run ONNX's shape inference on the model first", n.at())));
                 };
                 let Some(bytes) = element_bytes(d.elem_type) else {
@@ -332,15 +343,94 @@ pub(crate) fn find_in(model: &Model) -> SplitResult<Vec<FallbackBlock>> {
                 let elements: u64 = shape.iter().product();
                 block.activation_bytes += elements * bytes;
                 block.compute += elements;
-                let read_outside = readers.get(o.as_str()).is_some_and(|r| r.iter().any(|k| !inside.contains(k)));
-                if read_outside || model.outputs.contains(o) {
-                    block.outputs.push(o.clone());
-                }
             }
         }
         out.push(block);
     }
     Ok(out)
+}
+
+/// Operators whose result has the shape and the element type of their first input.
+const LIKE_FIRST_INPUT: &[&str] = &[
+    "Abs", "Acos", "Acosh", "Asin", "Asinh", "Atan", "Atanh", "Ceil", "Celu", "Cosh", "Floor", "GroupNormalization", "HardSigmoid", "HardSwish", "Hardmax", "InstanceNormalization", "LRN", "Log", "LogSoftmax",
+    "LpNormalization", "MeanVarianceNormalization", "Mish", "PRelu", "Round", "Selu", "Shrink", "Sign", "Sinh", "Softplus", "Softsign", "ThresholdedRelu",
+];
+const RECURRENT: &[&str] = &["GRU", "LSTM", "RNN"];
+
+/// Whether the shapes of the operator's outputs follow from the shapes of its inputs by a rule known here.
+fn shape_follows(op: &str) -> bool {
+    LIKE_FIRST_INPUT.contains(&op) || RECURRENT.contains(&op)
+}
+
+/// The shape and the ONNX element type of a value.
+pub(crate) type Typed = (Vec<usize>, u64);
+
+/// The shape of output number `output` of a node from its inputs' shapes, by the rules of [`shape_follows`].
+fn output_shape(n: &crate::onnx_run::Node, output: usize, inputs: &[Option<&Typed>]) -> Option<Typed> {
+    let (x, elem) = inputs.first().copied().flatten()?;
+    if LIKE_FIRST_INPUT.contains(&n.op.as_str()) {
+        return (output == 0).then(|| (x.clone(), *elem));
+    }
+    if !RECURRENT.contains(&n.op.as_str()) {
+        return None;
+    }
+    // the recurrent operators: X is [steps, batch, input], or [batch, steps, input] with `layout` 1; R is
+    // [directions, gates * hidden, hidden]
+    let (r, _) = inputs.get(2).copied().flatten()?;
+    let batch_first = n.int("layout", 0).ok()? == 1;
+    let (&[a, b, _], &[directions, _, hidden]) = (&x[..], &r[..]) else { return None };
+    let (steps, batch) = if batch_first { (b, a) } else { (a, b) };
+    let dims = match (output, batch_first) {
+        (0, false) => vec![steps, directions, batch, hidden],
+        (0, true) => vec![batch, steps, directions, hidden],
+        (_, false) => vec![directions, batch, hidden],
+        (_, true) => vec![batch, directions, hidden],
+    };
+    Some((dims, *elem))
+}
+
+/// Sizes a block whose inputs' shapes are known (`known`: by name): sets its `activation_bytes` and `compute`,
+/// and returns the shape and element type of each of its outputs, in their order. A shape the file declares is
+/// taken as declared; another follows from the node's inputs, or is `E_DYNAMIC_SHAPE`.
+pub(crate) fn size(model: &Model, block: &mut FallbackBlock, known: &BTreeMap<String, Typed>) -> SplitResult<Vec<Typed>> {
+    let mut values: BTreeMap<&str, Typed> = known.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    for name in &block.weights {
+        let t = &model.constants[name];
+        let elem = match t.dtype {
+            crate::onnx_run::Dtype::F32 => 1,
+            crate::onnx_run::Dtype::F64 => 11,
+            crate::onnx_run::Dtype::I64 => 7,
+        };
+        values.insert(name.as_str(), (t.dims.clone(), elem));
+    }
+    (block.activation_bytes, block.compute) = (0, 0);
+    for &k in &block.nodes {
+        let n = &model.nodes[k];
+        for i in n.inputs.iter() {
+            if let Some(t) = model.constants.get(i) {
+                block.compute += 2 * t.dims.iter().product::<usize>() as u64;
+            }
+        }
+        for (j, o) in n.outputs.iter().enumerate().filter(|(_, o)| !o.is_empty()) {
+            let declared = model.declared.get(o).and_then(|d| {
+                let dims = d.shape.as_ref()?.iter().map(|x| x.map(|x| x as usize)).collect::<Option<Vec<usize>>>()?;
+                Some((dims, d.elem_type))
+            });
+            let typed = match declared {
+                Some(t) => t,
+                None => {
+                    let inputs: Vec<Option<&Typed>> = n.inputs.iter().map(|i| values.get(i.as_str())).collect();
+                    output_shape(n, j, &inputs).ok_or_else(|| SplitError::dynamic_shape(o.clone()))?
+                }
+            };
+            let elements = typed.0.iter().product::<usize>() as u64;
+            let bytes = element_bytes(typed.1).ok_or_else(|| SplitError::unsupported_dtype(format!("ONNX element type {}", typed.1), format!("{}, output {o}", n.at())))?;
+            block.activation_bytes += elements * bytes;
+            block.compute += elements;
+            values.insert(o.as_str(), typed);
+        }
+    }
+    block.outputs.iter().map(|o| values.get(o.as_str()).cloned().ok_or_else(|| SplitError::dynamic_shape(o.clone()))).collect()
 }
 
 fn stored_element_bytes(t: &Tensor) -> u64 {

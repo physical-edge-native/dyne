@@ -14,6 +14,8 @@
 //! A model above the limit whose inputs show no such axis (a plain vector per sample) stays with one unit per
 //! point: along another axis its layers would each become one unit that cannot be split.
 //!
+//! A part of the model that another runtime runs ([`crate::fallback`]) is one unit at every grain.
+//!
 //! The plan's units are then groups, so the output directory of `dyne partition` also holds [`UNITS_FILE`]: the
 //! unit of every point, which `dyne run` reads. Any assignment of points to devices gives the same bits, so
 //! this file decides where something is computed, never what the result is. The plan's notes hold its SHA-256,
@@ -118,7 +120,13 @@ pub fn grain_of(g: &OpGraph, setting: GrainSetting) -> SplitResult<Grain> {
 /// What the plan records about its units.
 pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
     match grain {
-        Grain::Element => format!("ONNX model read as a graph of operators: one unit per point, {} points", g.points()),
+        Grain::Element if g.fallback.is_empty() => format!("ONNX model read as a graph of operators: one unit per point, {} points", g.points()),
+        Grain::Element => format!(
+            "ONNX model read as a graph of operators: one unit per point, {} points; {} part(s) run by another runtime are one unit each; sha256 of {UNITS_FILE} {}",
+            g.points(),
+            g.fallback.len(),
+            crate::sha256::sha256_hex(units_text(&c.unit_of_point).as_bytes())
+        ),
         Grain::Along { axis } => {
             let mut text = format!(
                 "ONNX model read as a graph of operators: one unit per operator and position along axis {axis} of the inputs, {} units for {} points (about {} readings)",
@@ -147,12 +155,9 @@ impl std::fmt::Debug for Made {
 }
 
 impl Made {
-    /// The coupling graph of `g` for one inference, or for one training step with `optimizer`. A model with
-    /// fallback blocks is refused as [`crate::opcoupling::point_graph`] refuses it.
+    /// The coupling graph of `g` for one inference, or for one training step with `optimizer`. A fallback block is
+    /// one unit at every grain; such a model is not trained ([`crate::fallback::require`]).
     pub fn coupling(&self, g: &OpGraph, grain: Grain, optimizer: Option<Optimizer>) -> SplitResult<Arc<OpCoupling>> {
-        if !g.fallback.is_empty() {
-            return Err(SplitError::bad_input("model", "a model with fallback blocks is split by fallback::partition"));
-        }
         let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, c)) = made.iter().find(|(o, _)| *o == optimizer) {
             return Ok(c.clone());
@@ -189,7 +194,7 @@ pub fn units_text(unit_of_point: &[UnitId]) -> String {
 }
 
 /// Reads [`units_text`] back for the model `g`, and checks it: one unit for every point, every unit from 0 to the
-/// largest has a point, and a unit's points are all of one operator (or one input).
+/// largest has a point, and a unit's points are all of one operator (or one input, or one fallback block).
 pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<Vec<UnitId>> {
     let bad = |why: String| SplitError::bad_input(UNITS_FILE, why);
     let points = g.points();
@@ -210,7 +215,14 @@ pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<Vec<UnitId>> {
         return Err(bad(format!("unit {} is numbered beyond the {points} points", units - 1)));
     }
     let mut range_of_unit = std::vec![usize::MAX; units];
-    for (r, range) in g.point_ranges().iter().enumerate() {
+    let ranges = g.point_ranges();
+    for (r, range) in ranges.iter().enumerate() {
+        // the outputs of a fallback block are several ranges and one unit: they count as its first range
+        let block = |k: Option<usize>| match k.map(|k| &g.nodes[k].op) {
+            Some(Op::Fallback { block, .. }) => Some(*block),
+            _ => None,
+        };
+        let r = block(range.node).and_then(|b| ranges.iter().position(|o| block(o.node) == Some(b))).unwrap_or(r);
         for &u in &out[range.first..range.first + range.len] {
             let slot = &mut range_of_unit[u as usize];
             if *slot != usize::MAX && *slot != r {
