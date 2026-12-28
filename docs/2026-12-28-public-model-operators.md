@@ -1,7 +1,7 @@
 # Operators used by public models exported to ONNX
 
 Status: 2026-12-28. All six models are exported and counted; five exports are checked against their original,
-pi0's is not (ONNX Runtime could not load it in the 15 GiB of the computer used).
+pi0's was compared in pieces, one after another (ONNX Runtime could not load the whole model in the 15 GiB of the computer used).
 Written by an AI assistant (Claude Code) for issue #561.
 
 Dyne reads ONNX. Before Dyne's own operators are written, this table says which ONNX operators public models
@@ -11,7 +11,7 @@ them) and the table from `python -m dyne_export.table`. The counts cover the gra
 functions; none of the six models has a subgraph or a local function.
 
 No model and no weights are stored in this repository. Each model was downloaded from its publisher, exported
-outside the repository, and (pi0 excepted) checked: ONNX Runtime 1.29.0 (CPU, graph optimisations off, one thread) against the
+outside the repository, and checked (pi0 in pieces, see the notes): ONNX Runtime 1.29.0 (CPU, graph optimisations off, one thread) against the
 original on one input, every element within `|got - expected| <= 1e-4 * (1 + |expected|)`. GraphCast's weights
 are published for non-commercial use and pi0's under the terms of its base model; they and the exported files
 were deleted after counting.
@@ -25,7 +25,7 @@ were deleted after counting.
 | Depth Anything 3 small | Hugging Face `depth-anything/DA3-SMALL` (revision `e08cab65`), code `ByteDance-Seed/Depth-Anything-3` (commit `3d835ec1`) | `torch.onnx.export` (TorchScript-based, `dynamo=False`), torch 2.8.0 CPU (`dyne_export.depth_anything_3`) | `image` float32 [1, 1, 3, 224, 224] (one view, 16 x 16 patches) | 17 | 3090 | 105.3 MB, 26,179,435 parameters in the graph |
 | GraphCast 1 degree | `GraphCast_small` (1.0 degree, 13 pressure levels, mesh 2to5) from the publisher's storage `dm_graphcast`, SHA-256 `e9438d8a…bc29`; code `google-deepmind/graphcast` tag `v0.1.1` (commit `97d1ad50`) | `jax2onnx.to_onnx` 0.23.0, jax 0.12.1, Python 3.12 (`dyne_export.graphcast`); one 6-hour step of the network; normalisation and the loop over steps stay outside | `grid_node_features` float32 [65160, 1, 183] | 18 | 1421 | 694.4 MB; 35,979,347 learned parameters |
 | SmolVLA | Hugging Face `lerobot/smolvla_base` (revision `5e8d12a6`), code `lerobot` 0.7.1 | `torch.onnx.export` (TorchScript-based, `dynamo=False`), torch 2.12.1 CPU, Python 3.12 (`dyne_export.smolvla`); the prefix (3 camera images, language tokens, state) and ONE denoising step as one graph; the sampling loop stays outside | `images` float32 [1, 3, 3, 512, 512], `lang_tokens` int64 [1, 48], `lang_mask` bool [1, 48], `state` float32 [1, 32], `x_t` float32 [1, 50, 32], `timestep` float32 [1] | 17 | 12943 | 1598.2 MB; 393,496,416 parameters in the graph |
-| pi0 | Hugging Face `lerobot/pi0_base` (revision `6e245399`), code `lerobot` 0.7.1 | `torch.onnx.export` (TorchScript-based, `dynamo=False`, `export_params=False`), torch 2.12.1 CPU, Python 3.12 (`dyne_export.pi0`); the prefix and ONE denoising step as one graph; **not checked against PyTorch** | `images` float32 [1, 3, 3, 224, 224], `lang_tokens` int64 [1, 48], `lang_mask` bool [1, 48], `state` float32 [1, 32], `x_t` float32 [1, 50, 32], `timestep` float32 [1] | 17 | 15667 | 12,519.9 MB; 3,128,992,528 parameters in the graph |
+| pi0 | Hugging Face `lerobot/pi0_base` (revision `6e245399`), code `lerobot` 0.7.1 | `torch.onnx.export` (TorchScript-based, `dynamo=False`, `export_params=False`), torch 2.12.1 CPU, Python 3.12 (`dyne_export.pi0`); the prefix and ONE denoising step as one graph; compared with PyTorch in pieces | `images` float32 [1, 3, 3, 224, 224], `lang_tokens` int64 [1, 48], `lang_mask` bool [1, 48], `state` float32 [1, 32], `x_t` float32 [1, 50, 32], `timestep` float32 [1] | 17 | 15667 | 12,519.9 MB; 3,128,992,528 parameters in the graph |
 
 All six use 32-bit floating point for weights and 64-bit integers for indices and shapes (GraphCast also
 32-bit integers; SmolVLA and pi0 have a boolean input and boolean masks inside; pi0's constants also include 64-bit floating
@@ -128,8 +128,8 @@ Sorted by the number of models that use the operator, then by occurrences.
   along an axis to the form that broadcasts. The file still holds 18 all-zero tensors that the sums start
   from, which is why it is larger than its 36 million parameters. The check used a real example input
   (ERA5, 2022-01-01, normalised), largest absolute difference 1.2e-4 on values up to 49.7. The scripts
-  for GraphCast and SmolVLA were run in the form they have in `python/dyne_export/` and pass; the pi0 script was
-  run only in the form it was adapted from. The mesh has 10,242 vertices and 81,900
+  for GraphCast and SmolVLA were run in the form they have in `python/dyne_export/` and pass, and so was pi0's
+  (in pieces). The mesh has 10,242 vertices and 81,900
   directed edges (all six levels merged); the script writes it to `mesh_places.txt`.
 - **SmolVLA.** The published checkpoint stores part of its weights in 16 bits (bfloat16); the script widens
   everything to 32 bits before the export. Two exporter defects are worked around in the script without
@@ -143,13 +143,38 @@ Sorted by the number of models that use the operator, then by occurrences.
   and then points the graph's parameters at one separate file written in a stream. Because the exporter did
   not hold the weights it folded no constants: every dense layer is `Transpose` of its weight and `MatMul`,
   which is why `Transpose` and `Unsqueeze` are so frequent. The graph passes the ONNX checker and strict shape
-  inference, but ONNX Runtime 1.29.0 could not load it in 15 GiB (it keeps separate weights as private
-  memory), so **the export is not compared with PyTorch**; that needs a computer with about 32 GiB. No file
-  of the base model's gated repository was needed.
+  inference. ONNX Runtime 1.29.0 could not load it whole in 15 GiB (it keeps separate weights as private
+  memory). `--check-piece-gib` therefore cuts the nodes, in the order of the file, into pieces with at most 2 GiB of
+  weights and runs one after another; with graph optimisations off every node is computed as in the whole model.
+  Seven pieces, 70 s: largest `|got - expected| / (1 + |expected|)` against PyTorch 2.3e-6. The model has **not** been
+  run in ONNX Runtime as a whole. No file of the base model's gated repository was needed.
 - **Depth Anything 3 large (1.1)** was exported with the same script and checked (largest absolute difference
   1.8e-4, within the rule): 4865 nodes and the same operator kinds as the small model, with more occurrences.
   It is not a column of the table. Its licence is stated differently in two official places (the model card
   and the code's README); it was treated as non-commercial and deleted after counting.
+- **SmolVLA and pi0 through Dyne.** Run by Dyne's own operators on one device (`dyne-onnx-run --graph`, release build,
+  one thread, 4-core x86-64 with 15 GiB), on the export's input, compared with PyTorch by the rule above:
+
+  | model | points | time | peak memory | largest difference |
+  |---|---:|---:|---:|---:|
+  | SmolVLA | 1,269,096,759 | 237 s | 1.7 GiB | 3.4e-6 |
+  | pi0 | 1,188,931,906 | 482 s | 3.3 GiB | 3.2e-6 |
+
+  **`dyne partition` does not fit pi0 into 15 GiB.** It stops in the building of the coupling graph. On three cuts of
+  pi0 that step took about 102 bytes per point and 4 bytes per weight, which gives roughly 130 GB for the whole model (an
+  extrapolation, not a measurement). The cuts (`--layers`, `--vision-layers`, `--cameras`) have published weights and
+  fewer layers; **they are not pi0** and their outputs mean nothing. Each was split over two devices with
+  `--fallback forbid`, run with `dyne run --verify-single` (the same bits as one device, and the bytes the plan states)
+  and compared with ONNX Runtime:
+
+  | cut: language layers, vision layers, cameras (of 18, 27, 3) | points | partition | run and the run on one device | largest difference |
+  |---|---:|---:|---:|---:|
+  | 1, 1, 1 | 7,306,124 | 25 s, 2.8 GiB | 15 s, 0.25 GiB | 2.8e-6 |
+  | 1, 1, 3 | 19,866,508 | 70 s, 4.0 GiB | 41 s, 0.5 GiB | 2.8e-6 |
+  | 4, 4, 1 | 67,634,318 | 112 s, 10.3 GiB | 93 s, 1.6 GiB | 6.5e-6 |
+
+  The memory the plan states for the parts of such a model is too small: the table of token embeddings (2.1 GB), which
+  is read by numbers given at run time, is not counted on any device yet.
 - **Operators of Dyne's first list that none of the six models uses:** `AveragePool`, `Elu`, `LeakyRelu`, and
   `Gelu` as an operator (GELU always arrives as `Erf`, `Tanh` or their decomposition).
 - **Batched `MatMul`.** In DistilBERT and Depth Anything 3 small, `MatMul` multiplies tensors of three and four
@@ -197,7 +222,7 @@ python -m dyne_export.depth_anything_3 --code-src Depth-Anything-3/src --config 
 python -m dyne_export.graphcast --code graphcast --checkpoint params.npz --example example.nc \
     --stats stats --out exported/graphcast
 python -m dyne_export.smolvla --checkpoint smolvla_base --out exported/smolvla
-python -m dyne_export.pi0 --checkpoint pi0_base --out exported/pi0 --skip-check
+python -m dyne_export.pi0 --checkpoint pi0_base --out exported/pi0 --check-piece-gib 2
 python -m dyne_export.table "ResNet-18=exported/resnet18/export.json" \
     "DistilBERT SST-2=exported/distilbert/export.json" "Depth Anything 3 small=exported/da3-small/export.json" \
     "GraphCast 1 degree=exported/graphcast/export.json" "SmolVLA=exported/smolvla/export.json" \
