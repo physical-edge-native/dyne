@@ -51,7 +51,8 @@ pub struct Settings {
     /// The first so many vertices of the mesh are its coarse ones: the global model computes the edges between
     /// them. 0: only the edges between devices that do not talk directly, if there are any.
     pub representatives: usize,
-    /// The vertices the global model reads are at most this share of all places (1/10 by default).
+    /// The coarse vertices are at most this share of all places (1/10 by default). Ends of edges between devices that
+    /// do not talk directly are not counted: they follow from the devices.
     pub representative_limit: Rational,
     /// How often the model runs, for the plan's traffic and the devices' load. One inference in an hour by default:
     /// the values of all rounds of a large model do not pass an ordinary network in a second.
@@ -160,10 +161,48 @@ fn edges_of<'a>(p: &'a Program, first: &'a BTreeMap<usize, usize>) -> impl Itera
     })
 }
 
+/// The partitioner's division with fewer edges between devices that do not talk ([`Shift`]), in the plan.
+#[allow(clippy::too_many_arguments)]
+fn settle(plan: &mut PartitionPlan, part_of_unit: &mut [usize], supply: &Supply, resource: &Resource, adj: &[BTreeMap<usize, u64>], compute: &[u64], memory: &[u64], settings: &Settings) -> SplitResult<()> {
+    let graph = resource.graph();
+    let at: Vec<Option<usize>> = plan.parts.iter().map(|p| graph.device(&p.device)).collect();
+    let talk: Vec<Vec<bool>> = at.iter().map(|a| at.iter().map(|b| matches!((a, b), (Some(a), Some(b)) if a == b || graph.direct(*a, *b).is_some())).collect()).collect();
+    if talk.iter().flatten().all(|&t| t) {
+        return Ok(());
+    }
+    let mut held = vec![0u64; plan.parts.len()];
+    part_of_unit.iter().zip(memory).for_each(|(&p, &m)| held[p] += m);
+    let (num, den) = settings.matcher.memory_share;
+    let room: Vec<u64> = plan
+        .parts
+        .iter()
+        .map(|p| {
+            let all = supply.devices.iter().find(|d| d.id == p.device).map_or(0, |d| u128::from(d.memory_bytes) * u128::from(num) / u128::from(den.max(1)));
+            // what the part holds besides its units (the shared weights) stays
+            (all as u64).saturating_sub(p.memory_bytes.saturating_sub(held[p.id]))
+        })
+        .collect();
+    let moved = Shift { adj, compute, memory, talk: &talk, room: &room, tolerance: settings.matcher.balance_tolerance }.run(part_of_unit);
+    if moved == 0 {
+        return Ok(());
+    }
+    let mut now = vec![(0u64, 0u64); plan.parts.len()];
+    for (k, &p) in part_of_unit.iter().enumerate() {
+        now[p].0 += compute[k];
+        now[p].1 += memory[k];
+    }
+    for p in &mut plan.parts {
+        p.memory_bytes = p.memory_bytes - held[p.id] + now[p.id].1;
+        p.compute = now[p.id].0;
+    }
+    plan.analysis.notes.push(format!("{moved} vertices of the mesh moved between parts after the matching, so that fewer edges join devices that do not talk to each other directly; every part stays within the balance tolerance of its work"));
+    Ok(())
+}
+
 /// Divides the model over the devices ([module description](self)). `positions` holds the position of every place
 /// (set after set); it may be empty when the model has one set of vertices.
 ///
-/// `E_BAD_INPUT` when positions are missing or do not fit, or when the global model would read more vertices than
+/// `E_BAD_INPUT` when positions are missing or do not fit, or when more vertices are declared coarse than
 /// [`Settings::representative_limit`] allows; the partitioner's errors.
 pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Inherited> {
     let p = &program;
@@ -208,7 +247,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         compute[with[i]] += work[s];
         memory[with[i]] += 4 * held[s];
     }
-    let mut mesh_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); of_mesh.len()];
+    let mut mesh_adj: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); of_mesh.len()];
     let mut place_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (s, _, to, from) in edges_of(p, &first) {
         if !from.is_empty() && is_coarse(to) && from.iter().all(|&f| is_coarse(f)) {
@@ -220,8 +259,8 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
             place_adj[to].push(f);
             place_adj[f].push(to);
             if with[f] != with[to] {
-                mesh_adj[with[f]].insert(with[to]);
-                mesh_adj[with[to]].insert(with[f]);
+                *mesh_adj[with[f]].entry(with[to]).or_default() += 1;
+                *mesh_adj[with[to]].entry(with[f]).or_default() += 1;
             }
         }
     }
@@ -241,18 +280,20 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
             u.pos = Some(position(i));
         }
         units.push(u);
-        couplings.extend(mesh_adj[k].iter().map(|&j| Coupling::new(j as u64, k as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)));
+        couplings.extend(mesh_adj[k].keys().map(|&j| Coupling::new(j as u64, k as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)));
     }
     let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, of_mesh.len() as u64 - 1)] }])?;
     let notes = vec![
         "structure conversion that keeps the original's weights: one unit per vertex of the mesh with the vertices nearest to it and the edges into them".to_string(),
+        "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
     let options = PlanOptions { solver: "neural".to_string(), artifacts: false, ..PlanOptions::default() };
-    let part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
-    let part_of_unit = part.plan.part_of_units(of_mesh.len())?;
-    let part_of_place: Vec<usize> = with.iter().map(|&k| part_of_unit[k]).collect();
+    let mut part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
+    let mut part_of_unit = part.plan.part_of_units(of_mesh.len())?;
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
+    settle(&mut part.plan, &mut part_of_unit, &part.supply, &resource, &mesh_adj, &compute, &memory, settings)?;
+    let part_of_place: Vec<usize> = with.iter().map(|&k| part_of_unit[k]).collect();
     let parts = device_of_part.len();
     let decided = neighbors::decide(&PlaceGraph { adj: place_adj }, &part_of_place, &device_of_part, &resource)?;
 
@@ -267,25 +308,21 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         }
     }
     let mut representatives = BTreeSet::new();
-    let mut global_edges = 0u64;
     for (s, e, to, from) in edges_of(p, &first) {
         let long = !from.is_empty() && is_coarse(to) && from.iter().all(|&f| is_coarse(f));
         if long || from.iter().any(|&f| apart.contains(&(f.min(to), f.max(to)))) {
             global.rows[s].push(e);
-            global_edges += 1;
             representatives.insert(to);
             representatives.extend(from);
         } else {
             division.parts[part_of_place[to]].rows[s].push(e);
         }
     }
-    let share = Rational::from_int(representatives.len() as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
+    let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
     if share > settings.representative_limit {
-        return Err(SplitError::bad_input(
-            "representative_limit",
-            format!("the global model would read {} of {n} vertices ({} edges), more than the limit {}", representatives.len(), global_edges, settings.representative_limit.text()),
-        ));
+        return Err(SplitError::bad_input("representative_limit", format!("{} coarse vertices of {n}, more than the limit {}", settings.representatives, settings.representative_limit.text())));
     }
+    let global_edges = distinct_edges(p, &global);
     if global_edges > 0 {
         division.global = Some(global);
     }
@@ -306,6 +343,91 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     };
     out.fill_plan(&resource, &part.supply, &device_of_part, global_edges, settings.rate_hz)?;
     Ok(out)
+}
+
+/// The global model's edges, each counted once however many rounds have rows of their own for it.
+fn distinct_edges(p: &Program, global: &Share) -> u64 {
+    let key = |s: usize| match &p.spaces[s].kind {
+        Rows::Edges { into, to, reads } => (*into, std::sync::Arc::as_ptr(to), reads.iter().map(|(v, l)| (*v, std::sync::Arc::as_ptr(l))).collect::<Vec<_>>()),
+        Rows::Vertices => unreachable!("an edge space"),
+    };
+    let mut seen = Vec::new();
+    let mut count = 0;
+    for s in p.edge_spaces() {
+        let k = key(s);
+        if !seen.contains(&k) {
+            seen.push(k);
+            count += global.rows[s].len() as u64;
+        }
+    }
+    count
+}
+
+/// Moves vertices of the mesh between the parts so that fewer edges join two devices that do not talk to each other
+/// directly: in every round such an edge costs a way through the global model. The partitioner's division is the
+/// start; a vertex moves only when that lowers the number of such edges, or leaves it and lowers the number of cut
+/// edges, and when every part stays within `tolerance` of the work the partitioner gave it and within its device's
+/// memory. Returns how many vertices are elsewhere than at the start.
+struct Shift<'a> {
+    adj: &'a [BTreeMap<usize, u64>],
+    compute: &'a [u64],
+    memory: &'a [u64],
+    /// Whether two parts' devices talk directly or are the same.
+    talk: &'a [Vec<bool>],
+    /// The most memory of a part's units.
+    room: &'a [u64],
+    tolerance: (u64, u64),
+}
+
+impl Shift<'_> {
+    fn run(&self, part: &mut [usize]) -> usize {
+        let start = part.to_vec();
+        let parts = self.talk.len();
+        let (mut load, mut held) = (vec![0u64; parts], vec![0u64; parts]);
+        for (k, &p) in part.iter().enumerate() {
+            load[p] += self.compute[k];
+            held[p] += self.memory[k];
+        }
+        let first = load.clone();
+        let (num, den) = self.tolerance;
+        let within = |l: u64, p: usize| u128::from(l.abs_diff(first[p])) * u128::from(den) <= u128::from(first[p]) * u128::from(num);
+        // (edges between devices that do not talk, cut edges) of vertex `k` in part `p`
+        let cost = |k: usize, p: usize, part: &[usize]| {
+            self.adj[k].iter().fold((0u64, 0u64), |(apart, cut), (&j, &n)| {
+                let q = part[j];
+                (apart + if self.talk[p][q] { 0 } else { n }, cut + if p == q { 0 } else { n })
+            })
+        };
+        loop {
+            let mut moved = false;
+            for k in 0..part.len() {
+                let p = part[k];
+                let now = cost(k, p, part);
+                if now.1 == 0 {
+                    continue;
+                }
+                let near: BTreeSet<usize> = self.adj[k].keys().map(|&j| part[j]).filter(|&q| q != p).collect();
+                let best = near
+                    .into_iter()
+                    .filter(|&q| within(load[q] + self.compute[k], q) && within(load[p] - self.compute[k], p) && held[q] + self.memory[k] <= self.room[q])
+                    .map(|q| (cost(k, q, part), q))
+                    .min();
+                if let Some((then, q)) = best.filter(|(then, _)| *then < now) {
+                    debug_assert!(then < now);
+                    part[k] = q;
+                    load[p] -= self.compute[k];
+                    load[q] += self.compute[k];
+                    held[p] -= self.memory[k];
+                    held[q] += self.memory[k];
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        part.iter().zip(&start).filter(|(a, b)| a != b).count()
+    }
 }
 
 /// Whether `list` is the list of the vertices the edges of space `e` go to.
@@ -364,6 +486,15 @@ impl Inherited {
             }
             interfaces.push(i);
         }
+        // the reasons recorded per interface follow the interfaces to their new numbers
+        let old: Vec<(usize, usize)> = plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+        plan.decisions.retain_mut(|d| match d.interface {
+            None => true,
+            Some(k) => {
+                d.interface = old.get(k).and_then(|pair| interfaces.iter().position(|i| (i.a, i.b) == *pair));
+                d.interface.is_some()
+            }
+        });
         let covered = self.planned.between.keys().all(|&(a, b)| interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b))));
         plan.interfaces = interfaces;
         plan.part_order.clear();
@@ -630,51 +761,66 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "one inference is run"));
     }
-    let mut rng = crate::sn::data::Rng(settings.input_seed);
-    let mut inputs = Vec::with_capacity(p.inputs);
-    for k in 0..p.inputs {
+    let shape = |k: usize| {
         let (space, row) = p.shape_of(k);
         let mut dims = vec![p.spaces[space].rows];
         dims.extend(row);
-        let count = dims.iter().product();
-        let data = match &settings.inputs {
-            Some(folder) => {
-                let t = crate::onnx_run::Tensor::from_file(folder.join(format!("input_{k}.pb")))?;
-                if t.data.len() != count {
-                    return Err(SplitError::bad_input("--inputs", format!("input {k} has {} values and not {count}", t.data.len())));
+        dims
+    };
+    // the sets of inputs: those of the folder `--inputs` names (or of the folders in it), or one from the seed
+    let sets: Vec<(String, Vec<Block>)> = match &settings.inputs {
+        Some(folder) => {
+            let mut sets = Vec::new();
+            for (name, tensors) in crate::model_inputs::input_sets(folder, p.inputs)? {
+                let mut blocks = Vec::with_capacity(tensors.len());
+                for (k, t) in tensors.into_iter().enumerate() {
+                    if t.dims != shape(k) {
+                        return Err(SplitError::bad_input("--inputs", format!("input {k} of {name:?} has the shape {:?}; the model reads {:?}", t.dims, shape(k))));
+                    }
+                    blocks.push(Block { dims: t.dims, data: t.data.iter().map(|&v| v as f32).collect() });
                 }
-                t.data.iter().map(|&v| v as f32).collect()
+                sets.push((name, blocks));
             }
-            None => (0..count).map(|_| rng.symmetric() as f32).collect(),
-        };
-        inputs.push(Block { dims, data });
-    }
-    let (outputs, sent) = rows::run(&p, &division, &inputs, Options::default())?;
-    if let Some(folder) = &settings.outputs {
-        std::fs::create_dir_all(folder).map_err(|e| SplitError::io(folder, &e))?;
-        for (k, o) in outputs.iter().enumerate() {
-            let t = crate::onnx_run::Tensor::new(crate::onnx_run::Dtype::F32, o.dims.clone(), o.data.iter().map(|&v| v.into()).collect())?;
-            crate::error::write_file_atomic(folder.join(format!("output_{k}.pb")), &t.to_bytes())?;
+            sets
         }
+        None => {
+            let mut rng = crate::sn::data::Rng(settings.input_seed);
+            vec![(String::new(), (0..p.inputs).map(|k| Block { data: (0..shape(k).iter().product()).map(|_| rng.symmetric() as f32).collect(), dims: shape(k) }).collect())]
+        }
+    };
+    let mut values: Vec<f64> = Vec::new();
+    let mut sent = Sent::default();
+    let mut worst = 0.0f64;
+    for (name, inputs) in &sets {
+        let (outputs, counted) = rows::run(&p, &division, inputs, Options::default())?;
+        sent = counted;
+        if let Some(folder) = &settings.outputs {
+            for (k, o) in outputs.iter().enumerate() {
+                let t = crate::onnx_run::Tensor::new(crate::onnx_run::Dtype::F32, o.dims.clone(), o.data.iter().map(|&v| v.into()).collect())?;
+                crate::error::write_file_atomic(folder.join(name).join(format!("output_{k}.pb")), &t.to_bytes())?;
+            }
+        }
+        if settings.verify_single {
+            worst = worst.max(worst_difference(&outputs, &rows::run(&p, &Division::single(&p), inputs, Options::default())?.0));
+        }
+        values.extend(outputs.iter().flat_map(|o| o.data.iter().map(|&v| f64::from(v))));
     }
-    let mut text = format!("converted model ({}), weights inherited: {} small models, {} rounds\n", plan.kind, division.parts.len(), p.rounds());
+    let count = sets.len() as u64;
+    let mut text = format!("converted model ({}), weights inherited: {} small models, {} rounds, {count} inferences\n", plan.kind, division.parts.len(), p.rounds());
     let mut measured = Vec::new();
     for (&(from, to), &numbers) in &sent.between {
         let id = plan.interfaces.iter().find(|i| (i.a, i.b) == (from.min(to), from.max(to))).map_or(usize::MAX, |i| i.id);
-        measured.push((id, from, to, 4 * numbers, 1));
-        text += &format!("part {from} to part {to}: {} bytes\n", 4 * numbers);
+        measured.push((id, from, to, 4 * numbers, count));
+        text += &format!("part {from} to part {to}: {} bytes per inference\n", 4 * numbers);
     }
     if let Some(g) = &plan.global {
-        text += &format!("global model on {}: {} bytes of summaries, {} bytes of corrections\n", g.device, 4 * sent.summaries.values().sum::<u64>(), 4 * sent.corrections.values().sum::<u64>());
+        text += &format!("global model on {}: {} bytes of summaries, {} bytes of corrections per inference\n", g.device, 4 * sent.summaries.values().sum::<u64>(), 4 * sent.corrections.values().sum::<u64>());
     }
     let mut equal = None;
     if settings.verify_single {
-        let (single, _) = rows::run(&p, &Division::single(&p), &inputs, Options::default())?;
-        let worst = worst_difference(&outputs, &single);
         equal = Some(worst <= TOLERANCE);
         text += &format!("against the original model on one device: largest |got - expected| / (1 + |expected|) = {worst:e}, within {TOLERANCE:e}: {}\n", if worst <= TOLERANCE { "yes" } else { "no" });
     }
-    let values: Vec<f64> = outputs.iter().flat_map(|o| o.data.iter().map(|&v| f64::from(v))).collect();
     let values_sha256 = sha256_hex(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None, training: None })
 }
