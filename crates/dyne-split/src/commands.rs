@@ -75,8 +75,11 @@
 //! | `advection_upwind` with `[flow] velocity_schedule` | [`crate::flow_run::run_advection`] (interfaces switch to both ways when the flow reverses) | [`crate::flow_run::run_advection_single`], every step, bit for bit |
 //! | `heat` with a part on a device whose `numeric` is a fixed-point format | [`crate::fixed_run::MixedDiffusion`]: each unit in its device's format, values exchanged both ways | the same step in 64-bit floating point on one device, by the worked-out bound of the conversion (and the same formats on one device, bit for bit) |
 //! | the other equations of [`GridSolver`] | one thread per device ([`crate::threads::run_threads_table`]) | the same model on one device, bit for bit |
-//! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: the run must reach the plan's residual tolerance |
+//! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: [`crate::global::solve_two_level_single`], the same iteration on one device, bit for bit, and the run must reach the plan's residual tolerance |
 //! | a network | one thread per device, one inference of a seeded input | the same on one device and mlp-core's own inference, bit for bit |
+//!
+//! A heat problem with `local_time_steps = true` in which places need small steps of their own runs with
+//! [`crate::multirate_run`], and is compared with its run on one device; no other run takes such a problem.
 //!
 //! `--stats FILE` also writes the run as JSON ([`RunReport::stats_json`]): the final value of every unit and
 //! what every interface exchanged.
@@ -106,6 +109,8 @@
 //! | `latency_factor` | a whole number | `10` | realtime mode: how many times the network's latency a cut edge's timescale must be |
 //! | `power_budget_w` | watts | none | the most power the exchange may take |
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
+//! | `solve_tolerance` | above 0, below 1 | `1/1000000` | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
+//! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
 //!
 //! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
 //! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
@@ -404,6 +409,11 @@ pub struct PartitionSettings {
     /// A network whose output becomes its next input (`--recurrent`): the split is made only if the network's
     /// gain is certified to be below 1, or with `allow_unverified` ([`crate::sn::stability`]).
     pub recurrent: bool,
+    /// For a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which the
+    /// solve ends (`--set solve_tolerance`, 1/1000000 by default), and the most exchanges it may take
+    /// (`--set solve_max_exchanges`, 10000 by default). The plan's interfaces record both and the run reads them.
+    pub solve_tolerance: Option<Rational>,
+    pub solve_max_exchanges: Option<u64>,
     /// The keys given with [`PartitionSettings::set`], to refuse a repeat. Public so that a caller in another crate
     /// can write `PartitionSettings { mode: ..., ..Default::default() }`; leave it empty.
     pub given: Vec<String>,
@@ -426,6 +436,8 @@ impl Default for PartitionSettings {
             input_shapes: Vec::new(),
             grain: GrainSetting::Auto,
             recurrent: false,
+            solve_tolerance: None,
+            solve_max_exchanges: None,
             given: Vec::new(),
         }
     }
@@ -497,10 +509,32 @@ impl PartitionSettings {
         if self.given.iter().any(|k| k == key) {
             return Err(SplitError::bad_input(place, "given twice"));
         }
-        // every setting is the matcher's
-        self.matcher.set(key, value)?;
+        match key {
+            "solve_tolerance" => {
+                let t = Rational::parse(value).filter(|t| !t.is_zero() && *t < Rational::ONE);
+                self.solve_tolerance = Some(t.ok_or_else(|| SplitError::bad_input(place, format!("a number above 0 and below 1, such as 1e-8 or 1/1000, not {value:?}")))?);
+            }
+            "solve_max_exchanges" => {
+                let n = value.parse::<u64>().ok().filter(|&n| n > 0);
+                self.solve_max_exchanges = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
+            }
+            // every other setting is the matcher's
+            _ => self.matcher.set(key, value)?,
+        }
         self.given.push(key.to_string());
         Ok(())
+    }
+
+    /// The settings of an iterative solve that were given, as canonical text; `None` when none was.
+    fn solve_text(&self) -> Option<String> {
+        let mut text = String::new();
+        if let Some(t) = self.solve_tolerance {
+            text += &format!("solve_tolerance={}\n", t.text());
+        }
+        if let Some(n) = self.solve_max_exchanges {
+            text += &format!("solve_max_exchanges={n}\n");
+        }
+        (!text.is_empty()).then_some(text)
     }
 
     /// The optimizer of `--optimizer`.
@@ -557,6 +591,10 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     if let Some(s) = stability {
         part.plan.guarantees.stability = s;
     }
+    if let Some(text) = settings.solve_text() {
+        // these two are not the matcher's, so its hash of the settings does not contain them
+        part.plan.input.config_sha256 = sha256_hex(format!("{}\n{text}", part.plan.input.config_sha256).as_bytes());
+    }
     Ok(part)
 }
 
@@ -608,6 +646,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
     }
     settings.refuse_unimplemented(realtime)?;
+    if settings.solve_text().is_some() && !matches!(input, Input::Problem { file, .. } if file.kind == "poisson") {
+        return Err(SplitError::bad_input("--set", "solve_tolerance and solve_max_exchanges are for a problem solved by iteration (poisson)"));
+    }
     let options = |solver: &str| PlanOptions {
         solver: solver.to_string(),
         allow_unverified: settings.allow_unverified,
@@ -665,7 +706,19 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             // itself, and the largest magnitude of an initial value
             let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
             let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-            partition_instance(&file.template(), &file.instance, devices, &matcher, &PlanOptions { fixed_point_run, ..with("classical") })
+            let mut plan_options = PlanOptions { fixed_point_run, ..with("classical") };
+            if let Some(t) = settings.solve_tolerance {
+                plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
+            }
+            if let Some(n) = settings.solve_max_exchanges {
+                plan_options.max_exchanges = n;
+            }
+            let part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
+            if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
+                // the plan states them on its interfaces, and the run takes them from there
+                return Err(SplitError::mode_unsupported("exact", "solve_tolerance and solve_max_exchanges are recorded on a plan's interfaces, and this split has one part and none"));
+            }
+            Ok(part)
         }
         Input::Network { bytes } => {
             let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
@@ -833,7 +886,7 @@ fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settin
     if let Some(e) = equal {
         text += &format!("equal to one device bit for bit: {}\n", yes(e));
     }
-    Ok(RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text })
+    Ok(with_traffic(plan, RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None }))
 }
 
 /// What `dyne partition` and `dyne run` read back from an output directory.
@@ -940,8 +993,14 @@ impl RunReport {
     /// ```text
     /// {"equal_to_single":true|false|null,
     ///  "interfaces":[{"bytes_per_exchange":B,"exchanges":N,"from":PART,"interface":I,"to":PART},...],
-    ///  "steps":N,"values":[...],"values_bits":["..."],"values_sha256":"..."}
+    ///  "solve":{...},"steps":N,"substeps":M,"traffic":{"networks":[...],"total":{...}}|null,
+    ///  "values":[...],"values_bits":["..."],"values_sha256":"..."}
     /// ```
+    ///
+    /// `solve` is there for a problem solved by iteration ([`SolveStats`]), `substeps` for a heat problem with
+    /// places that take small steps of their own (the most small steps within one step). `traffic` is what the
+    /// run sent in bytes per second, in the plan's classes ([`crate::traffic::measured_traffic`]; an iterative
+    /// solve counts as one step); `null` when an exchange was on no interface of the plan (a reversed flow).
     ///
     /// `interfaces` is what was measured, per interface and direction, in the order the command prints it.
     /// `values` are the final values as the shortest decimal numbers that read back to the same bits (`null` for
@@ -955,8 +1014,11 @@ impl RunReport {
             .collect();
         let values: Vec<String> = self.values.iter().map(|v| if v.is_finite() { format!("{v:?}") } else { "null".to_string() }).collect();
         let bits: Vec<String> = self.values.iter().map(|v| format!("\"{:016x}\"", v.to_bits())).collect();
+        let solve = self.solve.as_ref().map_or(String::new(), |s| format!("\"solve\":{},", s.to_json()));
+        let substeps = self.substeps.map_or(String::new(), |m| format!("\"substeps\":{m},"));
+        let traffic = self.traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json);
         format!(
-            "{{\"equal_to_single\":{},\"interfaces\":[{}],\"steps\":{},\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
+            "{{\"equal_to_single\":{},\"interfaces\":[{}],{solve}\"steps\":{},{substeps}\"traffic\":{traffic},\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
             self.equal_to_single.map_or("null".to_string(), |e| e.to_string()),
             interfaces.join(","),
             self.steps,
@@ -987,6 +1049,64 @@ pub struct RunReport {
     pub equal_to_single: Option<bool>,
     /// The lines the command prints.
     pub text: String,
+    /// For a problem solved by iteration: how the solve went.
+    pub solve: Option<SolveStats>,
+    /// For a heat problem with places that take small steps of their own: the most small steps within one step.
+    pub substeps: Option<u32>,
+    /// What was sent, in the plan's classes and bytes per second.
+    pub traffic: Option<crate::plan::Traffic>,
+}
+
+/// How an iterative solve went ([`crate::global::GlobalRun`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolveStats {
+    pub converged: bool,
+    /// The settings the solve ended by: the residual relative to the right-hand side (2-norms), the most exchanges.
+    pub tolerance: f64,
+    pub max_exchanges: u64,
+    /// Rounds of exchange and residual check, and the Jacobi sweeps among them.
+    pub iterations: u64,
+    pub sweeps: u64,
+    /// The largest residual magnitude at the last check.
+    pub residual_max: f64,
+    /// Whether the global component was used, and its messages: summaries up, corrections down, counted per part.
+    pub global: bool,
+    pub summaries: u64,
+    pub corrections: u64,
+    /// With `verify_single` and a global component: the iterations the parts need without its correction, and
+    /// whether they converged within `max_exchanges`.
+    pub without_global: Option<(u64, bool)>,
+}
+
+impl SolveStats {
+    fn to_json(&self) -> String {
+        let number = |x: f64| if x.is_finite() { format!("{x:?}") } else { "null".to_string() };
+        let without = self.without_global.map_or("null".to_string(), |(n, c)| format!("{{\"converged\":{c},\"iterations\":{n}}}"));
+        format!(
+            "{{\"converged\":{},\"corrections\":{},\"global\":{},\"iterations\":{},\"max_exchanges\":{},\"residual_max\":{},\"summaries\":{},\"sweeps\":{},\"tolerance\":{},\"without_global\":{without}}}",
+            self.converged,
+            self.corrections,
+            self.global,
+            self.iterations,
+            self.max_exchanges,
+            number(self.residual_max),
+            self.summaries,
+            self.sweeps,
+            number(self.tolerance)
+        )
+    }
+}
+
+/// [`RunReport::traffic`] from the report's own counts. A solve is one step, whatever number of steps was asked.
+fn with_traffic(plan: &PartitionPlan, mut report: RunReport) -> RunReport {
+    let measured: Vec<crate::exec::Measured> = report
+        .measured
+        .iter()
+        .map(|&(interface, from, to, bytes, n)| crate::exec::Measured { interface, from, to, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: n, period_steps: 1, bytes: bytes * n })
+        .collect();
+    let (steps, summaries, corrections) = report.solve.as_ref().map_or((report.steps, 0, 0), |s| (1, s.summaries, s.corrections));
+    report.traffic = crate::traffic::measured_traffic(plan, &crate::traffic::RunCounts { steps, measured: &measured, summaries, corrections }).ok();
+    report
 }
 
 fn digest(values: &[f64]) -> String {
@@ -1043,7 +1163,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
             .iter()
             .map(|&(from, to, values)| (plan.interfaces.iter().find(|i| (i.a, i.b) == (from.min(to), from.max(to))).map_or(usize::MAX, |i| i.id), from, to, 8 * values, r.steps))
             .collect();
-        return Ok(RunReport { values_sha256: digest(&r.values), values: r.values, steps: r.steps, measured, equal_to_single: r.equal_to_single, text: r.text });
+        return Ok(with_traffic(&plan, RunReport { values_sha256: digest(&r.values), values: r.values, steps: r.steps, measured, equal_to_single: r.equal_to_single, text: r.text, solve: None, substeps: None, traffic: None }));
     }
     // An ONNX model: the plan and the model are all the run needs. The coupling graph is not read (for a model of
     // some thousand points it is by far the largest file of the directory, and reading it was most of the time
@@ -1277,7 +1397,7 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, model: &Path
             format!("equal to one device within {}/{} x (1 + |x|): {}\n", crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1, yes(same))
         };
     }
-    Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text })
+    Ok(with_traffic(plan, RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None }))
 }
 
 /// `dyne partition` and `dyne run` in one call, without files: runs the plan `part` of `input` as [`run`] would
@@ -1366,7 +1486,16 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         run.tolerance,
         yes(run.within)
     );
-    Ok(RunReport { values, values_sha256, steps, measured: Vec::new(), equal_to_single: settings.verify_single.then_some(run.within), text })
+    // every delivery is one direction of an interface: its bytes are the plan's
+    let measured = run
+        .deliveries
+        .iter()
+        .filter_map(|d| {
+            let i = plan.interfaces.iter().find(|i| i.id == d.interface)?;
+            Some((d.interface, d.from, d.to, if d.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, d.sent))
+        })
+        .collect();
+    Ok(with_traffic(plan, RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), text, solve: None, substeps: None, traffic: None }))
 }
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
@@ -1389,6 +1518,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let mut text = String::new();
     let (values, steps, measured, equal);
     let mut fixed_check: Option<bool> = None;
+    let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     if let Model::Problem(pf) = model {
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
@@ -1442,6 +1572,22 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 measured = as_measured(&split.measured);
                 values = split.run.values;
             }
+            "heat" if pf.instance.local_time_steps && crate::template::check_stability(&pf.template(), &pf.instance, true)?.max_substeps > 1 => {
+                // places that take small steps of their own within one step (REQ-ST-5)
+                crate::builtin_run::check_form(&pf.kind, &out.plan)?;
+                let split = crate::multirate_run::run_heat_multirate(&pf.instance, &pattern, Some(&table), steps)?;
+                let most = split.substeps.iter().copied().max().unwrap_or(1);
+                text += &format!("local time steps: {} of {} places take {most} small steps within one step\n", split.substeps.iter().filter(|&&m| m > 1).count(), split.substeps.len());
+                substeps = Some(most);
+                equal = if settings.verify_single {
+                    let single = crate::multirate_run::run_heat_multirate_single(&pf.instance, &pattern, steps)?;
+                    Some(single.len() == split.states.len() && single.iter().zip(&split.states).all(|(a, b)| same_bits(a, b)))
+                } else {
+                    None
+                };
+                measured = as_measured(&split.measured);
+                values = split.states.last().cloned().unwrap_or(pattern);
+            }
             "heat" | "wave" | "vibration" | "lbm" => {
                 if out.graph.len() != n {
                     return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
@@ -1466,19 +1612,49 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 let global = out.plan.global.is_some();
                 let solved = crate::global::solve_plan(&out.demand, &out.plan, &rhs, global)?;
                 text += &format!(
-                    "solved by iteration{}: {} sweeps, residual within the plan's tolerance: {}\n",
+                    "solved by iteration{}: {} iterations ({} sweeps), residual within the plan's tolerance: {}\n",
                     if global { " with the global component" } else { "" },
                     solved.iterations,
+                    solved.sweeps,
                     yes(solved.converged)
                 );
+                // the settings the solve ended by: the plan's, on its interfaces; the defaults without one
+                let (tolerance, max_exchanges) = out
+                    .plan
+                    .interfaces
+                    .iter()
+                    .find_map(|i| match i.exchange.per_step {
+                        crate::plan::PerStep::UntilConverged { tolerance, max_exchanges } => Some((tolerance.to_f64(), max_exchanges)),
+                        crate::plan::PerStep::Times(_) => None,
+                    })
+                    .unwrap_or((PlanOptions::default().tolerance.to_f64(), PlanOptions::default().max_exchanges));
+                let mut stats = SolveStats {
+                    converged: solved.converged,
+                    tolerance,
+                    max_exchanges,
+                    iterations: solved.iterations,
+                    sweeps: solved.sweeps,
+                    residual_max: solved.residual_max,
+                    global,
+                    summaries: solved.summaries,
+                    corrections: solved.corrections,
+                    without_global: None,
+                };
                 equal = if settings.verify_single {
-                    // without a global component the iteration over the parts is the one-device iteration
-                    let tolerance = PlanOptions::default().tolerance.to_f64();
-                    let (single, _, single_ok) = crate::global::solve_single(&out.demand, &rhs, tolerance, PlanOptions::default().max_exchanges);
-                    Some(solved.converged && (global || (single_ok && same_bits(&single, &solved.values))))
+                    // with a global component: the same two-level iteration on one device; without: the plain one
+                    let (single, sweeps_or_rounds, single_ok) = if global { crate::global::solve_two_level_single(&out.demand, &out.plan, &rhs)? } else { crate::global::solve_single(&out.demand, &rhs, tolerance, max_exchanges) };
+                    let same = single_ok == solved.converged && same_bits(&single, &solved.values);
+                    if global {
+                        let plain = crate::global::solve_plan(&out.demand, &out.plan, &rhs, false)?;
+                        stats.without_global = Some((plain.iterations, plain.converged));
+                        text += &format!("equal to the same iteration on one device ({sweeps_or_rounds} iterations) bit for bit: {}\n", yes(same));
+                        text += &format!("iterations with the global component: {}; without its correction: {}{}\n", solved.iterations, plain.iterations, if plain.converged { "" } else { " (not converged)" });
+                    }
+                    Some(solved.converged && same)
                 } else {
                     None
                 };
+                solve = Some(stats);
                 measured = as_measured(&solved.measured);
                 values = solved.values;
             }
@@ -1550,7 +1726,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             text += &format!("equal to one device bit for bit: {}\n", yes(e));
         }
     }
-    Ok(RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text })
+    Ok(with_traffic(plan, RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, solve, substeps, traffic: None }))
 }
 
 /// What [`run_tiled_lbm`] found.

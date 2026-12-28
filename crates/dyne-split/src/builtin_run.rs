@@ -297,6 +297,7 @@ fn run_started(kind: &str, instance: &ProblemInstance, start: &Start<'_>, table:
     let made = crate::entries::builtin(kind, instance)?;
     // an unstable problem is not run (REQ-ST-2)
     crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
     let n = made.graph.len();
     if initial.len() != if start.populations { n * Q } else { n } {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
@@ -379,6 +380,7 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
     let made = crate::entries::builtin(kind, instance)?;
     // an unstable problem is not run (REQ-ST-2)
     crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
     let n = made.graph.len();
     if initial.len() != n {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
