@@ -166,3 +166,28 @@ fn the_replica_of_a_coarse_component_is_stated_in_the_plan_and_the_parts_and_ver
     assert_eq!(rule(&|p| p.global.as_mut().unwrap().replica.as_mut().unwrap().device = "nowhere".to_string()), "REQ-MAP-1");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A part on the replica's own device sends its copy over no network, and one on the component's own device sends
+/// only the copy: the plan and the count of a run agree.
+#[test]
+fn a_part_on_the_replicas_device_sends_nothing_over_a_network() {
+    let before = graph_split(1_000_000, 1_000_000, "wired");
+    let own = before.plan.global.as_ref().unwrap().device.clone();
+    let mut counted = 0;
+    for part in &before.plan.parts {
+        if part.device == own {
+            continue;
+        }
+        let mut p = before.clone();
+        add_global_replica(&mut p, &part.device, &Settings { mode: Mode::Realtime, ..Settings::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let links = &p.plan.global.as_ref().unwrap().replica.as_ref().unwrap().links;
+        assert_eq!(links[part.id], [part.device.clone()]);
+        // every part's summary but this one's, ten times a second
+        let summaries: u128 = before.plan.parts.iter().filter(|x| x.id != part.id).map(|x| 16 + 8 * x.units[0].0 as u128).sum();
+        assert_eq!(p.plan.traffic.total.summary.checked_sub(before.plan.traffic.total.summary).unwrap(), r(10 * summaries, 1));
+        let run = run_graph_realtime_with_global(&p.plan, &p.demand, 12, &|_, s| Some(s), &|_: usize, _: SummaryWay, s| Some(s)).unwrap();
+        assert_eq!(graph_traffic(&p.plan, &run, &p.supply, step_rate(&p.demand)).unwrap(), p.plan.traffic);
+        counted += 1;
+    }
+    assert!(counted >= 2);
+}
