@@ -847,11 +847,9 @@ impl<'g> State<'g> {
                 }
                 acc
             }
-            Op::Interpolate { x, start, taps } => {
+            Op::Interpolate { x, taps } => {
                 let mut acc = 0.0;
-                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
-                    acc = f.a(acc, f.m(weight, self.rd(d, *x, e as usize)));
-                }
+                taps.each(i, &mut |e, weight| acc = f.a(acc, f.m(weight, self.rd(d, *x, e))));
                 acc
             }
             // a block is run as a whole (`run_forward`); here it only says what an output element reads:
@@ -1060,11 +1058,7 @@ impl<'g> State<'g> {
                     self.put(d, *b, o, gi);
                 }
             }
-            Op::Interpolate { x, start, taps } => {
-                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
-                    self.put(d, *x, e as usize, f.m(weight, gi));
-                }
-            }
+            Op::Interpolate { x, taps } => taps.each(i, &mut |e, weight| self.put(d, *x, e, f.m(weight, gi))),
             // a training step with a block is refused before it starts
             Op::Fallback { .. } => {}
             Op::Sums { x, start, list } => {
@@ -1897,8 +1891,8 @@ fn cost_of_numbers(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             let bias = u64::from(b.is_some());
             (2 * terms + bias, 4 * terms + bias)
         }
-        Op::Interpolate { start, .. } => {
-            let n = u64::from(start[i + 1] - start[i]);
+        Op::Interpolate { taps, .. } => {
+            let n = taps.count(i) as u64;
             (2 * n, 2 * n)
         }
         Op::Einsum { operands, sum_part, .. } => {

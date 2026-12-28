@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::format;
 use std::string::{String, ToString};
 use std::vec;
+use std::sync::Arc;
 use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult, UnsupportedOp};
@@ -199,6 +200,18 @@ pub enum Elements {
     /// Tensors joined along an axis (a `Concat`): each run of `width` elements holds, for every part in order, the
     /// next `n` elements of it, `(n, part)`.
     Parts { width: usize, parts: Vec<(usize, Elements)> },
+    /// A transposed, sliced or repeated tensor that is no single value: element `e` is element `at.at(e)` of `of`, which
+    /// every such view of one tensor shares. `roots`: the values the chosen elements are taken from.
+    Chosen { of: Arc<Elements>, at: Even, roots: Vec<u32> },
+    /// One of two tensors, element by element (a `Where` with a stored condition): bit `e` of `second` says that element
+    /// `e` is that of the second one. `roots`: as in `Chosen`.
+    Either { from: Box<[Elements; 2]>, second: Vec<u64>, roots: Vec<u32> },
+}
+
+/// What a view at even distances is a view of ([`Builder::even`]).
+enum Base {
+    Value(ValueId),
+    Shared(Arc<Elements>),
 }
 
 /// From this many elements on, a `Gather` or a `Concat` is kept as rows or parts instead of a list.
@@ -309,6 +322,8 @@ impl Elements {
                 }
                 unreachable!("the parts fill the width")
             }
+            Elements::Chosen { of, at, .. } => of.get(at.at(e)),
+            Elements::Either { from, second, .. } => from[(second[e / 64] >> (e % 64) & 1) as usize].get(e),
         }
     }
 
@@ -318,6 +333,8 @@ impl Elements {
             Elements::Even(_, v) => v.len(),
             Elements::Rows { row, rows, .. } => row * rows.len(),
             Elements::Parts { width, parts } => parts.first().map_or(0, |(n, part)| part.len() / n * width),
+            Elements::Chosen { at, .. } => at.len(),
+            Elements::Either { from, .. } => from[0].len(),
         }
     }
 
@@ -333,7 +350,41 @@ impl Elements {
             Elements::Even(root, v) => Box::new((v.len() > 0).then_some(*root).into_iter()),
             Elements::Rows { of, .. } => of.roots(),
             Elements::Parts { parts, .. } => Box::new(parts.iter().flat_map(|p| p.1.roots())),
+            Elements::Chosen { roots, .. } | Elements::Either { roots, .. } => Box::new(roots.iter().map(|&r| r as usize)),
         }
+    }
+}
+
+/// Which elements an interpolated element is made of, and with what weights. They are kept per axis: a list for all
+/// elements would be many times as long as the result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taps {
+    /// Per axis and position of the result: the positions of the operand and their weights.
+    axes: Vec<Vec<Vec<(u32, f64)>>>,
+    /// The operand's distance between neighbours along each axis.
+    strides: Vec<usize>,
+    format: Format,
+}
+
+impl Taps {
+    /// Calls `visit(element, weight)` for the elements of the operand that result element `i` is made of: the corners in
+    /// row-major order; a corner's weight is the product of its axes' weights.
+    pub fn each(&self, i: usize, visit: &mut dyn FnMut(usize, f64)) {
+        self.along(0, i, self.axes.iter().map(Vec::len).product(), 0, 1.0, visit);
+    }
+
+    fn along(&self, k: usize, i: usize, len: usize, element: usize, weight: f64, visit: &mut dyn FnMut(usize, f64)) {
+        let Some(axis) = self.axes.get(k) else { return visit(element, self.format.r(weight)) };
+        let inner = len / axis.len();
+        for &(p, w) in &axis[i / inner] {
+            self.along(k + 1, i % inner, inner, element + p as usize * self.strides[k], weight * w, visit);
+        }
+    }
+
+    /// How many elements result element `i` is made of.
+    pub fn count(&self, i: usize) -> usize {
+        let mut rest = i;
+        self.axes.iter().rev().map(|axis| { let at = rest % axis.len(); rest /= axis.len(); axis[at].len() }).product()
     }
 }
 
@@ -345,7 +396,7 @@ pub struct Value {
     pub dims: Vec<usize>,
     /// Whether it holds whole numbers (indices), not numbers of the model's format.
     pub int: bool,
-    /// Whole numbers that a node computes with 32 bits (INT32): a result beyond them stops the run ([`Value::holds`]).
+    /// Whole numbers that a node computes with 32 bits (INT32): a result beyond them stops the run.
     pub small: bool,
     pub kind: Kind,
 }
@@ -538,9 +589,9 @@ pub enum Op {
     /// the convolution it is the transpose of: `win.in_spatial` is this operator's output, `win.out_spatial` its
     /// input.
     ConvTranspose { x: ValueId, w: ValueId, b: Option<ValueId>, group: usize, win: Window },
-    /// `Resize` by interpolation: output element `i` is the sum of `weight * x[element]` over
-    /// `taps[start[i]..start[i + 1]]`, in this order; the weights are fixed when the model is read.
-    Interpolate { x: ValueId, start: Vec<u32>, taps: Vec<(u32, f64)> },
+    /// `Resize` by interpolation: output element `i` is the sum of `weight * x[element]` over the taps of `i`; the weights
+    /// are fixed when the model is read.
+    Interpolate { x: ValueId, taps: Taps },
     /// Output number `output` of fallback block `block` ([`OpGraph::fallback`]): nodes without an implementation
     /// of Dyne's own, run as a whole by ONNX Runtime from the values `inputs` (the block's inputs, in its
     /// order). It has no backward computation.
@@ -644,6 +695,19 @@ pub struct OpGraph {
 
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(at, reason)
+}
+
+/// The different values of `values`, in the order in which they first appear.
+fn distinct(values: impl Iterator<Item = ValueId>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut last = usize::MAX;
+    for v in values {
+        if v != last && !out.contains(&(v as u32)) {
+            out.push(v as u32);
+        }
+        last = v;
+    }
+    out
 }
 
 /// ONNX's numbers of element types.
@@ -1217,27 +1281,80 @@ impl Builder {
         self.push(name, dims, int, Kind::View(Elements::List(map)))
     }
 
-    /// Where the elements of `v` are, if they lie at even distances in one value that is not a view: that value, the
-    /// first element, and the distance between neighbours along each dimension of `v`. A transposed matrix then
-    /// needs no list as long as the matrix.
-    fn even(&self, v: ValueId) -> Option<(ValueId, usize, Vec<isize>)> {
+    /// Where the elements of `v` are, if they lie at even distances in one value that is not a view, or in the elements of a
+    /// long view: that value or view, the first element, and the distance between neighbours along each dimension of `v`.
+    /// A transposed matrix then needs no list as long as the matrix.
+    fn even(&mut self, v: ValueId) -> Option<(Base, usize, Vec<isize>)> {
         let value = &self.g.values[v];
-        match &value.kind {
-            Kind::View(Elements::Even(root, x)) => x.steps_over(&value.dims).map(|steps| (*root, x.first, steps)),
+        let along = match &value.kind {
+            Kind::View(Elements::Even(root, x)) => x.steps_over(&value.dims).map(|steps| (Base::Value(*root), x.first, steps)),
+            Kind::View(Elements::Chosen { of, at, .. }) => at.steps_over(&value.dims).map(|steps| (Base::Shared(of.clone()), at.first, steps)),
             Kind::View(_) => None,
-            _ => Some((v, 0, strides_along(&value.dims))),
+            _ => Some((Base::Value(v), 0, strides_along(&value.dims))),
+        };
+        if along.is_some() || value.len() < LONG_LIST {
+            return along;
         }
+        let steps = strides_along(&value.dims);
+        Some((Base::Shared(self.shared(v)), 0, steps))
+    }
+
+    /// The elements of the view `v`, held once for all views of them.
+    fn shared(&mut self, v: ValueId) -> Arc<Elements> {
+        let Kind::View(elements) = &mut self.g.values[v].kind else { unreachable!("a view") };
+        let roots = distinct(elements.roots());
+        let at = Even::new(0, &[elements.len()], &[1]);
+        let of = Arc::new(std::mem::replace(elements, Elements::List(Vec::new())));
+        *elements = Elements::Chosen { of: of.clone(), at, roots };
+        of
     }
 
     /// A view of elements at even distances ([`Builder::even`]).
-    fn even_view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, first: usize, steps: &[isize], root: ValueId) -> ValueId {
+    fn even_view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, first: usize, steps: &[isize], base: Base) -> ValueId {
         let int = self.g.values[like].int;
-        let elements = Elements::Even(root, Even::new(first, &dims, steps));
+        let elements = Builder::at_even(base, first, &dims, steps);
         self.push(name, dims, int, Kind::View(elements))
     }
 
+    fn at_even(base: Base, first: usize, dims: &[usize], steps: &[isize]) -> Elements {
+        let at = Even::new(first, dims, steps);
+        match base {
+            Base::Value(root) => Elements::Even(root, at),
+            Base::Shared(of) if at.len() < LONG_LIST => Elements::List((0..at.len()).map(|e| of.get(at.at(e))).map(|(r, e)| (r as u32, e as u32)).collect()),
+            Base::Shared(of) => {
+                let roots = distinct((0..at.len()).map(|e| of.get(at.at(e)).0));
+                Elements::Chosen { of, at, roots }
+            }
+        }
+    }
+
+    /// The elements of a `Where` with a stored condition (`takes_a(i)`: element `i` is that of `a`), without a list of
+    /// them; `None` if they are few, or `a` or `b` does not allow it.
+    fn either(&mut self, a: ValueId, b: ValueId, dims: &[usize], takes_a: impl Fn(usize) -> bool) -> Option<Elements> {
+        let len: usize = dims.iter().product();
+        if len < LONG_LIST {
+            return None;
+        }
+        let mut second = vec![0u64; len.div_ceil(64)];
+        (0..len).filter(|&e| !takes_a(e)).for_each(|e| second[e / 64] |= 1 << (e % 64));
+        let from_b: usize = second.iter().map(|w| w.count_ones() as usize).sum();
+        let mut stretched = |v: ValueId| {
+            let (base, first, steps) = self.even(v)?;
+            Some(Builder::at_even(base, first, dims, &broadcast_steps(self.dims(v), dims, &steps)))
+        };
+        if from_b == 0 || from_b == len {
+            return stretched(if from_b == 0 { a } else { b });
+        }
+        let from = Box::new([stretched(a)?, stretched(b)?]);
+        let roots = distinct((0..len).map(|e| from[(second[e / 64] >> (e % 64) & 1) as usize].get(e).0));
+        Some(Elements::Either { from, second, roots })
+    }
+
     /// Which elements `v` consists of.
-    fn elements(&self, v: ValueId) -> Elements {
+    fn elements(&mut self, v: ValueId) -> Elements {
+        if matches!(&self.g.values[v].kind, Kind::View(Elements::List(list)) if list.len() >= LONG_LIST) {
+            self.shared(v);
+        }
         match &self.g.values[v].kind {
             Kind::View(elements) => elements.clone(),
             _ => Elements::Even(v, Even::new(0, &[self.g.values[v].len()], &[1])),
@@ -1703,10 +1820,13 @@ impl Builder {
                 let (ic, ia, ib) = (broadcast_even(self.dims(c), &dims), broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
                 let out = match self.g.stored(c) {
                     // a stored condition only chooses elements: no node
-                    Some(cond) => {
-                        let src = (0..ic.len()).map(|i| if cond[ic.at(i)] != 0.0 { (a, ia.at(i)) } else { (b, ib.at(i)) }).collect();
-                        self.view(a, &out_name, dims, src)
-                    }
+                    Some(cond) => match self.either(a, b, &dims, |i| cond[ic.at(i)] != 0.0) {
+                        Some(elements) => self.push(&out_name, dims, int, Kind::View(elements)),
+                        None => {
+                            let src = (0..ic.len()).map(|i| if cond[ic.at(i)] != 0.0 { (a, ia.at(i)) } else { (b, ib.at(i)) }).collect();
+                            self.view(a, &out_name, dims, src)
+                        }
+                    },
                     None => self.compute(n, Op::Where { c, a, b, ic, ia, ib }, dims)?,
                 };
                 self.g.values[out].int = int;
@@ -2040,8 +2160,8 @@ impl Builder {
                 let outer: usize = dims[..axis].iter().product();
                 let inner: usize = dims[axis + 1..].iter().product();
                 if dims.iter().product::<usize>() >= LONG_LIST {
-                    let filled = parts.iter().filter(|&&p| self.dims(p)[axis] > 0);
-                    let joined = filled.map(|&p| (self.dims(p)[axis] * inner, self.elements(p))).collect();
+                    let filled: Vec<ValueId> = parts.iter().copied().filter(|&p| self.dims(p)[axis] > 0).collect();
+                    let joined = filled.iter().map(|&p| (self.dims(p)[axis] * inner, self.elements(p))).collect();
                     let int = self.g.values[first].int;
                     self.push(&out_name, dims.clone(), int, Kind::View(Elements::Parts { width: dims[axis] * inner, parts: joined }));
                     return Ok(());
@@ -2615,34 +2735,14 @@ impl Builder {
             }
             per_axis.push(column);
         }
-        let f = self.g.format;
-        let mut start = Vec::with_capacity(total + 1);
-        let mut taps: Vec<(u32, f64)> = Vec::new();
-        let mut counter = vec![0usize; rank];
-        for _ in 0..total {
-            start.push(taps.len() as u32);
-            // the corners in row-major order; a corner's weight is the product of its axes' weights
-            let mut corners: Vec<(usize, f64)> = vec![(0, 1.0)];
-            for k in 0..rank {
-                let choices = &per_axis[k][counter[k]];
-                let stride = strides[k];
-                corners = corners.iter().flat_map(|&(e, w)| choices.iter().map(move |&(p, pw)| (e + p * stride, w * pw))).collect();
-            }
-            taps.extend(corners.into_iter().map(|(e, w)| (e as u32, f.r(w))));
-            for k in (0..rank).rev() {
-                counter[k] += 1;
-                if counter[k] < out[k] {
-                    break;
-                }
-                counter[k] = 0;
-            }
-        }
-        start.push(taps.len() as u32);
+        let axes = per_axis.into_iter().map(|axis| axis.into_iter().map(|taps| taps.into_iter().map(|(p, w)| (p as u32, w)).collect()).collect()).collect();
+        let taps = Taps { axes, strides, format: self.g.format };
         if mode == "nearest" {
-            let out_name = n.outputs[0].clone();
-            self.view(x, &out_name, out, taps.into_iter().map(|(e, _)| (x, e as usize)).collect());
+            let mut src = Vec::with_capacity(total);
+            (0..total).for_each(|i| taps.each(i, &mut |e, _| src.push((x, e))));
+            self.view(x, &n.outputs[0], out, src);
         } else {
-            self.compute(n, Op::Interpolate { x, start, taps }, out)?;
+            self.compute(n, Op::Interpolate { x, taps }, out)?;
         }
         Ok(())
     }

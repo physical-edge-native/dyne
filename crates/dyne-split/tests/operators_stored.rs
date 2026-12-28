@@ -15,6 +15,7 @@ use common::*;
 use dyne_split::coupling::Rational;
 use dyne_split::error::ErrorCode;
 use dyne_split::numbers::leave_weights;
+use dyne_split::onnx_run::{Dtype, Tensor};
 use dyne_split::opcoupling::{coupling_graph, coupling_graph_with_blocks, Grain, Options};
 use dyne_split::opgraph::{Elements, Kind, OpGraph};
 use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
@@ -305,4 +306,61 @@ fn a_transposed_or_reshaped_weight_is_the_whole_weight() {
     for other in ["cut", "repeated", "backwards", "x", "y"] {
         assert_eq!(g.whole_stored(of(other)), None, "{other}");
     }
+}
+
+/// Long tensors that are joined and then turned, cut, stretched or chosen from are views without a list of their elements,
+/// and hold the same numbers as the operators' definitions give.
+#[test]
+fn views_of_joined_tensors_need_no_list() {
+    let (n, m) = (70usize, 60usize);
+    let (x, k) = (numbers(1, n * m), numbers(2, n * m));
+    let condition: Vec<f64> = (0..n * m).map(|e| f64::from(u8::from(e % 7 < 3))).collect();
+    let raw: Vec<u8> = condition.iter().map(|&c| c as u8).collect();
+    let constants = [
+        tensor("k", &[n, m], &k, true),
+        raw_tensor("c", &[n, m], 9, &raw),
+        raw_tensor("all", &[1, 1], 9, &[1]),
+        int_tensor("start", &[2], &[-1, 3]),
+        int_tensor("end", &[2], &[-1000, 1000]),
+        int_tensor("axes", &[2], &[0, 1]),
+        int_tensor("step", &[2], &[-1, 1]),
+        int_tensor("stretched", &[3], &[2, 1, 1]),
+    ];
+    let nodes = [
+        node("Concat", &["x", "k"], "j", &[int_attr("axis", 1)]),
+        node("Transpose", &["j"], "t", &[]),
+        node("Slice", &["t", "start", "end", "axes", "step"], "s", &[]),
+        node("Expand", &["s", "stretched"], "e", &[]),
+        node("Transpose", &["e"], "back", &[ints_attr("perm", &[2, 0, 1])]),
+        node("Neg", &["back"], "y0", &[]),
+        node("Where", &["c", "x", "k"], "w", &[]),
+        node("Transpose", &["w"], "wt", &[]),
+        node("Neg", &["wt"], "y1", &[]),
+        node("Where", &["all", "k", "x"], "only", &[]),
+        node("Add", &["only", "x"], "y2", &[]),
+    ];
+    let bytes = model_typed(&nodes, &constants, &[("x", 11, &[n, m])], &["y0", "y1", "y2"], true, 17);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let longest = g.values.iter().map(|v| if let Kind::View(Elements::List(list)) = &v.kind { list.len() } else { 0 }).max();
+    assert_eq!(longest, Some(0));
+    // rows of `j` are those of x and then of k; t[q][r] = j[r][q]; s runs through q backwards and leaves out r < 3
+    let joined = |r: usize, q: usize| if q < m { x[r * m + q] } else { k[r * m + q - m] };
+    let mut y0 = Vec::new();
+    for r in 3..n {
+        for _ in 0..2 {
+            y0.extend((0..2 * m).rev().map(|q| -joined(r, q)));
+        }
+    }
+    let y1: Vec<f64> = (0..m).flat_map(|q| (0..n).map(move |r| r * m + q)).map(|e| if condition[e] != 0.0 { -x[e] } else { -k[e] }).collect();
+    let y2: Vec<f64> = (0..n * m).map(|e| k[e] + x[e]).collect();
+    let given = Tensor::new(Dtype::F64, vec![n, m], x.clone()).unwrap();
+    let targets: Vec<Tensor> = g.outputs.iter().map(|&v| Tensor::new(Dtype::F64, g.values[v].dims.clone(), vec![0.5; g.values[v].len()]).unwrap()).collect();
+    let got = check_split(&g, &[given], &targets);
+    assert!(got[0].data == y0 && got[1].data == y1 && got[2].data == y2);
+    // a view says which values its elements are from, not which the joined tensor has
+    let roots = |name: &str| match &g.values.iter().find(|v| v.name == name).unwrap().kind {
+        Kind::View(elements) => elements.roots().map(|r| g.values[r].name.clone()).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert_eq!((roots("w").len(), roots("only")), (2, vec!["k".to_string()]));
 }
