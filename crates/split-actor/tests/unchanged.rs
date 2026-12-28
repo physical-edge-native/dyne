@@ -63,4 +63,5 @@ fn the_older_keys_keep_their_numbers() {
     // the numbers added with MODEL_HEAT_LINEAR
     assert_eq!([MODEL_HEAT_LINEAR, CFG_NZ, CFG_NDIM, CFG_BOUNDARY, CFG_INT_BITS, CFG_FRAC_BITS, CFG_INIT, CFG_INIT_REPEAT], [4, 16, 17, 18, 19, 20, 102, 103]);
     assert_eq!(STEP_OUT_OF_RANGE, 2);
+    assert_eq!([MODEL_FLUX, CFG_LEAPFROG], [5, 21]);
 }

@@ -273,6 +273,14 @@ impl MixedDiffusion {
     }
 }
 
+/// The grid, the boundary, the initial values and the coefficient `r` alone, every unit in `f64`: what the solver's
+/// configuration for another update on the same grid is made from ([`crate::part_module::flux_part_modules`]).
+pub(crate) fn grid_only(inst: &crate::template::ProblemInstance, initial: Vec<f64>, r: f64) -> MixedDiffusion {
+    let g = |a: usize| inst.grid.get(a).copied().unwrap_or(1) as usize;
+    let format = std::vec![None; initial.len()];
+    MixedDiffusion { dims: [g(0), g(1), g(2)], ndim: inst.grid.len(), boundary: inst.boundary, initial, r, format }
+}
+
 #[derive(Clone, Copy)]
 enum Neighbour {
     Unit(usize),

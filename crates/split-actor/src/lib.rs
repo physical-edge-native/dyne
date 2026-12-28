@@ -11,6 +11,8 @@
 //!   to three dimensions with any boundary, from any initial values: [`CFG_NX`], [`CFG_NY`], [`CFG_NZ`],
 //!   [`CFG_NDIM`], [`CFG_BOUNDARY`], [`CFG_R`], [`CFG_INT_BITS`], [`CFG_FRAC_BITS`], and one initial value per own
 //!   vertex with [`CFG_INIT`] and [`CFG_INIT_REPEAT`].
+//! - [`MODEL_FLUX`] (issue #561): the built-in heat, wave and vibration solvers of `dyne_split::builtin_run`, with the
+//!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two.
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -92,6 +94,7 @@ pub struct State {
     int_bits: u32,
     frac_bits: u32,
     n_init: usize,
+    leapfrog: bool,
     /// A value left the fixed-point format
     out_of_range: bool,
     inputs: [f64; INPUT_MAX],
@@ -140,6 +143,7 @@ static mut S: State = State {
     int_bits: 0,
     frac_bits: 0,
     n_init: 0,
+    leapfrog: false,
     out_of_range: false,
     inputs: [0.0; INPUT_MAX],
     own: [0; OWN_MAX],
@@ -201,6 +205,7 @@ impl State {
             CFG_BOUNDARY => self.boundary = v,
             CFG_INT_BITS => self.int_bits = v,
             CFG_FRAC_BITS => self.frac_bits = v,
+            CFG_LEAPFROG => self.leapfrog = v != 0,
             CFG_INIT => {
                 if self.n_init < OWN_MAX {
                     self.prev[self.n_init] = value;
@@ -275,6 +280,7 @@ impl State {
         self.out_of_range = false;
         let n = match self.model {
             MODEL_HEAT_LINEAR if self.linear_ok() => self.nx * self.ny * self.nz,
+            MODEL_FLUX if self.linear_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
@@ -303,7 +309,8 @@ impl State {
                 return INIT_BAD_PLAN;
             }
         }
-        if self.model == MODEL_HEAT_LINEAR {
+        if self.model == MODEL_HEAT_LINEAR || self.model == MODEL_FLUX {
+            // one value per own vertex; a leapfrog run has overwritten them, so a new start needs them again
             if self.n_init != self.n_own {
                 return INIT_BAD_PLAN;
             }
@@ -534,38 +541,64 @@ impl State {
         (k.unsigned_abs() < 1u64 << (self.int_bits + self.frac_bits)).then_some(k)
     }
 
+    /// The vertex across the face of `v` along axis `a`; `Err(true)`: a fixed edge, `Err(false)`: no face.
+    fn across(&self, v: usize, a: usize, up: bool) -> Result<usize, bool> {
+        let n = [self.nx, self.ny, self.nz][a];
+        let stride = [1, self.nx, self.nx * self.ny][a];
+        let c = v / stride % n;
+        match (up, if up { c + 1 == n } else { c == 0 }) {
+            (true, false) => Ok(v + stride),
+            (false, false) => Ok(v - stride),
+            _ if self.boundary == 1 => Err(true),
+            (true, true) if self.boundary == 2 && n > 1 => Ok(v - (n - 1) * stride),
+            (false, true) if self.boundary == 2 && n > 1 => Ok(v + (n - 1) * stride),
+            _ => Err(false),
+        }
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_FLUX`]).
+    fn flux_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let first = self.step == 0;
+        let r = if self.leapfrog && first { 0.5 * self.r } else { self.r };
+        let mut acc = 0.0f64;
+        for a in 0..self.ndim {
+            let low = match self.across(v, a, false) {
+                Ok(w) => -(r * (u - self.value(w))),
+                Err(true) => -(r * (u - 0.0)),
+                Err(false) => 0.0,
+            };
+            let high = match self.across(v, a, true) {
+                Ok(w) => r * (self.value(w) - u),
+                Err(true) => r * (0.0 - u),
+                Err(false) => 0.0,
+            };
+            acc = if a == 0 { low + high } else { (acc + low) + high };
+        }
+        if !self.leapfrog || first {
+            u + acc
+        } else {
+            (2.0 * u - self.prev[k]) + acc
+        }
+    }
+
     /// The new value of the `k`-th own vertex ([`MODEL_HEAT_LINEAR`]); `None` if a value left the format.
     fn linear_update(&self, k: usize) -> Option<f64> {
         let v = self.own[k] as usize;
-        let size = [self.nx, self.ny, self.nz];
-        let stride = [1, self.nx, self.nx * self.ny];
         // the vertices across the faces, and how many faces count (a fixed edge's value 0 does)
         let mut across = [0usize; 6];
         let (mut found, mut faces) = (0usize, 0u32);
         for a in 0..self.ndim {
-            let (n, c) = (size[a], v / stride[a] % size[a]);
             for up in [false, true] {
-                let edge = if up { c + 1 == n } else { c == 0 };
-                let w = if !edge {
-                    if up {
-                        v + stride[a]
-                    } else {
-                        v - stride[a]
+                match self.across(v, a, up) {
+                    Ok(w) => {
+                        across[found] = w;
+                        found += 1;
+                        faces += 1;
                     }
-                } else {
-                    match self.boundary {
-                        1 => {
-                            faces += 1;
-                            continue;
-                        }
-                        2 if n > 1 && up => v - (n - 1) * stride[a],
-                        2 if n > 1 => v + (n - 1) * stride[a],
-                        _ => continue,
-                    }
-                };
-                across[found] = w;
-                found += 1;
-                faces += 1;
+                    Err(true) => faces += 1,
+                    Err(false) => {}
+                }
             }
         }
         let c0 = 1.0 - self.r * faces as f64;
@@ -591,6 +624,17 @@ impl State {
         }
         if self.out_of_range {
             return STEP_OUT_OF_RANGE;
+        }
+        if self.model == MODEL_FLUX {
+            for k in 0..self.n_own {
+                self.next[k] = self.flux_update(k);
+            }
+            if self.leapfrog {
+                self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
+                self.n_init = 0;
+            }
+            let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+            return self.finish_step(missing);
         }
         if self.model == MODEL_HEAT_LINEAR {
             for k in 0..self.n_own {

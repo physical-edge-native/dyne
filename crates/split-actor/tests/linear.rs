@@ -165,3 +165,36 @@ fn a_plan_for_fixed_point_microcontrollers_has_modules_as_artifacts() {
     let (d, r) = values.iter().zip(&one).fold((0.0, 0.0), |(d, r), (a, b)| (d + (a - b) * (a - b), r + b * b));
     assert!((d / r as f64).sqrt() < 1e-3);
 }
+
+/// Every part in `f64`: the modules give the bits of the built-in solver on one device, as an `f64` microcontroller
+/// must, for the three flux-form equations.
+#[test]
+fn the_flux_modules_give_the_bits_of_the_built_in_solver_on_one_device() {
+    use dyne_split::builtin_run::run_builtin_single;
+    use dyne_split::part_module::flux_part_modules;
+    let actor = actor();
+    for (kind, coefficients) in [("heat", "alpha = 0.3"), ("wave", "c = 7"), ("vibration", "k = 90\nm = 2")] {
+        for (grid, points, parts) in [("[60]", 60usize, 4usize), ("[10, 8]", 80, 3), ("[5, 4, 6]", 120, 3), ("[1, 12]", 12, 2)] {
+            for boundary in ["insulated", "fixed", "periodic"] {
+                let values: Vec<f64> = (0..points).map(|i| (i % 7) as f64 / 3.0 + if i > points / 2 { 0.7 } else { 0.0 }).collect();
+                let bytes_of: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let text = format!(
+                    "[problem]\nkind = \"{kind}\"\ngrid = {grid}\nspacing = 0.7\ndt = 0.05\nsteps = 1\n[coefficients]\n{coefficients}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+                    sha256_hex(&bytes_of)
+                );
+                let mut file = parse(&text).unwrap();
+                file.apply_initial(&bytes_of).unwrap();
+                let split = Split { device: (0..points).map(|v| v * parts / points).collect() };
+                let modules = flux_part_modules(&actor, &file, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                let one = run_builtin_single(kind, &file.instance, &values, 150).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                for steps in [1u64, 2, 150] {
+                    let (got, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.2, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                    assert!(same_bits(&got, &one[steps as usize - 1]), "{kind} {grid} {boundary}, {steps} steps");
+                }
+                assert_ne!(one[149], values);
+            }
+        }
+    }
+    let lbm = parse("[problem]\nkind = \"lbm\"\ngrid = [4, 4, 4]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\ntau = 0.8\n").unwrap();
+    assert!(flux_part_modules(&actor, &lbm, &Split { device: vec![0; 64] }).is_err());
+}

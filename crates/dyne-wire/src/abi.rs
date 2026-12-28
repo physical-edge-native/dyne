@@ -467,6 +467,14 @@ pub mod split {
     /// the format ends the run with [`STEP_OUT_OF_RANGE`]; with 0 the same sum is computed in `f64`. The operations
     /// of `dyne_split::fixed_run::MixedDiffusion`.
     pub const MODEL_HEAT_LINEAR: u32 = 4;
+    /// The built-in explicit solvers of `dyne_split::builtin_run` in `f64` (heat, wave, vibration; issue #561), bit
+    /// for bit: a face's flux is `r·(u_high − u_low)`, a unit adds per axis its lower face (negated) and its upper
+    /// one, `low + high` on the first axis and `(acc + low) + high` on the others, and `u' = u + acc`; with
+    /// [`CFG_LEAPFROG`] the first step takes half of `r`, and the later ones are `(2u − u_prev) + acc`. Grid,
+    /// boundary, `r` and initial values as for [`MODEL_HEAT_LINEAR`]; no fixed-point format.
+    pub const MODEL_FLUX: u32 = 5;
+    /// Configuration key ([`MODEL_FLUX`]): 0 one time level (heat), 1 two (wave, vibration; at rest at the start).
+    pub const CFG_LEAPFROG: u32 = 21;
     /// Configuration key ([`MODEL_HEAT_LINEAR`]): global grid depth.
     pub const CFG_NZ: u32 = 16;
     /// Configuration key ([`MODEL_HEAT_LINEAR`]): the grid's number of dimensions, 1 to 3.
