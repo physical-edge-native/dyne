@@ -143,3 +143,21 @@ fn a_poisson_problem_file_reaches_the_global_solve() {
     let worst = run.values.iter().zip(&reference).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
     assert!(worst <= 1e-3 * scale, "largest difference {worst} against values up to {scale}");
 }
+
+/// The right-hand side of a Poisson problem: the source term scaled by dx² / (2 d), from the pattern or from a
+/// file of initial values.
+#[test]
+fn the_poisson_right_hand_side_is_scaled_from_the_source() {
+    use dyne_split::solvers::poisson_constants;
+    let text = |initial: &str| format!("[problem]\nkind = \"poisson\"\ngrid = [4, 2]\nspacing = 0.5\ndt = 1\nsteps = 1\n[boundary]\nkind = \"fixed\"\n[initial]\n{initial}\n");
+    let pattern = dyne_split::problem_file::parse(&text("pattern = \"centre_block\"")).unwrap();
+    let f = pattern.initial_state().unwrap();
+    assert_eq!(poisson_rhs(&pattern), poisson_constants(&pattern.instance, &f));
+    // dx² / (2 d) = 0.25 / 4
+    assert_eq!(poisson_constants(&pattern.instance, &[16.0, -8.0]), [1.0, -0.5]);
+    let source: Vec<f64> = (0..8).map(|i| i as f64).collect();
+    let bytes: Vec<u8> = source.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut file = dyne_split::problem_file::parse(&text(&format!("file = \"f.f64\"\nsha256 = \"{}\"", dyne_split::sha256::sha256_hex(&bytes)))).unwrap();
+    file.apply_initial(&bytes).unwrap();
+    assert_eq!(poisson_rhs(&file), poisson_constants(&file.instance, &source));
+}

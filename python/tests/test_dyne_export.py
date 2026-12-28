@@ -1,0 +1,156 @@
+"""Tests of the export helpers (python/dyne_export, issue #561).
+
+    cd python && python -m unittest tests/test_dyne_export.py
+
+The comparison rule and the operator table need numpy only. The export of a model made here (fixed shapes,
+weights in a separate file, the check against the original, the record) needs onnx and onnxruntime and is
+skipped without them, unless REQUIRE_ONNX=1. No model is downloaded and none is stored.
+
+Written by an AI assistant (Claude Code), 2026-12-28.
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import onnx
+    import onnxruntime
+except ImportError:
+    onnx = None
+
+REQUIRED = os.environ.get('REQUIRE_ONNX') == '1'
+
+
+@unittest.skipIf(np is None and not REQUIRED, 'numpy is not installed')
+class Rule(unittest.TestCase):
+    def test_the_rule_scales_with_the_expected_value_and_includes_the_bound(self):
+        from dyne_export import reference
+
+        self.assertEqual(reference.MODEL_FACTOR, 1e-4)
+        self.assertTrue(reference.within(np.array([0.0001]), np.array([0.0]))[0])
+        self.assertFalse(reference.within(np.array([0.00010001]), np.array([0.0]))[0])
+        self.assertTrue(reference.within(np.array([1000.1]), np.array([1000.0]))[0])
+        self.assertFalse(reference.within(np.array([1000.1002]), np.array([1000.0]))[0])
+        # one element outside is enough to fail, and the worst ratio is reported
+        ok, worst = reference.within(np.array([1.0, 2.0, 3.5]), np.array([1.0, 2.0, 3.0]))
+        self.assertFalse(ok)
+        self.assertAlmostEqual(worst, 0.125)
+
+    def test_not_a_number_and_infinity_equal_only_themselves(self):
+        from dyne_export import reference
+
+        nan, inf = float('nan'), float('inf')
+        self.assertTrue(reference.within(np.array([nan, inf]), np.array([nan, inf]))[0])
+        for got, expected in (([nan], [1.0]), ([1.0], [nan]), ([inf], [-inf]), ([inf], [1e30]), ([1e30], [inf])):
+            self.assertFalse(reference.within(np.array(got), np.array(expected))[0], (got, expected))
+        self.assertFalse(reference.within(np.zeros((2, 3)), np.zeros((3, 2)))[0])
+
+    def test_the_table_puts_operators_of_more_models_first(self):
+        from dyne_export import table
+
+        lines = table.table([('A', {'Add': 2, 'Conv': 9}), ('B', {'Add': 1, 'Relu': 30}), ('C', {'Add': 1, 'Conv': 1})])
+        self.assertEqual([line.split('|')[1].strip() for line in lines[2:5]], ['Add', 'Conv', 'Relu'])
+        self.assertEqual(lines[2], '| Add | 2 | 1 | 1 | 3 | 4 |')
+        self.assertEqual(lines[4], '| Relu |  | 30 |  | 1 | 30 |')
+        self.assertEqual(lines[-2], '| **nodes** | 11 | 31 | 2 | | |')
+
+
+@unittest.skipIf(onnx is None and not REQUIRED, 'onnx or onnxruntime is not installed')
+class Export(unittest.TestCase):
+    def setUp(self):
+        os.environ['DYNE_EXPORT_ANY_ORT'] = '1'  # the test is about the steps, not about the fixed version
+
+    def model(self, path):
+        """y = Relu(x W + b) with an open batch size, the weights stored as a list of numbers, and a Loop-free
+        graph of three nodes."""
+        from onnx import TensorProto, helper
+
+        rng = np.random.default_rng(3)
+        w = rng.standard_normal((6, 300)).astype(np.float32)
+        b = rng.standard_normal((300,)).astype(np.float32)
+        graph = helper.make_graph(
+            [helper.make_node('MatMul', ['x', 'w'], ['m']), helper.make_node('Add', ['m', 'b'], ['s']), helper.make_node('Relu', ['s'], ['y'])],
+            'small',
+            [helper.make_tensor_value_info('x', TensorProto.FLOAT, ['batch', 6])],
+            [helper.make_tensor_value_info('y', TensorProto.FLOAT, ['batch', 300])],
+            [helper.make_tensor('w', TensorProto.FLOAT, w.shape, w.ravel().tolist()), helper.make_tensor('b', TensorProto.FLOAT, b.shape, b.ravel().tolist())])
+        m = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)])
+        m.ir_version = 8
+        onnx.save(m, path)
+        return w, b
+
+    def test_an_export_fixes_shapes_moves_the_weights_out_checks_and_records(self):
+        from dyne_export import common, from_onnx, reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'published.onnx')
+            w, b = self.model(source)
+            out = os.path.join(tmp, 'out')
+            record = from_onnx.export(source, out, 'small', 'test', {'x': [2, 6]}, seed=5)
+            self.assertTrue(record['check']['passed'])
+            self.assertEqual(record['inputs'], {'x': {'shape': [2, 6], 'dtype': 'float32'}})
+            self.assertEqual(record['operators'], {'Add': 1, 'MatMul': 1, 'Relu': 1})
+            self.assertEqual(record['opset'], {'ai.onnx': 17})
+            self.assertEqual(record['check']['graph_optimization_level'], 'ORT_DISABLE_ALL')
+            with open(os.path.join(out, 'export.json'), encoding='utf-8') as f:
+                self.assertEqual(json.load(f), record)
+            # the weights are in the separate file, the model file holds none
+            self.assertEqual(os.path.getsize(os.path.join(out, common.WEIGHTS_FILE)), 4 * (6 * 300 + 300))
+            self.assertEqual(record['weights_sha256'], common.sha256_file(os.path.join(out, common.WEIGHTS_FILE)))
+            exported = onnx.load(os.path.join(out, 'model.onnx'), load_external_data=False)
+            self.assertTrue(all(t.data_location == onnx.TensorProto.EXTERNAL and not t.raw_data and not t.float_data for t in exported.graph.initializer))
+            self.assertEqual(common.input_shapes(exported), {'x': [2, 6]})
+            # the recorded input and expected output are the model's own values
+            x = reference.load_tensor(os.path.join(out, 'input_0.pb'))
+            y = reference.load_tensor(os.path.join(out, 'expected_output_0.pb'))
+            self.assertTrue(reference.within(y, np.maximum(x.astype(np.float64) @ w + b, 0))[0])
+            self.assertEqual(common.run_onnx(os.path.join(out, 'model.onnx'), {'x': x})[0].tobytes(), y.tobytes())
+
+    def test_an_export_that_changes_the_result_does_not_pass(self):
+        from dyne_export import common, from_onnx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'published.onnx')
+            self.model(source)
+            out = os.path.join(tmp, 'out')
+            record = from_onnx.export(source, out, 'small', 'test', {'x': [1, 6]})
+            model = onnx.load(os.path.join(out, 'model.onnx'), load_external_data=False)
+            feeds = common.seeded_feeds(model, 1)
+            expected = [v + 0.01 for v in common.run_onnx(os.path.join(out, 'model.onnx'), feeds)]
+            wrong = common.check_and_record(out, 'small', 'published.onnx', 'test', expected, feeds, 'a shifted copy')
+            self.assertTrue(record['check']['passed'])
+            self.assertFalse(wrong['check']['passed'])
+            self.assertEqual(common.report(wrong), 1)
+
+    def test_an_open_dimension_left_open_and_sixteen_bit_weights(self):
+        from dyne_export import common
+        from onnx import TensorProto, numpy_helper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'published.onnx')
+            self.model(source)
+            with self.assertRaises(ValueError):
+                common.fix_input_shapes(onnx.load(source), {})
+            with self.assertRaises(ValueError):
+                common.fix_input_shapes(onnx.load(source), {'x': [1, 2, 3]})
+            m = onnx.load(source)
+            half = np.array([0.5, -1.25, 3.0], dtype=np.float16)
+            m.graph.initializer.append(numpy_helper.from_array(half, 'half'))
+            self.assertEqual(common.float16_left(m), ['half'])
+            self.assertEqual(common.widen_float16(m), 1)
+            self.assertEqual(common.float16_left(m), [])
+            widened = [t for t in m.graph.initializer if t.name == 'half'][0]
+            self.assertEqual(widened.data_type, TensorProto.FLOAT)
+            self.assertEqual(numpy_helper.to_array(widened).tolist(), [0.5, -1.25, 3.0])
+
+
+if __name__ == '__main__':
+    unittest.main()
