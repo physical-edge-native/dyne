@@ -227,115 +227,153 @@ impl Tensor {
     /// separate file (ONNX's external data: `location`, `offset`, `length`) are read from that file, which must
     /// be named by a relative path that stays inside `dir`.
     pub fn from_bytes_in(bytes: &[u8], dir: Option<&std::path::Path>) -> SplitResult<Tensor> {
-        let mut p = Pb::new(bytes);
-        let (mut location, mut offset, mut length) = (None, 0u64, None);
-        let loaded: Vec<u8>;
-        let (mut dims, mut data_type, mut name) = (Vec::new(), 0u64, String::new());
-        let (mut f32s, mut f64s, mut i64s, mut i32s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut raw: Option<&[u8]> = None;
-        let mut external = false;
-        while let Some((field, val)) = p.next()? {
-            match (field, val) {
-                (1, v) => ints(v, &mut dims)?,
-                (2, Val::Varint(v)) => data_type = v,
-                (4, v) => floats32(v, &mut f32s)?,
-                // int32_data: the values of INT32 and BOOL tensors
-                (5, v) => ints(v, &mut i32s)?,
-                (7, v) => ints(v, &mut i64s)?,
-                (8, Val::Bytes(b)) => name = text(b),
-                (9, Val::Bytes(b)) => raw = Some(b),
-                (10, v) => floats64(v, &mut f64s)?,
-                (13, Val::Bytes(entry)) => {
-                    external = true;
-                    // a key and a value, both texts
-                    let (mut key, mut value) = (String::new(), String::new());
-                    let mut q = Pb::new(entry);
-                    while let Some((field, val)) = q.next()? {
-                        match (field, val) {
-                            (1, Val::Bytes(b)) => key = text(b),
-                            (2, Val::Bytes(b)) => value = text(b),
-                            _ => {}
-                        }
-                    }
-                    match key.as_str() {
-                        "location" => location = Some(value),
-                        "offset" => offset = value.parse().map_err(|_| bad("tensor", format!("external data offset {value}")))?,
-                        "length" => length = Some(value.parse::<u64>().map_err(|_| bad("tensor", format!("external data length {value}")))?),
+        match read_tensor(bytes, dir, None)? {
+            OneTensor::Loaded(t) => Ok(t),
+            OneTensor::Left(_) => unreachable!("nothing is left in its file without a limit"),
+        }
+    }
+}
+
+/// A stored tensor of floating-point numbers left in its file.
+#[derive(Clone, Debug)]
+pub(crate) struct Left {
+    pub(crate) name: String,
+    pub(crate) dtype: Dtype,
+    pub(crate) dims: Vec<usize>,
+    pub(crate) numbers: crate::numbers::Numbers,
+}
+
+enum OneTensor {
+    Loaded(Tensor),
+    Left(Left),
+}
+
+/// Reads a serialised tensor; floating-point numbers in a separate file are left there if they take
+/// `leave_from` bytes or more.
+fn read_tensor(bytes: &[u8], dir: Option<&std::path::Path>, leave_from: Option<u64>) -> SplitResult<OneTensor> {
+    let mut p = Pb::new(bytes);
+    let (mut location, mut offset, mut length) = (None, 0u64, None);
+    let loaded: Vec<u8>;
+    let (mut dims, mut data_type, mut name) = (Vec::new(), 0u64, String::new());
+    let (mut f32s, mut f64s, mut i64s, mut i32s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut raw: Option<&[u8]> = None;
+    let mut external = false;
+    while let Some((field, val)) = p.next()? {
+        match (field, val) {
+            (1, v) => ints(v, &mut dims)?,
+            (2, Val::Varint(v)) => data_type = v,
+            (4, v) => floats32(v, &mut f32s)?,
+            // int32_data: the values of INT32 and BOOL tensors
+            (5, v) => ints(v, &mut i32s)?,
+            (7, v) => ints(v, &mut i64s)?,
+            (8, Val::Bytes(b)) => name = text(b),
+            (9, Val::Bytes(b)) => raw = Some(b),
+            (10, v) => floats64(v, &mut f64s)?,
+            (13, Val::Bytes(entry)) => {
+                external = true;
+                // a key and a value, both texts
+                let (mut key, mut value) = (String::new(), String::new());
+                let mut q = Pb::new(entry);
+                while let Some((field, val)) = q.next()? {
+                    match (field, val) {
+                        (1, Val::Bytes(b)) => key = text(b),
+                        (2, Val::Bytes(b)) => value = text(b),
                         _ => {}
                     }
                 }
-                (13, _) => external = true,
-                (14, Val::Varint(v)) => external |= v == 1,
-                _ => {}
-            }
-        }
-        let at = if name.is_empty() { "tensor".to_string() } else { format!("tensor {name}") };
-        if external {
-            let (Some(dir), Some(location)) = (dir, location) else {
-                return Err(bad(&at, "its values are in a separate file, which is not read here"));
-            };
-            use std::io::{Read, Seek, SeekFrom};
-            let relative = std::path::Path::new(&location);
-            if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
-                return Err(bad(&at, format!("its values are in {location}: only a file below the model's directory is read")));
-            }
-            let path = dir.join(relative);
-            let mut file = std::fs::File::open(&path).map_err(|e| SplitError::io(&path, &e))?;
-            let size = file.metadata().map_err(|e| SplitError::io(&path, &e))?.len();
-            let length = length.unwrap_or(size.saturating_sub(offset));
-            if offset.checked_add(length).map_or(true, |end| end > size) {
-                return Err(bad(&at, format!("{length} bytes at offset {offset} of {location}, which has {size} bytes")));
-            }
-            file.seek(SeekFrom::Start(offset)).map_err(|e| SplitError::io(&path, &e))?;
-            let mut buffer = vec![0u8; length as usize];
-            file.read_exact(&mut buffer).map_err(|e| SplitError::io(&path, &e))?;
-            loaded = buffer;
-            raw = Some(&loaded);
-        }
-        let (dtype, width, label) = match data_type {
-            1 => (Dtype::F32, 4, "FLOAT"),
-            11 => (Dtype::F64, 8, "DOUBLE"),
-            7 => (Dtype::I64, 8, "INT64"),
-            // other whole numbers are held as 64-bit whole numbers: every INT32 and every truth value is one exactly
-            6 => (Dtype::I64, 4, "INT32"),
-            9 => (Dtype::I64, 1, "BOOL"),
-            other => return Err(SplitError::unsupported_dtype(onnx_type_name(other), at)),
-        };
-        let data = match raw {
-            Some(b) => {
-                if b.len() % width != 0 {
-                    return Err(bad(&at, format!("{} bytes of raw {label} values", b.len())));
+                match key.as_str() {
+                    "location" => location = Some(value),
+                    "offset" => offset = value.parse().map_err(|_| bad("tensor", format!("external data offset {value}")))?,
+                    "length" => length = Some(value.parse::<u64>().map_err(|_| bad("tensor", format!("external data length {value}")))?),
+                    _ => {}
                 }
-                b.chunks_exact(width)
-                    .map(|c| match dtype {
-                        Dtype::F32 => f64::from(f32::from_le_bytes(c.try_into().unwrap())),
-                        Dtype::F64 => f64::from_le_bytes(c.try_into().unwrap()),
-                        Dtype::I64 if width == 8 => i64::from_le_bytes(c.try_into().unwrap()) as f64,
-                        Dtype::I64 if width == 4 => f64::from(i32::from_le_bytes(c.try_into().unwrap())),
-                        Dtype::I64 => f64::from(u8::from(c[0] != 0)),
-                    })
-                    .collect()
             }
-            None => match dtype {
-                Dtype::F32 => f32s,
-                Dtype::F64 => f64s,
-                Dtype::I64 if width == 8 => i64s.iter().map(|&v| v as f64).collect(),
-                // an INT32 is written as a 64-bit varint with its sign; a truth value as 0 or 1
-                Dtype::I64 if width == 4 => i32s.iter().map(|&v| f64::from(v as i32)).collect(),
-                Dtype::I64 => i32s.iter().map(|&v| f64::from(u8::from(v != 0))).collect(),
-            },
-        };
-        let mut shape = Vec::with_capacity(dims.len());
-        for d in dims {
-            shape.push(usize::try_from(d).map_err(|_| bad(&at, format!("a negative dimension {d}")))?);
+            (13, _) => external = true,
+            (14, Val::Varint(v)) => external |= v == 1,
+            _ => {}
         }
-        let n: usize = shape.iter().product();
-        if n != data.len() {
-            return Err(bad(&at, format!("shape {shape:?} holds {n} elements and the data hold {}", data.len())));
-        }
-        Ok(Tensor { name, dtype, dims: shape, data })
     }
+    let at = if name.is_empty() { "tensor".to_string() } else { format!("tensor {name}") };
+    if external {
+        let (Some(dir), Some(location)) = (dir, location) else {
+            return Err(bad(&at, "its values are in a separate file, which is not read here"));
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let relative = std::path::Path::new(&location);
+        if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err(bad(&at, format!("its values are in {location}: only a file below the model's directory is read")));
+        }
+        let path = dir.join(relative);
+        let mut file = std::fs::File::open(&path).map_err(|e| SplitError::io(&path, &e))?;
+        let size = file.metadata().map_err(|e| SplitError::io(&path, &e))?.len();
+        let length = length.unwrap_or(size.saturating_sub(offset));
+        if offset.checked_add(length).map_or(true, |end| end > size) {
+            return Err(bad(&at, format!("{length} bytes at offset {offset} of {location}, which has {size} bytes")));
+        }
+        if let (Some(limit), Some(stored)) = (leave_from, match data_type { 1 => Some(Dtype::F32), 11 => Some(Dtype::F64), _ => None }) {
+            if length >= limit {
+                let format = format_of(stored);
+                let shape = shape_of(&at, &dims)?;
+                let count = shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d as u64));
+                if count.and_then(|n| n.checked_mul(format.bytes())) != Some(length) {
+                    return Err(bad(&at, format!("shape {shape:?} and {length} bytes of external data")));
+                }
+                let numbers = crate::numbers::Numbers::in_file(&path, offset, format, (length / format.bytes()) as usize)?;
+                return Ok(OneTensor::Left(Left { name, dtype: stored, dims: shape, numbers }));
+            }
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(|e| SplitError::io(&path, &e))?;
+        let mut buffer = vec![0u8; length as usize];
+        file.read_exact(&mut buffer).map_err(|e| SplitError::io(&path, &e))?;
+        loaded = buffer;
+        raw = Some(&loaded);
+    }
+    let (dtype, width, label) = match data_type {
+        1 => (Dtype::F32, 4, "FLOAT"),
+        11 => (Dtype::F64, 8, "DOUBLE"),
+        7 => (Dtype::I64, 8, "INT64"),
+        // other whole numbers are held as 64-bit whole numbers: every INT32 and every truth value is one exactly
+        6 => (Dtype::I64, 4, "INT32"),
+        9 => (Dtype::I64, 1, "BOOL"),
+        other => return Err(SplitError::unsupported_dtype(onnx_type_name(other), at)),
+    };
+    let data = match raw {
+        Some(b) => {
+            if b.len() % width != 0 {
+                return Err(bad(&at, format!("{} bytes of raw {label} values", b.len())));
+            }
+            b.chunks_exact(width)
+                .map(|c| match dtype {
+                    Dtype::F32 => f64::from(f32::from_le_bytes(c.try_into().unwrap())),
+                    Dtype::F64 => f64::from_le_bytes(c.try_into().unwrap()),
+                    Dtype::I64 if width == 8 => i64::from_le_bytes(c.try_into().unwrap()) as f64,
+                    Dtype::I64 if width == 4 => f64::from(i32::from_le_bytes(c.try_into().unwrap())),
+                    Dtype::I64 => f64::from(u8::from(c[0] != 0)),
+                })
+                .collect()
+        }
+        None => match dtype {
+            Dtype::F32 => f32s,
+            Dtype::F64 => f64s,
+            Dtype::I64 if width == 8 => i64s.iter().map(|&v| v as f64).collect(),
+            // an INT32 is written as a 64-bit varint with its sign; a truth value as 0 or 1
+            Dtype::I64 if width == 4 => i32s.iter().map(|&v| f64::from(v as i32)).collect(),
+            Dtype::I64 => i32s.iter().map(|&v| f64::from(u8::from(v != 0))).collect(),
+        },
+    };
+    let shape = shape_of(&at, &dims)?;
+    let n: usize = shape.iter().product();
+    if n != data.len() {
+        return Err(bad(&at, format!("shape {shape:?} holds {n} elements and the data hold {}", data.len())));
+    }
+    Ok(OneTensor::Loaded(Tensor { name, dtype, dims: shape, data }))
+}
 
+fn shape_of(at: &str, dims: &[i64]) -> SplitResult<Vec<usize>> {
+    dims.iter().map(|&d| usize::try_from(d).map_err(|_| bad(at, format!("a negative dimension {d}")))).collect()
+}
+
+impl Tensor {
     /// [`Tensor::from_bytes`] of a file.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> SplitResult<Tensor> {
         let path = path.as_ref();
@@ -526,6 +564,8 @@ pub(crate) fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
 pub struct Model {
     pub(crate) nodes: Vec<Node>,
     pub(crate) constants: BTreeMap<String, Tensor>,
+    /// Stored tensors left in their files ([`Model::parse_leaving`]).
+    pub(crate) left: BTreeMap<String, Left>,
     /// The names of the model's inputs, in the order of the file, without those that have a constant value.
     pub inputs: Vec<String>,
     /// The names of the model's outputs, in the order of the file.
@@ -554,6 +594,12 @@ impl Model {
 
     /// [`Model::parse`] of a file in directory `dir`, where the weights kept in separate files are looked for.
     pub(crate) fn parse_in(bytes: &[u8], dir: Option<&std::path::Path>) -> SplitResult<Model> {
+        Model::parse_leaving(bytes, dir, None)
+    }
+
+    /// [`Model::parse_in`]; with `leave_from`, stored floating-point tensors in separate files that take that many
+    /// bytes or more are left there: they are in `Model::left` and not among the constants.
+    pub(crate) fn parse_leaving(bytes: &[u8], dir: Option<&std::path::Path>, leave_from: Option<u64>) -> SplitResult<Model> {
         let mut p = Pb::new(bytes);
         let mut graph: Option<&[u8]> = None;
         let mut opset = 1i64;
@@ -580,7 +626,7 @@ impl Model {
         }
         let graph = graph.ok_or_else(|| bad("ONNX file", "the file has no graph"))?;
         let mut p = Pb::new(graph);
-        let (mut nodes, mut constants) = (Vec::new(), BTreeMap::new());
+        let (mut nodes, mut constants, mut left) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         let mut declared = BTreeMap::new();
         while let Some((field, val)) = p.next()? {
@@ -591,16 +637,18 @@ impl Model {
             match (field, val) {
                 (1, Val::Bytes(b)) => nodes.push(node(b)?),
                 (5, Val::Bytes(b)) => {
-                    let t = Tensor::from_bytes_in(b, dir)?;
-                    constants.insert(t.name.clone(), t);
+                    match read_tensor(b, dir, leave_from)? {
+                        OneTensor::Loaded(t) => drop(constants.insert(t.name.clone(), t)),
+                        OneTensor::Left(t) => drop(left.insert(t.name.clone(), t)),
+                    }
                 }
                 (11, Val::Bytes(b)) => inputs.push(value_name(b)?),
                 (12, Val::Bytes(b)) => outputs.push(value_name(b)?),
                 _ => {}
             }
         }
-        inputs.retain(|name| !constants.contains_key(name));
-        Ok(Model { nodes, constants, inputs, outputs, opset, declared })
+        inputs.retain(|name| !constants.contains_key(name) && !left.contains_key(name));
+        Ok(Model { nodes, constants, left, inputs, outputs, opset, declared })
     }
 
     /// [`Model::from_bytes`] of a file.
