@@ -119,7 +119,7 @@ fn a_small_convolutional_network_is_split_by_its_units() {
 fn the_row_of_a_token_is_coupled_to_every_token() {
     // 3 tokens; units are (operator, token)
     let g = OpGraph::from_onnx(&encoder(3, true, false), &[]).unwrap();
-    let c = coupling_graph(&g, &Options { rate_hz: hz(), grain: Grain::Along { axis: 1 }, train: false }).unwrap();
+    let c = coupling_graph(&g, &Options { rate_hz: hz(), grain: Grain::Along { axis: 1 }, train: false, recompute: 0 }).unwrap();
     let ranges = g.point_ranges();
     let field_of = |onnx_op: &str, nth: usize| ranges.iter().enumerate().filter(|(_, r)| r.node.map_or(false, |k| g.nodes[k].onnx_op == onnx_op)).nth(nth).unwrap().0 as u32;
     // the Softmax of the attention: one unit per token, holding the rows of that token in both heads
@@ -161,7 +161,7 @@ fn the_row_of_a_token_is_coupled_to_every_token() {
 fn the_rounds_of_a_node_share_a_group() {
     let g = OpGraph::from_onnx(&graph_network(true), &[]).unwrap();
     // units (operator, node): the inputs, and per round the messages, the sums and the updates; the read-out
-    let c = coupling_graph(&g, &Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false }).unwrap();
+    let c = coupling_graph(&g, &Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false, recompute: 0 }).unwrap();
     let ranges = g.point_ranges();
     // the sums and the updates have one unit per node (5); the messages one per sending node that has an edge (5)
     for (f, r) in ranges.iter().enumerate() {
@@ -242,7 +242,7 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
     for (k, g) in graphs.iter().enumerate() {
         for axis in 0..4 {
             for train in [false, true] {
-                let options = Options { rate_hz: hz(), grain: Grain::Along { axis }, train };
+                let options = Options { rate_hz: hz(), grain: Grain::Along { axis }, train, recompute: 0 };
                 let (rows, walked) = (coupling_graph(g, &options).unwrap(), coupling_graph_walked(g, &options).unwrap());
                 assert!(!rows.graph.units().is_empty());
                 assert_eq!(rows, walked, "model {k}, axis {axis}");
@@ -251,7 +251,7 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
     }
     // a weight that is not a number is refused in both
     let g = onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, f64::NAN, 1.0, 1.0], false)], &[3, 2]);
-    let options = Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false };
+    let options = Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false, recompute: 0 };
     assert_eq!(coupling_graph(&g, &options).unwrap_err().code, coupling_graph_walked(&g, &options).unwrap_err().code);
 }
 
@@ -262,8 +262,8 @@ fn an_embedding_table_is_in_the_memory_of_who_looks_it_up() {
     let constants = [tensor("table", &[10, 4], &numbers(1, 40), false), tensor("w", &[4, 2], &numbers(2, 8), false)];
     let g = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("tokens", 7, &[1, 3])], &["y"], false, 13), &[]).unwrap();
     for grain in [Grain::Element, Grain::Along { axis: 1 }] {
-        let c = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: false }).unwrap();
-        let kept = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: true }).unwrap();
+        let c = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: false, recompute: 0 }).unwrap();
+        let kept = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: true, recompute: 0 }).unwrap();
         let table = c.shared.iter().find(|s| s.name == "table").expect("a shared tensor");
         assert_eq!((table.bytes, table.units.len(), table.trainable), (160, 3, true));
         assert_eq!(c.graph.shared().iter().map(|s| s.bytes).max(), Some(160));

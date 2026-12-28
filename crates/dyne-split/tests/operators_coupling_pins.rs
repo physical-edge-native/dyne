@@ -74,7 +74,7 @@ fn residual() -> OpGraph {
 }
 
 fn options(grain: Grain, train: bool) -> Options {
-    Options { rate_hz: Rational::new(10, 1).unwrap(), grain, train }
+    Options { rate_hz: Rational::new(10, 1).unwrap(), grain, train, recompute: 0 }
 }
 
 fn pins() -> Vec<(String, String)> {
