@@ -957,7 +957,7 @@ struct Ctx<'a> {
     block_sensors: Vec<Vec<String>>,
     block_devices: Vec<Option<Vec<usize>>>,
     /// for a cloud device: the latency in nanoseconds of the way to the nearest device that is not in the
-    /// cloud (0 for any other device); and for every block the longest such latency it tolerates: the smallest
+    /// cloud, in use or not (0 for any other device); and for every block the longest such latency it tolerates: the smallest
     /// `timescale_s / latency_factor` over all edges of its units, cut or not
     cloud_lat: Vec<u128>,
     block_tolerates: Vec<u128>,
@@ -2367,7 +2367,8 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     let mut block_tolerates = vec![u128::MAX; nb];
     if used.iter().any(|&d| supply.devices[d].cloud) {
         for &c in used.iter().filter(|&&d| supply.devices[d].cloud) {
-            let ways = used.iter().filter(|&&d| !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|&d| pair_lat[c * nd_all + d]);
+            // (the nearest device on site, in use or not: a plan with the cloud alone is no nearer to the site)
+            let ways = (0..nd_all).filter(|&d| supply.devices[d].alive && !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|d| pair_lat[c * nd_all + d]);
             cloud_lat[c] = ways.min().unwrap_or(0);
         }
         for e in &demand.edges {

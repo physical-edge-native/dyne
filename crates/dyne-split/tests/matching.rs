@@ -579,6 +579,16 @@ fn the_cloud_holds_only_what_is_slow_against_the_way_to_it() {
     let fast = timed_chain(12, &[(1, 10); 11], &[(1, 1); 11]);
     let m = match_split(&fast, &s, &Settings::default()).unwrap();
     assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![2], vec![2]));
+    // with parts = auto a much faster cloud does not take the whole model either: the way is measured to the
+    // site although no device there would be in use
+    let mut far = s.clone();
+    far.devices[2].flops *= 1000;
+    let auto = Settings { parts: Parts::Auto, ..Settings::default() };
+    let m = match_split(&fast, &far, &auto).unwrap();
+    assert!(m.device.iter().all(|&x| x != 2), "{:?}", m.device);
+    // all of a model whose couplings are slow enough may go there
+    let slow = timed_chain(12, &[(10, 1); 11], &[(1, 1); 11]);
+    assert_eq!(match_split(&slow, &far, &auto).unwrap().device, vec![2; 12]);
 }
 
 /// Fields computed one after the other (the layers of a network): every cut link on a path needs its own
