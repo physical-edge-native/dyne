@@ -1020,3 +1020,22 @@ fn a_run_without_steps_or_of_zeros_alone_does_not_claim_an_agreement() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A setting that has no effect on this input is an error that names it.
+#[test]
+fn settings_without_effect_are_refused() {
+    let dir = scratch("no-effect");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let (out, none) = (dir.join("out"), dir.join("none"));
+    for extra in [["--batch", "7"], ["--optimizer", "adam"]] {
+        let e = fails(&["partition", s(&heat), "--devices", "2", extra[0], extra[1], "-o", s(&none)], "E_BAD_INPUT");
+        assert!(e.contains(extra[0]) && !none.exists(), "{e}");
+    }
+    ok(&["partition", s(&heat), "--devices", "2", "-o", s(&out)]);
+    for extra in [["--input-seed", "5"], ["--target-seed", "5"], ["--rate", "1/7"]] {
+        let e = fails(&["run", s(&out), extra[0], extra[1]], "E_BAD_INPUT");
+        assert!(e.contains(extra[0]), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

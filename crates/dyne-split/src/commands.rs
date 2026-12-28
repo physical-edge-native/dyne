@@ -503,6 +503,19 @@ impl PartitionSettings {
         Ok(input)
     }
 
+    /// `E_BAD_INPUT` for a setting of training steps on a split for inference, which has no use for it.
+    fn training_applies(&self) -> Result<(), SplitError> {
+        let plain = PartitionSettings::default();
+        let unused = |name: &str, value: String| SplitError::bad_input(name, format!("{value} is given, and the task is {}: it applies to --task train", self.task));
+        if self.task != "train" && self.batch != plain.batch {
+            return Err(unused("--batch", self.batch.to_string()));
+        }
+        if self.task != "train" && self.optimizer != plain.optimizer {
+            return Err(unused("--optimizer", self.optimizer.clone()));
+        }
+        Ok(())
+    }
+
     /// `--grain` is for a model read as a graph of operators; given for another input it would be ignored.
     fn grain_applies(&self, input: &Input) -> Result<(), SplitError> {
         match input {
@@ -629,6 +642,7 @@ impl PartitionSettings {
 /// `guarantees.stability`; `E_STABILITY_UNVERIFIED` when it cannot be verified and that is not allowed.
 pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
     settings.grain_applies(input)?;
+    settings.training_applies()?;
     let stability = if settings.recurrent { Some(recurrent_stability(input, settings.allow_unverified)?) } else { None };
     let mut part = partition_once(input, devices, settings)?;
     if let Some(s) = stability {
@@ -1390,6 +1404,18 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     }
     if dir.join(TASK_FILE).exists() {
         return run_training(dir, settings);
+    // a setting this directory has no use for is refused, not ignored
+    let plain = RunSettings::default();
+    if !dir.join(TASK_FILE).exists() {
+        for (name, given) in [("--target-seed", settings.target_seed != plain.target_seed), ("--rate", settings.rate != plain.rate)] {
+            if given {
+                return Err(SplitError::bad_input(name, "it applies to a plan for training (--task train), and this one is for inference"));
+            }
+        }
+    }
+    if settings.input_seed != plain.input_seed && (dir.join("problem.toml").exists() || !(dir.join("model.dynm").exists() || dir.join(ONNX_DIR).exists() || crate::sn::run::is_converted(dir))) {
+        return Err(SplitError::bad_input("--input-seed", "it draws the input of a network; this directory holds none (a problem starts from its initial values)"));
+    }
     }
     // An ONNX model: the plan and the model are all the run needs. The coupling graph is not read (for a model of
     // some thousand points it is by far the largest file of the directory, and reading it was most of the time
