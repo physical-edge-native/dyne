@@ -553,6 +553,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         values: Vec<u64>,
         // the bytes held only for a time, by unit and positions
         held: BTreeMap<(UnitId, u32, u32), u64>,
+        // the row being added to: elements next to each other mostly belong to one
+        row: ((UnitId, u32, u32), u64),
     }
     impl Units {
         fn assign(&mut self, g: &OpGraph, ranges: &[crate::opgraph::PointRange], r: usize, p: usize, label: u32, along: bool) -> UnitId {
@@ -584,6 +586,12 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             unit
         }
 
+        fn close_row(&mut self) {
+            if self.row.1 > 0 {
+                *self.held.entry(self.row.0).or_insert(0) += std::mem::take(&mut self.row.1);
+            }
+        }
+
         /// Adds one element that belongs to `unit`.
         /// `span`: the positions over which a run of inference holds it; `None`: all the time.
         fn count(&mut self, unit: UnitId, compute: u64, bytes: u64, int: bool, span: Option<(u32, u32)>) {
@@ -595,13 +603,19 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
             self.compute[u] += compute;
             match span {
-                Some((first, last)) => *self.held.entry((unit, first, last)).or_insert(0) += bytes,
+                Some((first, last)) => {
+                    if self.row.0 != (unit, first, last) {
+                        self.close_row();
+                        self.row.0 = (unit, first, last);
+                    }
+                    self.row.1 += bytes;
+                }
                 None => self.memory[u] += bytes,
             }
             self.values[u] += u64::from(!int);
         }
     }
-    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new() };
+    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), row: ((0, 0, 0), 0) };
     for (r, range) in ranges.iter().enumerate() {
         if range.node.is_none() {
             for p in 0..range.len {
@@ -730,13 +744,17 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     // and which of these each unit reads (the unit last seen saves most of the look-ups)
                     let mut kernel_last: Vec<UnitId> = vec![UnitId::MAX; kernel_read.len()];
                     let mut kernel_units: BTreeMap<UnitId, BTreeSet<u32>> = BTreeMap::new();
+                    // the work of an output element depends on its position only
+                    let work: Vec<(u64, u64)> = (0..osz).map(|sp| cost(g, k, sp)).collect();
+                    let per_group = m / group;
                     for i in 0..len {
                         let (n, o, sp) = (i / (m * osz), (i / osz) % m, i % osz);
-                        let gi = o / (m / group);
+                        let gi = o / per_group;
                         // the position: that of the first element read that has one (channels in order, then the
-                        // kernel positions in order)
-                        let mut position = NONE;
-                        'first: for c in 0..cg {
+                        // kernel positions in order); the output channels of a group read the same elements
+                        let first_of_group = o % per_group == 0;
+                        let mut position = if first_of_group { NONE } else { label[out][i - osz] };
+                        'first: for c in 0..if first_of_group { cg } else { 0 } {
                             for &(_, at) in &taps[sp] {
                                 let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
                                 let l = label[v].get(e).copied().unwrap_or(NONE);
@@ -749,7 +767,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         label[out][i] = position;
                         let unit = units.assign(g, &ranges, r, i, position, along.is_some());
                         owner[out][i] = unit as u32;
-                        let (forward, backward) = cost(g, k, i);
+                        let (forward, backward) = work[sp];
                         units.count(unit, forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
                         if !taps[sp].is_empty() {
                             readers[*w].insert(unit);
@@ -781,7 +799,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 terms.to_param(unit, *b, o, 1);
                             }
                         }
-                        if !listed {
+                        // (units along an axis: below, for all output channels of a group together)
+                        if !listed || along.is_some() {
                             continue;
                         }
                         for &(kp, at) in &taps[sp] {
@@ -795,6 +814,35 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 for c in 0..cg {
                                     let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
                                     sources.insert(v as u32, e as u32);
+                                }
+                            }
+                        }
+                    }
+                    if listed && along.is_some() {
+                        // the output channels of a group are one unit at every position, as they have one label
+                        let mut group_sum = vec![Rational::ZERO; group * ksz];
+                        for (at, &sum) in channel_sum.iter().enumerate() {
+                            let slot = &mut group_sum[at / ksz / per_group * ksz + at % ksz];
+                            *slot = slot.checked_add(sum).ok_or_else(|| SplitError::bad_input(format!("node {}", node.name), "the sum of the weights' magnitudes does not fit an exact rational of 128 bits"))?;
+                        }
+                        for n in 0..samples {
+                            for gi in 0..*group {
+                                for (sp, taps) in taps.iter().enumerate() {
+                                    let unit = u64::from(owner[out][(n * m + gi * per_group) * osz + sp]);
+                                    for &(kp, at) in taps {
+                                        let at_input = (n * group + gi) * isz + at;
+                                        let from = source_unit[at_input];
+                                        if from == unit {
+                                            continue;
+                                        }
+                                        let sources = add_edge(&mut edges, from, unit, group_sum[gi * ksz + kp])?;
+                                        if counted.insert((unit, at_input as u32)) {
+                                            for c in 0..cg {
+                                                let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
+                                                sources.insert(v as u32, e as u32);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1022,6 +1070,62 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
         }
 
+        // an operator of one or two operands, element by element: what it reads is known without asking it
+        let direct: Option<[Option<(ValueId, Option<&crate::opgraph::Even>)>; 2]> = match &node.op {
+            Op::Unary { x, .. } => Some([Some((*x, None)), None]),
+            Op::Binary { a, b, ia, ib, .. } => Some([Some((*a, Some(ia))), Some((*b, Some(ib)))]),
+            _ => None,
+        };
+        if let (Some(reads), false, true) = (direct, terms.on, len > 0) {
+            walked = false;
+            let work = cost(g, k, 0);
+            let work = work.0 + if options.train { work.1 } else { 0 };
+            let is_stored = |v: ValueId| matches!(g.values[v].kind, Kind::Const { .. });
+            // couplings and readers of elements next to each other are mostly the same: put together before they are
+            // added
+            let mut run: Option<((UnitId, UnitId), Vec<(u32, u32)>)> = None;
+            let mut last_read: Option<(ValueId, UnitId)> = None;
+            for i in 0..len {
+                let read_of = |r: &Option<(ValueId, Option<&crate::opgraph::Even>)>| r.map(|(v, at)| g.root(v, at.map_or(i, |at| at.at(i))));
+                let both = [read_of(&reads[0]), read_of(&reads[1])];
+                let each = || both.iter().copied().flatten();
+                let first_variable = each().find(|r| !is_stored(r.0));
+                let point = first_variable.map_or(NONE, |(v, e)| home[v][e]);
+                home[out][i] = point;
+                label[out][i] = each().find_map(|r| label_at(&label, r)).unwrap_or(NONE);
+                if point == NONE {
+                    continue;
+                }
+                owner[out][i] = first_variable.map_or(NONE, |(v, e)| owner[v][e]);
+                let unit = u64::from(owner[out][i]);
+                units.count(unit, work, bytes_of(out), g.values[out].int, out_span);
+                for (v, e) in each() {
+                    if is_stored(v) {
+                        read[v].mark(g.values[v].len(), e, 1, point);
+                        if last_read != Some((v, unit)) {
+                            readers[v].insert(unit);
+                            last_read = Some((v, unit));
+                        }
+                        continue;
+                    }
+                    let Some(&from) = owner[v].get(e).filter(|&&u| u != NONE) else { continue };
+                    let pair = (u64::from(from), unit);
+                    if pair.0 == pair.1 {
+                        continue;
+                    }
+                    if run.as_ref().is_none_or(|r| r.0 != pair) {
+                        if let Some(((src, dst), elements)) = run.replace((pair, Vec::new())) {
+                            add_edge(&mut edges, src, dst, Rational::from_int(elements.len() as u64))?.insert_all(&Runs::of(elements));
+                        }
+                    }
+                    run.as_mut().expect("set above").1.push((v as u32, e as u32));
+                }
+            }
+            if let Some(((src, dst), elements)) = run {
+                add_edge(&mut edges, src, dst, Rational::from_int(elements.len() as u64))?.insert_all(&Runs::of(elements));
+            }
+        }
+
         for i in 0..if walked { len } else { 0 } {
             let mut raw: Vec<(usize, usize)> = Vec::new();
             operator.reads_in_order(i, &mut |input, e| raw.push(g.root(operands[input], e)));
@@ -1173,6 +1277,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
         }
     }
+    units.close_row();
     let Units { of_point: unit_of_point, field: unit_field, label: unit_label, of_block: block_unit, mut compute, mut memory, values: unit_values, held, .. } = units;
     let n_units = unit_field.len();
     let mut unit_params = vec![0u64; n_units];
