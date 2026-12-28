@@ -2036,7 +2036,8 @@ fn partition_with_global_units(
     let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
     // the memory the global units need, and what each part sends them and reads from them (a unit once)
     let is_global = |u: u64| global_units.binary_search(&u).is_ok();
-    let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum();
+    let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum::<u64>()
+        + graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| global_units.iter().any(|u| (a..=b).contains(u)))).map(|w| w.bytes).sum::<u64>();
     let part = out.plan.part_of_units_partial(graph.len());
     let mut up: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
     let mut down: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
