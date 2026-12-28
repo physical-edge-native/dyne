@@ -141,9 +141,14 @@ pub struct GlobalModel {
     pub out: Vec<f64>,
     /// The model's inputs that have no place (the words of an instruction, for example) and its outputs that
     /// have none (one answer for the whole domain): how many of each. The global model reads the first besides
-    /// the summaries, through `extra[h * free_in + f]`, and gives the second:
-    /// `Σ_h free_w[o * hidden + h] * tanh(Σ_k (own[h][k] + mean[h][k]) * m[k] + Σ_f extra[h][f] * e[f] + bias[h])
-    /// + free_b[o]`, where `e` are the inputs without a place. All empty when every element has a place.
+    /// the summaries, through `extra[h * free_in + f]`, and gives the second, where `e` are the inputs without a
+    /// place:
+    ///
+    /// ```text
+    /// Σ_h free_w[o * hidden + h] * tanh(Σ_k (own[h][k] + mean[h][k]) * m[k] + Σ_f extra[h][f] * e[f] + bias[h]) + free_b[o]
+    /// ```
+    ///
+    /// All empty when every element has a place.
     pub free_in: usize,
     pub free_out: usize,
     pub extra: Vec<f64>,

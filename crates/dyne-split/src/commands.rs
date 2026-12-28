@@ -791,9 +791,10 @@ pub fn graph_for(input: &Input, settings: &PartitionSettings) -> Result<Coupling
     }
 }
 
-/// [`write_output_with`] with the graph the plan was made from given ([`graph_for`]).
+/// [`write_output_with`] with the graph the plan was made from given ([`graph_for`]). The files are those of
+/// `dyne partition` without `--actor`: a part on a microcontroller has no artifact in the written plan.
 pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)], graph: &CouplingGraph) -> Result<(), SplitError> {
-    write_staged(StagedDir::begin(dir)?, input, devices, part, more, graph)
+    write_output_built(dir, input, devices, part, more, graph, None).map(|_| ())
 }
 
 /// [`write_output_of`] as `dyne partition` writes it: the parts of a problem that are on microcontrollers or on

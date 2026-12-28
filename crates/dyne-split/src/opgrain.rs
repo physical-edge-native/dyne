@@ -14,6 +14,8 @@
 //! A model above the limit whose inputs show no such axis (a plain vector per sample) stays with one unit per
 //! point: along another axis its layers would each become one unit that cannot be split.
 //!
+//! A part of the model that another runtime runs ([`crate::fallback`]) is one unit at every grain.
+//!
 //! The plan's units are then groups, so the output directory of `dyne partition` also holds [`UNITS_FILE`]: the
 //! unit of every point, which `dyne run` reads. Any assignment of points to devices gives the same bits, so
 //! this file decides where something is computed, never what the result is. The plan's notes hold its SHA-256,
