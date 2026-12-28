@@ -233,6 +233,7 @@ impl StepList {
     }
 }
 
+#[cfg(feature = "std")]
 impl FromIterator<u32> for StepList {
     fn from_iter<I: IntoIterator<Item = u32>>(entries: I) -> StepList {
         let mut out = StepList::default();
