@@ -613,6 +613,30 @@ impl Settings {
         Ok(())
     }
 
+    /// The settings [`Settings::canonical`] wrote as `text`. `E_BAD_INPUT` for anything else.
+    #[cfg(feature = "std")]
+    pub fn from_canonical(text: &str) -> Result<Settings, SplitError> {
+        use crate::json::Value;
+        let bad = |why: &str| bad_input("settings", why.to_string());
+        let Ok(Value::Obj(items)) = crate::json::parse(text) else {
+            return Err(bad("an object with the settings of a split is expected"));
+        };
+        let mut s = Settings::default();
+        for (key, value) in items.iter() {
+            match (key.as_str(), value) {
+                ("exhaustive_limit", v) => s.exhaustive_limit = v.as_u64().ok_or_else(|| bad("exhaustive_limit is a whole number"))?,
+                ("refine_limit", v) => s.refine_limit = v.as_u64().ok_or_else(|| bad("refine_limit is a whole number"))?,
+                (k, v) if v.is_null() => s.set(k, "none")?,
+                (k, v) => match (v.as_str(), v.as_u64()) {
+                    (Some(t), _) => s.set(k, t)?,
+                    (_, Some(n)) => s.set(k, &n.to_string())?,
+                    _ => return Err(bad("a setting is a text or a whole number")),
+                },
+            }
+        }
+        Ok(s)
+    }
+
     /// The settings as canonical text, for the plan's `config_sha256`.
     pub fn canonical(&self) -> String {
         // the realtime settings appear only when they are not the defaults of exact mode, so that the text of
@@ -4132,6 +4156,34 @@ impl Demand {
 /// The objective of a given assignment (`device[u]`: the device of unit `u`), by the same evaluation the matcher
 /// uses, or the hard rule it breaks. For checking a split from elsewhere, and for comparing splits by hand.
 pub fn evaluate_assignment(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize]) -> Result<Objective, SplitError> {
+    with_assignment(demand, supply, settings, device, |ctx, of_block| ctx.eval_why(&of_block).map(|e| e.objective))
+}
+
+/// What the matcher would report had it chosen the assignment `device` ([`evaluate_assignment`]): the parts with
+/// their memory and compute, and the interfaces with their bytes; or the hard rule the assignment breaks.
+pub fn describe_assignment(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize]) -> Result<Matching, SplitError> {
+    with_assignment(demand, supply, settings, device, |ctx, assign| {
+        // the rules about where a unit may be, which the search keeps by never trying anything else
+        if let Some(b) = (0..assign.len()).find(|&b| !ctx.allowed(b, assign[b])) {
+            let (dev, unit) = (assign[b], ctx.blocks[b][0]);
+            let (rule, why) = if ctx.block_pin[b].is_some_and(|p| p != dev) {
+                ("REQ-SP-6", "it is fixed to another device")
+            } else if ctx.cloud_lat[dev] > ctx.block_tolerates[b] {
+                ("REQ-MAP-10", "that device is in the cloud, and the unit's couplings are too fast for the way there")
+            } else if ctx.block_devices[b].as_ref().is_some_and(|devs| devs.binary_search(&dev).is_err()) {
+                ("REQ-MAP-9", "it needs a sensor or a runtime of another device")
+            } else {
+                ("REQ-SP-5", "that device cannot hold its group or finish it in time")
+            };
+            return Err(SplitError::plan_invalid(rule, format!("unit {unit}"), format!("it is on {}: {why}", supply.devices[dev].id)));
+        }
+        let objective = ctx.eval_why(&assign)?.objective;
+        describe(ctx, &[Candidate { label: "given".to_string(), assign, objective }])
+    })
+}
+
+/// Calls `f` with the assignment (`device[u]`: the device of unit `u`) as one device per block of units.
+fn with_assignment<T>(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize], f: impl FnOnce(&Ctx, Vec<usize>) -> Result<T, SplitError>) -> Result<T, SplitError> {
     if device.len() != demand.units.len() || device.iter().any(|&d| d >= supply.devices.len()) {
         return Err(bad_input("assignment", "one device of the device map per unit is expected".to_string()));
     }
@@ -4147,7 +4199,7 @@ pub fn evaluate_assignment(demand: &Demand, supply: &Supply, settings: &Settings
         }
         of_block[b] = d;
     }
-    ctx.eval_why(&of_block).map(|e| e.objective)
+    f(&ctx, of_block)
 }
 
 /// Every candidate the search built for all devices of the map, best first: how it was built, its objective and

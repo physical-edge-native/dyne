@@ -18,9 +18,11 @@
 //! whole model. Only two things need others: a `Gather` reads rows of vertices the worker may not hold, and a
 //! `ScatterND` needs the sum over every edge into a vertex. [`run`] provides both by messages.
 //!
-//! **The arithmetic** is 32-bit, matrix products and sums as the processor computes them, in a fixed order: the
-//! same division into workers gives the same bits, another division another order of the sums into a vertex. The
-//! result is therefore compared with the original model's within a tolerance, not bit for bit.
+//! **The arithmetic.** Values are 32-bit; every sum (of a matrix product, of a mean, of the edges into a vertex) is
+//! taken in 64 bits in a fixed order and rounded once, because a model of many rounds makes some rounding errors
+//! grow. The same division into workers gives the same bits on every computer; another division adds the edges into
+//! a vertex up in another order, with the global model's share rounded on its way. The result is therefore compared
+//! with the original model's within a tolerance, not bit for bit.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -253,40 +255,59 @@ fn pairwise(a: &Block, b: &Block, f: impl Fn(f32, f32) -> f32) -> Block {
     Block { dims, data }
 }
 
-/// `a` (rows of `k` numbers) times the matrix `w` (`k` by `m`, or `m` by `k` when transposed).
+/// `a` (rows of `k` numbers) times the matrix `w` (`k` by `m`, or `m` by `k` when transposed). Every sum is taken in
+/// 64 bits, in a fixed order, and rounded once.
 fn product(a: &Block, w: &Block, transposed: bool) -> Block {
     let (k, m) = if transposed { (w.dims[1], w.dims[0]) } else { (w.dims[0], w.dims[1]) };
-    let turned;
-    let w = if transposed {
-        turned = (0..k).flat_map(|i| (0..m).map(move |j| (i, j))).map(|(i, j)| w.data[j * k + i]).collect::<Vec<f32>>();
-        &turned
-    } else {
-        &w.data
-    };
+    let wide: Vec<f64> = if transposed { (0..k).flat_map(|i| (0..m).map(move |j| (i, j))).map(|(i, j)| w.data[j * k + i].into()).collect() } else { w.data.iter().map(|&v| v.into()).collect() };
     let mut dims = a.dims.clone();
     *dims.last_mut().expect("a row") = m;
     let mut data = vec![0.0f32; a.data.len() / k.max(1) * m];
-    for (x, y) in a.data.chunks_exact(k).zip(data.chunks_exact_mut(m)) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has the instructions the function is compiled for
+        unsafe { product_rows_avx2(&a.data, &wide, k, m, &mut data) };
+        return Block { dims, data };
+    }
+    product_rows(&a.data, &wide, k, m, &mut data);
+    Block { dims, data }
+}
+
+/// [`product_rows`] compiled for wider registers: the same operations in the same order, so the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn product_rows_avx2(a: &[f32], w: &[f64], k: usize, m: usize, out: &mut [f32]) {
+    product_rows(a, w, k, m, out);
+}
+
+#[inline(always)]
+fn product_rows(a: &[f32], w: &[f64], k: usize, m: usize, out: &mut [f32]) {
+    let mut sums = vec![0.0f64; m];
+    for (x, y) in a.chunks_exact(k).zip(out.chunks_exact_mut(m)) {
+        sums.fill(0.0);
         // four rows of the matrix at a time, always in the same order
         let mut i = 0;
         while i + 4 <= k {
-            let (p, q, r, s) = (x[i], x[i + 1], x[i + 2], x[i + 3]);
+            let [p, q, r, s] = [x[i], x[i + 1], x[i + 2], x[i + 3]].map(f64::from);
             let (wp, rest) = w[i * m..(i + 4) * m].split_at(m);
             let (wq, rest) = rest.split_at(m);
             let (wr, ws) = rest.split_at(m);
-            for ((((y, &a), &b), &c), &d) in y.iter_mut().zip(wp).zip(wq).zip(wr).zip(ws) {
-                *y += (p * a + q * b) + (r * c + s * d);
+            for ((((t, &a), &b), &c), &d) in sums.iter_mut().zip(wp).zip(wq).zip(wr).zip(ws) {
+                *t += (p * a + q * b) + (r * c + s * d);
             }
             i += 4;
         }
         while i < k {
-            for (y, &a) in y.iter_mut().zip(&w[i * m..(i + 1) * m]) {
-                *y += x[i] * a;
+            let p = f64::from(x[i]);
+            for (t, &a) in sums.iter_mut().zip(&w[i * m..(i + 1) * m]) {
+                *t += p * a;
             }
             i += 1;
         }
+        for (y, &t) in y.iter_mut().zip(&sums) {
+            *y = t as f32;
+        }
     }
-    Block { dims, data }
 }
 
 impl Pair {
@@ -1401,25 +1422,26 @@ impl Worker<'_> {
         let (edges, vertices) = (p.value_space[from], p.value_space[o.out]);
         let width = updates.width();
         let mut dims = updates.dims.clone();
-        let add = |rows: &[u32]| -> SplitResult<Vec<f32>> {
-            let mut sums = vec![0.0f32; rows.len() * width];
+        let add = |rows: &[u32]| -> SplitResult<Vec<f64>> {
+            let mut sums = vec![0.0f64; rows.len() * width];
             for (k, &e) in self.share.rows[edges].iter().enumerate() {
                 let at = rows.binary_search(&list[e as usize]).map_err(|_| SplitError::plan_invalid("REQ-SN-5", "parts", format!("edge {e} is not in the part of the vertex it goes to")))?;
                 for (s, v) in sums[at * width..(at + 1) * width].iter_mut().zip(&updates.data[k * width..(k + 1) * width]) {
-                    *s += v;
+                    *s += f64::from(*v);
                 }
             }
             Ok(sums)
         };
+        let rounded = |sums: Vec<f64>| sums.into_iter().map(|v| v as f32).collect::<Vec<f32>>();
         let Some(global) = &self.division.global else {
             dims[0] = self.share.rows[vertices].len();
-            return Ok(Block { data: add(&self.share.rows[vertices])?, dims });
+            return Ok(Block { data: rounded(add(&self.share.rows[vertices])?), dims });
         };
         let targets = corrected(p, self.division, global, list, edges, vertices);
         if self.is_global() {
             let mut all: Vec<u32> = targets.iter().flat_map(|(_, r)| r.iter().copied()).collect();
             all.sort_unstable();
-            let sums = Block { dims: vec![all.len(), width], data: add(&all)? };
+            let sums = Block { dims: vec![all.len(), width], data: rounded(add(&all)?) };
             for (part, rows) in targets {
                 let at: Vec<u32> = rows.iter().map(|r| all.binary_search(r).expect("collected above") as u32).collect();
                 self.send(part, sums.rows(&at).data)?;
@@ -1438,11 +1460,39 @@ impl Worker<'_> {
             if !self.options.without_corrections {
                 for (r, c) in to.iter().zip(correction.chunks_exact(width)) {
                     let at = rows.binary_search(r).expect("the part holds the vertex");
-                    sums[at * width..(at + 1) * width].iter_mut().zip(c).for_each(|(s, v)| *s += v);
+                    sums[at * width..(at + 1) * width].iter_mut().zip(c).for_each(|(s, v)| *s += f64::from(*v));
                 }
             }
         }
         dims[0] = rows.len();
-        Ok(Block { dims, data: sums })
+        Ok(Block { dims, data: rounded(sums) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_product_is_the_sum_in_64_bits_rounded_once_with_or_without_wider_registers() {
+        let mut rng = crate::sn::data::Rng(5);
+        let mut draw = |dims: [usize; 2]| Block { dims: dims.to_vec(), data: (0..dims[0] * dims[1]).map(|_| rng.symmetric() as f32).collect() };
+        let (a, w) = (draw([3, 11]), draw([11, 7]));
+        let got = product(&a, &w, false);
+        let wide: Vec<f64> = w.data.iter().map(|&v| v.into()).collect();
+        let mut plain = vec![0.0f32; 21];
+        product_rows(&a.data, &wide, 11, 7, &mut plain);
+        assert_eq!((got.dims.as_slice(), &got.data), (&[3, 7][..], &plain));
+        for r in 0..3 {
+            for c in 0..7 {
+                let exact: f64 = (0..11).map(|i| f64::from(a.data[r * 11 + i]) * f64::from(w.data[i * 7 + c])).sum();
+                assert!((f64::from(got.data[r * 7 + c]) - exact).abs() <= exact.abs() * 6e-8 + 1e-15);
+            }
+        }
+        let turned = Block { dims: vec![7, 11], data: (0..77).map(|k| w.data[k % 11 * 7 + k / 11]).collect() };
+        assert_eq!(product(&a, &turned, true).data, got.data);
+        // a large and a small term: 32-bit sums would lose the small ones
+        let one = Block { dims: vec![1, 3], data: vec![1e8, 1.0, -1e8] };
+        assert_eq!(product(&one, &Block { dims: vec![3, 1], data: vec![1.0; 3] }, false).data, [1.0]);
     }
 }

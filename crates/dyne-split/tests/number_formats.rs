@@ -1,0 +1,264 @@
+//! The number format of the devices (`numeric` in the device map, requirement REQ-MAP-3 of issue #561) and the
+//! runs of the built-in problems: a run never computes in another format than the plan names and calls it equal.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-formats-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn dyne(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn problem(kind: &str) -> String {
+    let (dt, coefficients) = match kind {
+        "heat" => ("0.001", "alpha = 0.5"),
+        "wave" => ("0.01", "c = 1.0"),
+        "vibration" => ("0.01", "k = 1.0\nm = 1.0"),
+        "lbm" => ("1", "tau = 0.8"),
+        "poisson" => ("1", ""),
+        "advection_upwind" => ("0.01", "u_x = 1.0\nu_y = 0.5"),
+        other => panic!("{other}"),
+    };
+    let grid = if kind == "lbm" { "[8, 6, 4]" } else { "[12, 8]" };
+    let spacing = if kind == "lbm" { "1" } else { "0.05" };
+    let boundary = if kind == "poisson" { "\n[boundary]\nkind = \"fixed\"\n" } else { "" };
+    format!("[problem]\nkind = \"{kind}\"\ngrid = {grid}\nspacing = {spacing}\ndt = {dt}\nsteps = 20\n{boundary}\n[coefficients]\n{coefficients}\n")
+}
+
+/// Two processors with the given number formats (`None`: the class's own).
+fn devices(class: &str, formats: [Option<&str>; 2]) -> String {
+    let one = |id: &str, f: Option<&str>| format!("  - {{id: {id}, class: {class}, flops: 1000000000, memory_bytes: 1000000{}}}\n", f.map_or(String::new(), |f| format!(", numeric: {f}")));
+    format!("version: 1\nnetworks:\n  - {{id: lan, kind: wired, latency_s: 0.0001, devices: [left, right]}}\ndevices:\n{}{}", one("left", formats[0]), one("right", formats[1]))
+}
+
+/// The output directory of a split over both devices.
+fn split(dir: &Path, kind: &str, devices: &str, more: &[&str]) -> PathBuf {
+    let (model, map, out) = (dir.join("problem.toml"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&model, problem(kind)).unwrap();
+    std::fs::write(&map, devices).unwrap();
+    let mut args = vec!["partition", s(&model), "--devices", s(&map), "-o", s(&out)];
+    args.extend(more);
+    let o = dyne(&args);
+    assert!(o.status.success(), "{kind}: {}", text(&o.stderr));
+    out
+}
+
+/// The run stops, and the error names the device and its format.
+fn stops(args: &[&str], device: &str, format: &str) {
+    let o = dyne(args);
+    let error = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{args:?} ran: {}", text(&o.stdout));
+    assert!(error.contains("E_MODE_UNSUPPORTED") && error.contains(device) && error.contains(format), "{args:?}: {error}");
+}
+
+const KINDS: [&str; 6] = ["heat", "wave", "vibration", "lbm", "poisson", "advection_upwind"];
+
+#[test]
+fn a_format_a_run_does_not_compute_in_stops_it() {
+    for kind in KINDS {
+        let dir = scratch(&format!("half-{kind}"));
+        let out = split(&dir, kind, &devices("cpu", [Some("f16"), Some("f16")]), &[]);
+        stops(&["run", s(&out)], "left", "f16");
+        stops(&["run", s(&out), "--verify-single"], "left", "f16");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn different_floating_point_formats_have_no_exact_run() {
+    for kind in KINDS {
+        let dir = scratch(&format!("mixed-{kind}"));
+        let out = split(&dir, kind, &devices("cpu", [None, Some("f32")]), &[]);
+        stops(&["run", s(&out), "--verify-single"], "right", "f32");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // fixed point goes with 64-bit floating point in the heat step, not with 32-bit
+    let dir = scratch("mixed-fixed");
+    let out = split(&dir, "heat", &devices("cpu", [Some("q15.16"), Some("f32")]), &[]);
+    stops(&["run", s(&out)], "right", "f32");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_self_healing_run_checks_the_formats_too() {
+    for kind in KINDS {
+        let dir = scratch(&format!("healing-{kind}"));
+        let out = split(&dir, kind, &devices("cpu", [None, Some("f32")]), &[]);
+        let runtime = dir.join("runtime.yaml");
+        std::fs::write(&runtime, "version: 1\nclock: mock\n").unwrap();
+        stops(&["run", s(&out), "--runtime", s(&runtime)], "right", "f32");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn the_library_runs_of_a_plan_check_the_formats() {
+    use dyne_split::{commands::{self, Input, PartitionSettings}, device_map::DeviceMapInput, error::ErrorCode};
+    let dir = scratch("library");
+    let model = dir.join("problem.toml");
+    std::fs::write(&model, problem("heat")).unwrap();
+    let file = dyne_split::problem_file::read_file(&model).unwrap();
+    let made = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [None, Some("f32")])).unwrap(), &PartitionSettings::default()).unwrap();
+    let start = file.initial_state().unwrap();
+    let e = dyne_split::builtin_run::run_builtin_plan("heat", &file.instance, &start, &made.plan, &made.demand, 3).err().expect("another format ran");
+    assert_eq!(e.code, ErrorCode::ModeUnsupported);
+    // the realtime run computes every part in its own floating-point format, but knows f32 and f64 only
+    let half = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [None, Some("f16")])).unwrap(), &PartitionSettings::default()).unwrap();
+    let e = dyne_split::realtime_run::run_builtin_realtime_plan("heat", &file.instance, &start, &half.plan, &half.demand, 3, &|_, s| Some(s), Some(1e-5)).err().expect("another format ran");
+    assert_eq!(e.code, ErrorCode::ModeUnsupported);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run in 64 bits is what it was: naming the format changes nothing.
+#[test]
+fn devices_in_64_bits_run_as_before() {
+    for kind in ["heat", "wave", "vibration", "lbm"] {
+        let dir = scratch(&format!("double-{kind}"));
+        let out = split(&dir, kind, &devices("gpu", [Some("f64"), Some("f64")]), &[]);
+        let o = dyne(&["run", s(&out), "--verify-single"]);
+        assert!(o.status.success() && text(&o.stdout).contains("equal to one device bit for bit: yes"), "{kind}: {}", text(&o.stderr));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_realtime_run_checks_the_formats_too() {
+    for (kind, format) in [("heat", "q12.3"), ("wave", "q12.3"), ("lbm", "f16"), ("heat", "f16")] {
+        let dir = scratch(&format!("realtime-{kind}-{format}"));
+        let out = split(&dir, kind, &devices("cpu", [None, Some(format)]), &["--mode", "realtime"]);
+        stops(&["run", s(&out)], "right", format);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The explicit heat step on an insulated 2D grid, written here in `f32`.
+fn heat_in_f32(start: &[f64], nx: usize, k: f32, steps: u64) -> Vec<f32> {
+    let mut u: Vec<f32> = start.iter().map(|&x| x as f32).collect();
+    let ny = u.len() / nx;
+    for _ in 0..steps {
+        let old = u.clone();
+        for y in 0..ny {
+            for x in 0..nx {
+                let v = x + nx * y;
+                let west = if x > 0 { -(k * (old[v] - old[v - 1])) } else { 0.0 };
+                let east = if x + 1 < nx { k * (old[v + 1] - old[v]) } else { 0.0 };
+                let south = if y > 0 { -(k * (old[v] - old[v - nx])) } else { 0.0 };
+                let north = if y + 1 < ny { k * (old[v + nx] - old[v]) } else { 0.0 };
+                u[v] = old[v] + (((west + east) + south) + north);
+            }
+        }
+    }
+    u
+}
+
+/// The same grid's wave step from rest, in `f32`.
+fn wave_in_f32(start: &[f64], nx: usize, k: f32, steps: u64) -> Vec<f32> {
+    let mut u: Vec<f32> = start.iter().map(|&x| x as f32).collect();
+    let mut before = u.clone();
+    let ny = u.len() / nx;
+    for step in 0..steps {
+        let k = if step == 0 { 0.5 * k } else { k };
+        let old = u.clone();
+        for y in 0..ny {
+            for x in 0..nx {
+                let v = x + nx * y;
+                let west = if x > 0 { -(k * (old[v] - old[v - 1])) } else { 0.0 };
+                let east = if x + 1 < nx { k * (old[v + 1] - old[v]) } else { 0.0 };
+                let south = if y > 0 { -(k * (old[v] - old[v - nx])) } else { 0.0 };
+                let north = if y + 1 < ny { k * (old[v + nx] - old[v]) } else { 0.0 };
+                let sum = ((west + east) + south) + north;
+                u[v] = if step == 0 { old[v] + sum } else { (2.0 * old[v] - before[v]) + sum };
+            }
+        }
+        before = old;
+    }
+    u
+}
+
+#[test]
+fn the_32_bit_runs_have_the_bits_of_plain_32_bit_loops() {
+    use dyne_split::builtin_run::{run_builtin_single, run_builtin_single_in, Arithmetic};
+    for kind in ["heat", "wave"] {
+        let dir = scratch(&format!("loops-{kind}"));
+        let model = dir.join("problem.toml");
+        std::fs::write(&model, problem(kind)).unwrap();
+        let file = dyne_split::problem_file::read_file(&model).unwrap();
+        let start = file.initial_state().unwrap();
+        let states = run_builtin_single_in(Arithmetic::F32, kind, &file.instance, &start, 20).unwrap();
+        // k = 0.5 * 0.001 / 0.05^2 = 0.2 and (1.0 * 0.01 / 0.05)^2 = 0.04
+        let expected = if kind == "heat" { heat_in_f32(&start, 12, 0.2, 20) } else { wave_in_f32(&start, 12, 0.04, 20) };
+        let last = states.last().unwrap();
+        assert!(last.iter().zip(&expected).all(|(a, &b)| a.to_bits() == f64::from(b).to_bits()), "{kind}");
+        assert_ne!(last, run_builtin_single(kind, &file.instance, &start, 20).unwrap().last().unwrap(), "{kind}: 32 bits are not 64");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+fn hash(report: &str) -> String {
+    report.split("sha256 of the final values ").nth(1).unwrap_or_else(|| panic!("{report}")).split_whitespace().next().unwrap().to_string()
+}
+
+fn runs(args: &[&str]) -> String {
+    let o = dyne(args);
+    assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+    text(&o.stdout)
+}
+
+#[test]
+fn devices_that_all_compute_in_32_bits_give_the_bits_of_one_such_device() {
+    for kind in ["heat", "wave", "vibration", "lbm"] {
+        let dir = scratch(&format!("single-{kind}"));
+        // a GPU's own format is f32
+        let out = split(&dir, kind, &devices("gpu", [None, None]), &[]);
+        let ran = runs(&["run", s(&out), "--verify-single"]);
+        assert!(ran.contains("compared with: f32\n") && ran.contains("equal to one device bit for bit: yes"), "{kind}: {ran}");
+        // in 64 bits it is another state, and every value of this one is an f32
+        let wide = split(&scratch(&format!("single-wide-{kind}")), kind, &devices("gpu", [Some("f64"), Some("f64")]), &[]);
+        assert_ne!(hash(&ran), hash(&runs(&["run", s(&wide)])), "{kind}");
+        let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings::default()).unwrap();
+        assert!(report.values.iter().all(|&x| f64::from(x as f32).to_bits() == x.to_bits()), "{kind}");
+        // self-healing: a device is lost on the way, and the bits are those of the undisturbed run
+        let runtime = dir.join("runtime.yaml");
+        std::fs::write(&runtime, "version: 1\nevents:\n  - {step: 9, stop_device: right}\n").unwrap();
+        let healed = runs(&["run", s(&out), "--runtime", s(&runtime), "--record", s(&dir.join("rec")), "--verify-single"]);
+        assert!(healed.contains("equal to one device bit for bit: yes"), "{kind}: {healed}");
+        assert_eq!(hash(&healed), hash(&ran), "{kind}");
+        assert!(runs(&["replay", s(&dir.join("rec/record.txt"))]).contains("\"first_difference\":null"), "{kind}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_realtime_run_computes_every_part_in_its_own_format() {
+    for kind in ["heat", "wave", "vibration", "lbm"] {
+        let mut seen = Vec::new();
+        for (name, formats) in [("f64", [None, None]), ("f32", [Some("f32"), Some("f32")]), ("both", [None, Some("f32")])] {
+            let dir = scratch(&format!("realtime-floats-{kind}-{name}"));
+            let out = split(&dir, kind, &devices("cpu", formats), &["--mode", "realtime"]);
+            // the messages arrive in time here: what differs from one device is the rounding alone
+            let ran = runs(&["run", s(&out), "--verify-single"]);
+            assert!(ran.contains("within the tolerance 1e-5: yes"), "{kind} {name}: {ran}");
+            let zero = ran.contains("from one device: 0e0 ");
+            assert_eq!(zero, name != "both", "{kind} {name}: {ran}");
+            seen.push(hash(&ran));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert!(seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2], "{kind}: {seen:?}");
+    }
+}

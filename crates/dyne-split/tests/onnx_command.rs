@@ -406,6 +406,25 @@ fn a_model_of_operators_is_trained_by_the_command_by_points_and_by_rows() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The traffic in the statistics of a dense network's training: the plan's for the bit-exact step; the deterministic
+/// one sends sums, which is less.
+#[test]
+fn the_statistics_of_a_dense_networks_training_have_its_traffic() {
+    let dir = scratch("training-traffic");
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm");
+    let stats = dir.join("stats.json");
+    let total = |json: &str| json.split("\"total\":{").nth(1).unwrap().split("\"interface\":").nth(1).unwrap().split(',').next().unwrap().to_string();
+    for guarantee in ["bit_exact", "deterministic"] {
+        let out = dir.join(guarantee);
+        ok(&["partition", model, "--devices", "3", "--task", "train", "--batch", "4", "--train-guarantee", guarantee, "-o", s(&out)]);
+        ok(&["run", s(&out), "--stats", s(&stats)]);
+        let sent = read(&stats).split("\"traffic\":").nth(1).unwrap().to_string();
+        let planned = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap().traffic.to_json();
+        assert_eq!(sent.starts_with(&planned), guarantee == "bit_exact", "{guarantee}: planned {}, sent {}", total(&planned), total(&sent));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_plan_for_training_is_run_by_training_steps() {
     let dir = scratch("run-training");
@@ -429,6 +448,10 @@ fn a_plan_for_training_is_run_by_training_steps() {
         let json = read(&stats);
         assert!(json.contains("\"training\":{\"batch\":1,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0}"), "{json}");
         assert!(json.contains(&format!("\"values_sha256\":\"{}\"", parameters(&ran))) && json.contains("\"steps\":3,"), "{json}");
+        // what the steps sent, per second and in the plan's classes: what the plan counts
+        let planned = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap().traffic;
+        assert!(!planned.total.interface.is_zero());
+        assert!(json.contains(&format!("\"traffic\":{}", planned.to_json())), "{} in {json}", planned.to_json());
         // one step without more options; another plan in the directory is found out
         assert_ne!(parameters(&ok(&["run", s(&out)])), parameters(&ran));
         fails(&["run", s(&out), "--outputs", s(&dir)], "E_MODE_UNSUPPORTED");

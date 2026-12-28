@@ -65,16 +65,32 @@ pub fn optimizer_state(g: &OpGraph, optimizer: Optimizer) -> SplitResult<Optimiz
 /// model each device does it for the parameters it keeps.
 pub fn apply_update(g: &OpGraph, gradients: &[Tensor], rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Vec<Tensor>, OptimizerState)> {
     let before = parameters(g)?;
-    let (after, next) = crate::train::apply_update(&as_network(g.format, &before), &as_network(g.format, gradients), rate, hyper, state)?;
-    let updated = before.into_iter().zip(after.layers).map(|(t, layer)| Tensor { data: layer.w, ..t }).collect();
+    // one tensor at a time would need the state cut up; the old numbers at least are not kept twice
+    let network = as_network(g.format, &before);
+    let named: Vec<Tensor> = before.into_iter().map(|t| Tensor { data: Vec::new(), ..t }).collect();
+    let (after, next) = crate::train::apply_update(&network, &as_network(g.format, gradients), rate, hyper, state)?;
+    let updated = named.into_iter().zip(after.layers).map(|(t, layer)| Tensor { data: layer.w, ..t }).collect();
     Ok((updated, next))
+}
+
+/// `step`, whose update is that of plain gradient descent, with the update of the optimizer of `state`, and the state
+/// after it. Holds as few copies of the parameters at once as it can: a large model's step is mostly those.
+fn with_optimizer(g: &OpGraph, step: &mut Step, rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<OptimizerState> {
+    if state.optimizer == Optimizer::Sgd {
+        // the same operations on every number; what is left is to check the settings and to count the step
+        let none = as_network(g.format, &[]);
+        return Ok(crate::train::apply_update(&none, &none, rate, hyper, state)?.1);
+    }
+    step.updated = Vec::new();
+    let (updated, next) = apply_update(g, &step.gradients, rate, hyper, state)?;
+    step.updated = updated;
+    Ok(next)
 }
 
 /// One training step on one device with the optimizer of `state`.
 pub fn train_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Step, OptimizerState)> {
     let mut step = sgd_step(g, inputs, targets, rate)?;
-    let (updated, next) = apply_update(g, &step.gradients, rate, hyper, state)?;
-    step.updated = updated;
+    let next = with_optimizer(g, &mut step, rate, hyper, state)?;
     Ok((step, next))
 }
 
@@ -89,8 +105,7 @@ pub fn train_step_split(
     state: &OptimizerState,
 ) -> SplitResult<(SplitStep, OptimizerState)> {
     let mut split = sgd_step_split(g, device_of_point, inputs, targets, rate)?;
-    let (updated, next) = apply_update(g, &split.step.gradients, rate, hyper, state)?;
-    split.step.updated = updated;
+    let next = with_optimizer(g, &mut split.step, rate, hyper, state)?;
     Ok((split, next))
 }
 
@@ -108,9 +123,26 @@ pub fn difference(reference: &Step, step: &Step) -> Difference {
     Difference { loss_relative: rel((step.loss - reference.loss).abs(), reference.loss.abs()), parameters_relative_l2: rel(num.sqrt(), den.sqrt()) }
 }
 
-fn digest(tensors: &[Tensor]) -> String {
-    let bytes: Vec<u8> = tensors.iter().flat_map(|t| &t.data).flat_map(|x| x.to_le_bytes()).collect();
-    crate::sha256::sha256_hex(&bytes)
+/// SHA-256 of the parameters' eight-byte numbers, in the order of [`OpGraph::params`].
+fn digest(g: &OpGraph) -> SplitResult<String> {
+    let mut hash = crate::sha256::Sha256::new();
+    for &v in &g.params {
+        if let Kind::Const { data, .. } = &g.values[v].kind {
+            for piece in data.slice()?.chunks(4096) {
+                hash.update(&piece.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            }
+        }
+    }
+    Ok(hash.finish_hex())
+}
+
+/// `g` with the parameters `updated`, which move into it.
+fn advanced(mut g: OpGraph, updated: Vec<Tensor>) -> OpGraph {
+    let params = g.params.clone();
+    for (v, t) in params.into_iter().zip(updated) {
+        g.values[v].kind = Kind::Const { data: t.data.into(), param: true };
+    }
+    g
 }
 
 /// The batch the input shapes of a model of operators hold: the first length of its first input.
@@ -177,38 +209,49 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         guarantee.name()
     );
     // the split run and, to compare, one device and (deterministic) the split run again, each from its own result
-    let start = (**graph).clone();
-    let (mut model, mut state) = (start.clone(), optimizer_state(&start, optimizer)?);
-    let (mut single_model, mut single_state) = (start.clone(), state.clone());
-    let (mut again_model, mut again_state) = (start, state.clone());
+    // (a run to compare with that is as the split run so far, bit for bit, has no copy of its own: `None`)
+    let mut model = (**graph).clone();
+    let mut state = optimizer_state(&model, optimizer)?;
+    let mut single_run: Option<(OpGraph, OptimizerState)> = None;
+    let mut again_run: Option<(OpGraph, OptimizerState)> = None;
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
     let mut finite = crate::commands::Finite::default();
     let mut worst = Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
     let mut last: Option<SplitStep> = None;
     for _ in 0..run.steps {
-        let (split, next) = train_step_split(&model, &part, &inputs, &targets, rate, &hyper, &state)?;
+        let (mut split, next) = train_step_split(&model, &part, &inputs, &targets, rate, &hyper, &state)?;
         losses.push(split.step.loss);
         finite.look(losses.len(), split.step.loss, split.step.gradients.iter().flat_map(|t| &t.data), split.step.updated.iter().flat_map(|t| &t.data));
         if run.verify_single {
-            let (single, single_next) = train_step(&single_model, &inputs, &targets, rate, &hyper, &single_state)?;
-            let d = difference(&single, &split.step);
-            worst = worst.or(&d);
+            let (m, s) = single_run.as_ref().map_or((&model, &state), |r| (&r.0, &r.1));
+            let (single, single_next) = train_step(m, &inputs, &targets, rate, &hyper, s)?;
+            worst = worst.or(&difference(&single, &split.step));
+            let equal = single.same_bits(&split.step) && single_next == next;
+            // its gradients, and its parameters unless they are to be kept, go before the next step starts
+            let Step { updated, gradients, .. } = single;
+            drop(gradients);
+            single_run = match (single_run.take(), updated) {
+                (None, _) if equal => None,
+                (before, updated) => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), updated), single_next)),
+            };
             let same = match guarantee {
-                TrainGuarantee::BitExact => single.same_bits(&split.step) && single_next == next,
+                TrainGuarantee::BitExact => equal,
                 TrainGuarantee::Deterministic => {
-                    let (second, second_next) = train_step_split(&again_model, &part, &inputs, &targets, rate, &hyper, &again_state)?;
+                    let (m, s) = again_run.as_ref().map_or((&model, &state), |r| (&r.0, &r.1));
+                    let (second, second_next) = train_step_split(m, &part, &inputs, &targets, rate, &hyper, s)?;
                     let same = second.step.same_bits(&split.step) && second_next == next;
-                    again_model = second.step.apply(&again_model);
-                    again_state = second_next;
+                    again_run = match again_run.take() {
+                        None if same => None,
+                        before => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), second.step.updated), second_next)),
+                    };
                     same
                 }
             };
             verified = Some(verified == Some(true) && same);
-            single_model = single.apply(&single_model);
-            single_state = single_next;
         }
-        model = split.step.apply(&model);
+        split.step.gradients = Vec::new();
+        model = advanced(model, std::mem::take(&mut split.step.updated));
         state = next;
         last = Some(split);
     }
@@ -226,7 +269,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     partitioned.plan.task = "train".to_string();
     partitioned.plan.guarantees.training = Some(guarantee.name().to_string());
 
-    let parameters_sha256 = digest(&parameters(&model)?);
+    let parameters_sha256 = digest(&model)?;
     for (k, loss) in losses.iter().enumerate() {
         text += &format!("step {}: loss before the step {loss:e}\n", k + 1);
     }

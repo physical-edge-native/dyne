@@ -192,6 +192,8 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
     if demand.fields.len() != 1 {
         return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
+    #[cfg(feature = "std")]
+    crate::formats::check_f64(plan, "the solve by iteration")?;
     let table = plan.exchange_table(demand)?;
     let part = &table.part;
     let np = table.parts;

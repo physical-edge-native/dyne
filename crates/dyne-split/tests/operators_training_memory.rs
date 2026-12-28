@@ -38,7 +38,8 @@ fn small_network() -> OpGraph {
 fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state() {
     let g = small_network();
     let inference = coupling_graph(&g, &Options::new(hz())).unwrap();
-    let memory = |c: &dyne_split::opcoupling::OpCoupling, u: usize| c.graph.units()[u].memory;
+    // (in inference the values are held for a time, and are not in `memory`)
+    let memory = |c: &dyne_split::opcoupling::OpCoupling, u: usize| c.graph.units()[u].memory + c.graph.held().iter().filter(|h| h.unit == u as u64).map(|h| h.bytes).sum::<u64>();
     // inference: an input keeps its value (4 bytes); a convolution's output keeps its sum and its Relu (8); a
     // dense row keeps its value and its own 256 weights and bias (4 + 4 * 257)
     assert_eq!([memory(&inference, 0), memory(&inference, 64), memory(&inference, 320), memory(&inference, 576)], [4, 8, 8, 1032]);
