@@ -1,0 +1,108 @@
+//! `--recompute N` of `dyne partition --task train` and `dyne train`: a training step that computes values again instead of
+//! keeping them (issue #561). The same bits, less memory in the plan, and splits of devices that are too small otherwise.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+mod common;
+
+use common::*;
+use dyne_split::commands::main;
+use dyne_split::error::{ErrorCode, SplitError};
+use dyne_split::plan::PartitionPlan;
+use std::path::{Path, PathBuf};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-recompute-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn dyne(args: &[&str]) -> Result<String, SplitError> {
+    main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+}
+
+/// Eight residual blocks of one small convolution each: the values of a step are many times the weights.
+fn write_model(path: &Path) {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.4).collect::<Vec<_>>(), false);
+    let (mut nodes, mut constants, mut last) = (Vec::new(), Vec::new(), "x".to_string());
+    for k in 0..8u64 {
+        let (c, r, s, kernel) = (format!("c{k}"), format!("r{k}"), format!("s{k}"), format!("w{k}"));
+        nodes.extend([node("Conv", &[&last, &kernel], &c, &[ints_attr("pads", &[1, 1, 1, 1])]), node("Tanh", &[&c], &r, &[]), node("Add", &[&r, &last], &s, &[])]);
+        constants.push(w(&kernel, &[2, 2, 3, 3], k + 1));
+        last = s;
+    }
+    nodes.push(node("GlobalAveragePool", &[&last], "y", &[]));
+    std::fs::write(path, model(&nodes, &constants, &[1, 2, 24, 24], false)).unwrap();
+}
+
+fn plan(out: &Path) -> PartitionPlan {
+    PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap()
+}
+
+fn text(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn a_plan_with_values_computed_again_needs_less_memory_and_trains_with_the_same_bits() {
+    let dir = scratch("plan");
+    let model = dir.join("m.onnx");
+    write_model(&model);
+    let split = |out: &Path, more: &[&str]| dyne(&[&["partition", text(&model), "--devices", "2", "--task", "train", "--grain", "axis:2", "-o", text(out)], more].concat());
+    let (kept, again) = (dir.join("kept"), dir.join("again"));
+    split(&kept, &[]).unwrap();
+    split(&again, &["--recompute", "4"]).unwrap();
+    let most = |p: &PartitionPlan| p.parts.iter().map(|x| x.memory_bytes).max().unwrap();
+    let (a, b) = (plan(&kept), plan(&again));
+    assert!(most(&b) * 10 < most(&a) * 9, "{} and {}", most(&b), most(&a));
+    let notes = |out: &Path| std::fs::read_to_string(out.join("plan.json")).unwrap();
+    assert!(notes(&again).contains("computes values again in 4 segments") && !notes(&kept).contains("computes values again"));
+    // the plan is checked and run with the option it was made with
+    for out in [&kept, &again] {
+        dyne(&["verify", text(out)]).unwrap();
+        let run = dyne(&["run", text(out), "--steps", "2", "--verify-single"]).unwrap();
+        assert!(run.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes"), "{run}");
+    }
+    // the same parameters after the same steps, whatever is computed again and with every optimizer
+    for optimizer in ["sgd", "adam"] {
+        let parameters: Vec<String> = ["0", "2", "5"]
+            .iter()
+            .map(|n| {
+                let out = dir.join(format!("train-{optimizer}-{n}"));
+                let said = dyne(&["train", text(&model), "--devices", "2", "--grain", "axis:2", "--steps", "2", "--optimizer", optimizer, "--recompute", n, "--verify-single", "-o", text(&out)]).unwrap();
+                said.lines().find(|l| l.starts_with("sha256 of the parameters")).unwrap().to_string()
+            })
+            .collect();
+        assert!(parameters.iter().all(|p| *p == parameters[0]), "{parameters:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn devices_too_small_to_keep_every_value_take_a_split_that_computes_them_again() {
+    let dir = scratch("small");
+    let model = dir.join("m.onnx");
+    write_model(&model);
+    let map = dir.join("small.yaml");
+    let device = |id: &str| format!("  - {{id: {id}, class: cpu, memory_bytes: 52000}}\n");
+    std::fs::write(&map, format!("version: 1\nnetworks:\n  - {{id: lan, kind: wired, devices: [a, b]}}\ndevices:\n{}{}", device("a"), device("b"))).unwrap();
+    let split = |out: &str, more: &[&str]| dyne(&[&["partition", text(&model), "--devices", text(&map), "--task", "train", "--grain", "axis:2", "-o", text(&dir.join(out))], more].concat());
+    assert_eq!(split("kept", &[]).unwrap_err().code, ErrorCode::InfeasibleMemory);
+    split("again", &["--recompute", "4"]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_option_is_refused_where_it_has_no_meaning() {
+    let dir = scratch("refused");
+    let model = dir.join("m.onnx");
+    write_model(&model);
+    let split = |more: &[&str]| dyne(&[&["partition", text(&model), "--devices", "2", "-o", text(&dir.join("out"))], more].concat()).map(|_| ()).map_err(|e| e.code);
+    assert_eq!(split(&["--recompute", "4"]), Err(ErrorCode::BadInput));
+    assert_eq!(split(&["--task", "train", "--recompute", "1"]), Err(ErrorCode::BadInput));
+    assert_eq!(split(&["--task", "train", "--recompute", "many"]), Err(ErrorCode::BadInput));
+    assert_eq!(split(&["--task", "train", "--recompute", "4", "--recovery", "rollback"]), Err(ErrorCode::ModeUnsupported));
+    assert!(!dir.join("out").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

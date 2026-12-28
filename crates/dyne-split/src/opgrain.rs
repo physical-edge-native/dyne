@@ -224,10 +224,18 @@ pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
     text
 }
 
-/// The coupling graphs already made of one model, by grain and by the optimizer of a training step (`None`: inference):
+/// What a split for training is counted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Training {
+    pub optimizer: Optimizer,
+    /// `--recompute`: in how many segments values are computed again ([`crate::optrain::schedule`]); 0 for none.
+    pub recompute: usize,
+}
+
+/// The coupling graphs already made of one model, by grain and by the training step (`None`: inference):
 /// making one of a large model takes seconds, and a command needs it more than once.
 #[derive(Clone, Default)]
-pub struct Made(Arc<Mutex<Vec<((Grain, Option<Optimizer>), Arc<OpCoupling>)>>>);
+pub struct Made(Arc<Mutex<Vec<((Grain, Option<Training>), Arc<OpCoupling>)>>>);
 
 impl std::fmt::Debug for Made {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -236,23 +244,23 @@ impl std::fmt::Debug for Made {
 }
 
 impl Made {
-    /// Whether `c` is the graph made here for `grain` and `optimizer`.
-    pub(crate) fn has(&self, grain: Grain, optimizer: Option<Optimizer>, c: &Arc<OpCoupling>) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, made)| *k == (grain, optimizer) && Arc::ptr_eq(made, c))
+    /// Whether `c` is the graph made here for `grain` and `training`.
+    pub(crate) fn has(&self, grain: Grain, training: Option<Training>, c: &Arc<OpCoupling>) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, made)| *k == (grain, training) && Arc::ptr_eq(made, c))
     }
 
-    /// The coupling graph of `g` for one inference, or for one training step with `optimizer`.
-    pub fn coupling(&self, g: &OpGraph, grain: Grain, optimizer: Option<Optimizer>) -> SplitResult<Arc<OpCoupling>> {
+    /// The coupling graph of `g` for one inference, or for one training step.
+    pub fn coupling(&self, g: &OpGraph, grain: Grain, training: Option<Training>) -> SplitResult<Arc<OpCoupling>> {
         let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, c)) = made.iter().find(|(o, _)| *o == (grain, optimizer)) {
+        if let Some((_, c)) = made.iter().find(|(o, _)| *o == (grain, training)) {
             return Ok(c.clone());
         }
-        let options = Options { grain, ..Options::new(Rational::ONE) };
-        let c = Arc::new(match optimizer {
+        let options = Options { grain, recompute: training.map_or(0, |t| t.recompute), ..Options::new(Rational::ONE) };
+        let c = Arc::new(match training {
             None => crate::opcoupling::coupling_graph(g, &options)?,
-            Some(o) => crate::optrain::training_coupling(g, &options, o)?,
+            Some(t) => crate::optrain::training_coupling(g, &options, t.optimizer)?,
         });
-        made.push(((grain, optimizer), c.clone()));
+        made.push(((grain, training), c.clone()));
         Ok(c)
     }
 }

@@ -5,7 +5,8 @@
 //! builder's other results (the unit of every point, the shared tensors, the counts for training). The list of
 //! shared weights the graph carries is taken out of the text, since the shared tensors are in the pin by themselves,
 //! and so is the list of what units send, which tests/operators_sends.rs checks against runs. The values held for a time
-//! (tests/operators_held.rs) are put back into the units' memory.
+//! (tests/operators_held.rs) are put back into the units' memory; the error terms a training step holds besides them came
+//! later and are taken out: one for every number of the model's format a unit computes.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -18,16 +19,26 @@ use dyne_split::opgraph::OpGraph;
 use dyne_split::sha256::sha256_hex;
 
 /// The graph as it was pinned: with the bytes a unit holds for a time counted in its memory. So the rows of `held` are
-/// checked as well: together they are exactly the bytes that were there.
-fn all_in_memory(g: &CouplingGraph) -> CouplingGraph {
+/// checked as well: together they are exactly the bytes that were there. `number`: in training, the bytes of a number of the
+/// format.
+fn all_in_memory(c: &OpCoupling, number: Option<u64>) -> CouplingGraph {
+    let g = &c.graph;
     let mut units = g.units().to_vec();
     g.held().iter().for_each(|h| units[h.unit as usize].memory += h.bytes);
+    if let Some(number) = number {
+        // computed: all of a unit's numbers but those given to the model (its points, if it is a unit of an input)
+        let mut computed = c.unit_values.clone();
+        for &u in c.unit_of_point.iter().filter(|&&u| g.fields()[g.units()[u as usize].field as usize].label.starts_with("input ")) {
+            computed[u as usize] -= 1;
+        }
+        units.iter_mut().zip(computed).for_each(|(u, n)| u.memory -= number * n);
+    }
     CouplingGraph::with_blocks(g.fields().to_vec(), units, g.couplings().iter().collect::<Vec<_>>(), g.blocks().to_vec()).unwrap()
 }
 
-fn digest(c: &OpCoupling) -> String {
+fn digest(c: &OpCoupling, number: Option<u64>) -> String {
     let shared: Vec<String> = c.shared.iter().map(|s| format!("{}:{}:{:?}:{}", s.name, s.bytes, s.units, s.trainable)).collect();
-    let text = format!("{}|{:?}|{:?}|{:?}|{:?}|{:?}", dyne_split::dcg::canonical(&all_in_memory(&c.graph)), c.unit_of_point, shared, c.unit_values, c.unit_params, c.block_kernels);
+    let text = format!("{}|{:?}|{:?}|{:?}|{:?}|{:?}", dyne_split::dcg::canonical(&all_in_memory(c, number)), c.unit_of_point, shared, c.unit_values, c.unit_params, c.block_kernels);
     sha256_hex(text.as_bytes())
 }
 
@@ -89,11 +100,11 @@ fn pins() -> Vec<(String, String)> {
         for (label, grain) in [("element", Grain::Element), ("along-0", Grain::Along { axis: 0 }), ("along-1", Grain::Along { axis: 1 }), ("along-2", Grain::Along { axis: 2 }), ("along-3", Grain::Along { axis: 3 })] {
             for train in [false, true] {
                 let c = coupling_graph(g, &options(grain, train)).unwrap();
-                out.push((format!("{name} {label} train={train}"), digest(&c)));
+                out.push((format!("{name} {label} train={train}"), digest(&c, train.then(|| g.format.bytes()))));
             }
         }
         let c = coupling_graph_with_blocks(g, &options(Grain::Element, false)).unwrap();
-        out.push((format!("{name} blocks"), digest(&c)));
+        out.push((format!("{name} blocks"), digest(&c, None)));
     }
     out
 }
