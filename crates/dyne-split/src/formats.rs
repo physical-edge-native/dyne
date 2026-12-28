@@ -92,6 +92,9 @@ pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Formats, SplitErr
         return Ok(Formats::WithFixed);
     }
     if !matches!(kind, "heat" | "wave" | "vibration" | "lbm") {
+        if realtime {
+            return Err(SplitError::mode_unsupported("realtime", format!("the realtime run is for the built-in heat, wave, vibration and lbm problems, not \"{kind}\"")));
+        }
         check_f64(plan, &what)?;
         return floats(plan, &what).map(Formats::Floats);
     }
