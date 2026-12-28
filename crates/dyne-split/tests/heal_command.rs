@@ -98,6 +98,11 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     let v = ok(&["verify", s(&out), "--plan", "fallback/without-b.json"]);
     assert!(v.contains("the plan without b is valid: 2 parts"), "{v}");
     fails(&["verify", s(&out), "--plan", "fallback/without-z.json"], "E_PLAN_INVALID");
+    // a fallback plan for another device map is noticed
+    let map = read(&out.join("device.yaml"));
+    std::fs::write(out.join("device.yaml"), map.replace("id: c, class: cpu", "id: c, class: cpu, flops: 5")).unwrap();
+    assert!(fails(&["verify", s(&out), "--plan", "fallback/without-b.json"], "E_PLAN_INVALID").contains("devices_sha256"));
+    std::fs::write(out.join("device.yaml"), map).unwrap();
     // the run without events equals one device
     let plain = ok(&["run", s(&out), "--record", s(&dir.join("plain")), "--stats", s(&dir.join("plain.json")), "--verify-single"]);
     assert!(plain.contains("equal to one device bit for bit: yes"), "{plain}");

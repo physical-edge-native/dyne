@@ -6,7 +6,7 @@
 use dyne_split::commands::{partition, Input, PartitionSettings};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::error::ErrorCode;
-use dyne_split::heal::{fallback_path, partition_with_fallbacks, HealSettings, Recovery};
+use dyne_split::heal::{fallback_path, partition_with_fallbacks, resource_without, HealSettings, Recovery};
 
 const HEAT: &str = "\
 [problem]
@@ -77,7 +77,8 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
         assert!(f.unreachable.is_empty());
         plan.verify(&f.partitioned.demand).unwrap();
         // the lost device stays in resource.yaml, as not alive
-        assert!(f.partitioned.resource_yaml.contains("alive: false"));
+        let resource = resource_without(&devices(THREE), &f.failed_device, &plan.input.devices_sha256).unwrap().expect("the plan's resource.yaml");
+        assert_eq!(resource.to_yaml().matches("alive: false").count(), 1);
         // the same parts and interfaces as a split of a device map that never had the device
         let rest: Vec<&str> = ["a", "b", "c"].into_iter().filter(|d| *d != f.failed_device).collect();
         let yaml = format!(
@@ -178,7 +179,8 @@ fn when_the_rest_falls_apart_the_fastest_group_goes_on() {
     let d = f.partitioned.plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1").unwrap();
     assert!(d.evidence.contains(&("unused_devices".to_string(), "right1,right2".to_string())));
     // the devices left out are alive in the fallback plan's resource.yaml: only the lost one is not
-    assert_eq!(f.partitioned.resource_yaml.matches("alive: false").count(), 1);
+    let resource = resource_without(&devices(BRIDGE), "mid", &f.partitioned.plan.input.devices_sha256).unwrap().unwrap();
+    assert_eq!(resource.to_yaml().matches("alive: false").count(), 1);
     // losing an end leaves one group: nothing is left out
     let f = prepared.fallbacks.iter().find(|f| f.failed_device == "left").unwrap();
     assert!(f.unreachable.is_empty());
@@ -215,8 +217,11 @@ fn the_fallback_plans_are_written_with_the_plan() {
         let text = std::fs::read_to_string(out.join(&f.path)).unwrap();
         let read = dyne_split::plan::PartitionPlan::from_json(&text).unwrap();
         assert_eq!(read, f.partitioned.plan);
-        let resource = std::fs::read_to_string(out.join(f.path.replace(".json", ".resource.yaml"))).unwrap();
-        assert_eq!(dyne_split::sha256::sha256_hex(resource.as_bytes()), read.input.devices_sha256);
+        // no copy of resource.yaml: device.yaml and the plan's hash give it again, and another map does not
+        assert!(!out.join(f.path.replace(".json", ".resource.yaml")).exists());
+        let hash = &read.input.devices_sha256;
+        assert!(resource_without(&devices(THREE), &f.failed_device, hash).unwrap().is_some());
+        assert!(resource_without(&devices(BRIDGE), "mid", hash).unwrap().is_none());
     }
     assert_eq!(fallback_path("room a/1"), "fallback/without-room%20a%2f1.json");
     std::fs::remove_dir_all(&dir).unwrap();
