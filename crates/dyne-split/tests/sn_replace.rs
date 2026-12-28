@@ -186,3 +186,23 @@ fn the_form_of_a_flux_is_read_from_the_network_s_structure() {
     let against = dynm(&[(2, 2, 1, vec![0.5, -0.5, 1.0, -1.0], vec![0.0, 0.0]), (2, 1, 0, vec![0.2, -0.1], vec![0.0])]);
     assert!(matches!(replace::flux_form(&net(against)), FluxForm::Unknown(_)));
 }
+
+#[test]
+fn the_commands_replace_a_solver_and_run_the_mix() {
+    let dir = scratch("commands");
+    let out = split(&dir);
+    let nn = dir.join("nn.dynm");
+    std::fs::write(&nn, proportional(0.2)).unwrap();
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let (o, n) = (out.to_str().unwrap(), nn.to_str().unwrap());
+    let text = main(&args(&["replace", o, "--part", "2", "--solver", n])).unwrap();
+    assert!(text.contains("solver neural"), "{text}");
+    assert_eq!(plan_of(&out).parts[2].solver, "neural");
+    main(&args(&["verify", o])).unwrap();
+    let text = main(&args(&["run", o, "--steps", "50", "--verify-single"])).unwrap();
+    assert!(text.contains("bit for bit: yes"), "{text}");
+    // one of --solver and --artifact, not both and not neither
+    assert_eq!(main(&args(&["replace", o, "--part", "1"])).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    assert_eq!(main(&args(&["replace", o, "--part", "1", "--solver", n, "--artifact", n])).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    let _ = std::fs::remove_dir_all(&dir);
+}

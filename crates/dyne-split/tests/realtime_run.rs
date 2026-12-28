@@ -219,3 +219,39 @@ fn heat_with_a_coefficient_per_place_runs_in_real_time() {
     let run = run_builtin_realtime(kind, &inst, &initial, &t, 30, &RealtimeOptions { tolerance: TOLERANCE_FIXED_POINT, arrival: &late }).unwrap();
     assert!(run.final_error > 0.0 && run.within, "error {}", run.final_error);
 }
+
+/// A real-time run continued from a saved state: with messages in time it is the exact run continued, and the
+/// state it returns continues again.
+#[test]
+fn a_real_time_run_goes_on_from_a_saved_state() {
+    use dyne_split::builtin_run::{run_builtin_from, BuiltinState};
+    use dyne_split::realtime_run::run_builtin_realtime_from;
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let whole = run_builtin(kind, &inst, &initial, Some(&t), 30).unwrap();
+        let (_, saved) = run_builtin_from(kind, &inst, &BuiltinState::initial(kind, &initial), Some(&t), 12).unwrap();
+        assert_eq!(saved.step, 12);
+        let in_time = |_: usize, s: u64| Some(s);
+        let options = RealtimeOptions { tolerance: TOLERANCE, arrival: &in_time };
+        let (a, mid) = run_builtin_realtime_from(kind, &inst, &saved, &t, 8, &options).unwrap();
+        assert_eq!(mid.step, 20);
+        assert_eq!(a.states[..], whole.states[12..20], "{kind}");
+        let (b, end) = run_builtin_realtime_from(kind, &inst, &mid, &t, 10, &options).unwrap();
+        assert_eq!(b.states[..], whole.states[20..30], "{kind}");
+        assert_eq!((end.step, &end.values), (30, &whole.states[29]));
+        assert_eq!((a.final_error, b.final_error), (0.0, 0.0));
+        // late messages: every send step the rule sees is one of this run's
+        let seen = std::cell::RefCell::new(Vec::new());
+        let late = |_: usize, s: u64| {
+            seen.borrow_mut().push(s);
+            Some(s + 1)
+        };
+        let (c, after) = run_builtin_realtime_from(kind, &inst, &saved, &t, 8, &RealtimeOptions { tolerance: 1e-2, arrival: &late }).unwrap();
+        assert!(seen.borrow().iter().all(|&s| (12..20).contains(&s)));
+        assert!(c.final_error > 0.0 && c.within, "{kind}: error {}", c.final_error);
+        assert_eq!((after.step, &after.values), (20, &c.states[7]));
+        // no steps: the state comes back
+        let (none, same) = run_builtin_realtime_from(kind, &inst, &saved, &t, 0, &options).unwrap();
+        assert!(none.states.is_empty() && same == saved);
+    }
+}
