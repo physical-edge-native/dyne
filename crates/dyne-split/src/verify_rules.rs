@@ -163,6 +163,10 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
+        if matches!(given.source, Source::Rebuilt) {
+            rebuilt_claims(plan)?;
+            return Ok(format!("every part is on a device of its own, within its memory; the plan counts places, and the graph holds only those the split was made on: the other rules were not evaluated{unknown}"));
+        }
         // only a dense network in the exact mode comes here: its guarantees can be stated without the graph
         let g = &plan.guarantees;
         differs("REQ-PLAN-1", "mode".to_string(), &plan.mode.as_str(), &"exact")?;
@@ -201,9 +205,9 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let supply = Supply::from_device_graph(&device_graph);
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
-    if !matches!(given.source, Source::Model { .. }) {
-        // a run with a fixed-point device sends values, and the plan counts them
-        demand.exchange_for(device_of.iter().map(|&d| supply.devices[d].numeric));
+    let numeric = |d: usize| crate::device_graph::target_numeric(supply.devices[d].numeric, if let Source::Model { dtype, .. } = given.source { *dtype } else { None });
+    if matches!(given.source, Source::Problem { .. }) && device_of.iter().any(|&d| matches!(numeric(d), crate::device_map::Numeric::Fixed { .. })) {
+        crate::plan::exchange_values(&mut demand);
     }
     let mut assignment = Vec::with_capacity(number.len());
     for &u in &number {

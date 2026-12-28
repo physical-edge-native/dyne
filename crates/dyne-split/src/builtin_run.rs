@@ -497,13 +497,11 @@ pub fn run_builtin_plan(
     run_builtin_in(arithmetic, kind, instance, initial, Some(&table), steps)
 }
 
-/// The form `kind`'s run exchanges in against the form every interface of `plan` was counted in. With a part in
-/// fixed point the run sends values ([`crate::fixed_run`]).
+/// The form `kind`'s run exchanges in against the form every interface of `plan` was counted in.
 #[cfg(feature = "std")]
 pub fn check_form(kind: &str, plan: &crate::plan::PartitionPlan) -> Result<(), SplitError> {
     use crate::plan::Form;
-    let fixed = plan.parts.iter().any(|p| matches!(crate::device_map::Numeric::from_name(&p.target.1), Some(crate::device_map::Numeric::Fixed { .. })));
-    let runs = if kind == "lbm" || fixed { Form::Values } else { Form::Flux };
+    let runs = if kind == "lbm" { Form::Values } else { Form::Flux };
     for i in &plan.interfaces {
         // an interface that is not a flux interface carries values in either form
         let planned = i.exchange.form;
