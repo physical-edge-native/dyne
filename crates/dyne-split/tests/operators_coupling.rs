@@ -276,13 +276,27 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
             &[tensor("k", &[2, 3, 2], &numbers(11, 12), false), int_tensor("last", &[1], &[2])],
             &[2, 3, 4],
         ),
+        // one weight in two products, the second time transposed, and a comparison, which gives no gradient
+        onnx(
+            &[
+                node("MatMul", &["x", "w"], "h", &[]),
+                node("Transpose", &["w"], "wt", &[ints_attr("perm", &[1, 0])]),
+                node("MatMul", &["h", "wt"], "z", &[]),
+                node("Greater", &["z", "t"], "more", &[]),
+                node("Where", &["more", "z", "x"], "s", &[]),
+                node("Max", &["s", "t"], "y", &[]),
+            ],
+            &[tensor("w", &[3, 2], &numbers(12, 6), false), tensor("t", &[3], &numbers(13, 3), false)],
+            &[4, 3],
+        ),
     ];
     // a weight of zero still makes a coupling
     graphs.push(onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, 0.0, 0.0, -1.5], false)], &[3, 2]));
     for (k, g) in graphs.iter().enumerate() {
         for grain in (0..4).map(|axis| Grain::Along { axis }).chain([Grain::Element]) {
-            for train in [false, true] {
-                let options = Options { rate_hz: hz(), grain, train, recompute: 0, guarantee: dyne_split::train::TrainGuarantee::BitExact };
+            use dyne_split::train::TrainGuarantee::{BitExact, Deterministic};
+            for (train, recompute, guarantee) in [(false, 0, BitExact), (true, 0, BitExact), (true, 3, BitExact), (true, 0, Deterministic)] {
+                let options = Options { rate_hz: hz(), grain, train, recompute, guarantee };
                 let (rows, walked) = (coupling_graph(g, &options).unwrap(), coupling_graph_walked(g, &options).unwrap());
                 assert!(!rows.graph.units().is_empty());
                 assert_eq!(rows, walked, "model {k}, {grain:?}");

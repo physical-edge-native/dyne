@@ -115,6 +115,11 @@ impl Runs {
         if len > 0 { Runs::One((value, 0, len)) } else { Runs::default() }
     }
 
+    /// `n` elements next to each other, at least one.
+    pub fn range(value: u32, element: u32, n: u32) -> Runs {
+        Runs::One((value, element, element + n))
+    }
+
     pub fn one(value: u32, element: u32) -> Runs {
         Runs::One((value, element, element + 1))
     }
