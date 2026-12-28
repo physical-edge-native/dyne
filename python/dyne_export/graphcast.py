@@ -18,7 +18,8 @@ What is exported: the learned part of one 6-hour step, in 32-bit floating point,
     grid_node_outputs (grid points, 1, output channels)
 
 (the methods `_run_grid2mesh_gnn`, `_run_mesh_gnn`, `_run_mesh2grid_gnn` of the reference code). The mesh and its
-edges are fixed at export and become constants. Outside the graph, to be done around it: packing the data into
+edges are fixed at export and become constants; the mesh is also written as text to `mesh_places.txt` (vertex
+positions on the unit sphere and the directed edges of the merged mesh). Outside the graph, to be done around it: packing the data into
 the feature tensor, the normalisation of inputs, undoing it and adding the predicted difference to the last
 state, and the loop over forecast steps (the repetition).
 
@@ -92,6 +93,24 @@ def shrink_broadcast_constants(proto, base_dir):
     return shrunk
 
 
+def write_mesh_places(meshes, path):
+    """Writes the mesh as text, one line each: `place <number> <x> <y> <z>` for every vertex of the finest
+    mesh (on the unit sphere, numbered as the model numbers them) and `edge <a> <b>` for every edge of the
+    merged mesh of all levels, from sender to receiver, in the order the model's message passing uses. This is
+    the form Dyne's declaration of places reads. Returns (vertices, edges). `meshes` is the reference code's
+    list of meshes, coarsest first."""
+    from graphcast import icosahedral_mesh
+
+    merged = icosahedral_mesh.merge_meshes(meshes)
+    senders, receivers = icosahedral_mesh.faces_to_edges(merged.faces)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        for k, (x, y, z) in enumerate(merged.vertices.tolist()):
+            f.write(f'place {k} {x!r} {y!r} {z!r}\n')
+        for s, r in zip(senders.tolist(), receivers.tolist()):
+            f.write(f'edge {s} {r}\n')
+    return len(merged.vertices), len(senders)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--code', required=True, help='checkout of the reference code (tag v0.1.1)')
@@ -112,7 +131,7 @@ def main():
     import numpy as np
     import onnx
     import xarray
-    from graphcast import checkpoint, data_utils, graphcast, normalization
+    from graphcast import checkpoint, data_utils, graphcast, icosahedral_mesh, normalization
 
     # the checkpoint, and a real input: the example data, normalised as the model expects
     with open(a.checkpoint, 'rb') as f:
@@ -163,13 +182,15 @@ def main():
     common.save_with_external_weights(proto, a.out)
     del proto
     shutil.rmtree(raw_dir)
+    # the mesh the message passing runs on, as places and edges (no weights in it)
+    vertices, edges = write_mesh_places(icosahedral_mesh.get_hierarchy_of_triangular_meshes_for_sphere(splits=model_config.mesh_size), os.path.join(a.out, 'mesh_places.txt'))
     # step 4: the check against JAX and the record
     parameters = int(sum(v.size for m in params.values() for v in m.values()))
     record = common.check_and_record(
         a.out, a.name, 'checkpoint and code as downloaded', f'checkpoint {a.revision}, code {a.code_revision}', [expected], {'grid_node_features': features},
         f'JAX {jax.__version__} in 32 bits',
         [f"jax2onnx {importlib.metadata.version('jax2onnx')}, jax {jax.__version__}, dm-haiku {hk.__version__}, opset {a.opset}",
-         f'{shrunk} constants reduced to the form that broadcasts', f'{parameters} learned parameters',
+         f'{shrunk} constants reduced to the form that broadcasts', f'mesh_places.txt: {vertices} mesh vertices and {edges} directed mesh edges', f'{parameters} learned parameters',
          'the weights are for non-commercial use: this file is not to be passed on'])
     sys.exit(common.report(record))
 
