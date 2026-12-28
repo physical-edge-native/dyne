@@ -1165,6 +1165,23 @@ pub fn partition_with_fallbacks(
 }
 
 impl Prepared {
+    /// Takes from `other`, prepared for the same graph over fewer devices, the plans for losses that this one has no
+    /// plan for, if `accept` says so. The devices whose loss has a plan now.
+    pub fn take_missing_fallbacks(&mut self, other: Prepared, accept: impl Fn(&Fallback) -> bool) -> Vec<String> {
+        let mut taken = Vec::new();
+        for f in other.fallbacks {
+            let Some(at) = self.single_points.iter().position(|s| s.device == f.failed_device).filter(|_| accept(&f)) else { continue };
+            self.single_points.remove(at);
+            let plan = &mut self.partitioned.plan;
+            plan.single_points.retain(|s| s.0 != f.failed_device);
+            plan.fallbacks.push((f.failed_device.clone(), f.path.clone()));
+            plan.decisions.retain(|d| !(d.rule == "REQ-HEAL-1" && d.evidence.first().is_some_and(|e| e.0 == "single_point_of_failure" && e.1 == f.failed_device)));
+            taken.push(f.failed_device.clone());
+            self.fallbacks.push(f);
+        }
+        taken
+    }
+
     /// The files of the fallback plans, `(relative path, content)`: each plan at its [`Fallback::path`], the
     /// `resource.yaml` it was made for beside it (`….resource.yaml` in place of `….json`), and its parts'
     /// descriptions under the directory of the same name (`fallback/without-<device>/`), to which the paths inside
