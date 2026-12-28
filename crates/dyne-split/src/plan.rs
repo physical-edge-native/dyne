@@ -134,6 +134,9 @@ pub struct PlanPart {
     /// What the part is generated for (REQ-MAP-3): the device's class (`gpu`, `cpu`, `mcu`) and the number format
     /// (`f64`, `f32`, `f16`, `q15.16`, ...); a floating-point model's data type wins over the device's format.
     pub target: (String, String),
+    /// The most small steps one of its places takes within one step (local time steps, REQ-ST-5); 1 without, and
+    /// then not written.
+    pub substeps: u64,
     /// The part's description for its device, relative to the plan (`parts/part-0000.json`), and its hash.
     /// `None` for a graph given directly: it has no update rule, so only the plan is written (REQ-IR-6).
     pub artifact: Option<String>,
@@ -544,6 +547,8 @@ pub struct PlanOptions {
     /// The most small steps a place takes within one step (local time steps, REQ-ST-5); 1 without. The exchange
     /// stays once per whole step. Recorded as the plan's `substeps` when above 1.
     pub substeps: u64,
+    /// The same per unit, for each part's `substeps`; empty without local time steps.
+    pub unit_substeps: Vec<u32>,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -573,6 +578,7 @@ impl Default for PlanOptions {
             fixed_point_bound_worked_out: None,
             realtime_tolerance: None,
             substeps: 1,
+            unit_substeps: Vec::new(),
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -860,6 +866,7 @@ pub fn build_plan_with_means(
                 let d = &supply.devices[p.device];
                 (d.class.name().to_string(), crate::device_graph::target_numeric(d.numeric, options.model_dtype).name())
             },
+            substeps: p.units.iter().flat_map(|&(a, b)| a..=b).filter_map(|u| options.unit_substeps.get(u)).copied().max().unwrap_or(1).max(1) as u64,
             artifact: options.artifacts.then(|| format!("parts/part-{:04}.json", p.id)),
             artifact_sha256: None,
             checkpoint_on: Vec::new(),
@@ -1411,6 +1418,9 @@ impl PartitionPlan {
                     ("artifact", J::opt(&p.artifact)),
                     ("artifact_sha256", J::opt(&p.artifact_sha256)),
                 ];
+                if p.substeps > 1 {
+                    keys.push(("substeps", J::Num(p.substeps as u128)));
+                }
                 if !p.checkpoint_on.is_empty() {
                     keys.push(("checkpoint_on", J::Arr(p.checkpoint_on.iter().map(|d| J::s(d.clone())).collect())));
                 }
@@ -1639,6 +1649,12 @@ impl PartitionPlan {
         J::Obj(keys)
     }
 
+    /// Whether this is a plan for going on while the global component's device is lost ([`crate::heal`]): it has
+    /// no global component and a `W_DEGRADED` decision says that it was lost.
+    pub fn global_lost(&self) -> bool {
+        self.global.is_none() && self.decisions.iter().any(|d| d.rule == "W_DEGRADED" && d.evidence.iter().any(|(k, v)| k == "global_component" && v == "lost"))
+    }
+
     /// Whether `other` splits the model the same way: the same parts and the same interfaces, apart from what
     /// only describes the networks on the way (an interface's latency and transfer time). A plan made again
     /// after a network's strength changed is the same split when only those differ, and need not be switched to.
@@ -1840,7 +1856,8 @@ impl PartitionPlan {
             return Err(SplitError::plan_version(self.version));
         }
         let invalid = |place: &str, reason: &str| SplitError::plan_invalid("REQ-SN-1", place, reason);
-        if self.structure_native.global_model != self.global.is_some() {
+        // while the global component's device is lost the plan has none, and stays what it is by its structure
+        if self.structure_native.global_model != (self.global.is_some() || self.global_lost()) {
             return Err(invalid("structure_native.global_model", "it must say whether the plan has a global component"));
         }
         // a rebuilt model (one compared by a measure) is never an exact partition
@@ -1996,9 +2013,9 @@ pub fn partition_graph(
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
-/// usual; the global units are placed together on the device from which the parts are reached soonest (the
-/// largest latency to a part's device is smallest; then the fastest device, then the first), which must have
-/// the memory for them. The plan lists them in `global.units`; what the parts send them and get back is the
+/// usual; the global units are placed together on the device where a round is shortest (their compute there plus
+/// the largest latency to a part's device; then the fastest device, then the first), which must have the memory
+/// for them and, in realtime mode, finish them within the deadline (`E_INFEASIBLE_COMPUTE` if none does). The plan lists them in `global.units`; what the parts send them and get back is the
 /// summary and the correction. `matching` in the result is the matching of the other units, in their own
 /// numbering; `demand` is the whole graph's.
 fn partition_with_global_units(
@@ -2036,6 +2053,17 @@ fn partition_with_global_units(
             _ => {}
         }
     }
+    // compute per second, for the deadline of realtime mode, and per update, for the time a device takes
+    let per_second = |units: &mut dyn Iterator<Item = u64>| -> Ratio {
+        units.fold(Ratio::ZERO, |x, u| {
+            let u = graph.unit(u);
+            Ratio::from_int(u.compute).checked_mul(u.rate_hz).and_then(|y| x.checked_add(y)).unwrap_or(x)
+        })
+    };
+    let global_per_second = per_second(&mut global_units.iter().copied());
+    let global_compute: u128 = global_units.iter().map(|&u| graph.unit(u).compute as u128).sum();
+    let realtime = settings.mode == crate::matching::Mode::Realtime;
+    let mut too_slow: Option<SplitError> = None;
     let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
     for (d, dev) in supply.devices.iter().enumerate() {
         let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
@@ -2053,12 +2081,34 @@ fn partition_with_global_units(
                 }
             }
         }
+        let seconds = ratio(global_compute, dev.flops.max(1) as u128);
+        if realtime {
+            let in_time = match settings.deadline_s {
+                Some(deadline) => seconds <= deadline,
+                None => {
+                    // with the units of the part the device already holds
+                    let here = per_second(&mut out.plan.parts.iter().filter(|p| p.device == dev.id).flat_map(|p| p.units.iter().flat_map(|&(a, b)| a..=b)));
+                    here.checked_add(global_per_second).is_some_and(|x| x <= Ratio::from_int(dev.flops))
+                }
+            };
+            if !in_time {
+                let fastest = global_units.iter().map(|&u| graph.unit(u).rate_hz).fold(Ratio::ZERO, |m, r| if r > m { r } else { m });
+                let deadline = settings.deadline_s.unwrap_or(ratio(fastest.den(), fastest.num().max(1)));
+                too_slow.get_or_insert(SplitError::infeasible_compute(dev.id.clone(), seconds.text(), deadline.text()));
+                continue;
+            }
+        }
+        // the time of one round: the global units' compute there and the longest way to a part
+        let worst = worst.saturating_add(global_compute.saturating_mul(1_000_000_000) / dev.flops.max(1) as u128);
         let key = (worst, core::cmp::Reverse(dev.flops), d);
         if reached && best.is_none_or(|b| key < b) {
             best = Some(key);
         }
     }
     let Some((_, _, d)) = best else {
+        if let Some(e) = too_slow {
+            return Err(e);
+        }
         return Err(SplitError::global_without_coarse(global_ids.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")));
     };
     let step = out.matching.step_rate_hz;
@@ -2193,6 +2243,9 @@ pub fn partition_instance(
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
     options.substeps = substeps;
+    if substeps > 1 {
+        options.unit_substeps = made.substeps.clone();
+    }
     partition_graph(&made.graph, devices, settings, &provenance, &options)
 }
 
@@ -2296,6 +2349,10 @@ impl PartitionPlan {
                 target: {
                     let t = get(p, "parts[]", "target")?;
                     (text_of(t, "parts[].target", "class")?, text_of(t, "parts[].target", "numeric")?)
+                },
+                substeps: match p.get("substeps") {
+                    None => 1,
+                    Some(_) => num(p, "parts[]", "substeps")?,
                 },
                 artifact: opt_text(p, "parts[]", "artifact")?,
                 artifact_sha256: opt_text(p, "parts[]", "artifact_sha256")?,
