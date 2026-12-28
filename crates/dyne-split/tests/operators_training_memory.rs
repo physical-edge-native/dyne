@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use dyne_split::coupling::Rational;
-use dyne_split::matching::Demand;
+use dyne_split::matching::{Demand, PASSING_PIECE};
 use dyne_split::opcoupling::{coupling_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{sgd_step, sgd_step_split};
@@ -20,7 +20,11 @@ fn hz() -> Rational {
 }
 
 fn small_network() -> OpGraph {
-    // 1 x 8 x 8 input, two convolutions 3 x 3 with padding 1 and 4 channels, Relu, Flatten, a dense layer of 3 rows;
+    network(8, 8)
+}
+
+fn network(height: usize, width: usize) -> OpGraph {
+    // 1 x height x width input, two convolutions 3 x 3 with padding 1 and 4 channels, Relu, Flatten, a dense layer of 3 rows;
     // 32-bit numbers
     let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
     let pad = ints_attr("pads", &[1, 1, 1, 1]);
@@ -32,8 +36,8 @@ fn small_network() -> OpGraph {
         node("Flatten", &["r2"], "f", &[]),
         node("Gemm", &["f", "w3", "b3"], "y", &[int_attr("transB", 1)]),
     ];
-    let constants = [w("w1", &[4, 1, 3, 3], 1), w("b1", &[4], 2), w("w2", &[4, 4, 3, 3], 3), w("b2", &[4], 4), w("w3", &[3, 256], 5), w("b3", &[3], 6)];
-    OpGraph::from_onnx(&model(&nodes, &constants, &[1, 1, 8, 8], false), &[]).unwrap()
+    let constants = [w("w1", &[4, 1, 3, 3], 1), w("b1", &[4], 2), w("w2", &[4, 4, 3, 3], 3), w("b2", &[4], 4), w("w3", &[3, 4 * height * width], 5), w("b3", &[3], 6)];
+    OpGraph::from_onnx(&model(&nodes, &constants, &[1, 1, height, width], false), &[]).unwrap()
 }
 
 #[test]
@@ -157,4 +161,38 @@ fn a_split_step_holds_no_more_than_the_graph_says() {
         }
     }
     assert!(fewer > 0);
+}
+
+/// The gradient terms one row of a wide convolution gives for the shared kernel are more than one piece
+/// ([`PASSING_PIECE`]). The step adds them up as they come: a part never holds more than its plan's figure, which has
+/// room for one piece and not for the message.
+#[test]
+fn a_step_with_long_messages_of_gradient_terms_stays_within_the_plan() {
+    let g = network(12, 128);
+    let some = |v: usize, seed: u64| input(&g.values[v].dims, seed, false);
+    let inputs: Vec<_> = g.inputs.iter().enumerate().map(|(k, &v)| some(v, 90 + k as u64)).collect();
+    let targets: Vec<_> = g.outputs.iter().enumerate().map(|(k, &v)| some(v, 70 + k as u64)).collect();
+    let t = training_coupling(&g, &Options { grain: Grain::Along { axis: 2 }, ..Options::new(hz()) }, Optimizer::Sgd).unwrap();
+    let (n, demand) = (t.graph.units().len(), Demand::from_graph(&t.graph));
+    let mut whole = demand.clone();
+    // the same messages, kept as a whole by a receiver
+    whole.sends.iter_mut().for_each(|x| x.passing = 0);
+    let mut long = 0;
+    for parts in [2usize, 3, 4] {
+        let of_unit: Vec<usize> = (0..n).map(|u| u * parts / n).collect();
+        let run = sgd_step_split(&g, &t.device_of_point(&of_unit).unwrap(), &inputs, &targets, 0.1).unwrap();
+        let (planned, kept) = (demand.part_memory(&of_unit, parts), whole.part_memory(&of_unit, parts));
+        for d in 0..parts {
+            // the gradients of the shared weights a part reads are held as well: half of what a shared block counts
+            let gradients: u64 = t.graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| (a..=b).any(|u| of_unit[u as usize] == d))).map(|w| w.bytes / 2).sum();
+            let held = run.memory_bytes[d] + run.most_error_bytes[d] + gradients;
+            assert!(held <= planned[d], "part {d} of {parts}: {held} held, {} planned", planned[d]);
+            let message = (0..n).filter(|&u| of_unit[u] != d).map(|u| demand.sends.iter().filter(|x| x.src == u && x.readers.iter().any(|&(a, b)| (a..=b).any(|v| of_unit[v] == d))).map(|x| x.passing).sum::<u64>()).max().unwrap();
+            if message > PASSING_PIECE {
+                long += 1;
+                assert!(planned[d] + message - PASSING_PIECE <= kept[d]);
+            }
+        }
+    }
+    assert!(long > 0, "no message is longer than a piece");
 }
