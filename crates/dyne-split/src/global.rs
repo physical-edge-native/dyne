@@ -202,24 +202,11 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         (None, true) => return Err(SplitError::plan_invalid("REQ-SP-4", "global", "the plan has no global component")),
         (_, false) => None,
     };
-    // the convergence settings are the interfaces' (they are the same on all of them); one part: the defaults
-    let mut tolerance = 1e-6;
-    let mut max_exchanges = 10_000u64;
-    for i in &plan.interfaces {
-        match i.exchange.per_step {
-            PerStep::UntilConverged { tolerance: t, max_exchanges: m } => {
-                tolerance = t.num() as f64 / t.den() as f64;
-                max_exchanges = m;
-            }
-            PerStep::Times(_) => {
-                return Err(SplitError::plan_invalid(
-                    "REQ-EXC-1",
-                    format!("interfaces[{}].exchange.per_step", i.id),
-                    "a field solved by iteration exchanges until converged",
-                ));
-            }
-        }
+    // the convergence settings are the interfaces' (they are the same on all of them)
+    if let Some(i) = plan.interfaces.iter().find(|i| matches!(i.exchange.per_step, PerStep::Times(_))) {
+        return Err(SplitError::plan_invalid("REQ-EXC-1", format!("interfaces[{}].exchange.per_step", i.id), "a field solved by iteration exchanges until converged"));
     }
+    let (tolerance, max_exchanges) = convergence_of(plan);
     let w = weights(demand);
     let scale = scale_of(rhs);
     let mut mine: Vec<Vec<usize>> = vec![Vec::new(); np];
@@ -474,14 +461,36 @@ impl Iteration {
     }
 }
 
-/// The tolerance and the largest number of exchanges of a plan's iteration; the defaults for a plan of one part.
+/// The rule of the decision by which a plan of one part, which has no interface, states how its solve ends.
+pub const ONE_PART_SOLVE: &str = "REQ-EXC-1";
+
+/// Records on a plan of one part the tolerance and the largest number of iterations of its solve: other plans state
+/// them on their interfaces (`until_converged`). [`convergence_of`] reads them.
+pub fn state_convergence(plan: &mut PartitionPlan, tolerance: crate::rational::Rational, max_exchanges: u64) {
+    plan.decisions.push(crate::plan::Decision {
+        interface: None,
+        rule: ONE_PART_SOLVE.to_string(),
+        source: vec!["user".to_string()],
+        evidence: vec![("solve_tolerance".to_string(), tolerance.text()), ("solve_max_exchanges".to_string(), format!("{max_exchanges}"))],
+        alternatives: Vec::new(),
+        text: format!("one part, so nothing is exchanged: the solve ends at a residual of {} relative to the right-hand side, or after {max_exchanges} iterations", tolerance.text()),
+    });
+}
+
+/// The tolerance and the largest number of exchanges of a plan's iteration: its interfaces', or what a plan of one
+/// part states ([`state_convergence`]), or the defaults.
 pub fn convergence_of(plan: &PartitionPlan) -> (f64, u64) {
     for i in &plan.interfaces {
         if let PerStep::UntilConverged { tolerance: t, max_exchanges: m } = i.exchange.per_step {
             return (t.num() as f64 / t.den() as f64, m);
         }
     }
-    (1e-6, 10_000)
+    let stated = plan.decisions.iter().filter(|d| d.rule == ONE_PART_SOLVE).find_map(|d| {
+        let value = |name: &str| d.evidence.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let t = crate::rational::Rational::parse(value("solve_tolerance")?)?;
+        Some((t.num() as f64 / t.den() as f64, value("solve_max_exchanges")?.parse().ok()?))
+    });
+    stated.unwrap_or((1e-6, 10_000))
 }
 
 /// Solves `a x = b` by Gaussian elimination without pivoting choices that depend on anything but the matrix (the
@@ -538,14 +547,7 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
     }
     let part = plan.part_of_units(n)?;
     let np = plan.parts.len();
-    let mut tolerance = 1e-6;
-    let mut max_exchanges = 10_000u64;
-    for i in &plan.interfaces {
-        if let PerStep::UntilConverged { tolerance: t, max_exchanges: m } = i.exchange.per_step {
-            tolerance = t.num() as f64 / t.den() as f64;
-            max_exchanges = m;
-        }
-    }
+    let (tolerance, max_exchanges) = convergence_of(plan);
     let w = weights(demand);
     let scale = scale_of(rhs);
     let mut coarse = vec![vec![0.0f64; np]; np];
