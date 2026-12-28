@@ -294,7 +294,7 @@ fn outside_the_tolerance_the_deviations_are_compared_largest_first() {
     // the rest as 24 + 26, or as 31 + 19: the same largest deviation, the same step time
     let even = evaluate_assignment(&d, &s, &settings, &[0, 1, 1, 2, 2, 2]).unwrap();
     let uneven = evaluate_assignment(&d, &s, &settings, &[0, 1, 1, 2, 1, 2]).unwrap();
-    assert_eq!((even.excess, even.t_exact), (uneven.excess, uneven.t_exact));
+    assert_eq!((even.excess, &even.t_exact), (uneven.excess, &uneven.t_exact));
     assert!(even.excess > 0 && even.deviations.len() == 3);
     assert!(even.deviations[1] < uneven.deviations[1] && even < uneven);
     let m = match_split(&d, &s, &settings).unwrap();
@@ -790,4 +790,37 @@ fn a_memory_error_says_what_does_not_fit_and_whether_that_is_proved() {
     // three units of 600: 1800 bytes for 1800, but no two of them fit one device; no bound says so
     let none = details(&chain(&[600; 3]));
     assert!(none.contains(r#""proved":false"#) && none.contains("no split was found") && none.contains(r#""tried":["#), "{none}");
+}
+
+/// Measured speeds are unrelated numbers: twenty devices whose speeds have no common denominator within 128 bits
+/// are matched, exactly and the same way every time.
+#[test]
+fn twenty_devices_of_unrelated_speeds_are_matched() {
+    let d = grid(12, 10, Some((1, 4)), Some((1, 4)), false);
+    let mut s = Supply::uniform(20, 20_000_000, 1 << 20, 100_000_000, 100_000);
+    for (i, x) in s.devices.iter_mut().enumerate() {
+        // no two share a factor worth speaking of
+        x.flops = 1_000_000_007 + 104_729 * (i as u64 * i as u64 + 1) + 2 * i as u64;
+    }
+    let settings = Settings { balance_tolerance: (1, 2), ..Settings::default() };
+    let m = match_split(&d, &s, &settings).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!((m.parts.len(), m.t_denominator), (20, 0));
+    assert!(matches!(m.objective.t_exact, StepTime::Sum(_)));
+    assert!(m.alternatives.iter().all(|a| m.objective <= a.objective));
+    let again = match_split(&d, &s, &settings).unwrap();
+    assert_eq!((again.device, again.objective), (m.device, m.objective));
+    // a chain of four on two devices of which one is twice as fast in both writings of the speeds: with and
+    // without a common denominator the split is the same
+    let chain = grid(6, 1, Some((1, 4)), None, false);
+    let mut two = Supply::uniform(2, 1_000_000, 1 << 20, 100_000_000, 100);
+    two.devices[1].flops = 2_000_000;
+    let with = match_split(&chain, &two, &settings).unwrap();
+    assert!(with.t_denominator > 0);
+    let mut odd = two.clone();
+    odd.devices.push(SupplyDevice { alive: false, id: "off0".into(), flops: 18_446_744_073_709_551_557, ..two.devices[0].clone() });
+    odd.devices.push(SupplyDevice { alive: false, id: "off1".into(), flops: 18_446_744_073_709_551_533, ..two.devices[0].clone() });
+    odd.paths.iter_mut().for_each(|r| r.extend([None, None]));
+    odd.paths.extend([vec![None, None, None, None], vec![None, None, None, None]]);
+    let without = match_split(&chain, &odd, &settings).unwrap();
+    assert_eq!((without.t_denominator, &without.device), (0, &with.device));
 }

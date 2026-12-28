@@ -55,6 +55,9 @@ use alloc::vec::Vec;
 
 pub use crate::coupling::{Kind, Reach};
 mod packing;
+mod step_time;
+
+pub use step_time::StepTime;
 
 use crate::coupling::Timescale;
 use crate::error::SplitError;
@@ -601,9 +604,8 @@ pub struct Objective {
     /// Realtime mode: the estimated error of cutting, the sum over the cut edges of `strength * latency /
     /// timescale_s` with the latency between the two devices in nanoseconds; 64.64 fixed point. 0 in exact mode.
     pub e_cut: u128,
-    /// The estimated step time `T`, exactly: the numerator (high and low half of 256 bits) over a denominator
-    /// that is the same for every split of the same graph and device map.
-    pub t_exact: (u128, u128),
+    /// The estimated step time `T`, exactly.
+    pub t_exact: StepTime,
     /// `T` in attoseconds, rounded down; for showing, it decides nothing that `t_exact` has not decided.
     pub t_as: u128,
     /// First tie rule: the sum over the cut edges of `strength * bytes`, or of `strength` alone for an edge of a
@@ -771,7 +773,7 @@ pub struct Matching {
     pub refused: Vec<(String, String, Vec<(String, String)>)>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
-    /// The denominator of [`Objective::t_exact`].
+    /// The denominator of [`Objective::t_exact`] where all splits have one in common ([`StepTime::Common`]), else 0.
     pub t_denominator: u128,
     /// The balance tolerance that was in force (`parts = all`), as (numerator, denominator); `None` with
     /// `parts = auto`.
@@ -817,7 +819,7 @@ struct Ctx<'a> {
     shared: Vec<(u64, Vec<usize>)>,
     /// the balance tolerance in force (`parts = all`), as (numerator, denominator)
     balance: Option<(u128, u128)>,
-    /// the common denominator of `T`, and what one unit of each term is worth over it: one unit of a device's
+    /// the common denominator of `T` (0: none within 128 bits, and the three after it are not used), and what one unit of each term is worth over it: one unit of a device's
     /// compute per `interval_lcm` steps, one byte per `interval_lcm` steps on a network, one nanosecond
     t_den: u128,
     den_comp: Vec<u128>,
@@ -1279,7 +1281,10 @@ impl<'a> Ctx<'a> {
         let lcm = self.interval_lcm as u128;
         let mut transfer = vec![0u128; nd];
         let mut latency = vec![0u128; nd];
+        let common = self.t_den > 0;
         let mut exact = vec![(0u128, 0u128); nd];
+        // without a common denominator: the fractions
+        let mut sums: Vec<Vec<(u128, u128)>> = vec![Vec::new(); if common { 0 } else { nd }];
         // (device, wireless network it uses)
         let mut uses: Vec<(usize, usize)> = Vec::new();
         let mut lat_ns = vec![0u128; nd];
@@ -1292,9 +1297,15 @@ impl<'a> Ctx<'a> {
                 if net.wireless {
                     uses.extend([(p.a, n), (p.b, n)]);
                 } else {
-                    let (wide, shown) = (mul_wide(p.rated * 8, self.den_net[n]), (p.rated * 8).saturating_mul(AS_PER_S) / (lcm * net.capacity_bps.max(1) as u128));
+                    let den = lcm * net.capacity_bps.max(1) as u128;
+                    let shown = (p.rated * 8).saturating_mul(AS_PER_S) / den;
+                    let wide = if common { mul_wide(p.rated * 8, self.den_net[n]) } else { (0, 0) };
                     for d in [p.a, p.b] {
-                        exact[d] = add_wide(exact[d], wide);
+                        if common {
+                            exact[d] = add_wide(exact[d], wide);
+                        } else {
+                            StepTime::add(&mut sums[d], p.rated * 8, den);
+                        }
                         transfer[d] += shown;
                     }
                 }
@@ -1306,18 +1317,27 @@ impl<'a> Ctx<'a> {
         uses.sort_unstable();
         uses.dedup();
         for (d, n) in uses {
-            exact[d] = add_wide(exact[d], mul_wide(net_rated[n] * 8, self.den_net[n]));
-            transfer[d] += (net_rated[n] * 8).saturating_mul(AS_PER_S) / (lcm * s.networks[n].capacity_bps.max(1) as u128);
+            let den = lcm * s.networks[n].capacity_bps.max(1) as u128;
+            if common {
+                exact[d] = add_wide(exact[d], mul_wide(net_rated[n] * 8, self.den_net[n]));
+            } else {
+                StepTime::add(&mut sums[d], net_rated[n] * 8, den);
+            }
+            transfer[d] += (net_rated[n] * 8).saturating_mul(AS_PER_S) / den;
         }
         for d in 0..nd {
             // one latency for each exchange that follows another within the step
             let lat = lat_ns[d] * rounds as u128;
-            exact[d] = add_wide(exact[d], mul_wide(lat, self.den_ns));
+            if common {
+                exact[d] = add_wide(exact[d], mul_wide(lat, self.den_ns));
+            } else {
+                StepTime::add(&mut sums[d], lat, 1_000_000_000);
+            }
             latency[d] = lat * AS_PER_NS;
         }
         let mut comp_as = vec![0u128; nd];
         let mut t = 0u128;
-        let mut t_exact = (0u128, 0u128);
+        let mut t_exact = if common { StepTime::Common((0, 0)) } else { StepTime::Sum(Vec::new()) };
         for d in 0..nd {
             if count[d] == 0 {
                 continue;
@@ -1325,7 +1345,12 @@ impl<'a> Ctx<'a> {
             let f = s.devices[d].flops.max(1) as u128;
             comp_as[d] = comp[d].saturating_mul(AS_PER_S) / (lcm * f);
             t = t.max(comp_as[d] + transfer[d] + latency[d]);
-            t_exact = t_exact.max(add_wide(exact[d], mul_wide(comp[d], self.den_comp[d])));
+            t_exact = t_exact.max(if common {
+                StepTime::Common(add_wide(exact[d], mul_wide(comp[d], self.den_comp[d])))
+            } else {
+                StepTime::add(&mut sums[d], comp[d], lcm * f);
+                StepTime::Sum(core::mem::take(&mut sums[d]))
+            });
         }
         // how far each used device's compute is from its share by speed: |C_d - s_d C| / (s_d C), with
         // s_d C = f_d * total / speed
@@ -2382,21 +2407,12 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     // the common denominator of the step time: compute is in operations per `interval_lcm` steps over flops,
     // transfer in bits per `interval_lcm` steps over bits per second, latency in nanoseconds
     let lcm128 = interval_lcm as u128;
-    let too_large = || bad("device map", "the devices' speeds and the networks' bandwidths have no common denominator within 128 bits, so step times cannot be compared exactly".to_string());
-    let mut t_den: u128 = 1_000_000_000;
-    let mut parts_of: Vec<u128> = Vec::new();
-    for d in supply.devices.iter() {
-        parts_of.push(lcm128.checked_mul(d.flops.max(1) as u128).ok_or_else(too_large)?);
-    }
-    for net in supply.networks.iter() {
-        parts_of.push(lcm128.checked_mul(net.capacity_bps.max(1) as u128).ok_or_else(too_large)?);
-    }
-    for &x in &parts_of {
-        t_den = (t_den / gcd(t_den, x)).checked_mul(x).ok_or_else(too_large)?;
-    }
-    let den_comp: Vec<u128> = supply.devices.iter().map(|d| t_den / (lcm128 * d.flops.max(1) as u128)).collect();
-    let den_net: Vec<u128> = supply.networks.iter().map(|n| t_den / (lcm128 * n.capacity_bps.max(1) as u128)).collect();
-    let den_ns = t_den / 1_000_000_000;
+    let dens = || supply.devices.iter().map(|d| d.flops).chain(supply.networks.iter().map(|n| n.capacity_bps)).map(|x| lcm128 * x.max(1) as u128);
+    let t_den: u128 = dens().try_fold(1_000_000_000u128, |t, x| (t / gcd(t, x)).checked_mul(x)).unwrap_or(0);
+    let over = |x: u128| if t_den > 0 { t_den / x } else { 0 };
+    let den_comp: Vec<u128> = supply.devices.iter().map(|d| over(lcm128 * d.flops.max(1) as u128)).collect();
+    let den_net: Vec<u128> = supply.networks.iter().map(|n| over(lcm128 * n.capacity_bps.max(1) as u128)).collect();
+    let den_ns = over(1_000_000_000);
     let balance = (settings.parts == Parts::All).then(|| (settings.balance_tolerance.0 as u128, settings.balance_tolerance.1.max(1) as u128));
     let edge_face: Vec<u8> = demand
         .edges
