@@ -11,7 +11,7 @@
 use core::ops::{Add, Mul};
 
 /// A number of one of the two formats.
-pub(crate) trait Real: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
+pub(crate) trait Real: Copy + Default + Add<Output = Self> + Mul<Output = Self> + Into<f64> {
     /// The number, if the format holds it (or it is not a number).
     fn of(x: f64) -> Option<Self>;
 }

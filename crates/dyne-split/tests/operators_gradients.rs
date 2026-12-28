@@ -151,3 +151,47 @@ fn resized_images() {
         }
     }
 }
+
+/// The backward computation of products and of `Softmax` by blocks: the bits, the messages, the homes of the parameters and
+/// the memory of the computation of one element after another.
+#[test]
+fn products_and_softmax_by_blocks_are_those_by_elements() {
+    use dyne_split::oprun::{sgd_advance, sgd_advance_split, sgd_step, sgd_step_split, sgd_step_split_by_element};
+    let w = |name: &str, dims: &[usize], seed: u64, wide: bool| tensor(name, dims, &numbers(seed, dims.iter().product()), wide);
+    for wide in [true, false] {
+        let one = |nodes: &[Vec<u8>], constants: &[Vec<u8>], dims: &[usize]| model(nodes, constants, dims, wide);
+        let models = [
+            ("encoder", encoder(5, wide, true)),
+            ("graph network", graph_network(wide)),
+            // both sides computed, batches repeated on one side, a turned side, a scaled product with a bias
+            ("batches", one(&[node("MatMul", &["x", "a"], "h", &[]), node("Transpose", &["x"], "t", &[ints_attr("perm", &[0, 1, 3, 2])]), node("MatMul", &["t", "h"], "y", &[])], &[w("a", &[2, 1, 4, 6], 1, wide)], &[1, 3, 5, 4])),
+            ("general", one(&[node("Mul", &["x", "k"], "h", &[]), node("Gemm", &["h", "a", "c"], "y", &[int_attr("transA", 1), int_attr("transB", 1), float_attr("alpha", 0.7), float_attr("beta", 1.3)])], &[w("k", &[4], 4, wide), w("a", &[5, 6], 2, wide), w("c", &[5], 3, wide)], &[6, 4])),
+            // a parameter on both sides, a side that shows elements twice, a side partly stored
+            ("both sides", one(&[node("MatMul", &["x", "a"], "h", &[]), node("MatMul", &["a", "a"], "s", &[]), node("MatMul", &["h", "s"], "y", &[])], &[w("a", &[4, 4], 1, wide)], &[3, 4])),
+            ("twice", one(&[node("Mul", &["x", "k"], "h", &[]), node("Concat", &["h", "h", "k2"], "j", &[int_attr("axis", 0)]), node("MatMul", &["j", "a"], "y", &[])], &[w("k", &[4], 4, wide), w("k2", &[2, 4], 5, wide), w("a", &[4, 3], 1, wide)], &[3, 4])),
+            // rows of a Softmax that lie across the tensor
+            ("softmax", one(&[node("Mul", &["x", "k"], "h", &[]), node("Softmax", &["h"], "s", &[int_attr("axis", 1)]), node("Transpose", &["s"], "t", &[]), node("Softmax", &["t"], "y", &[])], &[w("k", &[2, 5, 3], 4, wide)], &[2, 5, 3])),
+        ];
+        for (name, bytes) in models {
+            let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+            let dtype = if wide { Dtype::F64 } else { Dtype::F32 };
+            let narrow = |v: Vec<f64>| if wide { v } else { v.iter().map(|&x| f64::from(x as f32)).collect() };
+            let of = |v: usize, seed: u64| Tensor::new(dtype, g.values[v].dims.clone(), narrow(numbers(seed, g.values[v].len()))).unwrap();
+            let inputs: Vec<Tensor> = g.inputs.iter().map(|&v| of(v, 31)).collect();
+            let targets: Vec<Tensor> = g.outputs.iter().map(|&v| of(v, 41)).collect();
+            let slow = sgd_step_split_by_element(&g, &vec![0; g.points()], &inputs, &targets, 0.05).unwrap().step;
+            assert!(slow.gradients.iter().any(|t| t.data.iter().any(|&x| x != 0.0)), "{name}");
+            assert!(sgd_step(&g, &inputs, &targets, 0.05).unwrap().same_bits(&slow), "{name}, one device");
+            let kept = sgd_advance(&g, &inputs, &targets, 0.05).unwrap();
+            for (a, b) in kept.updated.iter().zip(&slow.updated) {
+                assert!(a.to_vec().unwrap().iter().zip(&b.data).all(|(x, y)| x.to_bits() == y.to_bits()), "{name}, without the gradients");
+            }
+            for (k, devices) in assignments(g.points()).iter().enumerate() {
+                let (a, b) = (sgd_step_split(&g, devices, &inputs, &targets, 0.05).unwrap(), sgd_step_split_by_element(&g, devices, &inputs, &targets, 0.05).unwrap());
+                assert_eq!(a, b, "{name}, assignment {k}");
+                let (c, sent) = sgd_advance_split(&g, devices, &inputs, &targets, 0.05).unwrap();
+                assert!(c.same_bits(&kept) && (&sent.backward_bytes, &sent.update_bytes) == (&b.backward_bytes, &b.update_bytes), "{name}, assignment {k}");
+            }
+        }
+    }
+}
