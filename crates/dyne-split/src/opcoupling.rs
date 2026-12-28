@@ -176,6 +176,12 @@ pub fn coupling_graph_with_blocks(g: &OpGraph, options: &Options) -> SplitResult
     build(g, options, true)
 }
 
+/// The shared tensors in the form the coupling graph carries them, so that the matcher counts each once per device
+/// that has a unit reading it.
+pub(crate) fn shared_weights(shared: &[SharedParams]) -> Vec<crate::coupling::SharedWeights> {
+    shared.iter().filter(|s| s.bytes > 0 && !s.units.is_empty()).map(|s| crate::coupling::SharedWeights::of_units(s.bytes, s.units.iter().copied())).collect()
+}
+
 fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupling> {
     let ranges = g.point_ranges();
     let points = ranges.last().map_or(0, |r| r.first + r.len);
@@ -640,7 +646,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
             unit
         })
         .collect();
-    let graph = if blocks.is_empty() { CouplingGraph::new(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings, blocks) }.map_err(graph_error)?;
+    let graph = if blocks.is_empty() { CouplingGraph::new(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings, blocks) }
+        .and_then(|g| g.with_shared(shared_weights(&shared)))
+        .map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
     Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback })
 }

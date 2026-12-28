@@ -128,7 +128,7 @@ pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
             );
             if !c.shared.is_empty() {
                 let bytes: u64 = c.shared.iter().map(|s| s.bytes).sum();
-                text += &format!("; {} stored tensors that several units read ({bytes} bytes in all) are kept once by every part that reads them and are not counted in the parts' memory", c.shared.len());
+                text += &format!("; {} stored tensors that several units read ({bytes} bytes in all) are in the graph as shared weights, of which a part keeps one copy", c.shared.len());
             }
             text + &format!("; sha256 of {UNITS_FILE} {}", crate::sha256::sha256_hex(units_text(&c.unit_of_point).as_bytes()))
         }

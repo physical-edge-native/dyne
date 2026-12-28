@@ -292,7 +292,7 @@ fn a_large_model_is_split_by_rows_and_a_small_one_by_points() {
     ok(&["verify", s(&rows)]);
     let plan = read(&rows.join("plan.json"));
     assert!(plan.contains("position along axis 2 of the inputs, "), "{plan}");
-    assert!(plan.contains("are not counted in the parts' memory"), "{plan}");
+    assert!(plan.contains("are in the graph as shared weights"), "{plan}");
     let by_rows = ok(&["run", s(&rows), "--verify-single"]);
     assert!(by_rows.contains("bit for bit: yes") && by_rows.contains("part 0 to part "), "{by_rows}");
     assert_eq!(sha(&by_rows), sha(&ok(&["run", s(&auto)])));
