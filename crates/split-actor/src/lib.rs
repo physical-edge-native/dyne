@@ -12,7 +12,7 @@
 //!   [`CFG_NDIM`], [`CFG_BOUNDARY`], [`CFG_R`], [`CFG_INT_BITS`], [`CFG_FRAC_BITS`], and one initial value per own
 //!   vertex with [`CFG_INIT`] and [`CFG_INIT_REPEAT`].
 //! - [`MODEL_FLUX`] (issue #561): the built-in heat, wave and vibration solvers of `dyne_split::builtin_run`, with the
-//!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two.
+//!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two. [`MODEL_FLUX_SINGLE`]: the same in `f32`.
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -280,7 +280,7 @@ impl State {
         self.out_of_range = false;
         let n = match self.model {
             MODEL_HEAT_LINEAR if self.linear_ok() => self.nx * self.ny * self.nz,
-            MODEL_FLUX if self.linear_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
+            MODEL_FLUX | MODEL_FLUX_SINGLE if self.linear_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
@@ -309,13 +309,15 @@ impl State {
                 return INIT_BAD_PLAN;
             }
         }
-        if self.model == MODEL_HEAT_LINEAR || self.model == MODEL_FLUX {
+        if matches!(self.model, MODEL_HEAT_LINEAR | MODEL_FLUX | MODEL_FLUX_SINGLE) {
             // one value per own vertex; a leapfrog run has overwritten them, so a new start needs them again
             if self.n_init != self.n_own {
                 return INIT_BAD_PLAN;
             }
             for k in 0..self.n_own {
-                self.u[k] = if self.frac_bits == 0 {
+                self.u[k] = if self.model == MODEL_FLUX_SINGLE {
+                    self.prev[k] as f32 as f64
+                } else if self.frac_bits == 0 {
                     self.prev[k]
                 } else {
                     match self.to_fixed(self.prev[k]) {
@@ -582,6 +584,32 @@ impl State {
         }
     }
 
+    /// [`State::flux_update`] in `f32` ([`MODEL_FLUX_SINGLE`]): the state holds `f32` values, kept as `f64`.
+    fn flux_update_single(&self, k: usize) -> f32 {
+        let (v, u) = (self.own[k] as usize, self.u[k] as f32);
+        let first = self.step == 0;
+        let r = if self.leapfrog && first { 0.5 * self.r as f32 } else { self.r as f32 };
+        let mut acc = 0.0f32;
+        for a in 0..self.ndim {
+            let low = match self.across(v, a, false) {
+                Ok(w) => -(r * (u - self.value(w) as f32)),
+                Err(true) => -(r * (u - 0.0)),
+                Err(false) => 0.0,
+            };
+            let high = match self.across(v, a, true) {
+                Ok(w) => r * (self.value(w) as f32 - u),
+                Err(true) => r * (0.0 - u),
+                Err(false) => 0.0,
+            };
+            acc = if a == 0 { low + high } else { (acc + low) + high };
+        }
+        if !self.leapfrog || first {
+            u + acc
+        } else {
+            (2.0 * u - self.prev[k] as f32) + acc
+        }
+    }
+
     /// The new value of the `k`-th own vertex ([`MODEL_HEAT_LINEAR`]); `None` if a value left the format.
     fn linear_update(&self, k: usize) -> Option<f64> {
         let v = self.own[k] as usize;
@@ -625,9 +653,9 @@ impl State {
         if self.out_of_range {
             return STEP_OUT_OF_RANGE;
         }
-        if self.model == MODEL_FLUX {
+        if self.model == MODEL_FLUX || self.model == MODEL_FLUX_SINGLE {
             for k in 0..self.n_own {
-                self.next[k] = self.flux_update(k);
+                self.next[k] = if self.model == MODEL_FLUX { self.flux_update(k) } else { self.flux_update_single(k) as f64 };
             }
             if self.leapfrog {
                 self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);

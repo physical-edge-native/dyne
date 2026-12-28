@@ -473,6 +473,10 @@ pub mod split {
     /// [`CFG_LEAPFROG`] the first step takes half of `r`, and the later ones are `(2u − u_prev) + acc`. Grid,
     /// boundary, `r` and initial values as for [`MODEL_HEAT_LINEAR`]; no fixed-point format.
     pub const MODEL_FLUX: u32 = 5;
+    /// [`MODEL_FLUX`] in 32-bit floating point (issue #561): `r`, the initial values and what is received are rounded
+    /// to the nearest `f32`, and every operation is one of `f32`. Values still travel as `f64`, which holds an
+    /// `f32` exactly. A number of its own, so that a solver without it refuses the configuration.
+    pub const MODEL_FLUX_SINGLE: u32 = 6;
     /// Configuration key ([`MODEL_FLUX`]): 0 one time level (heat), 1 two (wave, vibration; at rest at the start).
     pub const CFG_LEAPFROG: u32 = 21;
     /// Configuration key ([`MODEL_HEAT_LINEAR`]): global grid depth.

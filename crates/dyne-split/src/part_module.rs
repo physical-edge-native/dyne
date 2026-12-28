@@ -12,9 +12,10 @@
 //! and gives that model's bits. The solver's bytes come from the caller: they are built from `crates/split-actor`
 //! (`cargo build --release --target wasm32-unknown-unknown`).
 //!
-//! A plan whose parts all compute in `f64` has [`flux_part_modules`] instead: the built-in heat, wave and vibration
-//! solvers ([`crate::builtin_run`]) in their own order of operations, so the parts give the bits of the run on one
-//! device (REQ-MAP-3 asks this of an `f64` microcontroller). In a plan that mixes fixed point and `f64` the `f64`
+//! A plan whose parts all compute in `f64`, or all in `f32`, has [`flux_part_modules`] instead: the built-in heat,
+//! wave and vibration solvers ([`crate::builtin_run`]) in their own order of operations and in that format, so the
+//! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). A plan that mixes
+//! `f32` with another format has no modules. In a plan that mixes fixed point and `f64` the `f64`
 //! parts compute the linear update, and the run is compared by its bound.
 //!
 //! **What is sent.** The parts send values both ways, 8 bytes per unit that the other part reads. A plan for these
@@ -36,6 +37,7 @@ use std::vec::Vec;
 
 use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
 use crate::boards_sim::{run_boards, BoardsRun};
+use crate::builtin_run::Arithmetic;
 use crate::error::SplitError;
 use crate::fixed::Q;
 use crate::fixed_run::MixedDiffusion;
@@ -134,7 +136,18 @@ pub fn part_modules(actor: &[u8], model: &MixedDiffusion, split: &Split) -> Resu
 ///
 /// Errors as [`part_modules`], and `E_MODE_UNSUPPORTED` for another equation, solid cells or a coefficient per place.
 pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
-    use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX};
+    flux_part_modules_in(actor, Arithmetic::F64, file, split)
+}
+
+/// [`flux_part_modules`] with every part in `arithmetic`; in `f32` the modules give the bits of
+/// [`crate::builtin_run::run_builtin_single_in`]. The solver is told by a model number of its own, so one built
+/// before it knew `f32` refuses the configuration.
+pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX, MODEL_FLUX_SINGLE};
+    let solver = match arithmetic {
+        Arithmetic::F64 => MODEL_FLUX,
+        Arithmetic::F32 => MODEL_FLUX_SINGLE,
+    };
     let inst = &file.instance;
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
         return Err(no(format!("the solver \"{}\" is not one of heat, wave and vibration", file.kind)));
@@ -148,7 +161,7 @@ pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Res
     let grid = crate::fixed_run::grid_only(inst, file.initial_state()?, r);
     modules(actor, &grid.problem(), split, &|own| {
         let mut values = grid.actor_values(own);
-        values[0] = (CFG_MODEL, Val::Int(MODEL_FLUX as u64));
+        values[0] = (CFG_MODEL, Val::Int(solver as u64));
         values.insert(1, (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))));
         values
     })
@@ -354,20 +367,25 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
 fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: &[u8]) -> Result<Vec<PartModule>, SplitError> {
     let mut device = std::vec![0usize; units];
     let mut formats = std::vec![None; units];
+    let mut single = 0;
     for (i, part) in plan.parts.iter().enumerate() {
         let numeric = crate::device_map::Numeric::from_name(&part.target.1).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{i}].target.numeric"), "not a number format"))?;
         let format = Q::of(&numeric)?;
-        if wants_module(part) && format.is_none() && numeric != crate::device_map::Numeric::F64 {
-            return Err(no(format!("part {i} computes in {}, and the solver knows f64 and fixed point", part.target.1)));
+        if wants_module(part) && numeric == crate::device_map::Numeric::F16 {
+            return Err(no(format!("part {i} computes in f16, and the solver knows f64, f32 and fixed point")));
         }
+        single += usize::from(numeric == crate::device_map::Numeric::F32);
         for unit in part.units.iter().flat_map(|&(a, b)| a..=b) {
             device[unit as usize] = i;
             formats[unit as usize] = format;
         }
     }
     let split = Split { device };
+    if single > 0 && single < plan.parts.len() {
+        return Err(no("some parts compute in f32 and others do not; the two sides of a cut would not compute the same flux".to_string()));
+    }
     if formats.iter().all(Option::is_none) {
-        flux_part_modules(actor, file, &split)
+        flux_part_modules_in(actor, if single > 0 { Arithmetic::F32 } else { Arithmetic::F64 }, file, &split)
     } else {
         part_modules(actor, &MixedDiffusion::new(file, formats)?, &split)
     }

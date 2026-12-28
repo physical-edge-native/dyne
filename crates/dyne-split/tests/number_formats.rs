@@ -361,3 +361,29 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
     assert!(b.final_error > 0.0 && a.deliveries.iter().all(|d| d.lost == 5 && d.late == 15), "{:?}", a.deliveries);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With a part in fixed point both sides of a cut face send their values and compute the flux in their own format:
+/// the plan says that, counts it, and does not claim the conservation a shared flux would give. The cut has
+/// corners, where values and fluxes are different numbers of bytes.
+#[test]
+fn a_plan_with_fixed_point_states_what_its_run_sends() {
+    for (formats, form, conserved) in [(["q15.16", "f64", "q7.24"], "values", false), (["f64", "f64", "f64"], "flux", true)] {
+        for mode in ["exact", "realtime"] {
+            let dir = scratch(&format!("form-{form}-{mode}"));
+            let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
+            let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");
+            let out = split(&dir, "heat", &map, &["--mode", mode]);
+            let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+            assert!(!plan.interfaces.is_empty() && plan.interfaces.iter().all(|i| i.exchange.form.name() == form), "{form} {mode}");
+            assert_eq!(!plan.guarantees.conservation.is_empty(), conserved, "{form} {mode}");
+            let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+            assert_eq!(report.equal_to_single, Some(true), "{}", report.text);
+            for (interface, from, _, bytes, _) in &report.measured {
+                let i = plan.interfaces.iter().find(|i| i.id == *interface).unwrap();
+                assert_eq!(*bytes, if *from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, "{form} {mode}");
+            }
+            assert!(dyne(&["verify", s(&out)]).status.success(), "{form} {mode}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
