@@ -553,6 +553,39 @@ impl Shift<'_> {
     }
 }
 
+/// The structural check of a division, by its dependencies: every edge is computed by one worker; a small model
+/// computes edges into its own vertices, and reads vertices that are its own or of a part an interface (`pairs`) joins
+/// it to; the global model reads and adds to the `representatives` (sorted) only. What breaks this, or `None`.
+pub fn wiring(p: &Program, division: &Division, part_of_place: &[usize], pairs: &[(usize, usize)], representatives: &[usize]) -> Option<String> {
+    let first = first_places(p);
+    let linked: BTreeSet<(usize, usize)> = pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
+    // the worker of every edge: a part, or the number of parts for the global model
+    let parts = division.parts.len();
+    let mut worker: BTreeMap<usize, Vec<Option<usize>>> = p.edge_spaces().into_iter().map(|s| (s, vec![None; p.spaces[s].rows])).collect();
+    for (w, share) in division.parts.iter().chain(&division.global).enumerate() {
+        for (&s, of) in &mut worker {
+            for &e in &share.rows[s] {
+                if of[e as usize].replace(w).is_some() {
+                    return Some(format!("edge {e} of set {s} is computed twice"));
+                }
+            }
+        }
+    }
+    for (s, e, to, from) in edges_of(p, &first) {
+        let Some(w) = worker[&s][e as usize] else { return Some(format!("edge {e} of set {s} is computed by no one")) };
+        if w == parts {
+            if let Some(v) = from.iter().chain([&to]).find(|v| representatives.binary_search(v).is_err()) {
+                return Some(format!("the global model reads vertex {v}, which is not a representative one"));
+            }
+        } else if part_of_place[to] != w {
+            return Some(format!("part {w} computes edge {e} of set {s}, which goes into part {}", part_of_place[to]));
+        } else if let Some(v) = from.iter().find(|&&v| part_of_place[v] != w && !linked.contains(&(w, part_of_place[v]))) {
+            return Some(format!("part {w} reads vertex {v} of part {}, and the plan has no interface between them", part_of_place[*v]));
+        }
+    }
+    None
+}
+
 /// Whether `list` is the list of the vertices the edges of space `e` go to.
 fn same_list(p: &Program, e: usize, list: &std::sync::Arc<Vec<u32>>) -> bool {
     matches!(&p.spaces[e].kind, Rows::Edges { to, .. } if std::sync::Arc::ptr_eq(to, list))
@@ -720,6 +753,8 @@ impl Inherited {
             self.artifacts.push((path, text));
         }
         // the conditions, each as it was found
+        let pairs: Vec<(usize, usize)> = plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+        let wired = wiring(&self.program, &self.division, &self.part_of_place, &pairs, &self.representatives).is_none();
         let graph = resource.graph();
         let real = |id: &str| graph.device(id).is_some();
         let links_real = plan.interfaces.iter().all(|i| match i.link.as_slice() {
@@ -733,10 +768,10 @@ impl Inherited {
         self.conditions = Conditions {
             device_mapping: device_of_part.iter().all(|d| real(d)) && links_real && plan.global.as_ref().is_none_or(|g| real(&g.device) && g.links.iter().all(|l| !l.is_empty())),
             matching: true,
-            // every value that goes from one small model to another passes an interface between neighbours, and the
-            // global model receives the values of its vertices only (`rows::planned` counts what the run sends)
-            neighbor_only: covered,
-            global_model: plan.global.is_some(),
+            // every value that goes from one small model to another passes an interface between neighbours, and no edge
+            // reads more than its worker may
+            neighbor_only: covered && wired,
+            global_model: plan.global.is_some() && wired,
         };
         self.kind = PlanKind::of(&self.conditions, true, plan.global.is_some());
         plan.kind = self.kind.name().to_string();

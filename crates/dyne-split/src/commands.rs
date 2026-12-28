@@ -3046,6 +3046,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 training_option: given.map(str::to_string),
             };
             let dir = one("output directory")?;
+            if crate::sn::run::is_converted(&dir) || crate::sn::inherit::is_inherited(&dir) {
+                return Err(SplitError::mode_unsupported("--runtime", "a converted model has no run under self-healing yet (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
+            }
             if !set.contains(&"--skip-verify") {
                 verify_to_run(&dir)?;
             }

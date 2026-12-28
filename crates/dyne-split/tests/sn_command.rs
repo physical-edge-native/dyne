@@ -289,6 +289,11 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     // the input's own file need not be there any more
     let solver = dir.join("solver.toml");
     std::fs::rename(&heat, &solver).unwrap();
+    // a run under self-healing is refused as what it is
+    for more in [["--runtime", "runtime.yaml"], ["--record", "record"]] {
+        let e = run(&["run", s(&out), more[0], more[1]]).unwrap_err();
+        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("--runtime"), "{}", e.message);
+    }
     let text = run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap();
     assert!(text.starts_with("part 0: the small model replaced"), "{text}");
     assert_ne!(read("plan.json"), plan);

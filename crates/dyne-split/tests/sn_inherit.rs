@@ -255,6 +255,17 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert!(away > 0);
     assert_eq!((t.summary, t.correction), (3 * away * WIDTH as u64 * 4, 3 * away * WIDTH as u64 * 4));
     assert_eq!(t.interface, 4 * sent.between.values().sum::<u64>());
+    // the structural check, on this division and on wrong ones
+    let pairs: Vec<(usize, usize)> = c.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+    let wiring = |d: &Division, pairs: &[(usize, usize)], r: &[usize]| inherit::wiring(&c.program, d, &c.part_of_place, pairs, r);
+    assert_eq!(wiring(&c.division, &pairs, &c.representatives), None);
+    assert!(wiring(&c.division, &pairs[1..], &c.representatives).unwrap().contains("no interface"));
+    assert!(wiring(&c.division, &pairs, &c.representatives[1..]).unwrap().contains("not a representative"));
+    let mut wrong = c.division.clone();
+    let moved = wrong.parts[0].rows[edges[0]].pop().unwrap();
+    assert!(wiring(&wrong, &pairs, &c.representatives).unwrap().contains("by no one"));
+    wrong.parts[1].rows[edges[0]].push(moved);
+    assert!(wiring(&wrong, &pairs, &c.representatives).unwrap().contains("which goes into part 0"));
     // the same division gives the same bits; without the corrections the output is another one
     assert_eq!(c.run(&[block(&x)], Options::default()).unwrap().0, got);
     let without = c.run(&[block(&x)], Options { without_corrections: true }).unwrap().0;
@@ -396,6 +407,11 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     // a changed division stops the run; training instead of inheriting asks for data
     std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
     assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    // without a global model, when that is asked for: a distributed model, and its directory passes the check
+    let alone = dir.join("alone");
+    main(&["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--global", "forbid", "--places-file", &s(&places), "-o", &s(&alone)]).unwrap();
+    main(&["verify", &s(&alone)]).unwrap();
+    assert_eq!(inherit::read_dir(&alone).unwrap().0.kind, "distributed");
     // what a conversion that keeps the weights does not read is refused by its name, and so is what the other one
     // does not read
     for more in [&["--target", "kind=wave,c=1,dt=1,spacing=1"][..], &["--data", "pairs.txt"], &["--recurrent"], &["--allow-unverified"], &["--max-steps", "3"], &["--recovery", "none"], &["--replicas", "2"], &["--fallback", "auto"]] {
