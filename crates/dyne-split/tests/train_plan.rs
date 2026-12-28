@@ -224,3 +224,26 @@ fn the_plan_counts_the_bytes_a_training_step_sends() {
         }
     }
 }
+
+#[test]
+fn a_training_plan_states_the_bytes_of_the_step_before_it_runs() {
+    let settings = Settings { explain: false, ..Settings::default() };
+    let rate = Rational::new(10, 1).unwrap();
+    for widths in [vec![8, 16, 16, 4], vec![6, 12, 5], vec![5, 9, 7, 8, 3]] {
+        let net = network(&widths);
+        // a step on one sample
+        let (x, t) = (vec![numbers(200, widths[0])], vec![numbers(300, *widths.last().unwrap())]);
+        let need = training_memory(&net, 1, Optimizer::Sgd).total();
+        let mut p = partition_for_training(&net, &two_devices(need * 3 / 4), &settings, rate, 1, Optimizer::Sgd).unwrap();
+        assert_eq!((p.plan.task.as_str(), p.plan.interfaces.len()), ("train", 1));
+        let (exchange, on) = (p.plan.interfaces[0].exchange.clone(), p.matching.device.clone());
+        let step = sgd_step_on_plan(&net, &mut p, &x, &t, 0.01).unwrap();
+        let sent = step.interfaces();
+        // per direction; part 0 is on the device of a unit of part 0
+        let device = |part: usize| on[p.matching.part.iter().position(|&q| q == part).unwrap()];
+        let one_way = |a: usize, b: usize| step.forward_bytes[device(a) * step.devices + device(b)] + step.backward_bytes[device(a) * step.devices + device(b)];
+        assert_eq!((exchange.bytes_a_to_b, exchange.bytes_b_to_a), (one_way(0, 1), one_way(1, 0)), "{widths:?}");
+        assert_eq!(exchange.bytes_a_to_b + exchange.bytes_b_to_a, sent[0].forward_bytes + sent[0].backward_bytes);
+        assert!(sent[0].backward_bytes > sent[0].forward_bytes, "one term per weight, not one per value");
+    }
+}

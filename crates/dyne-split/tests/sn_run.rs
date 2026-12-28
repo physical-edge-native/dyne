@@ -19,7 +19,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn settings() -> RunSettings {
-    RunSettings { steps: None, verify_single: true, input_seed: 3, inputs: None, outputs: None }
+    RunSettings { steps: None, verify_single: true, input_seed: 3, inputs: None, outputs: None, ..RunSettings::default() }
 }
 
 fn bits(v: &[f64]) -> Vec<u64> {

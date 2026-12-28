@@ -78,6 +78,9 @@ impl GridSolver {
         // an unstable problem is not run (REQ-ST-2)
         crate::template::check_stability(&file.template(), inst, false)?;
         crate::template::whole_steps_only(&file.template(), inst)?;
+        if !file.velocity_schedule.entries.is_empty() {
+            return Err(unsupported("a velocity that changes during the run (flow_run runs it)"));
+        }
         if inst.solid.is_some() {
             return Err(unsupported("solid cells"));
         }

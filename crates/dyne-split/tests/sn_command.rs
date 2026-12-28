@@ -330,3 +330,88 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     assert_eq!(run(&["replace", s(&exact), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_BAD_INPUT");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The output of a conversion is read back and run split: every part on its own values and what it received, the
+/// global model on the summaries, equal to the model in one memory bit for bit.
+#[test]
+fn a_converted_directory_is_run_split() {
+    let dir = scratch("run-converted");
+    let start: Vec<f64> = common::numbers_in(9, 24, 0.0, 1.0);
+    let bytes: Vec<u8> = start.iter().flat_map(|x| x.to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, format!("{HEAT}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&bytes))).unwrap();
+    let base = ["partition", s(&heat), "--devices", "3", "--ai-mode", "structure-native", "--data-gen", "seed=3,count=16"];
+    let difference = |t: &str| t.split("from the original model: ").nth(1).unwrap().lines().next().unwrap().parse::<f64>().unwrap();
+    // cut out of the solver; trained and shared; trained with a part replaced by the solver; without a global model
+    let trained = ["--direct-conversion", "forbid", "--max-steps", "5", "--metric-threshold", "none"];
+    for (name, more) in [("cut", &[][..]), ("trained", &trained[..]), ("replaced", &trained[..]), ("without", &["--global", "forbid"][..])] {
+        let out = dir.join(name);
+        run(&[&base[..], more, &["-o", s(&out)]].concat()).unwrap();
+        if name == "replaced" {
+            run(&["replace", s(&out), "--part", "1", "--solver", s(&heat)]).unwrap();
+        }
+        let stats = dir.join("stats.json");
+        let text = run(&["run", s(&out), "--verify-single", "--stats", s(&stats)]).unwrap();
+        assert!(text.starts_with("converted model of the problem heat: 4 steps, initial values from the file"), "{text}");
+        assert!(text.trim_end().ends_with("equal to one device bit for bit: yes") && text.contains("part 0 to part 1: 4 exchanges"), "{name}: {text}");
+        assert_eq!(difference(&text) < 1e-12, name != "trained" && name != "replaced", "{name}: {text}");
+        let json = std::fs::read_to_string(&stats).unwrap();
+        assert_eq!(json.contains("\"summary\":\"0/1\""), name == "without", "{json}");
+        assert_eq!(run(&["run", s(&out), "--steps", "0"]).unwrap().lines().filter(|l| l.contains("exchanges")).count(), 0);
+        // a changed weights file is not run
+        let weights = out.join("parts/part-0001.weights.json");
+        let text = std::fs::read_to_string(&weights).unwrap();
+        std::fs::write(&weights, text.replacen("\"0.", "\"1.", 1)).unwrap();
+        assert_eq!(run(&["run", s(&out)]).unwrap_err().code.as_str(), "E_PLAN_INVALID", "{name}");
+    }
+    // a model with elements that have no place, in an order of its own: known through recorded pairs
+    let join = common::node("Concat", &["x", "c"], "y", &[common::int_attr("axis", 1)]);
+    let onnx = common::model_with(&[common::node("Tanh", &["x"], "t", &[]), join], &[common::tensor("c", &[1, 1], &[1.0], false)], &[common::Input { name: "x", int: false, dims: &[Some(1), Some(16)] }], &["y"], false, 17);
+    let (model, elements, data, out) = (dir.join("m.onnx"), dir.join("elements.txt"), dir.join("pairs.txt"), dir.join("image"));
+    std::fs::write(&model, onnx).unwrap();
+    std::fs::write(&elements, IMAGE).unwrap();
+    std::fs::write(&data, recorded(24)).unwrap();
+    run(&["partition", s(&model), "--devices", "2", "--ai-mode", "structure-native", "--metric-threshold", "none", "--max-steps", "20", "--places", "2x2", "--elements-file", s(&elements), "--data", s(&data), "-o", s(&out)]).unwrap();
+    let text = run(&["run", s(&out), "--verify-single"]).unwrap();
+    assert!(text.trim_end().ends_with("equal to one device bit for bit: yes"), "{text}");
+    assert_ne!(run(&["run", s(&out), "--input-seed", "2"]).unwrap(), run(&["run", s(&out)]).unwrap());
+    // 17 outputs are not 16 inputs
+    assert_eq!(run(&["run", s(&out), "--steps", "2"]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is read back is the model that was written, and the split run is the run in one memory: outputs,
+/// summaries, corrections and what was exchanged, also for several values per place and several rounds.
+#[test]
+fn a_converted_model_is_read_back_as_it_was() {
+    use dyne_split::sn::{self, stored, Data, Distribution, LinearModel, Original, Places, Settings};
+    let dir = scratch("read-back");
+    let n = 12;
+    let mut rows = vec![Vec::new(); n];
+    for (i, row) in rows.iter_mut().enumerate() {
+        for j in i.saturating_sub(1)..(i + 2).min(n) {
+            row.push((j, if i == j { 0.5 } else { 0.1 + i as f64 / 64.0 }));
+        }
+    }
+    let original = Original::Linear(LinearModel { format: dyne_split::num::Format::F32, inputs: n, rows, constant: (0..n).map(|i| i as f64 / 8.0).collect() });
+    let devices = dyne_split::device_map::DeviceMapInput::from_nodes(3).unwrap();
+    let base = Settings { data: Data::generated(4, 16, Distribution::Uniform), metric_threshold: None, max_steps: 3, hidden: 4, ..Settings::default() };
+    for (k, settings) in [base.clone(), Settings { direct_conversion: false, ..base.clone() }, Settings { share_weights: Some(false), ..base }].into_iter().enumerate() {
+        let c = sn::convert(&original, &Places::sequence(n).unwrap(), &devices, &settings).unwrap();
+        let out = dir.join(k.to_string());
+        sn::command::write_files(&out, &devices, &c, &[]).unwrap();
+        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+        let (mut model, arrangement) = stored::read(&out, &plan).unwrap();
+        assert_eq!(arrangement, c.arrangement);
+        // the edges only made the neighbours, which are there
+        model.places.edges = c.model.places.edges.clone();
+        assert_eq!(model, c.model, "{k}");
+        for rounds in [1, 3] {
+            model.rounds = rounds;
+            let x = common::numbers(k as u64 + 1, n);
+            assert_eq!(stored::run_split(&model, &x).unwrap(), model.run(&x).unwrap(), "{k} {rounds}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
