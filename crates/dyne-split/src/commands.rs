@@ -1215,7 +1215,7 @@ pub struct SolveStats {
     /// The settings the solve ended by: the residual relative to the right-hand side (2-norms), the most exchanges.
     pub tolerance: f64,
     pub max_exchanges: u64,
-    /// Rounds of exchange and residual check, and the Jacobi sweeps among them.
+    /// Iterations (a Jacobi sweep, an exchange and a residual check each), and the sweeps.
     pub iterations: u64,
     pub sweeps: u64,
     /// The largest residual magnitude at the last check.
