@@ -65,6 +65,8 @@ pub mod fixed;
 #[cfg(feature = "std")]
 pub mod fixed_run;
 #[cfg(feature = "std")]
+pub mod formats;
+#[cfg(feature = "std")]
 pub mod part_module;
 pub mod flow_run;
 #[cfg(feature = "std")]

@@ -158,6 +158,9 @@ impl Stepper for AdvectionStepper {
     fn initial(&self) -> Vec<f64> {
         self.initial.clone()
     }
+    fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        crate::formats::check_f64(plan, "the self-healing run of \"advection_upwind\"")
+    }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.one(step, state, table)
     }
@@ -231,7 +234,8 @@ impl Stepper for BuiltinStepper {
         self.pack(&crate::builtin_run::BuiltinState::initial(&self.kind, &self.initial))
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
-        crate::builtin_run::check_form(&self.kind, plan)
+        crate::builtin_run::check_form(&self.kind, plan)?;
+        crate::formats::check_f64(plan, &std::format!("the self-healing run of \"{}\"", self.kind))
     }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
