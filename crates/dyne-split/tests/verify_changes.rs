@@ -1,0 +1,264 @@
+//! `dyne verify` against every single change of a plan (issue #561, REQ-IN-1): each value of `plan.json` is changed a
+//! little, one at a time, with the plan's own form kept, and the check must refuse it. What may be changed unnoticed
+//! is on one short list, with the reason.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+mod common;
+
+use dyne_split::commands::{main, verify};
+use std::path::{Path, PathBuf};
+
+/// Places a change is accepted at, and why.
+const WORDS: &[(&str, &str)] = &[
+    ("decisions", "the reasons of the split, in words and figures for the reader; no run reads them"),
+    ("analysis.notes", "remarks for the reader"),
+    ("fallbacks[].reason", "why there is no plan without the device, in words"),
+    ("suspended[].text", "why a unit waits, in words"),
+    ("suspended[].reason", "why a unit waits, in one word"),
+];
+
+/// Every scalar of a JSON text: its place (`parts[0].device`) and where it stands.
+fn scalars(text: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    fn string_end(b: &[u8], mut i: usize) -> usize {
+        i += 1;
+        while b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        i + 1
+    }
+    fn value(b: &[u8], mut i: usize, place: &str, out: &mut Vec<(String, std::ops::Range<usize>)>) -> usize {
+        match b[i] {
+            b'{' => {
+                i += 1;
+                while b[i] != b'}' {
+                    i += usize::from(b[i] == b',');
+                    let end = string_end(b, i);
+                    let key = std::str::from_utf8(&b[i + 1..end - 1]).unwrap();
+                    let inner = if place.is_empty() { key.to_string() } else { format!("{place}.{key}") };
+                    i = value(b, end + 1, &inner, out);
+                }
+                i + 1
+            }
+            b'[' => {
+                i += 1;
+                let mut n = 0;
+                while b[i] != b']' {
+                    i += usize::from(b[i] == b',');
+                    i = value(b, i, &format!("{place}[{n}]"), out);
+                    n += 1;
+                }
+                i + 1
+            }
+            b'"' => {
+                let end = string_end(b, i);
+                out.push((place.to_string(), i..end));
+                end
+            }
+            _ => {
+                let end = i + b[i..].iter().position(|c| b",]}\n".contains(c)).unwrap();
+                out.push((place.to_string(), i..end));
+                end
+            }
+        }
+    }
+    let mut out = Vec::new();
+    value(text.as_bytes(), 0, "", &mut out);
+    out
+}
+
+/// Another value of the same kind.
+fn changed(token: &str) -> String {
+    let digit = |s: &str| {
+        // the first digit: of a fraction's numerator, a hash, a number
+        let i = s.find(|c: char| c.is_ascii_digit()).unwrap();
+        let d = s.as_bytes()[i];
+        format!("{}{}{}", &s[..i], if d == b'9' { '8' } else { (d + 1) as char }, &s[i + 1..])
+    };
+    match token {
+        "true" => "false".to_string(),
+        "false" => "true".to_string(),
+        "null" => "\"x\"".to_string(),
+        t if t.starts_with('"') && !t[1..t.len() - 1].contains(|c: char| c.is_ascii_digit()) => format!("{}x\"", &t[..t.len() - 1]),
+        t => digit(t),
+    }
+}
+
+fn dyne(args: &[&str]) {
+    main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap_or_else(|e| panic!("dyne {args:?}: {}", e.to_json()));
+}
+
+/// The places of a plan in `out` where a change is accepted, beside those of [`WORDS`].
+fn accepted(out: &Path, file: &str) -> Vec<String> {
+    let file = out.join(file);
+    let good = std::fs::read_to_string(&file).unwrap();
+    verify(out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let numberless = |p: &str| {
+        let mut s = String::new();
+        let mut inside = false;
+        for c in p.chars() {
+            inside = (inside || c == '[') && c != ']';
+            if !inside || c == '[' {
+                s.push(c);
+            }
+        }
+        s
+    };
+    let mut bad = Vec::new();
+    for (place, at) in scalars(&good) {
+        let plain = numberless(&place);
+        if WORDS.iter().any(|(w, _)| plain.starts_with(w)) {
+            continue;
+        }
+        let new = changed(&good[at.clone()]);
+        std::fs::write(&file, format!("{}{new}{}", &good[..at.start], &good[at.end..])).unwrap();
+        let report = verify(out);
+        // a directory without settings.txt was split with the defaults, or by a program that did not keep its settings:
+        // with another hash than the defaults' the check cannot tell which, and says so
+        let said = place == "input.config_sha256" && !out.join("settings.txt").exists() && report.as_ref().is_ok_and(|r| r.contains("not compared: the hash of the settings"));
+        if report.is_ok() && !said {
+            bad.push(format!("{place}: {} -> {new}", &good[at]));
+        }
+    }
+    std::fs::write(&file, good).unwrap();
+    bad
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-verify-changes-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const DEVICES: &str = "version: 1
+networks:
+  - {id: n, kind: wired, bandwidth_bps: 1000000000, latency_s: 0.0001, energy_j_per_bit: 1.0e-9, devices: [a, b, c]}
+  - {id: m, kind: wireless, bandwidth_bps: 100000000, latency_s: 0.001, energy_j_per_bit: 1.0e-8, devices: [a, b, c]}
+devices:
+  - {id: a, class: cpu, memory_bytes: 1000000, flops: 1000000}
+  - {id: b, class: cpu, memory_bytes: 1000000, flops: 2000000}
+  - {id: c, class: cpu, memory_bytes: 1000000, flops: 1000000}
+";
+
+/// Places a change is accepted at in the plan of a conversion, beside [`WORDS`]: the measure it is judged by needs the
+/// data, which are not in the directory, and a few statements about the weights are nowhere else.
+const NEEDS_THE_DATA: &[&str] = &[
+    "guarantees.equivalence.metric",
+    "guarantees.equivalence.value",
+    "guarantees.equivalence.threshold",
+    "guarantees.equivalence.data_sha256",
+    "guarantees.equivalence.seed",
+    "guarantees.equivalence.batch",
+    "guarantees.equivalence.steps",
+    "structure_native.matching",
+    // read from the plan alone: how the weights are shared and why, in words, not in the figures the run uses
+    "weights.shared",
+    "weights.reason",
+    "weights.form",
+    "weights.direct_conversion",
+];
+
+fn check(name: &str, file: &str, content: &[u8], more: &[&str]) {
+    let dir = scratch(name);
+    let (input, devices, out) = (dir.join(file), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&input, content).unwrap();
+    std::fs::write(&devices, DEVICES).unwrap();
+    let mut args = vec!["partition", input.to_str().unwrap(), "--devices", devices.to_str().unwrap(), "-o", out.to_str().unwrap()];
+    args.extend(more);
+    dyne(&args);
+    let mut bad = accepted(&out, "plan.json");
+    if out.join("fallback/without-b.json").exists() {
+        bad.extend(accepted(&out, "fallback/without-b.json"));
+    }
+    if more.contains(&"structure-native") {
+        bad.retain(|b| !NEEDS_THE_DATA.iter().any(|w| b.starts_with(w)));
+    }
+    assert!(bad.is_empty(), "{name}: {} changes accepted:\n{}", bad.len(), bad.join("\n"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn problem(kind: &str, coefficient: &str) -> Vec<u8> {
+    format!("[problem]\nkind = \"{kind}\"\ngrid = [6, 4]\nspacing = 1\ndt = 0.1\nsteps = 4\n\n[coefficients]\n{coefficient}\n").into_bytes()
+}
+
+#[test]
+fn a_heat_problem() {
+    check("heat", "p.toml", &problem("heat", "alpha = 0.2"), &[]);
+}
+
+#[test]
+fn a_problem_in_realtime_mode() {
+    check("realtime", "p.toml", &problem("heat", "alpha = 0.2"), &["--mode", "realtime", "--set", "latency_factor=5"]);
+}
+
+#[test]
+fn a_problem_solved_by_iteration() {
+    check("poisson", "p.toml", &problem("poisson", ""), &[]);
+}
+
+#[test]
+fn a_problem_prepared_for_the_loss_of_a_device() {
+    check("healing", "p.toml", &problem("wave", "c = 1"), &["--recovery", "rollback", "--checkpoint-interval", "2"]);
+}
+
+/// A network file of the widths 6, 5, 4, with small weights.
+fn network() -> Vec<u8> {
+    let widths = [6u32, 5, 4];
+    let layers: Vec<(u32, u32)> = widths.windows(2).map(|w| (w[0], w[1])).collect();
+    let numbers: u32 = layers.iter().map(|(a, b)| (a + 1) * b).sum();
+    let mut out = b"DYNM\x01\x00\x00\x00".to_vec();
+    let mut head = vec![widths[0], layers.len() as u32, numbers, 0];
+    head.extend(layers.iter().flat_map(|&(a, b)| [1, a, b, 1]));
+    out.extend(head.iter().flat_map(|x| x.to_le_bytes()));
+    out.extend((0..numbers).flat_map(|k| (f64::from(k % 7) / 8.0 - 0.375).to_le_bytes()));
+    out
+}
+
+#[test]
+fn a_network() {
+    check("network", "m.dynm", &network(), &[]);
+    check("network-healing", "m.dynm", &network(), &["--checkpoint-interval", "2"]);
+}
+
+#[test]
+fn a_network_for_training() {
+    check("training", "m.dynm", &network(), &["--task", "train", "--batch", "2", "--optimizer", "adam"]);
+    check("training-healing", "m.dynm", &network(), &["--task", "train", "--batch", "2", "--optimizer", "adam", "--recovery", "rollback"]);
+}
+
+/// A chain of units that all exchange with one unit of a field that is the global component, given as a graph.
+#[test]
+fn a_graph_given_directly_with_a_global_component() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Kind, Reach, Timescale, Unit};
+    use dyne_split::rational::Rational;
+    let r = |n: u128| Rational::new(n, 1).unwrap();
+    let info = |s: u64, d: u64, bytes: u64| Coupling::new(s, d, Rational::ONE, Timescale::Seconds(r(1)), Kind::Info, bytes);
+    let mut units: Vec<Unit> = (0..12).map(|u| Unit::new(u, 0, 1000, 100, r(100))).collect();
+    units.push(Unit::new(12, 1, 1000, 100, r(10)));
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let mut couplings: Vec<Coupling> = (0..11).flat_map(|u| [info(u, u + 1, 8), info(u + 1, u, 8)]).collect();
+    couplings.extend((0..12).flat_map(|u| [info(u, 12, 16), info(12, u, 24)]));
+    let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap();
+    check("graph", "g.dcg", dyne_split::dcg::to_text(&graph).as_bytes(), &[]);
+}
+
+/// An ONNX model that is not a chain of dense layers, for inference and for training.
+#[test]
+fn a_model_of_operators() {
+    use common::*;
+    let nodes = [node("MatMul", &["x", "w"], "h", &[]), node("Tanh", &["h"], "t", &[]), node("Add", &["t", "x"], "s", &[]), node("MatMul", &["s", "v"], "y", &[])];
+    let constants = [tensor("w", &[4, 4], &numbers(1, 16), false), tensor("v", &[4, 2], &numbers(2, 8), false)];
+    let bytes = model(&nodes, &constants, &[3, 4], false);
+    check("operators", "m.onnx", &bytes, &[]);
+    check("operators-train", "m.onnx", &bytes, &["--task", "train", "--optimizer", "momentum"]);
+}
+
+/// A conversion whose weights are cut out of the problem, and one that is trained.
+#[test]
+fn a_converted_model() {
+    let data = ["--ai-mode", "structure-native", "--data-gen", "seed=1,count=16"];
+    check("converted", "p.toml", &problem("heat", "alpha = 0.2"), &data);
+    check("converted-trained", "p.toml", &problem("heat", "alpha = 0.2"), &[&data[..], &["--direct-conversion", "forbid", "--max-steps", "2", "--metric-threshold", "none"]].concat());
+}
