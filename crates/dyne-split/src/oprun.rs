@@ -1429,10 +1429,12 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     let (mut gradients, mut updated) = (Vec::with_capacity(g.params.len()), Vec::with_capacity(g.params.len()));
     for &v in &g.params {
         let value = &g.values[v];
-        let grads = st.grad[v].clone();
+        // the last use of both: the gradient moves out, and the old numbers go as soon as the new ones are there
+        let grads = std::mem::take(&mut st.grad[v]);
         let new: Vec<f64> = st.val[v].iter().zip(&grads).map(|(&p, &gp)| f.s(p, f.m(f.r(rate), gp))).collect();
         gradients.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: grads });
         updated.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: new });
+        st.val[v] = Cow::Owned(Vec::new());
     }
     Ok(Step { gradients, updated, loss: f.d(loss, count as f64) })
 }
