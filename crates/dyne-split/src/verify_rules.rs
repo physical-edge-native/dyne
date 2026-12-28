@@ -15,7 +15,7 @@
 //! are made again from the directory's files by the code that wrote them ([`crate::sn::expected`],
 //! [`crate::sn::replace::claims_from_files`]).
 //!
-//! Of the decisions the warnings are compared, and the bytes and the path given for an interface; the file of every part is compared with what the split gives it.
+//! Of the decisions the warnings and the figures given for an interface are compared; the file of every part is compared with what the split gives it.
 //!
 //! The evaluation needs the settings of the split (a deadline, a memory share, a power budget). A plan holds only
 //! their hash. A split with other settings than its mode's defaults therefore writes them next to the plan
@@ -372,15 +372,10 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         }
         not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
     }
-    // the warnings are how a plan says that something is wrong with it: none may be missing or added
     if known {
-        let warnings = |p: &PartitionPlan| -> Vec<(Option<usize>, String, Vec<(String, String)>)> {
-            let ours = ["W_IMBALANCE", "W_LATENCY_MARGIN", "W_STRONG_CUT", "W_STABILITY_UNVERIFIED"];
-            p.decisions.iter().filter(|d| ours.contains(&d.rule.as_str())).map(|d| (d.interface, d.rule.clone(), d.evidence.clone())).collect()
-        };
-        differs("REQ-IN-1", "decisions (warnings)".to_string(), &warnings(plan), &warnings(&want))?;
+        same_reasons(plan, &want)?;
     } else {
-        not_compared.push("the warnings, which depend on the settings");
+        not_compared.push("the warnings and the figures of the reasons, which depend on the settings");
     }
     // the words
     (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
@@ -430,6 +425,23 @@ fn every_field(plan: &PartitionPlan, want: &PartitionPlan) -> Result<(), SplitEr
         return Err(SplitError::plan_invalid(rule, place, format!("the plan says {said}, its inputs give {is}")));
     }
     Ok(())
+}
+
+/// The warnings, and the figures in the reasons of every interface, are those of `made`: they are how a plan says that
+/// something is wrong with it, and none may be missing, changed or added. The words are not compared, nor what is added
+/// after the split: that a part's module sends values (`REQ-EXC-2`), and that a running plan is degraded.
+pub(crate) fn same_reasons(plan: &PartitionPlan, made: &PartitionPlan) -> Result<(), SplitError> {
+    let figures = |p: &PartitionPlan| -> Vec<(String, Vec<(String, String)>)> {
+        let at = |d: &crate::plan::Decision| d.interface.map_or(d.rule.clone(), |i| format!("{} at interface {i}", d.rule));
+        p.decisions.iter().filter(|d| (d.interface.is_some() && d.rule != "REQ-EXC-2") || (d.rule.starts_with("W_") && d.rule != "W_DEGRADED")).map(|d| (at(d), d.evidence.clone())).collect()
+    };
+    let (says, gives) = (figures(plan), figures(made));
+    let k = says.iter().zip(&gives).take_while(|(a, b)| a == b).count();
+    let shown = |x: Option<&(String, Vec<(String, String)>)>| x.map_or("no more".to_string(), |(at, evidence)| format!("{at} ({})", evidence.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(", ")));
+    if says.len() == k && gives.len() == k {
+        return Ok(());
+    }
+    Err(SplitError::plan_invalid("REQ-SP-8", "decisions", format!("the plan gives as the next reason {}, and its inputs give {}", shown(says.get(k)), shown(gives.get(k)))))
 }
 
 /// The bytes and the path in the decision on an interface are those of the interface: the reasons explain this plan.
@@ -510,8 +522,9 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             o.modules = crate::part_module::sizes_of_plan(plan);
             o.fixed_point_bound_worked_out = crate::fixed_run::plan_bound(file, plan)?;
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
+            let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
+            o.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
             if o.substeps > 1 {
-                let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
                 o.unit_substeps = made.substeps;
             }
             o
