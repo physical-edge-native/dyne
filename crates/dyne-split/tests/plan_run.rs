@@ -288,3 +288,29 @@ fn a_cut_flux_edge_gives_one_shared_flux_computed_by_the_lower_part() {
     let after: f64 = split.values.iter().sum();
     assert!((before - after).abs() < 1e-9 * before, "{before} {after}");
 }
+
+/// One field with units of two rates: an exchange between units of different rates happens, and is counted in the
+/// traffic and in the network's load, at the slower one's rate; the faster unit goes on with the last value.
+#[test]
+fn units_of_different_rates_exchange_at_the_slower_rate() {
+    // node0: a fast unit 0, a fast unit 1 and a slow unit 2; node1: a fast unit 3 and slow units 4 and 5
+    let mut units: Vec<DemandUnit> = [1000, 1000, 250, 1000, 250, 250].into_iter().map(|r| unit(0, r)).collect();
+    for (u, x) in units.iter_mut().enumerate() {
+        x.pin = Some(["node0", "node1"][u / 3].into());
+    }
+    let mut d = Demand { shared: vec![], sends: vec![], received_in_units: false, units, edges: Default::default(), fields: vec![field("field 0")] };
+    // 0 and 3 both ways every step, and 0 to the slow 4 as well (served by the same message); 1 to the slow 5 only;
+    // the slow 2 to the fast 3 and to the slow 4
+    for (s, t) in [(0, 3), (3, 0), (0, 4), (1, 5), (2, 3), (2, 4)] {
+        d.edges.push(edge(s, t, Kind::Info, 1));
+    }
+    d.edges.sort();
+    let plan = make(&d, &wired(2));
+    let table = plan.exchange_table(&d).unwrap();
+    let flows: Vec<_> = table.flows.iter().map(|f| (f.from, f.units.clone(), f.period_steps, f.phase_steps)).collect();
+    assert_eq!(flows, [(0, vec![0], 1, 0), (0, vec![2], 4, 0), (0, vec![1], 4, 3), (1, vec![3], 1, 0)]);
+    assert_eq!(run_and_check(&d, &plan, 40).iter().map(|m| m.4).collect::<Vec<_>>(), [40, 10, 10, 40]);
+    // 8 bytes: two values a thousand times a second and two 250 times
+    assert_eq!(plan.traffic.total.interface, ratio(8 * (2 * 1000 + 2 * 250), 1));
+    assert_eq!(plan.networks[0].load_bps, 8 * 8 * 2500);
+}

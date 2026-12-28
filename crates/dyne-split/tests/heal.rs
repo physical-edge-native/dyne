@@ -220,3 +220,23 @@ fn the_plan_file_carries_what_was_prepared() {
     assert!(!text.contains("recovery"));
     assert_eq!(dyne_split::plan::PartitionPlan::from_json(&text).unwrap(), prepared.partitioned.plan);
 }
+
+/// The states that are saved need room: the error says that they are the reason, how much they take and what changes
+/// it.
+#[test]
+fn a_memory_too_small_for_the_saves_is_explained() {
+    // the problem fits on two devices with a little more than half of its state each, a second copy does not
+    let yaml = |bytes: u64| format!("networks:\n  - {{id: cable, kind: wired, devices: [x, y]}}\ndevices:\n  - {{id: x, class: cpu, memory_bytes: {bytes}}}\n  - {{id: y, class: cpu, memory_bytes: {bytes}}}\n");
+    let settings = PartitionSettings::default();
+    let allow = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
+    let small = devices(&yaml(2600));
+    let e = partition_with_fallbacks(&heat(), &small, &settings, &allow).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_MEMORY", "{}", e.to_json());
+    for word in ["saved states", "--replicas", "--recovery", "memory_share", "device x"] {
+        assert!(e.message.contains(word), "{word}: {}", e.message);
+    }
+    assert!(e.details.to_json().contains("\"saved_states_bytes\":"), "{}", e.to_json());
+    // the advice holds
+    let without = HealSettings { recovery: Some(Recovery::None), ..allow };
+    assert!(partition_with_fallbacks(&heat(), &small, &settings, &without).is_ok());
+}

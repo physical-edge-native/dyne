@@ -1,7 +1,7 @@
 """One denoising step of pi0 (lerobot) to ONNX, on a computer with less memory than the weights (issue #561).
 
     python -m dyne_export.pi0 --checkpoint pi0_base-dir --out exported/pi0 [--opset 17] [--max-anon-gib 11]
-        [--skip-check] [--name "pi0"] [--revision REV]
+        [--check-piece-gib 3 | --skip-check] [--layers N] [--vision-layers N] [--cameras N] [--name "pi0"] [--revision REV]
 
 Download yourself: `config.json` and `model.safetensors` (about 14 GB, 32-bit) of the checkpoint (Hugging Face
 `lerobot/pi0_base`) into one directory, and install lerobot with its pi0 extra. No file of the base model's own
@@ -27,14 +27,17 @@ Because of 3 the exporter cannot fold constants: every dense layer keeps a `Tran
 of `MatMul`. `--max-anon-gib` limits the memory that is not backed by a file (Linux), so that a mistake fails
 instead of exhausting the computer.
 
-**The check needs more memory than the export.** ONNX Runtime 1.29.0 keeps the separate weights as private
-memory (about 12 GiB here) before it runs anything; on a computer of 15 GiB it failed to load the model. Use
-`--skip-check` there: the script then writes the inputs and PyTorch's output, and the comparison is made on a
-larger computer (about 32 GiB) with `python -m dyne_export.reference compare`. An export with `--skip-check` is
-not checked, and `export.json` says so.
+**The check.** ONNX Runtime 1.29.0 keeps the separate weights as private memory (about 12 GiB here) before it
+runs anything; on a computer of 15 GiB it failed to load the model. With `--check-piece-gib G` the exported model
+is run in pieces, one after another, each with at most G GiB of weights (`common.run_onnx_in_pieces`): every node
+is computed as in the whole model. With `--skip-check` nothing is run, the inputs and PyTorch's output are written,
+and `export.json` says that the export is not checked.
 
-Tool: `torch.onnx.export` with the TorchScript-based exporter (`dynamo=False`). Written and run (with
-`--skip-check`) with Python 3.12, torch 2.12.1 (CPU), lerobot 0.7.1, transformers 5.22.2, accelerate 1.16.0.
+**A cut.** `--layers` (of the language model and the action part, which work layer by layer together),
+`--vision-layers` and `--cameras` keep only the first ones, with their published weights. It is a smaller model for
+tests, **not pi0**: its output means nothing, and its name and record say that it is a cut.
+
+Tool: `torch.onnx.export` with the TorchScript-based exporter (`dynamo=False`). Written and run with Python 3.12, torch 2.12.1 (CPU), lerobot 0.7.1, transformers 5.22.2, accelerate 1.16.0.
 One exporter defect is worked around as in `dyne_export.smolvla` (a `Cast` in front of `CumSum` on a boolean
 mask), and the checkpoint's names of the vision tower's weights are mapped to the names the installed
 transformers uses (same tensors, same shapes).
@@ -125,6 +128,24 @@ def one_denoising_step(checkpoint):
     return OneDenoisingStep(model).eval(), cfg, cameras, values
 
 
+def cut(module, cameras, layers=0, vision_layers=0, wanted_cameras=0):
+    """Keeps only the first layers and cameras of the module of `one_denoising_step`, in place (0: all). Returns
+    the number of cameras and what was cut, in words; anything cut makes it another model than pi0."""
+    joint, words = module.m.paligemma_with_expert, []
+    tower = next(m for m in joint.paligemma.model.vision_tower.modules() if hasattr(m, 'layers'))
+    for wanted, what, parts in ((layers, 'layers of the language model and the action part', (joint.paligemma.model.language_model, joint.gemma_expert.model)),
+                                (vision_layers, 'layers of the vision tower', (tower,))):
+        if wanted:
+            words.append(f'{wanted} of {len(parts[0].layers)} {what}')
+            for part in parts:
+                part.layers = part.layers[:wanted]
+                part.config.num_hidden_layers = wanted
+    if wanted_cameras:
+        words.append(f'{wanted_cameras} of {cameras} cameras')
+        cameras = wanted_cameras
+    return cameras, words
+
+
 def limit_memory(gib):
     """Limits the memory that is not backed by a file (Linux), if `gib` is above 0."""
     if gib > 0:
@@ -143,6 +164,10 @@ def main():
     p.add_argument('--real-tokens', type=int, default=12)
     p.add_argument('--max-anon-gib', type=float, default=11.0, help='limit of memory not backed by a file (RLIMIT_DATA); 0: none')
     p.add_argument('--skip-check', action='store_true', help='do not run the exported model in ONNX Runtime')
+    p.add_argument('--check-piece-gib', type=float, default=0, help='run the check in pieces with at most this much of weights; 0: whole')
+    p.add_argument('--layers', type=int, default=0, help='a cut: only the first N layers of the language model and the action part')
+    p.add_argument('--vision-layers', type=int, default=0, help='a cut: only the first N layers of the vision tower')
+    p.add_argument('--cameras', type=int, default=0, help='a cut: only N cameras')
     p.add_argument('--name', default='pi0')
     p.add_argument('--revision', default='not given', help="the checkpoint's revision, for the record")
     a = p.parse_args()
@@ -153,6 +178,9 @@ def main():
     import torch
 
     wrapper, cfg, cameras, values = one_denoising_step(a.checkpoint)
+    cameras, what = cut(wrapper, cameras, a.layers, a.vision_layers, a.cameras)
+    if what:
+        a.name += ' CUT (' + ', '.join(what) + '), not the published model'
     height, width = cfg.image_resolution
     # step 1: the fixed input shapes, with one seeded input for the check
     rng = np.random.default_rng(a.seed)
@@ -220,7 +248,7 @@ def main():
          f'{cameras} cameras of {height} x {width}, {tokens} language tokens, {cfg.chunk_size} action steps of {cfg.max_action_dim} values',
          f'Cast put in front of {casts} CumSum nodes with a boolean input', f'{written} of the checkpoint\'s {values} values are in the graph',
          'the weights come under the terms of their base model: read them before passing this file on'],
-        skip_check=a.skip_check)
+        skip_check=a.skip_check, piece_bytes=int(a.check_piece_gib * 2**30))
     sys.exit(common.report(record))
 
 

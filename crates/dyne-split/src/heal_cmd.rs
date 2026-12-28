@@ -42,8 +42,12 @@
 //!
 //! A setting that has no effect in the run is refused with an error that names it: an unknown key, a value out of its
 //! range, a setting that needs another one, a device, network or unit that does not exist. An event the run ends
-//! before is reported. A problem solved by iteration (`poisson`) takes the event `stop_global_actor` and
-//! `--verify-single` only; everything else is `E_MODE_UNSUPPORTED` there.
+//! before is reported.
+//!
+//! A problem solved by iteration (`poisson`) takes the events too: a step is one iteration there. While a device is
+//! missing the other parts go on without the global component's correction, and `W_DEGRADED` is reported until the
+//! plan was switched. `inputs`, `--record`, and `--verify-single` together with such events are refused
+//! (`E_MODE_UNSUPPORTED`).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -89,6 +93,12 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     }
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         (**self).step_seconds()
+    }
+    fn goes_on_without_all(&self) -> bool {
+        (**self).goes_on_without_all()
+    }
+    fn corrects(&self) -> bool {
+        (**self).corrects()
     }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
         (**self).step_realtime(step, state, flight, table, arrivals)
@@ -576,7 +586,8 @@ fn number_json(x: f64) -> String {
 /// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
 /// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
-/// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `status[] = {code, step, at_s, message}`.
+/// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
+/// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `status[] = {code, step, at_s, message}`.
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
     let s = |x: &str| Json::Str(x.to_string()).to_json();
     let secs = |ns: u64| number_json(ns as f64 / NS_PER_S as f64);
@@ -616,6 +627,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
     out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"flow_resplits\":{},", stats.switches.iter().filter(|w| w.cause == crate::heal::Cause::FlowTurned).count());
+    out += &std::format!("\"traffic\":{},", stats.traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{}}}\n", list(status.collect()));
     out
@@ -651,6 +663,27 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     let stepper = CountingStepper::new(&Demand::from_graph(&graph))?;
     let model = std::format!("counting\n{}", stepper.interval.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
     Ok((Input::Graph { graph }, std::boxed::Box::new(stepper), model, None))
+}
+
+/// Lets the events happen that are due when `finished` steps are done and the clock shows `now`.
+fn fire<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], finished: u64, now: u64, source: &RefCell<PathBuf>) -> Result<(), SplitError> {
+    for e in events.iter_mut().filter(|e| !e.done) {
+        let due = e.step.is_some_and(|s| finished > s) || e.at_ns.is_some_and(|t| now >= t);
+        if !due {
+            continue;
+        }
+        e.done = true;
+        match &e.action {
+            Action::Stop(d) => run.lose(d),
+            Action::Start(d) => run.bring_back(d),
+            Action::Hold(d, for_ns) => run.hold_heartbeats(d, now + for_ns),
+            Action::DeviceYaml(p) => *source.borrow_mut() = p.clone(),
+            Action::LoseMessages(net, count) => run.lose_messages(net, *count)?,
+            Action::Beat(d, beat) => run.heartbeat_from(d, beat)?,
+            Action::Strength(net, strength) => run.observe_strength(net, *strength)?,
+        }
+    }
+    Ok(())
 }
 
 /// `dyne run out/ --runtime …`: the plan of an output directory under self-healing. See the module's description.
@@ -699,10 +732,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     };
     let mut turn = flow.as_ref().map(|(f, _)| crate::flow_turn::FlowTurn::new(velocity_f64(&f.velocity(0)), &heal));
     let mut watched: Option<u64> = None;
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?;
     // a graph given directly can leave units out while running
     if let Input::Graph { graph } = &input {
-        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref))).with_matcher(crate::heal::matcher_of(settings_ref));
+        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
     }
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
@@ -730,22 +763,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     while run.next_step() < steps {
         let now = clock.now_ns();
         let finished = run.next_step();
-        for e in events.iter_mut().filter(|e| !e.done) {
-            let due = e.step.is_some_and(|s| finished > s) || e.at_ns.is_some_and(|t| now >= t);
-            if !due {
-                continue;
-            }
-            e.done = true;
-            match &e.action {
-                Action::Stop(d) => run.lose(d),
-                Action::Start(d) => run.bring_back(d),
-                Action::Hold(d, for_ns) => run.hold_heartbeats(d, now + for_ns),
-                Action::DeviceYaml(p) => *source.borrow_mut() = p.clone(),
-                Action::LoseMessages(net, count) => run.lose_messages(net, *count)?,
-                Action::Beat(d, beat) => run.heartbeat_from(d, beat)?,
-                Action::Strength(net, strength) => run.observe_strength(net, *strength)?,
-            }
-        }
+        fire(&mut run, &mut events, finished, now, &source)?;
         // a flow: once per step, look at the mean direction; when it has stayed turned, split again for it
         if let (Some((f, file)), Some(turn)) = (&flow, turn.as_mut()) {
             if watched != Some(finished) {
@@ -844,24 +862,24 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     let mut heal = HealSettings::default();
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
     // what this run cannot do is refused by its name
-    let refuse = |what: &str| Err(SplitError::mode_unsupported("a problem solved by iteration under --runtime", std::format!("{what} is not possible yet; the run takes the event stop_global_actor and --verify-single")));
-    if let Some(k) = rt.given.iter().find(|k| !["version", "clock", "events"].contains(&k.as_str())) {
-        return refuse(&std::format!("the setting {k}"));
-    }
-    if !rt.mock {
-        return refuse("clock: system");
-    }
-    if let Some(place) = rt.events.first().map(|e| &e.place).or(rt.faults.first().map(|f| &f.4)) {
-        return refuse(&std::format!("the event {place}"));
+    let refuse = |what: &str| Err(SplitError::mode_unsupported("a problem solved by iteration under --runtime", std::format!("{what} is not possible")));
+    if rt.given.iter().any(|k| k == "inputs") {
+        return refuse("the setting inputs (a value added in every iteration has no meaning for the solution)");
     }
     if args.record.is_some() {
-        return refuse("--record");
+        return refuse("--record (a replay of an iteration)");
     }
     if args.steps.is_some_and(|s| s != 1 && s != file.steps) {
         return refuse("--steps other than 1 (one step is one solve)");
     }
     if args.verify_single && rt.global_until.is_some() {
         return refuse("--verify-single together with stop_global_actor");
+    }
+    if rt.given.iter().any(|k| !["version", "events"].contains(&k.as_str())) || !rt.events.is_empty() || !rt.faults.is_empty() {
+        if args.verify_single {
+            return refuse("--verify-single together with events of devices (the plan changes, and with it the iteration's bits; the residual says how good the solution is)");
+        }
+        return iterate_under_healing(dir, plan, file, args, rt, heal);
     }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     let demand = Demand::from_graph(&graph);
@@ -884,6 +902,10 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
         out += &std::format!("\"residual_norm\":{},", list(solved.residual_history.iter().map(|x| number_json(*x)).collect()));
         out += &std::format!("\"parts\":{},", list(solved.sweeps_per_part.iter().enumerate().map(|(p, n)| std::format!("{{\"id\":{p},\"sweeps\":{n}}}")).collect()));
         out += &std::format!("\"global_lost_after\":{},", lost.map_or("null".to_string(), |k| k.to_string()));
+        // one solve is one step of the problem, as in the plan's figures
+        let counts = crate::traffic::RunCounts { steps: 1, measured: &solved.measured, summaries: solved.summaries, corrections: solved.corrections };
+        let traffic = crate::traffic::measured_traffic_at(plan, &counts, crate::traffic::step_rate(&demand)).ok();
+        out += &std::format!("\"traffic\":{},", traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json));
         match (&message, lost) {
             (Some(m), Some(k)) => {
                 out += &std::format!("\"degraded\":[{{\"from_iteration\":{k},\"until_iteration\":null,\"reason\":\"no_global\"}}],");
@@ -912,7 +934,7 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", plan.parts.len(), args.steps.unwrap_or(file.steps));
     if args.verify_single {
         // the reference: the same iteration with every value on one device
-        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single(&demand, &rhs, solved_tolerance(plan).0, solved_tolerance(plan).1).0 };
+        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single(&demand, &rhs, crate::global::convergence_of(plan).0, crate::global::convergence_of(plan).1 - 1).0 };
         let (line, finite) = crate::commands::largest_line(&solved.values);
         let equal = finite && single.iter().zip(&solved.values).all(|(a, b)| a.to_bits() == b.to_bits());
         text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
@@ -920,14 +942,128 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     Ok(text)
 }
 
-/// The tolerance and the largest number of sweeps of a plan's iteration; the solver's defaults for one part.
-fn solved_tolerance(plan: &PartitionPlan) -> (f64, u64) {
-    for i in &plan.interfaces {
-        if let crate::plan::PerStep::UntilConverged { tolerance, max_exchanges } = i.exchange.per_step {
-            return (tolerance.to_f64(), max_exchanges.saturating_sub(1));
-        }
+/// [`run_iterated`] with a clock, heartbeats and events: the iteration under the self-healing run
+/// ([`crate::heal_run::IterationStepper`]). A step is one iteration, and `step` in an event counts iterations.
+/// While a device is missing, the parts that are there go on without the correction (`W_DEGRADED`); the solve is
+/// not taken as finished then. The fallback plan ends that. If the state goes back to a save, those iterations are
+/// done again and count again.
+fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs, rt: Runtime, mut heal: HealSettings) -> Result<String, SplitError> {
+    let (made_with, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
+    // how the directory was made says what was prepared, the runtime file the times
+    heal.recovery = made_with.recovery;
+    heal.checkpoint_interval = made_with.checkpoint_interval;
+    heal.replicas = made_with.replicas;
+    heal.allow_no_fallback = made_with.allow_no_fallback;
+    let device_yaml = dir.join("device.yaml");
+    let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
+    let input = Input::Problem { file: file.clone(), text: read(&dir.join("problem.toml"))? };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
+    if !(prepared.partitioned.plan.same_split(plan) && (!prepared_with_healing || prepared.partitioned.plan.fallbacks == plan.fallbacks)) {
+        return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's input again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }
-    (1e-6, 9_999)
+    let iteration = crate::global::Iteration::new(&prepared.partitioned.demand, crate::solvers::poisson_rhs(file))?;
+    let units = iteration.units();
+    let mut named = rt;
+    let global_until = named.global_until.take(); // (checked by the caller: the plan has the component)
+    let rt = named;
+    check_names(&rt, &devices, units, false)?;
+    let actor_stopped = Rc::new(std::cell::Cell::new(false));
+    let axes = file.instance.grid.iter().filter(|&&n| n > 1).count();
+    let stepper = crate::heal_run::IterationStepper { iteration: iteration.clone(), axes, actor_stopped: actor_stopped.clone() };
+    let (tolerance, max_exchanges) = crate::global::convergence_of(plan);
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let settings_ref = &settings;
+    let input_ref = &input;
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    let source = Rc::new(RefCell::new(device_yaml));
+    let reads = source.clone();
+    run.keeper().set_source(std::boxed::Box::new(move || {
+        let path = reads.borrow().clone();
+        std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
+    }));
+    run.keeper().set_output(dir.join("resource.yaml"))?;
+    run.set_drops(rt.drops.clone());
+    let first_part = run.plan().part_of_units(units)?;
+    for &(step, x, is_part, fault, ref place) in &rt.faults {
+        let unit = if is_part { first_part.iter().position(|&p| p == x) } else { Some(x).filter(|u| *u < units) };
+        run.inject(step, unit.ok_or_else(|| bad(place, std::format!("there is no {} {x}", if is_part { "part" } else { "unit" })))?, fault);
+    }
+    let mut events = rt.events;
+    let (mut iterations, mut residuals) = (0u64, Vec::new());
+    let (mut check, mut idle) = (true, 0u64);
+    let converged = loop {
+        if check {
+            iterations += 1;
+            // (the actor answers in the first `global_until` iterations)
+            actor_stopped.set(global_until.is_some_and(|k| iterations > k));
+            run.count_check();
+            let table = run.table();
+            let (_, within, largest) = iteration.residual(run.state(), &table.part, table.parts, tolerance);
+            residuals.push(largest);
+            // a part that is missing cannot say that its residual is small
+            let finished = within && run.complete();
+            if finished || iterations >= max_exchanges {
+                break finished;
+            }
+        }
+        let now = clock.now_ns();
+        let finished = run.next_step();
+        fire(&mut run, &mut events, finished, now, &source)?;
+        check = matches!(run.step()?, Progress::Computed(_));
+        idle = if check { 0 } else { idle + 1 };
+        if idle > 1_000_000 {
+            return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
+        }
+        if rt.mock {
+            mock.advance_ns(rt.step_ns);
+        }
+    };
+    let mut unreached: Vec<String> = events.iter().filter(|e| !e.done).map(|e| e.place.clone()).collect();
+    unreached.extend(rt.faults.iter().filter(|f| f.0 >= run.next_step()).map(|f| f.4.clone()));
+    let lost = global_until.filter(|&k| iterations > k);
+    if global_until.is_some() && lost.is_none() {
+        unreached.push("stop_global_actor".to_string());
+    }
+    let last = run.plan().clone();
+    let mut plans: Vec<(usize, String)> = Vec::new();
+    for (k, p) in run.installed() {
+        let name = std::format!("replans/{:04}-iteration-{}.json", plans.len() + 1, run.stats().switches[*k].step);
+        let path = dir.join(&name);
+        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
+        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
+        plans.push((*k, name));
+    }
+    let (mut stats, record, state) = run.finish();
+    if let Some(k) = lost {
+        stats.degraded.push(crate::heal::Degraded { from_step: k, until_step: None, reason: "no_global".to_string(), units: Vec::new() });
+        stats.warnings.push(crate::heal::Report { step: k, at_ns: 0, code: "W_DEGRADED".to_string(), message: std::format!("running with reduced accuracy from iteration {k}: the global component's actor is lost; the parts go on without its correction") });
+    }
+    if let Some(path) = &args.stats {
+        // the statistics of any run under self-healing, with those of a solve in front
+        let mut out = std::format!("{{\"iterations\":{iterations},\"sweeps\":{},\"converged\":{converged},", stats.steps_computed);
+        out += &std::format!("\"residual_norm\":[{}],", residuals.iter().map(|x| number_json(*x)).collect::<Vec<_>>().join(","));
+        out += &std::format!("\"global_lost_after\":{},", lost.map_or("null".to_string(), |k| k.to_string()));
+        out += stats_json(&stats, &record, &state, &plans).strip_prefix('{').expect("an object");
+        crate::error::write_file_atomic(path, out.as_bytes())?;
+    }
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"iteration\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    let sha = crate::sha256::sha256_hex(&state.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    let mut text = std::format!(
+        "solved by iteration{}: {iterations} iterations, {} sweeps, residual within the plan's tolerance: {}\n",
+        if plan.global.is_some() { " with the global component" } else { "" },
+        stats.steps_computed,
+        if converged { "yes" } else { "NO" }
+    );
+    text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len());
+    for e in &unreached {
+        text += &std::format!("did not happen, the solve ended before it: {e}\n");
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"iteration\":{iterations}}}}}", Json::Str(std::format!("the solve ended before the event {e}")).to_json());
+    }
+    text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", last.parts.len(), args.steps.unwrap_or(file.steps));
+    Ok(text)
 }
 
 // ---- dyne replay ------------------------------------------------------------------------------------------------

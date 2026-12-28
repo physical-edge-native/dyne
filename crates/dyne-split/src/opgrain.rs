@@ -105,7 +105,8 @@ pub fn axis_of(g: &OpGraph) -> Option<usize> {
 /// What a unit may be for `setting`, in the order in which a split tries them: one answer for `element` and
 /// `axis:K`. For `auto` one unit per point up to [`EDGE_LIMIT`] readings; above it the axis of [`axis_of`], then
 /// the other axes of the input with the most axes that are longer than 1, from the second (an image's channels)
-/// on, and the first (the samples) last. A split by rows needs the whole kernels on every device, one by channels
+/// on, and last the first (the samples), of whatever length: with one sample every operator is one unit, a split
+/// by layers, which divides the weights where every token or row needs all of them. A split by rows needs the whole kernels on every device, one by channels
 /// divides them, so where one does not fit another may. `E_BAD_INPUT` for an axis no input has.
 pub fn candidates(g: &OpGraph, setting: GrainSetting) -> SplitResult<Vec<Grain>> {
     match setting {
@@ -121,7 +122,7 @@ pub fn candidates(g: &OpGraph, setting: GrainSetting) -> SplitResult<Vec<Grain>>
                 return Ok(vec![Grain::Element]);
             };
             let dims = g.inputs.iter().map(|&v| &g.values[v].dims).rev().max_by_key(|d| d.len()).cloned().unwrap_or_default();
-            let others = (1..dims.len()).chain([0]).filter(|&a| a != first && dims.get(a).is_some_and(|&n| n > 1));
+            let others = (1..dims.len()).filter(|&a| dims[a] > 1).chain([0]).filter(|&a| a != first);
             Ok(std::iter::once(first).chain(others).map(|axis| Grain::Along { axis }).collect())
         }
     }

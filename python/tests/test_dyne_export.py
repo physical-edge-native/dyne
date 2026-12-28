@@ -148,6 +148,27 @@ class Export(unittest.TestCase):
             # what a later comparison needs is there
             self.assertTrue(os.path.exists(os.path.join(out, 'input_0.pb')) and os.path.exists(os.path.join(out, 'expected_output_0.pb')))
 
+    def test_a_model_run_in_pieces_gives_the_same_bytes(self):
+        from dyne_export import common, from_onnx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'published.onnx')
+            self.model(source)
+            out = os.path.join(tmp, 'out')
+            from_onnx.export(source, out, 'small', 'test', {'x': [2, 6]})
+            path = os.path.join(out, 'model.onnx')
+            feeds = common.seeded_feeds(onnx.load(path, load_external_data=False), 1)
+            whole = common.run_onnx(path, feeds)
+            # the MatMul's weight alone is above the first limit; the second holds both weights
+            for limit, count in ((1, 2), (4 * (6 * 300 + 300), 1)):
+                got, pieces = common.run_onnx_in_pieces(path, feeds, limit)
+                self.assertEqual(pieces, count)
+                self.assertEqual([v.tobytes() for v in got], [v.tobytes() for v in whole])
+            record = common.check_and_record(out, 'small', 'published.onnx', 'test', whole, feeds, 'the original', piece_bytes=1)
+            self.assertTrue(record['check']['passed'])
+            self.assertIn('checked in 2 pieces', record['notes'][-1])
+            self.assertFalse([f for f in os.listdir(out) if f.startswith('piece')])
+
     def test_an_open_dimension_left_open_and_sixteen_bit_weights(self):
         from dyne_export import common
         from onnx import TensorProto, numpy_helper
@@ -203,6 +224,18 @@ class Pairs(unittest.TestCase):
         self.assertEqual(sum(count(w) for w in lines if w[0] == 'output'), 8)
         with self.assertRaises(ValueError):
             smolvla_pairs.declaration(1, 16, 16, 3, 4, 2, 4, 3, [(0, 3)])
+
+    def test_the_places_of_a_model_with_a_grid_and_a_mesh_are_numbered_grid_first(self):
+        from dyne_export import graphcast
+
+        grid = graphcast.grid_positions([-90, 0], [0, 90])
+        np.testing.assert_allclose(grid, [[0, 0, -1], [0, 0, -1], [1, 0, 0], [0, 1, 0]], atol=1e-15)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'places.txt')
+            graphcast.write_all_places(grid, np.array([[0.0, 0.0, 1.0]]), path)
+            with open(path) as f:
+                lines = f.read().splitlines()
+        self.assertEqual((len(lines), lines[2].split()[:2], lines[4]), (5, ['place', '2'], 'place 4 0.0 0.0 1.0'))
 
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:

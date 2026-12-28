@@ -94,6 +94,17 @@ pub trait Stepper {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
         Ok((self.step(step, state, table)?, false))
     }
+    /// Whether the computation goes on while a device is missing, in the exact mode too: an iteration, which
+    /// reaches the same solution from any values. The missing units keep their last values, and the plan given to
+    /// [`Stepper::step_plan`] then has no global component (a sum of all parts cannot be formed). `false`: the
+    /// run waits until every device is there or the plan was switched.
+    fn goes_on_without_all(&self) -> bool {
+        false
+    }
+    /// Whether the plan's global component takes part in the steps.
+    fn corrects(&self) -> bool {
+        true
+    }
     /// The time one step stands for, in seconds: a message's latency divided by it is its delay in steps. `None`:
     /// not known, and messages are never late.
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
@@ -118,6 +129,40 @@ fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> 
         return Err(SplitError::mode_unsupported("self-healing run", "a problem with a voxel file cannot yet be run under self-healing"));
     }
     Ok(())
+}
+
+/// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one iteration, the correction of the
+/// global component and one sweep ([`crate::global::Iteration`]). It goes on while a device is missing.
+pub struct IterationStepper {
+    pub iteration: crate::global::Iteration,
+    /// The grid's dimensions with more than one point, for the values fixed outside the grid.
+    pub axes: usize,
+    /// The global component's actor is gone: no corrections, though its device is up.
+    pub actor_stopped: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Stepper for IterationStepper {
+    fn units(&self) -> usize {
+        self.iteration.units()
+    }
+    fn initial(&self) -> Vec<f64> {
+        vec![0.0; self.iteration.units()]
+    }
+    fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        self.iteration.round(state, table, false)
+    }
+    fn step_plan(&self, _step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        Ok((self.iteration.round(state, table, plan.global.is_some() && !self.actor_stopped.get())?, false))
+    }
+    fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
+        vec![0.0; (2 * self.axes).saturating_sub(self.iteration.inputs(unit))]
+    }
+    fn goes_on_without_all(&self) -> bool {
+        true
+    }
+    fn corrects(&self) -> bool {
+        !self.actor_stopped.get()
+    }
 }
 
 /// The transport of a quantity by a flow (`advection_upwind`) as a [`Stepper`]. The velocity follows the
@@ -316,6 +361,19 @@ struct Pending {
     decided_ns: u64,
 }
 
+/// The exchanges under one plan.
+#[derive(Clone, Default)]
+struct SentUnder {
+    /// The plan, its exchanges and its graph, once another one took its place.
+    ended: Option<(PartitionPlan, ExchangeTable, crate::matching::Demand)>,
+    steps: u64,
+    /// Exchanges per flow of the plan's table.
+    exchanges: Vec<u64>,
+    /// Rounds in which the parts exchanged with the global component: sums sent, corrections received.
+    summaries: u64,
+    corrections: u64,
+}
+
 /// A plan running under self-healing. See the module's description.
 pub struct HealRun<'a, C: Clock, S: Stepper> {
     stepper: S,
@@ -348,6 +406,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// `(step, unit, fault)`: after the step, the unit's first value is changed.
     faults: Vec<(u64, usize, Fault)>,
     /// Devices whose heartbeats do not arrive before the given time, though they are up.
+    /// What was sent under every plan that ran, the running one last.
+    sent_under: Vec<SentUnder>,
     /// Cloud devices of the running plan that nothing on site can reach: nothing comes from them.
     cut_off: Vec<String>,
     held: BTreeMap<String, u64>,
@@ -430,6 +490,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let table = crate::suspend::exchange_table(plan, &prepared.partitioned.demand)?;
         let owner = owners(plan, n)?;
         let mode = plan.mode.clone();
+        let matcher = prepared.matcher.clone().unwrap_or_else(|| {
+            let mut m = crate::matching::Settings::default();
+            if mode == "realtime" {
+                m.mode = crate::matching::Mode::Realtime;
+            }
+            m
+        });
         let keeper = ResourceKeeper::new(devices, heal.clone(), clock)?;
         let up: BTreeMap<String, bool> = keeper.resource().devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
         // a unit the first split suspended, or one on a device that is not alive, is not computed from the start
@@ -442,7 +509,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             keeper,
             split,
             mode,
-            memory_share: (9, 10),
+            memory_share: matcher.memory_share,
             heal,
             table,
             owner,
@@ -459,6 +526,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             stats: RunStats::default(),
             handled: 0,
             faults: Vec::new(),
+            sent_under: vec![SentUnder::default()],
             cut_off: Vec::new(),
             held: BTreeMap::new(),
             drops: Drops::default(),
@@ -467,7 +535,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             installed: Vec::new(),
             suspend: None,
             other_way: false,
-            matcher: crate::matching::Settings::default(),
+            matcher,
             flight: None,
             delay: Vec::new(),
             prepared,
@@ -478,7 +546,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         Ok(run)
     }
 
-    /// The matcher's share of memory a part may use, if it is not the default 9/10 (for the saves' memory).
+    /// The matcher's share of memory a part may use (for the saves' memory), in place of the prepared split's.
     pub fn with_memory_share(mut self, share: (u64, u64)) -> Self {
         self.memory_share = share;
         self
@@ -493,8 +561,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self
     }
 
-    /// The matcher's settings the plans are made with ([`crate::heal::matcher_of`]): in the realtime mode a unit
-    /// that no alive device finishes within the deadline is then suspended too.
+    /// The matcher's settings the plans are made with ([`crate::heal::matcher_of`]), in place of the ones the
+    /// prepared split carries ([`Prepared::matcher`]). They say, among others, which units no device finishes in
+    /// time: in the realtime mode those are suspended.
     pub fn with_matcher(mut self, matcher: crate::matching::Settings) -> Self {
         self.matcher = matcher;
         self
@@ -591,7 +660,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
     }
 
-    /// The simulated device `device` is up (again, or for the first time: a device that joins).
+    /// The simulated device `device` is up again. (A device that `device.yaml` lists for the first time is up.)
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
     }
@@ -623,6 +692,21 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// What every device received, step by step, with the hashes of the states.
     pub fn record(&self) -> &Record {
         &self.record
+    }
+
+    /// Whether the device of the plan's global component is down.
+    fn global_down(&self) -> bool {
+        self.plan().global.as_ref().is_some_and(|g| !self.up.get(&g.device).copied().unwrap_or(false))
+    }
+
+    /// Whether every device the running plan needs is there.
+    pub fn complete(&self) -> bool {
+        !self.global_down() && !self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty())
+    }
+
+    /// The exchanges of the running plan.
+    pub fn table(&self) -> &ExchangeTable {
+        &self.table
     }
 
     /// The mode of the plan: `exact` or `realtime`.
@@ -676,6 +760,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let owner = owners(plan, n)?;
         let moved = owner.iter().zip(&self.owner).filter(|(a, b)| a != b).count() as u64;
         self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved, devices: plan.parts.iter().map(|p| p.device.clone()).collect() });
+        let ended = (self.prepared.partitioned.plan.clone(), self.table.clone(), self.prepared.partitioned.demand.clone());
+        self.sent_under.last_mut().expect("there is always one").ended = Some(ended);
+        self.sent_under.push(SentUnder::default());
         self.table = table;
         self.owner = owner;
         self.prepared = next;
@@ -785,7 +872,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
             // it held the global component only, and nothing else can hold it: the others go on without it
             if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
-                let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new() };
+                let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new(), matcher: None };
                 if self.mode == "realtime" {
                     self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: Vec::new(), decided_ns: at_ns });
                     return Ok(());
@@ -807,7 +894,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         };
         let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
         // the fallback plan as the plan to run; its own fallback plans are made after the switch
-        let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new() };
+        let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new(), matcher: None };
         match self.prepared.recovery {
             Recovery::Rollback | Recovery::None => {
                 let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
@@ -967,7 +1054,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         let partitioned = Partitioned { plan, ..self.prepared.partitioned.clone() };
         let checkpoint_on = partitioned.plan.parts.iter().map(|p| p.checkpoint_on.clone()).collect();
-        let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new() };
+        let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new(), matcher: None };
         if self.mode == "realtime" {
             self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: now });
         } else {
@@ -1001,6 +1088,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         rewrites.extend(self.keeper.tick()?);
+        // a device the map lists for the first time is there, like the devices listed at the start (`lose` takes
+        // one away)
+        for d in &self.keeper.resource().devices {
+            self.up.entry(d.id.clone()).or_insert(true);
+        }
         self.handle(&rewrites)?;
         self.stats.bad_device_maps = self.keeper.bad_device_maps();
         while self.handled < self.keeper.reports().len() {
@@ -1027,8 +1119,19 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // the exact mode waits for every device of the plan; the realtime mode goes on with the last values
         // (a suspended unit has no device to wait for)
         let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
-        if missing && self.mode != "realtime" {
+        let goes_on = self.stepper.goes_on_without_all();
+        if missing && self.mode != "realtime" && !goes_on {
             return Ok(Progress::Waiting);
+        }
+        let missing = missing || (goes_on && self.global_down());
+        // without all parts and the global component there is no correction
+        let without_global = (goes_on && missing && self.plan().global.is_some()).then(|| {
+            let mut plan = self.plan().clone();
+            plan.global = None;
+            plan
+        });
+        if without_global.is_some() {
+            self.open_degraded("no_global", Vec::new());
         }
         let s = self.step;
         // saves and sums are taken of the state before the step
@@ -1072,7 +1175,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.flight = Some(flight);
                 (after, false)
             }
-            None => self.stepper.step_plan(s, &before, &self.table, &self.prepared.partitioned.plan, &self.prepared.partitioned.demand)?,
+            None => self.stepper.step_plan(s, &before, &self.table, without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
         };
         if other_way && !self.other_way {
             self.stats.direction_switches.push(s);
@@ -1092,10 +1195,91 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
         self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
         self.state = after;
+        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects();
+        if goes_on {
+            // an iteration: what its check exchanged is counted by `count_check`
+            self.sent_under.last_mut().expect("there is always one").corrections += u64::from(corrected);
+        } else {
+            self.count_exchanges(s, corrected);
+        }
+        self.sent_under.last_mut().expect("there is always one").steps += 1;
         self.step = s + 1;
         self.stats.steps = self.step;
         self.stats.steps_computed += 1;
         Ok(Progress::Computed(s))
+    }
+
+    /// Counts the exchanges of step `s`: every flow that is due and whose sender is there.
+    fn count_exchanges(&mut self, s: u64, with_global: bool) {
+        let plan = &self.prepared.partitioned.plan;
+        let there = |part: usize| plan.parts.get(part).is_some_and(|p| self.up.get(&p.device).copied().unwrap_or(false) && !self.cut_off.contains(&p.device));
+        let now = self.sent_under.last_mut().expect("there is always one");
+        now.exchanges.resize(self.table.flows.len(), 0);
+        for (n, f) in now.exchanges.iter_mut().zip(&self.table.flows) {
+            if s % f.period_steps.max(1) == f.phase_steps && there(f.from) {
+                *n += match plan.interfaces.get(f.interface).map(|i| i.exchange.per_step) {
+                    Some(crate::plan::PerStep::Times(k)) => u64::from(k),
+                    _ => 1,
+                };
+            }
+        }
+        now.summaries += u64::from(with_global);
+    }
+
+    /// Counts what one check of an iterative solve exchanges: the interfaces' values and, if every part and the
+    /// global component are there, the sums.
+    pub fn count_check(&mut self) {
+        let with_global = self.plan().global.is_some() && self.complete() && self.stepper.corrects();
+        self.count_exchanges(self.step, with_global);
+    }
+
+    /// [`RunStats::traffic`] so far. `solves`: for an iterative solve, how many (one solve is one step of the
+    /// problem, whatever its iterations).
+    pub fn traffic(&self, solves: Option<u64>) -> Option<crate::plan::Traffic> {
+        use crate::rational::Rational;
+        let running = (self.prepared.partitioned.plan.clone(), self.table.clone(), self.prepared.partitioned.demand.clone());
+        let steps = solves.unwrap_or(self.sent_under.iter().map(|x| x.steps).sum());
+        let mut out: Option<crate::plan::Traffic> = None;
+        for part in &self.sent_under {
+            let (plan, table, demand) = part.ended.as_ref().unwrap_or(&running);
+            let measured: Vec<crate::exec::Measured> = plan
+                .expected_exchange(demand, table, 1)
+                .into_iter()
+                .zip(part.exchanges.iter().copied().chain(std::iter::repeat(0)))
+                .map(|((interface, from, to, bytes, _), n)| crate::exec::Measured { interface, from, to, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: n, period_steps: 1, bytes: bytes * n })
+                .collect();
+            let np = plan.parts.len() as u64;
+            let iterated = solves.is_some();
+            let counts = crate::traffic::RunCounts { steps, measured: &measured, summaries: if iterated { part.summaries * np } else { 0 }, corrections: if iterated { part.corrections * np } else { 0 } };
+            let mut t = crate::traffic::measured_traffic_at(plan, &counts, crate::traffic::step_rate(demand)).ok()?;
+            if !iterated && part.summaries > 0 {
+                // a global component of the graph: the plan's figure per second, for the share of the steps it was there
+                let share = Rational::new(part.summaries as u128, steps as u128)?;
+                t.total.summary = plan.traffic.total.summary.checked_mul(share)?;
+                for ((_, row), (_, planned)) in t.networks.iter_mut().zip(&plan.traffic.networks) {
+                    row.summary = planned.summary.checked_mul(share)?;
+                }
+            }
+            out = Some(match out {
+                None => t,
+                Some(mut sum) => {
+                    let add = |a: &mut crate::plan::TrafficRow, b: &crate::plan::TrafficRow| -> Option<()> {
+                        a.interface = a.interface.checked_add(b.interface)?;
+                        a.summary = a.summary.checked_add(b.summary)?;
+                        Some(())
+                    };
+                    add(&mut sum.total, &t.total)?;
+                    for (id, row) in &t.networks {
+                        match sum.networks.iter_mut().find(|x| &x.0 == id) {
+                            Some((_, r)) => add(r, row)?,
+                            None => sum.networks.push((id.clone(), row.clone())),
+                        }
+                    }
+                    sum
+                }
+            });
+        }
+        out
     }
 
     /// Counts the step's interface messages that did not arrive at the first try ([`Drops`]): sent again in the
@@ -1162,14 +1346,18 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let Some(dt) = self.stepper.step_seconds().filter(|_| self.mode == "realtime") else {
             return vec![Rational::ZERO; self.table.flows.len()];
         };
-        let graph = self.keeper.resource().graph();
-        let device = |part: usize| self.plan().parts.get(part).and_then(|p| graph.device(&p.device));
-        let of = |from: usize, to: usize| graph.latency_s(device(from)?, device(to)?)?.checked_div(dt);
-        self.table.flows.iter().map(|f| of(f.from, f.to).unwrap_or(Rational::ZERO)).collect()
+        // the networks of the path the plan uses (the fastest one, or the one of least power)
+        let latency = |id: &String| self.keeper.resource().networks.iter().find(|n| &n.id == id).map(|n| n.latency_s);
+        let of = |interface: usize| {
+            let path = &self.plan().interfaces.get(interface)?.networks;
+            path.iter().try_fold(Rational::ZERO, |sum, id| sum.checked_add(latency(id)?))?.checked_div(dt)
+        };
+        self.table.flows.iter().map(|f| of(f.interface).unwrap_or(Rational::ZERO)).collect()
     }
 
     /// Ends the run and returns what it reports, with the record.
-    pub fn finish(self) -> (RunStats, Record, Vec<f64>) {
+    pub fn finish(mut self) -> (RunStats, Record, Vec<f64>) {
+        self.stats.traffic = self.traffic(self.stepper.goes_on_without_all().then_some(1));
         (self.stats, self.record, self.state)
     }
 }
