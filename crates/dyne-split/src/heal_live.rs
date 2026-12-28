@@ -10,8 +10,9 @@
 //! - the neighbours are decided again for the devices as they are ([`crate::sn::live::Live::revise`]).
 //!
 //! A step is one use of the model. If the model has as many outputs as inputs, a step reads the outputs of the one
-//! before, as with `dyne run` (a run of one step uses it once); the directory of a conversion saves no states, so when a part's device is lost the run
-//! starts again from the first values. Otherwise every step has an input of its own, and only the step that was not
+//! before, as with `dyne run` (a run of one step uses it once). When a part's device is lost, its values are gone: the
+//! run goes back to the last save (a conversion made with `--recovery rollback`), or starts again from the first values,
+//! which every device has, if nothing was saved or a part of the save is lost as well. Otherwise every step has an input of its own, and only the step that was not
 //! finished is computed again.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
@@ -49,6 +50,12 @@ pub struct LiveRun<C: Clock> {
     interval_ns: u64,
     /// The first values of a model that reads its own outputs; else the source of the inputs.
     first: Vec<f64>,
+    /// How the state is saved, with the bytes of every part's; `None`: it is not.
+    saves: Option<(HealSettings, Vec<u64>)>,
+    /// The running plan with where its saves are.
+    written: PartitionPlan,
+    /// The last save: the step, the values before it, and per part the devices that hold them.
+    saved: (u64, Vec<f64>, Vec<Vec<String>>),
     inputs: crate::sn::data::Rng,
     drawn: Option<Vec<f64>>,
     recurrent: bool,
@@ -89,12 +96,16 @@ impl<C: Clock> LiveRun<C> {
         let resource = keeper.resource().clone();
         let up = resource.devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
         let placed = live.plan().parts.iter().map(|p| Some(p.device.clone())).collect();
+        let written = live.plan().clone();
         Ok(LiveRun {
             live,
             keeper,
             memory_share: crate::matching::Settings::default().memory_share,
             interval_ns,
             drawn: Some(first.clone()),
+            saved: (0, first.clone(), Vec::new()),
+            saves: None,
+            written,
             first,
             inputs,
             recurrent,
@@ -114,6 +125,44 @@ impl<C: Clock> LiveRun<C> {
             resource,
             rate,
         })
+    }
+
+    /// With the state saved as `heal` says; `None`: not saved.
+    pub fn saving(mut self, heal: Option<HealSettings>) -> Result<LiveRun<C>, SplitError> {
+        self.live.without_saves();
+        self.saves = heal.zip(self.live.state_bytes()?);
+        self.written = self.plan_with_saves();
+        Ok(self)
+    }
+
+    /// The running plan with where the state is saved now. If the saves do not fit on the devices that are left, that
+    /// is reported and nothing is saved.
+    fn plan_with_saves(&mut self) -> PartitionPlan {
+        let plan = self.live.plan().clone();
+        let Some((heal, bytes)) = &self.saves else { return plan };
+        // (a waiting part computes nothing: what is known of its values stays where it is)
+        let bytes: Vec<u64> = bytes.iter().zip(&self.placed).map(|(&b, d)| if d.is_some() { b } else { 0 }).collect();
+        let mut with = plan.clone();
+        match crate::heal::write_state_saves(&mut with, &bytes, &self.resource, heal, self.memory_share) {
+            Ok(()) => with,
+            Err(e) => {
+                self.stats.warnings.push(Report { step: self.step, at_ns: self.keeper.clock().now_ns(), code: e.code.as_str().to_string(), message: std::format!("the state is not saved from step {}: {}", self.step, e.message) });
+                plan
+            }
+        }
+    }
+
+    /// Every part's values before step `step` are saved, on its own device and where the plan says.
+    fn save(&mut self, step: u64, plan: &PartitionPlan) {
+        let state = self.live.state().expect("a model that reads its own outputs has a state").to_vec();
+        let mut on = std::mem::take(&mut self.saved.2);
+        on.resize(self.placed.len(), Vec::new());
+        for ((on, device), part) in on.iter_mut().zip(&self.placed).zip(&plan.parts) {
+            if let Some(d) = device {
+                *on = std::iter::once(d).chain(&part.checkpoint_on).cloned().collect();
+            }
+        }
+        self.saved = (step, state, on);
     }
 
     pub fn keeper(&mut self) -> &mut ResourceKeeper<C> {
@@ -222,6 +271,20 @@ impl<C: Clock> LiveRun<C> {
         for (p, to) in &moves {
             self.placed[*p] = to.clone();
         }
+        let mut written = self.plan_with_saves();
+        self.written = written.clone();
+        // what a lost device held of the last save is gone
+        let gone: Vec<&String> = rewrites.iter().filter_map(|r| if let Cause::DeviceLost(d) = &r.cause { Some(d) } else { None }).collect();
+        self.saved.2.iter_mut().for_each(|on| on.retain(|d| !gone.contains(&d)));
+        if lost && self.recurrent {
+            let whole = self.saved.0 > 0 && self.saved.2.iter().all(|on| !on.is_empty());
+            let (to, values) = if whole { (self.saved.0, self.saved.1.clone()) } else { (0, self.first.clone()) };
+            self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: to });
+            self.step = to;
+            self.live.set_state(values)?;
+            // everybody has these values now, and holds them where the new plan says
+            self.save(to, &written);
+        }
         let plan = self.live.plan();
         let units_of = |parts: &[usize]| -> Vec<u64> { parts.iter().flat_map(|&p| plan.parts[p].units.iter().flat_map(|&(a, b)| a..=b)).collect() };
         let changed = !revised.moved.is_empty() || plan.parts != before.parts || plan.interfaces != before.interfaces || plan.global != before.global || revised.stopped != self.stats_stopped(&before);
@@ -229,13 +292,7 @@ impl<C: Clock> LiveRun<C> {
         let (moved_units, stopped) = (units_of(&moved).len() as u64, units_of(&revised.stopped));
         let mut devices: Vec<String> = self.placed.iter().flatten().cloned().collect();
         devices.sort_by(|a, b| crate::device_map::id_order(a, b));
-        let mut written = plan.clone();
         written.decisions.push(kept_decision(&revised.moved, &revised.stopped));
-        if lost && self.recurrent {
-            self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: 0 });
-            self.step = 0;
-            self.live.set_state(self.first.clone())?;
-        }
         self.stats.switches.push(Switch { step: self.step, at_ns: of.at_ns, cause: of.cause, to: SwitchTo::Rebuilt, revision: revised.revision, changed, moved_units, devices });
         if changed {
             self.installed.push((self.stats.switches.len() - 1, written));
@@ -323,6 +380,16 @@ impl<C: Clock> LiveRun<C> {
             return Ok(Progress::Waiting);
         }
         let s = self.step;
+        if let Some(every) = self.saves.as_ref().filter(|_| self.recurrent).map(|x| x.0.checkpoint_interval.max(1)) {
+            if s > 0 && s % every == 0 && self.saved.0 != s {
+                let plan = self.written.clone();
+                if let Some(c) = &plan.checkpoint {
+                    self.stats.checkpoints.push(s);
+                    self.stats.checkpoint_bytes.push(c.bytes_per_checkpoint);
+                    self.save(s, &plan);
+                }
+            }
+        }
         let same = |single: &[f64], out: &[f64]| single.iter().zip(out).all(|(a, b)| b.is_nan() || a.to_bits() == b.to_bits());
         let (out, equal) = if self.recurrent {
             let from = self.live.state().expect("given at the start").to_vec();

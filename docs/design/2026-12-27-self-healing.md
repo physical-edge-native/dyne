@@ -168,9 +168,14 @@ per device), and one conversion per device that can be lost (the training time t
 answers after a loss). 
 `dyne run --runtime` on a converted directory does this (`heal_live`). It does not go through the split at all: the
 keeper sees the changes, `moves_of_parts` chooses the devices, and `sn::live` decides the neighbours again. Every plan
-it puts in place says in its decisions that it is not the plan of a split from the start. A conversion saves no states,
-so a model that reads its own outputs starts again from the first values when a part's device is lost; a part that
-waits keeps its first values then. A model with an input per step only computes the unfinished step again. Comparison
+it puts in place says in its decisions that it is not the plan of a split from the start. A model with an input per
+step only computes the unfinished step again. A model that reads its own outputs goes back to its last save if it was
+converted with `--recovery rollback`. What is saved is every part's own values, not its weights, and the plan counts
+the saves as for any other split. Without a save, or when no device is left that holds a part of it, the run starts
+again from the first values, which every device has; it does not stop, unlike other runs, since nothing is lost but
+time. A part that waits keeps the values the run went back to. A model that keeps nothing between two uses has nothing
+to save, and the options are refused. After `dyne replace` a model may no longer be shown to bear being used again and
+again; then its saves are dropped, and that is said. Comparison
 is with the same model, with the same neighbours, on one device, in every step. Not possible: `--record`, faults, lost
 messages by rate, and models converted with their weights kept.
 

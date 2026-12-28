@@ -248,7 +248,7 @@ pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replica
 }
 
 /// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again.
-fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
+pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
     let q = |s: &str| std::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let mut s = String::from("version: 1\n");
     s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
@@ -626,6 +626,15 @@ pub(crate) fn saves_of(dir: &Path, plan: &PartitionPlan) -> Result<Option<crate:
     let settings = healing_used(dir, plan)?;
     let recovery = settings.recovery_in(&plan.mode);
     Ok(Some(crate::verify_rules::Saves { settings, rollback: recovery == Recovery::Rollback, none: recovery == Recovery::None }))
+}
+
+/// How the state of the converted model in `dir` is saved; `None` if nothing is.
+pub(crate) fn saving_of(dir: &Path) -> Result<Option<HealSettings>, SplitError> {
+    if !dir.join("healing.yaml").exists() {
+        return Ok(None);
+    }
+    let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
+    Ok(Some(healing_of(dir, &plan)?.0).filter(|h| h.recovery == Some(Recovery::Rollback)))
 }
 
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
@@ -1150,6 +1159,7 @@ fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
         crate::error::write_file_atomic(&dir.join("resource.yaml"), r.to_yaml().as_bytes())?;
     }
     let live = crate::sn::live::Live::from_dir(dir)?;
+    let saving = saving_of(dir)?;
     let settings = crate::commands::RunSettings { steps: args.steps, input_seed: args.training.input_seed, ..Default::default() };
     let (first, steps, named) = live.first_input(dir, &settings)?;
     if steps == 0 {
@@ -1163,7 +1173,7 @@ fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
     let rate = crate::sn::run::rate_of(dir, plan)?;
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
-    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, steps, args.verify_single)?;
+    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, steps, args.verify_single)?.saving(saving)?;
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let (values, equal, parts, recurrent) = (run.values().to_vec(), run.equal_to_single(steps), run.plan().parts.len(), run.recurrent());
     let mut stats = run.finish()?;

@@ -154,3 +154,90 @@ fn a_model_with_an_input_per_step_loses_no_answer() {
     assert!(!fine && e.contains("flip_bit"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With its state saved, a model that reads its own outputs goes back to the last save and not to the start; the plan
+/// says what the saves take, and `dyne verify` and `dyne replace` know them.
+#[test]
+fn a_converted_model_goes_back_to_its_last_save() {
+    let dir = scratch("saves");
+    let plan_of = |out: &Path| dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    let bare = plan_of(&converted(&dir, &["--global", "forbid"]));
+    let out = converted(&dir, &["--global", "forbid", "--recovery", "rollback", "--checkpoint-interval", "8"]);
+    ok(&["verify", s(&out)]);
+    let plan = plan_of(&out);
+    // 64 places of one number of 8 bytes; a keeps the copies of b and c, and b the one of a
+    let state: Vec<u64> = plan.parts.iter().map(|p| p.units.iter().map(|&(a, b)| (b - a + 1) * 8).sum()).collect();
+    let held = [512, state[0] + state[1], state[2]];
+    let c = plan.checkpoint.clone().expect("the saves");
+    assert_eq!((c.interval_steps, c.bytes_per_checkpoint), (8, 512));
+    assert_eq!(c.held, ["a", "b", "c"].map(str::to_string).into_iter().zip(held).collect::<Vec<_>>());
+    for ((p, q), h) in plan.parts.iter().zip(&bare.parts).zip(held) {
+        assert_eq!((p.saved_states_bytes, p.memory_bytes), (h, q.memory_bytes + h));
+    }
+    assert_eq!((&plan.traffic, bare.checkpoint.is_none()), (&bare.traffic, true));
+    assert_eq!(dyne_split::sn::expected::expected_plan(&out, &plan).unwrap(), plan);
+
+    let (calm, stats, _) = run(&dir, &out, "");
+    assert!(stats.contains("\"checkpoints\":[8,16,24,32],\"checkpoint_bytes\":[512,512,512,512]"), "{stats}");
+    // to a free device: the same values, from step 16 on
+    let (moved, stats, _) = run(&dir, &out, &format!("{JOIN}\n  - {{step: 20, stop_device: b}}"));
+    assert!(stats.contains("\"to_step\":16}") && stats.contains("\"steps_computed\":45"), "{stats}");
+    assert_eq!(hash(&moved), hash(&calm));
+    // the plan put in place says where the saves are now: not on the lost device
+    let replan = std::fs::read_dir(out.join("replans")).unwrap().map(|f| f.unwrap().path()).max().unwrap();
+    let after = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(replan).unwrap()).unwrap();
+    assert!(after.checkpoint.unwrap().held.iter().all(|h| h.0 != "b") && after.parts.iter().all(|p| !p.checkpoint_on.contains(&"b".to_string())));
+    // no free device: the part waits with the values of the save, and no longer with the first ones
+    let (_, stats, _) = run(&dir, &out, "\n  - {step: 20, stop_device: b}");
+    let value = |t: &str, u: usize| t.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').nth(u).unwrap().parse::<f64>().unwrap();
+    let u = plan.parts[1].units[0].0 as usize;
+    let at_16 = {
+        ok(&["run", s(&out), "--steps", "16", "--runtime", s(&{
+            std::fs::write(dir.join("calm.yaml"), "version: 1\n").unwrap();
+            dir.join("calm.yaml")
+        }), "--stats", s(&dir.join("sixteen.json"))]);
+        value(&std::fs::read_to_string(dir.join("sixteen.json")).unwrap(), u)
+    };
+    assert_eq!(value(&stats, u).to_bits(), at_16.to_bits());
+    // both devices that held a's values are gone: from the start, with the same values in the end
+    let (both, stats, _) = run(&dir, &out, "\n  - {step: 3, heartbeat: d, declares: {class: cpu}, networks: [cable]}\n  - {step: 3, heartbeat: e, declares: {class: cpu}, networks: [cable]}\n  - {step: 20, stop_device: a}\n  - {step: 20, stop_device: b}");
+    assert!(stats.contains("\"to_step\":0}"), "{stats}");
+    assert_eq!(hash(&both), hash(&calm));
+
+    // with a part replaced it is not shown that the model may be used again and again: nothing is left to save, which
+    // is said, also at the second replacement
+    for part in ["0", "1"] {
+        assert!(ok(&["replace", s(&out), "--part", part, "--solver", s(&dir.join("heat.toml"))]).contains("not saved any more"));
+        assert!(plan_of(&out).checkpoint.is_none() && plan_of(&out).parts[0].saved_states_bytes == 0 && !out.join("healing.yaml").exists());
+        ok(&["verify", s(&out)]);
+    }
+    // where repeating it was allowed, the saves stay
+    let allowed = converted(&dir, &["--global", "forbid", "--recovery", "rollback", "--allow-unverified"]);
+    let before = plan_of(&allowed).checkpoint;
+    ok(&["replace", s(&allowed), "--part", "0", "--solver", s(&dir.join("heat.toml"))]);
+    assert!(before.is_some() && plan_of(&allowed).checkpoint == before);
+    ok(&["verify", s(&allowed)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What cannot be saved is said, and nothing is written.
+#[test]
+fn a_conversion_without_a_state_has_nothing_to_save() {
+    let dir = scratch("nothing");
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    let out = dir.join("out");
+    let refused = |more: &[&str], code: &str, named: &str| {
+        let o = dyne(&[&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--ai-mode", "structure-native", "-o", s(&out)][..], more].concat());
+        let e = text(&o.stderr);
+        assert!(!o.status.success() && e.contains(code) && e.contains(named) && !out.exists(), "{more:?}: {e}");
+    };
+    // trained weights, whose repetition nobody examined or allowed: such a model is used once at a time
+    let trained = ["--direct-conversion", "forbid", "--max-steps", "3", "--metric-threshold", "none", "--data-gen", "seed=3,count=16"];
+    refused(&[&trained[..], &["--recovery", "rollback"]].concat(), "E_BAD_INPUT", "nothing to save");
+    refused(&["--recovery", "reconstruct"], "E_MODE_UNSUPPORTED", "made up");
+    refused(&["--recovery", "none", "--replicas", "2"], "E_BAD_INPUT", "no effect");
+    refused(&["--checkpoint-interval", "0"], "E_BAD_INPUT", "--checkpoint-interval");
+    refused(&["--global-replica"], "E_BAD_INPUT", "--global-replica");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

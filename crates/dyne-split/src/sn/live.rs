@@ -70,6 +70,20 @@ impl Live {
         &self.converted.plan
     }
 
+    /// The bytes of every part's state ([`Converted::state_bytes`]).
+    pub fn state_bytes(&self) -> SplitResult<Option<Vec<u64>>> {
+        self.converted.state_bytes()
+    }
+
+    /// Takes the saves out of the plan: they are where the parts were, and the parts can move. Who runs the model
+    /// works them out for every plan ([`crate::heal_live`]).
+    pub(crate) fn without_saves(&mut self) {
+        for plan in [&mut self.converted.plan, &mut self.loaded.plan] {
+            plan.parts.iter_mut().for_each(|p| *p = p.without_saves());
+            plan.checkpoint = None;
+        }
+    }
+
     /// The model with its present neighbours, for writing it out ([`Converted::write`]).
     pub fn converted(&self) -> &Converted {
         &self.converted
