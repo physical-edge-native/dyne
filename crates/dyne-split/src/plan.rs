@@ -879,11 +879,8 @@ pub fn build_plan_with_means(
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
     let both_compute = options.values_in_fixed_point && m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
-    // a cut coupling without bytes still goes its way: what it sends is counted with the coupling back (the sums of a
-    // training step, [`crate::opcoupling::Sums`])
-    let without_bytes: alloc::collections::BTreeSet<(usize, usize)> = demand.edges.iter().filter(|e| e.bytes == 0).map(|e| (m.part[e.src], m.part[e.dst])).filter(|(from, to)| from != to).collect();
     for i in &m.interfaces {
-        let direction = match (i.a_to_b.bytes > 0 || without_bytes.contains(&(i.a, i.b)), i.b_to_a.bytes > 0 || without_bytes.contains(&(i.b, i.a))) {
+        let direction = match (i.a_to_b.bytes > 0, i.b_to_a.bytes > 0) {
             (true, false) => Flow::AToB,
             (false, true) => Flow::BToA,
             _ => Flow::Both,

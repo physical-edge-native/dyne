@@ -247,6 +247,9 @@ pub struct DemandSends {
     pub readers: Vec<(usize, usize)>,
     /// How many of `bytes` only pass through the receiver ([`crate::coupling::Sends::passing`]).
     pub passing: u64,
+    /// How many of `bytes` go the other way ([`crate::coupling::Sends::returned`]). A split is judged by what two parts
+    /// exchange, both ways together; only the description of an interface tells the ways apart.
+    pub returned: u64,
 }
 
 impl Demand {
@@ -318,6 +321,12 @@ impl Demand {
             return None;
         }
         Some(own.iter().filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum())
+    }
+
+    /// How many of the bytes of [`Demand::listed_bytes`] go from `to` to the unit.
+    fn returned_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> u64 {
+        let own = self.entries(src).iter().filter(|x| x.returned > 0);
+        own.filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.returned).sum()
     }
 }
 
@@ -4409,6 +4418,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             }
         }
     }
+    let any_returned = demand.sends.iter().any(|x| x.returned > 0);
     let counted = !demand.held.is_empty() || demand.sends.iter().any(|x| x.passing > 0);
     if counted {
         // values held for a time, or only passing through, do not add up: the evaluation has the device's figure
@@ -4432,7 +4442,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
                 phase_steps: if x.fast_to_slow[k] { period_steps - 1 } else { 0 },
             }
         };
-        let (a_to_b, b_to_a) = (direction(0), direction(1));
+        let (mut a_to_b, mut b_to_a) = (direction(0), direction(1));
         // room for what a part is sent (one value per sender where the units' memory holds the rest)
         let room = |k: usize, d: &Direction| -> u64 {
             if demand.received_in_units {
@@ -4445,14 +4455,21 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             parts[b].memory_bytes += room(0, &a_to_b);
             parts[a].memory_bytes += room(1, &b_to_a);
         }
+        // what goes the other way than the values it is listed with
+        if any_returned {
+            let returned = |k: usize, to: usize| x.values[k].keys().map(|&u| demand.returned_bytes(u, to, &|w| part[w])).sum::<u64>();
+            let (from_b, from_a) = (returned(0, b), returned(1, a));
+            a_to_b.bytes = a_to_b.bytes - from_b + from_a;
+            b_to_a.bytes = b_to_a.bytes - from_a + from_b;
+        }
         let variables = if x.flux { x.faces.len() as u64 } else { (a_to_b.units.len() + b_to_a.units.len()) as u64 };
         // bits per second on every network of the path, per direction: every value at its own period
         let mut bytes_per_second = Ratio::ZERO;
-        for (k, dir) in [&a_to_b, &b_to_a].into_iter().enumerate() {
-            if dir.bytes == 0 {
+        for k in 0..2 {
+            let rated = x.flux_rated[k] + x.values[k].iter().map(|(u, &v)| v as u128 * (ctx.interval_lcm / x.unit_period[k][u]) as u128).sum::<u128>();
+            if rated == 0 {
                 continue;
             }
-            let rated = x.flux_rated[k] + x.values[k].iter().map(|(u, &v)| v as u128 * (ctx.interval_lcm / x.unit_period[k][u]) as u128).sum::<u128>();
             let add = ratio(rated * 8 * step_rate.num(), step_rate.den() * ctx.interval_lcm as u128);
             bytes_per_second = bytes_per_second.checked_add(ratio(rated * step_rate.num(), step_rate.den() * ctx.interval_lcm as u128)).expect("an interface's load fits");
             for &nw in &path.networks {
@@ -4634,7 +4651,7 @@ impl Demand {
                 .collect(),
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             held: graph.held().iter().map(|h| DemandHeld { unit: h.unit as usize, bytes: h.bytes, first: h.first, last: h.last }).collect(),
-            sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect(), passing: x.passing }).collect(),
+            sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect(), passing: x.passing, returned: x.returned }).collect(),
             received_in_units: false,
         }
     }

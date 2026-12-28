@@ -157,7 +157,8 @@ fn count_graph(g: &dyne_split::coupling::CouplingGraph, device: &[usize], device
     for s in g.sends() {
         let from = device[s.src as usize];
         for to in (0..devices).filter(|&to| to != from && (0..device.len()).any(|u| device[u] == to && s.read_by(u as u64))) {
-            out[from * devices + to] += s.bytes;
+            out[from * devices + to] += s.bytes - s.returned;
+            out[to * devices + from] += s.returned;
         }
     }
     for e in g.couplings().iter().filter(|e| !g.sends().iter().any(|s| s.src == e.src)) {
@@ -260,10 +261,12 @@ fn a_training_graph_states_the_bytes_of_the_step() {
                         }
                     }
                     assert_eq!(dyne_split::train_traffic::both_directions(&c, &of_unit, devices), sent, "{name}, {grain:?}: {devices} devices, assignment {k}, sums");
-                    let of_graph = count_graph(&c.graph, &of_unit, devices);
-                    for &(a, b, forward, back) in &sent {
-                        assert_eq!(of_graph[a * devices + b] + of_graph[b * devices + a], forward + back, "{name}, {grain:?}: {devices} devices, assignment {k}, sums in the graph");
+                    let mut one_way = vec![0u64; devices * devices];
+                    for (at, bytes) in one_way.iter_mut().enumerate().filter(|x| x.0 / devices < step.devices && x.0 % devices < step.devices) {
+                        let at = at / devices * step.devices + at % devices;
+                        *bytes = step.forward_bytes[at] + step.backward_bytes[at] + step.update_bytes[at];
                     }
+                    assert_eq!(count_graph(&c.graph, &of_unit, devices), one_way, "{name}, {grain:?}: {devices} devices, assignment {k}, sums in the graph");
                 }
             }
         }

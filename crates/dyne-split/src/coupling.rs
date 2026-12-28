@@ -372,17 +372,26 @@ pub struct Sends {
     /// largest message of such bytes from one unit, or for one piece of it ([`crate::matching::PASSING_PIECE`]), not
     /// for all of them.
     pub passing: u64,
+    /// How many of `bytes` go the other way: every part with a reader sends them once to the part of `src`, however many
+    /// readers it has (the sums of gradient terms of a training step, [`crate::opcoupling::Sums`]). The couplings from
+    /// `src` count them too, so a coupling's bytes are what the two units' parts exchange.
+    pub returned: u64,
 }
 
 impl Sends {
     /// From the readers themselves, in increasing order without repeats.
     pub fn of_units(src: UnitId, bytes: u64, readers: impl IntoIterator<Item = UnitId>) -> Sends {
-        Sends { src, bytes, readers: ranges_of(readers), passing: 0 }
+        Sends { src, bytes, readers: ranges_of(readers), passing: 0, returned: 0 }
     }
 
     /// The entry with `passing` of its bytes only passing through.
     pub fn with_passing(self, passing: u64) -> Sends {
         Sends { passing, ..self }
+    }
+
+    /// The entry with `returned` of its bytes going the other way.
+    pub fn with_returned(self, returned: u64) -> Sends {
+        Sends { returned, ..self }
     }
 
     /// Whether `u` reads these values.
@@ -658,6 +667,9 @@ impl CouplingGraph {
             }
             if e.passing > e.bytes {
                 return wrong("more bytes pass through than are sent");
+            }
+            if e.returned > e.bytes {
+                return wrong("more bytes go the other way than are exchanged");
             }
             if i > 0 && (sends[i - 1].src, &sends[i - 1].readers) == (e.src, &e.readers) {
                 return wrong("two entries of one unit have the same readers: they are one entry");

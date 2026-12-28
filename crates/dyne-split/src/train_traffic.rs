@@ -16,8 +16,8 @@
 //! that give the terms as readers: a coupling's bytes are then those of both directions, which is what a split is
 //! evaluated with (a link carries what its two devices exchange), and the room for the sums is counted where they are
 //! added up. The coupling back has no bytes of its own; it says that the two units wait for each other.
-//! In a plan the bytes from one part to the other (`bytes_a_to_b`, `bytes_b_to_a`) are listed the same way; their sum, and
-//! `training`, are what the step exchanges.
+//! The entry says how many of its bytes go back ([`crate::coupling::Sends::returned`]), so that a plan states what each part
+//! sends the other.
 //!
 //! Both are counted while the graph is built ([`crate::opcoupling`]), by whole rows where units hold rows, so that a model
 //! need not be walked product by product. [`with_training_traffic`] adds them to the graph: couplings from the reader back to the unit that computed the
@@ -83,22 +83,23 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     }
     // bytes, and how many of them only pass through the receiver: a gradient term is added to its sum on arrival, an
     // updated number takes the place of the old one; the forward values are kept for the backward pass
-    let mut sent: BTreeMap<(UnitId, Vec<UnitId>), (u64, u64)> = forward(&c.graph).into_iter().map(|(k, b)| (k, (b, 0))).collect();
+    // (and how many go the other way: the sums)
+    let mut sent: BTreeMap<(UnitId, Vec<UnitId>), (u64, u64, u64)> = forward(&c.graph).into_iter().map(|(k, b)| (k, (b, 0, 0))).collect();
     for s in &c.training {
-        let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0));
-        *e = (e.0 + s.bytes, e.1 + s.bytes);
+        let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0, 0));
+        *e = (e.0 + s.bytes, e.1 + s.bytes, e.2);
     }
     // a sum is listed the other way round, at the unit it is for: what two parts exchange counts both ways together. Room
     // for it is needed where it is added up, with the reader, so there it does not only pass through
     for (sums, passes) in [(&c.sums.values, 0), (&c.sums.parameters, 1)] {
         for s in sums {
-            let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0));
-            *e = (e.0 + s.bytes, e.1 + passes * s.bytes);
+            let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0, 0));
+            *e = (e.0 + s.bytes, e.1 + passes * s.bytes, e.2 + s.bytes);
         }
     }
     let mut bytes: BTreeMap<(UnitId, UnitId), u64> = BTreeMap::new();
     let mut entries_of: BTreeMap<UnitId, usize> = BTreeMap::new();
-    for ((src, readers), (b, _)) in &sent {
+    for ((src, readers), (b, _, _)) in &sent {
         *entries_of.entry(*src).or_insert(0) += 1;
         for &r in readers {
             *bytes.entry((*src, r)).or_insert(0) += b;
@@ -123,7 +124,7 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     let rest = known.iter().filter(|(pair, _)| !bytes.contains_key(pair)).map(|(_, &x)| x);
     let couplings: Vec<Coupling> = couplings.into_iter().chain(rest).collect();
     // a unit that sends one thing only needs no entry: its couplings say it all, unless some of it passes through
-    let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), (_, passing))| entries_of[src] > 1 || *passing > 0).map(|((src, readers), (b, passing))| Sends::of_units(src, b, readers).with_passing(passing)).collect();
+    let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), (_, passing, returned))| entries_of[src] > 1 || *passing > 0 || *returned > 0).map(|((src, readers), (b, passing, returned))| Sends::of_units(src, b, readers).with_passing(passing).with_returned(returned)).collect();
     c.graph = CouplingGraph::new(c.graph.fields().to_vec(), c.graph.units().to_vec(), couplings)
         .and_then(|x| x.with_shared(c.graph.shared().to_vec()))
         .and_then(|x| x.with_held(c.graph.held().to_vec()))
@@ -152,7 +153,10 @@ pub fn bytes_between(graph: &CouplingGraph, part_of_unit: &[usize], parts: usize
         for s in mine {
             let reached: BTreeSet<usize> = s.readers.iter().flat_map(|&(a, b)| a..=b).map(|r| part_of_unit[r as usize]).collect();
             for p in reached {
-                to[p] += s.bytes;
+                to[p] += s.bytes - s.returned;
+                if p != from {
+                    out[p * parts + from] += s.returned;
+                }
             }
         }
         for (p, b) in to.into_iter().enumerate().filter(|x| x.0 != from) {

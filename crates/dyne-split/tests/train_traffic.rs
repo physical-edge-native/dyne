@@ -101,6 +101,13 @@ fn check(g: &OpGraph, grain: Grain, exact: bool) {
             assert!(step.backward_bytes.iter().sum::<u64>() <= terms.backward_bytes.iter().sum());
             let counted = bytes_between(&c.graph, &part, parts);
             let both = |m: &[u64], a: usize, b: usize, n: usize| if b < n { m[a * n + b] + m[b * n + a] } else { 0 };
+            for a in 0..step.devices {
+                for b in 0..step.devices {
+                    let (k, said) = (a * step.devices + b, counted[a * parts + b]);
+                    let sent = step.forward_bytes[k] + step.backward_bytes[k] + step.update_bytes[k];
+                    assert!(if exact { said == sent } else { said >= sent }, "{grain:?}, {parts} parts, {a} to {b}, sums: the graph says {said}, the step sent {sent}");
+                }
+            }
             for (a, b, forward, backward) in dyne_split::train_traffic::both_directions(&c, &part, parts) {
                 assert_eq!(forward + backward, both(&counted, a, b, parts), "{grain:?}, parts {a} and {b}, sums");
                 assert_eq!(forward, both(&step.forward_bytes, a, b, step.devices) + both(&step.update_bytes, a, b, step.devices), "{grain:?}, parts {a} and {b}, sums");

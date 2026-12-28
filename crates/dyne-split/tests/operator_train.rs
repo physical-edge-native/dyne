@@ -51,6 +51,15 @@ fn both_guarantees(optimizer: &str) {
         // what went forward and back is on the interfaces, and the plan survives its file
         assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0)), "{}", three.text);
         assert_eq!(three.text.matches("bytes of gradient terms backward").count(), plan.interfaces.iter().filter(|i| i.training.is_some()).count());
+        // and in the plan each way by itself, as the step sends it (which only the split decides)
+        let Source::Operators { graph: g, .. } = &source else { unreachable!() };
+        let data = |v: usize| dyne_split::onnx_run::Tensor { name: String::new(), dtype: dyne_split::onnx_run::Dtype::F32, dims: g.values[v].dims.clone(), data: vec![0.5; g.values[v].len()] };
+        let points = three.partitioned.operators.as_ref().unwrap().device_of_point(&three.partitioned.matching.part).unwrap();
+        let step = dyne_split::oprun::sgd_step_split_in(g, &points, &[data(g.inputs[0])], &[data(g.outputs[0])], 0.1, 0, dyne_split::train::TrainGuarantee::from_name(guarantee).unwrap()).unwrap();
+        for i in &plan.interfaces {
+            let sent = |a: usize, b: usize| [&step.forward_bytes, &step.backward_bytes, &step.update_bytes].iter().map(|m| m[a * step.devices + b]).sum::<u64>();
+            assert_eq!((i.exchange.bytes_a_to_b, i.exchange.bytes_b_to_a), (sent(i.a, i.b), sent(i.b, i.a)), "{guarantee}, interface {}", i.id);
+        }
         // the split alone says the same as the steps
         let mut wanted = settings(optimizer, guarantee);
         wanted.task = "train".to_string();
