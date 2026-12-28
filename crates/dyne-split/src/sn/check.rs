@@ -1,7 +1,8 @@
 //! The structural check of a converted model, by following dependencies (issue #561).
 //!
-//! The check reads the model's wiring (which values each computation reads) and never evaluates a Jacobian at a
-//! point: a number that happens to be zero at one point proves nothing about the structure.
+//! The check reads the model's wiring (which values each computation reads), or marks values and follows the marks,
+//! and never evaluates a Jacobian at a point: a number that happens to be zero at one point proves nothing about the
+//! structure.
 //!
 //! With the global model's corrections and every interface input taken as independent inputs:
 //!
@@ -130,8 +131,20 @@ pub fn check(model: &Model, interfaces: &[(usize, usize)], summary_limit: usize)
             }
         }
     }
-    // 3. a summary reads its own part: the places `Model::summaries` sums over
-    let summary_of_own_part = (0..model.parts).all(|p| model.places_of(p).iter().all(|&i| part[i] == p));
+    // 3. a summary reads its own part: every value of another place is marked with not-a-number, which no sum or
+    // product loses, so the function that makes the summary shows whether it read one
+    let own_only = |p: usize| {
+        let mut u = vec![f64::NAN; n * model.values_in];
+        for i in (0..n).filter(|&i| part[i] == p) {
+            u[i * model.values_in..(i + 1) * model.values_in].fill(1.0);
+        }
+        !model.summary_of(p, &u).iter().any(|v| v.is_nan())
+    };
+    let mut summary_of_own_part = true;
+    for p in (0..model.parts).filter(|&p| !own_only(p)) {
+        summary_of_own_part = false;
+        violations.push(format!("the summary of part {p} reads a value of another part"));
+    }
     // 4. the global model's only inputs are the summaries (its function takes nothing else), of the right size
     let summary_dim = model.summary.dim();
     let global_reads_summaries_only = match &model.global {
@@ -153,4 +166,27 @@ pub fn check(model: &Model, interfaces: &[(usize, usize)], summary_limit: usize)
         None => false,
     };
     Structure { own_and_interfaces_only, reach_within_rounds, summary_of_own_part, global_reads_summaries_only, summary_dim, summary_limit, violations }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sn::model::Summary;
+    use crate::sn::{convert, Data, Distribution, LinearModel, Original, Places, Settings};
+    use std::prelude::v1::*;
+
+    #[test]
+    fn a_summary_that_would_read_more_than_its_part_is_found() {
+        let n = 8;
+        let rows = (0..n).map(|i| vec![(i, 0.5)]).collect();
+        let original = Original::Linear(LinearModel { format: crate::num::Format::F64, inputs: n, rows, constant: vec![0.0; n] });
+        let s = Settings { metric_threshold: None, data: Data::generated(1, 16, Distribution::Uniform), ..Settings::default() };
+        let c = convert(&original, &Places::sequence(n).unwrap(), &crate::device_map::DeviceMapInput::from_nodes(2).unwrap(), &s).unwrap();
+        let pairs = [(0, 1)];
+        assert!(super::check(&c.model, &pairs, 8).summary_of_own_part);
+        // a projection that gives no number is no proof that only own values were read
+        let mut wrong = c.model.clone();
+        wrong.summary = Summary { dim: 1, projection: vec![f64::NAN] };
+        let found = super::check(&wrong, &pairs, 8);
+        assert!(!found.summary_of_own_part && !found.neighbor_only(true) && found.violations.iter().any(|v| v.contains("summary of part")));
+    }
 }
