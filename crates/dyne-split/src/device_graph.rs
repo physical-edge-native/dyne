@@ -25,11 +25,12 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use crate::device_map::{bad_input, decimal, DeviceClass, Location, NetworkKind, Numeric, Signed};
 use crate::error::{ErrorCode, Json, SplitError};
@@ -212,7 +213,18 @@ impl DeviceGraph {
 
     /// [`DeviceGraph::new`] with a sharing model other than the default.
     pub fn new_with(resource: &Resource, sharing: &Sharing) -> Result<DeviceGraph, SplitError> {
-        let index = |id: &str| resource.devices.iter().position(|d| d.id == id).expect("a resource's networks name its devices");
+        let by_id: BTreeMap<&str, usize> = resource.devices.iter().enumerate().map(|(i, d)| (d.id.as_str(), i)).collect();
+        let index = |id: &str| *by_id.get(id).expect("a resource's networks name its devices");
+        // the networks of every device, also of one that does not answer, in increasing order
+        let mut on: Vec<Vec<usize>> = vec![Vec::new(); resource.devices.len()];
+        for (k, n) in resource.networks.iter().enumerate() {
+            for d in &n.devices {
+                let list = &mut on[index(d)];
+                if list.last() != Some(&k) {
+                    list.push(k);
+                }
+            }
+        }
         let networks: Vec<GraphNetwork> = resource
             .networks
             .iter()
@@ -233,7 +245,8 @@ impl DeviceGraph {
         let devices: Vec<GraphDevice> = resource
             .devices
             .iter()
-            .map(|d| GraphDevice {
+            .zip(on)
+            .map(|(d, networks)| GraphDevice {
                 id: d.id.clone(),
                 class: d.class,
                 flops: d.flops,
@@ -246,7 +259,7 @@ impl DeviceGraph {
                 runtimes: d.runtimes_in_force(),
                 location: d.location,
                 alive: d.observed.alive,
-                networks: (0..resource.networks.len()).filter(|&k| resource.networks[k].devices.contains(&d.id)).collect(),
+                networks,
             })
             .collect();
         let n = devices.len();
@@ -256,15 +269,38 @@ impl DeviceGraph {
         for net in &g.networks {
             per_bit.push(if net.effective_bps.is_zero() { None } else { Some(Rational::ONE.checked_div(net.effective_bps).ok_or_else(too_large)?) });
         }
+        // Devices on the same networks share one search, that of the first of them, `s`. No best path from `s` goes
+        // through another of them, `a`: `s` is on the next network itself, and a hop less is a smaller label. So the
+        // paths from `a` are those from `s` with `a` in the place of `s`, in the same order, and `a` is never on them.
+        let mut searched: BTreeMap<Vec<usize>, [Vec<Option<Cost>>; 2]> = BTreeMap::new();
         for a in 0..n {
-            for by_power in [false, true] {
-                let best = g.shortest(a, &per_bit, by_power)?;
-                for (b, cost) in best.into_iter().enumerate().skip(a) {
+            if !g.devices[a].alive {
+                let stay = Some(Route { devices: vec![a], networks: Vec::new() });
+                (g.routes[a * n + a], g.power_routes[a * n + a]) = (stay.clone(), stay);
+                continue;
+            }
+            if !searched.contains_key(&g.devices[a].networks) {
+                let found = [g.shortest(a, &per_bit, false)?, g.shortest(a, &per_bit, true)?];
+                // the sums the accessors return must fit too, from either end (one network's own numbers always do)
+                for c in found.iter().flat_map(|best| best.iter().skip(a + 1)).flatten().filter(|c| c.hops > 1) {
+                    let there = Route { devices: Vec::new(), networks: c.networks.clone() };
+                    let back = Route { devices: Vec::new(), networks: c.networks.iter().rev().copied().collect() };
+                    for r in [&there, &back] {
+                        g.sum(r, |k| g.networks[k].energy_j_per_bit).ok_or_else(too_large)?;
+                        g.sum(r, |k| per_bit[k].expect("a network on a path carries data")).ok_or_else(too_large)?;
+                        g.sum(r, |k| g.networks[k].latency_s).ok_or_else(too_large)?;
+                    }
+                }
+                searched.insert(g.devices[a].networks.clone(), found);
+            }
+            let found = &searched[&g.devices[a].networks];
+            for (best, table) in found.iter().zip([&mut g.routes, &mut g.power_routes]) {
+                table[a * n + a] = Some(Route { devices: vec![a], networks: Vec::new() });
+                for (b, cost) in best.iter().enumerate().skip(a + 1) {
                     if let Some(c) = cost {
-                        let back = Route { devices: c.devices.iter().rev().copied().collect(), networks: c.networks.iter().rev().copied().collect() };
-                        let there = Route { devices: c.devices, networks: c.networks };
-                        let table = if by_power { &mut g.power_routes } else { &mut g.routes };
-                        table[b * n + a] = Some(back);
+                        let mut there = Route { devices: c.devices.clone(), networks: c.networks.clone() };
+                        there.devices[0] = a;
+                        table[b * n + a] = Some(Route { devices: there.devices.iter().rev().copied().collect(), networks: there.networks.iter().rev().copied().collect() });
                         table[a * n + b] = Some(there);
                     }
                 }
@@ -286,46 +322,45 @@ impl DeviceGraph {
             }
             g.cloud[a] = best.map(|(_, c)| c);
         }
-        // the sums the accessors return must fit too
-        for r in g.routes.iter().chain(&g.power_routes).flatten() {
-            g.sum(r, |k| g.networks[k].energy_j_per_bit).ok_or_else(too_large)?;
-            g.sum(r, |k| per_bit[k].expect("a network on a path carries data")).ok_or_else(too_large)?;
-            g.sum(r, |k| g.networks[k].latency_s).ok_or_else(too_large)?;
-        }
         Ok(g)
     }
 
     /// The best path from `src` to every device (the order of the module's description): Dijkstra's algorithm
     /// with the whole path in the label, so that ties are settled the same way everywhere. With `by_power` the
     /// summed energy per bit is compared first, and the usual order settles ties.
+    ///
+    /// Every network is crossed once, from the first of its devices that is settled. A device of the network settled
+    /// later has a larger label; the network adds the same energy, time, latency and hop to both, and of two
+    /// different lists of devices the smaller stays smaller with the same device added, so nothing better can come
+    /// from it. One search therefore takes the sum of the networks' sizes, not of their squares.
     fn shortest(&self, src: usize, per_bit: &[Option<Rational>], by_power: bool) -> Result<Vec<Option<Cost>>, SplitError> {
         let n = self.devices.len();
         let mut best: Vec<Option<Cost>> = vec![None; n];
         let mut done = vec![false; n];
-        best[src] = Some(Cost { energy: Rational::ZERO, bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
+        let mut crossed = vec![false; self.networks.len()];
+        let start = Cost { energy: Rational::ZERO, bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() };
+        best[src] = Some(start.clone());
         if !self.devices[src].alive {
             return Ok(best);
         }
-        loop {
-            let mut u = None;
-            for v in 0..n {
-                if !done[v] && best[v].is_some() && u.is_none_or(|u: usize| best[v] < best[u]) {
-                    u = Some(v);
-                }
+        let mut waiting = BinaryHeap::from([Reverse((start, src))]);
+        while let Some(Reverse((from, u))) = waiting.pop() {
+            // a label that a better one has replaced since comes out after that one
+            if done[u] {
+                continue;
             }
-            let Some(u) = u else { break };
             done[u] = true;
-            let from = best[u].clone().expect("a chosen device has a label");
             for &k in &self.devices[u].networks {
                 let Some(bit) = per_bit[k] else { continue };
+                if crossed[k] {
+                    continue;
+                }
+                crossed[k] = true;
                 let net = &self.networks[k];
                 let bit_s = from.bit_s.checked_add(bit).ok_or_else(too_large)?;
                 let latency_s = from.latency_s.checked_add(net.latency_s).ok_or_else(too_large)?;
                 let energy = if by_power { from.energy.checked_add(net.energy_j_per_bit).ok_or_else(too_large)? } else { Rational::ZERO };
-                for &v in &net.devices {
-                    if done[v] {
-                        continue;
-                    }
+                for &v in net.devices.iter().filter(|&&v| !done[v]) {
                     // compare before building the candidate's lists
                     let head = (&energy, &bit_s, &latency_s, &(from.hops + 1));
                     if let Some(old) = &best[v] {
@@ -337,6 +372,7 @@ impl DeviceGraph {
                     cand.devices.push(v);
                     cand.networks.push(k);
                     if best[v].as_ref().is_none_or(|old| cand < *old) {
+                        waiting.push(Reverse((cand.clone(), v)));
                         best[v] = Some(cand);
                     }
                 }
@@ -670,5 +706,97 @@ pub fn target_numeric(device: Numeric, model: Option<Numeric>) -> Numeric {
     match model {
         Some(m @ (Numeric::F32 | Numeric::F64)) => m,
         _ => device,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The search as it was written first: every settled device tries every device of its networks.
+    fn by_every_pair(g: &DeviceGraph, src: usize, by_power: bool) -> Vec<Option<Route>> {
+        let mut best: Vec<Option<Cost>> = vec![None; g.len()];
+        let mut done = vec![false; g.len()];
+        best[src] = Some(Cost { energy: Rational::ZERO, bit_s: Rational::ZERO, latency_s: Rational::ZERO, hops: 0, devices: vec![src], networks: Vec::new() });
+        while let Some(u) = (0..g.len()).filter(|&v| g.devices[src].alive && !done[v] && best[v].is_some()).min_by(|&a, &b| best[a].cmp(&best[b])) {
+            done[u] = true;
+            let from = best[u].clone().unwrap();
+            for &k in g.devices[u].networks.iter().filter(|&&k| !g.networks[k].effective_bps.is_zero()) {
+                let net = &g.networks[k];
+                for &v in net.devices.iter().filter(|&&v| !done[v]) {
+                    let mut c = from.clone();
+                    c.energy = if by_power { c.energy.checked_add(net.energy_j_per_bit).unwrap() } else { c.energy };
+                    c.bit_s = c.bit_s.checked_add(Rational::ONE.checked_div(net.effective_bps).unwrap()).unwrap();
+                    c.latency_s = c.latency_s.checked_add(net.latency_s).unwrap();
+                    c.hops += 1;
+                    c.devices.push(v);
+                    c.networks.push(k);
+                    if best[v].as_ref().is_none_or(|old| c < *old) {
+                        best[v] = Some(c);
+                    }
+                }
+            }
+        }
+        best.into_iter().map(|c| c.map(|c| Route { devices: c.devices, networks: c.networks })).collect()
+    }
+
+    #[test]
+    fn one_crossing_per_network_gives_the_routes_of_every_pair() {
+        let mut state = 1u64;
+        let mut draw = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let (mut relayed, mut tied, mut unreachable, mut differs) = (0, 0, 0, 0);
+        for _ in 0..300 {
+            let (n, m) = (2 + draw(9), 1 + draw(7));
+            // few different numbers, zeros among them, so that ties are common
+            let mut yaml = String::from("networks:\n");
+            for k in 0..m {
+                // the last three devices are often on the same networks
+                let mut members: Vec<u64> = (0..n).filter(|_| draw(3) == 0).collect();
+                if n > 5 && draw(4) > 0 {
+                    members.retain(|&d| d < n - 3);
+                    if draw(2) == 0 {
+                        members.extend(n - 3..n);
+                    }
+                }
+                if members.len() < 2 {
+                    members = vec![0, 1 + draw(n - 1)];
+                }
+                let list: Vec<String> = members.iter().map(|d| format!("d{d}")).collect();
+                yaml += &format!(
+                    "  - {{id: n{k}, kind: {}, bandwidth_bps: {}, latency_s: {}, energy_j_per_bit: {}, devices: [{}]}}\n",
+                    ["wired", "wireless"][draw(2) as usize], 1 + draw(2), draw(2), draw(3), list.join(", ")
+                );
+            }
+            yaml += "devices:\n";
+            for d in 0..n {
+                yaml += &format!("  - {{id: d{d}, class: cpu}}\n");
+            }
+            let mut resource = crate::device_map::DeviceMapInput::from_yaml(&yaml).and_then(|i| i.resource()).unwrap_or_else(|e| panic!("{e}\n{yaml}"));
+            if draw(3) == 0 {
+                let last = resource.devices.len() - 1;
+                resource.devices[last].observed.alive = false;
+            }
+            let g = DeviceGraph::new(&resource).unwrap();
+            for a in 0..g.len() {
+                for by_power in [false, true] {
+                    for (b, want) in by_every_pair(&g, a, by_power).into_iter().enumerate().skip(a) {
+                        let got = if by_power { g.power_route(a, b) } else { g.route(a, b) };
+                        assert_eq!(got, want.as_ref(), "{a} to {b}, by power {by_power}\n{yaml}");
+                        relayed += usize::from(got.is_some_and(|r| r.hops() > 1));
+                        unreachable += usize::from(got.is_none());
+                    }
+                }
+                for b in a + 1..g.len() {
+                    differs += usize::from(g.route(a, b) != g.power_route(a, b));
+                    let shared = g.devices[a].networks.iter().filter(|k| g.devices[b].networks.contains(k)).count();
+                    tied += usize::from(shared > 1);
+                }
+            }
+        }
+        // the cases are not all of one kind
+        assert!(relayed > 500 && tied > 500 && unreachable > 500 && differs > 100, "{relayed} {tied} {unreachable} {differs}");
     }
 }

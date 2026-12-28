@@ -136,11 +136,13 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
 
 
 def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=None, train_guarantee=None,
-          input_seed=None, target_seed=None, verify_single=False, settings=None):
+          input_seed=None, target_seed=None, verify_single=False, settings=None, inputs=None, input_ranges=None):
     """`dyne train <model.dynm> --devices <devices> -o <output>`: splits the network for training and runs
     training steps on the split (the mean of the squared errors on one batch drawn from the two seeds). Returns the
     output directory as a `Partitioned`; its `training.json` holds the losses and the hash of the parameters. With
-    `verify_single`, a run that does not keep its guarantee is a DyneError."""
+    `verify_single`, a run that does not keep its guarantee, or is not finite, is a DyneError. For an ONNX model,
+    `inputs` is a folder with the batch's `input_<i>.pb`; without it `input_ranges`, a dict `{name: (lo, hi)}`, gives
+    the ranges its whole-number inputs are drawn from (0 without a range)."""
     args = ["train", model, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
@@ -148,11 +150,19 @@ def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=N
                         ("--train-guarantee", train_guarantee), ("--input-seed", input_seed), ("--target-seed", target_seed)):
         if value is not None:
             args += [name, str(value)]
+    args += _batch(inputs, input_ranges)
     if verify_single:
         args += ["--verify-single"]
     for key, value in (settings or {}).items():
         args += ["--set", "{}={}".format(key, value)]
     return Partitioned(output, _call(*args))
+
+
+def _batch(inputs, input_ranges):
+    args = [] if inputs is None else ["--inputs", inputs]
+    for name, (lo, hi) in (input_ranges or {}).items():
+        args += ["--input-range", "{}:{}:{}".format(name, lo, hi)]
+    return args
 
 
 def resource(device_yaml, output):
@@ -162,10 +172,11 @@ def resource(device_yaml, output):
         return f.read()
 
 
-def run(directory, steps=None, verify_single=False, input_seed=None, stats=None):
+def run(directory, steps=None, verify_single=False, input_seed=None, stats=None, inputs=None, input_ranges=None):
     """`dyne run <directory>`: runs the plan of an output directory. Returns what the command printed; with
     `verify_single`, a run that does not equal one device is a DyneError. `stats` is the path of a JSON file the
-    command writes: the final value of every unit and what every interface exchanged."""
+    command writes: the final value of every unit and what every interface exchanged. `inputs` and `input_ranges`
+    are for an ONNX model, as in `train`."""
     args = ["run", directory]
     if steps is not None:
         args += ["--steps", str(steps)]
@@ -173,6 +184,7 @@ def run(directory, steps=None, verify_single=False, input_seed=None, stats=None)
         args += ["--verify-single"]
     if input_seed is not None:
         args += ["--input-seed", str(input_seed)]
+    args += _batch(inputs, input_ranges)
     if stats is not None:
         args += ["--stats", stats]
     return _call(*args)
