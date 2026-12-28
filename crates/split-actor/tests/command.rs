@@ -69,8 +69,10 @@ fn parts_on_microcontrollers_are_modules_that_give_the_runs_values() {
         let ran = ok(&["run", s(&out), "--verify-single"]);
         assert!(ran.contains("the parts' modules on simulated boards give the same values bit for bit: yes\n"), "{ran}");
         assert!(ran.trim_end().ends_with(": yes"), "{ran}");
-        // a module is not a description that can be exchanged for another, and a changed one is found
-        fails(&["replace", s(&out), "--part", "0", "--artifact", s(&file)], "E_MODE_UNSUPPORTED");
+        // a module is exchanged only for a module of the same part, and a changed one is found
+        fails(&["replace", s(&out), "--part", "0", "--artifact", s(&file)], "E_BAD_INPUT");
+        fails(&["replace", s(&out), "--part", "0", "--artifact", s(&out.join("parts/part-0001.wasm"))], "E_INTERFACE_MISMATCH");
+        assert!(ok(&["replace", s(&out), "--part", "0", "--artifact", s(&out.join("parts/part-0000.wasm"))]).starts_with("part 0: parts/part-0000.wasm replaced"));
         std::fs::write(out.join("parts/part-0001.wasm"), &actor).unwrap();
         fails(&["verify", s(&out)], "E_PLAN_INVALID");
         fails(&["run", s(&out), "--verify-single"], "E_PLAN_INVALID");
