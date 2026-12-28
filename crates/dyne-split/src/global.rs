@@ -107,7 +107,7 @@ pub struct GlobalOptions {
 }
 
 /// The weights of the system, per unit: `(input, w)` in increasing input order.
-fn weights(f: Arithmetic, demand: &Demand) -> Vec<Vec<(usize, f64)>> {
+pub(crate) fn weights(f: Arithmetic, demand: &Demand) -> Vec<Vec<(usize, f64)>> {
     let mut w: Vec<Vec<(usize, f64)>> = vec![Vec::new(); demand.units.len()];
     for e in &demand.edges {
         w[e.dst].push((e.src, f.round(e.strength.num() as f64 / e.strength.den() as f64)));
@@ -119,7 +119,7 @@ fn weights(f: Arithmetic, demand: &Demand) -> Vec<Vec<(usize, f64)>> {
 }
 
 /// The 2-norm of the right-hand side, squared, summed in unit order (the scale a residual is measured against).
-fn scale_of(f: Arithmetic, rhs: &[f64]) -> f64 {
+pub(crate) fn scale_of(f: Arithmetic, rhs: &[f64]) -> f64 {
     let mut s = 0.0f64;
     for c in rhs {
         s = f.add(s, f.mul(*c, *c));
@@ -129,7 +129,7 @@ fn scale_of(f: Arithmetic, rhs: &[f64]) -> f64 {
 
 /// Whether the residual, given as the sum of its squares, is within `tolerance` relative to the right-hand side
 /// (2-norms, in `f64`): `sqrt(sum r²) <= tolerance * sqrt(sum c²)`.
-fn converged(residual_squares: f64, tolerance: f64, rhs_squares: f64) -> bool {
+pub(crate) fn converged(residual_squares: f64, tolerance: f64, rhs_squares: f64) -> bool {
     libm::sqrt(residual_squares) <= tolerance * libm::sqrt(rhs_squares)
 }
 
@@ -191,7 +191,7 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
 }
 
 /// The floating-point format of the plan's parts, which must be one; the global component computes in it too.
-fn arithmetic_of(plan: &PartitionPlan) -> Result<Arithmetic, SplitError> {
+pub(crate) fn arithmetic_of(plan: &PartitionPlan) -> Result<Arithmetic, SplitError> {
     #[cfg(feature = "std")]
     return crate::formats::one_float(plan, "the solve by iteration");
     #[cfg(not(feature = "std"))]
@@ -516,7 +516,7 @@ pub fn convergence_of(plan: &PartitionPlan) -> (f64, u64) {
 
 /// Solves `a x = b` by Gaussian elimination without pivoting choices that depend on anything but the matrix (the
 /// largest magnitude in the column, the lowest row on ties). `None` if the matrix is singular to working precision.
-fn solve_dense(p: Arithmetic, a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+pub(crate) fn solve_dense(p: Arithmetic, a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
     let mut m: Vec<Vec<f64>> = a.iter().map(|r| r.to_vec()).collect();
     let mut x: Vec<f64> = b.to_vec();

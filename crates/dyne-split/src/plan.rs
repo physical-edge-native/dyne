@@ -1666,6 +1666,8 @@ fn decisions(
             alternatives: Vec::new(),
             text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from the exact one is not bounded by that.")
+            } else if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The field is solved by iteration: sweeps with older values converge to the same solution in more rounds, and the run says at its end whether the residual is within the tolerance.")
             } else {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound.")
             },

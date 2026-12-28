@@ -19,6 +19,7 @@
 //! - `advection_upwind` ([`run_transport_realtime`]) and heat with a part in fixed point
 //!   ([`run_heat_realtime_fixed`]): values are exchanged, and a unit takes the newest it has of its neighbours'. A new
 //!   value is then a weighted mean of values that were there, whatever is late or lost.
+//! - `poisson` is solved by iteration, one round per step: [`crate::global_realtime`].
 //!
 //! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
 //! single-device run; [`RealtimeRun::error`] gives the relative L2 difference after every step
@@ -134,14 +135,14 @@ pub struct RealtimeRun {
 
 /// The messages of one exchange: those still on their way, and the latest that has arrived.
 #[derive(Clone, Debug, PartialEq)]
-struct Channel {
+pub(crate) struct Channel {
     /// `(arrival step, send step, payload)`.
-    pending: Vec<(u64, u64, Vec<f64>)>,
-    latest: Option<(u64, Vec<f64>)>,
+    pub(crate) pending: Vec<(u64, u64, Vec<f64>)>,
+    pub(crate) latest: Option<(u64, Vec<f64>)>,
 }
 
 impl Channel {
-    fn deliver(&mut self, now: u64) {
+    pub(crate) fn deliver(&mut self, now: u64) {
         let mut i = 0;
         while i < self.pending.len() {
             if self.pending[i].0 <= now {

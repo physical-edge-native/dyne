@@ -160,7 +160,7 @@
 //!
 //! The settings are the matcher's ([`crate::matching::Settings::set`], which also has `memory_share`).
 //!
-//! **A plan of the mode `realtime`** (heat, wave, vibration, lbm; a dense network from a `.dynm` file, on one input
+//! **A plan of the mode `realtime`** (heat, wave, vibration, lbm, advection_upwind, poisson; a dense network from a `.dynm` file, on one input
 //! that stays the same, one step per layer and more where messages are late) runs with [`crate::realtime_run`]: every part
 //! goes on with the newest values that have arrived, a message arrives after the latency of its path in
 //! `resource.yaml`, and the output gives per interface and direction what was sent, late and lost, and the relative
@@ -2354,7 +2354,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         return run_network_realtime(plan, out, bytes, resource_yaml, settings);
     }
     let Model::Problem(pf) = model else {
-        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
+        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration, lbm, advection_upwind and poisson problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
     };
     crate::formats::problem_run(plan, &pf.kind)?;
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
@@ -2362,6 +2362,9 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
     if out.graph.len() != n {
         return Err(unsupported("solid cells have no arithmetic in this command"));
+    }
+    if pf.kind == "poisson" {
+        return run_poisson_realtime(plan, out, pf, &devices, settings);
     }
     let pattern: Vec<f64> = pf.initial_state()?;
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
@@ -2415,6 +2418,73 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         })
         .collect();
     Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), text, ..RunReport::default() }))
+}
+
+/// The realtime run of a Poisson problem ([`crate::global_realtime`]): one round of the solve per time step of the problem,
+/// until the global component finds the residual within the plan's tolerance.
+fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, devices: &crate::device_graph::DeviceGraph, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    crate::solvers::check_poisson(&pf.instance)?;
+    if settings.steps.is_some_and(|s| s != 1) {
+        return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
+    }
+    let (ways, dt) = (Ways::of(plan, devices), pf.instance.dt);
+    let table = plan.exchange_table(&out.demand)?;
+    let (delay, compute) = lateness(plan, &table, &ways, dt)?;
+    let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
+    // a summary leaves after its part's computation; the coarse solve is small and counts as no time
+    let both: Vec<[(Rational, Rational); 2]> = match &plan.global {
+        Some(g) => plan.parts.iter().map(|p| Ok([ways.message(&p.device, &g.device, p.compute, dt)?, ways.message(&g.device, &p.device, 0, dt)?])).collect::<Result<_, SplitError>>()?,
+        None => Vec::new(),
+    };
+    let summary = |part: usize, way: crate::realtime_run::SummaryWay, s: u64| {
+        let (delay, compute) = both[part][usize::from(way == crate::realtime_run::SummaryWay::Down)];
+        Some(crate::realtime_run::arrival_time(delay, compute, s))
+    };
+    let options = crate::realtime_run::RealtimeOptions { tolerance: crate::realtime_run::plan_tolerance(plan)?, arrival: &arrival };
+    let run = crate::global_realtime::solve_plan_realtime(&out.demand, plan, &crate::solvers::poisson_rhs(pf), &options, &summary)?;
+    let (tolerance, max_exchanges) = crate::global::convergence_of(plan);
+    let values_sha256 = digest(&run.values);
+    let mut text = format!("problem: {}, solved by iteration, one round per step of {} s, initial {}\n", pf.kind, dt.text(), initial_name(pf));
+    text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
+    text += &format!("{} parts ran {} rounds ({} sweeps, {} corrections by the global component), residual within the plan's tolerance: {}\n", plan.parts.len(), run.iterations, run.sweeps, run.corrected, yes(run.converged));
+    text += &format!("sha256 of the final values {values_sha256}\n");
+    text += &deliveries_text(&run.deliveries, &delay, &compute);
+    for s in &run.summaries {
+        text += &format!("part {} and the global component on {}: {} summaries, {} answers, {} late, {} lost\n", s.part, plan.global.as_ref().map_or("", |g| &g.device), s.summaries, s.corrections, s.late, s.lost);
+    }
+    if run.converged && !run.within {
+        text += "the solves end at a residual, and on this grid that leaves a larger difference: split again with a smaller tolerance (--set solve_tolerance=1e-8)\n";
+    }
+    text += &format!(
+        "relative L2 difference from the solve on one device ({} sweeps{}): {:e}; within the tolerance {:e}: {}\n",
+        run.single_sweeps,
+        if run.single_converged { "" } else { ", not converged" },
+        run.error,
+        options.tolerance,
+        yes(run.within)
+    );
+    let measured = run
+        .deliveries
+        .iter()
+        .filter_map(|d| {
+            let i = plan.interfaces.iter().find(|i| i.id == d.interface)?;
+            Some((d.interface, d.from, d.to, if d.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, d.sent))
+        })
+        .collect();
+    let solve = SolveStats {
+        converged: run.converged,
+        tolerance,
+        max_exchanges,
+        iterations: run.iterations,
+        sweeps: run.sweeps,
+        residual_max: run.residual_max,
+        global: plan.global.is_some(),
+        summaries: run.summaries.iter().map(|s| s.summaries).sum(),
+        corrections: run.summaries.iter().map(|s| s.corrections).sum(),
+        without_global: None,
+    };
+    let equal_to_single = settings.verify_single.then_some(run.converged && run.within);
+    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values: run.values, values_sha256, steps: 1, measured, equal_to_single, text, solve: Some(solve), ..RunReport::default() }))
 }
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
@@ -3251,7 +3321,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 text += "note: `dyne run` cannot run this plan: a joint tree has no arithmetic here; the plan's guarantees are for the program that runs it\n";
             } else {
                 if part.plan.mode == "realtime" && !matches!(input, Input::Network { .. }) {
-                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, dense networks from a .dynm file and coupling graphs\n";
+                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration, lbm, advection_upwind and poisson problems, dense networks from a .dynm file and coupling graphs\n";
                 }
                 let small: Vec<&str> = part.plan.parts.iter().filter(|p| p.target.0 == "mcu").map(|p| p.device.as_str()).collect();
                 if !small.is_empty() {
