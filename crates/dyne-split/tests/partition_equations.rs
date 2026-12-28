@@ -418,10 +418,89 @@ fn local_time_steps_are_recorded_in_the_plan() {
     assert!(p.plan.interfaces.iter().all(|i| i.exchange.period_steps == 1));
     let text = p.plan.to_json();
     assert!(text.contains(r#""rounds":1,"substeps":3,"global":"#), "{text}");
+    // the block is held together: one part takes the small steps, the others say nothing
+    let mut per_part: Vec<u64> = p.plan.parts.iter().map(|x| x.substeps).collect();
+    per_part.sort_unstable();
+    assert_eq!(per_part, [1, 1, 1, 3]);
+    assert_eq!(text.matches(r#""substeps":3"#).count(), 2);
     assert_eq!(dyne_split::plan::PartitionPlan::from_json(&text).unwrap(), p.plan);
     // without them nothing is written
     inst.local_time_steps = false;
     inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: None });
     let p = partition_instance(&equations::heat(), &inst, &devices, &Settings::default(), &PlanOptions::default()).unwrap();
     assert!(p.plan.substeps == 1 && !p.plan.to_json().contains("substeps"));
+}
+
+/// Alike devices that stand in a room take the region around them: which device holds which part is decided by
+/// the distance once everything else is equal (REQ-MAP-4), in both modes.
+#[test]
+fn alike_devices_in_a_room_take_the_region_around_them() {
+    // 24 x 18 points of 0.1 m; the six devices stand in the middle of a 3 x 2 tiling, listed in no useful order
+    let at = [(2.0, 1.35), (0.4, 0.45), (1.2, 1.35), (2.0, 0.45), (0.4, 1.35), (1.2, 0.45)];
+    let mut yaml = String::from("version: 1\nnetworks:\n  - {id: air, kind: wireless, devices: [m0, m1, m2, m3, m4, m5]}\ndevices:\n");
+    for (i, (x, y)) in at.iter().enumerate() {
+        yaml += &format!("  - {{id: m{i}, class: mcu, pos: [{x}, {y}, 0]}}\n");
+    }
+    let devices = DeviceMapInput::from_yaml(&yaml).unwrap();
+    let inst = ProblemInstance::new(&[24, 18], r(1, 10), r(1, 10)).with("alpha", r(1, 50));
+    for mode in ["exact", "realtime"] {
+        let mut settings = Settings::default();
+        settings.set("mode", mode).unwrap();
+        settings.set("latency_factor", "1").unwrap();
+        let p = partition_instance(&equations::heat(), &inst, &devices, &settings, &PlanOptions::default()).unwrap_or_else(|e| panic!("{mode}: {}", e.to_json()));
+        let part = p.plan.part_of_units(24 * 18).unwrap();
+        let near = (0..24 * 18)
+            .filter(|&u| {
+                let (x, y) = ((u % 24) as f64 * 0.1, (u / 24) as f64 * 0.1);
+                let d2 = |k: usize| (at[k].0 - x).powi(2) + (at[k].1 - y).powi(2);
+                let own: usize = p.plan.parts[part[u]].device[1..].parse().unwrap();
+                (0..6).all(|k| d2(own) <= d2(k) + 1e-9)
+            })
+            .count();
+        assert!(near * 10 >= 24 * 18 * 8, "{mode}: {near} of 432 points are on their nearest device ({})", p.matching.label);
+    }
+}
+
+/// A unit that only one device can finish in time goes there, whether it is split like the others or is the
+/// global component; when no device can, the deadline is the error.
+#[test]
+fn a_heavy_unit_goes_to_the_device_that_finishes_it_in_time() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Kind, Reach, Timescale, Unit};
+    use dyne_split::plan::{partition_graph, Provenance};
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let fields = vec![Field::new(0, Reach::Finite { hops: 1 }), global];
+    // a chain of six light units, a planner that needs 1e10 operations each second, a global unit as heavy
+    let mut units: Vec<Unit> = (0..6).map(|u| Unit::new(u, 0, 1000, 64, r(1, 1))).collect();
+    units.push(Unit::new(6, 0, 10_000_000_000, 64, r(1, 1)));
+    units.push(Unit::new(7, 1, 10_000_000_000, 64, r(1, 1)));
+    let slow = Timescale::Seconds(r(10, 1));
+    let mut c = Vec::new();
+    for u in 0..6u64 {
+        if u > 0 {
+            c.push(Coupling::new(u, u - 1, r(1, 1), slow, Kind::Flux, 8));
+        }
+        if u < 5 {
+            c.push(Coupling::new(u, u + 1, r(1, 1), slow, Kind::Flux, 8));
+        }
+        c.push(Coupling::new(u, 7, r(1, 1), slow, Kind::Info, 8));
+    }
+    c.push(Coupling::new(6, 7, r(1, 1), slow, Kind::Info, 8));
+    c.push(Coupling::new(7, 6, r(1, 1), slow, Kind::Info, 8));
+    let graph = CouplingGraph::new(fields, units, c).unwrap();
+    let map = |cloud: u64| {
+        DeviceMapInput::from_yaml(&format!(
+            "version: 1\nnetworks:\n  - {{id: lan, kind: wired, latency_s: 0.001, devices: [a, b]}}\n  - {{id: wan, kind: wired, latency_s: 0.05, devices: [b, far]}}\ndevices:\n  - {{id: a, class: cpu, flops: 1000000000}}\n  - {{id: b, class: cpu, flops: 1000000000}}\n  - {{id: far, class: gpu, flops: {cloud}, location: cloud}}\n"
+        ))
+        .unwrap()
+    };
+    let mut settings = Settings::default();
+    settings.set("mode", "realtime").unwrap();
+    let go = |m: &DeviceMapInput| partition_graph(&graph, m, &settings, &Provenance::direct(), &PlanOptions::default());
+    let p = go(&map(1_000_000_000_000)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(p.plan.global.as_ref().unwrap().device, "far");
+    let part = p.plan.part_of_units(8).unwrap();
+    assert_eq!(p.plan.parts[part[6]].device, "far");
+    // the planner fits the cloud device, planner and global unit together do not
+    assert_eq!(go(&map(15_000_000_000)).err().expect("must stop").code.as_str(), "E_INFEASIBLE_COMPUTE");
 }

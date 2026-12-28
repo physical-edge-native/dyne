@@ -772,6 +772,10 @@ struct Ctx<'a> {
     /// `timescale_s / latency_factor` over all edges of its units, cut or not
     cloud_lat: Vec<u128>,
     block_tolerates: Vec<u128>,
+    /// for a group that alone is too much for some device in use (its memory; in realtime mode without a stated
+    /// deadline, its compute per second): the devices that can take it, in increasing order. A group that no
+    /// device can take is not here, so that the evaluation names the rule it breaks.
+    block_fits: BTreeMap<usize, Vec<usize>>,
     /// fields computed one after the other: the links `(before, after)` between them, the fields in an order
     /// that follows the links, and for every edge the link it belongs to (`u32::MAX`: none). Empty without such
     /// links or when they form a cycle.
@@ -831,6 +835,10 @@ impl<'a> Ctx<'a> {
         }
         // the cloud: only what is slow against the way there (REQ-MAP-10)
         if self.cloud_lat[dev] > self.block_tolerates[block] {
+            return false;
+        }
+        // a group that only some devices can hold, or finish in time, goes to one of those
+        if self.block_fits.get(&block).is_some_and(|devs| devs.binary_search(&dev).is_err()) {
             return false;
         }
         match &self.block_devices[block] {
@@ -2134,6 +2142,22 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         })
         .collect();
+    let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for b in 0..nb {
+        let fits = |d: usize| {
+            // units added to a device only raise its compute per second, so what is too much alone stays so
+            let in_time = !realtime
+                || settings.deadline_s.is_some()
+                || mul_wide(block_compute[b], step_rate.num()) <= mul_wide(supply.devices[d].flops.max(1) as u128 * interval_lcm as u128, step_rate.den());
+            in_time && block_memory[b] <= mem_limit[d]
+        };
+        if used.iter().any(|&d| !fits(d)) {
+            let devs: Vec<usize> = used.iter().copied().filter(|&d| fits(d)).collect();
+            if !devs.is_empty() {
+                block_fits.insert(b, devs);
+            }
+        }
+    }
     Ok(Ctx {
         by_count: core::cell::Cell::new(false),
         edge_face,
@@ -2157,6 +2181,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_devices,
         cloud_lat,
         block_tolerates,
+        block_fits,
         links,
         link_order,
         edge_link,
@@ -2291,7 +2316,13 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             ctx.repair(&mut a);
             if pinned_ok(&a) {
                 if let Some(o) = ctx.key(&a) {
+                    // it is corrected by the rules whatever its rank: it often is a little out of balance, and
+                    // would come last among the candidates for that
+                    let (mut b, mut k) = (a.clone(), o.clone());
+                    let mut budget = (150_000_000 / ctx.demand.edges.len().max(1) as u64).min(settings.refine_limit).max(64) / 4;
+                    refine(ctx, &mut b, &mut k, &mut budget);
                     add("every unit on its nearest device".to_string(), a, o, &mut cands);
+                    add("every unit on its nearest device, then single moves".to_string(), b, k, &mut cands);
                 }
             }
         }
@@ -2423,6 +2454,10 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     };
     sort(&mut cands);
     if !exhaustive_done {
+        // the same parts on other devices: which device holds which part is tried pair by pair (devices that
+        // are alike on their networks differ in where they stand, and parts in whom they exchange with)
+        swap_devices(ctx, &mut cands);
+        sort(&mut cands);
         // improve the twelve best, each with an equal share of the budget
         let e = ctx.demand.edges.len().max(1) as u64;
         // bounded work: an evaluation visits every edge once
@@ -2796,6 +2831,52 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         }
     }
     Ok(m)
+}
+
+/// For the best candidates: exchanges the devices of two parts as long as that is better, pair after pair in
+/// device order, with a bounded number of evaluations. New assignments are added to `cands`.
+fn swap_devices(ctx: &Ctx, cands: &mut Vec<Candidate>) {
+    let nb = ctx.blocks.len();
+    let e = ctx.demand.edges.len().max(1) as u64;
+    // at most 2000 evaluations and 3e7 edge visits over all candidates looked at
+    let top = cands.len().min(4);
+    if ctx.used.len() < 2 || top == 0 {
+        return;
+    }
+    let each = (30_000_000 / e).min(2000) / top as u64;
+    let mut found: Vec<Candidate> = Vec::new();
+    for c in cands.iter().take(top) {
+        let (mut a, mut o, mut budget) = (c.assign.clone(), c.objective.clone(), each);
+        let mut moved = true;
+        while moved && budget > 0 {
+            moved = false;
+            for (i, &x) in ctx.used.iter().enumerate() {
+                for &y in &ctx.used[i + 1..] {
+                    if budget == 0 {
+                        break;
+                    }
+                    let swapped: Vec<usize> = a.iter().map(|&d| if d == x { y } else if d == y { x } else { d }).collect();
+                    if !(0..nb).all(|b| ctx.allowed(b, swapped[b])) {
+                        continue;
+                    }
+                    budget -= 1;
+                    if let Some(k) = ctx.key(&swapped) {
+                        if better(ctx, &k, &swapped, &o, &a) {
+                            (a, o, moved) = (swapped, k, true);
+                        }
+                    }
+                }
+            }
+        }
+        if a != c.assign {
+            found.push(Candidate { label: format!("{}, then devices exchanged", c.label), assign: a, objective: o });
+        }
+    }
+    for c in found {
+        if !cands.iter().any(|x| x.assign == c.assign) {
+            cands.push(c);
+        }
+    }
 }
 
 /// Turns the chosen candidate into the description the partition plan is written from.
