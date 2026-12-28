@@ -344,6 +344,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// `(step, unit, fault)`: after the step, the unit's first value is changed.
     faults: Vec<(u64, usize, Fault)>,
     /// Devices whose heartbeats do not arrive before the given time, though they are up.
+    /// Cloud devices of the running plan that nothing on site can reach: nothing comes from them.
+    cut_off: Vec<String>,
     held: BTreeMap<String, u64>,
     drops: Drops,
     /// Messages sent per interface so far, for the every-n-th pattern.
@@ -453,6 +455,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             stats: RunStats::default(),
             handled: 0,
             faults: Vec::new(),
+            cut_off: Vec::new(),
             held: BTreeMap::new(),
             drops: Drops::default(),
             sent: BTreeMap::new(),
@@ -657,7 +660,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // while running, a unit nobody can take is suspended, never an error
         let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), ..self.heal.clone() };
         let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, matcher: self.matcher.clone(), split: &**split });
-        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref())
+        prepare_with(&self.keeper.devices(), self.memory_share, &heal, &*self.split, suspend.as_ref())
     }
 
     /// Puts `next` in place of the running plan at the current step.
@@ -769,14 +772,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.report("W_DEGRADED", std::format!("the state of part {part} was made up at step {} (reconstructed: approximate)", self.step));
     }
 
-    /// A device of the running plan was lost.
-    fn heal_loss(&mut self, device: &str, at_ns: u64) -> Result<(), SplitError> {
+    /// A device was lost, or a cloud device is out of reach; `cause` is what is reported.
+    fn heal_loss(&mut self, device: &str, cause: Cause, at_ns: u64) -> Result<(), SplitError> {
         let plan = self.plan().clone();
         if plan.global.as_ref().is_some_and(|g| g.device == device) {
             self.open_degraded("no_global", Vec::new());
         }
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
-            let cause = Cause::DeviceLost(device.to_string());
             // it held the global component only, and nothing else can hold it: the others go on without it
             if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
                 let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new() };
@@ -802,7 +804,6 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
         // the fallback plan as the plan to run; its own fallback plans are made after the switch
         let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new() };
-        let cause = Cause::DeviceLost(device.to_string());
         match self.prepared.recovery {
             Recovery::Rollback | Recovery::None => {
                 let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
@@ -858,9 +859,22 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         match &r.cause {
             Cause::DeviceLost(d) => {
                 let d = d.clone();
-                self.heal_loss(&d, r.at_ns)
+                self.heal_loss(&d, r.cause.clone(), r.at_ns)
             }
-            other => self.rebuild(other.clone(), r.at_ns),
+            other => {
+                // a network lost its strength, or the map changed, and the cloud is out of reach: for the devices
+                // on site that is the loss of what runs there
+                self.cut_off = crate::heal::cloud_out_of_reach(self.plan(), self.keeper.resource());
+                let Some(gone) = self.cut_off.first().cloned() else {
+                    return self.rebuild(other.clone(), r.at_ns);
+                };
+                for (u, o) in self.owner.iter().enumerate() {
+                    if self.cut_off.contains(o) {
+                        self.frozen[u] = true;
+                    }
+                }
+                self.heal_loss(&gone, other.clone(), r.at_ns)
+            }
         }
     }
 
@@ -970,11 +984,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let mut arrivals = Vec::new();
         let mut realtime = None;
         if self.mode == "realtime" {
-            // a lost message, and one from a device that is down, never arrives; the others after their way's delay
+            // a lost message, and one from a device that is down or out of reach, never arrives; the others after their way's delay
             arrivals = (0..self.table.flows.len())
                 .map(|i| {
                     let sender = self.prepared.partitioned.plan.parts.get(self.table.flows[i].from);
-                    let up = sender.is_some_and(|p| self.up.get(&p.device).copied().unwrap_or(false));
+                    let up = sender.is_some_and(|p| self.up.get(&p.device).copied().unwrap_or(false) && !self.cut_off.contains(&p.device));
                     (up && !missed.contains(&i)).then(|| crate::realtime_run::arrival_after(self.delay[i], s))
                 })
                 .collect();
