@@ -33,6 +33,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
@@ -41,6 +42,7 @@ use std::vec::Vec;
 
 use crate::coupling::{Coupling, CouplingGraph, Field, Kind as CouplingKind, Reach, Timescale, Unit, UnitId};
 use crate::error::{SplitError, SplitResult};
+use crate::numbers::Reader;
 use crate::opgraph::{Kind, Op, OpGraph, ValueId};
 use crate::oprun::{cost, NodeOperator};
 use crate::rational::Rational;
@@ -121,14 +123,14 @@ impl OpCoupling {
     /// The graph with its blocks written out as single couplings, with the weights of `g` (the model the graph
     /// was made from): the edge-by-edge graph of [`coupling_graph`].
     pub fn expanded(&self, g: &OpGraph) -> SplitResult<CouplingGraph> {
-        let kernels: Vec<&[f64]> = self
+        let kernels: Vec<std::borrow::Cow<'_, [f64]>> = self
             .graph
             .blocks()
             .iter()
             .map(|b| {
                 let value = self.block_kernels.iter().find(|k| k.0 == b.dst_first).map(|k| k.1);
                 match value.map(|v| &g.values[v].kind) {
-                    Some(Kind::Const { data, .. }) => Ok(&data[..]),
+                    Some(Kind::Const { data, .. }) => data.slice(),
                     _ => Err(SplitError::bad_input("blocks", "a block of the graph has no stored kernel in this model")),
                 }
             })
@@ -334,7 +336,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
         let mut walked = true;
         if let Op::Conv { x, w, b, group, win } = &node.op {
             let stored_kernel = match &g.values[*w].kind {
-                Kind::Const { data, .. } => Some(data),
+                Kind::Const { data, .. } => Some(data.slice()?),
                 _ => None,
             };
             let bias_stored = b.is_none_or(|b| matches!(g.values[b].kind, Kind::Const { .. }));
@@ -464,11 +466,29 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
             }
         }
 
+        // the weights this node reads that were left in their file
+        let mut left_in_file: BTreeMap<ValueId, RefCell<Reader<'_>>> = BTreeMap::new();
+        for &v in &operands {
+            let roots: Vec<ValueId> = match &g.values[v].kind {
+                Kind::View(map) => map.roots().collect(),
+                _ => vec![v],
+            };
+            for r in roots {
+                if let Kind::Const { data, .. } = &g.values[r].kind {
+                    if data.held().is_none() {
+                        left_in_file.entry(r).or_insert_with(|| RefCell::new(data.reader(crate::oprun::KEPT_BYTES)));
+                    }
+                }
+            }
+        }
         for i in 0..if walked { len } else { 0 } {
             let mut raw: Vec<(usize, usize)> = Vec::new();
             operator.reads_in_order(i, &mut |input, e| raw.push(g.root(operands[input], e)));
             let stored = |(v, e): (usize, usize)| match &g.values[v].kind {
-                Kind::Const { data, .. } => Some(data[e]),
+                Kind::Const { data, .. } => Some(match data.held() {
+                    Some(held) => held[e],
+                    None => left_in_file[&v].borrow_mut().get(e),
+                }),
                 _ => None,
             };
             // the point this element belongs to, and its position
@@ -542,8 +562,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                 }
             }
         }
+        left_in_file.into_values().try_for_each(|r| r.into_inner().finish())?;
         if let (Some((_, sample_first)), Op::Conv { x, w, group, win, .. }) = (&as_block, &node.op) {
             let Kind::Const { data: kernel, .. } = &g.values[*w].kind else { unreachable!("checked above") };
+            let kernel = kernel.slice()?;
             let (channels, out_channels) = (g.values[*x].dims[1], g.values[out].dims[1]);
             {
                 let as_u64 = |v: &[usize]| v.iter().map(|&x| x as u64).collect::<Vec<u64>>();
