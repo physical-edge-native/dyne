@@ -374,8 +374,9 @@ fn load(bytes: &[u8], place: &str) -> SplitResult<Network> {
 
 /// `dyne replace out/ --part N --solver nn.dynm`: see the module's description. Changes, in the output
 /// directory: the network is copied to [`solver_path`]; the part's description gets `"solver":"neural"` and
-/// the network's file and hash; `plan.json` gets the part's solver, the description's new hash and the
-/// stability record. No other file and no other part's hash changes. Returns the text to print.
+/// the network's file and hash; `plan.json` gets the part's solver, the description's new hash, the
+/// stability record, the kind `distributed` (one part no longer computes the original solver's steps) and the
+/// reference its bits equal ([`crate::plan::SAME_SOLVERS`]). No other file and no other part's hash changes. Returns the text to print.
 ///
 /// Errors, each leaving the directory as it was: `E_BAD_INPUT` (no such part, a directory that is not a split
 /// heat problem's output, a file that is not a network); `E_INTERFACE_MISMATCH`; `E_STABILITY_UNVERIFIED` unless
@@ -422,6 +423,9 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -
     plan.parts[part].solver = "neural".to_string();
     plan.parts[part].artifact_sha256 = Some(after.clone());
     plan.guarantees.stability = record.clone();
+    // one part's solver is another now: the run equals the same mixture on one device, not the original solver
+    plan.guarantees.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
+    plan.kind = plan.structure_native.kind(plan.keeps_the_original()).to_string();
     std::fs::create_dir_all(dir.join("parts")).map_err(|e| SplitError::io(&dir.join("parts"), &e))?;
     crate::error::write_file_atomic(dir.join(solver_path(part)), &bytes)?;
     crate::error::write_file_atomic(dir.join(&relative), new.as_bytes())?;

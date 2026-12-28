@@ -244,7 +244,7 @@ pub enum Cause {
     StrengthChanged(String),
     /// The content of `device.yaml` changed.
     DeviceMapChanged,
-    /// A device that is not in `device.yaml` sent heartbeats.
+    /// A device joined: its first heartbeat after `device.yaml` lists it, or one that carries its declaration.
     DeviceJoined(String),
     /// The mean direction of the flow stayed turned.
     FlowTurned,
@@ -793,7 +793,7 @@ fn split_without_global(devices: &DeviceMapInput, resource: &Resource, s: &Suspe
 /// Records in a plan without a global component that the model has one, which is away.
 fn mark_global_lost(plan: &mut crate::plan::PartitionPlan, device: Option<&str>, code: &str) {
     plan.structure_native.global_model = true;
-    plan.kind = plan.structure_native.kind(plan.mode == "exact" && plan.guarantees.task_metric.is_none()).to_string();
+    plan.kind = plan.structure_native.kind(plan.keeps_the_original()).to_string();
     plan.decisions.push(global_lost_decision(device, code));
 }
 

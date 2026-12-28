@@ -73,10 +73,16 @@ fn a_loss_changes_nothing(dir: &Path, model: &str, name: &str, options: &[&str])
         assert!(t.contains("equal to one device bit for bit: yes"), "{name}: {t}");
         (t, std::fs::read_to_string(&stats).unwrap())
     };
+    // every step was compared, and none differed
+    let none = "{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0}";
+    let figures = |t: &str| (t.contains(&format!("\"difference\":{none}")), t.contains(&format!("\"largest_difference\":{none}")));
     let plain = ok(&[&["run", s(&out)][..], &steps].concat());
     let (calm, calm_stats) = run("calm.yaml");
     let (lost, lost_stats) = run("loss.yaml");
     assert_eq!((parameters(&calm), parameters(&lost)), (parameters(&plain), parameters(&plain)), "{name}");
+    for t in [&calm_stats, &lost_stats] {
+        assert_eq!(figures(t), (true, true), "{name}: {t}");
+    }
     // the same losses, too: the steps that were run again are listed once
     let losses = |t: &str| t.lines().filter(|l| l.contains("loss before the step")).map(str::to_string).collect::<Vec<_>>();
     assert_eq!(losses(&lost), losses(&plain), "{name}");
@@ -97,6 +103,14 @@ fn a_dense_network_is_trained_through_the_loss_of_a_device() {
     for optimizer in ["sgd", "momentum", "adam"] {
         a_loss_changes_nothing(&dir, &net, optimizer, &["--optimizer", optimizer, "--batch", "2"]);
     }
+    // the weaker guarantee: how far the run was from one device is measured without being asked for
+    let (out, stats) = (dir.join("weaker"), dir.join("weaker.json"));
+    ok(&["partition", &net, "--devices", s(&dir.join("device.yaml")), "--task", "train", "--train-guarantee", "deterministic", "--recovery", "rollback", "--checkpoint-interval", "3", "-o", s(&out)]);
+    let t = ok(&["run", s(&out), "--steps", "14", "--runtime", s(&dir.join("loss.yaml")), "--stats", s(&stats)]);
+    let j = std::fs::read_to_string(&stats).unwrap();
+    let figures = |key: &str| -> Vec<f64> { j.split(&format!("\"{key}\":{{")).nth(1).unwrap().split('}').next().unwrap().split(',').map(|x| x.split(':').nth(1).unwrap().parse().unwrap()).collect() };
+    assert!(figures("difference").iter().zip(&figures("largest_difference")).all(|(a, b)| a <= b && *b < 1e-12), "{j}");
+    assert!(t.contains("largest difference from one device: loss ") && j.contains("\"verified\":null"), "{t}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
