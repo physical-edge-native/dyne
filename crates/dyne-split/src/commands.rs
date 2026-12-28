@@ -2220,7 +2220,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 crate::formats::check_f64(plan, "the run of \"heat\" with local time steps")?;
                 let split = crate::multirate_run::run_heat_multirate(&pf.instance, &pattern, Some(&table), steps)?;
                 let most = split.substeps.iter().copied().max().unwrap_or(1);
-                text += &format!("local time steps: {} of {} places take {most} small steps within one step\n", split.substeps.iter().filter(|&&m| m > 1).count(), split.substeps.len());
+                let least = split.substeps.iter().copied().filter(|&m| m > 1).min().unwrap_or(1);
+                let small = if least == most { most.to_string() } else { format!("{least} to {most}") };
+                text += &format!("local time steps: {} of {} places take {small} small steps within one step\n", split.substeps.iter().filter(|&&m| m > 1).count(), split.substeps.len());
                 substeps = Some(most);
                 equal = if settings.verify_single {
                     let single = crate::multirate_run::run_heat_multirate_single(&pf.instance, &pattern, steps)?;
