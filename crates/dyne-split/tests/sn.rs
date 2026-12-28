@@ -595,7 +595,7 @@ fn an_image_s_patches_are_places_and_elements_without_a_place_go_through_the_glo
     let mut out_places = Elements::image(1, 4, 4, 2).unwrap();
     out_places.extend([None; 2]);
     let elements = Elements { inputs: in_places, outputs: out_places };
-    let a = Arrangement::new(Some(&elements), 4, inputs, outputs).unwrap();
+    let a = Arrangement::new(Some(&elements), 4, inputs, outputs, false).unwrap();
     assert_eq!((a.values_in, a.values_out, a.free_in, a.free_out), (8, 4, 3, 2));
     // pixel (x, y) of colour c is element c * 16 + y * 4 + x; the first place holds the top-left patch
     assert_eq!(&a.inputs[..8], &[0, 1, 4, 5, 16, 17, 20, 21]);
