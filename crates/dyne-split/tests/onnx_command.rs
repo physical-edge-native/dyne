@@ -468,3 +468,59 @@ fn a_streamed_chain_takes_its_own_inputs_and_writes_its_outputs() {
     fails(&["run", s(&out), "--inputs", s(&one)], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 301 channels of 9 by 9: a factor per channel, then the largest value in a window that covers the image. One row
+/// of all channels is 10 836 bytes, one channel 324.
+fn wide_model() -> Vec<u8> {
+    let kernel = tensor("w", &[301, 1, 1, 1], &numbers(1, 301), false);
+    let window = [ints_attr("kernel_shape", &[9, 9]), ints_attr("pads", &[4, 4, 4, 4])];
+    model(&[node("Conv", &["x", "w"], "c", &[int_attr("group", 301)]), node("MaxPool", &["c"], "y", &window)], &[kernel], &[1, 301, 9, 9], false)
+}
+
+#[test]
+fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
+    let dir = scratch("axes");
+    let model = dir.join("wide.onnx");
+    std::fs::write(&model, wide_model()).unwrap();
+    let map = |devices: usize, bytes: u64| {
+        let ids: Vec<String> = (0..devices).map(|d| format!("d{d:02}")).collect();
+        let path = dir.join(format!("device-{devices}-{bytes}.yaml"));
+        let list: String = ids.iter().map(|d| format!("  - {{id: {d}, class: cpu, memory_bytes: {bytes}}}\n")).collect();
+        std::fs::write(&path, format!("networks:\n  - {{id: lan, kind: wired, devices: [{}]}}\ndevices:\n{list}", ids.join(", "))).unwrap();
+        path
+    };
+    // 90 % of a device's memory may be used: 10 620 bytes of a tight one
+    let (roomy, tight, tiny) = (map(3, 4_000_000), map(64, 11_800), map(64, 300));
+    let plan = |name: &str| read(&dir.join(name).join("plan.json"));
+    // enough memory: rows, and nothing else was tried
+    ok(&["partition", s(&model), "--devices", s(&roomy), "-o", s(&dir.join("rows"))]);
+    assert!(plan("rows").contains("along axis 2 of the inputs") && !plan("rows").contains("were tried before"));
+    // no device holds a row: units along the channels fit
+    let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
+    assert!(!rows.contains("tried"), "{rows}");
+    let out = dir.join("channels");
+    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&out)]);
+    assert!(plan("channels").contains("along axis 1 of the inputs") && plan("channels").contains("units along axis:2 were tried before: E_INFEASIBLE_MEMORY"), "{}", plan("channels"));
+    ok(&["verify", s(&out)]);
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
+    // it is the split `--grain axis:1` gives, and the same every time
+    let asked = dir.join("asked");
+    ok(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:1", "-o", s(&asked)]);
+    for name in ["graph.dcg", "model.units"] {
+        assert_eq!(read(&asked.join(name)), read(&out.join(name)), "{name}");
+    }
+    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&dir.join("again"))]);
+    assert_eq!(plan("again"), plan("channels"));
+    // the fallback plans are over the plan's units
+    let few = map(3, 4_000_000);
+    let healed = dir.join("healed");
+    ok(&["partition", s(&model), "--devices", s(&few), "--recovery", "none", "-o", s(&healed)]);
+    assert_eq!(read(&healed.join("model.units")), read(&dir.join("rows").join("model.units")));
+    // no axis fits: the error is the first one's and lists all that were tried
+    let none = fails(&["partition", s(&model), "--devices", s(&tiny), "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
+    for grain in ["axis:2", "axis:1", "axis:3"] {
+        assert!(none.contains(&format!("\"grain\":\"{grain}\"")), "{none}");
+    }
+    assert!(!dir.join("none").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
