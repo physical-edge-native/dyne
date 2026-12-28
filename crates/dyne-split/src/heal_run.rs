@@ -356,6 +356,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     suspend: Option<(crate::coupling::CouplingGraph, GraphSplitFn<'a>)>,
     /// The last step used the exchange the plan prepared for a reversed flow.
     other_way: bool,
+    /// The matcher's settings, for the units no device finishes in time.
+    matcher: crate::matching::Settings,
     /// Realtime mode: the messages between two steps (`None` right after a start or a change of plan).
     flight: Option<Flight>,
     /// Realtime mode: per flow of the table, the delay of the way between the two devices, in steps.
@@ -424,6 +426,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let mode = plan.mode.clone();
         let keeper = ResourceKeeper::new(devices, heal.clone(), clock)?;
         let up: BTreeMap<String, bool> = keeper.resource().devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
+        // a unit the first split suspended, or one on a device that is not alive, is not computed from the start
+        let frozen = owner.iter().map(|d| !up.get(d).copied().unwrap_or(false)).collect();
         let state = stepper.initial();
         let width = stepper.width();
         let record = Record::new(n, width, &state, &table.part);
@@ -442,7 +446,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             step: 0,
             up,
             beat_ns: BTreeMap::new(),
-            frozen: vec![false; n],
+            frozen,
             pending: None,
             inputs: None,
             record,
@@ -456,6 +460,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             installed: Vec::new(),
             suspend: None,
             other_way: false,
+            matcher: crate::matching::Settings::default(),
             flight: None,
             delay: Vec::new(),
             prepared,
@@ -481,8 +486,18 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self
     }
 
+    /// The matcher's settings the plans are made with ([`crate::heal::matcher_of`]): in the realtime mode a unit
+    /// that no alive device finishes within the deadline is then suspended too.
+    pub fn with_matcher(mut self, matcher: crate::matching::Settings) -> Self {
+        self.matcher = matcher;
+        self
+    }
+
     /// Opens or closes the degraded stretch of suspended units to match the running plan.
     fn note_suspended(&mut self) {
+        if self.plan().global_lost() {
+            self.open_degraded("no_global", Vec::new());
+        }
         let units: Vec<u64> = self.plan().suspended.iter().map(|s| s.0).collect();
         let open = self.stats.degraded.iter().rposition(|d| d.reason == "suspended" && d.until_step.is_none());
         if open.is_some_and(|i| self.stats.degraded[i].units == units) {
@@ -641,7 +656,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     fn prepare_now(&self) -> Result<Prepared, SplitError> {
         // while running, a unit nobody can take is suspended, never an error
         let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), ..self.heal.clone() };
-        let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, split: &**split });
+        let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, matcher: self.matcher.clone(), split: &**split });
         prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref())
     }
 
