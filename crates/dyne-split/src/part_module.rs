@@ -290,6 +290,11 @@ fn wants_module(p: &crate::plan::PlanPart) -> bool {
     p.target.0 == "mcu" || p.target.1.starts_with('q')
 }
 
+/// Whether a part on this device would be a module.
+pub(crate) fn takes_module(d: &crate::device_map::DeviceDecl) -> bool {
+    d.class == crate::device_map::DeviceClass::Mcu || matches!(d.numeric, Some(crate::device_map::Numeric::Fixed { .. }))
+}
+
 /// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library
 /// (`build.rs` builds `crates/split-actor`). `E_BAD_INPUT` with the reason and the way to build it when it is not
 /// there.

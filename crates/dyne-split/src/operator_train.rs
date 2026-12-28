@@ -24,14 +24,14 @@
 
 use std::format;
 use std::string::{String, ToString};
-use std::vec;
 use std::vec::Vec;
 
 use crate::commands::{Input, PartitionSettings, TrainReport, TrainSettings};
 use crate::dense::{Arithmetic, DenseLayer, Functions, Network};
 use crate::device_map::DeviceMapInput;
 use crate::error::{SplitError, SplitResult};
-use crate::onnx_run::{Dtype, Tensor};
+use crate::model_inputs::{drawn, drawn_inputs, float_of, given_batch};
+use crate::onnx_run::Tensor;
 use crate::opgraph::{Format, Kind, OpGraph, ValueId};
 use crate::oprun::{sgd_step, sgd_step_split, SplitStep, Step};
 use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee};
@@ -41,14 +41,6 @@ use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee}
 fn as_network(format: Format, tensors: &[Tensor]) -> Network {
     let layers = tensors.iter().map(|t| DenseLayer { n_in: t.data.len(), n_out: 1, act: 0, w: t.data.clone(), bias: Vec::new() }).collect();
     Network { layers, weights_f32: format == Format::F32, clip: None, arithmetic: Arithmetic { format, functions: Functions::Dyne } }
-}
-
-fn float_of(g: &OpGraph) -> Dtype {
-    if g.format == Format::F32 {
-        Dtype::F32
-    } else {
-        Dtype::F64
-    }
 }
 
 /// The parameters of a model, in the order of [`OpGraph::params`].
@@ -116,22 +108,6 @@ pub fn difference(reference: &Step, step: &Step) -> Difference {
     Difference { loss_relative: rel((step.loss - reference.loss).abs(), reference.loss.abs()), parameters_relative_l2: rel(num.sqrt(), den.sqrt()) }
 }
 
-/// Deterministic numbers in [-1, 1) from a seed (splitmix64), the ones `dyne run` draws for a model's inputs.
-fn drawn(g: &OpGraph, v: ValueId, seed: u64) -> Tensor {
-    let value = &g.values[v];
-    let mut s = seed;
-    let mut next = || {
-        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
-    };
-    let data = if value.int { vec![0.0; value.len()] } else { (0..value.len()).map(|_| g.format.round(next())).collect() };
-    Tensor { name: value.name.clone(), dtype: if value.int { Dtype::I64 } else { float_of(g) }, dims: value.dims.clone(), data }
-}
-
 fn digest(tensors: &[Tensor]) -> String {
     let bytes: Vec<u8> = tensors.iter().flat_map(|t| &t.data).flat_map(|x| x.to_le_bytes()).collect();
     crate::sha256::sha256_hex(&bytes)
@@ -171,15 +147,20 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut partitioned = crate::commands::partition(input, devices, &settings)?;
     // the points run where the plan puts them: the numbers of the parts stand for the devices
     let part = crate::commands::part_of_points(&partitioned)?;
-    let inputs: Vec<Tensor> = graph.inputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.input_seed.wrapping_add(k as u64))).collect();
-    let targets: Vec<Tensor> = graph.outputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.target_seed.wrapping_add(k as u64))).collect();
+    let (inputs, held, named) = match &run.inputs {
+        Some(folder) => (given_batch(graph, folder)?, String::new(), format!("inputs in {}", folder.display())),
+        None => {
+            let (inputs, held) = drawn_inputs(graph, run.input_seed, &run.input_ranges)?;
+            (inputs, held, format!("inputs of seed {}", run.input_seed))
+        }
+    };
+    let targets: Vec<Tensor> = graph.outputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.target_seed.wrapping_add(k as u64), &[])).collect();
     let (rate, hyper) = (run.rate.to_f64(), Hyper::default());
 
     let mut text = format!(
-        "training: {} steps of {} on the batch of {first} the model's input shape holds (inputs of seed {}, targets of seed {}), rate {}, guarantee {}\n",
+        "training: {} steps of {} on the batch of {first} the model's input shape holds ({named}, targets of seed {}), rate {}, guarantee {}\n{held}",
         run.steps,
         settings.optimizer,
-        run.input_seed,
         run.target_seed,
         run.rate.text(),
         guarantee.name()
@@ -191,15 +172,17 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let (mut again_model, mut again_state) = (start, state.clone());
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
+    let mut finite = crate::commands::Finite::default();
     let mut worst = Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
     let mut last: Option<SplitStep> = None;
     for _ in 0..run.steps {
         let (split, next) = train_step_split(&model, &part, &inputs, &targets, rate, &hyper, &state)?;
         losses.push(split.step.loss);
+        finite.look(losses.len(), split.step.loss, split.step.gradients.iter().flat_map(|t| &t.data), split.step.updated.iter().flat_map(|t| &t.data));
         if run.verify_single {
             let (single, single_next) = train_step(&single_model, &inputs, &targets, rate, &hyper, &single_state)?;
             let d = difference(&single, &split.step);
-            worst = Difference { loss_relative: worst.loss_relative.max(d.loss_relative), parameters_relative_l2: worst.parameters_relative_l2.max(d.parameters_relative_l2) };
+            worst = worst.or(&d);
             let same = match guarantee {
                 TrainGuarantee::BitExact => single.same_bits(&split.step) && single_next == next,
                 TrainGuarantee::Deterministic => {
@@ -246,6 +229,8 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         text += "the operators are trained with the bit-exact sums under this guarantee too: more than it asks for, at the same bytes\n";
     }
     let yes = |b: bool| if b { "yes" } else { "NO" };
+    text += &finite.text();
+    verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),

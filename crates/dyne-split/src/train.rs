@@ -236,6 +236,14 @@ pub struct Difference {
     pub parameters_relative_l2: f64,
 }
 
+impl Difference {
+    /// The larger of the two, number by number; one that is not a number stays (`f64::max` would drop it).
+    pub fn or(&self, other: &Difference) -> Difference {
+        let larger = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
+        Difference { loss_relative: larger(self.loss_relative, other.loss_relative), parameters_relative_l2: larger(self.parameters_relative_l2, other.parameters_relative_l2) }
+    }
+}
+
 /// Measures `step` against `reference`: the relative difference of the loss and the relative L2 difference of the
 /// updated parameters. Both are 0 for a bit-exact step. The sums of squares run over the parameters in order.
 pub fn difference(reference: &Step, step: &Step) -> Difference {

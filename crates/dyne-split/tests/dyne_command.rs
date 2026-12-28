@@ -184,6 +184,13 @@ fn a_network_a_graph_and_a_poisson_problem() {
     assert!(ok(&["partition", s(&poisson), "--devices", "4", "-o", s(&solved)]).contains("global component: yes"));
     let ran = ok(&["run", s(&solved), "--verify-single"]);
     assert!(ran.contains("with the global component") && ran.contains("residual within the plan's tolerance: yes"), "{ran}");
+    // it is one solve, of a problem whose file states it: other steps and a seed would change nothing
+    assert_eq!(ok(&["run", s(&solved), "--steps", "1", "--verify-single"]), ran);
+    fails(&["run", s(&solved), "--steps", "5"], "E_BAD_INPUT");
+    for option in ["--input-seed", "--rate", "--target-seed"] {
+        fails(&["run", s(&solved), option, "3"], "E_BAD_INPUT");
+    }
+    fails(&["run", s(&solved), "--input-range", "x:0:1"], "E_BAD_INPUT");
     // on one device there is no global component, and the solve is the one-device iteration to the bit
     let alone = dir.join("alone");
     assert!(ok(&["partition", s(&poisson), "--devices", "1", "-o", s(&alone)]).contains("global component: none"));
@@ -375,7 +382,6 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "sharing=wired=pair,wireless=shared"],
         &["--allow-unverified"],
         &["--allow-suspended"],
-        &["--input-shape", "1,3,8,8"],
         &["--fallback", "auto"],
         &["--fallback", "forbid"],
     ]
@@ -421,6 +427,11 @@ fn the_settings_and_flags_of_partition() {
         &["--task", "learn"],
         &["--train-guarantee", "deterministic"],
         &["--task", "train", "--train-guarantee", "roughly"],
+        // what this input does not use is refused, not ignored
+        &["--input-shape", "1,3,8,8"],
+        &["--batch", "4"],
+        &["--batch", "1"],
+        &["--optimizer", "adam"],
         &["--input-shape", "1,x"],
         &["--input-shape", "1,0,8"],
     ] {
