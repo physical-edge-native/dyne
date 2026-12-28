@@ -804,6 +804,13 @@ struct Ctx<'a> {
     block_nb: Vec<Vec<usize>>,
     /// edge strengths as fixed point
     edge_fixed: Vec<u128>,
+    /// the block every edge's target is in: what the evaluation reads for every edge, kept apart from the edges
+    /// themselves, which it reads only where an edge is cut
+    edge_block: Vec<u32>,
+    /// every block's neighbours by its outgoing edges, each once, with what cutting the edges to it costs the
+    /// halving (bytes, or in realtime mode their weight in the error estimate): `near_start[b]..near_start[b + 1]`
+    near_start: Vec<usize>,
+    near: Vec<(u32, u128)>,
     /// `edge_start[u]..edge_start[u + 1]`: the edges whose source is unit `u` (edges are sorted by src)
     edge_start: Vec<usize>,
     limit: u64,
@@ -958,15 +965,13 @@ impl<'a> Ctx<'a> {
         let mut seen: Vec<(usize, u64, u64)> = Vec::new();
         // bytes per `interval_lcm` steps from device a to device b
         let mut rated = vec![0u128; nd * nd];
-        let mut i = 0;
-        while i < edges.len() {
-            let src = edges[i].src;
+        for src in 0..self.block_of.len() {
             let ds = dev_of_block[self.block_of[src]];
             seen.clear();
-            while i < edges.len() && edges[i].src == src {
-                let e = &edges[i];
-                let dd = dev_of_block[self.block_of[e.dst]];
+            for i in self.edge_start[src]..self.edge_start[src + 1] {
+                let dd = dev_of_block[self.edge_block[i] as usize];
                 if dd != ds {
+                    let e = &edges[i];
                     cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
                     if let Some(&k) = self.edge_link.get(i) {
                         if k != u32::MAX {
@@ -988,7 +993,6 @@ impl<'a> Ctx<'a> {
                         pair[ds * nd + dd] += e.bytes;
                         rated[ds * nd + dd] += e.bytes as u128 * (self.interval_lcm / period) as u128;
                         mem[dd] = mem[dd].saturating_add(e.bytes);
-                        i += 1;
                         continue;
                     }
                     match seen.iter_mut().find(|(d, _, _)| *d == dd) {
@@ -999,7 +1003,6 @@ impl<'a> Ctx<'a> {
                         None => seen.push((dd, e.bytes, period)),
                     }
                 }
-                i += 1;
             }
             for &(dd, b, p) in &seen {
                 pair[ds * nd + dd] += b;
@@ -1632,23 +1635,12 @@ fn ctx_limit(ctx: &Ctx) -> u64 {
 /// devices, plus the bytes between each half and the blocks outside times the cheapest path to those blocks'
 /// devices. So a half goes next to the blocks whose devices it reaches cheaply. `only` restricts the choice to
 /// one order.
-fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool) -> Option<Vec<usize>> {
+fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool) -> Option<Vec<usize>> {
     let nb = ctx.blocks.len();
     if chain.len() > nb {
         return None;
     }
     let mut assign = vec![usize::MAX; nb];
-    // position of every block in every order
-    let pos: Vec<Vec<usize>> = orders
-        .iter()
-        .map(|(_, o)| {
-            let mut p = vec![0; nb];
-            for (i, &b) in o.iter().enumerate() {
-                p[b] = i;
-            }
-            p
-        })
-        .collect();
     // the cheapest path between two sets of devices
     let reach = |x: &[usize], y: &[usize]| -> u128 {
         let mut best = u128::MAX;
@@ -1664,7 +1656,9 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
     let mut group_of = vec![0usize; nb];
     // 0: outside the set being halved, 1: left, 2: right
     let mut side = vec![0u8; nb];
+    // every set is kept sorted along the order it was last cut by; the first one along the first order
     let mut stack: Vec<(Vec<usize>, usize)> = vec![((0..nb).collect(), 0)];
+    let mut slots: Vec<usize> = Vec::new();
     while let Some((set, gid)) = stack.pop() {
         let devs = groups[gid].clone();
         if devs.len() == 1 {
@@ -1690,14 +1684,26 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
         let total: u128 = set.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
         let between = reach(left, right);
         // the cheapest path from each half to every outside group, worked out when first needed
-        let mut to_group: BTreeMap<(u8, usize), u128> = BTreeMap::new();
+        let mut to_group: Vec<[Option<u128>; 2]> = vec![[None; 2]; groups.len()];
         let mut best: Option<(u128, Vec<usize>, Vec<usize>)> = None;
         for (oi, p) in pos.iter().enumerate() {
             if only.is_some_and(|o| o != oi) {
                 continue;
             }
-            let mut sorted = set.clone();
-            sorted.sort_by_key(|&b| p[b]);
+            // the set along this order: by its positions, or for a large part of all groups by going through
+            // the order itself
+            let mut sorted: Vec<usize>;
+            if set.len() * 8 >= nb {
+                slots.clear();
+                slots.resize(nb, usize::MAX);
+                for &b in &set {
+                    slots[p[b]] = b;
+                }
+                sorted = slots.iter().copied().filter(|&b| b != usize::MAX).collect();
+            } else {
+                sorted = set.clone();
+                sorted.sort_unstable_by_key(|&b| p[b]);
+            }
             for backwards in [false, true] {
                 if backwards {
                     sorted.reverse();
@@ -1722,26 +1728,19 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
                     side[b] = 2;
                 }
                 let mut cost = 0u128;
+                // (counted from both ends when the edges go both ways, which is the same for every choice)
                 for &b in &set {
-                    for &u in &ctx.blocks[b] {
-                        for (i, e) in ctx.demand.edges[ctx.edge_start[u]..ctx.edge_start[u + 1]].iter().enumerate() {
-                            let ob = ctx.block_of[e.dst];
-                            if ob == b {
-                                continue;
+                    let own = side[b];
+                    for &(ob, amount) in &ctx.near[ctx.near_start[b]..ctx.near_start[b + 1]] {
+                        let per_byte = match side[ob as usize] {
+                            0 => {
+                                let g = group_of[ob as usize];
+                                *to_group[g][own as usize - 1].get_or_insert_with(|| reach(if own == 1 { left } else { right }, &groups[g]))
                             }
-                            // realtime mode: what cutting the edge adds to the error estimate counts, not its bytes
-                            let amount = if ctx.realtime { 1 + (ctx.edge_e[ctx.edge_start[u] + i] >> 32) } else { e.bytes as u128 };
-                            let per_byte = match side[ob] {
-                                0 => {
-                                    let g = group_of[ob];
-                                    *to_group.entry((side[b], g)).or_insert_with(|| reach(if side[b] == 1 { left } else { right }, &groups[g]))
-                                }
-                                x if x != side[b] => between,
-                                _ => 0,
-                            };
-                            // counted from both ends when the edges go both ways, which is the same for every choice
-                            cost = cost.saturating_add(amount.saturating_mul(per_byte));
-                        }
+                            x if x != own => between,
+                            _ => continue,
+                        };
+                        cost = cost.saturating_add(amount.saturating_mul(per_byte));
                     }
                 }
                 for &b in &set {
@@ -2234,6 +2233,36 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         })
         .collect();
+    let edge_block: Vec<u32> = demand.edges.iter().map(|e| block_of[e.dst] as u32).collect();
+    let mut near_start = Vec::with_capacity(nb + 1);
+    let mut near: Vec<(u32, u128)> = Vec::with_capacity(demand.edges.len());
+    near_start.push(0);
+    for (b, us) in blocks.iter().enumerate() {
+        let first = near.len();
+        for &u in us {
+            for i in edge_start[u]..edge_start[u + 1] {
+                if edge_block[i] as usize != b {
+                    near.push((edge_block[i], if realtime { 1 + (edge_e[i] >> 32) } else { demand.edges[i].bytes as u128 }));
+                }
+            }
+        }
+        near[first..].sort_unstable_by_key(|&(o, _)| o);
+        let mut last = first;
+        for k in first..near.len() {
+            if k > first && near[last].0 == near[k].0 {
+                near[last].1 = near[last].1.saturating_add(near[k].1);
+            } else {
+                if k > first {
+                    last += 1;
+                }
+                near[last] = near[k];
+            }
+        }
+        if near.len() > first {
+            near.truncate(last + 1);
+        }
+        near_start.push(near.len());
+    }
     let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for b in 0..nb {
         let fits = |d: usize| {
@@ -2282,6 +2311,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_dist,
         block_nb,
         edge_fixed,
+        edge_block,
+        near_start,
+        near,
         edge_start,
         limit: settings.exhaustive_limit,
         interval,
@@ -2444,7 +2476,25 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     }
     let nd = ctx.supply.devices.len();
     // every candidate built with the given shares of the compute per device
+    // position of every block in every order
+    let pos: Vec<Vec<usize>> = orders
+        .iter()
+        .map(|(_, o)| {
+            let mut p = vec![0; nb];
+            for (i, &b) in o.iter().enumerate() {
+                p[b] = i;
+            }
+            p
+        })
+        .collect();
+    let built: core::cell::RefCell<Vec<(Vec<u128>, bool)>> = core::cell::RefCell::new(Vec::new());
     let build = |weight: &[u128], sized: &str, cands: &mut Vec<Candidate>| {
+        // the same shares again would give the same candidates again
+        let shares = (weight.to_vec(), ctx.by_count.get());
+        if built.borrow().contains(&shares) {
+            return;
+        }
+        built.borrow_mut().push(shares);
         for (oname, order) in &orders {
             let mut rev = order.clone();
             rev.reverse();
@@ -2462,7 +2512,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             // halving along the order with the fewest bytes across at each level, and along each order alone
             for only in core::iter::once(None).chain((0..orders.len()).map(Some)) {
                 for later in [false, true] {
-                    if let Some(mut a) = bisect(ctx, &orders, devs, weight, only, later) {
+                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later) {
                         ctx.repair(&mut a);
                         if pinned_ok(&a) {
                             if let Some(o) = ctx.key(&a) {
