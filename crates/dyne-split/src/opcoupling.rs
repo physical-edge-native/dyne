@@ -78,12 +78,15 @@ pub struct Options {
     pub grain: Grain,
     /// Whether the work counts a training step (forward and backward) instead of inference.
     pub train: bool,
+    /// In how many segments a training step computes values again instead of keeping them ([`crate::optrain::schedule`]);
+    /// 0: none is computed again.
+    pub recompute: usize,
 }
 
 impl Options {
     /// One unit per point, inference.
     pub fn new(rate_hz: Rational) -> Options {
-        Options { rate_hz, grain: Grain::Element, train: false }
+        Options { rate_hz, grain: Grain::Element, train: false, recompute: 0 }
     }
 }
 
@@ -547,13 +550,12 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
     }
     // the positions over which a run holds a value made at `first`
-    let error_spans = if options.train { crate::optrain::error_spans(g) } else { vec![None; g.nodes.len()] };
-    let value_spans = if options.train { crate::optrain::value_spans(g) } else { Vec::new() };
+    let step = options.train.then(|| crate::optrain::schedule(g, options.recompute));
     let mut kept_to_end = vec![false; g.values.len()];
     g.outputs.iter().copied().flat_map(roots_of).for_each(|v| kept_to_end[v] = true);
-    let span = |v: ValueId, first: usize| -> Option<(u32, u32)> {
-        if options.train {
-            return value_spans[v];
+    let span = |v: ValueId, first: usize| -> Option<Vec<(u32, u32)>> {
+        if let Some(step) = &step {
+            return Some(step.values[v].clone());
         }
         let last = match last_reader[v] {
             _ if kept_to_end[v] => g.nodes.len(),
@@ -561,7 +563,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             // an input that nothing reads is kept, a result that nothing reads is given back at once
             None => if first == 0 { g.nodes.len() } else { first },
         };
-        Some((first as u32, last as u32))
+        Some(vec![(first as u32, last as u32)])
     };
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
@@ -590,10 +592,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         values: Vec<u64>,
         // the bytes held only for a time, by unit and positions
         held: BTreeMap<(UnitId, u32, u32), u64>,
-        // in training: the bytes of error terms, by unit and positions ([`crate::optrain::error_spans`])
+        // in training: the bytes of error terms, by unit and positions ([`crate::optrain::Schedule::errors`])
         errors: BTreeMap<(UnitId, u32, u32), u64>,
         // the row being added to: elements next to each other mostly belong to one
-        row: ((UnitId, u32, u32), u64),
+        // (one per span of a value that is held twice)
+        rows: Vec<((UnitId, u32, u32), u64)>,
         error_row: ((UnitId, u32, u32), u64),
         /// Over which positions the error terms of the value being counted are held, if it has any.
         error_span: Option<(u32, u32)>,
@@ -629,8 +632,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
 
         fn close_row(&mut self) {
-            if self.row.1 > 0 {
-                *self.held.entry(self.row.0).or_insert(0) += std::mem::take(&mut self.row.1);
+            for row in self.rows.drain(..).filter(|row| row.1 > 0) {
+                *self.held.entry(row.0).or_insert(0) += row.1;
             }
             if self.error_row.1 > 0 {
                 *self.errors.entry(self.error_row.0).or_insert(0) += std::mem::take(&mut self.error_row.1);
@@ -638,8 +641,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
 
         /// Adds one element that belongs to `unit`.
-        /// `span`: the positions over which a run holds it; `None`: all the time.
-        fn count(&mut self, unit: UnitId, compute: u64, bytes: u64, int: bool, span: Option<(u32, u32)>) {
+        /// `spans`: the positions over which a run holds it; `None`: all the time.
+        fn count(&mut self, unit: UnitId, compute: u64, bytes: u64, int: bool, spans: Option<&[(u32, u32)]>) {
             let u = unit as usize;
             if self.compute.len() <= u {
                 self.compute.resize(u + 1, 0);
@@ -647,13 +650,14 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 self.values.resize(u + 1, 0);
             }
             self.compute[u] += compute;
-            match span {
-                Some((first, last)) => {
-                    if self.row.0 != (unit, first, last) {
+            match spans {
+                Some(spans) => {
+                    let same = self.rows.len() == spans.len() && self.rows.iter().zip(spans).all(|(row, at)| row.0 == (unit, at.0, at.1));
+                    if !same {
                         self.close_row();
-                        self.row.0 = (unit, first, last);
+                        self.rows.extend(spans.iter().map(|at| ((unit, at.0, at.1), 0)));
                     }
-                    self.row.1 += bytes;
+                    self.rows.iter_mut().for_each(|row| row.1 += bytes);
                 }
                 None => self.memory[u] += bytes,
             }
@@ -668,13 +672,14 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             self.values[u] += u64::from(!int);
         }
     }
-    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), errors: BTreeMap::new(), row: ((0, 0, 0), 0), error_row: ((0, 0, 0), 0), error_span: None };
+    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), errors: BTreeMap::new(), rows: Vec::new(), error_row: ((0, 0, 0), 0), error_span: None };
     for (r, range) in ranges.iter().enumerate() {
         if range.node.is_none() {
+            let input_span = span(range.value, 0);
             for p in 0..range.len {
                 let unit = units.assign(g, &ranges, r, p, label[range.value][p], along.is_some());
                 owner[range.value].push(unit as u32);
-                units.count(unit, 0, bytes_of(range.value), g.values[range.value].int, span(range.value, 0));
+                units.count(unit, 0, bytes_of(range.value), g.values[range.value].int, input_span.as_deref());
             }
         }
     }
@@ -687,7 +692,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         let elementwise = node.op.is_elementwise();
         // a block run elsewhere has its own figure for memory, its outputs included
         let out_span = if matches!(node.op, Op::Fallback { .. }) { None } else { span(out, k + 1) };
-        units.error_span = error_spans[k];
+        units.error_span = step.as_ref().and_then(|s| s.errors[k]);
+        // a node computed twice counts twice
+        let times = 1 + u64::from(step.as_ref().is_some_and(|s| s.again[k]));
         // the node's range of points, if it has one of its own
         let own_range = if elementwise { None } else { range_of_value.get(&out).copied() };
         home[out] = match own_range {
@@ -822,7 +829,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let unit = units.assign(g, &ranges, r, i, position, along.is_some());
                         owner[out][i] = unit as u32;
                         let (forward, backward) = work[sp];
-                        units.count(unit, forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                        units.count(unit, forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         if !taps[sp].is_empty() {
                             readers[*w].insert(unit);
                         }
@@ -1102,7 +1109,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             if !walked && !matches!(node.op, Op::Conv { .. }) {
                 for i in 0..len {
                     let (forward, backward) = cost(g, k, i);
-                    units.count(u64::from(owner[out][i]), forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                    units.count(u64::from(owner[out][i]), forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                 }
             }
         }
@@ -1133,7 +1140,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         if let (Some(reads), false, true) = (direct, terms.on, len > 0) {
             walked = false;
             let work = cost(g, k, 0);
-            let work = work.0 + if options.train { work.1 } else { 0 };
+            let work = work.0 * times + if options.train { work.1 } else { 0 };
             let is_stored = |v: ValueId| matches!(g.values[v].kind, Kind::Const { .. });
             // couplings and readers of elements next to each other are mostly the same: put together before they are
             // added
@@ -1152,7 +1159,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 }
                 owner[out][i] = first_variable.map_or(NONE, |(v, e)| owner[v][e]);
                 let unit = u64::from(owner[out][i]);
-                units.count(unit, work, bytes_of(out), g.values[out].int, out_span);
+                units.count(unit, work, bytes_of(out), g.values[out].int, out_span.as_deref());
                 for (v, e) in each() {
                     if is_stored(v) {
                         read[v].mark(g.values[v].len(), e, 1, point);
@@ -1215,7 +1222,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
             let (forward, backward) = cost(g, k, i);
             let unit = u64::from(owner[out][i]);
-            units.count(unit, forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+            units.count(unit, forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
             // the weight a value is multiplied by: its partner in a product of a Conv or a MatMul
             let mut strengths: Vec<((usize, usize), Option<f64>)> = Vec::new();
             if paired {

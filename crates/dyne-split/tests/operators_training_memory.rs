@@ -164,3 +164,68 @@ fn a_split_step_holds_no_more_than_the_graph_says() {
     }
     assert!(fewer > 0);
 }
+
+/// Values computed again instead of kept: the bits, the messages and the update of the step that keeps them, less memory, and
+/// more work; the step holds what the graph says, or less.
+#[test]
+fn values_computed_again_give_the_same_step_in_less_memory() {
+    use dyne_split::oprun::{sgd_advance_in, Devices};
+    use dyne_split::optrain::{schedule, training_memory_in, Task};
+    // a deep network of convolutions with residual paths, an encoder, a graph network
+    let deep = {
+        let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.4).collect::<Vec<_>>(), false);
+        let pads = ints_attr("pads", &[1, 1, 1, 1]);
+        let (mut nodes, mut constants, mut last) = (Vec::new(), Vec::new(), "x".to_string());
+        for k in 0..8u64 {
+            let (c, r, s, kernel) = (format!("c{k}"), format!("r{k}"), format!("s{k}"), format!("w{k}"));
+            nodes.extend([node("Conv", &[&last, &kernel], &c, &[pads.clone()]), node("Tanh", &[&c], &r, &[]), node("Add", &[&r, &last], &s, &[])]);
+            constants.push(w(&kernel, &[2, 2, 3, 3], k + 1));
+            last = s;
+        }
+        nodes.push(node("GlobalAveragePool", &[&last], "y", &[]));
+        model(&nodes, &constants, &[1, 2, 6, 5], false)
+    };
+    for (name, bytes) in [("deep", deep), ("encoder", encoder(4, false, true)), ("graph network", graph_network(true))] {
+        let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+        let double = g.format.bytes() == 8;
+        let some = |v: usize, seed: u64| input(&g.values[v].dims, seed, double);
+        let inputs: Vec<_> = g.inputs.iter().enumerate().map(|(k, &v)| some(v, 90 + k as u64)).collect();
+        let targets: Vec<_> = g.outputs.iter().enumerate().map(|(k, &v)| some(v, 70 + k as u64)).collect();
+        let whole = sgd_advance_in(&g, None, &inputs, &targets, 0.1, 0).unwrap().0;
+        let kept = training_memory(&g, Optimizer::Sgd);
+        assert_eq!(training_memory_in(&g, Optimizer::Sgd, 1), kept);
+        for segments in [2usize, 3, 6] {
+            let what = format!("{name}, {segments} segments");
+            let step = schedule(&g, segments);
+            let again = step.tasks.iter().filter(|t| matches!(t, Task::Again(_))).count();
+            assert_eq!((again, step.tasks.len()), (step.again.iter().filter(|&&a| a).count(), 2 * g.nodes.len() + again));
+            assert!(again > 0, "{what}");
+            let memory = training_memory_in(&g, Optimizer::Sgd, segments);
+            assert!(memory.total() < kept.total(), "{what}: {} of {}", memory.total(), kept.total());
+            assert!(sgd_advance_in(&g, None, &inputs, &targets, 0.1, segments).unwrap().0.same_bits(&whole), "{what}");
+            for grain in [Grain::Element, Grain::Along { axis: 1 }] {
+                let options = Options { grain, ..Options::new(hz()) };
+                let (plain, t) = (training_coupling(&g, &options, Optimizer::Sgd).unwrap(), training_coupling(&g, &Options { recompute: segments, ..options }, Optimizer::Sgd).unwrap());
+                let work = |c: &dyne_split::opcoupling::OpCoupling| c.graph.units().iter().map(|u| u.compute).sum::<u64>();
+                assert!(work(&t) > work(&plain) && t.graph.sends() == plain.graph.sends());
+                let (n, demand) = (t.graph.units().len(), Demand::from_graph(&t.graph));
+                for parts in [1usize, 2, 3, 5] {
+                    let of_unit: Vec<usize> = (0..n).map(|u| if parts == 5 { u * 7 % 5 } else { u * parts / n }).collect();
+                    let devices = t.device_of_point(&of_unit).unwrap();
+                    let (step, run) = sgd_advance_in(&g, Some(Devices::from(&devices)), &inputs, &targets, 0.1, segments).unwrap();
+                    let (_, plain_run) = sgd_advance_in(&g, Some(Devices::from(&devices)), &inputs, &targets, 0.1, 0).unwrap();
+                    let (run, plain_run) = (run.unwrap(), plain_run.unwrap());
+                    assert!(step.same_bits(&whole), "{what}, {grain:?}, {parts} parts");
+                    assert_eq!((&run.forward_bytes, &run.backward_bytes, &run.update_bytes), (&plain_run.forward_bytes, &plain_run.backward_bytes, &plain_run.update_bytes));
+                    let planned = demand.part_memory(&of_unit, parts);
+                    if parts == 1 {
+                        assert_eq!(run.stored_bytes[0] + run.most_held_bytes[0] + memory.gradients, planned[0], "{what}, {grain:?}");
+                    }
+                    for d in 0..run.devices {
+                        assert!(run.stored_bytes[d] + run.most_held_bytes[d] <= planned[d], "{what}, {grain:?}, part {d} of {parts}");
+                    }
+                }
+            }
+        }
+    }
+}

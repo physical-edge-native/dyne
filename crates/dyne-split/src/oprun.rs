@@ -447,6 +447,16 @@ impl Split<'_> {
         }
     }
 
+    /// Value `v` is held by the devices with a copy only.
+    fn weigh_copies(&mut self, v: usize) {
+        let mut now = vec![0; self.nd];
+        self.count_copies(v, &mut now);
+        for (held, bytes) in self.held_now.iter_mut().zip(&now) {
+            *held += bytes;
+        }
+        self.now[v] = now;
+    }
+
     /// Before value `v` of `len` elements is given or computed: who computes its elements, and that nobody else has
     /// them.
     fn open(&mut self, v: usize, len: usize) {
@@ -491,6 +501,11 @@ impl Split<'_> {
                 *bytes += self.marks[v].count(d) * self.bytes[v];
             }
         }
+        self.count_copies(v, out);
+    }
+
+    /// Adds to `out` the bytes of the elements of `v` that every device holds without owning them.
+    fn count_copies(&self, v: usize, out: &mut [u64]) {
         for (w, &word) in self.held[v].iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
@@ -563,8 +578,10 @@ struct State<'g> {
     split: Option<Split<'g>>,
     /// a training step
     train: bool,
-    /// in a training step, per position ([`crate::optrain::value_spans`]): the values last used there
-    release: Vec<Vec<usize>>,
+    /// in a training step, per position ([`crate::optrain::Schedule`]): the values given back after it, and whether each is
+    /// computed again later
+    release: Vec<Vec<(usize, bool)>>,
+    tasks: Vec<crate::optrain::Task>,
     /// whether the first, and the second, operand of the node in the backward computation takes error terms: if one does
     /// not, the other's numbers may be gone
     takes: (bool, bool),
@@ -1243,70 +1260,63 @@ impl<'g> State<'g> {
 
     fn run_forward(&mut self) -> SplitResult<()> {
         let g = self.g;
-        let done = if self.train { vec![Vec::new(); g.nodes.len()] } else { last_readers(g) };
+        let done = last_readers(g);
         if let Some(s) = self.split.as_mut() {
             s.weigh(g.inputs.iter().copied());
         }
-        for (k, node) in g.nodes.iter().enumerate() {
-            let out = node.out;
-            let elementwise = node.op.is_elementwise();
-            if let Some(s) = &mut self.split {
-                s.open(out, g.values[out].len());
-            }
-            if let Op::Fallback { block, inputs, .. } = &node.op {
-                self.run_block(*block, inputs)?;
-                // every element of a block's outputs reads all of the block's inputs: what is sent for it
-                if self.split.is_some() {
-                    for i in 0..g.values[out].len() {
-                        let d = self.split.as_ref().expect("a split").owner[out][i];
-                        self.forward(k, i, d);
-                    }
-                }
-                self.weigh(k);
-                self.give_back(&done[k]);
-                if self.train {
-                    self.release(k + 1);
-                }
-                continue;
-            }
-            if self.products(k) || self.convolution(k) {
-                self.close_stored(k)?;
-                self.weigh(k);
-                self.give_back(&done[k]);
-                if self.train {
-                    self.release(k + 1);
-                }
-                continue;
-            }
-            self.val[out] = Held::zeros(self.f, &g.values[out]);
-            let checked = has_whole_arithmetic(g, k);
-            for i in 0..g.values[out].len() {
-                let d = match &self.split {
-                    None => 0,
-                    Some(_) if elementwise => {
-                        let d = self.elementwise_device(k, i);
-                        self.split.as_mut().expect("a split").owner[out][i] = d;
-                        d
-                    }
-                    Some(s) => s.owner[out][i],
-                };
-                let y = self.forward(k, i, d);
-                if checked && !g.values[out].holds(y) {
-                    return Err(too_large(g, k));
-                }
-                self.val[out].set(i, y);
-            }
-            if let Some(e) = self.err.take() {
-                return Err(e);
-            }
-            self.close_stored(k)?;
+        for k in 0..g.nodes.len() {
+            self.compute(k, true)?;
             self.weigh(k);
             self.give_back(&done[k]);
-            if self.train {
-                self.release(k + 1);
-            }
         }
         Ok(())
+    }
+
+    /// Computes the result of node `k`; `first`: not for the second time in this step.
+    fn compute(&mut self, k: usize, first: bool) -> SplitResult<()> {
+        let g = self.g;
+        let node = &g.nodes[k];
+        let out = node.out;
+        let elementwise = node.op.is_elementwise();
+        if let Some(s) = self.split.as_mut().filter(|_| first) {
+            s.open(out, g.values[out].len());
+        }
+        if let Op::Fallback { block, inputs, .. } = &node.op {
+            self.run_block(*block, inputs)?;
+            // every element of a block's outputs reads all of the block's inputs: what is sent for it
+            if self.split.is_some() {
+                for i in 0..g.values[out].len() {
+                    let d = self.split.as_ref().expect("a split").owner[out][i];
+                    self.forward(k, i, d);
+                }
+            }
+            return Ok(());
+        }
+        if self.products(k) || self.convolution(k) {
+            return self.close_stored(k);
+        }
+        self.val[out] = Held::zeros(self.f, &g.values[out]);
+        let checked = has_whole_arithmetic(g, k);
+        for i in 0..g.values[out].len() {
+            let d = match &self.split {
+                None => 0,
+                Some(_) if elementwise => {
+                    let d = self.elementwise_device(k, i);
+                    self.split.as_mut().expect("a split").owner[out][i] = d;
+                    d
+                }
+                Some(s) => s.owner[out][i],
+            };
+            let y = self.forward(k, i, d);
+            if checked && !g.values[out].holds(y) {
+                return Err(too_large(g, k));
+            }
+            self.val[out].set(i, y);
+        }
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        self.close_stored(k)
     }
 
     /// What the devices hold after node `k` ([`Split::weigh`]).
@@ -1328,10 +1338,14 @@ impl<'g> State<'g> {
     /// Gives back the numbers last used at position `at` of a training step. (Who has them stays known: their error terms
     /// go to the devices that computed them.)
     fn release(&mut self, at: usize) {
-        for v in std::mem::take(&mut self.release[at]) {
+        for (v, later) in std::mem::take(&mut self.release[at]) {
             self.val[v] = Held::NONE;
             if let Some(s) = &mut self.split {
                 s.gone(v);
+                if later {
+                    // the device that computed it will do so again; a copy on another one is not sent twice, but kept
+                    s.weigh_copies(v);
+                }
             }
         }
     }
@@ -1937,11 +1951,13 @@ fn last_readers(g: &OpGraph) -> Vec<Vec<usize>> {
     out
 }
 
-fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Devices<'g>>, train: bool) -> SplitResult<State<'g>> {
+/// What a run starts from. `step`: a training step, in that many segments ([`crate::optrain::schedule`]).
+fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Devices<'g>>, step: Option<usize>) -> SplitResult<State<'g>> {
     if inputs.len() != g.inputs.len() {
         return Err(bad("inputs", format!("the model has {} inputs and {} were given", g.inputs.len(), inputs.len())));
     }
     let f = g.format;
+    let train = step.is_some();
     let mut val: Vec<Held<'g>> = Vec::with_capacity(g.values.len());
     let mut stored: Vec<Option<RefCell<Reader<'g>>>> = Vec::with_capacity(g.values.len());
     for value in &g.values {
@@ -2004,15 +2020,18 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             Some(split)
         }
     };
-    let mut release: Vec<Vec<usize>> = vec![Vec::new(); if train { 2 * g.nodes.len() + 1 } else { 0 }];
-    if train {
-        for (v, span) in crate::optrain::value_spans(g).into_iter().enumerate() {
-            if let Some((_, last)) = span {
-                release[last as usize].push(v);
+    let (mut release, mut tasks) = (Vec::new(), Vec::new());
+    if let Some(segments) = step {
+        let step = crate::optrain::schedule(g, segments);
+        release = vec![Vec::new(); step.tasks.len() + 1];
+        for (v, spans) in step.values.iter().enumerate() {
+            for (j, at) in spans.iter().enumerate() {
+                release[at.1 as usize].push((v, j + 1 < spans.len()));
             }
         }
+        tasks = step.tasks;
     }
-    Ok(State { g, f, val, stored, grad, split, train, release, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, split, train, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2029,7 +2048,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2045,7 +2064,7 @@ pub fn infer(g: &OpGraph, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
 
 /// [`infer`] of a model with fallback blocks ([`OpGraph::from_onnx_with_fallback`]): `runner` runs them.
 pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<Vec<Tensor>> {
-    let mut st = prepare(g, inputs, None, false)?;
+    let mut st = prepare(g, inputs, None, None)?;
     st.runner = Some(runner);
     st.run_forward()?;
     Ok(st.outputs())
@@ -2084,7 +2103,7 @@ pub fn infer_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inp
 /// device (a block is not cut); with a block the result equals one device as far as the runner repeats itself,
 /// not by construction.
 pub fn infer_split_with<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<SplitRun> {
-    let mut st = prepare(g, inputs, Some(device_of_point.into()), false)?;
+    let mut st = prepare(g, inputs, Some(device_of_point.into()), None)?;
     st.runner = Some(runner);
     if let Some(s) = &st.split {
         let mut device_of_block: Vec<Option<usize>> = vec![None; g.fallback.len()];
@@ -2157,7 +2176,29 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
     if let Some(block) = g.fallback.first() {
         return Err(crate::fallback::no_device(block, "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
-    st.run_forward()?;
+    if let Some(s) = st.split.as_mut() {
+        s.weigh(g.inputs.iter().copied());
+    }
+    let mut loss = None;
+    for (at, task) in std::mem::take(&mut st.tasks).into_iter().enumerate() {
+        match task {
+            crate::optrain::Task::Forward(k) | crate::optrain::Task::Again(k) => {
+                st.compute(k, matches!(task, crate::optrain::Task::Forward(_)))?;
+                st.weigh(k);
+            }
+            crate::optrain::Task::Backward(k) => {
+                loss.get_or_insert_with(|| start_backward(st, targets, count));
+                node_backward(st, k);
+            }
+        }
+        st.release(at + 1);
+    }
+    Ok(f.d(loss.unwrap_or(0.0), count as f64))
+}
+
+/// The error terms of the model's outputs; returns the sum of the squared errors.
+fn start_backward(st: &mut State<'_>, targets: &[Tensor], count: usize) -> f64 {
+    let (g, f) = (st.g, st.f);
     let mut loss = 0.0;
     g.outputs.iter().for_each(|&v| st.open_errors(v));
     for (&v, t) in g.outputs.iter().zip(targets) {
@@ -2169,35 +2210,38 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
             st.put(d, v, e, f.d(f.m(2.0, diff), count as f64));
         }
     }
-    for (k, node) in g.nodes.iter().enumerate().rev() {
-        let out = node.out;
-        // whole numbers and conditions have no gradient
-        if g.values[out].int {
-            continue;
-        }
-        st.open_errors(out);
-        node.op.operands().into_iter().for_each(|v| st.open_errors(v));
-        let operands = node.op.operands();
-        let takes = |v: Option<&usize>| v.is_some_and(|&v| takes_errors(g, v));
-        st.takes = (takes(operands.first()), takes(operands.get(1)));
-        let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
-        for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
-            // (a result its own backward computation does not read may be gone)
-            let (y, gi) = (if st.val[out].len() > 0 { st.val[out].get(i) } else { f64::NAN }, st.grad[out].get(i));
-            let d = match &st.split {
-                None => 0,
-                Some(s) => s.owner[out][i],
-            };
-            st.backward(k, i, d, y, gi);
-        }
-        // nothing reads them again
-        st.grad[out] = Held::NONE;
-        st.release(2 * g.nodes.len() - k);
-        if let Some(s) = &mut st.split {
-            s.close_errors(out);
-        }
+    loss
+}
+
+/// The backward computation of node `k`: its error terms are complete, and are gone afterwards.
+fn node_backward(st: &mut State<'_>, k: usize) {
+    let g = st.g;
+    let node = &g.nodes[k];
+    let out = node.out;
+    // whole numbers and conditions have no gradient
+    if g.values[out].int {
+        return;
     }
-    Ok(f.d(loss, count as f64))
+    st.open_errors(out);
+    node.op.operands().into_iter().for_each(|v| st.open_errors(v));
+    let operands = node.op.operands();
+    let takes = |v: Option<&usize>| v.is_some_and(|&v| takes_errors(g, v));
+    st.takes = (takes(operands.first()), takes(operands.get(1)));
+    let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
+    for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
+        // (a result its own backward computation does not read may be gone)
+        let (y, gi) = (if st.val[out].len() > 0 { st.val[out].get(i) } else { f64::NAN }, st.grad[out].get(i));
+        let d = match &st.split {
+            None => 0,
+            Some(s) => s.owner[out][i],
+        };
+        st.backward(k, i, d, y, gi);
+    }
+    // nothing reads them again
+    st.grad[out] = Held::NONE;
+    if let Some(s) = &mut st.split {
+        s.close_errors(out);
+    }
 }
 
 /// The gradients and the updated parameters of the step that [`run_backward`] has computed with `loss`.
@@ -2273,17 +2317,17 @@ impl Kept {
 
 /// One training step with the optimizer of `kept`, which moves on: on one device, or with the points spread over
 /// `devices`; then the second value is what they sent and held, with an empty [`SplitStep::step`].
-pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept) -> SplitResult<(Advance, Option<SplitStep>)> {
+pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, segments: usize) -> SplitResult<(Advance, Option<SplitStep>)> {
     let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;
     kept.powers = powers;
     let mut end = |st: &mut State<'a>, _: f64, loss: f64| finish_in_place(st, &rule, kept, loss);
     match devices {
         None => {
-            let mut st = prepare(g, inputs, None, true)?;
+            let mut st = prepare(g, inputs, None, Some(segments))?;
             let loss = run_backward(&mut st, targets, rate)?;
             Ok((end(&mut st, rate, loss), None))
         }
-        Some(devices) => split_step(g, devices, inputs, targets, rate, end).map(|(step, sent)| (step, Some(sent))),
+        Some(devices) => split_step_with(g, devices, inputs, targets, rate, segments, &mut |_| {}, end).map(|(step, sent)| (step, Some(sent))),
     }
 }
 
@@ -2345,15 +2389,22 @@ fn finish_in_place(st: &mut State<'_>, rule: &crate::train::Rule, kept: &mut Kep
 /// the squared errors against `targets` (one tensor per model output), `rate` the learning rate. The order of the
 /// operations is in the module documentation.
 pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Step> {
-    let mut st = prepare(g, inputs, None, true)?;
+    let mut st = prepare(g, inputs, None, Some(0))?;
     let loss = run_backward(&mut st, targets, rate)?;
     Ok(finish(&mut st, rate, loss))
+}
+
+/// [`sgd_advance`], or with `devices` [`sgd_advance_split`], of a step in `segments` segments
+/// ([`crate::optrain::schedule`]): the same bits and messages, in less memory and with more work.
+pub fn sgd_advance_in<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize) -> SplitResult<(Advance, Option<SplitStep>)> {
+    let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
+    advance(g, devices, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, segments)
 }
 
 /// [`sgd_step`] without its gradients, in less memory.
 pub fn sgd_advance(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Advance> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none).map(|x| x.0)
+    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0).map(|x| x.0)
 }
 
 /// The result of one training step of a split model.
@@ -2393,7 +2444,7 @@ pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, 
 /// empty [`SplitStep::step`].
 pub fn sgd_advance_split<'a>(g: &'a OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<(Advance, SplitStep)> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none).map(|x| (x.0, x.1.expect("a split")))
+    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0).map(|x| (x.0, x.1.expect("a split")))
 }
 
 /// [`sgd_step_split`] with every product and `Softmax` computed element by element, which is slow: the definition the
@@ -2401,15 +2452,15 @@ pub fn sgd_advance_split<'a>(g: &'a OpGraph, device_of_point: impl Into<Devices<
 #[doc(hidden)]
 pub fn sgd_step_split_by_element<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
     let mut by_element = |st: &mut State<'_>| st.by_element = true;
-    split_step_with(g, device_of_point.into(), inputs, targets, rate, &mut by_element, finish).map(|(step, sent)| SplitStep { step, ..sent })
+    split_step_with(g, device_of_point.into(), inputs, targets, rate, 0, &mut by_element, finish).map(|(step, sent)| SplitStep { step, ..sent })
 }
 
 fn split_step<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
-    split_step_with(g, device_of_point, inputs, targets, rate, &mut |_| {}, finish)
+    split_step_with(g, device_of_point, inputs, targets, rate, 0, &mut |_| {}, finish)
 }
 
-fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, set: &mut dyn FnMut(&mut State<'_>), finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
-    let mut st = prepare(g, inputs, Some(device_of_point), true)?;
+fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, set: &mut dyn FnMut(&mut State<'_>), finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
+    let mut st = prepare(g, inputs, Some(device_of_point), Some(segments))?;
     set(&mut st);
     let loss = run_backward(&mut st, targets, rate)?;
     let result = finish(&mut st, rate, loss);
@@ -2465,7 +2516,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 
@@ -2662,8 +2713,8 @@ mod tests {
                 let len = g.values[4].len();
                 let devices: Vec<usize> = (0..g.points()).map(|p| p * p % 7 % 3).collect();
                 for split in [None, Some(Devices::from(&devices))] {
-                    let mut by_element = prepare(&g, &x, split, false).unwrap();
-                    let mut by_rows = prepare(&g, &x, split, false).unwrap();
+                    let mut by_element = prepare(&g, &x, split, None).unwrap();
+                    let mut by_rows = prepare(&g, &x, split, None).unwrap();
                     for st in [&mut by_element, &mut by_rows] {
                         if let Some(s) = &mut st.split {
                             s.open(4, len);
