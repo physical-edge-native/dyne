@@ -1483,7 +1483,7 @@ fn a_second_split_into_a_directory_is_only_the_second() {
                 if p.is_dir() {
                     open.push(p);
                 } else {
-                    all.push((p.strip_prefix(out).unwrap().display().to_string(), std::fs::read(&p).unwrap()));
+                    all.push((p.strip_prefix(out).unwrap().display().to_string().replace('\\', "/"), std::fs::read(&p).unwrap()));
                 }
             }
         }
