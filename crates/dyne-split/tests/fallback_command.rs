@@ -68,10 +68,11 @@ fn the_command_splits_a_model_with_a_part_for_onnx_runtime() {
     assert_eq!(plan.guarantees.equivalence, "tolerance");
     let warnings: Vec<String> = commands::plan_warnings(&plan).iter().map(|w| w.to_json()).collect();
     assert_eq!(warnings.iter().filter(|w| w.contains("W_FALLBACK")).count(), 1, "{warnings:?}");
-    // the block's unit: 220 weights, and the output of 4 steps, 1 direction, 1 sample, 5 numbers, in 4 bytes each
+    // the block's unit: 220 weights, used in each of the 4 steps, and the output of 4 steps, 1 direction, 1 sample, 5
+    // numbers, in 4 bytes each
     let graph = dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap();
     let unit = graph.unit(plan.fallback_blocks[0].unit);
-    assert_eq!((unit.memory, unit.compute, unit.requires.as_deref()), (4 * (220 + 20), 2 * 220 + 20, Some("onnxruntime")));
+    assert_eq!((unit.memory, unit.compute, unit.requires.as_deref()), (4 * (220 + 20), 4 * 2 * 220 + 20, Some("onnxruntime")));
 
     let run = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() });
     if cfg!(feature = "onnxruntime") {

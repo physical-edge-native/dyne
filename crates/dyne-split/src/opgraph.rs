@@ -337,10 +337,24 @@ pub struct Value {
     pub dims: Vec<usize>,
     /// Whether it holds whole numbers (indices), not numbers of the model's format.
     pub int: bool,
+    /// Whole numbers that a node computes with 32 bits (INT32): a result beyond them stops the run ([`Value::holds`]).
+    pub small: bool,
     pub kind: Kind,
 }
 
 impl Value {
+    /// Whether `x` can be a result of arithmetic in this value: for whole numbers, one within 32 bits (`small`), or one
+    /// below 2^53, up to which every whole number is held exactly.
+    pub(crate) fn holds(&self, x: f64) -> bool {
+        if !self.int {
+            true
+        } else if self.small {
+            (-2147483648.0..=2147483647.0).contains(&x)
+        } else {
+            x.abs() < 9007199254740992.0
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.dims.iter().product()
     }
@@ -452,6 +466,12 @@ pub enum Unary {
     Number,
     /// 1 where the number is not a number, else 0 (a condition).
     IsNaN,
+    /// 1 where the number is not zero (also where it is not a number), else 0 (`Cast` to a condition).
+    NotZero,
+    /// A number without its fraction, as a whole number (`Cast` of floating point to whole numbers).
+    Whole,
+    /// The lowest 32 bits of a whole number, with their sign (`Cast` of INT64 to INT32).
+    Low32,
     Neg,
     Reciprocal,
     Exp,
@@ -476,7 +496,7 @@ pub enum Binary {
     GreaterOrEqual,
     LessOrEqual,
     And,
-    /// The larger, the smaller (the first of two equal ones).
+    /// The larger, the smaller (the first of two equal ones); not a number if one of the two is not.
     Max,
     Min,
 }
@@ -617,6 +637,11 @@ pub struct OpGraph {
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(at, reason)
 }
+
+/// ONNX's numbers of element types.
+const INT32: u64 = 6;
+const INT64: u64 = 7;
+const BOOL: u64 = 9;
 
 /// The size from which [`OpGraph::from_onnx_file`] leaves a stored tensor in its file.
 pub const LEAVE_BYTES: u64 = 1 << 20;
@@ -759,7 +784,7 @@ impl OpGraph {
             })
             .map(|n| n.name.clone())
             .collect();
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset: version };
         for n in &model.nodes {
             for name in &n.inputs {
                 *b.readers.entry(name.clone()).or_insert(0) += 1;
@@ -787,7 +812,9 @@ impl OpGraph {
             }
             let v = b.push(name, dims, matches!(info.elem_type, 6 | 7 | 9), Kind::Input);
             b.g.inputs.push(v);
+            b.types.insert(name.clone(), info.elem_type);
         }
+        b.types.extend(coverage.constants.iter().map(|(name, t)| (name.clone(), *t)));
         // the constants in the order of the file (the map is sorted by name; the scan kept the order)
         let mut seen: Vec<&str> = Vec::new();
         for (name, _) in &coverage.constants {
@@ -850,7 +877,7 @@ impl OpGraph {
             for item in waiting {
                 let ready = |names: &[String]| names.iter().all(|s| s.is_empty() || b.names.contains_key(s));
                 match item {
-                    Item::Node(k) if blocks.is_empty() || ready(&model.nodes[k].inputs) => b.node(&model.nodes[k])?,
+                    Item::Node(k) if blocks.is_empty() || ready(&model.nodes[k].inputs) => b.typed_node(&model.nodes[k])?,
                     Item::Block(blk) if ready(&blocks[blk].inputs) => {
                         let block = &blocks[blk];
                         let inputs: Vec<ValueId> = block.inputs.iter().map(|name| b.names[name]).collect();
@@ -986,6 +1013,10 @@ impl OpGraph {
 struct Builder {
     g: OpGraph,
     names: BTreeMap<String, ValueId>,
+    /// The ONNX type of the values by name, as far as they are whole numbers or conditions (others: not relied on).
+    types: BTreeMap<String, u64>,
+    /// Whether the node being read computes in INT32.
+    small: bool,
     /// how many node inputs and model outputs name each value
     readers: BTreeMap<String, usize>,
     opset: i64,
@@ -1115,7 +1146,7 @@ fn sizes(at: &str, what: &str, v: Vec<i64>, min: i64) -> SplitResult<Vec<usize>>
 
 impl Builder {
     fn push(&mut self, name: &str, dims: Vec<usize>, int: bool, kind: Kind) -> ValueId {
-        self.g.values.push(Value { name: name.to_string(), dims, int, kind });
+        self.g.values.push(Value { name: name.to_string(), dims, int, small: int && self.small, kind });
         let v = self.g.values.len() - 1;
         if !name.is_empty() {
             self.names.insert(name.to_string(), v);
@@ -1306,6 +1337,8 @@ impl Builder {
         let span: Vec<usize> = (0..rank).map(|k| dilations[k] * (kernel[k] - 1) + 1).collect();
         let (mut begin, mut end) = (vec![0usize; rank], vec![0usize; rank]);
         match str_attr(n, "auto_pad", "NOTSET")? {
+            // ONNX Runtime pads as if the kernel were not dilated, ONNX's reference pads the dilated one
+            "SAME_UPPER" | "SAME_LOWER" if pooling && dilations.iter().any(|&d| d > 1) => return Err(bad(&at, "auto_pad with dilations in a pooling: implementations differ, give pads")),
             "NOTSET" => {
                 if let Some(p) = ints_attr(n, "pads")? {
                     let p = sizes(&at, "padding", p, 0)?;
@@ -1361,7 +1394,6 @@ impl Builder {
     /// `E_BAD_INPUT`. Of whole numbers given or computed at run time (positions counted from a mask) it is a node;
     /// their division is not read (`E_UNSUPPORTED_DTYPE`).
     fn whole(&mut self, n: &Node, name: &str, f: Binary, a: ValueId, b: ValueId) -> SplitResult<ValueId> {
-        const EXACT: i64 = 1 << 53;
         let at = n.at();
         let dims = broadcast(&at, self.dims(a), self.dims(b))?;
         let (ia, ib) = (broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
@@ -1371,7 +1403,8 @@ impl Builder {
             }
             return self.compute_typed(n, name, Op::Binary { a, b, f, ia, ib }, dims, true);
         };
-        let exact = |v: Option<i64>| v.filter(|v| (-EXACT..=EXACT).contains(v));
+        let small = self.small;
+        let exact = |v: Option<i64>| v.filter(|v| if small { i32::try_from(*v).is_ok() } else { v.unsigned_abs() < 1 << 53 });
         let mut data = Vec::with_capacity(ia.len());
         for i in 0..ia.len() {
             let (x, y) = (x[ia.at(i)] as i64, y[ib.at(i)] as i64);
@@ -1555,6 +1588,32 @@ impl Builder {
 
     fn name_out(&mut self, n: &Node, v: ValueId) {
         self.names.insert(n.outputs[0].clone(), v);
+    }
+
+    /// The ONNX type of what node `n` computes, if it is whole numbers or conditions. [`Value`] holds them all alike; the
+    /// width matters for a `Cast` and for arithmetic.
+    fn type_of(&self, n: &Node) -> u64 {
+        let input = |k: usize| n.inputs.get(k).and_then(|name| self.types.get(name)).copied().unwrap_or(INT64);
+        match n.op.as_str() {
+            "Cast" => n.int("to", 0).unwrap_or(0) as u64,
+            "Constant" | "ConstantOfShape" if n.tensor_type != 0 => n.tensor_type,
+            "Constant" | "ConstantOfShape" | "Shape" => INT64,
+            "Equal" | "Greater" | "GreaterOrEqual" | "LessOrEqual" | "And" | "IsNaN" => BOOL,
+            "Where" => input(1),
+            _ => input(0),
+        }
+    }
+
+    /// Reads one node, and notes the types of its results.
+    fn typed_node(&mut self, n: &Node) -> SplitResult<()> {
+        let t = self.type_of(n);
+        self.small = t == INT32;
+        let read = self.node(n);
+        self.small = false;
+        n.outputs.iter().for_each(|name| {
+            self.types.insert(name.clone(), t);
+        });
+        read
     }
 
     fn node(&mut self, n: &Node) -> SplitResult<()> {
@@ -1806,8 +1865,25 @@ impl Builder {
                 match (to, int) {
                     // between floating-point types: the model has one number format, so nothing changes
                     (1 | 11, false) => self.name_out(n, v),
-                    // whole numbers stay whole numbers; a condition (BOOL) is a whole number that is zero or not
-                    (6 | 7 | 9, true) => self.name_out(n, v),
+                    // whole numbers stay whole numbers, unless they may not fit; a condition is 0 or 1
+                    (6 | 7 | 9, true) => {
+                        let from = self.types.get(&n.inputs[0]).copied().unwrap_or(INT64);
+                        let f = match to as u64 {
+                            BOOL if from != BOOL => Unary::NotZero,
+                            INT32 if from == INT64 => Unary::Low32,
+                            _ => {
+                                self.name_out(n, v);
+                                return Ok(());
+                            }
+                        };
+                        let dims = self.dims(v).to_vec();
+                        self.compute_typed(n, &out_name, Op::Unary { x: v, f }, dims, true)?;
+                    }
+                    (6 | 7 | 9, false) => {
+                        let dims = self.dims(v).to_vec();
+                        let f = if to as u64 == BOOL { Unary::NotZero } else { Unary::Whole };
+                        self.compute_typed(n, &out_name, Op::Unary { x: v, f }, dims, true)?;
+                    }
                     (1 | 11, true) if self.g.stored(v).is_none() => {
                         let dims = self.dims(v).to_vec();
                         self.compute(n, Op::Unary { x: v, f: Unary::Number }, dims)?;
@@ -1818,11 +1894,6 @@ impl Builder {
                         let f = self.g.format;
                         let dims = self.dims(v).to_vec();
                         self.push(&out_name, dims, false, Kind::Const { data: data.iter().map(|&x| f.r(x)).collect::<Vec<f64>>().into(), param: false });
-                    }
-                    (7, false) => {
-                        let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of floating point to whole numbers is read for constants only"))?;
-                        let dims = self.dims(v).to_vec();
-                        self.push(&out_name, dims, true, Kind::Const { data: data.iter().map(|&x| x.trunc()).collect::<Vec<f64>>().into(), param: false });
                     }
                     _ => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(to as u64), at)),
                 }
@@ -2417,31 +2488,35 @@ impl Builder {
         }
         let transform = str_attr(n, "coordinate_transformation_mode", "half_pixel")?;
         // the position in the input that an output position stands for
+        let mode = str_attr(n, "mode", "nearest")?;
+        let nearest = mode == "nearest";
         let source = |k: usize, o: usize| -> SplitResult<f64> {
-            let (o, size_in, size_out) = (o as f64, d[k] as f64, out[k] as f64);
+            // `nearest` picks by where the position is rounded to: it is computed in 32 bits, as ONNX Runtime does
+            let r = |x: f64| if nearest { f64::from(x as f32) } else { x };
+            let (o, size_in, size_out, scale) = (o as f64, d[k] as f64, out[k] as f64, r(scale[k]));
+            let half_pixel = || r(r(r(o + 0.5) / scale) - 0.5);
             Ok(match transform {
-                "half_pixel" => (o + 0.5) / scale[k] - 0.5,
+                "half_pixel" => half_pixel(),
                 "pytorch_half_pixel" => {
                     if out[k] > 1 {
-                        (o + 0.5) / scale[k] - 0.5
+                        half_pixel()
                     } else {
                         0.0
                     }
                 }
                 "align_corners" => {
                     if out[k] > 1 {
-                        o * (size_in - 1.0) / (size_out - 1.0)
+                        r(r(o * (size_in - 1.0)) / (size_out - 1.0))
                     } else {
                         0.0
                     }
                 }
-                "asymmetric" => o / scale[k],
+                "asymmetric" => r(o / scale),
                 other => return Err(bad(&at, format!("coordinate_transformation_mode {other}"))),
             })
         };
         let strides = strides_of(&d);
         let total: usize = out.iter().product();
-        let mode = str_attr(n, "mode", "nearest")?;
         let nearest_mode = str_attr(n, "nearest_mode", "round_prefer_floor")?;
         let cubic_a = n.float("cubic_coeff_a", -0.75)?;
         let exclude_outside = n.int("exclude_outside", 0)? != 0;
@@ -2773,7 +2848,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
     // `all_stored`: every operand is taken as stored. For a single node that is no loss, and it lets an
     // operator whose output's shape depends on an operand's values (Range) be evaluated.
     let build = |all_stored: bool| -> SplitResult<(Builder, Vec<Tensor>)> {
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new() }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset };
         let mut given: Vec<Tensor> = Vec::new();
         for (name, t) in n.inputs.iter().zip(args) {
             let Some(t) = t else { continue };
@@ -2789,7 +2864,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
                 given.push((*t).clone());
             }
         }
-        b.node(n)?;
+        b.typed_node(n)?;
         Ok((b, given))
     };
     let (mut b, given) = match build(false) {
