@@ -79,6 +79,12 @@ fn write_opt_str(out: &mut String, s: &Option<String>) {
 }
 
 fn write(g: &CouplingGraph, labels: bool) -> String {
+    write_in_pieces(g, labels, &mut |_| {})
+}
+
+/// Writes the text; after every unit and coupling `written` may take what is there and empty the string. Gives back
+/// what is left at the end.
+fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut String)) -> String {
     let mut o = String::new();
     // write! to a String cannot fail
     let _ = write!(o, "{{\"version\":{VERSION},\n\"fields\":[");
@@ -135,6 +141,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
             write_opt_str(&mut o, &u.requires);
         }
         o.push('}');
+        written(&mut o);
     }
     o.push_str("\n],\n\"couplings\":[");
     for (i, c) in g.couplings().iter().enumerate() {
@@ -155,6 +162,7 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
             Timescale::Inf => o.push_str("\"inf\""),
         }
         let _ = write!(o, ",\"kind\":\"{}\",\"bytes\":{},\"raw\":{},\"span\":{}}}", c.kind.name(), c.bytes, c.raw, c.span);
+        written(&mut o);
     }
     // the blocks, only when there are any: a graph without blocks keeps the bytes it always had. The file form
     // says where the weights are; the canonical form (the hash) does not: a path is not part of a model
@@ -209,7 +217,16 @@ pub fn canonical(g: &CouplingGraph) -> String {
 
 /// The content hash: SHA-256 of [`canonical`], as 64 hexadecimal digits.
 pub fn sha256_hex(g: &CouplingGraph) -> String {
-    crate::sha256::sha256_hex(canonical(g).as_bytes())
+    // piece by piece: the text of a large graph is several times the graph
+    let mut hash = crate::sha256::Sha256::new();
+    let rest = write_in_pieces(g, false, &mut |o| {
+        if o.len() >= 1 << 16 {
+            hash.update(o.as_bytes());
+            o.clear();
+        }
+    });
+    hash.update(rest.as_bytes());
+    hash.finish_hex()
 }
 
 fn bad<T>(place: &str, reason: impl Into<String>) -> Result<T, GraphError> {
@@ -739,5 +756,15 @@ mod tests {
         for wrong in [vec![row(3, 8, 0, 1)], vec![row(0, 0, 0, 1)], vec![row(0, 8, 2, 1)], vec![row(0, 8, 0, 1), row(0, 4, 0, 1)]] {
             assert!(plain.clone().with_held(wrong.clone()).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn the_hash_is_that_of_the_whole_canonical_text() {
+        // long enough for several pieces
+        let units: Vec<crate::coupling::Unit> = (0..3000).map(|u| crate::coupling::Unit::new(u, 0, 1, u, crate::rational::Rational::ONE)).collect();
+        let links = (0..2999).map(|u| Coupling::new(u, u + 1, crate::rational::Rational::new(1, 3 + u as u128).unwrap(), Timescale::Inf, Kind::Info, 8)).collect();
+        let g = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, links).unwrap();
+        assert!(canonical(&g).len() > 5 << 16);
+        assert_eq!(sha256_hex(&g), crate::sha256::sha256_hex(canonical(&g).as_bytes()));
     }
 }

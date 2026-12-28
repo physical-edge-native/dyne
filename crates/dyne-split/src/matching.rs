@@ -54,10 +54,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub use crate::coupling::{Kind, Reach};
+mod lists;
 mod memory;
 mod packing;
 mod step_time;
 
+use lists::Lists;
 pub use step_time::StepTime;
 
 use crate::coupling::Timescale;
@@ -873,7 +875,7 @@ struct Ctx<'a> {
     mem_limit: Vec<u64>,
     /// block of every unit, and every block's units
     block_of: Vec<usize>,
-    blocks: Vec<Vec<usize>>,
+    blocks: Lists,
     /// a block's compute per `interval_lcm` steps: every unit's compute times how often it is updated in them
     block_compute: Vec<u128>,
     block_memory: Vec<u64>,
@@ -899,7 +901,7 @@ struct Ctx<'a> {
     /// the candidate builders size parts by the number of units instead of by compute while this is set
     by_count: core::cell::Cell<bool>,
     /// the first tie rule's weight of every edge
-    edge_tie: Vec<u128>,
+    edge_tie: Costs,
     /// for a flux edge: 1 when the opposite flux edge exists too (a face read from both sides), 2 when it does
     /// not (a face read from one side only); 0 for any other edge
     edge_face: Vec<u8>,
@@ -927,7 +929,7 @@ struct Ctx<'a> {
     /// block's units to the device in micrometres, row-major over all devices
     block_dist: Option<Vec<u128>>,
     /// undirected neighbours between blocks
-    block_nb: Vec<Vec<usize>>,
+    block_nb: Lists,
     /// the block every edge's target is in: what the evaluation reads for every edge, kept apart from the edges
     /// themselves, which it reads only where an edge is cut
     edge_block: Vec<u32>,
@@ -935,9 +937,7 @@ struct Ctx<'a> {
     /// halving (bytes, or in realtime mode their weight in the error estimate): `near_start[b]..near_start[b + 1]`
     near_start: Vec<usize>,
     near: Vec<u32>,
-    /// the cost of each of `near`; empty when all are the same, `near_same`
-    near_cost: Vec<u128>,
-    near_same: u128,
+    near_cost: Costs,
     /// units whose edges all carry the same bytes, at the same period, between the same two fields, and none a
     /// shared flux, outside realtime mode: the evaluation then reads no edge record but the first
     alike: Vec<bool>,
@@ -972,6 +972,40 @@ struct Ctx<'a> {
     exchanged: core::cell::RefCell<Exchanged>,
     /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
     furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
+}
+
+/// One number per item, stored once while all are the same.
+#[derive(Default)]
+struct Costs {
+    len: usize,
+    same: u128,
+    /// empty while all are `same`
+    each: Vec<u128>,
+}
+
+impl Costs {
+    fn push(&mut self, x: u128) {
+        if self.len == 0 {
+            self.same = x;
+        }
+        if !self.each.is_empty() || x != self.same {
+            self.each.resize(self.len, self.same);
+            self.each.push(x);
+        }
+        self.len += 1;
+    }
+
+    fn get(&self, i: usize) -> u128 {
+        self.each.get(i).copied().unwrap_or(self.same)
+    }
+}
+
+impl FromIterator<u128> for Costs {
+    fn from_iter<I: IntoIterator<Item = u128>>(items: I) -> Costs {
+        let mut c = Costs::default();
+        items.into_iter().for_each(|x| c.push(x));
+        c
+    }
 }
 
 /// What pairs of devices exchange under one assignment, both directions together: only the pairs that exchange
@@ -1226,7 +1260,7 @@ impl<'a> Ctx<'a> {
                 for i in own {
                     let dd = dev_of_block[self.edge_block[i] as usize];
                     if dd != ds {
-                        cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
+                        cut_sb = cut_sb.saturating_add(self.edge_tie.get(i));
                         if !seen.iter().any(|x| x.0 == dd) {
                             seen.push((dd, edges.what(first).bytes, self.interval[src].max(self.interval[edges.dst(first)])));
                         }
@@ -1244,7 +1278,7 @@ impl<'a> Ctx<'a> {
                 let dd = dev_of_block[self.edge_block[i] as usize];
                 if dd != ds {
                     let e = &edges.get(i);
-                    cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
+                    cut_sb = cut_sb.saturating_add(self.edge_tie.get(i));
                     if let Some(&k) = self.edge_link.get(i) {
                         if k != u32::MAX {
                             link_cut[k as usize] = true;
@@ -1646,7 +1680,7 @@ fn better(ctx: &Ctx, o1: &Objective, a1: &[usize], o2: &Objective, a2: &[usize])
 }
 
 /// Hop distances from `from` over the blocks' neighbour graph (`usize::MAX`: not reachable).
-fn bfs(nb: &[Vec<usize>], from: usize) -> Vec<usize> {
+fn bfs(nb: &Lists, from: usize) -> Vec<usize> {
     let mut dist = vec![usize::MAX; nb.len()];
     let mut queue = alloc::collections::VecDeque::new();
     dist[from] = 0;
@@ -2020,20 +2054,20 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
                     let own = side[b];
                     let range = ctx.near_start[b]..ctx.near_start[b + 1];
                     let mut toward = |g: usize| *to_group[g][own as usize - 1].get_or_insert_with(|| reach(if own == 1 { left } else { right }, &groups[g]));
-                    if ctx.near_cost.is_empty() {
+                    if ctx.near_cost.each.is_empty() {
                         // all alike: count the neighbours on the other side; those outside one by one
                         let mut across = 0u128;
                         for &ob in &ctx.near[range] {
                             let x = side[ob as usize];
                             if x == 0 {
-                                cost = cost.saturating_add(ctx.near_same.saturating_mul(toward(group_of[ob as usize])));
+                                cost = cost.saturating_add(ctx.near_cost.same.saturating_mul(toward(group_of[ob as usize])));
                             } else {
                                 across += (x != own) as u128;
                             }
                         }
-                        cost = cost.saturating_add((across * ctx.near_same).saturating_mul(between));
+                        cost = cost.saturating_add((across * ctx.near_cost.same).saturating_mul(between));
                     } else {
-                        for (&ob, &amount) in ctx.near[range.clone()].iter().zip(&ctx.near_cost[range]) {
+                        for (&ob, &amount) in ctx.near[range.clone()].iter().zip(&ctx.near_cost.each[range]) {
                             let per_byte = match side[ob as usize] {
                                 0 => toward(group_of[ob as usize]),
                                 x if x != own => between,
@@ -2260,17 +2294,17 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         }
     }
     let mut block_of = vec![usize::MAX; n];
-    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut nb = 0;
     for u in 0..n {
         let r = find(&mut parent, u);
         if block_of[r] == usize::MAX {
-            block_of[r] = blocks.len();
-            blocks.push(Vec::new());
+            block_of[r] = nb;
+            nb += 1;
         }
         block_of[u] = block_of[r];
-        blocks[block_of[u]].push(u);
     }
-    let nb = blocks.len();
+    drop(parent);
+    let blocks = Lists::of_pairs(nb, || (0..n).map(|u| (block_of[u], u)));
     let mem_limit: Vec<u64> = supply
         .devices
         .iter()
@@ -2462,22 +2496,16 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     } else {
         None
     };
-    let mut block_nb: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let block_nb = Lists::of_pairs(nb, || {
+        (0..demand.edges.len()).map(|i| (block_of[demand.edges.src(i)], block_of[demand.edges.dst(i)])).filter(|(a, b)| a != b).flat_map(|(a, b)| [(a, b), (b, a)])
+    })
+    .sorted();
     let mut edge_start = vec![0usize; n + 1];
     for e in &demand.edges {
         edge_start[e.src + 1] += 1;
-        let (a, b) = (block_of[e.src], block_of[e.dst]);
-        if a != b {
-            block_nb[a].push(b);
-            block_nb[b].push(a);
-        }
     }
     for u in 0..n {
         edge_start[u + 1] += edge_start[u];
-    }
-    for v in block_nb.iter_mut() {
-        v.sort_unstable();
-        v.dedup();
     }
     let step_rate = demand.units.iter().map(|u| u.rate_hz).fold(Ratio::ZERO, |m, r| if r > m { r } else { m });
     let mut interval = Vec::with_capacity(n);
@@ -2505,7 +2533,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         }
     }
     // the first tie rule: strength times bytes, or strength alone for an edge of a field solved by iteration
-    let edge_tie: Vec<u128> = demand
+    let edge_tie: Costs = demand
         .edges
         .iter()
         .map(|e| {
@@ -2544,31 +2572,23 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         .collect();
     let edge_block: Vec<u32> = demand.edges.iter().map(|e| block_of[e.dst] as u32).collect();
     let mut near_start = Vec::with_capacity(nb + 1);
-    let mut near: Vec<(u32, u128)> = Vec::with_capacity(demand.edges.len());
+    let mut near: Vec<u32> = Vec::with_capacity(demand.edges.len());
+    let mut near_cost = Costs::default();
     near_start.push(0);
+    let mut row: Vec<(u32, u128)> = Vec::new();
     for (b, us) in blocks.iter().enumerate() {
-        let first = near.len();
+        row.clear();
         for &u in us {
             for i in edge_start[u]..edge_start[u + 1] {
                 if edge_block[i] as usize != b {
-                    near.push((edge_block[i], if realtime { 1 + (edge_e[i] >> 32) } else { demand.edges.what(i).bytes as u128 }));
+                    row.push((edge_block[i], if realtime { 1 + (edge_e[i] >> 32) } else { demand.edges.what(i).bytes as u128 }));
                 }
             }
         }
-        near[first..].sort_unstable_by_key(|&(o, _)| o);
-        let mut last = first;
-        for k in first..near.len() {
-            if k > first && near[last].0 == near[k].0 {
-                near[last].1 = near[last].1.saturating_add(near[k].1);
-            } else {
-                if k > first {
-                    last += 1;
-                }
-                near[last] = near[k];
-            }
-        }
-        if near.len() > first {
-            near.truncate(last + 1);
+        row.sort_unstable_by_key(|&(o, _)| o);
+        for of_one in row.chunk_by(|x, y| x.0 == y.0) {
+            near.push(of_one[0].0);
+            near_cost.push(of_one.iter().fold(0u128, |x, y| x.saturating_add(y.1)));
         }
         near_start.push(near.len());
     }
@@ -2583,7 +2603,6 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 })
         })
         .collect();
-    let near_same: Option<u128> = near.first().map(|x| x.1).filter(|c| near.iter().all(|x| x.1 == *c));
     let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for b in 0..nb {
         let fits = |d: usize| {
@@ -2637,9 +2656,8 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_nb,
         edge_block,
         near_start,
-        near: near.iter().map(|&(o, _)| o).collect(),
-        near_cost: if near_same.is_some() { Vec::new() } else { near.iter().map(|&(_, c)| c).collect() },
-        near_same: near_same.unwrap_or(0),
+        near,
+        near_cost,
         alike,
         edge_start,
         limit: settings.exhaustive_limit,
