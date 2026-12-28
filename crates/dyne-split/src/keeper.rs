@@ -8,7 +8,8 @@
 //! - **a returning heartbeat**: the device is alive again;
 //! - **a move**: a heartbeat can carry a position and a zone; another zone, or a position one metre or more (by
 //!   default) from the recorded one, is recorded;
-//! - **messages that do not arrive**: ten in a row (by default) on one network lower its observed strength;
+//! - **messages that do not arrive**: every ten in a row (by default) on one network halve its observed strength
+//!   (not below 0.05); a hundred arrivals in a row put it back to the declared value;
 //! - **a changed `device.yaml`**: the file is read once per polling interval (one second by default). The same
 //!   content (the same hash) does nothing. A changed one makes the resource anew: the derived facts come from the
 //!   new file, the observed state of the devices and networks that are still listed is carried over, and the
@@ -69,11 +70,16 @@ pub struct ResourceKeeper<C: Clock> {
     heard_ns: BTreeMap<String, u64>,
     /// Messages in a row that did not arrive, per network.
     missed: BTreeMap<String, u64>,
+    /// Messages in a row that arrived, per network.
+    arrived: BTreeMap<String, u64>,
     rewrites: Vec<Rewrite>,
     reports: Vec<Report>,
     bad_device_maps: u64,
     strangers: BTreeMap<String, u64>,
 }
+
+/// So many arrivals in a row put a network's observed strength back to the declared one.
+const RESTORE_AFTER: u64 = 100;
 
 fn distance_m(a: &[Signed; 3], b: &[Signed; 3]) -> f64 {
     let d: f64 = (0..3).map(|i| (a[i].to_f64() - b[i].to_f64()).powi(2)).sum();
@@ -89,7 +95,7 @@ impl<C: Clock> ResourceKeeper<C> {
         let heard_ns = resource.devices.iter().map(|d| (d.id.clone(), now)).collect();
         let next_poll_ns = now + settings.poll_interval_ns;
         let devices = DeviceMapInput { observed: None, ..devices };
-        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_bad: None, heard_ns, missed: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new() })
+        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new() })
     }
 
     /// Reads `device.yaml` from `source` once per polling interval.
@@ -213,25 +219,35 @@ impl<C: Clock> ResourceKeeper<C> {
         Ok(out)
     }
 
-    /// A message on `network` arrived (`true`) or did not (`false`). As many misses in a row as the settings'
-    /// limit halve the network's observed strength (from the observed strength if there is one, else from the
-    /// declared one), and the count starts again.
+    /// A message on `network` arrived (`true`) or did not (`false`). Every ten misses in a row (the settings'
+    /// limit) halve the network's observed strength, from the observed strength if there is one, else from the
+    /// declared one, and not below 0.05. A hundred arrivals in a row put the strength back to the declared value.
     pub fn delivery(&mut self, network: &str, arrived: bool) -> Result<Option<Rewrite>, SplitError> {
+        let Some(net) = self.resource.networks.iter().find(|x| x.id == network) else {
+            return Err(SplitError::bad_input("network", std::format!("`{network}` is not a network of the resource")));
+        };
+        let (declared, observed) = (net.strength, net.observed_strength);
         if arrived {
             self.missed.remove(network);
+            let n = self.arrived.entry(network.to_string()).or_insert(0);
+            *n += 1;
+            if *n >= RESTORE_AFTER && observed.is_some_and(|o| o != declared) {
+                self.arrived.remove(network);
+                return self.observe_strength(network, declared);
+            }
             return Ok(None);
         }
+        self.arrived.remove(network);
         let n = self.missed.entry(network.to_string()).or_insert(0);
         *n += 1;
         if *n < self.settings.undelivered_limit.max(1) {
             return Ok(None);
         }
         self.missed.remove(network);
-        let Some(net) = self.resource.networks.iter().find(|x| x.id == network) else {
-            return Err(SplitError::bad_input("network", std::format!("`{network}` is not a network of the resource")));
-        };
         let half = Rational::new(1, 2).expect("not zero");
-        let lower = net.observed_strength.unwrap_or(net.strength).checked_mul(half).unwrap_or(Rational::ZERO);
+        let floor = Rational::new(1, 20).expect("not zero");
+        let current = observed.unwrap_or(declared);
+        let lower = current.checked_mul(half).unwrap_or(floor).max(floor.min(current));
         self.observe_strength(network, lower)
     }
 
@@ -439,6 +455,20 @@ devices:
         assert_eq!(r.cause, Cause::StrengthChanged("radio".to_string()));
         assert_eq!(k.resource().networks[0].observed_strength, Rational::new(1, 2));
         assert_eq!(k.resource().revision, 2);
+        // it does not go below 0.05: 1/2, 1/4, 1/8, 1/16, then 1/20 and no further
+        for _ in 0..60 {
+            k.delivery("radio", false).unwrap();
+        }
+        assert_eq!(k.resource().networks[0].observed_strength, Rational::new(1, 20));
+        let revision = k.resource().revision;
+        assert_eq!(revision, 6);
+        // ninety-nine arrivals in a row change nothing; the hundredth puts the declared strength back
+        for _ in 0..99 {
+            assert!(k.delivery("radio", true).unwrap().is_none());
+        }
+        let back = k.delivery("radio", true).unwrap().unwrap();
+        assert_eq!(back.revision, revision + 1);
+        assert_eq!(k.resource().networks[0].observed_strength, Rational::new(1, 1));
     }
 
     #[test]

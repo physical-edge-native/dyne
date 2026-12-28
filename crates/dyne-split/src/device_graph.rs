@@ -50,9 +50,9 @@ pub struct GraphDevice {
     pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
     pub sensors: Vec<String>,
-    /// The runtimes besides Dyne's own as the device map names them; `None`: not named ([`GraphDevice::runs`]
-    /// then goes by the class).
-    pub runtimes: Option<Vec<String>>,
+    /// The runtimes besides Dyne's own that the device has, by name, in increasing order: what the device map
+    /// names, or the default of its class where it names none ([`crate::resource::ResourceDevice::runtimes_in_force`]).
+    pub runtimes: Vec<String>,
     pub location: Location,
     /// `false`: observed as not answering. It has no edges and must get no part of the split.
     pub alive: bool,
@@ -243,7 +243,7 @@ impl DeviceGraph {
                 pos: d.observed.pos.or(d.pos),
                 zone: d.observed.zone.clone().or_else(|| d.zone.clone()),
                 sensors: d.sensors.clone(),
-                runtimes: d.runtimes.clone(),
+                runtimes: d.runtimes_in_force(),
                 location: d.location,
                 alive: d.observed.alive,
                 networks: (0..resource.networks.len()).filter(|&k| resource.networks[k].devices.contains(&d.id)).collect(),
@@ -657,14 +657,9 @@ impl DeviceGraph {
 }
 
 impl GraphDevice {
-    /// Whether the device can run a part with the runtime `name` (for example `onnxruntime`): what the device
-    /// map's `runtimes` says; where it says nothing, a `cpu` and a `gpu` run `onnxruntime` and nothing else, and
-    /// an `mcu` runs none.
+    /// Whether the device can run a part with the runtime `name`: whether the name is in [`GraphDevice::runtimes`].
     pub fn runs(&self, name: &str) -> bool {
-        match &self.runtimes {
-            Some(named) => named.iter().any(|r| r == name),
-            None => name == "onnxruntime" && matches!(self.class, DeviceClass::Cpu | DeviceClass::Gpu),
-        }
+        self.runtimes.iter().any(|r| r == name)
     }
 }
 

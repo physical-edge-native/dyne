@@ -367,3 +367,26 @@ fn the_lattice_boltzmann_stepper_goes_on_step_by_step() {
         assert_eq!(bits(&state), bits(expect), "step {s}");
     }
 }
+
+/// A plan made elsewhere is switched in by the same procedure.
+#[test]
+fn a_plan_from_outside_is_switched_in_at_one_step_or_not_at_all() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let mut run = start(&input, &settings, HealSettings::default(), &clock, THREE);
+    go(&mut run, &clock, 10);
+    // the running plan again: nothing is switched
+    let same = run.plan().clone();
+    assert!(!run.install_plan(same, Cause::DeviceMapChanged).unwrap());
+    // the plan of two of the three devices
+    let two = THREE.replace("[a, b, c]", "[a, b]").replace("  - {id: c, class: cpu}\n", "");
+    let other = partition(&input, &DeviceMapInput::from_yaml(&two).unwrap(), &settings).unwrap().plan;
+    assert!(run.install_plan(other.clone(), Cause::DeviceMapChanged).unwrap());
+    assert_eq!(run.plan().parts, other.parts);
+    go(&mut run, &clock, 40);
+    let (stats, _, state) = run.finish();
+    let s: Vec<(u64, bool)> = stats.switches.iter().map(|s| (s.step, s.changed)).collect();
+    assert_eq!(s, [(10, false), (10, true)]);
+    assert_eq!(stats.switches[1].devices, ["a", "b"]);
+    assert_eq!(bits(&state), bits(&single(40)));
+}

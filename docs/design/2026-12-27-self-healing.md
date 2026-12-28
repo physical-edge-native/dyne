@@ -62,6 +62,6 @@ Choices marked *provisional* wait for the maintainer.
 - Suspended units cover units pinned to a device and units that need a sensor (with their constraint groups and
   raw-data couplings), for a coupling graph given directly. Units that miss a deadline or need the cloud are not
   suspended yet, and `dyne verify` does not read a plan with suspended units yet.
-- The loss of the global component's device is tracked (`W_DEGRADED` from the notice to the switch), but the run
-  has no global component to go on without.
+- The loss of the global component's actor alone is run for an iterated solve (`dyne run --runtime` on a poisson
+  problem); the step-by-step run (`HealRun`) only tracks it (`W_DEGRADED` from the notice to the switch).
 - In the realtime mode a lost message is counted; the receiver's use of the last value is not simulated here.
