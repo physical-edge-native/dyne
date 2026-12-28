@@ -501,6 +501,18 @@ fn a_heavy_unit_goes_to_the_device_that_finishes_it_in_time() {
     assert_eq!(p.plan.global.as_ref().unwrap().device, "far");
     let part = p.plan.part_of_units(8).unwrap();
     assert_eq!(p.plan.parts[part[6]].device, "far");
+    // on their own: with the cloud every unit can run; without a fast enough device, or when the planner's
+    // couplings are too fast for the way to the cloud, the planner is named (the global unit may go there anyway)
+    let who = |g: &CouplingGraph, m: &DeviceMapInput, s: &Settings| -> Vec<(u64, &'static str)> {
+        let supply = dyne_split::matching::Supply::from_device_graph(&m.resource().unwrap().graph());
+        dyne_split::matching::units_out_of_time(g, &supply, s).into_iter().map(|(u, why, _)| (u, why)).collect()
+    };
+    assert_eq!(who(&graph, &map(1_000_000_000_000), &settings), []);
+    assert_eq!(who(&graph, &map(1_000_000_000), &settings), [(6, "deadline"), (7, "deadline")]);
+    assert_eq!(who(&graph, &map(1_000_000_000), &Settings::default()), []);
+    let quick: Vec<Coupling> = graph.couplings().iter().map(|c| if c.src == 6 || c.dst == 6 { Coupling { timescale_s: Timescale::Seconds(r(1, 10)), ..c.clone() } } else { c.clone() }).collect();
+    let quick = CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), quick).unwrap();
+    assert_eq!(who(&quick, &map(1_000_000_000_000), &settings), [(6, "cloud")]);
     // the planner fits the cloud device, planner and global unit together do not
     assert_eq!(go(&map(15_000_000_000)).err().expect("must stop").code.as_str(), "E_INFEASIBLE_COMPUTE");
 }

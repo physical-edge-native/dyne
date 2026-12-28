@@ -155,6 +155,7 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
         Unary::Sin => f.m(g, f.r(libm::cos(x))),
         Unary::Cos => f.r(-f.m(g, f.r(libm::sin(x)))),
         Unary::Tan => f.m(g, f.a(1.0, f.m(y, y))),
+        // at a limit itself the slope inside, as PyTorch's clamp has it
         Unary::Clip(lo, hi) => {
             if x >= lo && x <= hi {
                 g
@@ -1090,12 +1091,6 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     // a part run by ONNX Runtime cannot be trained
     if let Some(block) = g.fallback.first() {
         return Err(crate::fallback::no_device(block, "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
-    }
-    // as in `crate::train`: a model with a Clip can be run and cannot be trained
-    let clips: Vec<&crate::opgraph::OpNode> = g.nodes.iter().filter(|n| matches!(n.op, Op::Unary { f: Unary::Clip(..), .. })).collect();
-    if let Some(first) = clips.first() {
-        let index = g.nodes.iter().position(|n| core::ptr::eq(n, *first)).unwrap_or(0) as u64;
-        return Err(SplitError::unsupported_op([crate::error::UnsupportedOp { op: "Clip".into(), count: clips.len() as u64, first_node: first.name.clone(), first_node_index: index }]));
     }
     st.run_forward()?;
     let mut loss = 0.0;
