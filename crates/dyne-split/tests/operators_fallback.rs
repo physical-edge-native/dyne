@@ -114,7 +114,7 @@ fn a_fallback_block_is_one_unit_and_is_run_as_a_whole() {
 
 #[test]
 fn a_block_whose_output_has_no_declared_shape_is_refused() {
-    let nodes = [node("Sinh", &["x"], "s", &[]), node("Relu", &["s"], "y", &[])];
+    let nodes = [node("Mean", &["x"], "s", &[]), node("Relu", &["s"], "y", &[])];
     let dims = [Some(1), Some(4)];
     let inputs = [Input { name: "x", int: false, dims: &dims }];
     // with the shape declared the model is read; the block is found either way only if its values are declared

@@ -125,6 +125,27 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
     let used: Vec<u32> = units.iter().map(|u| u.field).collect();
     let fields = graph.fields().iter().filter(|f| used.contains(&f.id)).cloned().collect();
     let reduced = CouplingGraph::new(fields, units, couplings).map_err(|e| SplitError::bad_input(e.place.clone(), e.reason.clone()))?;
+    // shared weights stay with the units that use them; those only suspended units use go with them
+    let shared: Vec<crate::coupling::SharedWeights> = graph
+        .shared()
+        .iter()
+        .map(|w| crate::coupling::SharedWeights::of_units(w.bytes, w.units.iter().flat_map(|&(a, b)| a..=b).filter_map(|u| new.get(&u).copied())))
+        .filter(|w| !w.units.is_empty())
+        .collect();
+    // what the remaining units send to the remaining readers; values that no reader is left to tell apart are one
+    let mut sends: BTreeMap<(u64, Vec<u64>), u64> = BTreeMap::new();
+    for x in graph.sends() {
+        if let Some(&src) = new.get(&x.src) {
+            let readers: Vec<u64> = x.readers.iter().flat_map(|&(a, b)| a..=b).filter_map(|u| new.get(&u).copied()).collect();
+            if !readers.is_empty() {
+                *sends.entry((src, readers)).or_insert(0) += x.bytes;
+            }
+        }
+    }
+    let sends: Vec<crate::coupling::Sends> = sends.into_iter().map(|((src, readers), bytes)| crate::coupling::Sends::of_units(src, bytes, readers)).collect();
+    let bad = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
+    let reduced = if sends.is_empty() { reduced } else { reduced.with_sends(sends).map_err(bad)? };
+    let reduced = if shared.is_empty() { reduced } else { reduced.with_shared(shared).map_err(|e| SplitError::bad_input(e.place.clone(), e.reason.clone()))? };
     Ok((reduced, old))
 }
 
@@ -187,6 +208,9 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
             .map(|e| crate::matching::DemandEdge { src: new[e.src], dst: new[e.dst], ..e.clone() })
             .collect(),
         fields: demand.fields.clone(),
+        // (memory and bytes only: which units are exchanged does not depend on them)
+        shared: Vec::new(),
+        sends: Vec::new(),
     };
     let mut reduced_plan = plan.clone();
     reduced_plan.suspended.clear();

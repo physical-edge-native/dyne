@@ -447,3 +447,54 @@ fn units_that_no_device_finishes_in_time_wait_until_one_can() {
     let open: Vec<_> = run.stats().degraded.iter().filter(|d| d.until_step.is_none()).map(|d| (d.reason.as_str(), d.units.clone())).collect();
     assert_eq!(open, [("suspended", vec![4])]);
 }
+
+/// A second loss while the global component is away: the run goes on degraded, and a unit that only the second
+/// device could take waits too. Everything is taken up again when the devices are back.
+#[test]
+fn a_second_loss_while_the_global_component_is_away_does_not_stop_the_run() {
+    let graph = with_a_global_unit();
+    let input = Input::Graph { graph: graph.clone() };
+    let yaml = "networks:\n  - {id: cable, kind: wired, devices: [a, b, c, far]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 1000000}\n  - {id: b, class: cpu, memory_bytes: 1000000}\n  - {id: c, class: cpu, memory_bytes: 1000000}\n  - {id: far, class: gpu, location: cloud}\n";
+    let devices = DeviceMapInput::from_yaml(yaml).unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    for (recovery, second) in [(Recovery::None, "b"), (Recovery::Rollback, "b"), (Recovery::Rollback, "a")] {
+        let heal = HealSettings { recovery: Some(recovery), checkpoint_interval: 5, allow_no_fallback: true, ..HealSettings::default() };
+        let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+        assert_eq!(prepared.partitioned.plan.global.as_ref().map(|g| g.device.as_str()), Some("far"));
+        let clock = MockClock::new();
+        let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+        let mut run = HealRun::new(prepared, devices.clone(), heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings)))
+            .unwrap()
+            .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)));
+        let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
+            for _ in 0..2_000 {
+                if run.next_step() >= until {
+                    return;
+                }
+                run.step().unwrap_or_else(|e| panic!("{recovery:?}, then {second}: {}", e.to_json()));
+                clock.advance_ms(10);
+            }
+            panic!("the run never went on");
+        };
+        go(&mut run, 10);
+        run.lose("far");
+        go(&mut run, 60);
+        assert!(run.plan().global_lost());
+        run.lose(second);
+        go(&mut run, 120);
+        let wired = if second == "b" { 7 } else { 0 };
+        let mut waiting: Vec<(u64, &str)> = run.plan().suspended.iter().map(|s| (s.0, s.1.as_str())).collect();
+        waiting.sort();
+        let mut expected = vec![(wired, "pinned"), (8, "global")];
+        expected.sort();
+        assert_eq!(waiting, expected, "{recovery:?}, then {second}");
+        assert!((0..8).filter(|&u| u != wired as usize).all(|u| run.state()[u] == 120.0), "{:?}", run.state());
+        run.plan().verify(&Demand::from_graph(&graph)).unwrap();
+        run.bring_back(second);
+        run.bring_back("far");
+        go(&mut run, 180);
+        assert!(run.plan().suspended.is_empty() && run.plan().global.is_some());
+        assert!(run.stats().degraded.iter().all(|d| d.until_step.is_some()));
+    }
+}

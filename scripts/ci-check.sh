@@ -381,7 +381,7 @@
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
-#  94. a part of a model without an implementation of Dyne's own (issue #561): tests/fallback_blocks.rs with the
+#  94. a part of a model without an implementation of Dyne's own (issue #561): tests/fallback_{blocks,command}.rs with the
 #      Cargo feature onnxruntime, which runs a block of two operators through ONNX Runtime (CPU, optimisations
 #      off) by way of a Python that has numpy, onnx and onnxruntime; skipped without them unless REQUIRE_ONNX=1
 #  95. a large dense ONNX model with its weights in a separate file (issue #561): the test
@@ -1969,7 +1969,7 @@ fi
 
 echo "== [94] a part of a model without an implementation of Dyne's own, run by ONNX Runtime (issue #561) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnx, onnxruntime" > /dev/null 2>&1; then
-  if FB_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-split --features onnxruntime --test fallback_blocks 2>&1); then
+  if FB_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-split --features onnxruntime --test fallback_blocks --test fallback_command 2>&1); then
     echo "onnx-fallback    PASS (the blocks are found and sized; ONNX Runtime runs one through the optional feature)"
   else
     printf '%s\n' "$FB_GOT"; echo "onnx-fallback    FAIL (issue #561)"; fail=1
