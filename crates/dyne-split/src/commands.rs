@@ -11,7 +11,7 @@
 //! dyne train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam]
 //!            [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/
 //! dyne resource device.yaml -o resource.yaml
-//! dyne run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json]
+//! dyne run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] [--skip-verify]
 //! dyne run out/ --inputs FOLDER [--outputs FOLDER] [--verify-single] [--stats stats.json]     (an ONNX model)
 //! dyne run out/ [--steps N] [--rate R] [--input-seed S] [--target-seed T] [--verify-single]     (a plan for training)
 //! dyne run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single]
@@ -1164,7 +1164,18 @@ fn source_of<'a>(dir: &Path, out: &Output, problem: Option<&'a ProblemFile>) -> 
 /// `graph.dcg` ([`PartitionPlan::verify`]), a hash in `input` is not the hash of its file, or a part's description
 /// is missing or is not the file the plan names.
 pub fn verify(dir: &Path) -> Result<String, SplitError> {
-    let out = read_output(dir)?;
+    verify_read(dir, &read_output(dir)?, false)
+}
+
+/// [`verify`] before a run. A run under self-healing writes what it observes into `resource.yaml` and raises its
+/// revision; the plan was made for the state before, which `device.yaml` still gives. Such a directory can be run
+/// again: the plan is checked against the state it was made for.
+pub(crate) fn verify_to_run(dir: &Path) -> Result<String, SplitError> {
+    verify_read(dir, &read_output(dir)?, true)
+}
+
+/// [`verify`] on an output directory whose plan and graph are read already; `to_run`: see [`verify_to_run`].
+fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitError> {
     if out.blocks_only {
         crate::dense_stream::verify_plan(&out.graph, &out.plan)?;
     } else {
@@ -1174,8 +1185,13 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
     if out.plan.input.graph_sha256 != crate::dcg::sha256_hex(&out.graph) {
         return Err(differs("graph_sha256", "graph.dcg"));
     }
-    if out.plan.input.devices_sha256 != sha256_hex(read_text(&dir.join("resource.yaml"))?.as_bytes()) {
-        return Err(differs("devices_sha256", "resource.yaml"));
+    let resource_text = read_text(&dir.join("resource.yaml"))?;
+    let mut resource = crate::resource::Resource::parse(&resource_text)?;
+    if out.plan.input.devices_sha256 != sha256_hex(resource_text.as_bytes()) {
+        // the state before anything was observed, from device.yaml
+        let first = if to_run && resource.revision > 1 { DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?.resource().ok() } else { None };
+        let first = first.and_then(|f| [false, true].map(|power| f.clone().with_power_paths(power)).into_iter().find(|f| f.sha256() == out.plan.input.devices_sha256));
+        resource = first.ok_or_else(|| differs("devices_sha256", "resource.yaml"))?;
     }
     if let Some(h) = &out.plan.input.device_yaml_sha256 {
         if *h != sha256_hex(read_text(&dir.join("device.yaml"))?.as_bytes()) {
@@ -1201,13 +1217,12 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
         }
     }
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
-    let resource = crate::resource::Resource::parse(&read_text(&dir.join("resource.yaml"))?)?;
-    let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, &out)?) };
+    let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
     let settings = if settings_path.exists() { Some(read_text(&settings_path)?) } else { None };
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
     let problem = if dir.join("problem.toml").exists() { Some(crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?) } else { None };
-    let source = source_of(dir, &out, problem.as_ref())?;
+    let source = source_of(dir, out, problem.as_ref())?;
     let reconstructs = dir.join("healing.yaml").exists() && crate::heal_cmd::reconstructs(dir, &out.plan.mode)?;
     let training = if out.plan.task == "train" && dir.join(TASK_FILE).exists() {
         let (options, _) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
@@ -1519,7 +1534,27 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     if settings.inputs.is_some() || settings.outputs.is_some() {
         return Err(SplitError::mode_unsupported("exact", "--inputs and --outputs are for an ONNX model; this output directory holds another kind of input"));
     }
+    run_read(dir, &read_output(dir)?, settings)
+}
+
+/// [`run`] for a plan that [`verify`] accepts: its error otherwise, before anything is computed. For a problem, a
+/// network, a body or a graph the plan and the graph are read once for both.
+pub fn run_verified(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    let special = crate::sn::run::is_converted(dir) || crate::sn::inherit::is_inherited(dir) || dir.join(TASK_FILE).exists() || onnx_of(dir)?.is_some();
+    if special || settings.inputs.is_some() || settings.outputs.is_some() || !settings.input_ranges.is_empty() {
+        verify_to_run(dir)?;
+        return run(dir, settings);
+    }
     let out = read_output(dir)?;
+    verify_read(dir, &out, true)?;
+    if crate::sn::replace::solvers(dir, &out.plan)?.is_some() {
+        return run(dir, settings);
+    }
+    run_read(dir, &out, settings)
+}
+
+/// The run of a problem, a network, a body or a graph whose plan and graph are read already.
+fn run_read(dir: &Path, out: &Output, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
     let model = if problem_path.exists() {
         Model::Problem(crate::problem_file::read_file(&problem_path).map_err(SplitError::from)?)
@@ -2663,7 +2698,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
     let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range"];
-    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback"];
+    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--skip-verify"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
     let flags: Vec<&str> = flags.iter().copied().chain(crate::sn::command::FLAGS).collect();
@@ -2826,7 +2861,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
         }
         "run" if option("--runtime").is_some() || option("--record").is_some() => {
             // a run under self-healing, with events, statistics and a record (heal_cmd)
-            allowed(&["--steps", "--verify-single", "--runtime", "--stats", "--record"])?;
+            allowed(&["--steps", "--verify-single", "--skip-verify", "--runtime", "--stats", "--record"])?;
             let args = crate::heal_cmd::RunArgs {
                 steps: number("--steps")?,
                 runtime: option("--runtime").map(PathBuf::from),
@@ -2834,14 +2869,18 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 record: option("--record").map(PathBuf::from),
                 verify_single: set.contains(&"--verify-single"),
             };
-            let text = crate::heal_cmd::run(&one("output directory")?, &args)?;
+            let dir = one("output directory")?;
+            if !set.contains(&"--skip-verify") {
+                verify_to_run(&dir)?;
+            }
+            let text = crate::heal_cmd::run(&dir, &args)?;
             if text.contains("bit for bit: NO") {
                 return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
             }
             Ok(text)
         }
         "run" => {
-            allowed(&["--steps", "--verify-single", "--input-seed", "--target-seed", "--rate", "--stats", "--inputs", "--outputs", "--input-range"])?;
+            allowed(&["--steps", "--verify-single", "--skip-verify", "--input-seed", "--target-seed", "--rate", "--stats", "--inputs", "--outputs", "--input-range"])?;
             let settings = RunSettings {
                 steps: number("--steps")?,
                 verify_single: set.contains(&"--verify-single"),
@@ -2863,7 +2902,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                     return Err(SplitError::bad_input("--input-seed", "it is for a model's inputs; a problem's initial values are stated in its file, and a body or a coupling graph has no drawn input"));
                 }
             }
-            let report = run(&dir, &settings)?;
+            // a plan that `dyne verify` refuses is not run, unless that is asked for
+            let report = if set.contains(&"--skip-verify") { run(&dir, &settings)? } else { run_verified(&dir, &settings)? };
             // the statistics are written whatever the comparison says: they are what was run
             if let Some(stats) = option("--stats") {
                 crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
