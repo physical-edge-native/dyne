@@ -16,6 +16,8 @@
 //! clock: mock                 # mock (default: time moves by step_s per round) or system
 //! step_s: 0.01                # mock time per round
 //! heartbeat_interval_s: 0.1   # and heartbeat_timeout_s, poll_interval_s, switch_margin_steps, summary_interval
+//! flow_turn_degrees: 45       # a flow: the split is made again when the mean direction stayed this far from
+//! flow_turn_steps: 100        # the direction at the split for this many steps in a row
 //! drop_rate: 0.1              # interface messages lost at the first try: with seed, or
 //! seed: 7
 //! drop_pattern: every_nth     # every n-th message of each interface,
@@ -76,6 +78,9 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     }
     fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
         (**self).fixed_boundary(unit)
+    }
+    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        (**self).step_plan(step, state, table, plan, demand)
     }
 }
 
@@ -282,7 +287,7 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     let place = path.display().to_string();
     let root = yaml(path)?;
     let Value::Map(map) = &root.value else { return Err(bad(&place, "a mapping of settings is expected")) };
-    const KNOWN: [&str; 16] = ["version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
+    const KNOWN: [&str; 18] = ["flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
     if let Some((k, v)) = map.iter().find(|(k, _)| !KNOWN.contains(&k.as_str())) {
         return Err(bad(&std::format!("{place} line {}", v.line), std::format!("unknown setting {k:?}")));
     }
@@ -304,6 +309,8 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     heal.switch_margin_steps = number(&root, "switch_margin_steps", &place)?.unwrap_or(heal.switch_margin_steps);
     heal.summary_interval = number(&root, "summary_interval", &place)?.unwrap_or(heal.summary_interval);
     heal.undelivered_limit = number(&root, "undelivered_limit", &place)?.unwrap_or(heal.undelivered_limit);
+    heal.flow_turn_degrees = number(&root, "flow_turn_degrees", &place)?.unwrap_or(heal.flow_turn_degrees);
+    heal.flow_turn_steps = number(&root, "flow_turn_steps", &place)?.unwrap_or(heal.flow_turn_steps);
     rt.drops.rate = number(&root, "drop_rate", &place)?.unwrap_or(0.0);
     rt.drops.seed = number(&root, "seed", &place)?.unwrap_or(0);
     match key(&root, "drop_pattern").and_then(text) {
@@ -415,7 +422,9 @@ fn number_json(x: f64) -> String {
 /// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
 /// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
-/// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `status[] = {code, step, at_s, message}`.
+/// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
+/// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
+/// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `status[] = {code, step, at_s, message}`.
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
     let s = |x: &str| Json::Str(x.to_string()).to_json();
     let secs = |ns: u64| number_json(ns as f64 / NS_PER_S as f64);
@@ -453,9 +462,23 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"checkpoints\":{},", list(stats.checkpoints.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"interfaces\":{},", list(stats.interfaces.iter().map(|i| std::format!("{{\"id\":{},\"resent\":{},\"missed\":{}}}", i.0, i.1, i.2)).collect()));
     out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
+    out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
+    out += &std::format!("\"flow_resplits\":{},", stats.switches.iter().filter(|w| w.cause == crate::heal::Cause::FlowTurned).count());
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{}}}\n", list(status.collect()));
     out
+}
+
+/// The stepper of a problem file: a built-in solver, or the transport by a flow.
+fn problem_stepper(file: &crate::problem_file::ProblemFile) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
+    if file.kind == "advection_upwind" {
+        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)));
+    }
+    Ok(std::boxed::Box::new(BuiltinStepper::from_problem(file)?))
+}
+
+fn velocity_f64(v: &crate::flow_run::Velocity) -> [f64; 3] {
+    [0, 1, 2].map(|a| if v.negative[a] { -v.speed[a].to_f64() } else { v.speed[a].to_f64() })
 }
 
 /// The input and the stepper of an output directory, with the text that lets a record be replayed alone.
@@ -464,9 +487,9 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     if problem.exists() {
         let text = read(&problem)?;
         let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
-        let stepper = BuiltinStepper::from_problem(&file)?;
+        let stepper: std::boxed::Box<dyn Stepper> = problem_stepper(&file)?;
         let steps = file.steps;
-        return Ok((Input::Problem { file, text: text.clone() }, std::boxed::Box::new(stepper), std::format!("{}\n{text}", "problem"), Some(steps)));
+        return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", "problem"), Some(steps)));
     }
     if dir.join("model.dynm").exists() || dir.join("body.xml").exists() {
         return Err(SplitError::mode_unsupported("self-healing run", "a network or a joint tree cannot yet be run under self-healing; a built-in problem and a coupling graph can"));
@@ -503,8 +526,18 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let expect = stepper.initial();
     let single = if args.verify_single && dir.join("problem.toml").exists() { Some(()) } else { None };
-    let (input_ref, settings_ref) = (&input, &settings);
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
+    let settings_ref = &settings;
+    // the input the plan is made again from: the directory's, and for a flow the one with the velocity of the
+    // moment once the flow has turned
+    let current = Rc::new(RefCell::new(input.clone()));
+    let splits = current.clone();
+    let flow = match &input {
+        Input::Problem { file, .. } if file.kind == "advection_upwind" => Some((crate::heal_run::AdvectionStepper::from_problem(file), file.clone())),
+        _ => None,
+    };
+    let mut turn = flow.as_ref().map(|(f, _)| crate::flow_turn::FlowTurn::new(velocity_f64(&f.velocity(0)), &heal));
+    let mut watched: Option<u64> = None;
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
     // a graph given directly can leave units out while running
     if let Input::Graph { graph } = &input {
         run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
@@ -551,6 +584,19 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
                 Action::Strength(net, strength) => run.observe_strength(net, *strength)?,
             }
         }
+        // a flow: once per step, look at the mean direction; when it has stayed turned, split again for it
+        if let (Some((f, file)), Some(turn)) = (&flow, turn.as_mut()) {
+            if watched != Some(finished) {
+                watched = Some(finished);
+                let v = f.velocity(finished);
+                if turn.observe(velocity_f64(&v)) {
+                    let mut file = file.clone();
+                    file.instance = v.applied(&file.instance);
+                    *current.borrow_mut() = Input::Problem { file, text: String::new() };
+                    run.replan(crate::heal::Cause::FlowTurned)?;
+                }
+            }
+        }
         match run.step()? {
             Progress::Computed(_) => idle = 0,
             _ => idle += 1,
@@ -595,7 +641,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     }
     if single.is_some() {
         let Input::Problem { file, .. } = &input else { unreachable!("checked above") };
-        let b = BuiltinStepper::from_problem(file)?;
+        let b = problem_stepper(file)?;
         let (units, w) = (b.units(), b.width());
         let mut reference = b.initial();
         let alone = ExchangeTable { part: std::vec![0; units], parts: 1, flows: Vec::new(), interval: std::vec![1; units] };
@@ -680,7 +726,7 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
 
 fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     match record.model.split_once('\n') {
-        Some(("problem", text)) => Ok(std::boxed::Box::new(BuiltinStepper::from_problem(&crate::problem_file::parse(text).map_err(SplitError::from)?)?)),
+        Some(("problem", text)) => problem_stepper(&crate::problem_file::parse(text).map_err(SplitError::from)?),
         Some(("counting", list)) => {
             let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();
             Ok(std::boxed::Box::new(CountingStepper { interval: interval.ok_or_else(|| bad("record", "the model's intervals are whole numbers"))? }))
