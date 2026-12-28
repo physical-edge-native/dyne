@@ -210,19 +210,7 @@ impl TrainStepper {
         let (next, loss, sent, finite) = self.one(&from, Some(&table.part))?;
         self.losses.borrow_mut().insert(step, (loss, finite));
         if let Some((plan, demand)) = plan {
-            let mut measured = Vec::new();
-            for (a, b, bytes) in sent {
-                let i = plan.interfaces.iter().find(|i| (i.a, i.b) == (a, b)).ok_or_else(|| SplitError::plan_invalid("REQ-AI-2", "interfaces", format!("parts {a} and {b} exchange in training and have no interface")))?;
-                measured.push(crate::exec::Measured { interface: i.id, from: a, to: b, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: 1, period_steps: 1, bytes });
-            }
-            let counts = crate::traffic::RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 };
-            let t = crate::traffic::measured_traffic_at(plan, &counts, crate::traffic::step_rate(demand))?;
-            let mut all = self.sent.borrow_mut();
-            all.0 = Some(match all.0.take() {
-                None => t,
-                Some(sum) => sum.plus(&t).ok_or_else(|| SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions"))?,
-            });
-            all.1 += 1;
+            add_traffic(&mut self.sent.borrow_mut(), plan, demand, &sent)?;
         }
         let mut at = self.at.borrow_mut();
         // the run goes back to the newest save at most; that is one of the last two multiples of the interval
@@ -231,6 +219,24 @@ impl TrainStepper {
         at.insert(step + 1, Rc::new(next));
         Ok(vec![(step + 1) as f64; self.units])
     }
+}
+
+/// Adds what one step under `plan` sent (`(part, part, bytes)`, the smaller part first) to a sum of traffic per
+/// second and its number of steps. `E_PLAN_INVALID` for two parts that have no interface.
+pub(crate) fn add_traffic(sum: &mut (Option<Traffic>, u64), plan: &PartitionPlan, demand: &Demand, sent: &[(usize, usize, u64)]) -> Result<(), SplitError> {
+    let mut measured = Vec::new();
+    for &(a, b, bytes) in sent {
+        let i = plan.interfaces.iter().find(|i| (i.a, i.b) == (a, b)).ok_or_else(|| SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("parts {a} and {b} exchange and have no interface")))?;
+        measured.push(crate::exec::Measured { interface: i.id, from: a, to: b, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: 1, period_steps: 1, bytes });
+    }
+    let counts = crate::traffic::RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 };
+    let t = crate::traffic::measured_traffic_at(plan, &counts, crate::traffic::step_rate(demand))?;
+    sum.0 = Some(match sum.0.take() {
+        None => t,
+        Some(all) => all.plus(&t).ok_or_else(|| SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions"))?,
+    });
+    sum.1 += 1;
+    Ok(())
 }
 
 /// A [`TrainStepper`] that is read after the run that steps it.

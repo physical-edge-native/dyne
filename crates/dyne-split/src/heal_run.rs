@@ -119,6 +119,11 @@ pub trait Stepper {
     fn goes_on_without_all(&self) -> bool {
         false
     }
+    /// Whether a step needs nothing of the steps before it (one inference each): after a loss nothing is gone back
+    /// to, and the step that was not finished is computed under the new plan.
+    fn stateless(&self) -> bool {
+        false
+    }
     /// Whether the plan's global component takes part in step `_step`.
     fn corrects(&self, _step: u64) -> bool {
         true
@@ -939,8 +944,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new(), matcher: None };
         match self.prepared.recovery {
             Recovery::Rollback | Recovery::None => {
-                let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
-                self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: c });
+                let (c, state) = self.go_back_to();
                 self.state = state;
                 self.step = c;
                 self.record.go_back(c);
@@ -1005,6 +1009,17 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.pending = Some(next);
     }
 
+    /// The step and the state to go on from after a loss: the last save, or the start; where every step stands for
+    /// itself, the step that is due.
+    fn go_back_to(&mut self) -> (u64, Vec<f64>) {
+        if self.stepper.stateless() {
+            return (self.step, self.state.clone());
+        }
+        let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
+        self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: c });
+        (c, state)
+    }
+
     /// Several devices were lost at once, or one more before the switch for an earlier loss: no plan was prepared
     /// for that, so one is made now for all of them together.
     fn heal_losses(&mut self, lost: &[String], cause: Cause, at_ns: u64) -> Result<(), SplitError> {
@@ -1033,9 +1048,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             // nothing is lost with a device that held no part: the others go on from where they are
             _ if gone.is_empty() => self.install(next, cause, SwitchTo::Rebuilt, at_ns),
-            recovery => {
-                let (c, state) = if recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
-                self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: c });
+            _ => {
+                let (c, state) = self.go_back_to();
                 self.state = state;
                 self.step = c;
                 self.record.go_back(c);
@@ -1078,7 +1092,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if lost.len() == 1 && !waiting {
             return self.heal_loss(&lost[at], cause, at_ns);
         }
-        if self.prepared.recovery == Recovery::Rollback && self.saves_lost(&lost) {
+        if self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && self.saves_lost(&lost) {
             return Err(SplitError::no_fallback(lost.join(", "), "the devices that held the saves of the lost parts are lost as well"));
         }
         self.heal_losses(&lost, cause, at_ns)
@@ -1182,7 +1196,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         let s = self.step;
         // saves and sums are taken of the state before the step
-        if self.prepared.recovery == Recovery::Rollback && s % self.heal.checkpoint_interval.max(1) == 0 && !missing && self.saved.0 != s {
+        if self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && s % self.heal.checkpoint_interval.max(1) == 0 && !missing && self.saved.0 != s {
             self.saved = (s, self.state.clone());
             self.stats.checkpoints.push(s);
         }

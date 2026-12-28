@@ -1680,6 +1680,17 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, traffic, training: Some(report.to_json(&split)), ..RunReport::default() })
 }
 
+/// The ONNX model of an output directory as its split read it: with the shapes that were fixed, or as a dense chain
+/// read in a stream when the directory records none, and with the grain of `settings`.
+pub(crate) fn model_input(dir: &Path, model: &Path, settings: &PartitionSettings) -> Result<Input, SplitError> {
+    let shapes = dir.join("model.shapes");
+    let mut input = if shapes.exists() { Input::read_onnx(model, &shapes_of(&read_text(&shapes)?)?)? } else { Input::read(model)? };
+    if let Input::Operators { grain, .. } = &mut input {
+        *grain = settings.grain;
+    }
+    Ok(input)
+}
+
 /// What an output directory for training holds: its plan, the model as the split read it, the devices, and the
 /// settings of the split ([`TASK_FILE`]).
 pub(crate) fn training_of(dir: &Path) -> Result<(PartitionPlan, Input, DeviceMapInput, PartitionSettings), SplitError> {
@@ -3013,7 +3024,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // a run under self-healing, with events, statistics and a record (heal_cmd)
             allowed(&["--steps", "--verify-single", "--skip-verify", "--runtime", "--stats", "--record", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"])?;
             // what a training step is made with, for a directory of the task `train`
-            let given = ["--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].into_iter().find(|n| option(n).is_some());
+            let given = ["--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].into_iter().filter(|n| option(n).is_some());
             let plain = TrainSettings::default();
             let training = TrainSettings {
                 rate: rate()?.unwrap_or(plain.rate),
@@ -3030,7 +3041,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 record: option("--record").map(PathBuf::from),
                 verify_single: set.contains(&"--verify-single"),
                 training,
-                training_option: given.map(str::to_string),
+                training_options: given.map(str::to_string).collect(),
             };
             let dir = one("output directory")?;
             if !set.contains(&"--skip-verify") {
