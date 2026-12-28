@@ -405,8 +405,11 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -
         return Err(SplitError::stability_unverified(format!("the network gives fluxes, which keeps the total, but its stability is not shown: {why}")));
     }
     let Some(relative) = plan.parts[part].artifact.clone() else {
-        return Err(SplitError::bad_input("--part", "the plan has no descriptions of parts"));
+        return Err(SplitError::bad_input("--part", "this part has no description in the output directory"));
     };
+    if relative.ends_with(".wasm") {
+        return Err(SplitError::mode_unsupported("replace", format!("part {part}'s artifact is a module for a microcontroller ({relative}), and a network has no such module")));
+    }
     let old = read_text(&dir.join(&relative))?;
     let from = format!("\"solver\":\"{}\"", plan.parts[part].solver);
     if old.matches(&from).count() != 1 {

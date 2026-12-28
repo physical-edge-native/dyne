@@ -375,3 +375,30 @@ fn a_network_applied_again_and_again_needs_a_certified_gain() {
     fails(&["partition", s(&branches), "--devices", "2", "--recurrent", "-o", s(&none)], "E_STABILITY_UNVERIFIED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_model_of_operators_is_trained_by_the_command_by_points_and_by_rows() {
+    let dir = scratch("train-command");
+    let model = dir.join("net.onnx");
+    std::fs::write(&model, image_model(8)).unwrap();
+    let sha = |text: &str| text.split("sha256 of the parameters after the last step ").nth(1).unwrap()[..64].to_string();
+    let mut results = Vec::new();
+    for (grain, guarantee) in [("element", "bit_exact"), ("axis:2", "bit_exact"), ("axis:2", "deterministic")] {
+        let out = dir.join(format!("{}-{guarantee}", grain.replace(':', "")));
+        let text = ok(&["train", s(&model), "--devices", "3", "--grain", grain, "--steps", "2", "--optimizer", "momentum", "--train-guarantee", guarantee, "--verify-single", "-o", s(&out)]);
+        assert!(text.trim_end().ends_with("bits: yes") || text.trim_end().ends_with("every step): yes"), "{text}");
+        assert!(read(&out.join("training.json")).contains("\"verified\":true"));
+        assert!(read(&out.join("plan.json")).contains(&format!("\"training\":\"{guarantee}\"")));
+        assert_eq!(out.join("model.units").exists(), grain != "element");
+        ok(&["verify", s(&out)]);
+        results.push(sha(&text));
+    }
+    // where the points are computed does not change what is learned
+    assert!(results.iter().all(|r| *r == results[0]), "{results:?}");
+    // an open batch dimension is fixed as for the split
+    let open = dir.join("open.onnx");
+    std::fs::write(&open, small_model(true)).unwrap();
+    fails(&["train", s(&open), "--devices", "2", "-o", s(&dir.join("none"))], "E_DYNAMIC_SHAPE");
+    ok(&["train", s(&open), "--devices", "2", "--input-shape", "2,3,6,6", "--verify-single", "-o", s(&dir.join("fixed"))]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

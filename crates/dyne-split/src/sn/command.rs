@@ -26,7 +26,9 @@
 //!
 //! **The output directory** holds `plan.json` ([`Converted::plan_json`]), a description and a weights file per
 //! part, `global.json` (unless the global model was forbidden), `neighbors.json`, `resource.yaml`, `device.yaml`,
-//! `graph.dcg` (the places' coupling graph the split was made from) and a copy of the input.
+//! `graph.dcg` (the places' coupling graph the split was made from), a copy of the input, and for a network or a
+//! problem the options (`conversion.json`, `conversion/`), from which `dyne replace` makes the conversion again
+//! ([`crate::sn::kept`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -379,7 +381,15 @@ pub fn from_command_line(
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     let converted = partition(input, devices, &arguments, &settings.matcher)?;
-    write_output(out, input, devices, &converted)?;
+    // with the options, so that the conversion can be made again (`dyne replace`)
+    let mut files = crate::sn::kept::files_of(options, flags, input)?;
+    match input {
+        Input::Problem { text, .. } => files.push(("problem.toml".to_string(), text.clone().into_bytes())),
+        Input::Network { bytes } => files.push(("model.dynm".to_string(), bytes.clone())),
+        _ => {}
+    }
+    let more: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    write_files(out, devices, &converted, &more)?;
     for w in crate::commands::plan_warnings(&converted.plan).iter().chain(&converted.warnings) {
         std::eprintln!("{}", w.to_json());
     }
