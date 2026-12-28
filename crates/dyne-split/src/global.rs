@@ -442,7 +442,8 @@ impl Iteration {
         self.weights[i].iter().fold(self.rhs[i], |x, &(j, w)| x + w * value(j))
     }
 
-    /// The values after one round on the split `table`: with `use_global` the correction of the global component,
+    /// The values after one round on the split `table`: with `use_global` the correction of the global component
+    /// (every round but the first, before which there was no sweep to correct after),
     /// then one Jacobi sweep, in which a part reads its own values and the copies the plan's exchange delivers.
     pub fn round(&self, state: &[f64], table: &crate::exec::ExchangeTable, use_global: bool) -> Result<Vec<f64>, SplitError> {
         let (part, parts) = (&table.part, table.parts);

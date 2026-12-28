@@ -2300,20 +2300,12 @@ pub fn partition_graph_with_weights(
     Ok(p)
 }
 
-/// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
-/// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
-/// are recorded, not enforced, at this stage).
-pub fn partition_instance(
-    template: &crate::template::Template,
-    instance: &crate::template::ProblemInstance,
-    devices: &crate::device_map::DeviceMapInput,
-    settings: &Settings,
-    options: &PlanOptions,
-) -> Result<Partitioned, SplitError> {
-    let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
-    let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
+/// What a template's stability conditions give for a problem's values, and the most small steps a place takes
+/// within one step (REQ-ST-5; 1 without). `E_UNSTABLE` when a condition does not hold, `E_STABILITY_UNVERIFIED`
+/// when one cannot be verified and that is not allowed.
+pub(crate) fn instance_stability(template: &crate::template::Template, instance: &crate::template::ProblemInstance, allow_unverified: bool) -> Result<(Stability, u64), SplitError> {
     // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
-    let check = crate::template::check_stability(template, instance, options.allow_unverified)?;
+    let check = crate::template::check_stability(template, instance, allow_unverified)?;
     // local time steps: places that take `m` small steps within one step (REQ-ST-5)
     let substeps = check.max_substeps.max(1) as u64;
     let evidence = check.evidence;
@@ -2336,6 +2328,22 @@ pub fn partition_instance(
             }
         }
     }
+    Ok((stability, substeps))
+}
+
+/// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
+/// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
+/// are recorded, not enforced, at this stage).
+pub fn partition_instance(
+    template: &crate::template::Template,
+    instance: &crate::template::ProblemInstance,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    options: &PlanOptions,
+) -> Result<Partitioned, SplitError> {
+    let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
+    let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
+    let (stability, substeps) = instance_stability(template, instance, options.allow_unverified)?;
     let provenance = Provenance {
         template_sha256: Some(made.template_sha256.clone()),
         instance_sha256: Some(made.instance_sha256.clone()),
