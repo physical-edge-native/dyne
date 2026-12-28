@@ -97,8 +97,8 @@
 //! rest. A graph given directly and a joint tree have no arithmetic here: `run` stops with `E_MODE_UNSUPPORTED`.
 //!
 //! **A room too large to plan cell by cell** (the lattice Boltzmann method on millions of cells):
-//! `dyne run <problem.toml> --parts NxMxK` ([`run_tiled_lbm`]) splits the grid into that tiling, generates the
-//! device map the tiling stands for, runs with [`crate::lbm_digest`] and prints only the SHA-256 of the last state.
+//! `dyne run <problem.toml> --parts NxMxK` ([`run_tiled_lbm`]) generates a device map of N x M x K devices, splits the
+//! grid over it in blocks of cells ([`crate::lbm_blocks`]), runs with [`crate::lbm_digest`] and prints only the SHA-256 of the last state.
 //! No coupling graph is built and the matcher is not run there; the output says so.
 //!
 //! **Settings of `partition`** are given as `--set KEY=VALUE`, as often as needed ([`PartitionSettings::set`]);
@@ -195,7 +195,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -2177,12 +2177,12 @@ pub struct TiledReport {
 }
 
 /// `dyne run <problem.toml> --parts NxMxK`: a lattice Boltzmann problem too large to plan cell by cell (a room of
-/// millions of cells), split into `parts[0] × parts[1] × parts[2]` boxes ([`crate::lbm_digest::Box3::tiling`]) and
-/// run with only a digest of the last state kept ([`crate::lbm_digest::run_lbm_digest`]).
+/// millions of cells), split over `parts[0] × parts[1] × parts[2]` devices and run with only a digest of the last
+/// state kept ([`crate::lbm_blocks`]).
 ///
-/// `--parts` is the shorthand of the device map: the boxes stand for that many identical devices on one wired
-/// network, and that map is generated ([`DeviceMapInput::from_nodes`]); box `i` is device `i`. **No coupling graph
-/// is built and the matcher is not run at this size**: the regions are the tiling, and the output says so. The
+/// `--parts` is the shorthand of the device map: that many identical devices on one wired network, generated by
+/// [`DeviceMapInput::from_nodes`]. The matcher splits the coupling graph of blocks of cells over them; only the number
+/// of devices counts, not how it is written as a product. The
 /// arithmetic and the digest are those of the built-in `lbm`; the initial density is `1 + 0.01 × pattern`, at rest,
 /// as in [`run`]. `E_BAD_INPUT` if the problem is not `lbm` on a three-dimensional grid.
 pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, verify_single: bool) -> Result<TiledReport, SplitError> {
@@ -2196,7 +2196,12 @@ pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, veri
     let grid = [pf.instance.grid[0] as usize, pf.instance.grid[1] as usize, pf.instance.grid[2] as usize];
     let regions = parts[0] * parts[1] * parts[2];
     let devices = DeviceMapInput::from_nodes(regions)?;
-    let boxes = crate::lbm_digest::Box3::tiling(grid, parts);
+    // blocks of cells as units: smaller ones for a small room, so that every device has some to choose from
+    let mut edge = crate::lbm_blocks::BLOCK_EDGE;
+    while edge > 1 && grid.iter().map(|n| n.div_ceil(edge)).product::<usize>() < 8 * regions {
+        edge /= 2;
+    }
+    let (blocks, made) = crate::lbm_blocks::plan_blocks(&pf.instance, edge, &devices, &Settings::default(), &PlanOptions::default())?;
     let steps = steps.unwrap_or(pf.steps);
     // a file of initial values is read whole; a pattern is computed cell by cell, so that a room of millions of
     // cells needs no list of them
@@ -2207,7 +2212,7 @@ pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, veri
             None => pf.initial.value(&pf.instance.grid, [cell % grid[0], cell / grid[0] % grid[1], cell / (grid[0] * grid[1])]),
         }
     };
-    let split = crate::lbm_digest::run_lbm_digest(&pf.instance, &density, &boxes, steps, 0)?;
+    let split = crate::lbm_blocks::run_blocks(&pf.instance, &blocks, &made, &density, steps, 0)?;
     let equal = if verify_single { Some(crate::lbm_digest::run_lbm_digest_single(&pf.instance, &density, steps, 0)?.sha256 == split.sha256) } else { None };
     let per_step: u64 = split.traffic.iter().map(|t| t.2).sum();
     let mut text = format!(
@@ -2219,14 +2224,12 @@ pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, veri
         initial_name(&pf)
     );
     text += &format!(
-        "split: the tiling {}x{}x{} = {regions} regions, one per device of the generated device map (node0 to node{} on one wired network)\n",
-        parts[0],
-        parts[1],
-        parts[2],
-        regions - 1
+        "split by the matcher: {} blocks of at most {edge}x{edge}x{edge} cells over {regions} devices of the generated device map (node0 to node{} on one wired network), {} interfaces\n",
+        blocks.boxes.len(),
+        regions - 1,
+        made.plan.interfaces.len()
     );
-    text += "no coupling graph is built and the matcher is not run at this size: the regions are the tiling of --parts\n";
-    text += &format!("{} pairs of regions exchange, {per_step} bytes per step in all\n", split.traffic.len());
+    text += &format!("{} pairs of parts exchange, {per_step} bytes per step in all\n", split.traffic.len());
     text += &format!("sha256 of the final populations {}\n", split.sha256);
     if let Some(e) = equal {
         text += &format!("equal to one device bit for bit: {}\n", yes(e));
@@ -2786,7 +2789,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 if let Some(name) = ["--target-seed", "--rate"].into_iter().find(|n| option(n).is_some()) {
                     return Err(SplitError::bad_input(name, "it is for a plan of the task `train`"));
                 }
-                let drawn = !dir.join("problem.toml").exists() && (crate::sn::run::is_converted(&dir) || dir.join("model.dynm").exists() || onnx_of(&dir)?.is_some());
+                let drawn = !dir.join("problem.toml").exists() && (crate::sn::run::is_converted(&dir) || crate::sn::inherit::is_inherited(&dir) || dir.join("model.dynm").exists() || onnx_of(&dir)?.is_some());
                 if option("--input-seed").is_some() && !drawn {
                     return Err(SplitError::bad_input("--input-seed", "it is for a model's inputs; a problem's initial values are stated in its file, and a body or a coupling graph has no drawn input"));
                 }
@@ -2820,6 +2823,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
         "replace" => {
             allowed(&["--part", "--artifact", "--solver", "--allow-unverified"])?;
             let part = number("--part")?.ok_or_else(|| SplitError::bad_input("--part", "the part's number is required"))? as usize;
+            if crate::sn::inherit::is_inherited(&one("output directory")?) {
+                return Err(SplitError::mode_unsupported("replace", "a model converted with --convert-mode inherit computes with the original model's weights and formulas in every part; no part is replaced"));
+            }
             // a network in place of a part's solver (sn::replace), or a new description of the part (heal_cmd)
             match (option("--solver"), option("--artifact")) {
                 (Some(_), Some(_)) => return Err(SplitError::bad_input("command line", "--solver and --artifact: give one of the two")),
