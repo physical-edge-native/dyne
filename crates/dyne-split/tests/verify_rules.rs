@@ -198,8 +198,9 @@ fn a_directory_can_be_run_again_after_a_run_that_lost_a_device() {
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
 
-/// With a part in fixed point the run sends values both ways and each side works out the flux of a cut face for
-/// itself. The plan says that, and claims neither an owner of the flux nor conservation. On this grid the cut has
+/// With a part in fixed point the exact run still has one flux per cut face, computed by its owner, and the plan
+/// says what it says for floating point. The realtime run sends values both ways and each side works out the flux for
+/// itself: the plan says that, and claims neither an owner of the flux nor conservation. On this grid the cut has
 /// more faces than units beside it, so the two ways of counting differ.
 #[test]
 fn a_plan_with_a_part_in_fixed_point_says_what_its_run_exchanges() {
@@ -214,14 +215,21 @@ fn a_plan_with_a_part_in_fixed_point_says_what_its_run_exchanges() {
         text
     };
     let mut bytes = Vec::new();
-    for (name, formats) in [("float", ["f64"; 3]), ("mixed", ["q15.16", "f64", "q7.24"]), ("one", ["f64", "f64", "q15.16"])] {
+    for (name, formats, mode) in [
+        ("float", ["f64"; 3], "exact"),
+        ("mixed", ["q15.16", "f64", "q7.24"], "realtime"),
+        ("one", ["f64", "f64", "q15.16"], "realtime"),
+        ("mixed-exact", ["q15.16", "f64", "q7.24"], "exact"),
+        ("all-exact", ["q15.16", "q15.16", "q7.24"], "exact"),
+    ] {
         std::fs::write(dir.join("device.yaml"), map(formats)).unwrap();
         let out = dir.join(name);
-        dyne(&["partition", dir.join("heat.toml").to_str().unwrap(), "--devices", dir.join("device.yaml").to_str().unwrap(), "-o", out.to_str().unwrap()]).unwrap();
+        dyne(&["partition", dir.join("heat.toml").to_str().unwrap(), "--devices", dir.join("device.yaml").to_str().unwrap(), "--mode", mode, "-o", out.to_str().unwrap()]).unwrap();
+        verify(&out).unwrap();
         let ran = dyne(&["run", out.to_str().unwrap(), "--verify-single"]).unwrap();
         assert!(ran.trim_end().ends_with("yes"), "{ran}");
         let plan = PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
-        let fixed = name != "float";
+        let fixed = mode == "realtime";
         for i in &plan.interfaces {
             assert_eq!(i.exchange.form, if fixed { dyne_split::plan::Form::Values } else { dyne_split::plan::Form::Flux }, "{name}");
             assert_eq!(i.owner.is_none(), fixed, "{name}");
@@ -234,6 +242,6 @@ fn a_plan_with_a_part_in_fixed_point_says_what_its_run_exchanges() {
             assert!(verify(&out).unwrap_err().to_json().contains("REQ-SP-3"));
         }
     }
-    assert!(bytes[1] < bytes[0], "{bytes:?}");
+    assert!(bytes[1] < bytes[0] && bytes[3] == bytes[0], "{bytes:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -77,7 +77,7 @@
 //! | `heat`, `wave`, `vibration`, `lbm` | [`crate::builtin_run::run_builtin`] (the flux form) | [`crate::builtin_run::run_builtin_single`], every step, bit for bit |
 //! | `advection_upwind` with `[flow] velocity_schedule` | [`crate::flow_run::run_advection`] (interfaces switch to both ways when the flow reverses) | [`crate::flow_run::run_advection_single`], every step, bit for bit |
 //! | the output of a conversion (`--ai-mode structure-native`) | the small models and the global model ([`crate::sn::run`]) | the same model on one device, bit for bit |
-//! | `heat` with a part on a device whose `numeric` is a fixed-point format | [`crate::fixed_run::MixedDiffusion`]: each unit in its device's format, values exchanged both ways | the same step in 64-bit floating point on one device, by the worked-out bound of the conversion (and the same formats on one device, bit for bit) |
+//! | `heat` with a part on a device whose `numeric` is a fixed-point format | [`crate::builtin_run::run_heat_fixed`]: one flux per face, computed by its owner in the coarser of the two sides' formats | the same step in 64-bit floating point on one device, by the worked-out bound of the conversion (and the same formats on one device, bit for bit) |
 //! | the other equations of [`GridSolver`] | one thread per device ([`crate::threads::run_threads_table`]) | the same model on one device, bit for bit |
 //! | `poisson` (boundary `fixed`) | [`crate::global::solve_plan`] as the plan says | without a global component: [`crate::global::solve_single`], bit for bit; with one: [`crate::global::solve_two_level_single`], the same iteration on one device, bit for bit, and the run must reach the plan's residual tolerance |
 //! | a coupling graph given directly, mode `realtime` | [`crate::realtime_run::run_graph_realtime`]: every unit puts out its step number; the messages, their times and the traffic are real | nothing: no value depends on the split |
@@ -650,7 +650,7 @@ impl PartitionSettings {
         // itself, and the largest magnitude of an initial value
         let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
         let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-        let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: true, ..self.plan_options("classical") };
+        let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -2189,7 +2189,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 // parts on fixed-point devices: the converted step, compared by its bound (see `fixed_run`)
                 let model = crate::fixed_run::MixedDiffusion::new(pf, formats)?;
                 let problem = out.demand.problem();
-                let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
+                let split = crate::builtin_run::run_heat_fixed(&model, &pf.instance, &pattern, &table, steps)?;
+                let ran = split.states.last().cloned().unwrap_or_else(|| (0..n).map(|v| crate::exec::VertexModel::init(&model, v)).collect());
                 let bound = model.error_bound(steps)?;
                 text += &formats_text(&out.plan);
                 text += &bound_text(&model, steps)?;
@@ -2200,22 +2201,22 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 fixed_check = if settings.verify_single {
                     let floating = crate::exec::run_table_single(&problem, &table, &model.floating(), steps).map_err(exec_error)?;
                     let again = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
-                    let largest = floating.values.iter().zip(&split.run.values).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                    let largest = floating.values.iter().zip(&ran).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
                     let (mut diff2, mut ref2) = (0.0, 0.0);
-                    for (a, b) in floating.values.iter().zip(&split.run.values) {
+                    for (a, b) in floating.values.iter().zip(&ran) {
                         diff2 += (a - b) * (a - b);
                         ref2 += a * a;
                     }
                     let relative = if ref2 > 0.0 { (diff2 / ref2).sqrt() } else { diff2.sqrt() };
                     text += &format!("largest difference from one device in 64-bit floating point: {largest:e}; relative L2 difference: {relative:e}\n");
-                    text += &format!("equal to the same number formats on one device bit for bit: {}\n", yes(same_bits(&again.values, &split.run.values)));
-                    Some(largest <= bound && same_bits(&again.values, &split.run.values))
+                    text += &format!("equal to the same number formats on one device bit for bit: {}\n", yes(same_bits(&again.values, &ran)));
+                    Some(largest <= bound && same_bits(&again.values, &ran))
                 } else {
                     None
                 };
                 equal = fixed_check;
                 measured = as_measured(&split.measured);
-                values = split.run.values;
+                values = ran;
             }
             "heat" if pf.instance.local_time_steps && crate::template::check_stability(&pf.template(), &pf.instance, true)?.max_substeps > 1 => {
                 // places that take small steps of their own within one step (REQ-ST-5)

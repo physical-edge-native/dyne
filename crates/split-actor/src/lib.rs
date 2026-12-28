@@ -7,10 +7,11 @@
 //! - [`CFG_MODEL`]: the solver of every vertex: [`MODEL_HEAT_GRID`] (explicit heat equation on a global
 //!   `nx × ny` grid, five-point stencil, fixed values on the grid's outer edge), [`MODEL_WAVE_GRID`] (the 2D wave
 //!   equation on the same grid, edges fixed at 0; issue #350) or [`MODEL_MLP`] (feature `mlp`).
-//! - [`MODEL_HEAT_LINEAR`] (issue #561): heat conduction as a linear update in fixed point or `f64`, on a grid of one
-//!   to three dimensions with any boundary, from any initial values: [`CFG_NX`], [`CFG_NY`], [`CFG_NZ`],
-//!   [`CFG_NDIM`], [`CFG_BOUNDARY`], [`CFG_R`], [`CFG_INT_BITS`], [`CFG_FRAC_BITS`], and one initial value per own
-//!   vertex with [`CFG_INIT`] and [`CFG_INIT_REPEAT`].
+//! - [`MODEL_HEAT_FIXED`] (issue #561): heat conduction with one flux per face, in fixed point or `f64`, on a grid of
+//!   one to three dimensions with any boundary, from any initial values: [`CFG_NX`], [`CFG_NY`], [`CFG_NZ`],
+//!   [`CFG_NDIM`], [`CFG_BOUNDARY`], [`CFG_R`], [`CFG_INT_BITS`], [`CFG_FRAC_BITS`], the neighbours' formats
+//!   ([`CFG_PEER_INT_BITS`], [`CFG_PEER_FRAC_BITS`]), and one initial value per own vertex with [`CFG_INIT`] and
+//!   [`CFG_INIT_REPEAT`].
 //! - [`MODEL_FLUX`] (issue #561): the built-in heat, wave and vibration solvers of `dyne_split::builtin_run`, with the
 //!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two. [`MODEL_FLUX_SINGLE`]: the same in `f32`.
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
@@ -75,6 +76,55 @@ const _: () = assert!(OWN_MAX < 1 << 15 && LINK_MAX <= 1 << 9);
 /// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value).
 const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
 
+/// A number format: `q<int>.<frac>`, or `f64` when `frac` is 0.
+#[derive(Clone, Copy, PartialEq)]
+struct Format {
+    int: u32,
+    frac: u32,
+}
+
+impl Format {
+    fn ok(self) -> bool {
+        self.int <= 52 && self.frac <= 52 && self.int + self.frac <= 52
+    }
+
+    /// The whole number of units nearest to `x` (a tie away from zero); `None` outside the format.
+    fn to_fixed(self, x: f64) -> Option<i64> {
+        // scaling by a power of two is exact, and so is rounding to a whole number
+        let k = libm::round(x * (1u64 << self.frac) as f64);
+        (libm::fabs(k) < (1u64 << (self.int + self.frac)) as f64).then_some(k as i64)
+    }
+
+    fn from_fixed(self, k: i64) -> f64 {
+        k as f64 / (1u64 << self.frac) as f64
+    }
+
+    /// `a * d` rounded to the nearest unit (a tie upwards), `d` a difference of two values; `None` outside the format.
+    fn mul(self, a: i64, d: i64) -> Option<i64> {
+        let n = self.frac;
+        let k = if self.int + n <= 31 {
+            // below 2^31 and 2^32: the product fits in 64 bits
+            (a * d + (1i64 << (n - 1))) >> n
+        } else {
+            let k = (a as i128 * d as i128 + (1i128 << (n - 1))) >> n;
+            if k.unsigned_abs() >= 1u128 << 62 {
+                return None;
+            }
+            k as i64
+        };
+        (k.unsigned_abs() < 1u64 << (self.int + n)).then_some(k)
+    }
+
+    /// The format of the flux between two vertices: the coarser one, fixed point before `f64`.
+    fn of_face(self, other: Format) -> Format {
+        match (self.frac, other.frac) {
+            (0, _) => other,
+            (_, 0) => self,
+            _ => Format { int: self.int.max(other.int), frac: self.frac.min(other.frac) },
+        }
+    }
+}
+
 pub struct State {
     model: u32,
     nx: usize,
@@ -87,12 +137,14 @@ pub struct State {
     nu2: f64,
     h: f64,
     gauss: [f64; 4],
-    /// [`MODEL_HEAT_LINEAR`]: depth, dimensions, boundary, the format's bits, the initial values given
+    /// [`MODEL_HEAT_FIXED`]: depth, dimensions, boundary, the format's bits, the initial values given
     nz: usize,
     ndim: usize,
     boundary: u32,
     int_bits: u32,
     frac_bits: u32,
+    /// The formats of the devices at the links' other ends (`frac` 0: `f64`)
+    peer: [Format; 4],
     n_init: usize,
     leapfrog: bool,
     /// A value left the fixed-point format
@@ -108,7 +160,7 @@ pub struct State {
     param: [u64; 4],
     u: [f64; OWN_MAX],
     next: [f64; OWN_MAX],
-    /// The previous level `u^{n-1}` (waves); the initial values as configured ([`MODEL_HEAT_LINEAR`])
+    /// The previous level `u^{n-1}` (waves); the initial values as configured ([`MODEL_HEAT_FIXED`])
     prev: [f64; OWN_MAX],
     ghost: [[f64; LINK_MAX]; 4],
     got: [bool; 4],
@@ -142,6 +194,7 @@ static mut S: State = State {
     boundary: 0,
     int_bits: 0,
     frac_bits: 0,
+    peer: [Format { int: 0, frac: 0 }; 4],
     n_init: 0,
     leapfrog: false,
     out_of_range: false,
@@ -206,6 +259,8 @@ impl State {
             CFG_INT_BITS => self.int_bits = v,
             CFG_FRAC_BITS => self.frac_bits = v,
             CFG_LEAPFROG => self.leapfrog = v != 0,
+            k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
+            k if (CFG_PEER_FRAC_BITS..CFG_PEER_FRAC_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_FRAC_BITS) as usize].frac = v,
             CFG_INIT => {
                 if self.n_init < OWN_MAX {
                     self.prev[self.n_init] = value;
@@ -279,8 +334,8 @@ impl State {
         self.got = [false; 4];
         self.out_of_range = false;
         let n = match self.model {
-            MODEL_HEAT_LINEAR if self.linear_ok() => self.nx * self.ny * self.nz,
-            MODEL_FLUX | MODEL_FLUX_SINGLE if self.linear_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
+            MODEL_HEAT_FIXED if self.grid_ok() && self.peer.iter().all(|p| p.ok()) => self.nx * self.ny * self.nz,
+            MODEL_FLUX | MODEL_FLUX_SINGLE if self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
@@ -309,7 +364,7 @@ impl State {
                 return INIT_BAD_PLAN;
             }
         }
-        if matches!(self.model, MODEL_HEAT_LINEAR | MODEL_FLUX | MODEL_FLUX_SINGLE) {
+        if matches!(self.model, MODEL_HEAT_FIXED | MODEL_FLUX | MODEL_FLUX_SINGLE) {
             // one value per own vertex; a leapfrog run has overwritten them, so a new start needs them again
             if self.n_init != self.n_own {
                 return INIT_BAD_PLAN;
@@ -320,8 +375,8 @@ impl State {
                 } else if self.frac_bits == 0 {
                     self.prev[k]
                 } else {
-                    match self.to_fixed(self.prev[k]) {
-                        Some(q) => self.from_fixed(q),
+                    match self.format().to_fixed(self.prev[k]) {
+                        Some(q) => self.format().from_fixed(q),
                         None => return INIT_BAD_PLAN,
                     }
                 };
@@ -498,8 +553,8 @@ impl State {
         f64::NAN
     }
 
-    /// [`MODEL_HEAT_LINEAR`]: the grid, the boundary and the format are ones this solver computes.
-    fn linear_ok(&self) -> bool {
+    /// [`MODEL_HEAT_FIXED`]: the grid, the boundary and the format are ones this solver computes.
+    fn grid_ok(&self) -> bool {
         self.nx >= 1
             && self.ny >= 1
             && self.nz >= 1
@@ -507,40 +562,19 @@ impl State {
             && (self.ndim > 1 || self.ny == 1)
             && (self.ndim > 2 || self.nz == 1)
             && self.boundary <= 2
-            && self.int_bits <= 52
-            && self.frac_bits <= 52
-            && self.int_bits + self.frac_bits <= 52
+            && self.format().ok()
     }
 
-    /// The whole number of units nearest to `x` (a tie away from zero); `None` outside the format.
-    fn to_fixed(&self, x: f64) -> Option<i64> {
-        // scaling by a power of two is exact, and so is rounding to a whole number
-        let k = libm::round(x * (1u64 << self.frac_bits) as f64);
-        (libm::fabs(k) < (1u64 << (self.int_bits + self.frac_bits)) as f64).then_some(k as i64)
+    fn format(&self) -> Format {
+        Format { int: self.int_bits, frac: self.frac_bits }
     }
 
-    fn from_fixed(&self, k: i64) -> f64 {
-        k as f64 / (1u64 << self.frac_bits) as f64
-    }
-
-    /// `a * b` rounded to the nearest unit (a tie upwards); `None` outside the format.
-    fn mul(&self, a: i64, b: i64) -> Option<i64> {
-        let n = self.frac_bits;
-        let k = if self.int_bits + n <= 31 {
-            // both below 2^31: the product fits in 64 bits
-            (a * b + (1i64 << (n - 1))) >> n
-        } else {
-            let k = (a as i128 * b as i128 + (1i128 << (n - 1))) >> n;
-            if k.unsigned_abs() >= 1u128 << 62 {
-                return None;
-            }
-            k as i64
-        };
-        self.in_range(k)
-    }
-
-    fn in_range(&self, k: i64) -> Option<i64> {
-        (k.unsigned_abs() < 1u64 << (self.int_bits + self.frac_bits)).then_some(k)
+    /// The format of the device that holds vertex `v`: this one's, or that of the link it arrives on.
+    fn format_of(&self, v: usize) -> Format {
+        if self.own[..self.n_own].binary_search(&(v as u32)).is_ok() {
+            return self.format();
+        }
+        (0..4).find(|&f| self.recv[f][..self.n_recv[f]].binary_search(&(v as u32)).is_ok()).map_or(self.format(), |f| self.peer[f])
     }
 
     /// The vertex across the face of `v` along axis `a`; `Err(true)`: a fixed edge, `Err(false)`: no face.
@@ -610,40 +644,39 @@ impl State {
         }
     }
 
-    /// The new value of the `k`-th own vertex ([`MODEL_HEAT_LINEAR`]); `None` if a value left the format.
-    fn linear_update(&self, k: usize) -> Option<f64> {
-        let v = self.own[k] as usize;
-        // the vertices across the faces, and how many faces count (a fixed edge's value 0 does)
-        let mut across = [0usize; 6];
-        let (mut found, mut faces) = (0usize, 0u32);
+    /// The flux from `lo` on the lower side of a face to `hi` on its upper side ([`MODEL_HEAT_FIXED`]).
+    fn fixed_flux(&self, q: Format, lo: f64, hi: f64) -> Option<f64> {
+        if q.frac == 0 {
+            return Some(self.r * (hi - lo));
+        }
+        Some(q.from_fixed(q.mul(q.to_fixed(self.r)?, q.to_fixed(hi)? - q.to_fixed(lo)?)?))
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_HEAT_FIXED`]); `None` if a value left a format.
+    fn fixed_update(&self, k: usize) -> Option<f64> {
+        let (v, u, own) = (self.own[k] as usize, self.u[k], self.format());
+        let mut acc = 0.0f64;
         for a in 0..self.ndim {
             for up in [false, true] {
-                match self.across(v, a, up) {
-                    Ok(w) => {
-                        across[found] = w;
-                        found += 1;
-                        faces += 1;
-                    }
-                    Err(true) => faces += 1,
-                    Err(false) => {}
-                }
+                let (x, q) = match self.across(v, a, up) {
+                    Ok(w) => (self.value(w), own.of_face(self.format_of(w))),
+                    Err(true) => (0.0, own),
+                    Err(false) => (u, own),
+                };
+                let gained = match self.across(v, a, up) {
+                    Err(false) => 0.0,
+                    _ if up => self.fixed_flux(q, u, x)?,
+                    _ => -self.fixed_flux(q, x, u)?,
+                };
+                // sums of whole numbers of units are exact in f64: at most 52 bits
+                acc = if a == 0 && !up { gained } else { acc + gained };
             }
         }
-        let c0 = 1.0 - self.r * faces as f64;
-        if self.frac_bits == 0 {
-            let mut sum = c0 * self.u[k];
-            for &w in &across[..found] {
-                sum += self.r * self.value(w);
-            }
-            return Some(sum);
+        let next = u + acc;
+        if own.frac > 0 {
+            own.to_fixed(next)?;
         }
-        let r = self.to_fixed(self.r)?;
-        let mut sum = self.mul(self.to_fixed(c0)?, self.to_fixed(self.u[k])?)?;
-        for &w in &across[..found] {
-            // what was received is converted to this device's format first
-            sum = self.in_range(sum + self.mul(r, self.to_fixed(self.value(w))?)?)?;
-        }
-        Some(self.from_fixed(sum))
+        Some(next)
     }
 
     fn step(&mut self) -> i32 {
@@ -664,9 +697,9 @@ impl State {
             let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
             return self.finish_step(missing);
         }
-        if self.model == MODEL_HEAT_LINEAR {
+        if self.model == MODEL_HEAT_FIXED {
             for k in 0..self.n_own {
-                match self.linear_update(k) {
+                match self.fixed_update(k) {
                     Some(x) => self.next[k] = x,
                     None => {
                         self.out_of_range = true;

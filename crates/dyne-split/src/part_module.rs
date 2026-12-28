@@ -7,7 +7,7 @@
 //! JSON. WebAssembly runtimes skip custom sections they do not know, so the file runs wherever the solver runs; each
 //! part has its own file and its own SHA-256, and the same plan gives the same bytes.
 //!
-//! The step is the linear heat update of [`crate::fixed_run::MixedDiffusion`] in the number format of each part's
+//! The step is the heat step of [`crate::fixed_run::MixedDiffusion`] in the number format of each part's
 //! device, fixed point or `f64`; [`run_part_modules`] runs the files on simulated boards ([`crate::boards_sim`])
 //! and gives that model's bits. The solver's bytes come from the caller: they are built from `crates/split-actor`
 //! (`cargo build --release --target wasm32-unknown-unknown`).
@@ -15,8 +15,9 @@
 //! A plan whose parts all compute in `f64`, or all in `f32`, has [`flux_part_modules`] instead: the built-in heat,
 //! wave and vibration solvers ([`crate::builtin_run`]) in their own order of operations and in that format, so the
 //! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). A plan that mixes
-//! `f32` with another format has no modules. In a plan that mixes fixed point and `f64` the `f64`
-//! parts compute the linear update, and the run is compared by its bound.
+//! `f32` with another format has no modules. In a plan with a part in fixed point
+//! every part computes the flux of a cut face in the coarser of the two sides' formats, so both sides get the same
+//! one ([`crate::fixed_run::face_format`]); each module is told its neighbours' formats.
 //!
 //! **What is sent.** The parts send values both ways, 8 bytes per unit that the other part reads. A plan for these
 //! solvers counts the flux form: values one way and one flux per cut face the other way. Where every unit has at most
@@ -128,7 +129,8 @@ pub fn part_modules(actor: &[u8], model: &MixedDiffusion, split: &Split) -> Resu
             return Err(no(format!("part {d} has units of different number formats")));
         }
     }
-    modules(actor, &model.problem(), split, &|own| model.actor_values(own))
+    let format = |part: usize| first[part].flatten();
+    modules(actor, &model.problem(), split, &|own| model.actor_values(own), &format)
 }
 
 /// The modules of every part of the built-in problem `file` (`heat`, `wave` or `vibration`) split by `split`, every
@@ -164,14 +166,14 @@ pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &Problem
         values[0] = (CFG_MODEL, Val::Int(solver as u64));
         values.insert(1, (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))));
         values
-    })
+    }, &|_| None)
 }
 
 fn no(why: String) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the parts cannot run as WebAssembly modules: {why}"))
 }
 
-fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>) -> Result<Vec<PartModule>, SplitError> {
+fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>, format: &dyn Fn(usize) -> Option<Q>) -> Result<Vec<PartModule>, SplitError> {
     if find_section(actor)?.is_some() {
         return Err(bad("actor", "this module is a part already; give the solver as it was built"));
     }
@@ -181,7 +183,17 @@ fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     let peers = std::vec![String::new(); nd];
     let zeros = std::vec![0.0; p.len()];
-    let list = configs(p, split, 0, &zeros, &|_, own| pairs(&values(own), Floats::Exact), &peers, 0, MAX_OWN, usize::MAX).map_err(|e| no(e.to_string()))?;
+    let mut list = configs(p, split, 0, &zeros, &|_, own| pairs(&values(own), Floats::Exact), &peers, 0, MAX_OWN, usize::MAX).map_err(|e| no(e.to_string()))?;
+    // the number formats at the links' other ends: a link's place in the list is its face
+    for c in list.iter_mut() {
+        use dyne_wire::abi::split::{CFG_PEER_FRAC_BITS, CFG_PEER_INT_BITS};
+        for (face, &(_, peer)) in c.links.iter().enumerate() {
+            if let Some(q) = format(peer) {
+                c.cfg.push((CFG_PEER_INT_BITS + face as u32, q.int_bits as f64));
+                c.cfg.push((CFG_PEER_FRAC_BITS + face as u32, q.frac_bits as f64));
+            }
+        }
+    }
     Ok(list
         .iter()
         .map(|c| {

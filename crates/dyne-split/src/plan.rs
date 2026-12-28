@@ -566,8 +566,8 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (a
-    /// problem's run does): the plan of such a split then says so, and claims no conservation.
+    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
+    /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
     pub values_in_fixed_point: bool,
     /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
     pub fixed_point_bound_worked_out: Option<Ratio>,
@@ -2428,10 +2428,11 @@ pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -
     matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
 }
 
-/// The demand of a problem with a part in fixed point. Its run ([`crate::fixed_run`]) and the parts' modules send
-/// values both ways, and each side works out the flux of a cut face for itself, in its own format. What one side
-/// loses is then not to the bit what the other gains, so nothing is claimed to be conserved. (REQ-SP-3 asks for
-/// one flux per face from the owner; in fixed point that is still to be made.)
+/// The demand of a problem in realtime mode with a part in fixed point. Its run
+/// ([`crate::realtime_run::run_heat_realtime_fixed`]) sends values both ways, and each side works out the flux of a
+/// cut face from the newest value it has: a new value is then a weighted mean of values that were there, however
+/// late the messages are, which bounds the error of the conversion. The two sides can use values of different ages,
+/// so nothing is claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
 pub(crate) fn exchange_values(demand: &mut Demand) {
     for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
         f.flux_form = false;

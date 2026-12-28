@@ -367,12 +367,13 @@ fn an_exact_split_takes_devices_of_one_format() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// With a part in fixed point the run sends values both ways: the plan counts those, claims no shared flux, and the
-/// run and `dyne verify` agree with it. Without one it counts fluxes as before.
+/// With a part in fixed point the realtime run sends values both ways: the plan counts those, claims no shared flux,
+/// and the run and `dyne verify` agree with it. The exact run has one flux per face, as without such a part.
 #[test]
 fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
     for mode in ["exact", "realtime"] {
-        for (format, form) in [("q15.16", "values"), ("f64", "flux")] {
+        for format in ["q15.16", "f64"] {
+            let form = if mode == "realtime" && format != "f64" { "values" } else { "flux" };
             let dir = scratch(&format!("form-{mode}-{format}"));
             let out = split(&dir, "heat", &devices("cpu", [None, Some(format)]), &["--mode", mode]);
             let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
@@ -442,14 +443,16 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// With a part in fixed point both sides of a cut face send their values and compute the flux in their own format:
-/// the plan says that, counts it, and does not claim the conservation a shared flux would give. The cut has
+/// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
+/// mode a plan with a part in fixed point exchanges values, says so, and does not claim conservation. The cut has
 /// corners, where values and fluxes are different numbers of bytes.
 #[test]
 fn a_plan_with_fixed_point_states_what_its_run_sends() {
-    for (formats, form, conserved) in [(["q15.16", "f64", "q7.24"], "values", false), (["f64", "f64", "f64"], "flux", true)] {
+    for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
         for mode in ["exact", "realtime"] {
-            let dir = scratch(&format!("form-{form}-{mode}"));
+            let conserved = name == "float" || mode == "exact";
+            let form = if conserved { "flux" } else { "values" };
+            let dir = scratch(&format!("form-{name}-{mode}"));
             let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
             let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");
             let out = split(&dir, "heat", &map, &["--mode", mode]);
