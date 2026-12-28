@@ -15,12 +15,18 @@
 //! A plan whose parts all compute in `f64` has [`flux_part_modules`] instead: the built-in heat, wave and vibration
 //! solvers ([`crate::builtin_run`]) in their own order of operations, so the parts give the bits of the run on one
 //! device (REQ-MAP-3 asks this of an `f64` microcontroller). In a plan that mixes fixed point and `f64` the `f64`
-//! parts compute the linear update, and the run is compared by its bound. The parts exchange values both ways; both
+//! parts compute the linear update, and the run is compared by its bound.
+//!
+//! **What is sent.** The parts send values both ways, 8 bytes per unit that the other part reads. A plan for these
+//! solvers counts the flux form: values one way and one flux per cut face the other way. Where every unit has at most
+//! one cut face to the other part (a straight cut) the two are the same number of bytes. Where a unit has two or
+//! more (a corner), the plan counts a flux for each face and the module sends that unit's value once, so the module
+//! sends fewer bytes than the plan states, never more. The bits and the conservation of the total are the same: both
 //! sides of a cut face compute the same flux from the same two values.
 //!
-//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no solid cells; fixed point for heat only. `node-esp32`
-//! does not read the section: it takes the same configuration as a message, of at most 4 KB
-//! ([`crate::board::MAX_CONFIG_BYTES`]).
+//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
+//! solid cells; fixed point for heat only. `node-esp32` does not read the section: it takes the same configuration
+//! as a message, of at most 4 KB ([`crate::board::MAX_CONFIG_BYTES`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
