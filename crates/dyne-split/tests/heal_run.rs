@@ -223,7 +223,10 @@ fn made_up_state_is_a_straight_line_between_what_the_neighbours_hold_with_the_re
         run.step().unwrap();
         clock.advance_ms(10);
     }
-    let (stats, _, state) = run.finish();
+    let (stats, record, state) = run.finish();
+    // the made-up values are in the record, so the replay gives the same states across the loss
+    let (replayed, _) = replay(&record, &BuiltinStepper::from_problem(&rod).unwrap()).unwrap();
+    assert_eq!(first_difference(&record, &replayed), None);
     assert!(stats.rollbacks.is_empty());
     assert_eq!(stats.switches[0].step, 25);
     assert_eq!(stats.reconstructed, [dyne_split::heal::Reconstructed { part: middle, step: 25 }]);
@@ -389,4 +392,65 @@ fn a_plan_from_outside_is_switched_in_at_one_step_or_not_at_all() {
     assert_eq!(s, [(10, false), (10, true)]);
     assert_eq!(stats.switches[1].devices, ["a", "b"]);
     assert_eq!(bits(&state), bits(&single(40)));
+}
+
+/// The rod in steps of a tenth of a millisecond: its couplings matter within 5 ms, so the rule for cutting (ten
+/// times the latency) allows a way of a few steps.
+fn quick_rod() -> String {
+    ROD.replace("dt = 0.001", "dt = 0.0001")
+}
+
+/// The realtime mode of a rod on a map whose cable takes `latency` seconds, with some messages lost and `b` lost
+/// at step 25 if asked. Returns what the run reports, its record and its final state.
+fn realtime(latency: &str, every_nth: Option<u64>, lose: bool) -> (dyne_split::heal::RunStats, Record, Vec<f64>) {
+    let rod = dyne_split::problem_file::parse(&quick_rod()).unwrap();
+    let input = Input::Problem { file: rod.clone(), text: quick_rod() };
+    let mut settings = PartitionSettings::default();
+    settings.mode = "realtime".to_string();
+    let heal = HealSettings::default();
+    let clock = MockClock::new();
+    let devices = DeviceMapInput::from_yaml(&THREE.replace("kind: wired,", &format!("kind: wired, latency_s: {latency},"))).unwrap();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&rod).unwrap(), clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+    assert_eq!(run.mode(), "realtime");
+    run.set_drops(dyne_split::heal_run::Drops { every_nth, ..Default::default() });
+    while run.next_step() < 60 {
+        if lose && run.next_step() == 25 {
+            run.lose("b");
+        }
+        run.step().unwrap();
+        clock.advance_ms(10);
+    }
+    run.finish()
+}
+
+#[test]
+fn in_the_realtime_mode_a_part_goes_on_with_the_last_value_that_arrived() {
+    let rod = dyne_split::problem_file::parse(&quick_rod()).unwrap();
+    let stepper = BuiltinStepper::from_problem(&rod).unwrap();
+    let exact = run_builtin_single("heat", &stepper.instance, &stepper.initial, 60).unwrap().pop().unwrap();
+    let far = |v: &[f64]| (v.iter().zip(&exact).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / exact.iter().map(|b| b * b).sum::<f64>()).sqrt();
+    // faster than a step (0.1 ms) and nothing lost: the bits of one device
+    let (stats, record, state) = realtime("0.00001", None, false);
+    assert!(stats.interfaces.is_empty());
+    assert_eq!(bits(&state), bits(&exact));
+    // a lost message changes the result: the receiver used the value before it
+    let (stats, lossy, state) = realtime("0.00001", Some(5), false);
+    assert!(stats.interfaces.iter().all(|i| i.1 == 0 && i.2 > 0) && !stats.interfaces.is_empty());
+    assert_ne!(bits(&state), bits(&exact));
+    assert!(far(&state) < 0.05, "{}", far(&state));
+    // so does a way of two and a half steps
+    let (_, late, state) = realtime("0.00025", None, false);
+    assert!(late.steps[7].arrivals.iter().all(|a| *a == Some(9)));
+    assert_ne!(bits(&state), bits(&exact));
+    // the replays give the field's bits, through the file; with a device lost, over the made-up state too
+    let (stats, lost, _) = realtime("0.00025", Some(7), true);
+    assert_eq!(stats.reconstructed.len(), 1);
+    assert_eq!(lost.made_up.len(), 1);
+    for record in [record, lossy, late, lost] {
+        let read = Record::from_text(&record.to_text()).unwrap();
+        assert_eq!(read, record);
+        let (replayed, _) = replay(&read, &stepper).unwrap();
+        assert_eq!(first_difference(&read, &replayed), None);
+    }
 }

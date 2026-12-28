@@ -1649,6 +1649,12 @@ impl PartitionPlan {
         J::Obj(keys)
     }
 
+    /// Whether this is a plan for going on while the global component's device is lost ([`crate::heal`]): it has
+    /// no global component and a `W_DEGRADED` decision says that it was lost.
+    pub fn global_lost(&self) -> bool {
+        self.global.is_none() && self.decisions.iter().any(|d| d.rule == "W_DEGRADED" && d.evidence.iter().any(|(k, v)| k == "global_component" && v == "lost"))
+    }
+
     /// Whether `other` splits the model the same way: the same parts and the same interfaces, apart from what
     /// only describes the networks on the way (an interface's latency and transfer time). A plan made again
     /// after a network's strength changed is the same split when only those differ, and need not be switched to.
@@ -1850,7 +1856,8 @@ impl PartitionPlan {
             return Err(SplitError::plan_version(self.version));
         }
         let invalid = |place: &str, reason: &str| SplitError::plan_invalid("REQ-SN-1", place, reason);
-        if self.structure_native.global_model != self.global.is_some() {
+        // while the global component's device is lost the plan has none, and stays what it is by its structure
+        if self.structure_native.global_model != (self.global.is_some() || self.global_lost()) {
             return Err(invalid("structure_native.global_model", "it must say whether the plan has a global component"));
         }
         // a rebuilt model (one compared by a measure) is never an exact partition

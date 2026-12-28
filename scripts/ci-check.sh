@@ -387,7 +387,7 @@
 #  95. a large dense ONNX model with its weights in a separate file (issue #561): the test
 #      crates/dyne-split/tests/dense_stream_memory.rs writes a model of 225 MiB of weights to the temporary
 #      directory, reads it in a stream, splits it over two devices and runs it, and counts every allocation: the
-#      peak must stay under 32 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
+#      peak must stay under 24 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
 #      device. Release build; the model is generated, nothing is downloaded.
 #  96. the export helpers and the reference from ONNX Runtime (python/dyne_export, issue #561): the rule
 #      |got - expected| <= 1e-4 * (1 + |expected|) on written examples, the operator table, and, with onnx and
@@ -1131,7 +1131,7 @@ if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unkno
     && cargo build --release --quiet --target wasm32-unknown-unknown --features mlp --target-dir target-mlp \
        >> ../../target/ci-split-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
-  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits)"
+  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits; one module per part: linear heat in fixed point and f64 bit-exact against MixedDiffusion, heat, wave and vibration in f64 bit-exact against run_builtin_single)"
 else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
@@ -1980,7 +1980,7 @@ else
   echo "onnx-fallback    SKIP (numpy, onnx or onnxruntime not installed; the default build's tests of the blocks ran with cargo test)"
 fi
 
-echo "== [95] a dense ONNX model of 225 MiB of weights in a separate file, within 32 MiB (issue #561) =="
+echo "== [95] a dense ONNX model of 225 MiB of weights in a separate file, within 24 MiB (issue #561) =="
 if LM_GOT=$(cargo test -q --release -p dyne-split --test dense_stream_memory -- --ignored --nocapture 2>&1); then
   echo "onnx-large       PASS ($(printf '%s\n' "$LM_GOT" | grep '^memory-large:' | head -1))"
 else

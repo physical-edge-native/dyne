@@ -109,7 +109,7 @@ fn runs_of_one_row_give_the_plan_of_the_split_coupling_by_coupling() {
         let map = DeviceMapInput::from_yaml(&devices_yaml(devices, memory)).unwrap();
         let by_edge = dense_stream::partition(&net, &net.analyse(rate(), &Limits::default()).unwrap(), &map, &settings(), &Provenance::default(), &PlanOptions::default());
         // every model is above an edge limit of 0; 64 runs per layer are runs of one row for these widths
-        let on_runs = Limits { edge_limit: 0, ..Limits::default() };
+        let on_runs = Limits { edge_limit: 0, runs_per_layer: 64, ..Limits::default() };
         let analysed = net.analyse(rate(), &on_runs).unwrap();
         assert!(analysed.coarse && analysed.runs().iter().all(|level| level.iter().all(|&n| n == 1)));
         let p = dense_stream::partition(&net, &analysed, &map, &settings(), &Provenance::default(), &PlanOptions::default());
