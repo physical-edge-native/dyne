@@ -2992,7 +2992,13 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);
-            } else if !matches!(input, Input::Graph { .. }) {
+            } else if matches!(input, Input::Graph { .. }) {
+                if part.plan.mode == "exact" {
+                    text += "note: `dyne run` cannot compute this plan: a coupling graph given directly has no arithmetic (with --runtime, or in the realtime mode, it runs with a provisional update that shows the messages)\n";
+                }
+            } else if matches!(input, Input::Body { .. }) {
+                text += "note: `dyne run` cannot run this plan: a joint tree has no arithmetic here; the plan's guarantees are for the program that runs it\n";
+            } else {
                 if part.plan.mode == "realtime" && !matches!(input, Input::Network { .. }) {
                     text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs\n";
                 }

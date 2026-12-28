@@ -636,7 +636,7 @@ fn the_split_says_what_its_plan_does_not_have() {
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
     let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
     std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
-    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&tree), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
@@ -648,6 +648,16 @@ fn the_split_says_what_its_plan_does_not_have() {
     }
     let printed = ok(&["partition", MODEL, "--devices", s(&boards), "-o", s(&dir.join("boards"))]);
     assert!(printed.contains("note: the parts on microcontrollers (a) are written as descriptions"), "{printed}");
+    // a joint tree and a graph given directly have nothing to compute
+    let graph = dir.join("tree.dcg");
+    ok(&["analyze", s(&tree), "-o", s(&graph)]);
+    for (input, said) in [(&tree, "note: `dyne run` cannot run this plan: a joint tree"), (&graph, "note: `dyne run` cannot compute this plan: a coupling graph")] {
+        let out = dir.join("nothing");
+        let printed = ok(&["partition", s(input), "--devices", "2", "-o", s(&out)]);
+        assert!(printed.contains(said), "{printed}");
+        fails(&["run", s(&out)], "E_MODE_UNSUPPORTED");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
