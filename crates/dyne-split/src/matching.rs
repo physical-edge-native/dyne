@@ -934,9 +934,9 @@ struct Ctx<'a> {
     /// what the block's own values that are held for a time need at most at one time (not in `block_memory`)
     block_held: Vec<u64>,
     /// `held_start[u]..held_start[u + 1]`: unit `u`'s rows in `Demand::held`; when each unit's values are held
-    /// ([`memory::spans`]); one more than the last position. Empty and 0 when nothing is held for a time.
+    /// ([`memory::Spans`]); one more than the last position. Empty and 0 when nothing is held for a time.
     held_start: Vec<usize>,
-    held_span: Vec<Option<(u32, u32)>>,
+    spans: memory::Spans,
     /// `sends_start[u]..sends_start[u + 1]`: unit `u`'s entries in `Demand::sends`; empty without any
     sends_start: Vec<usize>,
     positions: usize,
@@ -1277,9 +1277,9 @@ impl<'a> Ctx<'a> {
 
     /// Device `d` needs room for `bytes` that unit `src` sends it.
     fn receive(&self, mem: &mut memory::Memory, src: usize, d: usize, bytes: u64) {
-        match self.held_span.get(src) {
-            Some(Some(span)) => mem.hold(d, bytes, *span),
-            _ => mem.keep(d, bytes),
+        match self.spans.of_unit(src) {
+            Some(k) => mem.hold_over(d, bytes, k, &self.spans),
+            None => mem.keep(d, bytes),
         }
     }
 
@@ -1315,8 +1315,8 @@ impl<'a> Ctx<'a> {
                 return Err(self.no_unit_for(d));
             }
         }
-        for h in &self.demand.held {
-            mem.hold(dev_of_block[self.block_of[h.unit]], h.bytes, (h.first, h.last));
+        for (i, h) in self.demand.held.iter().enumerate() {
+            mem.hold_over(dev_of_block[self.block_of[h.unit]], h.bytes, self.spans.of_row(i), &self.spans);
         }
         // shared weights: once on every device that has a unit using them
         for (bytes, users) in &self.shared {
@@ -1400,7 +1400,7 @@ impl<'a> Ctx<'a> {
             }
             self.count_sent(src, ds, dev_of_block, &mut seen, exchanged, &mut mem);
         }
-        let mem: Vec<u64> = (0..nd).map(|d| mem.most(d)).collect();
+        let mem: Vec<u64> = (0..nd).map(|d| mem.most_with(d, &self.spans)).collect();
         for &d in &self.used {
             if mem[d] > self.mem_limit[d] {
                 return Err(SplitError::infeasible_memory(mem[d], self.mem_limit[d]));
@@ -2927,7 +2927,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_alone,
         block_held,
         held_start,
-        held_span: memory::spans(demand),
+        spans: memory::Spans::of(demand),
         sends_start: if demand.sends.is_empty() { Vec::new() } else { (0..=n).map(|u| demand.sends.partition_point(|x| x.src < u)).collect() },
         positions: demand.held.iter().map(|h| h.last as usize + 1).max().unwrap_or(0),
         shared,
