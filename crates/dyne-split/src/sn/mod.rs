@@ -182,7 +182,9 @@ impl Elements {
     /// (the elements of its first input, row-major, then of the next; the outputs likewise),
     ///
     /// ```text
-    /// input image <channels> <height> <width> <patch>   # an image, colour by colour; patches row by row
+    /// input image <channels> <height> <width> <patch> [<first>]
+    ///                                                   # an image, colour by colour; patches row by row, the first
+    ///                                                   # of them place <first> (0 if not given)
     /// input places <first> <count> <values>             # <count> places from <first> on, <values> elements each
     /// input none <count>                                # elements without a place
     /// output ...                                        # the same three forms
@@ -213,6 +215,11 @@ impl Elements {
                     size(&[channels, height, width])?;
                     side.extend(Elements::image(channels, height, width, patch).map_err(|e| wrong(e.message.clone()))?);
                 }
+                (Some("image"), &[channels, height, width, patch, first]) => {
+                    size(&[channels, height, width])?;
+                    first.checked_add(height * width).ok_or_else(|| wrong("the counts are too large".to_string()))?;
+                    side.extend(Elements::image(channels, height, width, patch).map_err(|e| wrong(e.message.clone()))?.into_iter().map(|p| p.map(|p| p + first)));
+                }
                 (Some("places"), &[first, count, values]) => {
                     size(&[count, values])?;
                     let end = first.checked_add(count).ok_or_else(|| wrong("the counts are too large".to_string()))?;
@@ -222,7 +229,7 @@ impl Elements {
                     size(&[count])?;
                     side.extend(core::iter::repeat_n(None, count));
                 }
-                _ => return Err(wrong("a line is `input|output image <channels> <height> <width> <patch>`, `... places <first> <count> <values>` or `... none <count>`".to_string())),
+                _ => return Err(wrong("a line is `input|output image <channels> <height> <width> <patch> [<first>]`, `... places <first> <count> <values>` or `... none <count>`".to_string())),
             }
         }
         Ok(Elements { inputs, outputs })

@@ -80,10 +80,17 @@ fn run(args: &[String]) -> SplitResult<()> {
         let range = v.split_once('=').and_then(|(name, r)| r.split_once("..").and_then(|(a, b)| Some((name.to_string(), a.parse().ok()?, b.parse().ok()?))));
         ranges.push(range.filter(|(_, a, b): &(String, usize, usize)| a < b && *b <= outputs).ok_or_else(|| bad("--report", format!("NAME=FIRST..END within the {outputs} outputs, not {v:?}")))?);
     }
-    for (name, a, b) in ranges {
-        let cut = |rows: &[Vec<f64>]| rows.iter().map(|y| y[a..b].to_vec()).collect::<Vec<_>>();
+    let mut groups: Vec<(String, Vec<usize>)> = ranges.into_iter().map(|(name, a, b)| (name, (a..b).collect())).collect();
+    let placed = c.arrangement.outputs.len() - c.arrangement.free_out;
+    if c.arrangement.free_out > 0 {
+        let of = |list: &[usize]| list.iter().copied().filter(|&e| e < outputs).collect::<Vec<_>>();
+        groups.push(("outputs with a place".to_string(), of(&c.arrangement.outputs[..placed])));
+        groups.push(("outputs without a place".to_string(), of(&c.arrangement.outputs[placed..])));
+    }
+    for (name, list) in groups {
+        let cut = |rows: &[Vec<f64>]| rows.iter().map(|y| list.iter().map(|&o| y[o]).collect()).collect::<Vec<Vec<f64>>>();
         let want = cut(want);
-        let constant = vec![mean[a..b].to_vec(); want.len()];
+        let constant = vec![list.iter().map(|&o| mean[o]).collect::<Vec<f64>>(); want.len()];
         println!("{name}: converted {:.4}, constant answer {:.4}", data::one_minus_relative_l2(&cut(&got), &want), data::one_minus_relative_l2(&constant, &want));
     }
     if let Some(out) = option("-o") {

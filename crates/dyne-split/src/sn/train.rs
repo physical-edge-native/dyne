@@ -16,7 +16,9 @@
 //! magnitude (a depth near 1, a focal length in pixels near 500), and a step of 1/100 then never reaches the
 //! large ones. For such a model ([`OutputScale`]) the output layers start at the mean of every output value over
 //! the training data and take steps in proportion to its deviation. The objective is the same; only where the
-//! output layers start and how far they step differ. The finished weights hold no trace of it.
+//! output layers start and how far they step differ. The finished weights hold no trace of it. Likewise the weights
+//! by which the global model reads the inputs without a place (a word's number can be 30,000) start and step in
+//! inverse proportion to the input's deviation ([`free_deviations`]); an input that never changes gets weight zero.
 //!
 //! Training stops when the measure on the data set aside reaches the threshold; it is looked at every
 //! [`CHECK_EVERY`] steps and after the last step. If it is not reached in `max_steps` steps the conversion stops
@@ -413,6 +415,20 @@ fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], 
     loss
 }
 
+/// The standard deviation of every input without a place over the training inputs `x` (the values of the places
+/// first, `placed` of them), in the format `n`.
+pub fn free_deviations(n: Format, x: &[Vec<f64>], placed: usize) -> Vec<f64> {
+    let count = n.round(x.len().max(1) as f64);
+    let many = x.first().map_or(0, |x| x.len() - placed);
+    (placed..placed + many)
+        .map(|k| {
+            let mean = n.div(n.sum(x.iter().map(|x| n.round(x[k]))), count);
+            let off = |x: &Vec<f64>| n.sub(n.round(x[k]), mean);
+            n.sqrt(n.div(n.sum(x.iter().map(|x| n.mul(off(x), off(x)))), count))
+        })
+        .collect()
+}
+
 /// The mean and the standard deviation of every output value over the training data: of every value of a place
 /// (over all places that have it; they share their weights) and of every output without a place.
 #[derive(Clone, Debug, PartialEq)]
@@ -479,6 +495,16 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
             }
             p.v[b] = mean;
             rate[b] = n.mul(rate[b], deviation);
+        }
+        if p.has_global && p.fi > 0 {
+            for (f, d) in free_deviations(n, train, model.len() * p.ci).into_iter().enumerate() {
+                let by = if d > 0.0 { n.div(1.0, d) } else { 0.0 };
+                for j in 0..h {
+                    let k = l.extra + j * p.fi + f;
+                    p.v[k] = n.mul(p.v[k], by);
+                    rate[k] = n.mul(rate[k], by);
+                }
+            }
         }
         p.write(model, scale_rel);
     }
