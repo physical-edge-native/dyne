@@ -26,9 +26,17 @@ bash scripts/ci-check.sh
 ```
 
 This builds the simulators, the tools and the solvers, and runs the regression
-suite that CI runs on every change (it takes several minutes the first time).
-Every check prints `PASS`; the script exits with status 0 when all pass. The
-suite also uses:
+suite that CI runs on every change. **You do not need it to use Dyne**: it took
+23 minutes on a computer with four cores the first time, and the build files take
+about 5 GB. To see something run first, go to step 3 or to the
+[guide to the `dyne` command](split-with-dyne.md).
+
+The last line is `ALL CHECKS PASSED` and the exit status 0 when every check that
+ran has passed. A check whose tools are not installed prints `SKIP` and what it
+needs, which is no failure; with Rust and Python alone about a dozen are skipped
+(they need `numpy`, `onnx`, `onnxruntime`, `wasmtime` or `matplotlib` for Python,
+or a second version of Rust). One line reads `FAIL as expected`: that check makes
+sure that a solver with a mistake in it is caught. The suite also uses:
 
 - **Python 3.8 or newer** (standard library only) for the replay and cluster
   rehearsal checks. The script looks for `.venv`, then `python3`, then
@@ -68,8 +76,8 @@ exactly). The 1D simulator also has `--handover N@LEAVE:REJOIN` (device N goes
 silent and a new instance takes over its state) and `--add N@T` (device N joins
 later).
 
-To split a problem or a model of your own with the `dyne` command, go on with the
-[guide](split-with-dyne.md).
+To split a problem of your own, write two small files and go on with the
+[guide to the `dyne` command](split-with-dyne.md).
 
 ## 4. Python for the PC tools (optional)
 
