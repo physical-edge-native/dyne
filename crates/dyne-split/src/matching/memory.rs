@@ -16,18 +16,25 @@ pub(super) struct Memory {
     fixed: Vec<u64>,
     /// `change[d][p]`: what is added (or given back) at position `p`; empty until the device holds such a value
     change: Vec<Vec<i128>>,
+    /// the largest message of bytes that only pass through
+    passing: Vec<u64>,
     /// one more than the last position; 0 when nothing is held for a time
     positions: usize,
 }
 
 impl Memory {
     pub(super) fn new(devices: usize, positions: usize) -> Memory {
-        Memory { fixed: vec![0; devices], change: vec![Vec::new(); if positions == 0 { 0 } else { devices }], positions }
+        Memory { fixed: vec![0; devices], passing: vec![0; devices], change: vec![Vec::new(); if positions == 0 { 0 } else { devices }], positions }
     }
 
     /// Bytes that are there all the time.
     pub(super) fn keep(&mut self, d: usize, bytes: u64) {
         self.fixed[d] = self.fixed[d].saturating_add(bytes);
+    }
+
+    /// A message of bytes that the device adds to what it holds, or replaces it with, on arrival.
+    pub(super) fn pass(&mut self, d: usize, bytes: u64) {
+        self.passing[d] = self.passing[d].max(bytes);
     }
 
     /// Bytes that are there from position `first` to position `last`.
@@ -47,7 +54,7 @@ impl Memory {
             now += x;
             top = top.max(now);
         }
-        self.fixed[d].saturating_add(top.min(u64::MAX as i128) as u64)
+        self.fixed[d].saturating_add(self.passing[d]).saturating_add(top.min(u64::MAX as i128) as u64)
     }
 }
 
