@@ -459,7 +459,7 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     Ok((name, attr))
 }
 
-fn node(bytes: &[u8]) -> SplitResult<Node> {
+pub(crate) fn node(bytes: &[u8]) -> SplitResult<Node> {
     let mut p = Pb::new(bytes);
     let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new() };
     while let Some((field, val)) = p.next()? {
@@ -479,7 +479,7 @@ fn node(bytes: &[u8]) -> SplitResult<Node> {
     Ok(n)
 }
 
-fn value_name(bytes: &[u8]) -> SplitResult<String> {
+pub(crate) fn value_name(bytes: &[u8]) -> SplitResult<String> {
     let mut p = Pb::new(bytes);
     let mut name = String::new();
     while let Some((field, val)) = p.next()? {

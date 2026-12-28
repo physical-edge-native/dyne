@@ -53,6 +53,8 @@ pub mod device_map;
 pub mod coupling;
 #[cfg(feature = "std")]
 pub mod dense;
+#[cfg(feature = "std")]
+pub mod dense_stream;
 pub mod dcg;
 pub mod entries;
 pub mod error;

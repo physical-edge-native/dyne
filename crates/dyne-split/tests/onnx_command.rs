@@ -68,7 +68,7 @@ fn a_model_of_operators_is_split_run_and_equal_to_one_device() {
     let text = ok(&["partition", s(&model), "--devices", "3", "-o", s(&out)]);
     assert!(text.contains("3 parts"), "{text}");
     // the output keeps the model, the graph of its points, and a plan whose parts are generated for the model's type
-    assert_eq!(std::fs::read(out.join("model.onnx")).unwrap(), std::fs::read(&model).unwrap());
+    assert_eq!(std::fs::read(out.join("model").join("net.onnx")).unwrap(), std::fs::read(&model).unwrap());
     let plan = read(&out.join("plan.json"));
     assert_eq!(plan.matches("\"numeric\":\"f32\"").count(), 3, "{plan}");
     assert!(plan.contains("\"task\":\"infer\""));
@@ -129,7 +129,7 @@ fn an_open_input_dimension_is_fixed_by_the_option() {
     std::fs::write(&apart, common::model(&[node("Conv", &["x", "w"], "y", &[])], &[external_tensor("w", &[4, 3, 3, 3], "conv.bin", 8, 108 * 4)], &[1, 3, 6, 6], false)).unwrap();
     let out_apart = dir.join("out-apart");
     ok(&["partition", s(&apart), "--devices", "2", "-o", s(&out_apart)]);
-    assert_eq!(std::fs::read(out_apart.join("conv.bin")).unwrap(), data);
+    assert_eq!(std::fs::read(out_apart.join("model").join("conv.bin")).unwrap(), data);
     assert!(ok(&["run", s(&out_apart), "--verify-single"]).trim_end().ends_with("bit for bit: yes"));
     // wrong shapes
     for shape in ["2,x,6,6", "2,0,6,6", "=2,3,6,6"] {
@@ -170,5 +170,36 @@ fn unsupported_operators_and_the_training_task() {
     ok(&["verify", s(&train)]);
     // running training steps of such a model is not in the command: it says so instead of running an inference
     assert!(fails(&["run", s(&train)], "E_MODE_UNSUPPORTED").contains("train"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_chain_of_dense_layers_is_read_in_a_stream_and_any_other_model_as_operators() {
+    let dir = scratch("two-ways");
+    // two dense layers with a rectifier between them
+    let constants = [tensor("w1", &[5, 4], &numbers(1, 20), false), tensor("b1", &[5], &numbers(2, 5), false), tensor("w2", &[3, 5], &numbers(3, 15), false), tensor("b2", &[3], &numbers(4, 3), false)];
+    let nodes = [node("Gemm", &["x", "w1", "b1"], "h", &[int_attr("transB", 1)]), node("Relu", &["h"], "r", &[]), node("Gemm", &["r", "w2", "b2"], "y", &[int_attr("transB", 1)])];
+    let dense = dir.join("dense.onnx");
+    std::fs::write(&dense, common::model(&nodes, &constants, &[1, 4], false)).unwrap();
+    let out = dir.join("dense-out");
+    ok(&["partition", s(&dense), "--devices", "2", "-o", s(&out)]);
+    // the streamed way: the model under model/, no record of shapes, and a run that reads the weights from the file
+    assert!(out.join("model").join("dense.onnx").exists() && !out.join("model.shapes").exists());
+    let report = ok(&["run", s(&out), "--verify-single"]);
+    assert!(report.contains("the weights read from their file"), "{report}");
+    assert!(report.trim_end().ends_with("bit for bit: yes"), "{report}");
+    ok(&["verify", s(&out)]);
+    // the same file for training is read as operators: the graph counts a training step
+    let train = dir.join("dense-train");
+    ok(&["partition", s(&dense), "--devices", "2", "--task", "train", "-o", s(&train)]);
+    assert!(train.join("model.shapes").exists());
+    assert!(read(&train.join("plan.json")).contains("\"task\":\"train\""));
+    // a model with a convolution goes the operators' way
+    let conv = dir.join("conv.onnx");
+    std::fs::write(&conv, small_model(false)).unwrap();
+    let out_conv = dir.join("conv-out");
+    ok(&["partition", s(&conv), "--devices", "2", "-o", s(&out_conv)]);
+    assert!(out_conv.join("model").join("conv.onnx").exists() && out_conv.join("model.shapes").exists());
+    assert!(ok(&["run", s(&out_conv), "--verify-single"]).contains("model: one inference"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
