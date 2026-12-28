@@ -170,5 +170,36 @@ class Export(unittest.TestCase):
             self.assertEqual(numpy_helper.to_array(widened).tolist(), [0.5, -1.25, 3.0])
 
 
+@unittest.skipIf(np is None and not REQUIRED, 'numpy is not installed')
+class Pairs(unittest.TestCase):
+    def test_the_rows_are_written_as_one_32_bit_array_and_the_last_eighth_is_set_aside(self):
+        from dyne_export import pairs
+
+        self.assertEqual([pairs.held_out_count(n) for n in (2, 8, 15, 64)], [1, 1, 1, 8])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'pairs.npy')
+            shape, digest = pairs.write_pairs(path, iter([np.arange(3.0), np.ones(3)]))
+            table = np.load(path)
+            self.assertEqual((shape, len(digest), table.dtype.str), ((2, 3), 64, '<f4'))
+            self.assertEqual(table.tolist(), [[0, 1, 2], [1, 1, 1]])
+            with self.assertRaises(SystemExit):
+                pairs.write_pairs(path, [np.array([np.nan])])
+
+    def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Pillow is not installed')
+        from dyne_export import pairs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, value in (('a', 0), ('b', 255)):
+                os.mkdir(os.path.join(tmp, name))
+                Image.new('RGB', (40, 30), (value,) * 3).save(os.path.join(tmp, name, 'x.png'))
+            rows = list(pairs.image_samples([1, 1, 3, 14, 28], os.path.join(tmp, 'a'), os.path.join(tmp, 'b'), 16, 1))
+        self.assertEqual({r.shape for r in rows}, {(1, 1, 3, 14, 28)})
+        self.assertTrue(all(r.max() < 0 for r in rows[:14]) and all(r.min() > 0 for r in rows[14:]))
+
+
 if __name__ == '__main__':
     unittest.main()

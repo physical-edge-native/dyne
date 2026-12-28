@@ -25,8 +25,8 @@
 //! other part sends its value. The split run and [`run_heat_multirate_single`] do the same additions in the same
 //! order, so their states are equal bit for bit.
 //!
-//! [`crate::builtin_run::run_builtin`] and [`crate::builtin_run::run_builtin_single`] come here by themselves when
-//! the instance has fast places; the runs that take whole steps only refuse such an instance.
+//! The runs that take whole steps only ([`crate::builtin_run`] and the others) refuse an instance that has fast
+//! places ([`crate::template::whole_steps_only`]); `dyne run` calls this one for it.
 //!
 //! Limits: `heat` only; no solid cells; the exchange every step.
 
@@ -50,14 +50,6 @@ pub struct MultirateRun {
     pub measured: Vec<Measured>,
     /// `substeps[unit]`: the small steps the unit takes within one step.
     pub substeps: Vec<u32>,
-}
-
-/// The equation these runs compute.
-pub(crate) fn only_heat(kind: &str) -> Result<(), SplitError> {
-    if kind == "heat" {
-        return Ok(());
-    }
-    Err(unsupported(&format!("local time steps for the solver \"{kind}\"")))
 }
 
 /// What both runs compute from the instance: the small steps of every place and the coefficients.

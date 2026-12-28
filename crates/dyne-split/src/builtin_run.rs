@@ -81,8 +81,7 @@ pub struct FluxRecord {
 pub struct BuiltinRun {
     /// `states[s]`: the state after step `s + 1`: one value per unit, in unit order (for `lbm`, 19 per unit).
     pub states: Vec<Vec<f64>>,
-    /// Every shared flux of every step (empty for `lbm`, for a run on one device, and for heat with local time steps,
-    /// whose run is [`crate::multirate_run`]'s).
+    /// Every shared flux of every step (empty for `lbm` and for a run on one device).
     pub flux: Vec<FluxRecord>,
     /// What was sent, one entry per flow of the table, in the table's order.
     pub measured: Vec<Measured>,
@@ -297,13 +296,8 @@ fn run_started(kind: &str, instance: &ProblemInstance, start: &Start<'_>, table:
     }
     let made = crate::entries::builtin(kind, instance)?;
     // an unstable problem is not run (REQ-ST-2)
-    let check = crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
-    if check.max_substeps > 1 {
-        // places that take small steps of their own: the run that computes them (heat; it refuses anything else)
-        crate::multirate_run::only_heat(kind)?;
-        let run = crate::multirate_run::run_heat_multirate(instance, initial, table, steps)?;
-        return Ok(BuiltinRun { states: run.states, flux: Vec::new(), measured: run.measured });
-    }
+    crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
     let n = made.graph.len();
     if initial.len() != if start.populations { n * Q } else { n } {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
@@ -385,11 +379,8 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
     }
     let made = crate::entries::builtin(kind, instance)?;
     // an unstable problem is not run (REQ-ST-2)
-    let check = crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
-    if check.max_substeps > 1 {
-        crate::multirate_run::only_heat(kind)?;
-        return crate::multirate_run::run_heat_multirate_single(instance, initial, steps);
-    }
+    crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
     let n = made.graph.len();
     if initial.len() != n {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));

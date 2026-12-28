@@ -513,6 +513,13 @@ fn a_heavy_unit_goes_to_the_device_that_finishes_it_in_time() {
     let quick: Vec<Coupling> = graph.couplings().iter().map(|c| if c.src == 6 || c.dst == 6 { Coupling { timescale_s: Timescale::Seconds(r(1, 10)), ..c.clone() } } else { c.clone() }).collect();
     let quick = CouplingGraph::new(graph.fields().to_vec(), graph.units().to_vec(), quick).unwrap();
     assert_eq!(who(&quick, &map(1_000_000_000_000), &settings), [(6, "cloud")]);
+    // a global unit fixed to a device stays there, here on one that cannot finish it in time
+    let mut units = graph.units().to_vec();
+    units[7].pin = Some("a".to_string());
+    let fixed = CouplingGraph::new(graph.fields().to_vec(), units, graph.couplings().to_vec()).unwrap();
+    let on = |g: &CouplingGraph, s: &Settings| partition_graph(g, &map(1_000_000_000_000), s, &Provenance::direct(), &PlanOptions::default());
+    assert_eq!(on(&fixed, &Settings::default()).unwrap_or_else(|e| panic!("{}", e.to_json())).plan.global.unwrap().device, "a");
+    assert_eq!(on(&fixed, &settings).err().expect("must stop").code.as_str(), "E_INFEASIBLE_COMPUTE");
     // the planner fits the cloud device, planner and global unit together do not
     assert_eq!(go(&map(15_000_000_000)).err().expect("must stop").code.as_str(), "E_INFEASIBLE_COMPUTE");
 }

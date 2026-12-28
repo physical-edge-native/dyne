@@ -75,4 +75,5 @@ Choices marked *provisional* wait for the maintainer.
   arrived, with the latency of each way; a carried quantity (`advection_upwind`) and the stand-in update of a graph
   still take every message as in time.
 - A problem with a voxel file does not run under self-healing.
-- One loss at a time is prepared for. A second loss while the global component is away stops the run.
+- One loss at a time is prepared for. After a second loss a plan is made at that moment, which only a coupling graph
+  given directly can do with units left waiting; otherwise the run stops with `E_NO_FALLBACK`.

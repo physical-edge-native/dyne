@@ -130,7 +130,7 @@ fn weights_kept_in_a_separate_file_are_read_from_the_models_directory() {
     assert_eq!(require_file(dir.join("model.onnx"), Policy::Forbid, false).unwrap_err().code, ErrorCode::UnsupportedOp);
     // on a map of microcontrollers only, that no device has the runtime is said first, also when the shape of a
     // block's output is not declared; with a cpu in the map the missing shape is what stops it
-    let undeclared = [node("Relu", &["x"], "a", &[]), node("LSTM", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
+    let undeclared = [node("Relu", &["x"], "a", &[]), node("Unique", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
     std::fs::write(dir.join("undeclared.onnx"), model(&undeclared, &[], &["a"])).unwrap();
     let on = |class: &str| {
         let yaml = format!("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [d0, d1]\ndevices:\n  - id: d0\n    class: mcu\n    memory_bytes: 100000\n  - id: d1\n    class: {class}\n    memory_bytes: 100000\n");
@@ -139,7 +139,7 @@ fn weights_kept_in_a_separate_file_are_read_from_the_models_directory() {
     };
     let e = on("mcu");
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
-    assert!(js(&e.details).contains(r#""op":"LSTM""#) && js(&e.details).contains("no device of the device map runs ONNX Runtime"), "{}", js(&e.details));
+    assert!(js(&e.details).contains(r#""op":"Unique""#) && js(&e.details).contains("no device of the device map runs ONNX Runtime"), "{}", js(&e.details));
     assert_eq!(on("cpu").code, ErrorCode::DynamicShape);
     // the bytes alone do not say where the weights are
     assert!(find(&bytes).is_err());
@@ -173,7 +173,7 @@ fn a_value_that_leaves_a_block_and_comes_back_starts_another_block() {
 
 #[test]
 fn what_cannot_be_run_or_sized_stops_with_its_code() {
-    let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
+    let nodes = [node("Relu", &["x"], "a", &[]), node("Mean", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
     // the shape of the block's output is not declared
     let e = find(&model(&nodes, &[], &["a"])).unwrap_err();
     assert_eq!(e.code, ErrorCode::DynamicShape);
@@ -182,7 +182,7 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
     let bytes = model(&nodes, &[], &["a", "b"]);
     let e = require(&bytes, Policy::Forbid, false).unwrap_err();
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
-    assert!(js(&e.details).contains(r#""op":"Sinh""#) && !js(&e.details).contains("reason"), "{}", js(&e.details));
+    assert!(js(&e.details).contains(r#""op":"Mean""#) && !js(&e.details).contains("reason"), "{}", js(&e.details));
     // auto: one block; with training it stops, with the reason
     assert_eq!(require(&bytes, Policy::Auto, false).unwrap().len(), 1);
     let e = require(&bytes, Policy::Auto, true).unwrap_err();
@@ -245,9 +245,11 @@ fn onnx_runtime_runs_a_block_and_gives_the_functions_values() {
     let out = runner.run(block, &[input.clone()]).unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!((out[0].name.as_str(), out[0].dims.clone()), ("c", vec![2, 3]));
-    // cos(sin(a)) in 32-bit arithmetic: within 1e-6 of the 64-bit value
+    // cosh(sinh(a)) in 32-bit arithmetic: within 1e-5 of the 64-bit value's size (an error of sinh, up to 10, is
+    // multiplied by about its value)
     for (got, a) in out[0].data.iter().zip(&a) {
-        assert!((got - a.sin().cos()).abs() < 1e-6, "{got} for {a}");
+        let want = a.sinh().cosh();
+        assert!((got - want).abs() < 1e-5 * want, "{got} for {a}");
     }
     // the same inputs give the same bits again, and the versions are reported
     let again = runner.run(block, &[input.clone()]).unwrap();

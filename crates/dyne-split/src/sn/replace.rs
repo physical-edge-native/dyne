@@ -251,6 +251,7 @@ fn unit_step(l: &Layout<'_>, v: usize, u: f64, own: Option<&Network>, flux: &mut
 pub fn run_mixed_single(instance: &ProblemInstance, initial: &[f64], part_of_unit: &[usize], solvers: &[Option<Network>], steps: u64) -> SplitResult<Vec<Vec<f64>>> {
     let made = crate::entries::builtin("heat", instance)?;
     crate::template::check_stability(&crate::entries::builtin_template("heat").expect("built in"), instance, true)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template("heat").expect("built in"), instance)?;
     let l = layout(instance, &made)?;
     check_inputs(l.n, initial, part_of_unit, solvers)?;
     let mut cur = initial.to_vec();
@@ -287,6 +288,7 @@ pub struct MixedRun {
 pub fn run_mixed(instance: &ProblemInstance, initial: &[f64], part_of_unit: &[usize], solvers: &[Option<Network>], steps: u64) -> SplitResult<MixedRun> {
     let made = crate::entries::builtin("heat", instance)?;
     crate::template::check_stability(&crate::entries::builtin_template("heat").expect("built in"), instance, true)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template("heat").expect("built in"), instance)?;
     let l = layout(instance, &made)?;
     check_inputs(l.n, initial, part_of_unit, solvers)?;
     let parts = solvers.len();

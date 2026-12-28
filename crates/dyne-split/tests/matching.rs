@@ -19,7 +19,7 @@ fn edge(src: usize, dst: usize, kind: Kind, strength: (u128, u128)) -> DemandEdg
 /// An `nx` by `ny` grid, unit `j * nx + i`; `sx`, `sy` are the strengths of the edges along x and y (`None`: no
 /// edges that way); `upwind`: only the edges from lower to higher x and y.
 fn grid(nx: usize, ny: usize, sx: Option<(u128, u128)>, sy: Option<(u128, u128)>, upwind: bool) -> Demand {
-    let mut d = Demand { units: vec![unit(0); nx * ny], edges: Vec::new(), fields: vec![field("u")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0); nx * ny], edges: Vec::new(), fields: vec![field("u")] };
     for j in 0..ny {
         for i in 0..nx {
             let k = j * nx + i;
@@ -255,7 +255,7 @@ fn a_slow_device_that_units_are_fixed_to_or_whose_sensor_they_need_stays_in_use(
     for parts in [Parts::All, Parts::Auto] {
         let settings = Settings { parts, ..Settings::default() };
         // one unit, fixed to the slow device
-        let mut d = Demand { units: vec![unit(0)], edges: vec![], fields: vec![field("u")] };
+        let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0)], edges: vec![], fields: vec![field("u")] };
         d.units[0].pin = Some("node2".to_string());
         let m = match_split(&d, &s, &settings).unwrap();
         assert_eq!(m.device, vec![2]);
@@ -267,7 +267,7 @@ fn a_slow_device_that_units_are_fixed_to_or_whose_sensor_they_need_stays_in_use(
         assert_eq!(m.device, vec![2]);
         assert_eq!(m.unused_devices, vec![0, 1]);
         // two units fixed to the slow device and a free one: the free one goes to a fast device
-        let mut d = Demand { units: vec![unit(0), unit(0), unit(0)], edges: vec![], fields: vec![field("u")] };
+        let mut d = Demand { shared: vec![], sends: vec![], units: vec![unit(0), unit(0), unit(0)], edges: vec![], fields: vec![field("u")] };
         d.units[0].pin = Some("node2".to_string());
         d.units[1].pin = Some("node2".to_string());
         let m = match_split(&d, &s, &Settings { parts: Parts::All, ..Settings::default() }).unwrap();
@@ -281,7 +281,7 @@ fn a_slow_device_that_units_are_fixed_to_or_whose_sensor_they_need_stays_in_use(
 #[test]
 fn outside_the_tolerance_the_deviations_are_compared_largest_first() {
     // one unit takes half of the compute: a third each is out of reach for three equal devices
-    let mut d = Demand { units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
     for (u, c) in d.units.iter_mut().zip([50, 12, 12, 12, 7, 7]) {
         u.compute = c;
     }
@@ -318,7 +318,7 @@ fn of_several_broken_rules_the_first_in_their_order_is_reported() {
     use dyne_split::error::ErrorCode;
     let code = |d: &Demand, s: &Supply| match_split(d, s, &Settings::default()).err().expect("must stop").code;
     // units 0 and 1 share a device and are too large for any; units 2 and 3 share a device and are fixed to two
-    let mut d = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
     d.units[0].group = Some(7);
     d.units[1].group = Some(7);
     d.units[0].memory = 1 << 30;
@@ -340,7 +340,7 @@ fn of_several_broken_rules_the_first_in_their_order_is_reported() {
 
     // two devices that no network joins, one with little memory; a chain of four units, its ends fixed to the two
     let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
-    let mut chain = Demand { units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    let mut chain = Demand { shared: vec![], sends: vec![], units: (0..4).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
     for i in 0..3 {
         chain.edges.push(edge(i, i + 1, Kind::Flux, (1, 1)));
         chain.edges.push(edge(i + 1, i, Kind::Flux, (1, 1)));
@@ -358,7 +358,7 @@ fn of_several_broken_rules_the_first_in_their_order_is_reported() {
 
 fn timed_chain(n: usize, timescale: &[(u128, u128)], strength: &[(u128, u128)]) -> Demand {
     use dyne_split::coupling::Timescale;
-    let mut d = Demand { units: (0..n).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..n).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
     for i in 0..n - 1 {
         for (a, b) in [(i, i + 1), (i + 1, i)] {
             let mut e = edge(a, b, Kind::Flux, strength[i]);
@@ -496,7 +496,7 @@ fn sensor_units_go_to_the_device_of_their_zone_or_the_nearest_one() {
         d.zone = Some(format!("room{i}"));
         d.pos = Some([i as f64 * 10.0, 0.0, 0.0]);
     }
-    let mut d = Demand { units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
     // unit 0 reads the sensor of room 2; unit 1 has no zone and stands at x = 11, nearest to the device at x = 10
     d.units[0].sensor = Some("thermo".to_string());
     d.units[0].zone = Some("room2".to_string());
@@ -582,7 +582,7 @@ fn the_cloud_holds_only_what_is_slow_against_the_way_to_it() {
 #[test]
 fn layers_cut_one_after_the_other_pay_the_latency_once_per_cut() {
     // three layers of four units, each unit reading every unit of the layer before
-    let mut d = Demand { units: (0..12).map(|u| unit(u / 4)).collect(), edges: vec![], fields: vec![field("layer 0"), field("layer 1"), field("layer 2")] };
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..12).map(|u| unit(u / 4)).collect(), edges: vec![], fields: vec![field("layer 0"), field("layer 1"), field("layer 2")] };
     for layer in 0..2 {
         for a in 0..4 {
             for b in 0..4 {
@@ -643,4 +643,53 @@ fn with_parts_auto_the_failure_that_got_furthest_is_reported() {
     }
     let rt = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
     assert_eq!(match_split(&d, &wired(2), &rt).unwrap_err().code, ErrorCode::InfeasibleLatency);
+}
+
+/// Weights that several units use are held once by every device that has one of the units: they count in the
+/// parts' memory, and a group that fits no device with them is refused.
+#[test]
+fn shared_weights_count_once_on_every_device_that_uses_them() {
+    let chain = grid(8, 1, Some((1, 1)), None, false);
+    let mut d = chain.clone();
+    let s = wired(2);
+    let plain = match_split(&d, &s, &Settings::default()).unwrap();
+    // units 0 to 5 use 1000 bytes, units 6 and 7 use 500: the first weights are on both devices
+    d.shared = vec![DemandShared { bytes: 1000, units: vec![(0, 5)] }, DemandShared { bytes: 500, units: vec![(6, 7)] }];
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.device, plain.device);
+    assert_eq!(m.device, [0, 0, 0, 0, 1, 1, 1, 1]);
+    let memory = |m: &Matching| -> Vec<u64> { m.parts.iter().map(|p| p.memory_bytes).collect() };
+    let p = memory(&plain);
+    assert_eq!(memory(&m), [p[0] + 1000, p[1] + 1500]);
+    // devices with room for the units and one of the two weights, not for both: the split moves to 6 | 2
+    let mut small = s.clone();
+    for x in small.devices.iter_mut() {
+        x.memory_bytes = 1300;
+    }
+    let settings = Settings { balance_tolerance: (1, 2), ..Settings::default() };
+    let m = match_split(&d, &small, &settings).unwrap();
+    assert_eq!(m.device, [0, 0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(match_split(&chain, &small, &settings).unwrap().device, plain.device);
+    // weights no device has room for
+    d.shared[0].bytes = 2000;
+    assert_eq!(match_split(&d, &small, &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
+}
+
+/// A unit that holds two values, one read by unit 1 and one by unit 2, sends both to a device that has both
+/// readers and one to a device that has one of them; the plan's interface says the same.
+#[test]
+fn different_values_of_one_unit_are_each_sent_once() {
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..3).map(|_| unit(0)).collect(), edges: vec![edge(0, 1, Kind::Info, (1, 1)), edge(0, 2, Kind::Info, (1, 1))], fields: vec![field("u")] };
+    let s = wired(3);
+    let set = Settings { parts: Parts::Auto, ..Settings::default() };
+    let bytes = |d: &Demand, a: &[usize]| evaluate_assignment(d, &s, &set, a).unwrap().bytes;
+    assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (4, 8, 4));
+    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)] }).to_vec();
+    assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (8, 8, 4));
+    // the readers fixed to one device, the sender to another
+    d.units[0].pin = Some("node0".to_string());
+    d.units[1].pin = Some("node1".to_string());
+    d.units[2].pin = Some("node1".to_string());
+    let m = match_split(&d, &wired(2), &Settings::default()).unwrap();
+    assert_eq!((m.interfaces.len(), m.interfaces[0].a_to_b.bytes, m.interfaces[0].b_to_a.bytes, m.objective.bytes), (1, 8, 0, 8));
 }

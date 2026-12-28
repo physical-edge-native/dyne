@@ -1,0 +1,117 @@
+# Public models converted into small models that talk only to their neighbours
+
+Status: 2026-12-28. GraphCast's mesh processor and Depth Anything 3 small are converted; SmolVLA is not yet.
+Written by an AI assistant (Claude Code) for issue #561.
+
+The conversion (`dyne_split::sn`) replaces a model by small models, one per device, that read the values of
+neighbouring places only, plus one global model that reads a summary of at most eight numbers per small model
+and returns one correction to each. This page records what happened when the original was a published model.
+
+**What was checked.** That the procedure runs to the end on the real model's values; that the result meets the
+four conditions of the kind `structure_native`; that it runs split. No accuracy was required (`--metric-threshold
+none`): the values below are recorded, not passed. **They do not show that a converted model can stand in for its
+original. In these runs it cannot.**
+
+## How
+
+The original runs outside Dyne and is known to the conversion through recorded pairs of its inputs and outputs.
+No model, weights or pairs are in this repository.
+
+```text
+python -m dyne_export.depth_anything_3 … --out exported/da3-small          # also writes elements.txt
+python -m dyne_export.pairs --model exported/da3-small/model.onnx --images A --held-out-images B --out pairs.npy
+dyne partition exported/da3-small/model.onnx --devices 4 --ai-mode structure-native --places 16x16 \
+    --elements-file exported/da3-small/elements.txt --data pairs.npy --metric-threshold none --max-steps 50 -o out/
+
+python -m dyne_export.graphcast_processor … --out gcp
+cargo run --release -p dyne-split --example convert_recorded -- --devices 8 --places-file gcp/mesh_places.txt \
+    --elements-file gcp/elements.txt --data gcp/pairs.npy --metric-threshold none --max-steps 110 --batch 1
+```
+
+The measure is `1 - |converted - original| / |original|` (Euclidean norms) over the last eighth of the pairs, which
+training never reads. Next to it stand answers that need no model of the input: every output's mean over the
+training pairs ("constant"), and for the weather the output of the pair before.
+
+## GraphCast, 1 degree: the processor on the mesh
+
+GraphCast's inputs and outputs are per grid point; the mesh is inside, between an encoder and a decoder. The part
+converted is the message passing on the mesh (16 steps): 10,242 vertices (places), 81,900 directed edges, 512
+values in and 512 out per vertex. Encoder and decoder stay outside. The pairs are the real states at the two ends
+for the 12 windows of one ERA5 example file (consecutive, 6 hours apart); 11 train, the last one is set aside.
+Because it directly follows the training windows, the measure says little about other weather.
+
+| answer | measure |
+|---|---:|
+| converted model, 8 devices, 110 steps of one pair | 0.344 |
+| the output of the window before | 0.346 |
+| constant | 0.276 |
+| the input itself | 0.064 |
+
+It took 8 minutes on one thread of a cloud machine; an earlier run with two pairs stayed under 1 GB of memory.
+Kind `structure_native`, all four conditions true. The converted model does no better than repeating the output
+of six hours before. One round of exchange reaches one edge, the original's 16 steps reach 16.
+
+The weights are published for non-commercial use: the pairs and the converted model are not passed on.
+
+## Depth Anything 3 small
+
+One view of 224 x 224 pixels: 256 places (patches of 14 x 14 pixels), 588 values in and 392 out per place (depth
+and confidence); the camera's 21 numbers have no place and come from the global model. Four devices. The pairs
+are random crops: 5 images for training, 2 others for the pairs set aside.
+
+| pairs (training + set aside) | steps of 16 pairs | all outputs | constant | depth | constant, depth |
+|---|---:|---:|---:|---:|---:|
+| 56 + 8 | 0 | 0.703 | 0.705 | 0.716 | 0.668 |
+| 56 + 8 | 50 | 0.744 | 0.705 | 0.821 | 0.668 |
+| 56 + 8 | 600 | 0.729 | 0.705 | 0.650 | 0.668 |
+| 350 + 50 | 600 | 0.717 | 0.722 | 0.578 | 0.665 |
+
+Kind `structure_native`, all four conditions true in every run. On images it has not seen, the converted model is
+not reliably better than a constant: with longer training the depth gets worse (crops of five images are
+probably too few to learn from; not examined). The table holds every run that was made with this setup; no row is a chosen best.
+
+The camera's focal lengths are near 250 to 500 while depths are near 1, so they weigh heavily in the measure over all
+outputs. That is why the example also reports groups of outputs (`--report`). In the first run the optimiser's
+fixed step never reached such values; for recorded models the output layers now start at the training mean and
+step in proportion to the deviation (`sn::train::OutputScale`).
+
+## SmolVLA: what a place can be
+
+Read from the published configuration and the shapes of the weights (`lerobot/smolvla_base`, revision `5e8d12a6`):
+
+- The action part works on 50 tokens, **one per time step**. Each is made from all 32 action values of that step
+  (`action_in_proj` is 720 x 32). A joint is a component of every token, not a token.
+- Of the 32 values, 6 are the robot's (the configuration's action and state have 6 numbers); 26 are padding.
+- The words, their mask and the time of the denoising step have no place.
+
+So "every action token belongs to a joint" does not describe this model. "Every action **value** belongs to a
+joint" does, because a conversion sees only the model's inputs and outputs:
+
+| element | place |
+|---|---|
+| `x_t[step, j]` and `v_t[step, j]`, all 50 steps, j < 6 | joint j |
+| `state[j]`, j < 6 | joint j |
+| the padding values of `x_t`, `state`, `v_t` | none |
+| pixels of a camera image | the image patch (16 x 16 pixels) |
+| `lang_tokens`, `lang_mask`, `timestep` | none: inputs of the global model |
+
+What stands in the way:
+
+1. **The body is not in the checkpoint.** Which joint a number belongs to, and which joints are connected, must be
+   declared by the user, for example from the robot's MJCF file.
+2. **Places of different kinds.** A joint has 51 inputs and 50 outputs, an image patch 768 inputs and no output.
+   The conversion asks for the same numbers at every place and stops with `E_BAD_INPUT`. It would have to
+   allow places without outputs, and tell the shared functions which kind of place they compute.
+3. **The picture reaches the joints through summaries only.** No joint is a neighbour of an image patch, so what
+   the cameras see arrives as at most eight averages per small model. That follows from the definition of the
+   converted model, not from the code. A poor result is to be expected and would say something about the
+   definition.
+
+The other reading, places = the 50 time steps in a row, fits the tokens and needs no body, but then devices would
+divide time, not the robot, and points 2 and 3 remain for the pictures.
+
+## Limits
+
+- One round of exchange, weights shared by all places, a trained part of one hidden layer of 32: the defaults.
+- A converted directory of a trained model is run through the library (`sn::Converted::run`), not by `dyne run`.
+- Few, related samples in both cases. No statement about quality on other weather or other images follows.
