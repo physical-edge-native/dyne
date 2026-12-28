@@ -54,6 +54,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub use crate::coupling::{Kind, Reach};
+mod packing;
+
 use crate::coupling::Timescale;
 use crate::error::SplitError;
 /// The crate's exact rational number, under the name this module uses for it.
@@ -2840,42 +2842,10 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             weight = to;
         }
     }
-    let sort = |cands: &mut Vec<Candidate>| {
-        cands.sort_by(|x, y| {
-            if better(ctx, &x.objective, &x.assign, &y.objective, &y.assign) {
-                core::cmp::Ordering::Less
-            } else if x.assign == y.assign {
-                core::cmp::Ordering::Equal
-            } else {
-                core::cmp::Ordering::Greater
-            }
-        })
-    };
-    sort(&mut cands);
-    if !exhaustive_done {
-        // the same parts on other devices: which device holds which part is tried pair by pair (devices that
-        // are alike on their networks differ in where they stand, and parts in whom they exchange with)
-        swap_devices(ctx, &mut cands);
-        sort(&mut cands);
-        // improve the twelve best, each with an equal share of the budget
-        let e = ctx.demand.edges.len().max(1) as u64;
-        // bounded work: an evaluation visits every edge once
-        let total = settings.refine_limit.min(150_000_000 / e).max(64);
-        let top = cands.len().min(12);
-        let mut improved: Vec<Candidate> = Vec::new();
-        for c in cands.iter().take(top) {
-            let mut a = c.assign.clone();
-            let mut o = c.objective.clone();
-            let mut budget = total / top as u64;
-            refine(ctx, &mut a, &mut o, &mut budget);
-            if a != c.assign {
-                improved.push(Candidate { label: format!("{}, then single moves", c.label), assign: a, objective: o });
-            }
-        }
-        for c in improved {
-            add(c.label, c.assign, c.objective, &mut cands);
-        }
-        sort(&mut cands);
+    if exhaustive_done {
+        sort_candidates(ctx, &mut cands);
+    } else {
+        improve(ctx, settings, &mut cands);
     }
     if cands.is_empty() {
         // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
@@ -2927,9 +2897,89 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     Ok(cands)
 }
 
+/// Best first.
+fn sort_candidates(ctx: &Ctx, cands: &mut [Candidate]) {
+    cands.sort_by(|x, y| {
+        if better(ctx, &x.objective, &x.assign, &y.objective, &y.assign) {
+            core::cmp::Ordering::Less
+        } else if x.assign == y.assign {
+            core::cmp::Ordering::Equal
+        } else {
+            core::cmp::Ordering::Greater
+        }
+    })
+}
+
+/// Improves the best candidates by exchanging devices and moving single groups, and sorts them all, best first.
+fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
+    sort_candidates(ctx, cands);
+    // the same parts on other devices: which device holds which part is tried pair by pair (devices that
+    // are alike on their networks differ in where they stand, and parts in whom they exchange with)
+    swap_devices(ctx, cands);
+    sort_candidates(ctx, cands);
+    // improve the twelve best, each with an equal share of the budget
+    let e = ctx.demand.edges.len().max(1) as u64;
+    // bounded work: an evaluation visits every edge once
+    let total = settings.refine_limit.min(150_000_000 / e).max(64);
+    let top = cands.len().min(12);
+    let mut improved: Vec<Candidate> = Vec::new();
+    for c in cands.iter().take(top) {
+        let mut a = c.assign.clone();
+        let mut o = c.objective.clone();
+        let mut budget = total / top as u64;
+        refine(ctx, &mut a, &mut o, &mut budget);
+        if a != c.assign {
+            improved.push(Candidate { label: format!("{}, then single moves", c.label), assign: a, objective: o });
+        }
+    }
+    for c in improved {
+        if !cands.iter().any(|x| x.assign == c.assign) {
+            cands.push(c);
+        }
+    }
+    sort_candidates(ctx, cands);
+}
+
+/// [`search`] for a model whose memory is the difficulty: the devices are filled by memory ([`packing`]), and the
+/// splits that keep all rules are improved like the first search's.
+fn search_by_memory(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> {
+    if ctx.all_used {
+        if let Some(d) = device_without_group(ctx) {
+            return Err(ctx.no_unit_for(d));
+        }
+    }
+    let (mut cands, tried) = packing::pack(ctx);
+    improve(ctx, settings, &mut cands);
+    if !cands.is_empty() {
+        return Ok(cands);
+    }
+    // the rule that a filled split got as far as; without one, the memory
+    let furthest = ctx.furthest.borrow_mut().take().map(|(_, e)| e);
+    Err(packing::not_found(furthest.unwrap_or_else(|| SplitError::infeasible_memory(0, 0)), &tried))
+}
+
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
+    let e = match match_groups(demand, supply, settings, false) {
+        Err(e) if e.code == crate::error::ErrorCode::InfeasibleMemory => e,
+        other => return other,
+    };
+    // the search found no split that keeps the memory: is there none? Where a bound does not say so, a second
+    // search looks at the memory first.
+    let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    if let Some(proved) = context(demand, supply, settings, alive, false).ok().and_then(|ctx| packing::proof(&ctx)) {
+        return Err(proved);
+    }
+    match match_groups(demand, supply, settings, true) {
+        // the first search's numbers, with what the second one tried
+        Err(second) if rule_rank(second.code) <= rule_rank(e.code) => Err(packing::not_found(e, &packing::tried(&second))),
+        other => other,
+    }
+}
+
+/// [`match_split`] with the first search, or with `by_memory` the second one ([`packing`]).
+fn match_groups(demand: &Demand, supply: &Supply, settings: &Settings, by_memory: bool) -> Result<Matching, MatchError> {
     let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
     // Devices that no network joins fall into groups. The group with the largest sum of speeds is used (the one
     // with the lowest device number among equals); the devices outside it get no part and are recorded, without
@@ -2955,13 +3005,13 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
             }
         }
         let inside = groups.swap_remove(best).1;
-        match match_within(demand, supply, settings, inside.clone()) {
+        match match_within(demand, supply, settings, inside.clone(), by_memory) {
             Ok(mut m) => {
                 m.unreachable_devices = alive.iter().copied().filter(|d| !inside.contains(d)).collect();
                 return Ok(m);
             }
             Err(first) => {
-                return match match_within(demand, supply, settings, alive) {
+                return match match_within(demand, supply, settings, alive, by_memory) {
                     Ok(m) => Ok(m),
                     Err(e) if rule_rank(e.code) > 0 => Err(e),
                     Err(_) => Err(first),
@@ -2969,11 +3019,11 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
             }
         }
     }
-    match_within(demand, supply, settings, alive)
+    match_within(demand, supply, settings, alive, by_memory)
 }
 
 /// [`match_split`] with the devices `all` only.
-fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
+fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>, by_memory: bool) -> Result<Matching, MatchError> {
     // a device on which the mandatory rules allow no unit at all (a cloud device when every coupling is too fast
     // for the way to it, a device too small for any group of units) is not used: recorded, not an error
     {
@@ -2981,7 +3031,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_alone[b] <= probe.mem_limit[d])).collect();
         if usable.len() < all.len() && !usable.is_empty() {
             drop(probe);
-            let mut m = match_within(demand, supply, settings, usable.clone())?;
+            let mut m = match_within(demand, supply, settings, usable.clone(), by_memory)?;
             m.ruled_out_devices.extend(all.iter().copied().filter(|d| !usable.contains(d)));
             m.ruled_out_devices.sort_unstable();
             return Ok(m);
@@ -2989,6 +3039,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     }
     let nd = all.len();
     let realtime = settings.mode == Mode::Realtime;
+    let search = if by_memory { search_by_memory } else { search };
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
         if realtime {
             // first with the edges that no pair of these devices can cut held together, which finds the splits
@@ -3236,7 +3287,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             m.device_dependent = Some(if same_map {
                 false
             } else {
-                match match_split(d2, &flat, &p2) {
+                match match_groups(d2, &flat, &p2, by_memory) {
                     Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
                     Err(_) => true,
                 }
@@ -3253,7 +3304,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             m.capacity_dependent = Some(if roomy_already {
                 false
             } else {
-                match match_split(demand, &roomy, &plain) {
+                match match_groups(demand, &roomy, &plain, by_memory) {
                     Ok(f) => f.device != m.device,
                     Err(_) => true,
                 }
