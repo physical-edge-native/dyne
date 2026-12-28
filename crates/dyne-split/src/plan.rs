@@ -2286,6 +2286,10 @@ pub fn partition_graph(
         }
         Ok((matching?, supply.clone()))
     };
+    if options.values_in_fixed_point && settings.given.as_ref().is_some_and(|g| g.iter().any(|&d| d < supply.devices.len() && in_fixed_point(&supply, d, options))) {
+        // (a split given with such a part: values from the start, for as fluxes it need not keep the limits)
+        exchange_values(&mut demand);
+    }
     let (mut matching, mut supply_used) = matched(&demand)?;
     let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
     if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
