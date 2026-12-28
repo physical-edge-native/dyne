@@ -2333,7 +2333,17 @@ fn partition_or_describe(
         // (a split given with such a part: values from the start, for as fluxes it need not keep the limits)
         exchange_values(&mut demand);
     }
-    let (mut matching, mut supply_used) = matched(&demand)?;
+    // the hash of a large graph takes as long as a part of the matching: beside it, on a thread of its own
+    let (found, graph_sha256) = if graph.len() + graph.couplings().len() > 200_000 {
+        std::thread::scope(|scope| {
+            let hash = scope.spawn(|| crate::dcg::sha256_hex(graph));
+            let found = matched(&demand);
+            (found, hash.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        })
+    } else {
+        (matched(&demand), String::new())
+    };
+    let (mut matching, mut supply_used) = found?;
     let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
     if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
         // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
@@ -2351,7 +2361,7 @@ fn partition_or_describe(
     let supply = supply_used;
     let mut options = options.clone();
     options.input = PlanInput {
-        graph_sha256: crate::dcg::sha256_hex(graph),
+        graph_sha256: if graph_sha256.is_empty() { crate::dcg::sha256_hex(graph) } else { graph_sha256 },
         template_sha256: provenance.template_sha256.clone(),
         instance_sha256: provenance.instance_sha256.clone(),
         device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),
