@@ -322,7 +322,8 @@ pub struct Conservation {
 /// The stability record (REQ-ST-1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stability {
-    /// `verified` or `unverified`.
+    /// `verified` (there is an argument, and `evidence` gives it), `unverified`, or `not_applicable` when nothing is
+    /// applied again and again to its own result.
     pub status: String,
     pub method: String,
     /// Named values as text.
@@ -332,6 +333,19 @@ pub struct Stability {
 impl Default for Stability {
     fn default() -> Self {
         Stability { status: "unverified".to_string(), method: "not_checked".to_string(), evidence: Vec::new() }
+    }
+}
+
+impl Stability {
+    /// The record of a network that is applied once to each input (`task` `infer`), or trained (`train`): no value
+    /// goes round again, so there is no step whose stability could be asked for. A network applied to its own output
+    /// has a record of its own ([`crate::sn::stability::record`]).
+    pub fn of_network(task: &str) -> Stability {
+        let (method, note) = match task {
+            "train" => ("training", "whether the training converges was not examined"),
+            _ => ("single_pass", "each input goes through the network once; feeding it its own output was not examined"),
+        };
+        Stability { status: "not_applicable".to_string(), method: method.to_string(), evidence: vec![("note".to_string(), note.to_string())] }
     }
 }
 
@@ -510,7 +524,8 @@ pub struct StructureNative {
     pub device_mapping: bool,
     /// The parts come from matching the model's structure against the device map.
     pub matching: bool,
-    /// Parts exchange with their neighbours only; with the global component only summaries and corrections.
+    /// Parts exchange with their neighbours only: no interface passes a third device (REQ-SN-2). With the global
+    /// component, on whatever path, there are only summaries and corrections.
     pub neighbor_only: bool,
     /// There is a global component.
     pub global_model: bool,
@@ -976,9 +991,11 @@ pub fn build_plan_with_means(
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
     let parts_in_order = part_order(&interfaces, m.parts.len());
-    // the four conditions of a structure-native model: the parts are on one device each and come from the
-    // matcher; they exchange along the model's own couplings, between neighbouring parts only
-    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only: true, global_model: global.is_some() };
+    // the four conditions of a structure-native model: the parts are on one device each and come from the matcher;
+    // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk
+    // directly (REQ-SN-2): over one network, with no third device between them
+    let neighbor_only = interfaces.iter().all(|i| i.networks.len() <= 1);
+    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() };
     let zero_row = || TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: Ratio::ZERO };
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,
@@ -2175,7 +2192,9 @@ pub fn partition_graph(
         generated_device_yaml: devices.generated_from_nodes.map(|_| devices.yaml.clone()),
     };
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
-    options.stability = provenance.stability.clone();
+    if provenance.stability != Stability::default() {
+        options.stability = provenance.stability.clone();
+    }
     if direct {
         options.artifacts = false;
         options.analysis.notes.push("no artifacts: a coupling graph given directly comes without the model they would be made from".to_string());
@@ -2481,10 +2500,11 @@ pub(crate) fn instance_stability(template: &crate::template::Template, instance:
     let substeps = check.max_substeps.max(1) as u64;
     let evidence = check.evidence;
     let mut stability = Stability::default();
+    // every field has a condition or needs none, and every condition holds and is enough
+    if check.verified && evidence.iter().all(|e| e.holds && !e.necessary_only) {
+        stability.status = "verified".to_string();
+    }
     if !evidence.is_empty() {
-        let all = evidence.iter().all(|e| e.holds);
-        let sufficient = evidence.iter().all(|e| !e.necessary_only);
-        stability.status = if all && sufficient { "verified" } else { "unverified" }.to_string();
         stability.method = if substeps > 1 { "multirate-local-cfl" } else { "explicit_step_limit" }.to_string();
         if substeps > 1 {
             stability.evidence.push(("substeps".to_string(), substeps.to_string()));
@@ -2497,6 +2517,14 @@ pub(crate) fn instance_stability(template: &crate::template::Template, instance:
             } else if e.necessary_only {
                 stability.evidence.push((format!("field {}: condition", e.field), "met; necessary, not sufficient".to_string()));
             }
+        }
+    } else if check.verified {
+        stability.method = "no_step_limit".to_string();
+    }
+    for (i, f) in template.fields.iter().enumerate() {
+        if !evidence.iter().any(|e| e.field as usize == i) {
+            let why = if f.unconditional { "none: its equation is stable for every time step" } else { "not known: not verified" };
+            stability.evidence.push((format!("field {i}: condition"), why.to_string()));
         }
     }
     Ok((stability, substeps))

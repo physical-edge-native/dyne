@@ -83,6 +83,16 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     let plan = read(&out.join("plan.json"));
     assert!(plan.contains("{\"failed_device\":\"b\",\"plan\":\"fallback/without-b.json\"}"), "{plan}");
     assert!(plan.contains("\"checkpoint_on\":[\"a\"]"));
+    // the split that takes over has the same guarantee of stability as the one before (REQ-ST-4)
+    let stability = |plan: &str| plan.split("\"stability\":").nth(1).unwrap().split("]}").next().unwrap().to_string();
+    assert!(stability(&plan).contains("\"status\":\"verified\""), "{plan}");
+    for lost in ["a", "b", "c"] {
+        let file = out.join("fallback").join(format!("without-{lost}.json"));
+        if file.exists() {
+            assert_eq!(stability(&read(&file)), stability(&plan), "{lost}");
+        }
+    }
+    assert!(out.join("fallback/without-b.json").exists());
     // the ordinary check, and the check of one fallback plan
     ok(&["verify", s(&out)]);
     let v = ok(&["verify", s(&out), "--plan", "fallback/without-b.json"]);
@@ -678,5 +688,27 @@ fn a_solve_with_settings_of_its_own_on_two_devices_survives_the_loss_of_one() {
         std::fs::remove_dir_all(&one).unwrap();
     }
     assert!(ended[0] < ended[1], "{ended:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How far a device must move to count as moved is a setting; a heartbeat of a device nobody listed changes nothing
+/// and is counted.
+#[test]
+fn a_move_has_a_threshold_and_strangers_are_counted() {
+    let (_, out) = prepared("moves", &[]);
+    let dir = out.parent().unwrap().to_path_buf();
+    let file = dir.join("moves.yaml");
+    let run = |threshold: &str| {
+        std::fs::write(&file, format!("{threshold}events:\n  - {{step: 2, heartbeat: a, pos: [0, 0, 0]}}\n  - {{step: 4, heartbeat: a, pos: [0.5, 0, 0]}}\n  - {{step: 6, heartbeat: zz}}\n  - {{step: 8, heartbeat: zz, pos: [9, 9, 9]}}\n")).unwrap();
+        let text = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&dir.join("moves.json"))]);
+        assert!(text.contains("2 heartbeats of zz"), "{text}");
+        read(&dir.join("moves.json"))
+    };
+    let standing = run("");
+    assert!(standing.contains("\"strangers\":{\"zz\":2}") && standing.contains("\"rewrites\":[]"), "{standing}");
+    let moved = run("move_threshold_m: 0.4\n");
+    assert!(moved.contains("\"cause\":\"device_moved\"") && moved.contains("\"strangers\":{\"zz\":2}"), "{moved}");
+    std::fs::write(&file, "move_threshold_m: 0\n").unwrap();
+    assert!(fails(&["run", s(&out), "--runtime", s(&file)], "E_BAD_INPUT").contains("move_threshold_m"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

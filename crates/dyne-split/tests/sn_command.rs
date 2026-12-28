@@ -114,6 +114,9 @@ fn wrong_options_are_named() {
         assert_eq!(e.code.as_str(), "E_BAD_INPUT", "{more:?}");
         assert!(e.to_json().contains(place), "{more:?}: {}", e.to_json());
     }
+    // no room for a summary: the global model a conversion must have cannot be made (REQ-AI-3)
+    let e = run(&sn.iter().copied().chain(["--data-gen", "count=8", "--summary-dim", "0"]).collect::<Vec<_>>()).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE", "{}", e.to_json());
     // the conversion's options without the conversion
     let e = run(&["partition", s(&heat), "--devices", "2", "--halo", "2", "-o", s(&out)]).unwrap_err();
     assert_eq!(e.code.as_str(), "E_BAD_INPUT");

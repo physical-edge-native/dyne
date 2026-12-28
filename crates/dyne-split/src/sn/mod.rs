@@ -889,7 +889,7 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
     if !["neural", "classical", "hybrid"].contains(&settings.solver.as_str()) {
         return Err(SplitError::bad_input("solver", format!("neural, classical or hybrid, not {:?}", settings.solver)));
     }
-    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, ..PlanOptions::default() };
+    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
     let mut matcher = settings.matcher.clone();
     if settings.assignment.is_some() {
         matcher.explain = false;
@@ -1441,7 +1441,7 @@ impl Converted {
             out.plan.guarantees.stability = record;
         } else {
             // what was known of the model before says nothing about this one
-            out.plan.guarantees.stability = Default::default();
+            out.plan.guarantees.stability = crate::plan::Stability::of_network("infer");
         }
         if self.settings.allow_unverified {
             stability::allow(&mut out.plan.guarantees.stability);

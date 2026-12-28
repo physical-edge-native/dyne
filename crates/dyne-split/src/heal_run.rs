@@ -1391,6 +1391,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     /// Ends the run and returns what it reports, with the record.
     pub fn finish(mut self) -> (RunStats, Record, Vec<f64>) {
+        self.stats.strangers = self.keeper.strangers().iter().map(|(id, n)| (id.clone(), *n)).collect();
         self.stats.traffic = self.traffic(self.stepper.goes_on_without_all().then_some(1));
         (self.stats, self.record, self.state)
     }

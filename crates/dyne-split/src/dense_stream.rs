@@ -1008,7 +1008,9 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         generated_device_yaml: devices.generated_from_nodes.map(|_| devices.yaml.clone()),
     };
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
-    options.stability = provenance.stability.clone();
+    if provenance.stability != crate::plan::Stability::default() {
+        options.stability = provenance.stability.clone();
+    }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     options.analysis.notes.push(format!(
         "{} couplings held as blocks: the matcher worked on runs of consecutive rows (at most {} rows in a run), a row is never divided",

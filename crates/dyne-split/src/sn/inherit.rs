@@ -328,7 +328,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
-    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, ..PlanOptions::default() };
+    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
     let mut part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
     let of_place = part.plan.part_of_units(n)?;
     let mut part_of_unit: Vec<usize> = of_mesh.iter().map(|&i| of_place[i]).collect();

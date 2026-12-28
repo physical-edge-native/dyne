@@ -211,8 +211,8 @@ rule: 768 patches of 14 x 14 pixels in three images and 6 joints. Of the 32 stat
 were taken as joints, in a row; **the base model does not say what they are**. The same synthetic inputs as above.
 
 The pairs are PyTorch's: 24 of them in under 6 minutes on a machine of 15 GB, with the weights mapped from the file.
-The ONNX export of pi0 was not used and has not been checked against PyTorch, because ONNX Runtime needs more memory
-for it. 21 pairs train, 3 are set aside; 8 devices, 50 steps of 4 pairs, 34 seconds.
+The ONNX export of pi0 was not used here. It has been checked against PyTorch in seven pieces and not as a whole,
+because ONNX Runtime needs more memory for that (`docs/2026-12-28-public-model-operators.md`). 21 pairs train, 3 are set aside; 8 devices, 50 steps of 4 pairs, 34 seconds.
 
 | answer | the joints' velocities | the padding's | all outputs |
 |---|---:|---:|---:|
