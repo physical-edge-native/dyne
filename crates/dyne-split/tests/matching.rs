@@ -5,7 +5,7 @@
 use dyne_split::matching::*;
 
 fn unit(field: usize) -> DemandUnit {
-    DemandUnit { field, compute: 10, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, pos: None }
+    DemandUnit { field, compute: 10, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None }
 }
 
 fn field(name: &str) -> DemandField {
@@ -484,4 +484,163 @@ fn a_power_budget_limits_the_split_and_an_energy_weight_counts_the_power() {
     assert!(two.objective.weighted > two.objective.t_as && two.objective.weighted - two.objective.t_as >= 63_999_999_000_000_000 && two.objective.weighted - two.objective.t_as <= 64_000_000_000_000_000);
     settings.set("energy_weight", "10000").unwrap();
     assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 1);
+}
+
+/// A unit that reads a sensor goes to a device with that sensor: in the unit's zone when it has one, else the
+/// nearest; every unit and sensor without such a device is named (REQ-MAP-9).
+#[test]
+fn sensor_units_go_to_the_device_of_their_zone_or_the_nearest_one() {
+    let mut s = wired(3);
+    for (i, d) in s.devices.iter_mut().enumerate() {
+        d.sensors = vec!["thermo".to_string()];
+        d.zone = Some(format!("room{i}"));
+        d.pos = Some([i as f64 * 10.0, 0.0, 0.0]);
+    }
+    let mut d = Demand { units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    // unit 0 reads the sensor of room 2; unit 1 has no zone and stands at x = 11, nearest to the device at x = 10
+    d.units[0].sensor = Some("thermo".to_string());
+    d.units[0].zone = Some("room2".to_string());
+    d.units[1].sensor = Some("thermo".to_string());
+    d.units[1].pos = Some([11.0, 0.0, 0.0]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!((m.device[0], m.device[1]), (2, 1));
+    // a zone without a device that has the sensor, and a sensor nobody has: both are named
+    d.units[0].zone = Some("attic".to_string());
+    d.units[5].sensor = Some("lidar".to_string());
+    let e = match_split(&d, &s, &Settings::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_NO_SENSOR_DEVICE");
+    let text = e.to_json();
+    assert!(text.contains(r#""missing":[{"sensor":"thermo","unit":0},{"sensor":"lidar","unit":5}]"#), "{text}");
+}
+
+/// Devices joined only through a hub: no interface is relayed through the hub between two leaves when every
+/// interface can be between the hub and a leaf (REQ-MAP-2).
+#[test]
+fn on_a_star_of_devices_no_interface_is_relayed() {
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let net = |i: usize| SupplyNetwork { id: format!("n{i}"), wireless: false, capacity_bps: 100_000_000, latency_ns: 1_000_000, energy_j_per_bit: ratio(1, 1_000_000_000) };
+    let s = Supply::from_networks((0..4).map(dev).collect(), (1..4).map(net).collect(), &[vec![0, 1], vec![0, 2], vec![0, 3]]);
+    let d = grid(16, 1, Some((1, 1)), None, false);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.parts.len(), 4);
+    for i in &m.interfaces {
+        assert_eq!(i.networks.len(), 1, "interface {} between parts {} and {} is relayed: {:?}", i.id, i.a, i.b, i.link);
+    }
+}
+
+/// With positions on units and devices, splits that are equal in everything else are told apart by the sum of
+/// the distances from the units to their devices (after the third tie rule, REQ-MAP-4).
+#[test]
+fn equal_splits_are_told_apart_by_the_distance_to_the_devices() {
+    let mut d = grid(8, 1, Some((1, 1)), None, false);
+    for (i, u) in d.units.iter_mut().enumerate() {
+        u.pos = Some([i as f64, 0.0, 0.0]);
+    }
+    // the first device of the map stands at the far end
+    let mut s = wired(2);
+    s.devices[0].pos = Some([7.0, 0.0, 0.0]);
+    s.devices[1].pos = Some([0.0, 0.0, 0.0]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.device, vec![1, 1, 1, 1, 0, 0, 0, 0]);
+    let near = evaluate_assignment(&d, &s, &Settings::default(), &[1, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+    let far = evaluate_assignment(&d, &s, &Settings::default(), &[0, 0, 0, 0, 1, 1, 1, 1]).unwrap();
+    // 0 + 1 + 2 + 3 metres on each side, against 7 + 6 + 5 + 4
+    assert_eq!((near.distance, far.distance), (12_000_000, 44_000_000));
+    assert_eq!((near.t_exact, near.cut_strength_bytes, near.bytes, near.deviation), (far.t_exact, far.cut_strength_bytes, far.bytes, far.deviation));
+    // without positions the deterministic rule alone decides
+    s.devices[0].pos = None;
+    s.devices[1].pos = None;
+    assert_eq!(match_split(&d, &s, &Settings::default()).unwrap().device, vec![0, 0, 0, 0, 1, 1, 1, 1]);
+}
+
+/// A device in the cloud holds only units whose couplings are all slow against the way to it; when no unit is,
+/// it is left out and recorded, without an error (REQ-MAP-10).
+#[test]
+fn the_cloud_holds_only_what_is_slow_against_the_way_to_it() {
+    let dev = |i: usize, cloud: bool| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let net = |id: &str, latency_ns: u64| SupplyNetwork { id: id.to_string(), wireless: false, capacity_bps: 100_000_000, latency_ns, energy_j_per_bit: ratio(1, 1_000_000_000) };
+    // two devices on site 1 ms apart; the cloud is 50 ms from the second
+    let s = Supply::from_networks(vec![dev(0, false), dev(1, false), dev(2, true)], vec![net("site", 1_000_000), net("wan", 50_000_000)], &[vec![0, 1], vec![1, 2]]);
+    // edges 0-1 ... 5-6 act within 0.1 s (less than 10 x 50 ms), edges 6-7 ... 10-11 within 10 s
+    let mut timescale = [(1, 10); 11];
+    for t in timescale.iter_mut().skip(6) {
+        *t = (10, 1);
+    }
+    let d = timed_chain(12, &timescale, &[(1, 1); 11]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.parts.len(), 3);
+    let in_cloud: Vec<usize> = (0..12).filter(|&u| m.device[u] == 2).collect();
+    assert!(!in_cloud.is_empty() && in_cloud.iter().all(|&u| u >= 7), "{in_cloud:?}");
+    // every coupling fast: nothing may go to the cloud, the two devices on site share the model
+    let fast = timed_chain(12, &[(1, 10); 11], &[(1, 1); 11]);
+    let m = match_split(&fast, &s, &Settings::default()).unwrap();
+    assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![2], vec![2]));
+}
+
+/// Fields computed one after the other (the layers of a network): every cut link on a path needs its own
+/// exchange within the step, so the latency counts once per such exchange (24.1 item 16).
+#[test]
+fn layers_cut_one_after_the_other_pay_the_latency_once_per_cut() {
+    // three layers of four units, each unit reading every unit of the layer before
+    let mut d = Demand { units: (0..12).map(|u| unit(u / 4)).collect(), edges: vec![], fields: vec![field("layer 0"), field("layer 1"), field("layer 2")] };
+    for layer in 0..2 {
+        for a in 0..4 {
+            for b in 0..4 {
+                d.edges.push(edge(layer * 4 + a, (layer + 1) * 4 + b, Kind::Info, (1, 1)));
+            }
+        }
+    }
+    d.edges.sort_by_key(|e| (e.src, e.dst));
+    let s = wired(3);
+    let auto = Settings { parts: Parts::Auto, ..Settings::default() };
+    let one = evaluate_assignment(&d, &s, &auto, &[0; 12]).unwrap();
+    let two = evaluate_assignment(&d, &s, &auto, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]).unwrap();
+    let three = evaluate_assignment(&d, &s, &auto, &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]).unwrap();
+    assert_eq!((one.rounds, two.rounds, three.rounds), (1, 1, 2));
+    // the middle device: 4 units of compute 10 at 20 MHz, 16 values of 4 bytes each way... and 1 ms of latency twice
+    let transfer_and_compute = |o: &Objective, rounds: u128| o.t_as - rounds * 1_000_000_000_000_000;
+    assert!(transfer_and_compute(&three, 2) < 1_000_000_000_000_000 && transfer_and_compute(&two, 1) < 1_000_000_000_000_000);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!(m.objective.rounds, 2);
+}
+
+/// What the devices and the memory limits decided is still told: on identical devices with room for everything
+/// neither did (known without matching again), a device too small for its half did.
+#[test]
+fn what_devices_and_memory_decided_is_told_with_and_without_matching_again() {
+    let d = grid(8, 6, Some((1, 1)), Some((1, 1)), false);
+    let m = match_split(&d, &wired(3), &Settings::default()).unwrap();
+    assert_eq!((m.device_dependent, m.capacity_dependent), (Some(false), Some(false)));
+    // 48 units of 16 bytes: the first device holds 10 units and their halo at most
+    let mut small = wired(3);
+    small.devices[0].memory_bytes = 200;
+    let m = match_split(&d, &small, &Settings::default()).unwrap();
+    assert_eq!((m.device_dependent, m.capacity_dependent), (Some(true), Some(true)));
+    assert!(m.device.iter().filter(|&&x| x == 0).count() <= 10);
+}
+
+/// A device that the mandatory rules leave without a unit is left out and recorded, with parts = all too
+/// (24.1 item 6): here a device too small for any unit.
+#[test]
+fn a_device_that_can_hold_no_unit_is_left_out_and_recorded() {
+    let d = grid(8, 1, Some((1, 1)), None, false);
+    let mut s = wired(3);
+    s.devices[1].memory_bytes = 8;
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![1], vec![1]));
+    assert_eq!(m.device, vec![0, 0, 0, 0, 2, 2, 2, 2]);
+}
+
+/// parts = auto tries several numbers of devices: when none works, the failure that got furthest through the
+/// rules is reported, not that of the first number tried.
+#[test]
+fn with_parts_auto_the_failure_that_got_furthest_is_reported() {
+    use dyne_split::error::ErrorCode;
+    // one device cannot hold the chain; two can, but every edge is too fast for the latency between them
+    let mut d = timed_chain(8, &[(5, 1000); 7], &[(1, 1); 7]);
+    for u in d.units.iter_mut() {
+        u.memory = 200_000;
+    }
+    let rt = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
+    assert_eq!(match_split(&d, &wired(2), &rt).unwrap_err().code, ErrorCode::InfeasibleLatency);
 }

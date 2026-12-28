@@ -32,7 +32,7 @@ impl VertexModel for Relax<'_> {
 }
 
 fn unit(field: usize, rate: u128) -> DemandUnit {
-    DemandUnit { field, compute: 100_000, memory: 16, rate_hz: ratio(rate, 1), pin: None, group: None, sensor: None, pos: None }
+    DemandUnit { field, compute: 100_000, memory: 16, rate_hz: ratio(rate, 1), pin: None, group: None, sensor: None, zone: None, pos: None }
 }
 
 fn field(name: &str) -> DemandField {

@@ -459,6 +459,41 @@ pub mod split {
     /// and `wave2d-actor`: `lap = (W − 2u + E) + (S − 2u + N)`; the first step `u + (ν²/2)·lap`, then
     /// `2u − u_prev + ν²·lap`; the initial field `amp · exp(−((x−x0)² + (y−y0)²) / (2σ²))`, at rest.
     pub const MODEL_WAVE_GRID: u32 = 3;
+    /// Explicit heat conduction written as a linear update, in fixed point or in 64-bit floating point
+    /// (issue #561): `u' = c0·u + Σ r·neighbour` over the unit's faces in the order x low, x high, y low, y high,
+    /// z low, z high, with `c0 = 1 − r·(faces that count)`. A grid of one to three dimensions, any of the three
+    /// boundaries, any initial values ([`CFG_INIT`]). With [`CFG_FRAC_BITS`] above 0 every number is a whole number
+    /// of units `2^-frac` below `2^int`, conversions and products are rounded to the nearest, and a result outside
+    /// the format ends the run with [`STEP_OUT_OF_RANGE`]; with 0 the same sum is computed in `f64`. The operations
+    /// of `dyne_split::fixed_run::MixedDiffusion`.
+    pub const MODEL_HEAT_LINEAR: u32 = 4;
+    /// The built-in explicit solvers of `dyne_split::builtin_run` in `f64` (heat, wave, vibration; issue #561), bit
+    /// for bit: a face's flux is `r·(u_high − u_low)`, a unit adds per axis its lower face (negated) and its upper
+    /// one, `low + high` on the first axis and `(acc + low) + high` on the others, and `u' = u + acc`; with
+    /// [`CFG_LEAPFROG`] the first step takes half of `r`, and the later ones are `(2u − u_prev) + acc`. Grid,
+    /// boundary, `r` and initial values as for [`MODEL_HEAT_LINEAR`]; no fixed-point format.
+    pub const MODEL_FLUX: u32 = 5;
+    /// Configuration key ([`MODEL_FLUX`]): 0 one time level (heat), 1 two (wave, vibration; at rest at the start).
+    pub const CFG_LEAPFROG: u32 = 21;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): global grid depth.
+    pub const CFG_NZ: u32 = 16;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): the grid's number of dimensions, 1 to 3.
+    pub const CFG_NDIM: u32 = 17;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): the grid's edge: 0 insulated (no face), 1 fixed (the value 0
+    /// outside), 2 periodic.
+    pub const CFG_BOUNDARY: u32 = 18;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): bits before the point.
+    pub const CFG_INT_BITS: u32 = 19;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): bits after the point; 0: compute in `f64`. Together with
+    /// [`CFG_INT_BITS`] at most 52, so that every value travels exactly as an `f64`.
+    pub const CFG_FRAC_BITS: u32 = 20;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): append the initial value of the device's next vertex.
+    pub const CFG_INIT: u32 = 102;
+    /// Configuration key ([`MODEL_HEAT_LINEAR`]): append the last [`CFG_INIT`] value this many more times.
+    pub const CFG_INIT_REPEAT: u32 = 103;
+    /// `dyne_step` result: a value left the fixed-point format; the state stays that of the step before, and every
+    /// further step returns this.
+    pub const STEP_OUT_OF_RANGE: i32 = 2;
     /// Configuration key base: `CFG_INPUT + i` sets input `i` of the network (on the device that holds it).
     pub const CFG_INPUT: u32 = 1000;
     /// Most network inputs.

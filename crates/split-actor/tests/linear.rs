@@ -1,0 +1,233 @@
+//! The linear heat update in the solver ([`MODEL_HEAT_LINEAR`], issue #561): the built split-actor.wasm, one module
+//! per part of a split, gives the bits of `dyne_split::fixed_run::MixedDiffusion` in fixed point, in `f64` and in a
+//! mix of both, over a network that loses and reorders messages.
+//!
+//! Needs the WebAssembly build first: `cargo build --release --target wasm32-unknown-unknown`.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+use dyne_split::exec::run;
+use dyne_split::fixed::Q;
+use dyne_split::fixed_run::MixedDiffusion;
+use dyne_split::netrun::NetOptions;
+use dyne_split::part_module::{part_modules, read_part_module, run_part_modules, PartModule, SECTION};
+use dyne_split::problem_file::parse;
+use dyne_split::sha256::sha256_hex;
+use dyne_split::Split;
+
+fn actor() -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/split_actor.wasm");
+    std::fs::read(path).expect("build the solver first: cargo build --release --target wasm32-unknown-unknown")
+}
+
+/// Heat on `grid` with `alpha dt / dx² = r`, from a bump whose values differ from place to place.
+fn heat(grid: &str, points: usize, r: &str, boundary: &str, format: &dyn Fn(usize) -> Option<Q>) -> MixedDiffusion {
+    let values: Vec<f64> = (0..points)
+        .map(|i| {
+            let x = (i as f64 - points as f64 / 2.0) / (points as f64 / 8.0);
+            if x.abs() < 2.0 { 40.0 * (-(x * x)).exp() + (i % 3) as f64 / 7.0 } else { 0.0 }
+        })
+        .collect();
+    let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let text = format!(
+        "[problem]\nkind = \"heat\"\ngrid = {grid}\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\nalpha = {r}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+        sha256_hex(&bytes)
+    );
+    let mut file = parse(&text).unwrap_or_else(|e| panic!("{e}"));
+    file.apply_initial(&bytes).unwrap();
+    MixedDiffusion::new(&file, (0..points).map(format).collect()).unwrap_or_else(|e| panic!("{}", e.to_json()))
+}
+
+fn bytes(modules: &[PartModule]) -> Vec<&[u8]> {
+    modules.iter().map(|m| m.bytes.as_slice()).collect()
+}
+
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[test]
+fn the_parts_modules_give_the_bits_of_the_reference() {
+    let actor = actor();
+    let q = |i, f| Some(Q::new(i, f).unwrap());
+    // consecutive runs of units: 1D segments, 2D rows, 3D layers
+    let grids: [(&str, usize, &str, usize); 3] = [("[60]", 60, "0.3", 4), ("[10, 8]", 80, "0.2", 3), ("[5, 4, 6]", 120, "0.15", 3)];
+    for (grid, points, r, parts) in grids {
+        for boundary in ["insulated", "fixed", "periodic"] {
+            let part_of = |v: usize| v * parts / points;
+            type Format<'a> = (&'a str, Box<dyn Fn(usize) -> Option<Q>>);
+            let formats: Vec<Format> = vec![
+                ("q15.16", Box::new(move |_| q(15, 16))),
+                // wider than 31 bits: the products need more than 64
+                ("q12.36", Box::new(move |_| q(12, 36))),
+                ("f64", Box::new(|_| None)),
+                ("mixed", Box::new(move |v| [q(15, 16), None, q(8, 20)][(v * parts / points) % 3])),
+            ];
+            for (name, format) in &formats {
+                let model = heat(grid, points, r, boundary, format.as_ref());
+                let split = Split { device: (0..points).map(part_of).collect() };
+                let modules = part_modules(&actor, &model, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                assert_eq!(modules.len(), parts);
+                for steps in [0, 1, 120] {
+                    let expected = run(&model.problem(), &split, &model, steps).unwrap().values;
+                    let (values, done) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.2, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                    assert!(same_bits(&values, &expected), "{grid} {boundary} {name}, {steps} steps");
+                    assert!(steps < 100 || done.stats.lost > 0, "the network lost nothing");
+                }
+                // the difference from 64-bit floating point is within the worked-out bound, and is there
+                let floating = run(&model.problem(), &split, &model.floating(), 120).unwrap().values;
+                let (values, _) = run_part_modules(&bytes(&modules), 120, &NetOptions::new(0.0, 1000, 0)).unwrap();
+                let worst = values.iter().zip(&floating).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(worst <= model.error_bound(120).unwrap(), "{grid} {boundary} {name}: {worst}");
+                assert_eq!(worst > 0.0, *name != "f64");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_module_carries_its_part_and_the_same_split_gives_the_same_bytes() {
+    let actor = actor();
+    let model = heat("[60]", 60, "0.3", "insulated", &|_| Some(Q::new(15, 16).unwrap()));
+    let split = Split { device: (0..60).map(|v| v / 20).collect() };
+    let modules = part_modules(&actor, &model, &split).unwrap();
+    assert_eq!(modules, part_modules(&actor, &model, &split).unwrap());
+    for (i, m) in modules.iter().enumerate() {
+        assert_eq!((m.part, m.path.as_str()), (i, format!("parts/part-000{i}.wasm").as_str()));
+        assert_eq!(m.sha256, sha256_hex(&m.bytes));
+        assert!(m.bytes.starts_with(&actor) && m.bytes.windows(SECTION.len()).any(|w| w == SECTION.as_bytes()));
+        let c = read_part_module(&m.bytes).unwrap();
+        assert_eq!((c.idx, c.own), (i, (20 * i..20 * i + 20).collect::<Vec<_>>()));
+        assert_eq!(c.links.len(), if i == 1 { 2 } else { 1 });
+    }
+    assert!(modules[0].sha256 != modules[1].sha256 && modules[1].sha256 != modules[2].sha256);
+    // what is not a part, not a module, or not a whole plan is refused
+    let net = NetOptions::new(0.0, 1000, 0);
+    assert!(read_part_module(&actor).is_err() && read_part_module(b"text").is_err());
+    assert!(read_part_module(&modules[0].bytes[..modules[0].bytes.len() - 5]).is_err());
+    assert!(part_modules(&modules[0].bytes, &model, &split).is_err());
+    let all = bytes(&modules);
+    assert!(run_part_modules(&all[..2], 1, &net).is_err());
+    assert!(run_part_modules(&[all[0], all[0], all[2]], 1, &net).is_err());
+    // one part with two number formats
+    let mixed = heat("[60]", 60, "0.3", "insulated", &|v| (v < 5).then(|| Q::new(15, 16).unwrap()));
+    assert!(part_modules(&actor, &mixed, &split).is_err());
+}
+
+#[test]
+fn a_value_outside_the_format_stops_the_run() {
+    let actor = actor();
+    // an unstable step (r = 3): the values grow until they leave q8.16
+    let model = heat("[20]", 20, "3", "insulated", &|_| Some(Q::new(8, 16).unwrap()));
+    let split = Split { device: (0..20).map(|v| v / 10).collect() };
+    let modules = part_modules(&actor, &model, &split).unwrap();
+    let e = run_part_modules(&bytes(&modules), 50, &NetOptions::new(0.0, 1000, 0)).unwrap_err();
+    assert!(e.to_json().contains("left the fixed-point format"), "{}", e.to_json());
+}
+
+/// From a device map with fixed-point microcontrollers to a plan whose parts' artifacts are the modules, which then
+/// run within the plan's recorded bound of the 64-bit run on one device.
+#[test]
+fn a_plan_for_fixed_point_microcontrollers_has_modules_as_artifacts() {
+    use dyne_split::device_map::DeviceMapInput;
+    use dyne_split::entries::builtin_template;
+    use dyne_split::matching::Settings;
+    use dyne_split::part_module::record_modules;
+    use dyne_split::plan::{partition_instance, PlanOptions};
+    let ids: Vec<String> = (0..3).map(|i| format!("board-{i}")).collect();
+    let mut y = format!("version: 1\nnetworks:\n  - id: air\n    kind: wireless\n    devices: [{}]\ndevices:\n", ids.join(", "));
+    for id in &ids {
+        y.push_str(&format!("  - id: {id}\n    class: mcu\n    numeric: q15.16\n"));
+    }
+    let map = DeviceMapInput::from_yaml(&y).unwrap();
+    let steps = 200u64;
+    let file = parse(&format!("[problem]\nkind = \"heat\"\ngrid = [48]\nspacing = 1\ndt = 1\nsteps = {steps}\n[coefficients]\nalpha = 0.3\n")).unwrap();
+    let options = PlanOptions { fixed_point_run: Some((steps, 3, dyne_split::rational::Rational::ONE)), ..PlanOptions::default() };
+    let mut p = partition_instance(&builtin_template("heat").unwrap(), &file.instance, &map, &Settings::default(), &options).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let q = Q::of(&dyne_split::device_map::Numeric::Fixed { int_bits: 15, frac_bits: 16 }).unwrap();
+    let model = MixedDiffusion::new(&file, vec![q; 48]).unwrap();
+    let split = Split { device: p.plan.exchange_table(&p.demand).unwrap().part };
+    let modules = part_modules(&actor(), &model, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(modules.len(), p.plan.parts.len());
+    record_modules(&mut p.plan, &mut p.artifacts, &modules).unwrap();
+    assert!(p.artifacts.iter().all(|(path, _)| !path.starts_with("parts/")), "the modules replace the descriptions");
+    for (part, m) in p.plan.parts.iter().zip(&modules) {
+        assert_eq!((part.artifact.as_deref(), part.artifact_sha256.as_deref()), (Some(m.path.as_str()), Some(m.sha256.as_str())));
+    }
+    let (values, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.1, 1000, 1500)).unwrap();
+    let (again, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.3, 500, 900)).unwrap();
+    assert!(same_bits(&values, &again), "the network changes nothing");
+    // the 64-bit run on one device, by the built-in solver
+    let one = dyne_split::builtin_run::run_builtin_single("heat", &file.instance, &file.initial_state().unwrap(), steps).unwrap().pop().unwrap();
+    let worst = values.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(worst > 0.0 && worst <= model.error_bound(steps).unwrap(), "{worst}");
+    // relative L2 difference below the default tolerance of fixed-point devices
+    let (d, r) = values.iter().zip(&one).fold((0.0, 0.0), |(d, r), (a, b)| (d + (a - b) * (a - b), r + b * b));
+    assert!((d / r as f64).sqrt() < 1e-3);
+}
+
+/// Every part in `f64`: the modules give the bits of the built-in solver on one device, as an `f64` microcontroller
+/// must, for the three flux-form equations.
+#[test]
+fn the_flux_modules_give_the_bits_of_the_built_in_solver_on_one_device() {
+    use dyne_split::builtin_run::run_builtin_single;
+    use dyne_split::part_module::flux_part_modules;
+    let actor = actor();
+    for (kind, coefficients) in [("heat", "alpha = 0.3"), ("wave", "c = 7"), ("vibration", "k = 90\nm = 2")] {
+        for (grid, points, parts) in [("[60]", 60usize, 4usize), ("[10, 8]", 80, 3), ("[5, 4, 6]", 120, 3), ("[1, 12]", 12, 2)] {
+            for boundary in ["insulated", "fixed", "periodic"] {
+                let values: Vec<f64> = (0..points).map(|i| (i % 7) as f64 / 3.0 + if i > points / 2 { 0.7 } else { 0.0 }).collect();
+                let bytes_of: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let text = format!(
+                    "[problem]\nkind = \"{kind}\"\ngrid = {grid}\nspacing = 0.7\ndt = 0.05\nsteps = 1\n[coefficients]\n{coefficients}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+                    sha256_hex(&bytes_of)
+                );
+                let mut file = parse(&text).unwrap();
+                file.apply_initial(&bytes_of).unwrap();
+                let split = Split { device: (0..points).map(|v| v * parts / points).collect() };
+                let modules = flux_part_modules(&actor, &file, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                let one = run_builtin_single(kind, &file.instance, &values, 150).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                for steps in [1u64, 2, 150] {
+                    let (got, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.2, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                    assert!(same_bits(&got, &one[steps as usize - 1]), "{kind} {grid} {boundary}, {steps} steps");
+                }
+                assert_ne!(one[149], values);
+            }
+        }
+    }
+    let lbm = parse("[problem]\nkind = \"lbm\"\ngrid = [4, 4, 4]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\ntau = 0.8\n").unwrap();
+    assert!(flux_part_modules(&actor, &lbm, &Split { device: vec![0; 64] }).is_err());
+}
+
+/// What the modules send against what the flux form counts: the same on a straight cut, fewer bytes where a unit has
+/// two cut faces to the same part.
+#[test]
+fn the_modules_never_send_more_than_the_flux_form_counts() {
+    use dyne_split::builtin_run::run_builtin;
+    use dyne_split::exec::ExchangeTable;
+    use dyne_split::part_module::flux_part_modules;
+    use dyne_wire::abi::split::{CFG_SEND_RUN, RUN_SCALE};
+    let file = parse("[problem]\nkind = \"heat\"\ngrid = [10, 8]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\nalpha = 0.2\n").unwrap();
+    let initial = file.initial_state().unwrap();
+    let bytes_of = |device: Vec<usize>| {
+        let split = Split { device };
+        let modules = flux_part_modules(&actor(), &file, &split).unwrap();
+        // values per step in the parts' send lists, 8 bytes each
+        let sent: u64 = modules
+            .iter()
+            .flat_map(|m| read_part_module(&m.bytes).unwrap().cfg)
+            .filter(|(k, _)| (CFG_SEND_RUN..CFG_SEND_RUN + 4).contains(k))
+            .map(|(_, x)| 8 * (x as u64 / RUN_SCALE as u64))
+            .sum();
+        let problem = dyne_split::entries::builtin("heat", &file.instance).unwrap().graph.to_problem();
+        let table = ExchangeTable::from_split(&problem, &split).unwrap();
+        let counted: u64 = run_builtin("heat", &file.instance, &initial, Some(&table), 1).unwrap().measured.iter().map(|m| m.bytes).sum();
+        (sent, counted)
+    };
+    assert_eq!(bytes_of((0..80).map(|v| usize::from(v % 10 >= 5)).collect()), (128, 128));
+    // a 5 x 4 block in the corner: 9 cut faces; the block's corner unit has two of them
+    let block = |inside: usize| (0..80).map(|v| if v % 10 < 5 && v / 10 < 4 { inside } else { 1 - inside }).collect::<Vec<usize>>();
+    assert_eq!(bytes_of(block(0)), (8 * (8 + 9), 8 * (9 + 9)));
+    // the other way round the faces' fluxes come from the outer part, whose units have one cut face each
+    assert_eq!(bytes_of(block(1)), (8 * (8 + 9), 8 * (8 + 9)));
+}

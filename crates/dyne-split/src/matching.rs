@@ -88,6 +88,25 @@ fn scaled96(r: Ratio) -> u128 {
     (whole << 96) | ((rest << 96) / den.max(1))
 }
 
+/// The distance between two positions in whole micrometres (rounded down), computed with integers only.
+fn distance_um(a: [f64; 3], b: [f64; 3]) -> u128 {
+    let mut sum: u128 = 0;
+    for k in 0..3 {
+        // metres to micrometres, to the nearest
+        let d = ((a[k] * 1e6).round() as i128 - (b[k] * 1e6).round() as i128).unsigned_abs();
+        sum = sum.saturating_add(d.saturating_mul(d));
+    }
+    // integer square root
+    let mut r = (sum as f64).sqrt() as u128;
+    while r.saturating_mul(r) > sum {
+        r -= 1;
+    }
+    while (r + 1).saturating_mul(r + 1) <= sum {
+        r += 1;
+    }
+    r
+}
+
 fn fixed(r: Ratio) -> u128 {
     let whole = r.num() / r.den();
     if whole > u64::MAX as u128 {
@@ -119,7 +138,9 @@ pub struct DemandUnit {
     pub group: Option<u64>,
     /// The kind of sensor whose readings it uses directly, if any.
     pub sensor: Option<String>,
-    /// Its position in metres, if known (only compared, never computed with).
+    /// The zone it is in (a room's name), if stated: with a sensor, it goes to a device of that zone.
+    pub zone: Option<String>,
+    /// Its position in metres, if known. Distances are taken in whole micrometres.
     pub pos: Option<[f64; 3]>,
 }
 
@@ -532,6 +553,13 @@ pub struct Objective {
     /// Third tie rule: the largest relative deviation of a device's compute from its share by speed, in parts
     /// per 10^9.
     pub deviation: u128,
+    /// After the third tie rule, when units and devices have positions: the sum of the distances from every
+    /// unit to its device, in micrometres. 0 without positions.
+    pub distance: u128,
+    /// The exchanges that follow one another within a step: for fields computed one after the other (the layers
+    /// of a network), the most cut links between fields on any path through them, at least 1. The latency in
+    /// `T` counts this many times. It decides nothing by itself (it is already in `T`); it is the plan's `rounds`.
+    pub rounds: u64,
 }
 
 /// `a * b` as 256 bits (high, low).
@@ -671,6 +699,12 @@ pub struct Matching {
     pub unused_devices: Vec<usize>,
     /// Those of `unused_devices` that no network joins to the devices in use.
     pub unreachable_devices: Vec<usize>,
+    /// Those of `unused_devices` that the mandatory rules leave without a unit: no unit is allowed on them (the
+    /// cloud rule, REQ-MAP-10), or every split tried that keeps the rules leaves them empty.
+    pub ruled_out_devices: Vec<usize>,
+    /// With `parts = auto`: why splits over other numbers of devices were not possible, one entry per rule that
+    /// stood in the way: the error's code, its message and its details as (name, value in JSON).
+    pub refused: Vec<(String, String, Vec<(String, String)>)>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
     /// The denominator of [`Objective::t_exact`].
@@ -728,9 +762,29 @@ struct Ctx<'a> {
     /// for a flux edge: 1 when the opposite flux edge exists too (a face read from both sides), 2 when it does
     /// not (a face read from one side only); 0 for any other edge
     edge_face: Vec<u8>,
-    /// the device a block is fixed to, and the sensors it needs
+    /// the device a block is fixed to, the sensors it needs, and, for a block with sensors, the devices that
+    /// may read them for it (in its units' zones, or the nearest ones; REQ-MAP-9), in increasing order
     block_pin: Vec<Option<usize>>,
     block_sensors: Vec<Vec<String>>,
+    block_devices: Vec<Option<Vec<usize>>>,
+    /// for a cloud device: the latency in nanoseconds of the way to the nearest device that is not in the
+    /// cloud (0 for any other device); and for every block the longest such latency it tolerates: the smallest
+    /// `timescale_s / latency_factor` over all edges of its units, cut or not
+    cloud_lat: Vec<u128>,
+    block_tolerates: Vec<u128>,
+    /// for a group that alone is too much for some device in use (its memory; in realtime mode without a stated
+    /// deadline, its compute per second): the devices that can take it, in increasing order. A group that no
+    /// device can take is not here, so that the evaluation names the rule it breaks.
+    block_fits: BTreeMap<usize, Vec<usize>>,
+    /// fields computed one after the other: the links `(before, after)` between them, the fields in an order
+    /// that follows the links, and for every edge the link it belongs to (`u32::MAX`: none). Empty without such
+    /// links or when they form a cycle.
+    links: Vec<(usize, usize)>,
+    link_order: Vec<usize>,
+    edge_link: Vec<u32>,
+    /// when units and devices have positions: for every block and device, the sum of the distances from the
+    /// block's units to the device in micrometres, row-major over all devices
+    block_dist: Option<Vec<u128>>,
     /// undirected neighbours between blocks
     block_nb: Vec<Vec<usize>>,
     /// edge strengths as fixed point
@@ -757,6 +811,9 @@ struct Ctx<'a> {
     /// the latency of the path between two devices in nanoseconds, row-major (0 without a path)
     pair_lat: Vec<u128>,
     evals: core::cell::Cell<u64>,
+    /// what trying every choice of run ends gave for an order of the groups and an order of the devices
+    #[allow(clippy::type_complexity)]
+    runs_memo: core::cell::RefCell<BTreeMap<(Vec<usize>, Vec<usize>), Option<(Vec<usize>, Objective)>>>,
     /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
     furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
 }
@@ -776,7 +833,18 @@ impl<'a> Ctx<'a> {
         if self.block_pin[block].is_some_and(|p| p != dev) {
             return false;
         }
-        self.block_sensors[block].iter().all(|s| self.supply.devices[dev].sensors.contains(s))
+        // the cloud: only what is slow against the way there (REQ-MAP-10)
+        if self.cloud_lat[dev] > self.block_tolerates[block] {
+            return false;
+        }
+        // a group that only some devices can hold, or finish in time, goes to one of those
+        if self.block_fits.get(&block).is_some_and(|devs| devs.binary_search(&dev).is_err()) {
+            return false;
+        }
+        match &self.block_devices[block] {
+            Some(devs) => devs.binary_search(&dev).is_ok(),
+            None => true,
+        }
     }
 
     /// What a block weighs when the candidate builders size the parts: its compute, or its number of units.
@@ -844,12 +912,18 @@ impl<'a> Ctx<'a> {
         }
         if self.all_used {
             if let Some(&d) = self.used.iter().find(|&&d| count[d] == 0) {
-                return Err(bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", s.devices[d].id)));
+                let mut e = bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", s.devices[d].id));
+                if let crate::error::Json::Object(details) = &mut e.details {
+                    details.insert("empty_device".to_string(), crate::error::Json::UInt(d as u64));
+                }
+                return Err(e);
             }
         }
         // values sent: each unit once to every other device that reads it
         let mut pair = vec![0u64; nd * nd];
         let mut cut_sb: u128 = 0;
+        // which links between fields computed one after the other are cut
+        let mut link_cut: Vec<bool> = vec![false; self.links.len()];
         // realtime mode: the error estimate, and the first cut edge that is too fast for its latency
         let mut e_cut: u128 = 0;
         let mut late: Option<usize> = None;
@@ -868,6 +942,11 @@ impl<'a> Ctx<'a> {
                 let dd = dev_of_block[self.block_of[e.dst]];
                 if dd != ds {
                     cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
+                    if let Some(&k) = self.edge_link.get(i) {
+                        if k != u32::MAX {
+                            link_cut[k as usize] = true;
+                        }
+                    }
                     if self.realtime {
                         let lat = self.pair_lat[ds * nd + dd];
                         if lat > self.edge_max_lat[i] && late.is_none() {
@@ -1002,6 +1081,19 @@ impl<'a> Ctx<'a> {
         // every p-th step counts 1/p of its bytes; a device pays every wired network on the path of each of its
         // interfaces, and once, with all the traffic on it, every wireless network that one of them passes.
         // (The bandwidth of a wireless network is not a limit in exact mode: the step only gets longer.)
+        // the exchanges that follow one another within a step: the most cut links on a path through the fields
+        let mut rounds: u64 = 1;
+        if !self.links.is_empty() {
+            let mut chain = vec![0u64; self.demand.fields.len()];
+            for &f in &self.link_order {
+                for (k, &(x, y)) in self.links.iter().enumerate() {
+                    if x == f {
+                        chain[y] = chain[y].max(chain[f] + link_cut[k] as u64);
+                        rounds = rounds.max(chain[y]);
+                    }
+                }
+            }
+        }
         let lcm = self.interval_lcm as u128;
         let mut transfer = vec![0u128; nd];
         let mut latency = vec![0u128; nd];
@@ -1029,6 +1121,8 @@ impl<'a> Ctx<'a> {
                 }
                 lat_ns = lat_ns.max(lat);
             }
+            // one latency for each exchange that follows another within the step
+            lat_ns *= rounds as u128;
             for (n, &u) in uses.iter().enumerate() {
                 if u {
                     exact[a] = add_wide(exact[a], mul_wide(net_rated[n] * 8, self.den_net[n]));
@@ -1070,6 +1164,12 @@ impl<'a> Ctx<'a> {
             }
         }
         let _ = &net_bytes;
+        let mut distance = 0u128;
+        if let Some(dist) = &self.block_dist {
+            for (b, &d) in dev_of_block.iter().enumerate() {
+                distance = distance.saturating_add(dist[b * nd + d]);
+            }
+        }
         // the communication's power: bits per second of every pair of devices times the joules per bit of
         // their path (REQ-MAP-6), in units of 2^-96 W
         let mut weighted = 0u128;
@@ -1106,7 +1206,7 @@ impl<'a> Ctx<'a> {
             Vec::new()
         };
         Ok(Eval {
-            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation },
+            objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation, distance, rounds },
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -1409,7 +1509,12 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
         }
     };
     if choose_capped(n as u64 - 1, k as u64 - 1, ctx_limit(ctx)) <= ctx_limit(ctx) {
-        // every choice of run ends, in increasing order
+        // Every choice of run ends, in increasing order. The result does not depend on the shares the caller
+        // sizes parts by, so it is kept for the search: the same order and devices give the same answer again.
+        let memo_key = (order.to_vec(), devs.to_vec());
+        if let Some(found) = ctx.runs_memo.borrow().get(&memo_key) {
+            return found.clone();
+        }
         let mut cuts: Vec<usize> = (1..k).collect();
         loop {
             consider(&cuts, &mut best);
@@ -1417,6 +1522,7 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
             let mut i = k - 1;
             loop {
                 if i == 0 {
+                    ctx.runs_memo.borrow_mut().insert(memo_key, best.clone());
                     return best;
                 }
                 i -= 1;
@@ -1820,21 +1926,49 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     }
     // the rules are looked at in the order in which their errors are reported: units fixed to different devices
     // (above), then sensors, then groups too large for any device
+    // A unit with a sensor goes to a device that can read it: one in the unit's zone if it has a zone, else the
+    // nearest one if positions are known, else any (REQ-MAP-9). Every unit and sensor without such a device is
+    // named in the error.
+    let mut block_devices: Vec<Option<Vec<usize>>> = vec![None; nb];
+    let mut missing: Vec<(usize, String)> = Vec::new();
     for (b, us) in blocks.iter().enumerate() {
         for &u in us {
-            let Some(s) = &demand.units[u].sensor else { continue };
-            let has = |d: usize| supply.devices[d].sensors.contains(s);
-            let ok = match block_pin[b] {
-                Some(d) => has(d),
-                None => used.iter().any(|&d| has(d)),
-            };
-            if !ok {
-                return Err(match s.strip_prefix(RUNTIME_PREFIX) {
-                    Some(runtime) => SplitError::no_runtime_device(u as u64, runtime),
-                    None => SplitError::no_sensor_device(u as u64, s.clone()),
-                });
+            let x = &demand.units[u];
+            let Some(s) = &x.sensor else { continue };
+            let mut devs: Vec<usize> = used.iter().copied().filter(|&d| supply.devices[d].sensors.contains(s) && block_pin[b].is_none_or(|p| p == d)).collect();
+            if let Some(zone) = &x.zone {
+                devs.retain(|&d| supply.devices[d].zone.as_ref() == Some(zone));
+            } else if let Some(at) = x.pos {
+                let near: Vec<(u128, usize)> = devs.iter().filter_map(|&d| supply.devices[d].pos.map(|p| (distance_um(at, p), d))).collect();
+                if let Some(&(least, _)) = near.iter().min() {
+                    devs = near.iter().filter(|&&(dist, _)| dist == least).map(|&(_, d)| d).collect();
+                }
             }
+            // the block's devices suit all its units
+            let all = match block_devices[b].take() {
+                Some(before) => before.into_iter().filter(|d| devs.contains(d)).collect::<Vec<usize>>(),
+                None => devs,
+            };
+            if all.is_empty() {
+                missing.push((u, s.clone()));
+            }
+            block_devices[b] = Some(all);
         }
+    }
+    if let Some((u, s)) = missing.first() {
+        // a runtime that no device has is reported as what it is
+        if let Some(runtime) = s.strip_prefix(RUNTIME_PREFIX) {
+            return Err(SplitError::no_runtime_device(*u as u64, runtime));
+        }
+        let mut e = SplitError::no_sensor_device(*u as u64, s.clone());
+        if let crate::error::Json::Object(details) = &mut e.details {
+            use crate::error::Json;
+            details.insert(
+                "missing".to_string(),
+                Json::Array(missing.iter().map(|(u, s)| Json::object([("unit", Json::UInt(*u as u64)), ("sensor", Json::Str(s.clone()))])).collect()),
+            );
+        }
+        return Err(e);
     }
     for (b, us) in blocks.iter().enumerate() {
         // a block of more than one unit must fit some device (REQ-SP-1)
@@ -1844,6 +1978,80 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
         }
     }
+    // one-way couplings between fields, and an order of the fields that follows them
+    let nf = demand.fields.len();
+    let mut between: alloc::collections::BTreeSet<(usize, usize)> = Default::default();
+    if nf > 1 {
+        for e in &demand.edges {
+            let (fs, fd) = (demand.units[e.src].field, demand.units[e.dst].field);
+            if fs != fd {
+                between.insert((fs, fd));
+            }
+        }
+    }
+    let mut links: Vec<(usize, usize)> = between.iter().copied().filter(|&(x, y)| !between.contains(&(y, x))).collect();
+    let mut link_order: Vec<usize> = Vec::new();
+    {
+        let mut waits = vec![0usize; nf];
+        for &(_, y) in &links {
+            waits[y] += 1;
+        }
+        let mut ready: Vec<usize> = (0..nf).filter(|&f| waits[f] == 0).collect();
+        while let Some(f) = ready.pop() {
+            link_order.push(f);
+            for &(x, y) in &links {
+                if x == f {
+                    waits[y] -= 1;
+                    if waits[y] == 0 {
+                        ready.push(y);
+                    }
+                }
+            }
+        }
+        if link_order.len() != nf {
+            // a cycle: no order, one exchange per step
+            links.clear();
+            link_order.clear();
+        }
+    }
+    let edge_link: Vec<u32> = if links.is_empty() {
+        Vec::new()
+    } else {
+        demand.edges.iter().map(|e| links.binary_search(&(demand.units[e.src].field, demand.units[e.dst].field)).map_or(u32::MAX, |k| k as u32)).collect()
+    };
+    let mut cloud_lat = vec![0u128; nd_all];
+    let mut block_tolerates = vec![u128::MAX; nb];
+    if used.iter().any(|&d| supply.devices[d].cloud) {
+        for &c in used.iter().filter(|&&d| supply.devices[d].cloud) {
+            let ways = used.iter().filter(|&&d| !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|&d| pair_lat[c * nd_all + d]);
+            cloud_lat[c] = ways.min().unwrap_or(0);
+        }
+        for e in &demand.edges {
+            if let Timescale::Seconds(t) = e.timescale_s {
+                let tolerates = t.num().saturating_mul(1_000_000_000) / (t.den().saturating_mul(k)).max(1);
+                for u in [e.src, e.dst] {
+                    let b = block_of[u];
+                    block_tolerates[b] = block_tolerates[b].min(tolerates);
+                }
+            }
+        }
+    }
+    let block_dist = if demand.units.iter().any(|u| u.pos.is_some()) && used.iter().any(|&d| supply.devices[d].pos.is_some()) {
+        let mut dist = vec![0u128; nb * nd_all];
+        for (b, us) in blocks.iter().enumerate() {
+            for &u in us {
+                let Some(at) = demand.units[u].pos else { continue };
+                for &d in &used {
+                    if let Some(p) = supply.devices[d].pos {
+                        dist[b * nd_all + d] = dist[b * nd_all + d].saturating_add(distance_um(at, p));
+                    }
+                }
+            }
+        }
+        Some(dist)
+    } else {
+        None
+    };
     let mut block_nb: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut edge_start = vec![0usize; n + 1];
     for e in &demand.edges {
@@ -1934,6 +2142,22 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         })
         .collect();
+    let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for b in 0..nb {
+        let fits = |d: usize| {
+            // units added to a device only raise its compute per second, so what is too much alone stays so
+            let in_time = !realtime
+                || settings.deadline_s.is_some()
+                || mul_wide(block_compute[b], step_rate.num()) <= mul_wide(supply.devices[d].flops.max(1) as u128 * interval_lcm as u128, step_rate.den());
+            in_time && block_memory[b] <= mem_limit[d]
+        };
+        if used.iter().any(|&d| !fits(d)) {
+            let devs: Vec<usize> = used.iter().copied().filter(|&d| fits(d)).collect();
+            if !devs.is_empty() {
+                block_fits.insert(b, devs);
+            }
+        }
+    }
     Ok(Ctx {
         by_count: core::cell::Cell::new(false),
         edge_face,
@@ -1954,6 +2178,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_memory,
         block_pin,
         block_sensors,
+        block_devices,
+        cloud_lat,
+        block_tolerates,
+        block_fits,
+        links,
+        link_order,
+        edge_link,
+        block_dist,
         block_nb,
         edge_fixed,
         edge_start,
@@ -1970,8 +2202,73 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         edge_max_lat,
         pair_lat,
         evals: core::cell::Cell::new(0),
+        runs_memo: core::cell::RefCell::new(BTreeMap::new()),
         furthest: core::cell::RefCell::new(None),
     })
+}
+
+/// A walk over the used devices that only steps between devices sharing a network and visits every device, when
+/// that needs coming back through a device (a star, a tree): depth first from the device with the fewest direct
+/// neighbours, lower numbers first. `None` when a simple chain exists along the walk already (no device twice)
+/// or the direct links do not join all devices.
+fn device_walk(ctx: &Ctx) -> Option<Vec<usize>> {
+    let s = ctx.supply;
+    let used = &ctx.used;
+    let direct = |a: usize, b: usize| s.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1);
+    let degree = |a: usize| used.iter().filter(|&&b| b != a && direct(a, b)).count();
+    let start = *used.iter().min_by_key(|&&d| (degree(d), d))?;
+    let mut seen = vec![false; s.devices.len()];
+    let mut walk = Vec::new();
+    // (device, next neighbour to try)
+    let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+    seen[start] = true;
+    walk.push(start);
+    while let Some(&mut (d, ref mut next)) = stack.last_mut() {
+        let child = used.iter().copied().skip(*next).find(|&c| !seen[c] && direct(d, c));
+        match child {
+            Some(c) => {
+                *next = used.iter().position(|&x| x == c).unwrap() + 1;
+                if *walk.last().unwrap() != d {
+                    walk.push(d);
+                }
+                seen[c] = true;
+                walk.push(c);
+                stack.push((c, 0));
+            }
+            None => {
+                stack.pop();
+            }
+        }
+    }
+    if used.iter().any(|&d| !seen[d]) || walk.len() == used.len() {
+        return None;
+    }
+    Some(walk)
+}
+
+/// Consecutive runs of `order` for the visits of `walk`: a device's share of the compute by speed is divided
+/// evenly among its visits.
+fn walk_runs(ctx: &Ctx, order: &[usize], walk: &[usize]) -> Vec<usize> {
+    let s = ctx.supply;
+    let visits = |d: usize| walk.iter().filter(|&&x| x == d).count() as u128;
+    // every visit's share as a numerator over one common denominator
+    let common: u128 = ctx.used.iter().map(|&d| visits(d)).fold(1u128, |l, v| l / gcd(l, v) * v);
+    let share: Vec<u128> = walk.iter().map(|&d| s.devices[d].flops.max(1) as u128 * (common / visits(d))).collect();
+    let speed: u128 = share.iter().sum::<u128>().max(1);
+    let total: u128 = order.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
+    let mut a = vec![walk[0]; ctx.blocks.len()];
+    let (mut k, mut acc, mut upto) = (0usize, 0u128, share[0]);
+    for &b in order {
+        let c = ctx.size(b);
+        // move on when the middle of this group lies past the end of the visit's share
+        while k + 1 < walk.len() && (2 * acc + c).saturating_mul(speed) > (2 * total).saturating_mul(upto) {
+            k += 1;
+            upto += share[k];
+        }
+        a[b] = walk[k];
+        acc += c;
+    }
+    a
 }
 
 /// All candidates for the used devices of `ctx`, best first.
@@ -1999,6 +2296,54 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     let exhaustive_done = !cands.is_empty();
     let orders = orders(ctx);
     let chain = device_chain(ctx);
+    if !exhaustive_done {
+        // the first solution when units and devices have positions: every group on its nearest device that may
+        // hold it (REQ-MAP-4); the steps below start from it as from any other candidate
+        if let Some(dist) = &ctx.block_dist {
+            let nd = ctx.supply.devices.len();
+            let mut a = vec![ctx.used[0]; nb];
+            for (b, x) in a.iter_mut().enumerate() {
+                let mut best: Option<(u128, usize)> = None;
+                for &d in &ctx.used {
+                    if ctx.supply.devices[d].pos.is_some() && ctx.allowed(b, d) && best.is_none_or(|k| (dist[b * nd + d], d) < k) {
+                        best = Some((dist[b * nd + d], d));
+                    }
+                }
+                if let Some((_, d)) = best {
+                    *x = d;
+                }
+            }
+            ctx.repair(&mut a);
+            if pinned_ok(&a) {
+                if let Some(o) = ctx.key(&a) {
+                    // it is corrected by the rules whatever its rank: it often is a little out of balance, and
+                    // would come last among the candidates for that
+                    let (mut b, mut k) = (a.clone(), o.clone());
+                    let mut budget = (150_000_000 / ctx.demand.edges.len().max(1) as u64).min(settings.refine_limit).max(64) / 4;
+                    refine(ctx, &mut b, &mut k, &mut budget);
+                    add("every unit on its nearest device".to_string(), a, o, &mut cands);
+                    add("every unit on its nearest device, then single moves".to_string(), b, k, &mut cands);
+                }
+            }
+        }
+        // devices that are not all joined directly: runs along a walk that only steps between devices sharing a
+        // network, coming back through a device where it must (REQ-MAP-2), so that no interface is relayed
+        if let Some(walk) = device_walk(ctx) {
+            for (oname, order) in &orders {
+                let mut rev = order.clone();
+                rev.reverse();
+                for (way, o) in [("", order), (", backwards", &rev)] {
+                    let mut a = walk_runs(ctx, o, &walk);
+                    ctx.repair(&mut a);
+                    if pinned_ok(&a) {
+                        if let Some(obj) = ctx.key(&a) {
+                            add(format!("consecutive runs by {oname}{way}, along a walk over directly joined devices"), a, obj, &mut cands);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut dev_orders: Vec<(&str, Vec<usize>)> = vec![("devices along the networks", chain.clone())];
     if ctx.used != chain {
         dev_orders.push(("devices in map order", ctx.used.clone()));
@@ -2109,6 +2454,10 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     };
     sort(&mut cands);
     if !exhaustive_done {
+        // the same parts on other devices: which device holds which part is tried pair by pair (devices that
+        // are alike on their networks differ in where they stand, and parts in whom they exchange with)
+        swap_devices(ctx, &mut cands);
+        sort(&mut cands);
         // improve the twelve best, each with an equal share of the budget
         let e = ctx.demand.edges.len().max(1) as u64;
         // bounded work: an evaluation visits every edge once
@@ -2210,6 +2559,19 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
 
 /// [`match_split`] with the devices `all` only.
 fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
+    // a device on which the mandatory rules allow no unit at all (a cloud device when every coupling is too fast
+    // for the way to it, a device too small for any group of units) is not used: recorded, not an error
+    {
+        let probe = context(demand, supply, settings, all.clone(), false)?;
+        let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_memory[b] <= probe.mem_limit[d])).collect();
+        if usable.len() < all.len() && !usable.is_empty() {
+            drop(probe);
+            let mut m = match_within(demand, supply, settings, usable.clone())?;
+            m.ruled_out_devices.extend(all.iter().copied().filter(|d| !usable.contains(d)));
+            m.ruled_out_devices.sort_unstable();
+            return Ok(m);
+        }
+    }
     let nd = all.len();
     let realtime = settings.mode == Mode::Realtime;
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
@@ -2272,6 +2634,9 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         used.sort_unstable();
         used
     };
+    let mut left_empty: Vec<usize> = Vec::new();
+    // parts = auto: why other numbers of devices were not possible, one failure per rule
+    let mut refused: Vec<MatchError> = Vec::new();
     let (ctx, cands) = match settings.parts {
         Parts::All if groups < nd => {
             // fewer devices when the hard rules put several groups on one device
@@ -2287,7 +2652,10 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                         break;
                     }
                     Err(e) => {
-                        first_err.get_or_insert(e);
+                        // of the failures with different devices, the one that got furthest through the rules
+                        if first_err.as_ref().is_none_or(|f| rule_rank(e.code) > rule_rank(f.code)) {
+                            first_err = Some(e);
+                        }
                     }
                 }
                 if k <= 1 || n > k {
@@ -2300,7 +2668,31 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                 None => return Err(first_err.unwrap()),
             }
         }
-        Parts::All => run(all)?,
+        Parts::All => {
+            // a device that the rules leave without a unit in every split tried is left out, and recorded
+            let mut used = all.clone();
+            loop {
+                match run(used.clone()) {
+                    Ok(r) => break r,
+                    Err(e) => {
+                        let empty = match &e.details {
+                            crate::error::Json::Object(d) => match d.get("empty_device") {
+                                Some(crate::error::Json::UInt(x)) => Some(*x as usize),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        match empty {
+                            Some(d) if used.len() > 1 && used.contains(&d) => {
+                                used.retain(|&x| x != d);
+                                left_empty.push(d);
+                            }
+                            _ => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
         Parts::Auto => {
             // the devices the hard rules name and the fastest others, for several counts k; the best objective wins, fewer
             // devices on ties
@@ -2341,7 +2733,13 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                         }
                     }
                     Err(e) => {
-                        first_err.get_or_insert(e);
+                        // of the failures with different devices, the one that got furthest through the rules
+                        if !refused.iter().any(|r: &MatchError| r.code == e.code) {
+                            refused.push(e.clone());
+                        }
+                        if first_err.as_ref().is_none_or(|f| rule_rank(e.code) > rule_rank(f.code)) {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
@@ -2352,6 +2750,21 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         }
     };
     let mut m = describe(&ctx, &cands)?;
+    left_empty.sort_unstable();
+    m.ruled_out_devices = left_empty;
+    m.refused = refused
+        .iter()
+        .filter(|e| rule_rank(e.code) > 0)
+        .map(|e| {
+            let mut evidence = Vec::new();
+            if let crate::error::Json::Object(d) = &e.details {
+                for (k, v) in d {
+                    evidence.push((k.clone(), v.to_json()));
+                }
+            }
+            (e.code.as_str().to_string(), e.message.clone(), evidence)
+        })
+        .collect();
     if settings.explain {
         let mut plain = settings.clone();
         plain.explain = false;
@@ -2374,17 +2787,43 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             let mut p2 = plain.clone();
             p2.parts = Parts::All;
-            m.device_dependent = Some(match match_split(&d2, &flat, &p2) {
-                Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
-                Err(_) => true,
+            // When the device map already is that one (every device alive and used, all alike, one wired network
+            // joining them all, nothing in the model or the settings that tells devices apart), the second
+            // matching would repeat the first: its answer is known without running it.
+            let same_map = settings.parts == Parts::All
+                && used.len() == supply.devices.len()
+                && supply.networks.len() == 1
+                && !supply.networks[0].wireless
+                && supply.devices.iter().all(|d| d.alive && !d.cloud && d.flops == d0.flops && d.memory_bytes == d0.memory_bytes)
+                && (0..supply.devices.len()).all(|a| (0..supply.devices.len()).all(|b| a == b || supply.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1)))
+                && demand.units.iter().all(|u| u.pin.is_none() && u.sensor.is_none())
+                && (supply.devices.iter().all(|d| d.pos.is_none()) || demand.units.iter().all(|u| u.pos.is_none()))
+                && settings.power_budget_w.is_none()
+                && settings.energy_weight.is_zero();
+            m.device_dependent = Some(if same_map {
+                false
+            } else {
+                match match_split(&d2, &flat, &p2) {
+                    Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
+                    Err(_) => true,
+                }
             });
             let mut roomy = supply.clone();
             for d in roomy.devices.iter_mut() {
                 d.memory_bytes = u64::MAX;
             }
-            m.capacity_dependent = Some(match match_split(demand, &roomy, &plain) {
-                Ok(f) => f.device != m.device,
-                Err(_) => true,
+            // When everything together (every unit and every value that could be received) fits the smallest
+            // device, no memory limit decides anything and the matching without them would repeat the first.
+            let everything = demand.units.iter().fold(0u64, |x, u| x.saturating_add(u.memory)).saturating_add(demand.edges.iter().fold(0u64, |x, e| x.saturating_add(e.bytes)));
+            let share = |d: &SupplyDevice| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+            let roomy_already = supply.devices.iter().filter(|d| d.alive).all(|d| everything <= share(d));
+            m.capacity_dependent = Some(if roomy_already {
+                false
+            } else {
+                match match_split(demand, &roomy, &plain) {
+                    Ok(f) => f.device != m.device,
+                    Err(_) => true,
+                }
             });
         } else {
             m.device_dependent = Some(false);
@@ -2392,6 +2831,52 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         }
     }
     Ok(m)
+}
+
+/// For the best candidates: exchanges the devices of two parts as long as that is better, pair after pair in
+/// device order, with a bounded number of evaluations. New assignments are added to `cands`.
+fn swap_devices(ctx: &Ctx, cands: &mut Vec<Candidate>) {
+    let nb = ctx.blocks.len();
+    let e = ctx.demand.edges.len().max(1) as u64;
+    // at most 2000 evaluations and 3e7 edge visits over all candidates looked at
+    let top = cands.len().min(4);
+    if ctx.used.len() < 2 || top == 0 {
+        return;
+    }
+    let each = (30_000_000 / e).min(2000) / top as u64;
+    let mut found: Vec<Candidate> = Vec::new();
+    for c in cands.iter().take(top) {
+        let (mut a, mut o, mut budget) = (c.assign.clone(), c.objective.clone(), each);
+        let mut moved = true;
+        while moved && budget > 0 {
+            moved = false;
+            for (i, &x) in ctx.used.iter().enumerate() {
+                for &y in &ctx.used[i + 1..] {
+                    if budget == 0 {
+                        break;
+                    }
+                    let swapped: Vec<usize> = a.iter().map(|&d| if d == x { y } else if d == y { x } else { d }).collect();
+                    if !(0..nb).all(|b| ctx.allowed(b, swapped[b])) {
+                        continue;
+                    }
+                    budget -= 1;
+                    if let Some(k) = ctx.key(&swapped) {
+                        if better(ctx, &k, &swapped, &o, &a) {
+                            (a, o, moved) = (swapped, k, true);
+                        }
+                    }
+                }
+            }
+        }
+        if a != c.assign {
+            found.push(Candidate { label: format!("{}, then devices exchanged", c.label), assign: a, objective: o });
+        }
+    }
+    for c in found {
+        if !cands.iter().any(|x| x.assign == c.assign) {
+            cands.push(c);
+        }
+    }
 }
 
 /// Turns the chosen candidate into the description the partition plan is written from.
@@ -2657,6 +3142,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
                 format!("its step time is longer by {} ns", (o.t_as - w.t_as).div_ceil(1_000_000_000))
             } else if o.cut_strength_bytes > w.cut_strength_bytes {
                 "the same step time, but it cuts stronger edges (a larger sum of strength times bytes)".to_string()
+            } else if o.t_exact == w.t_exact && o.cut_strength_bytes == w.cut_strength_bytes && o.bytes == w.bytes && o.deviation == w.deviation && o.distance > w.distance {
+                "equal in everything else, but its units are further from their devices".to_string()
             } else if o.bytes > w.bytes {
                 "the same step time and cut strength, but more bytes per step between devices".to_string()
             } else {
@@ -2676,6 +3163,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         alternatives,
         unused_devices,
         unreachable_devices: Vec::new(),
+        ruled_out_devices: Vec::new(),
+        refused: Vec::new(),
         global_fields,
         t_denominator: ctx.t_den,
         balance_tolerance: ctx.balance.map(|(n, d)| (n as u64, d as u64)),
@@ -2705,6 +3194,7 @@ impl Demand {
                     group: u.group,
                     // a runtime the unit requires is a capability of the device, checked as a sensor is
                     sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(runtime_capability)),
+                    zone: u.zone.clone(),
                     pos: u.pos,
                 })
                 .collect(),
@@ -2743,6 +3233,21 @@ impl Supply {
     /// What a device graph offers. Speeds and bandwidths are rounded down to whole operations and bits per second,
     /// latencies to whole nanoseconds. A device observed as not answering stays in the list (so that numbers keep
     /// their meaning) but gets no part.
+    /// [`Supply::from_device_graph`] with, between every two devices, the path that spends the least energy per
+    /// bit instead of the fastest one (REQ-MAP-6).
+    pub fn from_device_graph_least_power(graph: &crate::device_graph::DeviceGraph) -> Supply {
+        let mut s = Supply::from_device_graph(graph);
+        let nd = graph.devices.len();
+        for a in 0..nd {
+            for b in 0..nd {
+                if a != b {
+                    s.paths[a][b] = graph.power_route(a, b).map(|r| SupplyPath { devices: r.devices.clone(), networks: r.networks.clone() });
+                }
+            }
+        }
+        s
+    }
+
     pub fn from_device_graph(graph: &crate::device_graph::DeviceGraph) -> Supply {
         let whole = |r: Ratio| -> u64 { (r.num() / r.den()).min(u64::MAX as u128) as u64 };
         let nd = graph.devices.len();
@@ -2758,7 +3263,7 @@ impl Supply {
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),
-                pos: None,
+                pos: d.pos.map(|p| p.map(|c| if c.negative { -c.abs.to_f64() } else { c.abs.to_f64() })),
                 alive: d.alive,
             })
             .collect();
