@@ -190,9 +190,14 @@ fn replacing_one_parts_description_changes_one_hash_or_nothing() {
     let before = read(&out.join("plan.json"));
     let part1 = read(&out.join("parts/part-0001.json"));
     let part0 = read(&out.join("parts/part-0000.json"));
-    // the same form with another solver inside
-    let new = part1.replace("\"solver\":\"classical\"", "\"solver\":\"neural\"");
-    assert_ne!(new, part1);
+    // a network that is not named computes nothing: refused, and nothing changes
+    let nameless = part1.replace("\"solver\":\"classical\"", "\"solver\":\"neural\"");
+    assert_ne!(nameless, part1);
+    std::fs::write(dir.join("nameless.json"), &nameless).unwrap();
+    fails(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("nameless.json"))], "E_PLAN_INVALID");
+    assert_eq!((read(&out.join("plan.json")), read(&out.join("parts/part-0001.json"))), (before.clone(), part1.clone()));
+    // the same form in another version
+    let new = part1.replacen('{', "{\"note\":\"second version\",", 1);
     std::fs::write(dir.join("new.json"), &new).unwrap();
     let said = ok(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("new.json"))]);
     assert!(said.starts_with("part 1: parts/part-0001.json replaced"), "{said}");
@@ -213,6 +218,23 @@ fn replacing_one_parts_description_changes_one_hash_or_nothing() {
     assert!(e.contains("\"expected\":") && e.contains("\"actual\":"), "{e}");
     assert_eq!(read(&out.join("plan.json")), after);
     assert_eq!(read(&out.join("parts/part-0001.json")), new);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn healing_yaml_of_another_version_is_refused() {
+    let (dir, out) = prepared("version", &["--recovery", "rollback"]);
+    std::fs::write(dir.join("calm.yaml"), "version: 1\n").unwrap();
+    // settings of a later version are not read as if they were of this one
+    let healing = read(&out.join("healing.yaml"));
+    for other in ["version: 2", "vers: 1"] {
+        std::fs::write(out.join("healing.yaml"), healing.replace("version: 1", other)).unwrap();
+        for command in [&["verify", s(&out)][..], &["run", s(&out), "--runtime", s(&dir.join("calm.yaml"))]] {
+            assert!(fails(command, "E_BAD_INPUT").contains("version"), "{other} {command:?}");
+        }
+    }
+    std::fs::write(out.join("healing.yaml"), healing).unwrap();
+    ok(&["verify", s(&out)]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -432,6 +454,14 @@ fn a_runtime_setting_without_effect_is_refused_by_name() {
         ("events:\n  - {after_iteration: 3, stop_global_actor: false}\n", "stop_global_actor"),
     ] {
         refused(&out, yaml, named, &[], "E_BAD_INPUT");
+    }
+    // another device map that is not read again before the end is said, too; read sooner, it has its effect
+    std::fs::write(dir.join("other.yaml"), MAP.replace("id: c, class: cpu", "id: c, class: cpu, flops: 5000000000")).unwrap();
+    for (poll, unread) in [("", 1), ("poll_interval_s: 0.1\n", 0)] {
+        std::fs::write(&file, format!("clock: mock\nstep_s: 0.01\n{poll}events:\n  - {{step: 3, device_yaml: other.yaml}}\n")).unwrap();
+        let t = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&dir.join("unread.json"))]);
+        assert_eq!(t.matches("device.yaml is read again").count(), unread, "{poll:?}: {t}");
+        assert_eq!(read(&dir.join("unread.json")).contains("\"without_effect\":[]"), unread == 0, "{poll:?}");
     }
     // an event after the end is no error, but it is said
     std::fs::write(&file, "events:\n  - {step: 90000, stop_device: b}\n  - {step: 90001, flip_bit: 1, unit: 0}\n").unwrap();
