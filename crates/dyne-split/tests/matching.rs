@@ -735,3 +735,59 @@ fn devices_that_cannot_all_get_a_unit_are_seen_before_the_search() {
     let m = match_split(&d, &s, &Settings::default()).unwrap();
     assert_eq!((m.device.clone(), m.unused_devices.len()), (vec![1, 0], 0));
 }
+
+/// Chains that exchange nothing with each other, numbered stage by stage: a run of consecutive units cuts every
+/// chain, so only a split that keeps whole chains fits the devices' memory. It is found.
+#[test]
+fn a_split_that_fits_only_with_whole_chains_is_found() {
+    let chains = 301;
+    let mut units: Vec<DemandUnit> = (0..3 * chains).map(|_| unit(0)).collect();
+    units.iter_mut().for_each(|u| u.memory = 324);
+    let mut d = Demand { shared: vec![DemandShared { bytes: 1204, units: vec![(chains, 2 * chains - 1)] }], sends: vec![], received_in_units: false, units, edges: Default::default(), fields: vec![field("u")] };
+    for c in 0..2 * chains {
+        d.edges.push(DemandEdge { bytes: 324, ..edge(c, c + chains, Kind::Info, (1, 1)) });
+    }
+    d.edges.sort();
+    // a third of the chains and the weights are about 98.6 kB; 117 000 bytes may be used
+    let s = Supply::uniform(3, 20_000_000, 130_000, 100_000_000, 1_000_000);
+    let m = match_split(&d, &s, &Settings::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(m.parts.len(), 3);
+    assert!(m.parts.iter().all(|p| p.memory_bytes <= 117_000));
+    assert!((0..2 * chains).all(|c| m.device[c] == m.device[c + chains]), "no chain is cut");
+    assert_eq!(match_split(&d, &s, &Settings::default()).unwrap().device, m.device);
+    // the same with devices of different sizes, the largest last
+    let mut uneven = s.clone();
+    for (x, bytes) in uneven.devices.iter_mut().zip([60_000, 90_000, 220_000]) {
+        x.memory_bytes = bytes;
+    }
+    assert!(match_split(&d, &uneven, &Settings::default()).is_ok());
+}
+
+/// A memory error says whether it is proved, names the group that no device holds and why it is one group, and
+/// lists what was tried where nothing is proved.
+#[test]
+fn a_memory_error_says_what_does_not_fit_and_whether_that_is_proved() {
+    let chain = |memory: &[u64]| {
+        let units: Vec<DemandUnit> = memory.iter().map(|&m| DemandUnit { memory: m, ..unit(0) }).collect();
+        let mut d = Demand { shared: vec![], sends: vec![], received_in_units: false, units, edges: Default::default(), fields: vec![field("u")] };
+        for i in 1..memory.len() {
+            d.edges.push(edge(i - 1, i, Kind::Info, (1, 1)));
+        }
+        d
+    };
+    let s = Supply::uniform(2, 20_000_000, 1000, 100_000_000, 1_000_000);
+    let details = |d: &Demand| {
+        let e = match_split(d, &s, &Settings::default()).unwrap_err();
+        assert_eq!(e.code, dyne_split::error::ErrorCode::InfeasibleMemory);
+        e.to_json()
+    };
+    // one unit
+    let one = details(&chain(&[10, 901, 10, 10]));
+    assert!(one.contains(r#""proved":true"#) && one.contains(r#""group_first_unit":1,"group_rule":"one unit","group_units":1"#) && one.contains(r#""required_bytes":901"#) && one.contains(r#""available_bytes":900"#), "{one}");
+    // all together: 2000 bytes for two devices of 900
+    let all = details(&chain(&[250; 8]));
+    assert!(all.contains(r#""all_devices_together":true"#) && all.contains(r#""required_bytes":2000"#) && all.contains(r#""available_bytes":1800"#), "{all}");
+    // three units of 600: 1800 bytes for 1800, but no two of them fit one device; no bound says so
+    let none = details(&chain(&[600; 3]));
+    assert!(none.contains(r#""proved":false"#) && none.contains("no split was found") && none.contains(r#""tried":["#), "{none}");
+}

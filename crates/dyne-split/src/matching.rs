@@ -54,6 +54,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub use crate::coupling::{Kind, Reach};
+mod packing;
+
 use crate::coupling::Timescale;
 use crate::error::SplitError;
 /// The crate's exact rational number, under the name this module uses for it.
@@ -718,6 +720,9 @@ pub struct InterfaceInfo {
     pub b_to_a: Direction,
     /// The fastest update rate among the units on the interface.
     pub rate_hz: Ratio,
+    /// What the interface carries on average, both directions together: a value that units of different rates
+    /// exchange counts at the slower one's rate.
+    pub bytes_per_second: Ratio,
     /// The devices passed, both ends included, and the networks used.
     pub link: Vec<usize>,
     pub networks: Vec<usize>,
@@ -2861,42 +2866,10 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             weight = to;
         }
     }
-    let sort = |cands: &mut Vec<Candidate>| {
-        cands.sort_by(|x, y| {
-            if better(ctx, &x.objective, &x.assign, &y.objective, &y.assign) {
-                core::cmp::Ordering::Less
-            } else if x.assign == y.assign {
-                core::cmp::Ordering::Equal
-            } else {
-                core::cmp::Ordering::Greater
-            }
-        })
-    };
-    sort(&mut cands);
-    if !exhaustive_done {
-        // the same parts on other devices: which device holds which part is tried pair by pair (devices that
-        // are alike on their networks differ in where they stand, and parts in whom they exchange with)
-        swap_devices(ctx, &mut cands);
-        sort(&mut cands);
-        // improve the twelve best, each with an equal share of the budget
-        let e = ctx.demand.edges.len().max(1) as u64;
-        // bounded work: an evaluation visits every edge once
-        let total = settings.refine_limit.min(150_000_000 / e).max(64);
-        let top = cands.len().min(12);
-        let mut improved: Vec<Candidate> = Vec::new();
-        for c in cands.iter().take(top) {
-            let mut a = c.assign.clone();
-            let mut o = c.objective.clone();
-            let mut budget = total / top as u64;
-            refine(ctx, &mut a, &mut o, &mut budget);
-            if a != c.assign {
-                improved.push(Candidate { label: format!("{}, then single moves", c.label), assign: a, objective: o });
-            }
-        }
-        for c in improved {
-            add(c.label, c.assign, c.objective, &mut cands);
-        }
-        sort(&mut cands);
+    if exhaustive_done {
+        sort_candidates(ctx, &mut cands);
+    } else {
+        improve(ctx, settings, &mut cands);
     }
     if cands.is_empty() {
         // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
@@ -2948,9 +2921,89 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     Ok(cands)
 }
 
+/// Best first.
+fn sort_candidates(ctx: &Ctx, cands: &mut [Candidate]) {
+    cands.sort_by(|x, y| {
+        if better(ctx, &x.objective, &x.assign, &y.objective, &y.assign) {
+            core::cmp::Ordering::Less
+        } else if x.assign == y.assign {
+            core::cmp::Ordering::Equal
+        } else {
+            core::cmp::Ordering::Greater
+        }
+    })
+}
+
+/// Improves the best candidates by exchanging devices and moving single groups, and sorts them all, best first.
+fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
+    sort_candidates(ctx, cands);
+    // the same parts on other devices: which device holds which part is tried pair by pair (devices that
+    // are alike on their networks differ in where they stand, and parts in whom they exchange with)
+    swap_devices(ctx, cands);
+    sort_candidates(ctx, cands);
+    // improve the twelve best, each with an equal share of the budget
+    let e = ctx.demand.edges.len().max(1) as u64;
+    // bounded work: an evaluation visits every edge once
+    let total = settings.refine_limit.min(150_000_000 / e).max(64);
+    let top = cands.len().min(12);
+    let mut improved: Vec<Candidate> = Vec::new();
+    for c in cands.iter().take(top) {
+        let mut a = c.assign.clone();
+        let mut o = c.objective.clone();
+        let mut budget = total / top as u64;
+        refine(ctx, &mut a, &mut o, &mut budget);
+        if a != c.assign {
+            improved.push(Candidate { label: format!("{}, then single moves", c.label), assign: a, objective: o });
+        }
+    }
+    for c in improved {
+        if !cands.iter().any(|x| x.assign == c.assign) {
+            cands.push(c);
+        }
+    }
+    sort_candidates(ctx, cands);
+}
+
+/// [`search`] for a model whose memory is the difficulty: the devices are filled by memory ([`packing`]), and the
+/// splits that keep all rules are improved like the first search's.
+fn search_by_memory(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> {
+    if ctx.all_used {
+        if let Some(d) = device_without_group(ctx) {
+            return Err(ctx.no_unit_for(d));
+        }
+    }
+    let (mut cands, tried) = packing::pack(ctx);
+    improve(ctx, settings, &mut cands);
+    if !cands.is_empty() {
+        return Ok(cands);
+    }
+    // the rule that a filled split got as far as; without one, the memory
+    let furthest = ctx.furthest.borrow_mut().take().map(|(_, e)| e);
+    Err(packing::not_found(furthest.unwrap_or_else(|| SplitError::infeasible_memory(0, 0)), &tried))
+}
+
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
+    let e = match match_groups(demand, supply, settings, false) {
+        Err(e) if e.code == crate::error::ErrorCode::InfeasibleMemory => e,
+        other => return other,
+    };
+    // the search found no split that keeps the memory: is there none? Where a bound does not say so, a second
+    // search looks at the memory first.
+    let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
+    if let Some(proved) = context(demand, supply, settings, alive, false).ok().and_then(|ctx| packing::proof(&ctx)) {
+        return Err(proved);
+    }
+    match match_groups(demand, supply, settings, true) {
+        // the first search's numbers, with what the second one tried
+        Err(second) if rule_rank(second.code) <= rule_rank(e.code) => Err(packing::not_found(e, &packing::tried(&second))),
+        other => other,
+    }
+}
+
+/// [`match_split`] with the first search, or with `by_memory` the second one ([`packing`]).
+fn match_groups(demand: &Demand, supply: &Supply, settings: &Settings, by_memory: bool) -> Result<Matching, MatchError> {
     let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
     // Devices that no network joins fall into groups. The group with the largest sum of speeds is used (the one
     // with the lowest device number among equals); the devices outside it get no part and are recorded, without
@@ -2976,13 +3029,13 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
             }
         }
         let inside = groups.swap_remove(best).1;
-        match match_within(demand, supply, settings, inside.clone()) {
+        match match_within(demand, supply, settings, inside.clone(), by_memory) {
             Ok(mut m) => {
                 m.unreachable_devices = alive.iter().copied().filter(|d| !inside.contains(d)).collect();
                 return Ok(m);
             }
             Err(first) => {
-                return match match_within(demand, supply, settings, alive) {
+                return match match_within(demand, supply, settings, alive, by_memory) {
                     Ok(m) => Ok(m),
                     Err(e) if rule_rank(e.code) > 0 => Err(e),
                     Err(_) => Err(first),
@@ -2990,11 +3043,11 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
             }
         }
     }
-    match_within(demand, supply, settings, alive)
+    match_within(demand, supply, settings, alive, by_memory)
 }
 
 /// [`match_split`] with the devices `all` only.
-fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
+fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>, by_memory: bool) -> Result<Matching, MatchError> {
     // a device on which the mandatory rules allow no unit at all (a cloud device when every coupling is too fast
     // for the way to it, a device too small for any group of units) is not used: recorded, not an error
     {
@@ -3002,7 +3055,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_alone[b] <= probe.mem_limit[d])).collect();
         if usable.len() < all.len() && !usable.is_empty() {
             drop(probe);
-            let mut m = match_within(demand, supply, settings, usable.clone())?;
+            let mut m = match_within(demand, supply, settings, usable.clone(), by_memory)?;
             m.ruled_out_devices.extend(all.iter().copied().filter(|d| !usable.contains(d)));
             m.ruled_out_devices.sort_unstable();
             return Ok(m);
@@ -3010,6 +3063,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     }
     let nd = all.len();
     let realtime = settings.mode == Mode::Realtime;
+    let search = if by_memory { search_by_memory } else { search };
     let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
         if realtime {
             // first with the edges that no pair of these devices can cut held together, which finds the splits
@@ -3257,7 +3311,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             m.device_dependent = Some(if same_map {
                 false
             } else {
-                match match_split(d2, &flat, &p2) {
+                match match_groups(d2, &flat, &p2, by_memory) {
                     Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
                     Err(_) => true,
                 }
@@ -3274,7 +3328,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             m.capacity_dependent = Some(if roomy_already {
                 false
             } else {
-                match match_split(demand, &roomy, &plain) {
+                match match_groups(demand, &roomy, &plain, by_memory) {
                     Ok(f) => f.device != m.device,
                     Err(_) => true,
                 }
@@ -3388,6 +3442,9 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         values: [BTreeMap<usize, u64>; 2],
         pair_period: BTreeMap<(usize, usize), u64>,
         readers: [BTreeMap<usize, u64>; 2],
+        // per direction: the period of every unit whose value is sent, and the fluxes' bytes per common period
+        unit_period: [BTreeMap<usize, u64>; 2],
+        flux_rated: [u128; 2],
         // a face read from both sides, and faces read from one side only, by the direction of the reading
         two_way_face: bool,
         one_way_face: [bool; 2],
@@ -3430,6 +3487,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             values: [BTreeMap::new(), BTreeMap::new()],
             pair_period: BTreeMap::new(),
             readers: [BTreeMap::new(), BTreeMap::new()],
+            unit_period: [BTreeMap::new(), BTreeMap::new()],
+            flux_rated: [0, 0],
             two_way_face: false,
             one_way_face: [false, false],
             period: [None, None],
@@ -3448,9 +3507,14 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let entry = a.dirs[dir].entry(e.src).or_insert((0, u32::MAX));
         entry.0 = entry.0.max(e.bytes);
         entry.1 = entry.1.min(e.span.max(1));
+        // an edge between units of different rates is exchanged at the slower one's
+        let p = ctx.interval[e.src].max(ctx.interval[e.dst]);
         if ctx.sends_flux(i, ps, pd) {
             a.flux_bytes[dir] += e.bytes;
+            a.flux_rated[dir] += e.bytes as u128 * (ctx.interval_lcm / p) as u128;
         } else {
+            let up = a.unit_period[dir].entry(e.src).or_insert(p);
+            *up = gcd(*up as u128, p as u128) as u64;
             let v = a.values[dir].entry(e.src).or_insert(0);
             *v = (*v).max(e.bytes);
         }
@@ -3460,7 +3524,6 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             _ => {}
         }
         let (is, id) = (ctx.interval[e.src], ctx.interval[e.dst]);
-        let p = is.max(id);
         a.period[dir] = Some(a.period[dir].map_or(p, |q| gcd(q as u128, p as u128) as u64));
         let rd = a.readers[dir].entry(e.dst).or_insert(0);
         *rd = (*rd).max(e.bytes);
@@ -3532,12 +3595,15 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         parts[b].memory_bytes += room(0, &a_to_b);
         parts[a].memory_bytes += room(1, &b_to_a);
         let variables = if x.flux { x.faces.len() as u64 } else { (a_to_b.units.len() + b_to_a.units.len()) as u64 };
-        // bits per second on every network of the path: bytes * 8 * step rate / period, per direction
-        for dir in [&a_to_b, &b_to_a] {
+        // bits per second on every network of the path, per direction: every value at its own period
+        let mut bytes_per_second = Ratio::ZERO;
+        for (k, dir) in [&a_to_b, &b_to_a].into_iter().enumerate() {
             if dir.bytes == 0 {
                 continue;
             }
-            let add = ratio(dir.bytes as u128 * 8 * step_rate.num(), step_rate.den() * dir.period_steps as u128);
+            let rated = x.flux_rated[k] + x.values[k].iter().map(|(u, &v)| v as u128 * (ctx.interval_lcm / x.unit_period[k][u]) as u128).sum::<u128>();
+            let add = ratio(rated * 8 * step_rate.num(), step_rate.den() * ctx.interval_lcm as u128);
+            bytes_per_second = bytes_per_second.checked_add(ratio(rated * step_rate.num(), step_rate.den() * ctx.interval_lcm as u128)).expect("an interface's load fits");
             for &nw in &path.networks {
                 let cur = net_bits[nw];
                 net_bits[nw] = cur.checked_add(add).expect("a network's load fits");
@@ -3562,6 +3628,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             a_to_b,
             b_to_a,
             rate_hz: x.rate,
+            bytes_per_second,
             link: path.devices.clone(),
             networks: path.networks.clone(),
             field_periods: x.pair_period.iter().map(|(&(fs, fd), &p)| (fs, fd, p)).collect(),
