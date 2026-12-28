@@ -3374,7 +3374,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if report.equal_to_single == Some(false) {
                 let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
-                return Err(SplitError::mode_unsupported(mode, format!("the split run does not agree with one device ({})", report.text.trim_end().replace('\n', "; "))));
+                // (a value that is not finite is refused even where both runs have it)
+                let why = if report.text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the split run does not agree with one device" };
+                return Err(SplitError::mode_unsupported(mode, format!("{why} ({})", report.text.trim_end().replace('\n', "; "))));
             }
             Ok(report.text)
         }

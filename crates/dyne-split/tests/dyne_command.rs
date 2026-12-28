@@ -1089,6 +1089,8 @@ fn a_run_that_does_not_stay_finite_never_passes_the_comparison() {
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
     let e = fails(&["run", s(&out), "--steps", "3", "--verify-single", "--stats", s(&stats)], "E_MODE_UNSUPPORTED");
     assert!(e.contains("the run did not stay finite"), "{e}");
+    // the reason is the value, and not a difference to one device
+    assert!(e.contains("the run gave a value that is not finite") && !e.contains("does not agree with one device"), "{e}");
     assert!(read(&stats).starts_with("{\"equal_to_single\":false"));
     let e = fails(&["run", s(&out), "--steps", "3", "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"], "E_MODE_UNSUPPORTED");
     assert!(e.contains("the run did not stay finite") && e.contains("bit for bit: NO"), "{e}");
