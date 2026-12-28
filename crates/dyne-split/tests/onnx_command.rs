@@ -846,3 +846,45 @@ fn a_sum_whose_inputs_fit_on_no_device_stops_the_split() {
     assert!(!none.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// One inference sends every value once, whatever the number of layers, and the statistics count the traffic per
+/// inference, as the plan does: for a network file, a chain of dense layers and a model of operators, also when several
+/// inputs are given.
+#[test]
+fn an_inference_sends_what_the_plan_says_once() {
+    let dir = scratch("once");
+    let dense = dir.join("dense.onnx");
+    std::fs::write(&dense, chain(0.5, 3)).unwrap();
+    let operators = dir.join("operators.onnx");
+    std::fs::write(&operators, small_model(false)).unwrap();
+    for (name, model, devices) in [("file", MODEL, "3"), ("dense", s(&dense), "2"), ("operators", s(&operators), "3")] {
+        let (out, stats) = (dir.join(name), dir.join(format!("{name}.json")));
+        ok(&["partition", model, "--devices", devices, "-o", s(&out)]);
+        let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+        let planned: u64 = plan.interfaces.iter().map(|i| i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a).sum();
+        assert!(planned > 0, "{name}");
+        let mut runs = vec![(1, vec!["run", s(&out), "--verify-single", "--stats", s(&stats)])];
+        let folder = dir.join(format!("{name}-in"));
+        if name != "file" {
+            for set in ["one", "two"] {
+                let dims: &[usize] = if name == "dense" { &[1, 3] } else { &[2, 3, 6, 6] };
+                let data = numbers(31, dims.iter().product());
+                let t = dyne_split::onnx_run::Tensor { name: String::new(), dtype: dyne_split::onnx_run::Dtype::F32, dims: dims.to_vec(), data };
+                std::fs::create_dir_all(folder.join(set)).unwrap();
+                std::fs::write(folder.join(set).join("input_0.pb"), t.to_bytes()).unwrap();
+            }
+            runs.push((2, vec!["run", s(&out), "--inputs", s(&folder), "--stats", s(&stats)]));
+        }
+        for (inferences, args) in runs {
+            ok(&args);
+            let json = read(&stats);
+            // bytes of one exchange times exchanges, over every interface
+            let of = |entry: &str, key: &str| entry.split(&format!("\"{key}\":")).nth(1).unwrap().split([',', '}']).next().unwrap().parse::<u64>().unwrap();
+            let interfaces = json.split("\"interfaces\":[").nth(1).unwrap().split(']').next().unwrap();
+            let sent: u64 = interfaces.split("},").map(|e| of(e, "bytes_per_exchange") * of(e, "exchanges")).sum();
+            assert_eq!(sent, planned * inferences, "{name}, {inferences}: {interfaces}");
+            assert!(json.contains(&format!("\"traffic\":{}", plan.traffic.to_json())), "{name}, {inferences}: planned {}\n{json}", plan.traffic.to_json());
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
