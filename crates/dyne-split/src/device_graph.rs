@@ -50,6 +50,9 @@ pub struct GraphDevice {
     pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
     pub sensors: Vec<String>,
+    /// The runtimes besides Dyne's own that the device has, by name, in increasing order: what the device map
+    /// names, or the default of its class where it names none ([`crate::resource::ResourceDevice::runtimes_in_force`]).
+    pub runtimes: Vec<String>,
     pub location: Location,
     /// `false`: observed as not answering. It has no edges and must get no part of the split.
     pub alive: bool,
@@ -240,6 +243,7 @@ impl DeviceGraph {
                 pos: d.observed.pos.or(d.pos),
                 zone: d.observed.zone.clone().or_else(|| d.zone.clone()),
                 sensors: d.sensors.clone(),
+                runtimes: d.runtimes_in_force(),
                 location: d.location,
                 alive: d.observed.alive,
                 networks: (0..resource.networks.len()).filter(|&k| resource.networks[k].devices.contains(&d.id)).collect(),
@@ -466,6 +470,11 @@ impl DeviceGraph {
         self.sum(r, |k| self.networks[k].energy_j_per_bit)
     }
 
+    /// The alive devices that can run a part with the runtime `name` ([`GraphDevice::runs`]), in increasing order.
+    pub fn with_runtime(&self, name: &str) -> Vec<usize> {
+        (0..self.devices.len()).filter(|&d| self.devices[d].alive && self.devices[d].runs(name)).collect()
+    }
+
     /// The number of networks between `a` and `b`.
     pub fn hops(&self, a: usize, b: usize) -> Option<usize> {
         self.route(a, b).map(Route::hops)
@@ -644,6 +653,13 @@ impl DeviceGraph {
             })
             .collect();
         crate::Devices { devices, links }
+    }
+}
+
+impl GraphDevice {
+    /// Whether the device can run a part with the runtime `name`: whether the name is in [`GraphDevice::runtimes`].
+    pub fn runs(&self, name: &str) -> bool {
+        self.runtimes.iter().any(|r| r == name)
     }
 }
 

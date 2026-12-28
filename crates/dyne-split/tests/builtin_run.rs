@@ -204,3 +204,41 @@ fn a_run_continued_from_a_state_gives_the_uninterrupted_runs_bits() {
         }
     }
 }
+
+/// Heat with a coefficient per place: a face takes the harmonic mean of its two places, the split run still
+/// equals one device at every step, and the total is kept.
+#[test]
+fn heat_with_a_coefficient_per_place() {
+    use dyne_split::template::Coefficient;
+    for (grid, n) in [(vec![40u32], 2usize), (vec![16, 12], 4)] {
+        let mut inst = heat(&grid);
+        let points: usize = grid.iter().map(|&g| g as usize).product();
+        // 5/16 on the left half, a fifth of it on the right, a place of zero in between rows
+        let values = (0..points).map(|p| if p % grid[0] as usize >= grid[0] as usize / 2 { r(1, 16) } else if p % 11 == 5 { r(0, 1) } else { r(5, 16) }).collect();
+        inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: Some(values) });
+        let steps = 60;
+        let (_, run) = both("heat", &inst, n, steps);
+        let initial = start(points);
+        let (a, b): (f64, f64) = (initial.iter().sum(), run.states[steps as usize - 1].iter().sum());
+        assert!((a - b).abs() < 1e-10 * a.abs(), "the total moved from {a} to {b}");
+        // it is another run than the uniform one
+        let uniform = run_builtin_single("heat", &heat(&grid), &initial, steps).unwrap();
+        assert_ne!(uniform[steps as usize - 1], run.states[steps as usize - 1]);
+        // every shared flux was applied as computed
+        assert!(run.flux.iter().all(|f| f.owner_bits == f.receiver_bits));
+    }
+    // the first step of one unit by hand: 1D, unit 19 (5/16) next to unit 20 (1/16), face mean 5/48
+    let mut inst = heat(&[40]);
+    let values = (0..40).map(|p| if p >= 20 { r(1, 16) } else { r(5, 16) }).collect();
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: Some(values) });
+    let initial = start(40);
+    let one = run_builtin_single("heat", &inst, &initial, 1).unwrap();
+    // dt / dx² = 0.4
+    let (k_in, k_face) = (r(5, 16).checked_mul(r(2, 5)).unwrap().to_f64(), r(5, 48).checked_mul(r(2, 5)).unwrap().to_f64());
+    let expect = initial[19] + (-(k_in * (initial[19] - initial[18])) + k_face * (initial[20] - initial[19]));
+    assert_eq!(one[0][19].to_bits(), expect.to_bits());
+    // wave still refuses a speed per place
+    let mut wave = ProblemInstance::new(&[16], r(1, 20), r(1, 1000));
+    wave.coefficients.insert("c".to_string(), Coefficient { reference: r(2, 1), values: Some(vec![r(2, 1); 16]) });
+    assert!(run_builtin_single("wave", &wave, &start(16), 1).is_err());
+}

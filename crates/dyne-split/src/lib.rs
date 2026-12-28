@@ -43,6 +43,7 @@ pub mod boards_sim;
 pub mod blocks;
 pub mod build;
 pub mod builtin_run;
+pub mod multirate_run;
 pub mod central;
 pub mod clock;
 #[cfg(feature = "std")]
@@ -83,6 +84,8 @@ pub mod num;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
+#[cfg(feature = "std")]
+pub mod traffic;
 pub mod placement;
 pub mod problem_file;
 pub mod rational;
@@ -97,6 +100,8 @@ pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;
 pub mod structure;
+#[cfg(feature = "std")]
+pub mod suspend;
 pub mod template;
 #[cfg(feature = "std")]
 pub mod threads;
@@ -117,6 +122,10 @@ pub mod onnx_run;
 pub mod opcoupling;
 #[cfg(feature = "std")]
 pub mod optrain;
+#[cfg(feature = "std")]
+pub mod fallback;
+#[cfg(feature = "onnxruntime")]
+pub mod fallback_ort;
 #[cfg(feature = "std")]
 pub mod opgraph;
 #[cfg(feature = "std")]

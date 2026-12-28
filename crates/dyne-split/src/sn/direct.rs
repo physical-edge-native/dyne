@@ -15,6 +15,9 @@
 //!
 //! Otherwise every place keeps its own weights.
 //!
+//! With several values per place every coefficient above is a matrix (outputs of the place by inputs of the
+//! place), and "the same" means the same matrix.
+//!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use std::prelude::v1::*;
@@ -26,31 +29,39 @@ use crate::num::Format;
 use crate::sn::model::{LinearWeights, Local, Term, Weights};
 use crate::sn::places::{PlaceGraph, Places};
 
-/// A linear model `y = A x + b` over the places.
+/// A linear model `y = A x + b`. With `values_in` input values and `values_out` output values per place, input
+/// element `p * values_in + c` is value `c` of place `p`, and likewise for outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearModel {
     pub format: Format,
+    /// The number of input elements.
+    pub inputs: usize,
     /// `rows[i]`: the non-zero entries `(j, A[i][j])` of row `i`, in increasing order of `j`.
     pub rows: Vec<Vec<(usize, f64)>>,
     pub constant: Vec<f64>,
 }
 
 impl LinearModel {
-    /// From a dense matrix `a[i * n + j]` and the constant term.
+    /// From a square dense matrix `a[i * n + j]` and the constant term.
     pub fn from_dense(format: Format, n: usize, a: &[f64], constant: &[f64]) -> LinearModel {
-        let rows = (0..n).map(|i| (0..n).filter(|&j| a[i * n + j] != 0.0).map(|j| (j, a[i * n + j])).collect()).collect();
-        LinearModel { format, rows, constant: constant.to_vec() }
+        LinearModel::from_matrix(format, n, n, a, constant)
     }
 
-    /// The linear model a network is, if it is one: a single layer without activation and without clipping, as
-    /// many outputs as inputs.
+    /// From a dense matrix of `outputs` rows and `inputs` columns, `a[i * inputs + j]`, and the constant term.
+    pub fn from_matrix(format: Format, outputs: usize, inputs: usize, a: &[f64], constant: &[f64]) -> LinearModel {
+        let rows = (0..outputs).map(|i| (0..inputs).filter(|&j| a[i * inputs + j] != 0.0).map(|j| (j, a[i * inputs + j])).collect()).collect();
+        LinearModel { format, inputs, rows, constant: constant.to_vec() }
+    }
+
+    /// The linear model a network is, if it is one: a single layer without activation and without clipping.
     pub fn of_network(net: &Network) -> Option<LinearModel> {
         match net.layers.as_slice() {
-            [l] if l.act == ACT_NONE && l.n_in == l.n_out && net.clip.is_none() => Some(LinearModel::from_dense(net.arithmetic.format, l.n_in, &l.w, &l.bias)),
+            [l] if l.act == ACT_NONE && net.clip.is_none() => Some(LinearModel::from_matrix(net.arithmetic.format, l.n_out, l.n_in, &l.w, &l.bias)),
             _ => None,
         }
     }
 
+    /// The number of output elements.
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -69,22 +80,43 @@ impl LinearModel {
         self.rows[i].iter().find(|&&(k, _)| k == j).map_or(0.0, |&(_, a)| a)
     }
 
-    /// Whether the Jacobian is zero outside the neighbours of `graph`: every entry `A[i][j]` with `j ≠ i` joins
-    /// two connected places.
+    /// The values per place of a model over `places` places: `(inputs, outputs)`, if they divide evenly.
+    pub fn values_per_place(&self, places: usize) -> Option<(usize, usize)> {
+        (places > 0 && self.inputs % places == 0 && self.len() % places == 0 && self.inputs > 0 && !self.is_empty()).then(|| (self.inputs / places, self.len() / places))
+    }
+
+    /// The block of the Jacobian from place `j` to place `i`: `values_out` rows of `values_in` entries.
+    fn block(&self, i: usize, j: usize, ci: usize, co: usize) -> Vec<f64> {
+        let mut m = vec![0.0; co * ci];
+        for o in 0..co {
+            for &(e, a) in &self.rows[i * co + o] {
+                if e / ci == j {
+                    m[o * ci + e % ci] = a;
+                }
+            }
+        }
+        m
+    }
+
+    /// Whether the Jacobian is zero outside the neighbours of `graph`: every entry joins a place with itself or
+    /// with a place connected to it.
     pub fn zero_outside(&self, graph: &PlaceGraph) -> bool {
-        self.rows.iter().enumerate().all(|(i, row)| row.iter().all(|&(j, _)| j == i || graph.adj[i].binary_search(&j).is_ok()))
+        let Some((ci, co)) = self.values_per_place(graph.len()) else { return false };
+        self.rows.iter().enumerate().all(|(e, row)| row.iter().all(|&(f, _)| f / ci == e / co || graph.adj[e / co].binary_search(&(f / ci)).is_ok()))
     }
 
     /// How far the model reads: the largest number of steps in `graph` between a place and a place it reads
-    /// (`None` if it reads a place that cannot be reached).
+    /// (`None` if it reads a place that cannot be reached, or the model does not fit the places).
     pub fn reach(&self, graph: &PlaceGraph) -> Option<u32> {
+        let (ci, co) = self.values_per_place(graph.len())?;
         let mut most = 0;
-        for (i, row) in self.rows.iter().enumerate() {
-            if row.iter().all(|&(j, _)| j == i) {
+        for i in 0..graph.len() {
+            let read: Vec<usize> = (0..co).flat_map(|o| self.rows[i * co + o].iter().map(|&(f, _)| f / ci)).filter(|&j| j != i).collect();
+            if read.is_empty() {
                 continue;
             }
             let dist = graph.distances(i);
-            for &(j, _) in row {
+            for j in read {
                 most = most.max(dist[j]?);
             }
         }
@@ -96,20 +128,24 @@ fn same_rel(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(&b).all(|(x, y)| x == y)
 }
 
-/// The weights of place `i` alone: its row of the Jacobian. `None` if two of its neighbours with different
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// The weights of place `i` alone: its rows of the Jacobian. `None` if two of its neighbours with different
 /// coefficients are at the same relative position (the form cannot tell them apart).
-fn of_place(model: &LinearModel, places: &Places, graph: &PlaceGraph, i: usize) -> Option<LinearWeights> {
+fn of_place(model: &LinearModel, places: &Places, graph: &PlaceGraph, i: usize, ci: usize, co: usize) -> Option<LinearWeights> {
     let mut terms: Vec<Term> = Vec::new();
     for &j in &graph.adj[i] {
         let rel = places.relative(i, j);
-        let c = model.entry(i, j);
+        let c = model.block(i, j, ci, co);
         match terms.iter().find(|t| same_rel(t.rel, rel)) {
-            Some(t) if t.neighbor.to_bits() != c.to_bits() => return None,
+            Some(t) if !same_bits(&t.neighbor, &c) => return None,
             Some(_) => {}
-            None => terms.push(Term { rel, own: 0.0, neighbor: c }),
+            None => terms.push(Term { rel, own: vec![0.0; co * ci], neighbor: c }),
         }
     }
-    Some(LinearWeights { own: model.entry(i, i), terms })
+    Some(LinearWeights { own: model.block(i, i, ci, co), terms })
 }
 
 /// How the weights of a conversion without training are shared.
@@ -120,44 +156,56 @@ pub enum SharedForm {
 }
 
 /// The weights every place can share, if the stencil and its coefficients are the same at every place.
-fn shared(model: &LinearModel, places: &Places, graph: &PlaceGraph) -> Option<(LinearWeights, SharedForm)> {
-    let n = model.len();
+fn shared(model: &LinearModel, places: &Places, graph: &PlaceGraph, ci: usize, co: usize) -> Option<(LinearWeights, SharedForm)> {
+    let n = graph.len();
     // the coefficient of a neighbour by its relative position, the same at every place
     let mut terms: Vec<Term> = Vec::new();
     for i in 0..n {
         for &j in &graph.adj[i] {
             let rel = places.relative(i, j);
-            let c = model.entry(i, j);
+            let c = model.block(i, j, ci, co);
             match terms.iter().find(|t| same_rel(t.rel, rel)) {
-                Some(t) if t.neighbor.to_bits() != c.to_bits() => return None,
+                Some(t) if !same_bits(&t.neighbor, &c) => return None,
                 Some(_) => {}
-                None => terms.push(Term { rel, own: 0.0, neighbor: c }),
+                None => terms.push(Term { rel, own: vec![0.0; co * ci], neighbor: c }),
             }
         }
     }
-    let diag: Vec<f64> = (0..n).map(|i| model.entry(i, i)).collect();
-    if diag.iter().all(|d| d.to_bits() == diag[0].to_bits()) {
-        return Some((LinearWeights { own: diag[0], terms }, SharedForm::Plain));
+    let diag: Vec<Vec<f64>> = (0..n).map(|i| model.block(i, i, ci, co)).collect();
+    if diag.iter().all(|d| same_bits(d, &diag[0])) {
+        return Some((LinearWeights { own: diag[0].clone(), terms }, SharedForm::Plain));
     }
-    // difference form: the diagonal plus the row's other entries, the same at every place up to rounding. The
-    // value kept is that of the first place with the most neighbours.
-    let row_sum = |i: usize| diag[i] + graph.adj[i].iter().map(|&j| model.entry(i, j)).sum::<f64>();
+    // difference form: the diagonal plus the row's other blocks, the same at every place up to rounding (it
+    // needs as many outputs as inputs per place). The value kept is that of the first place with the most
+    // neighbours.
+    if ci != co {
+        return None;
+    }
+    let row_sum = |i: usize| -> Vec<f64> {
+        let mut d = diag[i].clone();
+        for &j in &graph.adj[i] {
+            for (x, y) in d.iter_mut().zip(model.block(i, j, ci, co)) {
+                *x += y;
+            }
+        }
+        d
+    };
     let most = (0..n).map(|i| graph.adj[i].len()).max().unwrap_or(0);
     let d = row_sum((0..n).find(|&i| graph.adj[i].len() == most)?);
     let ulp = match model.format {
         Format::F32 => f64::from(f32::EPSILON),
         Format::F64 => f64::EPSILON,
     };
-    let scale = diag.iter().fold(1.0f64, |m, v| m.max(v.abs()));
-    let close = (0..n).all(|i| (row_sum(i) - d).abs() <= 4.0 * ulp * scale * (graph.adj[i].len() + 1) as f64);
+    let scale = diag.iter().flatten().fold(1.0f64, |m, v| m.max(v.abs()));
+    let close = (0..n).all(|i| row_sum(i).iter().zip(&d).all(|(x, y)| (x - y).abs() <= 4.0 * ulp * scale * (graph.adj[i].len() + 1) as f64));
     if !close {
         return None;
     }
     let n_fmt = model.format;
     for t in terms.iter_mut() {
-        t.own = n_fmt.round(-t.neighbor);
+        t.own = t.neighbor.iter().map(|&c| n_fmt.round(-c)).collect();
     }
-    Some((LinearWeights { own: n_fmt.round(d), terms }, SharedForm::Difference))
+    Some((LinearWeights { own: d.iter().map(|&v| n_fmt.round(v)).collect(), terms }, SharedForm::Difference))
 }
 
 /// The weights of a conversion without training, or `None` when the form cannot hold this model's Jacobian.
@@ -165,14 +213,15 @@ fn shared(model: &LinearModel, places: &Places, graph: &PlaceGraph) -> Option<(L
 /// `Some(false)` for one set per place, `None` for shared weights where the stencil and its coefficients are the
 /// same at every place.
 pub fn weights(model: &LinearModel, places: &Places, graph: &PlaceGraph, share: Option<bool>) -> Option<(Local, Option<SharedForm>)> {
+    let (ci, co) = model.values_per_place(graph.len())?;
     if share != Some(false) {
-        if let Some((w, form)) = shared(model, places, graph) {
+        if let Some((w, form)) = shared(model, places, graph, ci, co) {
             return Some((Local::Shared(Weights::Linear(w)), Some(form)));
         }
         if share == Some(true) {
             return None;
         }
     }
-    let per: Option<Vec<Weights>> = (0..model.len()).map(|i| of_place(model, places, graph, i).map(Weights::Linear)).collect();
+    let per: Option<Vec<Weights>> = (0..graph.len()).map(|i| of_place(model, places, graph, i, ci, co).map(Weights::Linear)).collect();
     per.map(|w| (Local::PerPlace(w), None))
 }

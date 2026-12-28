@@ -132,7 +132,7 @@ pub(crate) fn unsupported(why: &str) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the built-in run has no arithmetic for this problem ({why})"))
 }
 
-fn invalid(place: impl Into<String>, reason: impl Into<String>) -> SplitError {
+pub(crate) fn invalid(place: impl Into<String>, reason: impl Into<String>) -> SplitError {
     SplitError::plan_invalid("REQ-EXC-2", place, reason)
 }
 
@@ -161,13 +161,61 @@ pub(crate) fn coefficient(kind: &str, inst: &ProblemInstance) -> Result<f64, Spl
     Ok(k.to_f64())
 }
 
+/// The step's coefficient of every face of a flux-form solver: `up[v][a]` for the face between unit `v` and its
+/// upper neighbour along axis `a`, `own[v]` for a face of `v` to a fixed edge. With a uniform coefficient all are
+/// [`coefficient`]. `heat` also takes a coefficient per place: a face's value is the harmonic mean of its two
+/// places' (`alpha_face * dt / dx²`, exact, then the nearest `f64`), the same from both sides. A face whose
+/// coefficient is zero then (a place that conducts nothing) carries no flux: it adds `0.0`, the coupling graph has
+/// no coupling across it, and nothing is exchanged for it.
+pub(crate) struct FaceK {
+    pub(crate) up: Vec<[f64; 3]>,
+    pub(crate) own: Vec<f64>,
+    /// The coefficient is given per place: faces of coefficient zero are closed.
+    pub(crate) per_place: bool,
+}
+
+impl FaceK {
+    /// The face above `v` along `a` carries no flux.
+    pub(crate) fn closed(&self, v: usize, a: usize) -> bool {
+        self.per_place && self.up[v][a] == 0.0
+    }
+}
+
+pub(crate) fn face_coefficients(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, n: usize) -> Result<FaceK, SplitError> {
+    let per_place = match kind {
+        "heat" => inst.coefficients.get("alpha").and_then(|c| c.values.as_ref()),
+        _ => None,
+    };
+    let Some(alpha) = per_place else {
+        let k = coefficient(kind, inst)?;
+        return Ok(FaceK { up: vec![[k; 3]; n], own: vec![k; n], per_place: false });
+    };
+    let wide = || SplitError::bad_input("problem", "a face's coefficient does not fit an exact 128-bit fraction");
+    let dt_dx2 = inst.dt.checked_div(inst.spacing).and_then(|x| x.checked_div(inst.spacing)).ok_or_else(wide)?;
+    let k = |a: usize, b: usize| -> Result<f64, SplitError> {
+        crate::template::face(alpha[grid.point_of[a]], alpha[grid.point_of[b]]).and_then(|x| x.checked_mul(dt_dx2)).map(|x| x.to_f64()).ok_or_else(wide)
+    };
+    let mut out = FaceK { up: vec![[0.0; 3]; n], own: vec![0.0; n], per_place: true };
+    for v in 0..n {
+        out.own[v] = k(v, v)?;
+        for a in 0..inst.grid.len() {
+            let mut off = [0i32; 3];
+            off[a] = 1;
+            if let Nb::Unit(w) = grid.nb(v, off) {
+                out.up[v][a] = k(v, w)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Runs the built-in solver `kind` for `instance` from `initial` (one value per unit, in unit order) for `steps`
 /// steps, split as `table` says (`None`: one part and no exchange, through the same code; the independent
 /// reference is [`run_builtin_single`]). See the module's description.
 ///
 /// Errors: `E_UNSTABLE` when the problem's stability condition does not hold; `E_BAD_INPUT` for a wrong number of
 /// initial values or a missing coefficient; `E_MODE_UNSUPPORTED` for
-/// another solver, a coefficient per place, `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
+/// another solver, a coefficient per place (except `heat`'s `alpha`), `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
 /// with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver.
 pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
     run_started(kind, instance, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
@@ -384,13 +432,14 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
         return Ok(states);
     }
     let ndim = instance.grid.len();
-    let k = coefficient(kind, instance)?;
+    let k = face_coefficients(kind, instance, &grid, n)?;
     let leapfrog = kind != "heat";
     let fixed = instance.boundary == Boundary::Fixed;
     let mut cur = initial.to_vec();
     let mut prev = initial.to_vec();
     for step in 0..steps {
-        let ks = if leapfrog && step == 0 { 0.5 * k } else { k };
+        // the first step of a leapfrog scheme takes half the coefficient
+        let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
         let mut next = vec![0.0f64; n];
         for v in 0..n {
             let u = cur[v];
@@ -399,14 +448,16 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
                 let mut off = [0i32; 3];
                 off[a] = -1;
                 let low = match grid.nb(v, off) {
-                    Nb::Unit(w) => -(ks * (u - cur[w])),
-                    Nb::None if fixed => -(ks * (u - 0.0)),
+                    Nb::Unit(w) if k.closed(w, a) => 0.0,
+                    Nb::Unit(w) => -(ks(k.up[w][a]) * (u - cur[w])),
+                    Nb::None if fixed => -(ks(k.own[v]) * (u - 0.0)),
                     _ => 0.0,
                 };
                 off[a] = 1;
                 let high = match grid.nb(v, off) {
-                    Nb::Unit(w) => ks * (cur[w] - u),
-                    Nb::None if fixed => ks * (0.0 - u),
+                    Nb::Unit(_) if k.closed(v, a) => 0.0,
+                    Nb::Unit(w) => ks(k.up[v][a]) * (cur[w] - u),
+                    Nb::None if fixed => ks(k.own[v]) * (0.0 - u),
                     _ => 0.0,
                 };
                 acc = if a == 0 { low + high } else { (acc + low) + high };
@@ -421,11 +472,11 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
 }
 
 /// The flow of the table from `from` to `to`, as an index.
-fn flow_index(table: &ExchangeTable, from: usize, to: usize) -> Option<usize> {
+pub(crate) fn flow_index(table: &ExchangeTable, from: usize, to: usize) -> Option<usize> {
     table.flows.iter().position(|f| f.from == from && f.to == to)
 }
 
-fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
+pub(crate) fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
     table
         .flows
         .iter()
@@ -437,7 +488,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
     let initial = start.values;
     let n = initial.len();
     let ndim = inst.grid.len();
-    let k = coefficient(kind, inst)?;
+    let k = face_coefficients(kind, inst, grid, n)?;
     let leapfrog = kind != "heat";
     let part = &table.part;
     // every unit's upper neighbour along each axis: the faces (v, upper)
@@ -455,6 +506,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
     // the cut faces, in increasing (lo, axis) order: (lo, hi, owner part, other part, interface, value flow, flux flow)
     struct Cut {
         lo: usize,
+        axis: usize,
         hi: usize,
         owner: usize,
         other: usize,
@@ -468,7 +520,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
     for lo in 0..n {
         for a in 0..ndim {
             let Nb::Unit(hi) = upper[lo][a] else { continue };
-            if part[lo] == part[hi] {
+            if part[lo] == part[hi] || k.closed(lo, a) {
                 continue;
             }
             let (owner, other) = (part[lo].min(part[hi]), part[lo].max(part[hi]));
@@ -479,7 +531,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
             })?;
             let flux_flow =
                 flow_index(table, owner, other).ok_or_else(|| invalid(place, format!("the table has no exchange from part {owner} to part {other} to carry the face's flux")))?;
-            cuts.push(Cut { lo, hi, owner, other, interface: table.flows[value_flow].interface, value_flow, flux_flow });
+            cuts.push(Cut { lo, axis: a, hi, owner, other, interface: table.flows[value_flow].interface, value_flow, flux_flow });
         }
     }
     let mut measured = empty_measured(table);
@@ -496,7 +548,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
     let mut states = Vec::with_capacity(steps as usize);
     let mut flux_log = Vec::new();
     for step in start.first_step..start.first_step + steps {
-        let ks = if leapfrog && step == 0 { 0.5 * k } else { k };
+        let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
         // 1. the values the owners need arrive: halo[part][unit]
         let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
         for (i, f) in table.flows.iter().enumerate() {
@@ -524,7 +576,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
                     halo[c.owner].get(&u).copied().ok_or_else(|| invalid(format!("face ({},{})", c.lo, c.hi), "the owner did not receive the other side's value"))
                 }
             };
-            let f = ks * (read(c.hi)? - read(c.lo)?);
+            let f = ks(k.up[c.lo][c.axis]) * (read(c.hi)? - read(c.lo)?);
             sent.insert((c.lo, c.hi), f);
             wire[c.flux_flow].extend_from_slice(&f.to_le_bytes());
             // what the other side applied is written when it applies it; until then it is not the owner's value
@@ -552,9 +604,9 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
         let mut applied: Vec<(usize, u64)> = Vec::new();
         // 3. every unit adds its faces' fluxes: a face inside the part is computed there, a cut face is the
         //    owner's value (computed by the unit's part if it is the owner, received otherwise)
-        let mut face = |lo: usize, hi: usize, me: usize| -> f64 {
+        let mut face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
             if part[lo] == part[hi] {
-                ks * (cur[hi] - cur[lo])
+                ks(k.up[lo][a]) * (cur[hi] - cur[lo])
             } else if part[me] == part[lo].min(part[hi]) {
                 sent[&(lo, hi)]
             } else {
@@ -569,13 +621,15 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
             let mut acc = 0.0f64;
             for a in 0..ndim {
                 let low = match lower[v][a] {
-                    Nb::Unit(w) => -face(w, v, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => -(ks * (u - 0.0)),
+                    Nb::Unit(w) if k.closed(w, a) => 0.0,
+                    Nb::Unit(w) => -face(w, v, a, v),
+                    Nb::None if inst.boundary == Boundary::Fixed => -(ks(k.own[v]) * (u - 0.0)),
                     _ => 0.0,
                 };
                 let high = match upper[v][a] {
-                    Nb::Unit(w) => face(v, w, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => ks * (0.0 - u),
+                    Nb::Unit(_) if k.closed(v, a) => 0.0,
+                    Nb::Unit(w) => face(v, w, a, v),
+                    Nb::None if inst.boundary == Boundary::Fixed => ks(k.own[v]) * (0.0 - u),
                     _ => 0.0,
                 };
                 acc = if a == 0 { low + high } else { (acc + low) + high };

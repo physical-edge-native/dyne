@@ -107,6 +107,8 @@ fn a_local_linear_model_is_converted_without_training_and_meets_the_four_conditi
     assert!(c.sharing.shared);
     assert_eq!(c.sharing.reason, "same_stencil");
     assert!(c.sharing.weights_sha256.windows(2).all(|w| w[0] == w[1]));
+    // the plan reads back as it was written
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
     // the plan says all of it
     let json = c.plan_json();
     assert!(json.contains("\"kind\":\"structure_native\""));
@@ -201,7 +203,7 @@ fn neighbours_need_connected_places_and_devices_that_talk_directly() {
     let original = Original::Linear(LinearModel::from_dense(Format::F64, n, &a, &vec![0.0; n]));
     let devices = DeviceMapInput::from_yaml(ROW).unwrap();
     let assignment: Vec<usize> = (0..n).map(|i| i / 2).collect();
-    let s = Settings { assignment: Some(assignment), metric_threshold: Rational::ZERO, hidden: 4, max_steps: 25, ..settings() };
+    let s = Settings { assignment: Some(assignment), metric_threshold: Some(Rational::ZERO), hidden: 4, max_steps: 25, ..settings() };
     // the closing edge carries a coefficient, so the Jacobian cannot be cut out whole: the model is trained, and
     // no place reads across the edge that was dropped
     let c = sn::convert(&original, &places, &devices, &s).unwrap();
@@ -311,7 +313,7 @@ fn places_are_connected_by_couplings_by_nearest_places_or_by_radius() {
 }
 
 fn trained_settings() -> Settings {
-    Settings { direct_conversion: false, hidden: 8, batch: 8, max_steps: 600, metric_threshold: Rational::new(9, 10).unwrap(), data: Data::generated(5, 96, Distribution::Uniform), ..Settings::default() }
+    Settings { direct_conversion: false, hidden: 8, batch: 8, max_steps: 600, metric_threshold: Some(Rational::new(9, 10).unwrap()), data: Data::generated(5, 96, Distribution::Uniform), ..Settings::default() }
 }
 
 #[test]
@@ -329,7 +331,7 @@ fn a_model_is_trained_when_the_jacobian_may_not_be_cut_out_and_two_trainings_giv
     assert!(matches!(a.model.local, sn::Local::Shared(sn::Weights::Net(_))));
     assert!(a.structure.neighbor_only(true));
     // the measure the plan records is the measure of the model that was written
-    let samples = sn::data::samples(&trained_settings().data, 8).unwrap();
+    let samples = sn::data::samples(&trained_settings().data, 8, 8).unwrap();
     let want: Vec<Vec<f64>> = samples.held_out.iter().map(|x| original.eval(x).unwrap()).collect();
     let got: Vec<Vec<f64>> = samples.held_out.iter().map(|x| a.model.run(x).unwrap().outputs).collect();
     assert_eq!(sn::data::one_minus_relative_l2(&got, &want), a.equivalence.value);
@@ -348,7 +350,7 @@ fn training_that_does_not_reach_the_threshold_in_its_steps_stops_with_the_measur
     let original = Original::Linear(heat_step(4, 2, 0.2, Format::F64));
     let places = Places::grid([4, 2, 1], 1.0).unwrap();
     let devices = DeviceMapInput::from_nodes(2).unwrap();
-    let s = Settings { max_steps: 1, metric_threshold: Rational::parse("0.999999999").unwrap(), ..trained_settings() };
+    let s = Settings { max_steps: 1, metric_threshold: Some(Rational::parse("0.999999999").unwrap()), ..trained_settings() };
     let e = sn::convert(&original, &places, &devices, &s).unwrap_err();
     assert_eq!(e.code.as_str(), "E_TASK_METRIC");
     let json = e.to_json();
@@ -393,4 +395,172 @@ fn a_model_fed_its_own_output_needs_a_gain_shown_to_be_below_one() {
     let c = sn::convert(&heat, &places, &devices, &Settings { allow_unverified: true, ..s }).unwrap();
     assert_eq!(c.plan.guarantees.stability.status, "unverified");
     assert!(c.plan_json().contains("\"status\":\"unverified\""));
+}
+
+#[test]
+fn shared_weights_are_laid_over_a_larger_domain_as_they_are() {
+    let small_places = Places::grid([6, 6, 1], 1.0).unwrap();
+    let original = Original::Linear(heat_step(6, 6, 0.2, Format::F32));
+    let devices = DeviceMapInput::from_nodes(4).unwrap();
+    let small = sn::convert(&original, &small_places, &devices, &settings()).unwrap();
+    assert!(small.sharing.shared);
+    let large_places = Places::grid([20, 20, 1], 1.0).unwrap();
+    let large = small.deploy(&large_places, &devices).unwrap();
+    // no weight changed: every small model of both domains has the same weights file
+    assert_eq!(large.model.local, small.model.local);
+    assert!(large.sharing.weights_sha256.iter().all(|h| h == &small.sharing.weights_sha256[0]));
+    assert_eq!(large.deployed_from_places, Some(36));
+    assert_eq!(large.plan.global.as_ref().unwrap().form.as_deref(), Some("size_free"));
+    assert!(large.plan_json().contains("\"deployed_from_places\":36"));
+    assert_eq!(large.kind, PlanKind::StructureNative);
+    // the 6 x 6 input laid into the 20 x 20 domain at (7, 9), the corrections held at the same value: inside the
+    // window, one place away from its edge, the outputs have the same bits
+    let x: Vec<f64> = (0..36).map(|i| ((i * 7 % 11) as f64 - 5.0) * 0.125).collect();
+    let mut wide = vec![0.0; 400];
+    for y in 0..6 {
+        for xx in 0..6 {
+            wide[(7 + xx) + 20 * (9 + y)] = x[xx + 6 * y];
+        }
+    }
+    let a = small.model.run_with(&x, &[0.25; 4]).unwrap().outputs;
+    let b = large.model.run_with(&wide, &[0.25; 4]).unwrap().outputs;
+    for y in 1..5 {
+        for xx in 1..5 {
+            assert_eq!(a[xx + 6 * y].to_bits(), b[(7 + xx) + 20 * (9 + y)].to_bits(), "({xx}, {y})");
+        }
+    }
+    // weights kept per place belong to their places
+    let per_place = sn::convert(&original, &small_places, &devices, &Settings { share_weights: Some(false), ..settings() }).unwrap();
+    assert!(!per_place.sharing.shared);
+    assert_eq!(per_place.deploy(&large_places, &devices).unwrap_err().code.as_str(), "E_BAD_INPUT");
+}
+
+/// The twelve vertices and thirty edges of an icosahedron, as a declaration of places: a small mesh on a sphere.
+fn icosahedron() -> String {
+    let phi = (1.0 + 5f64.sqrt()) / 2.0;
+    let mut v: Vec<[f64; 3]> = Vec::new();
+    for s1 in [-1.0, 1.0] {
+        for s2 in [-1.0, 1.0] {
+            v.push([0.0, s1, s2 * phi]);
+            v.push([s1, s2 * phi, 0.0]);
+            v.push([s1 * phi, 0.0, s2]);
+        }
+    }
+    let mut text = String::from("# an icosahedral mesh\n");
+    for (k, p) in v.iter().enumerate() {
+        text += &format!("place {k} {} {} {}\n", p[0], p[1], p[2]);
+    }
+    for a in 0..12 {
+        for b in a + 1..12 {
+            let d2: f64 = (0..3).map(|c| (v[a][c] - v[b][c]) * (v[a][c] - v[b][c])).sum();
+            if (d2 - 4.0).abs() < 1e-9 {
+                text += &format!("edge {a} {b}\n");
+            }
+        }
+    }
+    text
+}
+
+#[test]
+fn a_network_on_a_mesh_is_converted_to_the_end_without_a_threshold_and_runs_split() {
+    let places = Places::from_text(&icosahedron()).unwrap();
+    assert_eq!((places.len(), places.edges.len()), (12, 30));
+    let graph = places.graph(&Neighbors::Coupling).unwrap();
+    assert!(graph.adj.iter().all(|a| a.len() == 5));
+    // the original: one round of message passing over the mesh's edges with a tanh, then a linear read-out
+    let n = 12;
+    let mut first = vec![0.0; n * n];
+    let mut second = vec![0.0; n * n];
+    for i in 0..n {
+        first[i * n + i] = 0.6;
+        for &j in &graph.adj[i] {
+            first[i * n + j] = 0.15;
+        }
+        second[i * n + i] = 1.25;
+    }
+    let net = dyne_split::dense::Network {
+        layers: vec![
+            dyne_split::dense::DenseLayer { n_in: n, n_out: n, act: 1, w: first, bias: vec![0.0; n] },
+            dyne_split::dense::DenseLayer { n_in: n, n_out: n, act: 0, w: second, bias: vec![0.05; n] },
+        ],
+        weights_f32: false,
+        clip: None,
+        arithmetic: dyne_split::dense::Arithmetic::of(Format::F64),
+    };
+    let original = Original::Network(net);
+    let devices = DeviceMapInput::from_nodes(3).unwrap();
+    let s = Settings { metric_threshold: None, max_steps: 60, hidden: 6, batch: 8, data: Data::generated(2, 64, Distribution::Normal), ..Settings::default() };
+    let c = sn::convert(&original, &places, &devices, &s).unwrap();
+    // to the end: every step was done, whatever the measure
+    assert!(!c.direct);
+    assert_eq!(c.equivalence.steps, 60);
+    assert_eq!(c.equivalence.threshold, None);
+    assert!(c.equivalence.value.is_finite());
+    assert!(c.plan_json().contains("\"threshold\":null"));
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
+    // what it is called follows from the structure, not from the measure
+    assert_eq!(c.kind, PlanKind::StructureNative);
+    assert_eq!(c.conditions, Conditions { device_mapping: true, matching: true, neighbor_only: true, global_model: true });
+    // it runs split: values go between neighbouring small models only, summaries up and corrections down
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).cos()).collect();
+    let run = c.run(&x).unwrap();
+    assert!(run.outputs.iter().all(|v| v.is_finite()));
+    assert!(!run.exchanged.is_empty() && run.exchanged.iter().all(|&(a, b, _)| c.decided.are_neighbors(a, b)));
+    assert_eq!((run.summaries.len(), run.corrections.len()), (3, 3));
+    // a threshold that is not reached still fails when one is set
+    let e = sn::convert(&original, &places, &devices, &Settings { metric_threshold: Some(Rational::parse("0.999999").unwrap()), max_steps: 1, ..s }).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_TASK_METRIC");
+    // a declaration with a wrong line names it
+    let e = Places::from_text("place 0 0 0 0\nplace 2 1 0 0\n").unwrap_err();
+    assert!(e.to_json().contains("line 2"));
+}
+
+#[test]
+fn places_can_hold_several_values() {
+    // two values per place on a row of six places (a value and its rate): each place mixes its own two values
+    // and takes a part of each neighbour's first value
+    let (n, c) = (6, 2);
+    let mut a = vec![0.0; (n * c) * (n * c)];
+    let at = |i: usize, o: usize, j: usize, k: usize| (i * c + o) * (n * c) + j * c + k;
+    for i in 0..n {
+        a[at(i, 0, i, 0)] = 0.5;
+        a[at(i, 0, i, 1)] = 0.25;
+        a[at(i, 1, i, 0)] = -0.125;
+        a[at(i, 1, i, 1)] = 0.75;
+        for j in [i.wrapping_sub(1), i + 1] {
+            if j < n {
+                a[at(i, 0, j, 0)] = 0.1;
+                a[at(i, 1, j, 0)] = 0.05;
+            }
+        }
+    }
+    let original = Original::Linear(LinearModel::from_dense(Format::F64, n * c, &a, &vec![0.0; n * c]));
+    let places = Places::sequence(n).unwrap();
+    let devices = DeviceMapInput::from_nodes(3).unwrap();
+    let converted = sn::convert(&original, &places, &devices, &settings()).unwrap();
+    assert!(converted.direct && converted.sharing.shared);
+    assert_eq!((converted.model.values_in, converted.model.values_out), (2, 2));
+    assert_eq!(converted.kind, PlanKind::StructureNative);
+    // the summary has as many components as a place has values, within the limit
+    assert_eq!(converted.plan.global.as_ref().unwrap().summary_dimension, 2);
+    let x: Vec<f64> = (0..n * c).map(|k| ((k * 5 % 9) as f64 - 4.0) * 0.25).collect();
+    let run = converted.model.run(&x).unwrap();
+    for (got, want) in run.outputs.iter().zip(original.eval(&x).unwrap()) {
+        assert!((got - want).abs() <= 1e-14, "{got} {want}");
+    }
+    // an interface carries both values of every place read across it
+    let pair = &converted.decided.parts[0];
+    let i = &converted.plan.interfaces[0];
+    assert_eq!(i.exchange.bytes_a_to_b, pair.a_to_b.len() as u64 * 2 * 8);
+    // trained, with two values read and one given per place: the first value's rows of the same model
+    let rows: Vec<f64> = (0..n).flat_map(|i| a[(i * c) * (n * c)..(i * c + 1) * (n * c)].to_vec()).collect();
+    let narrower = Original::Linear(LinearModel::from_matrix(Format::F64, n, n * c, &rows, &vec![0.0; n]));
+    let s = Settings { direct_conversion: false, metric_threshold: None, max_steps: 30, hidden: 5, batch: 4, ..settings() };
+    let trained = sn::convert(&narrower, &places, &devices, &s).unwrap();
+    assert_eq!((trained.model.values_in, trained.model.values_out), (2, 1));
+    assert_eq!(trained.model.run(&x).unwrap().outputs.len(), n);
+    assert_eq!(trained.kind, PlanKind::StructureNative);
+    // a model whose values do not divide over the places is refused
+    let odd = Original::Linear(LinearModel::from_matrix(Format::F64, 7, 7, &vec![1.0; 49], &vec![0.0; 7]));
+    assert_eq!(sn::convert(&odd, &places, &devices, &settings()).unwrap_err().code.as_str(), "E_BAD_INPUT");
 }

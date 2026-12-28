@@ -1923,6 +1923,10 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         }
     }
     if let Some((u, s)) = missing.first() {
+        // a runtime that no device has is reported as what it is (the fallback's own error)
+        if let Some(e) = crate::fallback::no_runtime(*u as u64, s) {
+            return Err(e);
+        }
         let mut e = SplitError::no_sensor_device(*u as u64, s.clone());
         if let crate::error::Json::Object(details) = &mut e.details {
             use crate::error::Json;
@@ -3002,7 +3006,8 @@ impl Demand {
                     rate_hz: u.rate_hz,
                     pin: u.pin.clone(),
                     group: u.group,
-                    sensor: u.sensor.clone(),
+                    // a runtime the unit requires is a capability of the device, checked as a sensor is
+                    sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(crate::fallback::capability)),
                     zone: u.zone.clone(),
                     pos: u.pos,
                 })
@@ -3053,7 +3058,7 @@ impl Supply {
                 flops: whole(d.flops).max(1),
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
-                sensors: d.sensors.clone(),
+                sensors: crate::fallback::capabilities(&d.sensors, d.class),
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),

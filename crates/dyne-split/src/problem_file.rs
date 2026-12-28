@@ -36,6 +36,13 @@
 //! | `fourth_order` | `kappa` | |
 //! | `one_way_pair` | `alpha`, `alpha_source`, `gamma` | `[problem] source_every = 4` (1 if left out) |
 //!
+//! **A coefficient per place**: `alpha = { values = [0.5, 0.5, 0.01, ...] }`, one value per grid point, x fastest
+//! (the value on a face is the harmonic mean of its two points). `reference = 0.5` may be added: the value the
+//! base strength of the couplings is computed with (left out: the largest value). Values from a file are not read
+//! yet. `[problem] local_time_steps = true` lets the places where such a coefficient breaks the stability
+//! condition take several small steps within one step ([`crate::template::substeps`]) instead of stopping the
+//! problem as unstable.
+//!
 //! `[flow] velocity` becomes the speeds `u_x`, `u_y`, `u_z` and the instance's flow directions.
 //! `[flow] velocity_schedule = [[0, 10, 0], [50, -10, 0]]` gives a velocity that changes during the run: each row
 //! is a step and the velocity from that step on ([`ProblemFile::velocity_schedule`], run by
@@ -51,7 +58,9 @@
 //! **Initial values**: `[initial] pattern = "centre_block"` (1 in the central third of the grid along every axis,
 //! 0 elsewhere; this is also what a file without `[initial]` means) or `"zero"`. The pattern is kept in
 //! [`ProblemFile::initial`]; it is not part of the instance or of any hash, because it does not change the graph.
-//! For `poisson` the pattern is the right-hand side `f`.
+//! For `poisson` the pattern is the right-hand side `f`. In place of a pattern, `file = "initial.f64"` with
+//! `sha256 = "…"` names a file of one `f64` per grid point (8 bytes each, least significant byte first, x varies
+//! fastest); [`read_file`] loads and checks it, and [`ProblemFile::initial_state`] gives the values either way.
 //!
 //! **A shape from a file.** `[geometry] kind = "voxel_file"` with `file = "room.vox"` and `sha256 = "…"`: one
 //! byte per grid cell, cell `(x, y, z)` at `x + nx * (y + ny * z)`; 0 open space, 1 solid, 2 an opening. The
@@ -93,6 +102,11 @@ pub struct ProblemFile {
     /// The voxel file of the shape, when `[geometry] kind = "voxel_file"`: its path as written and its SHA-256.
     /// [`read_file`] loads it; after [`parse`] alone, give its bytes to [`ProblemFile::apply_voxels`].
     pub voxel: Option<VoxelFile>,
+    /// The file of the values before the first step, when `[initial] file = "…"`: its path as written and its
+    /// SHA-256. [`read_file`] loads it; after [`parse`] alone, give its bytes to [`ProblemFile::apply_initial`].
+    pub initial_file: Option<VoxelFile>,
+    /// The values of that file once loaded, one per grid point.
+    pub initial_values: Option<Vec<f64>>,
 }
 
 /// A voxel file named by a problem file.
@@ -105,6 +119,45 @@ pub struct VoxelFile {
 }
 
 impl ProblemFile {
+    /// Sets the values before the first step from the bytes of the file `[initial] file` names: one `f64` per
+    /// grid point, 8 bytes each, least significant byte first, point `(x, y, z)` at `x + nx * (y + ny * z)`. The
+    /// length must be 8 times the number of grid points, every value finite, and the SHA-256 the one the problem
+    /// file states; anything else is `E_BAD_INPUT`. The values are not part of the instance or of any hash.
+    pub fn apply_initial(&mut self, bytes: &[u8]) -> Result<(), GraphError> {
+        let Some(v) = &self.initial_file else {
+            return Err(GraphError::new("[initial]", "the problem does not name a file of initial values"));
+        };
+        let points: usize = self.instance.grid.iter().map(|&n| n as usize).product();
+        if bytes.len() != 8 * points {
+            return Err(GraphError::new(v.file.clone(), format!("the file has {} bytes and the grid has {points} points of 8 bytes", bytes.len())));
+        }
+        let found = crate::sha256::sha256_hex(bytes);
+        if found != v.sha256 {
+            return Err(GraphError::new(v.file.clone(), format!("the file's SHA-256 is {found}, the problem file states {}", v.sha256)));
+        }
+        let values: Vec<f64> = bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
+        if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+            return Err(GraphError::new(v.file.clone(), format!("the value of grid point {i} is not a finite number")));
+        }
+        self.initial_values = Some(values);
+        Ok(())
+    }
+
+    /// The values before the first step, one per grid point (x fastest): the file's when `[initial] file` is
+    /// given (it must have been loaded), the pattern's otherwise. For a problem with solid cells that have no
+    /// unit, pick the values of the grid points that have one.
+    pub fn initial_state(&self) -> Result<Vec<f64>, GraphError> {
+        if let Some(v) = &self.initial_values {
+            return Ok(v.clone());
+        }
+        if self.initial_file.is_some() {
+            return Err(GraphError::new("[initial]", "the file of initial values is named but was not loaded: read the problem with read_file, or give its bytes to apply_initial"));
+        }
+        let g = |a: usize| self.instance.grid.get(a).map_or(1, |&n| n as usize);
+        let points = g(0) * g(1) * g(2);
+        Ok((0..points).map(|p| self.initial.value(&self.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect())
+    }
+
     /// Sets the shape from the bytes of the voxel file: one byte per grid cell, cell `(x, y, z)` at
     /// `x + nx * (y + ny * z)` (x varies fastest); 0 is open space, 1 is solid, 2 is an opening (a door, a
     /// window: open like 0, kept apart in the file). The length must be the number of grid points and the
@@ -198,6 +251,9 @@ enum Val {
     List(Vec<String>),
     /// A list of lists of numbers.
     Rows(Vec<Vec<String>>),
+    /// `{ key = value, ... }` on one line.
+    Table(Vec<(String, Val)>),
+    Bool(bool),
 }
 
 fn bad<T>(line: usize, reason: impl Into<String>) -> Result<T, GraphError> {
@@ -227,6 +283,39 @@ fn value(s: &str, line: usize) -> Result<Val, GraphError> {
             Some(inner) if !inner.contains(['"', '\\']) => Ok(Val::Str(inner.to_string())),
             _ => bad(line, "a string is written \"like this\", without escapes"),
         };
+    }
+    if s == "true" || s == "false" {
+        return Ok(Val::Bool(s == "true"));
+    }
+    if let Some(rest) = s.strip_prefix('{') {
+        let Some(inner) = rest.strip_suffix('}') else { return bad(line, "a table in braces must close on the same line") };
+        // the entries, split at the commas outside lists
+        let mut entries = Vec::new();
+        let (mut depth, mut from) = (0i32, 0usize);
+        for (i, c) in inner.char_indices().chain([(inner.len(), ',')]) {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    let entry = inner[from..i].trim();
+                    from = i + 1;
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let Some((k, v)) = entry.split_once('=') else { return bad(line, "a table in braces holds `key = value` entries") };
+                    let k = k.trim();
+                    if entries.iter().any(|(e, _)| e == k) {
+                        return bad(line, format!("`{k}` is given twice"));
+                    }
+                    match value(v.trim(), line)? {
+                        Val::Table(_) => return bad(line, "a table in braces does not hold another"),
+                        v => entries.push((k.to_string(), v)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(Val::Table(entries));
     }
     if let Some(rest) = s.strip_prefix('[') {
         let Some(inner) = rest.strip_suffix(']') else { return bad(line, "a list must close on the same line") };
@@ -293,10 +382,13 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     let mut table = String::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     let (mut kind, mut grid, mut spacing, mut dt, mut steps) = (None, None, None, None, None);
-    let mut coefficients: Vec<(String, Rational)> = Vec::new();
+    // (name, the uniform or reference value, the values per grid point, line)
+    let mut coefficients: Vec<(String, Option<Rational>, Option<Vec<Rational>>, usize)> = Vec::new();
+    let mut local_time_steps = false;
     let mut boundary = Boundary::Insulated;
     let (mut source_every, mut initial) = (1u32, Initial::default());
     let (mut voxel_kind, mut voxel_path, mut voxel_hash): (bool, Option<String>, Option<String>) = (false, None, None);
+    let (mut initial_path, mut initial_hash, mut initial_pattern): (Option<String>, Option<String>, bool) = (None, None, false);
     // (kind or zone name, rows of whole numbers, line)
     let mut sensors: Vec<(String, Vec<Vec<u64>>, usize)> = Vec::new();
     let mut zones: Vec<(String, Vec<Vec<u64>>, usize)> = Vec::new();
@@ -351,6 +443,10 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
                 }
                 grid = Some(g);
             }
+            ("problem", "local_time_steps") => match &v {
+                Val::Bool(b) => local_time_steps = *b,
+                _ => return bad(line, "`local_time_steps` must be true or false"),
+            },
             ("problem", "spacing") => spacing = Some(rational(&v, line, key)?),
             ("problem", "dt") => dt = Some(rational(&v, line, key)?),
             ("problem", "steps") => match &v {
@@ -413,13 +509,47 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
                 });
             }
             ("initial", "pattern") => match Initial::from_name(string(&v, line, key)?) {
-                Some(i) => initial = i,
+                Some(i) => {
+                    initial = i;
+                    initial_pattern = true;
+                }
                 None => return bad(line, "`pattern` must be \"centre_block\" or \"zero\""),
             },
-            ("initial", "file") => return bad(line, "initial values are not read from files yet"),
+            ("initial", "file") => initial_path = Some(string(&v, line, key)?.to_string()),
+            ("initial", "sha256") => {
+                let h = string(&v, line, key)?;
+                if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                    return bad(line, "`sha256` must be 64 hexadecimal digits in lower case");
+                }
+                initial_hash = Some(h.to_string());
+            }
             ("coefficients", name) => match &v {
                 Val::Str(_) => return bad(line, format!("the coefficient `{name}` names a file; values per place are not read from files yet")),
-                _ => coefficients.push((name.to_string(), rational(&v, line, name)?)),
+                Val::Table(entries) => {
+                    let (mut reference, mut values) = (None, None);
+                    for (k, e) in entries {
+                        match (k.as_str(), e) {
+                            ("reference", e) => reference = Some(rational(e, line, "reference")?),
+                            ("values", Val::List(items)) => {
+                                let mut out = Vec::with_capacity(items.len());
+                                for it in items {
+                                    match Rational::parse(it) {
+                                        Some(r) => out.push(r),
+                                        None => return bad(line, "`values` holds non-negative numbers"),
+                                    }
+                                }
+                                values = Some(out);
+                            }
+                            ("values", _) => return bad(line, "`values` must be a list of numbers, one per grid point"),
+                            _ => return bad(line, format!("the coefficient `{name}` has the unknown entry `{k}` (`values`, `reference`)")),
+                        }
+                    }
+                    if values.is_none() {
+                        return bad(line, format!("the coefficient `{name}` needs `values`, one number per grid point"));
+                    }
+                    coefficients.push((name.to_string(), reference, values, line));
+                }
+                _ => coefficients.push((name.to_string(), Some(rational(&v, line, name)?), None, line)),
             },
             ("boundary", "kind") => match Boundary::from_name(string(&v, line, key)?) {
                 Some(b) => boundary = b,
@@ -449,8 +579,20 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
         dt.ok_or_else(|| missing("dt"))?,
     );
     instance.boundary = boundary;
-    for (name, value) in coefficients {
-        instance = instance.with(&name, value);
+    instance.local_time_steps = local_time_steps;
+    let points: usize = instance.grid.iter().map(|&n| n as usize).product();
+    for (name, reference, values, line) in coefficients {
+        match values {
+            None => instance = instance.with(&name, reference.expect("a uniform coefficient has its value")),
+            Some(values) => {
+                if values.len() != points {
+                    return bad(line, format!("the coefficient `{name}` has {} values for {points} grid points", values.len()));
+                }
+                // without a reference of its own: the largest value
+                let reference = reference.unwrap_or_else(|| values.iter().copied().max().expect("a grid has a point"));
+                instance.coefficients.insert(name, crate::template::Coefficient { reference, values: Some(values) });
+            }
+        }
     }
     if schedule.iter().any(|(_, v)| v.len() != instance.grid.len()) {
         return Err(GraphError::new("[flow]", "a row of `velocity_schedule` needs a step and one speed per axis of the grid"));
@@ -533,7 +675,13 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
         (false, None, None) => None,
         (false, _, _) => return Err(GraphError::new("[geometry]", "`file` and `sha256` belong to `kind = \"voxel_file\"`")),
     };
-    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial, velocity_schedule, voxel })
+    let initial_file = match (initial_path, initial_hash) {
+        (Some(_), _) if initial_pattern => return Err(GraphError::new("[initial]", "give `pattern` or `file`, not both")),
+        (Some(file), Some(sha256)) => Some(VoxelFile { file, sha256 }),
+        (None, None) => None,
+        _ => return Err(GraphError::new("[initial]", "`file` and `sha256` go together")),
+    };
+    Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial, velocity_schedule, voxel, initial_file, initial_values: None })
 }
 
 /// Reads a problem file from disk. A file that cannot be read is an `E_BAD_INPUT` too.
@@ -548,6 +696,11 @@ pub fn read_file(path: &std::path::Path) -> Result<ProblemFile, GraphError> {
         let at = path.parent().map_or_else(|| std::path::PathBuf::from(&v.file), |dir| dir.join(&v.file));
         let bytes = std::fs::read(&at).map_err(|e| GraphError::new(format!("{}", at.display()), format!("cannot read the voxel file: {e}")))?;
         problem.apply_voxels(&bytes)?;
+    }
+    if let Some(v) = problem.initial_file.clone() {
+        let at = path.parent().map_or_else(|| std::path::PathBuf::from(&v.file), |dir| dir.join(&v.file));
+        let bytes = std::fs::read(&at).map_err(|e| GraphError::new(format!("{}", at.display()), format!("cannot read the file of initial values: {e}")))?;
+        problem.apply_initial(&bytes)?;
     }
     Ok(problem)
 }
@@ -598,6 +751,66 @@ kind = "box"             # "box" | "voxel_file"
         let f = parse(&wave).unwrap();
         assert_eq!(f.instance.boundary, Boundary::Periodic);
         assert_eq!(f.graph().unwrap().graph.couplings().len(), 16 * 12 * 4);
+    }
+
+    /// A coefficient per place and the local time steps: the same instance as in code.
+    #[test]
+    fn a_coefficient_per_place() {
+        let r = |n, d| Rational::new(n, d).unwrap();
+        let text = "[problem]\nkind = \"heat\"\ngrid = [6]\nspacing = 1\ndt = 1\nsteps = 1\nlocal_time_steps = true\n\n[coefficients]\nalpha = { values = [0.25, 0.25, 0.25, 2, 0.125, 0.125], reference = 0.25 }\n";
+        let f = parse(text).unwrap();
+        let mut inst = ProblemInstance::new(&[6], r(1, 1), r(1, 1));
+        inst.local_time_steps = true;
+        let values = vec![r(1, 4), r(1, 4), r(1, 4), r(2, 1), r(1, 8), r(1, 8)];
+        inst.coefficients.insert("alpha".to_string(), crate::template::Coefficient { reference: r(1, 4), values: Some(values) });
+        assert_eq!(f.instance, inst);
+        let made = f.graph().unwrap();
+        assert_eq!(made.substeps, [1, 1, 1, 4, 1, 1]);
+        // the face between 1/4 and 2: the harmonic mean 4/9
+        assert_eq!(made.graph.coupling(2, 3).unwrap().strength(), r(4, 9));
+        // without a reference: the largest value
+        let plain = parse(&text.replace(", reference = 0.25", "").replace("local_time_steps = true\n", "")).unwrap();
+        assert_eq!(plain.instance.coefficients["alpha"].reference, r(2, 1));
+        assert!(!plain.instance.local_time_steps);
+        for (wrong, why) in [
+            ("alpha = { values = [0.25, 0.25] }", "6 grid points"),
+            ("alpha = { reference = 1 }", "needs `values`"),
+            ("alpha = { values = [1, 1, 1, 1, 1, 1], other = 2 }", "unknown entry"),
+            ("alpha = { values = [1, 1, 1, 1, 1, 1]", "close on the same line"),
+        ] {
+            let t = format!("[problem]\nkind = \"heat\"\ngrid = [6]\nspacing = 1\ndt = 1\nsteps = 1\n[coefficients]\n{wrong}\n");
+            let e = parse(&t).unwrap_err();
+            assert!(e.place == "line 8" && e.reason.contains(why), "{wrong}: {e}");
+        }
+    }
+
+    /// Initial values from a file: checked by length, hash and finiteness.
+    #[test]
+    fn initial_values_from_a_file() {
+        let values: Vec<f64> = (0..6).map(|i| 0.5 + i as f64).collect();
+        let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let hash = crate::sha256::sha256_hex(&bytes);
+        let text = |initial: &str| format!("[problem]\nkind = \"heat\"\ngrid = [3, 2]\nspacing = 1\ndt = 0.1\nsteps = 1\n[coefficients]\nalpha = 1\n[initial]\n{initial}\n");
+        let mut f = parse(&text(&format!("file = \"start.f64\"\nsha256 = \"{hash}\""))).unwrap();
+        assert!(f.initial_state().unwrap_err().reason.contains("not loaded"));
+        assert!(f.apply_initial(&bytes[..40]).unwrap_err().reason.contains("40 bytes"));
+        let mut other = bytes.clone();
+        other[0] ^= 1;
+        assert!(f.apply_initial(&other).unwrap_err().reason.contains("SHA-256"));
+        f.apply_initial(&bytes).unwrap();
+        assert_eq!(f.initial_state().unwrap(), values);
+        // the values are not part of the instance: the same graph as with a pattern
+        let plain = parse(&text("pattern = \"zero\"")).unwrap();
+        assert_eq!(f.instance, plain.instance);
+        assert_eq!(plain.initial_state().unwrap(), vec![0.0; 6]);
+        assert_eq!(parse(&text("")).unwrap().initial_state().unwrap(), [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        // a value that is not finite
+        let nan: Vec<u8> = (0..6).flat_map(|i| if i == 4 { f64::NAN } else { 1.0 }.to_le_bytes()).collect();
+        let mut g = parse(&text(&format!("file = \"start.f64\"\nsha256 = \"{}\"", crate::sha256::sha256_hex(&nan)))).unwrap();
+        assert!(g.apply_initial(&nan).unwrap_err().reason.contains("grid point 4"));
+        assert!(parse(&text("file = \"start.f64\"")).unwrap_err().reason.contains("go together"));
+        assert!(parse(&text(&format!("pattern = \"zero\"\nfile = \"start.f64\"\nsha256 = \"{hash}\""))).unwrap_err().reason.contains("not both"));
+        assert!(plain.clone().apply_initial(&bytes).is_err());
     }
 
     /// Every equation by name: the same graph and hashes from the file as from the same values in code.
@@ -659,7 +872,7 @@ kind = "box"             # "box" | "voxel_file"
         // the pattern does not change the graph or the instance
         assert_eq!(zero.graph().unwrap(), f.graph().unwrap());
         assert!(parse(&format!("{FILE}\n[initial]\npattern = \"waves\"\n")).is_err());
-        assert!(parse(&format!("{FILE}\n[initial]\nfile = \"u0.bin\"\n")).unwrap_err().reason.contains("not read from files yet"));
+        assert!(parse(&format!("{FILE}\n[initial]\nfile = \"u0.bin\"\n")).unwrap_err().reason.contains("go together"));
         assert!(parse(&FILE.replace("steps = 1000", "steps = 1000\nsource_every = 2")).is_err());
         assert!(parse(&format!("{FILE}\n[flow]\nvelocity = [1]\n")).is_err());
     }

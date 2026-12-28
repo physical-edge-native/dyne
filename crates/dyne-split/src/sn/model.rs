@@ -33,20 +33,21 @@ use crate::error::{SplitError, SplitResult};
 use crate::num::Format;
 use crate::sn::places::Places;
 
-/// One term of a linear `phi`: for a neighbour at the relative position `rel`, `own * (own value) + neighbor *
-/// (neighbour's value)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One term of a linear `phi`: for a neighbour at the relative position `rel`, `own * (own values) + neighbor *
+/// (neighbour's values)`. With several values per place `own` and `neighbor` are matrices, row by row:
+/// `m[o * values_in + c]` multiplies input value `c` for output value `o`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Term {
     pub rel: [f64; 3],
-    pub own: f64,
-    pub neighbor: f64,
+    pub own: Vec<f64>,
+    pub neighbor: Vec<f64>,
 }
 
-/// Linear weights: the output of a place is `own * (own value) + Σ phi + (value from outside) + g`, where a
-/// neighbour whose relative position is in no term adds nothing.
+/// Linear weights: the output of a place is `own * (own values) + Σ phi + (values from outside) + g`, where a
+/// neighbour whose relative position is in no term adds nothing. `own` is a matrix like a [`Term`]'s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearWeights {
-    pub own: f64,
+    pub own: Vec<f64>,
     pub terms: Vec<Term>,
 }
 
@@ -57,9 +58,9 @@ impl LinearWeights {
     }
 }
 
-/// Network weights. `phi` takes `(own value, neighbour's value, relative position: 3 numbers)` and gives a
-/// message; `psi` takes `(own value, the sum of the messages, the boundary's mark, the value from outside, the
-/// correction)` and gives the output.
+/// Network weights. `phi` takes `(own values, neighbour's values, relative position: 3 numbers)` and gives a
+/// message; `psi` takes `(own values, the sum of the messages, the boundary's mark, the values from outside, the
+/// correction)` and gives the output values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetWeights {
     pub phi: Network,
@@ -69,10 +70,15 @@ pub struct NetWeights {
     pub rel_scale: f64,
 }
 
-/// The inputs of `phi`.
-pub const PHI_INPUTS: usize = 5;
-/// The inputs of `psi` besides the summed message.
-pub const PSI_EXTRA_INPUTS: usize = 4;
+/// The number of inputs of `phi` for `values_in` values per place.
+pub const fn phi_inputs(values_in: usize) -> usize {
+    2 * values_in + 3
+}
+
+/// The number of inputs of `psi` besides the summed message.
+pub const fn psi_extra_inputs(values_in: usize, values_out: usize) -> usize {
+    values_in + values_out + 2
+}
 
 /// The weights of a place.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,16 +109,19 @@ impl Local {
     }
 }
 
-/// The summary of a part: component `k` is the mean over the part's places of `projection[k] * value`.
+/// The summary of a part: component `k` is the mean over the part's places of `Σ_c projection[k * values_in + c]
+/// * value c of the place`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
+    /// The summary's dimension.
+    pub dim: usize,
     pub projection: Vec<f64>,
 }
 
 impl Summary {
     /// The summary's dimension.
     pub fn dim(&self) -> usize {
-        self.projection.len()
+        self.dim
     }
 }
 
@@ -168,11 +177,16 @@ pub struct Model {
     /// The small model (part) that computes each place, and the number of small models.
     pub part_of_place: Vec<usize>,
     pub parts: usize,
+    /// How many values a place reads and how many it gives. Input element `p * values_in + c` is value `c` of
+    /// place `p`, and likewise for outputs.
+    pub values_in: usize,
+    pub values_out: usize,
     /// For every place its neighbours, in increasing order ([`crate::sn::Decided::place`]). The only part of the
     /// model that changes when neighbours are decided again.
     pub neighbors: Vec<Vec<usize>>,
-    /// The value that reaches each place from outside the domain (the boundary's value times its coefficient,
-    /// the original model's constant term). An input of the place, not a weight.
+    /// The values that reach each place from outside the domain (the boundary's value times its coefficient,
+    /// the original model's constant term), one per output value: `outside[p * values_out + o]`. Inputs of the
+    /// place, not weights.
     pub outside: Vec<f64>,
     pub local: Local,
     /// How many times the small models exchange values and compute: the output of one round is the input of the
@@ -190,7 +204,8 @@ pub struct Run {
     /// Every part's summary and correction (the correction is zero without a global model).
     pub summaries: Vec<Vec<f64>>,
     pub corrections: Vec<f64>,
-    /// The values that went from one small model to another: `(from part, to part, number of values)` summed over
+    /// The values that went from one small model to another: `(from part, to part, number of values)` (every value
+    /// of a place that is read counts) summed over
     /// the rounds, in increasing order. Only neighbours appear.
     pub exchanged: Vec<(usize, usize, u64)>,
 }
@@ -239,37 +254,55 @@ impl Model {
         (0..self.len()).filter(|&i| self.part_of_place[i] == p).collect()
     }
 
-    /// The output of place `i` from the values `u` of the places and the correction `g` of its part. Reads
-    /// `u[i]` and `u[j]` for the neighbours `j` of `i` only.
-    pub fn place_output(&self, i: usize, u: &[f64], g: f64) -> f64 {
+    /// The output values of place `i` from the values `u` of the places and the correction `g` of its part.
+    /// Reads the values of place `i` and of its neighbours only.
+    pub fn place_output(&self, i: usize, u: &[f64], g: f64) -> Vec<f64> {
         let n = self.format;
+        let (ci, co) = (self.values_in, self.values_out);
+        let of = |p: usize| &u[p * ci..(p + 1) * ci];
+        let own = of(i);
         match self.local.of(i) {
             Weights::Linear(w) => {
-                let mut sum = 0.0f64;
+                let mut sum = vec![0.0f64; co];
                 for &j in &self.neighbors[i] {
                     if let Some(t) = w.term(self.places.relative(i, j)) {
-                        sum = n.add(sum, n.add(n.mul(t.own, u[i]), n.mul(t.neighbor, u[j])));
+                        let other = of(j);
+                        for o in 0..co {
+                            let a = n.sum_products(t.own[o * ci..(o + 1) * ci].iter().copied().zip(own.iter().copied()));
+                            let b = n.sum_products(t.neighbor[o * ci..(o + 1) * ci].iter().copied().zip(other.iter().copied()));
+                            sum[o] = n.add(sum[o], n.add(a, b));
+                        }
                     }
                 }
-                n.add(n.add(n.add(n.mul(w.own, u[i]), sum), self.outside[i]), g)
+                (0..co)
+                    .map(|o| {
+                        let d = n.sum_products(w.own[o * ci..(o + 1) * ci].iter().copied().zip(own.iter().copied()));
+                        n.add(n.add(n.add(d, sum[o]), self.outside[i * co + o]), g)
+                    })
+                    .collect()
             }
             Weights::Net(w) => {
                 let m = w.phi.layers.last().map_or(0, |l| l.n_out);
                 let mut sum = vec![0.0f64; m];
+                let mut z = Vec::with_capacity(phi_inputs(ci));
                 for &j in &self.neighbors[i] {
                     let rel = self.places.relative(i, j);
-                    let message = forward(&w.phi, &[u[i], u[j], n.div(n.round(rel[0]), w.rel_scale), n.div(n.round(rel[1]), w.rel_scale), n.div(n.round(rel[2]), w.rel_scale)]);
+                    z.clear();
+                    z.extend_from_slice(own);
+                    z.extend_from_slice(of(j));
+                    z.extend(rel.iter().map(|&r| n.div(n.round(r), w.rel_scale)));
+                    let message = forward(&w.phi, &z);
                     for (s, v) in sum.iter_mut().zip(&message) {
                         *s = n.add(*s, *v);
                     }
                 }
-                let mut q = Vec::with_capacity(m + PSI_EXTRA_INPUTS);
-                q.push(u[i]);
+                let mut q = Vec::with_capacity(m + psi_extra_inputs(ci, co));
+                q.extend_from_slice(own);
                 q.extend_from_slice(&sum);
                 q.push(if self.places.boundary[i] { 1.0 } else { 0.0 });
-                q.push(self.outside[i]);
+                q.extend_from_slice(&self.outside[i * co..(i + 1) * co]);
                 q.push(g);
-                forward(&w.psi, &q)[0]
+                forward(&w.psi, &q)
             }
         }
     }
@@ -281,14 +314,23 @@ impl Model {
             .map(|p| {
                 let own = self.places_of(p);
                 let count = n.round(own.len().max(1) as f64);
-                self.summary.projection.iter().map(|&w| n.div(n.sum(own.iter().map(|&i| n.mul(w, u[i]))), count)).collect()
+                let ci = self.values_in;
+                (0..self.summary.dim)
+                    .map(|k| {
+                        let row = &self.summary.projection[k * ci..(k + 1) * ci];
+                        n.div(n.sum(own.iter().flat_map(|&i| row.iter().zip(&u[i * ci..(i + 1) * ci]).map(move |(&w, &v)| n.mul(w, v)))), count)
+                    })
+                    .collect()
             })
             .collect()
     }
 
     fn check_input(&self, x: &[f64]) -> SplitResult<()> {
-        if x.len() != self.len() {
-            return Err(SplitError::bad_input("input", format!("{} values for {} places", x.len(), self.len())));
+        if x.len() != self.len() * self.values_in {
+            return Err(SplitError::bad_input("input", format!("{} values for {} places of {} values each", x.len(), self.len(), self.values_in)));
+        }
+        if self.rounds > 1 && self.values_in != self.values_out {
+            return Err(SplitError::bad_input("rounds", "more than one round needs as many output values per place as input values"));
         }
         Ok(())
     }
@@ -329,12 +371,12 @@ impl Model {
         let mut exchanged: Vec<(usize, usize, u64)> = Vec::new();
         for &(from, to, _) in &sent {
             match exchanged.last_mut() {
-                Some(e) if e.0 == from && e.1 == to => e.2 += u64::from(self.rounds),
-                _ => exchanged.push((from, to, u64::from(self.rounds))),
+                Some(e) if e.0 == from && e.1 == to => e.2 += u64::from(self.rounds) * self.values_in as u64,
+                _ => exchanged.push((from, to, u64::from(self.rounds) * self.values_in as u64)),
             }
         }
         for _ in 0..self.rounds {
-            u = (0..self.len()).map(|i| self.place_output(i, &u, corrections[self.part_of_place[i]])).collect();
+            u = (0..self.len()).flat_map(|i| self.place_output(i, &u, corrections[self.part_of_place[i]])).collect();
         }
         Ok(Run { outputs: u, summaries, corrections: corrections.to_vec(), exchanged })
     }

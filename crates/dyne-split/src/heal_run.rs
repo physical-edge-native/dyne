@@ -86,24 +86,42 @@ pub trait Stepper {
     }
 }
 
-/// A built-in solver as a [`Stepper`]. Today `heat` only: its state is its values, so a run can go on from any
-/// step. (`wave`, `vibration` and `lbm` need a built-in run that continues from a given state.)
+/// A built-in solver (`heat`, `wave`, `vibration`, `lbm`) as a [`Stepper`], on the built-in run that continues
+/// from a given state ([`crate::builtin_run::run_builtin_from`]).
+///
+/// A state holds per unit: the value (`heat`); the value and the value one step earlier (`wave`, `vibration`:
+/// two numbers per unit, because the next step needs both); the 19 populations (`lbm`).
 pub struct BuiltinStepper {
     pub kind: String,
     pub instance: crate::template::ProblemInstance,
+    /// One value per unit, as the problem gives them (`lbm`: the density).
     pub initial: Vec<f64>,
 }
 
 impl BuiltinStepper {
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
-        if file.kind != "heat" {
-            return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" cannot yet go on from a saved step; heat can", file.kind)));
+        if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
+            return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
         }
         let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
         let n = g(0) * g(1) * g(2);
-        let initial = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
+        let pattern = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]));
+        // the same initial values as `dyne run`: for lbm the pattern is a small change of the density 1
+        let initial = if file.kind == "lbm" { pattern.map(|x| 1.0 + 0.01 * x).collect() } else { pattern.collect() };
         Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
+    }
+
+    fn leapfrog(&self) -> bool {
+        self.kind == "wave" || self.kind == "vibration"
+    }
+
+    fn pack(&self, st: &crate::builtin_run::BuiltinState) -> Vec<f64> {
+        if self.leapfrog() {
+            st.values.iter().zip(&st.previous).flat_map(|(&v, &p)| [v, p]).collect()
+        } else {
+            st.values.clone()
+        }
     }
 }
 
@@ -111,15 +129,27 @@ impl Stepper for BuiltinStepper {
     fn units(&self) -> usize {
         self.initial.len()
     }
+    fn width(&self) -> usize {
+        match self.kind.as_str() {
+            "wave" | "vibration" => 2,
+            "lbm" => 19,
+            _ => 1,
+        }
+    }
     fn initial(&self) -> Vec<f64> {
-        self.initial.clone()
+        self.pack(&crate::builtin_run::BuiltinState::initial(&self.kind, &self.initial))
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
         crate::builtin_run::check_form(&self.kind, plan)
     }
-    fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        let mut run = crate::builtin_run::run_builtin(&self.kind, &self.instance, state, Some(table), 1)?;
-        Ok(run.states.pop().expect("one step was asked for"))
+    fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        let before = if self.leapfrog() {
+            crate::builtin_run::BuiltinState { step, values: state.iter().step_by(2).copied().collect(), previous: state.iter().skip(1).step_by(2).copied().collect() }
+        } else {
+            crate::builtin_run::BuiltinState { step, values: state.to_vec(), previous: Vec::new() }
+        };
+        let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &before, Some(table), 1)?;
+        Ok(self.pack(&after))
     }
 }
 
@@ -219,6 +249,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     queued: Vec<Rewrite>,
     /// Every plan that was put in place, with the index of its entry in [`RunStats::switches`].
     installed: Vec<(usize, PartitionPlan)>,
+    /// For leaving units out while running: the whole graph and the split of another graph.
+    suspend: Option<(crate::coupling::CouplingGraph, GraphSplitFn<'a>)>,
 }
 
 /// A wrong computation, for trying out the record.
@@ -243,9 +275,17 @@ pub struct Drops {
     pub network: Option<String>,
 }
 
-fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
-    Ok(plan.part_of_units(n)?.into_iter().map(|p| plan.parts[p].device.clone()).collect())
+fn alloc_format(e: &SplitError) -> String {
+    std::format!("{}: {}", e.code.as_str(), e.message)
 }
+
+/// The device of every unit; the empty name for a suspended unit.
+fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
+    Ok(crate::suspend::part_of_units(plan, n)?.into_iter().map(|p| plan.parts.get(p).map(|x| x.device.clone()).unwrap_or_default()).collect())
+}
+
+/// The split of another graph over a device map, for leaving units out ([`crate::heal::Suspend`]).
+pub type GraphSplitFn<'a> = Box<dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError> + 'a>;
 
 impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Starts `prepared` (made by [`prepare_with`] with `split` for `devices`) at step 0. `mode` is the plan's
@@ -254,7 +294,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let plan = &prepared.partitioned.plan;
         stepper.accepts(plan)?;
         let n = stepper.units();
-        let table = plan.exchange_table(&prepared.partitioned.demand)?;
+        let table = crate::suspend::exchange_table(plan, &prepared.partitioned.demand)?;
         let owner = owners(plan, n)?;
         let mode = plan.mode.clone();
         let keeper = ResourceKeeper::new(devices, heal.clone(), clock)?;
@@ -289,9 +329,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             sent: BTreeMap::new(),
             queued: Vec::new(),
             installed: Vec::new(),
+            suspend: None,
             prepared,
         };
         run.sums = run.part_sums();
+        run.note_suspended();
         Ok(run)
     }
 
@@ -299,6 +341,29 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     pub fn with_memory_share(mut self, share: (u64, u64)) -> Self {
         self.memory_share = share;
         self
+    }
+
+    /// Lets the plans made while running leave out units that no alive device can take (a unit pinned to a lost
+    /// device, a unit whose sensor is gone): they are suspended, their neighbours go on with the last values, and
+    /// `W_DEGRADED` is reported until a device that can take them is back. `graph` is the whole graph the plan
+    /// was made from; `split` splits the graph of the units that stay.
+    pub fn with_suspension(mut self, graph: crate::coupling::CouplingGraph, split: GraphSplitFn<'a>) -> Self {
+        self.suspend = Some((graph, split));
+        self
+    }
+
+    /// Opens or closes the degraded stretch of suspended units to match the running plan.
+    fn note_suspended(&mut self) {
+        let units: Vec<u64> = self.plan().suspended.iter().map(|s| s.0).collect();
+        let open = self.stats.degraded.iter().rposition(|d| d.reason == "suspended" && d.until_step.is_none());
+        if open.is_some_and(|i| self.stats.degraded[i].units == units) {
+            return;
+        }
+        let at = self.step;
+        self.close_degraded("suspended", at);
+        if !units.is_empty() {
+            self.open_degraded("suspended", units);
+        }
     }
 
     /// External inputs, asked for once per step. A step that is run again after going back gets the recorded
@@ -445,8 +510,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     /// The plan with its fallback plans for the devices as the keeper sees them now.
     fn prepare_now(&self) -> Result<Prepared, SplitError> {
-        let heal = HealSettings { allow_no_fallback: true, ..self.heal.clone() };
-        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split)
+        // while running, a unit nobody can take is suspended, never an error
+        let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), ..self.heal.clone() };
+        let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, split: &**split });
+        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref())
     }
 
     /// Puts `next` in place of the running plan at the current step.
@@ -454,10 +521,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let plan = &next.partitioned.plan;
         self.stepper.accepts(plan)?;
         let n = self.stepper.units();
-        let table = plan.exchange_table(&next.partitioned.demand)?;
+        let table = crate::suspend::exchange_table(plan, &next.partitioned.demand)?;
         let owner = owners(plan, n)?;
         let moved = owner.iter().zip(&self.owner).filter(|(a, b)| a != b).count() as u64;
-        self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved });
+        self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved, devices: plan.parts.iter().map(|p| p.device.clone()).collect() });
         self.table = table;
         self.owner = owner;
         self.prepared = next;
@@ -467,6 +534,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         self.record.plan_changed(self.step, &self.table.part);
         self.sums = self.part_sums();
+        self.note_suspended();
         if self.plan().global.is_some() {
             let at = self.step;
             self.close_degraded("no_global", at);
@@ -561,8 +629,15 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             // it carried no part: the plan is made again like after any other change
             return self.rebuild(Cause::DeviceLost(device.to_string()), at_ns);
         };
-        let Some(fallback) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device).cloned() else {
-            return Err(SplitError::no_fallback(device, "the device is a single point of failure of the running plan"));
+        let fallback = match self.prepared.fallbacks.iter().find(|f| f.failed_device == device).cloned() {
+            Some(f) => f,
+            // no plan was prepared for this loss: if units may be suspended, the plan is made now, with the units
+            // only this device could take left out
+            None if self.suspend.is_some() => {
+                let p = self.prepare_now().map_err(|e| SplitError::no_fallback(device, alloc_format(&e)))?;
+                crate::heal::Fallback { failed_device: device.to_string(), path: crate::heal::fallback_path(device), checkpoint_on: p.checkpoint_on.clone(), partitioned: p.partitioned, unreachable: Vec::new() }
+            }
+            None => return Err(SplitError::no_fallback(device, "the device is a single point of failure of the running plan")),
         };
         let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
         // the fallback plan as the plan to run; its own fallback plans are made after the switch
@@ -604,7 +679,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         };
         let (new, old) = (&next.partitioned.plan, self.plan());
         if new.same_split(old) {
-            self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0 });
+            self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices: old.parts.iter().map(|p| p.device.clone()).collect() });
             // the fallback plans are kept up to date all the same
             self.prepared.fallbacks = next.fallbacks;
             self.prepared.single_points = next.single_points;
@@ -626,6 +701,32 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             other => self.rebuild(other.clone(), r.at_ns),
         }
+    }
+
+    /// Puts a plan made elsewhere in place of the running one, by the same procedure as any other switch: for
+    /// a caller that decides the interfaces itself (the neighbours of small models, decided again when the
+    /// resource changes). The plan must be for the same graph. If its parts and interfaces equal the running
+    /// plan's, nothing is switched, a [`Switch`] with `changed: false` is recorded and `false` is returned.
+    /// Otherwise every device switches at one step (the next step in the exact mode, the next step plus the
+    /// margin in the realtime mode) and `true` is returned. The fallback plans of the plan that ran are dropped;
+    /// they are made again at the next change of `resource.yaml`.
+    pub fn install_plan(&mut self, plan: PartitionPlan, cause: Cause) -> Result<bool, SplitError> {
+        let now = self.keeper.clock().now_ns();
+        let old = self.plan();
+        if plan.parts == old.parts && plan.interfaces == old.interfaces {
+            let devices = old.parts.iter().map(|p| p.device.clone()).collect();
+            self.stats.switches.push(Switch { step: self.step, at_ns: now, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices });
+            return Ok(false);
+        }
+        let partitioned = Partitioned { plan, ..self.prepared.partitioned.clone() };
+        let checkpoint_on = partitioned.plan.parts.iter().map(|p| p.checkpoint_on.clone()).collect();
+        let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new() };
+        if self.mode == "realtime" {
+            self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: None, decided_ns: now });
+        } else {
+            self.install(next, cause, SwitchTo::Rebuilt, now)?;
+        }
+        Ok(true)
     }
 
     /// Tells the run that the plan must be made again for a reason the keeper does not see (the flow turned).
@@ -679,7 +780,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             return Ok(Progress::Switched(self.step));
         }
         // the exact mode waits for every device of the plan; the realtime mode goes on with the last values
-        let missing = self.frozen.iter().any(|&f| f);
+        // (a suspended unit has no device to wait for)
+        let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
         if missing && self.mode != "realtime" {
             return Ok(Progress::Waiting);
         }

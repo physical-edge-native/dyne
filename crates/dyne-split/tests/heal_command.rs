@@ -100,6 +100,20 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     assert!(stats.contains("\"rollbacks\":[{\"noticed_at_step\":21,\"to_step\":16}]"), "{stats}");
     assert!(stats.contains("\"switches\":[{\"step\":16,") && stats.contains("\"cause\":\"device_lost\",\"device\":\"b\",\"to\":\"fallback\",\"revision\":2,\"changed\":true"), "{stats}");
     assert!(stats.contains("\"plan\":\"replans/0001-step-16.json\"") && stats.contains("\"changed\":false"), "{stats}");
+    // every device that goes on switched at that step; and the largest value after every step is there
+    assert!(stats.contains("\"moved_units\":") && stats.contains("\"devices\":[\"a\",\"c\"]"), "{stats}");
+    let maxima = stats.split("\"step_max\":[").nth(1).unwrap().split(']').next().unwrap();
+    assert_eq!(maxima.split(',').count(), 40);
+    // a wave problem runs under self-healing too
+    std::fs::write(dir.join("wave.toml"), "[problem]\nkind = \"wave\"\ngrid = [10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 20\n\n[coefficients]\nc = 20\n").unwrap();
+    let wave = dir.join("wave-out");
+    ok(&["partition", s(&dir.join("wave.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&wave), "--checkpoint-interval", "8"]);
+    std::fs::write(dir.join("wave-runtime.yaml"), "events:\n  - {step: 12, stop_device: b}\n").unwrap();
+    let ran = ok(&["run", s(&wave), "--runtime", s(&dir.join("wave-runtime.yaml")), "--verify-single"]);
+    assert!(ran.contains("2 parts ran 20 steps") && ran.contains("equal to one device bit for bit: yes"), "{ran}");
+    // the same hash as the plain run prints
+    let plain_wave = ok(&["run", s(&wave)]);
+    assert_eq!(ran.lines().next().unwrap().rsplit(' ').next(), plain_wave.lines().find(|l| l.contains("sha256 of the final values")).unwrap().rsplit(' ').next());
     // the plan that was put in place is the fallback plan, and resource.yaml says what was observed
     let installed = read(&out.join("replans/0001-step-16.json"));
     assert_eq!(installed, read(&out.join("fallback/without-b.json")));
@@ -207,5 +221,39 @@ fn observations_rewrite_resource_yaml_and_an_unchanged_plan_is_not_switched() {
     // a runtime file with an unknown key is refused
     std::fs::write(dir.join("bad.yaml"), "events:\n  - {step: 1, explode: a}\n").unwrap();
     fails(&["run", s(&out), "--runtime", s(&dir.join("bad.yaml"))], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_global_components_actor_stops_and_the_parts_go_on_without_it() {
+    let dir = scratch("global");
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [10, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("poisson.toml")), "--devices", "4", "-o", s(&out)]);
+    let count = |stats: &str| stats.split("\"iterations\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap();
+    // nothing happens: the plain iteration, with its history
+    std::fs::write(dir.join("none.yaml"), "version: 1\n").unwrap();
+    ok(&["run", s(&out), "--runtime", s(&dir.join("none.yaml")), "--stats", s(&dir.join("whole.json"))]);
+    let whole = read(&dir.join("whole.json"));
+    assert!(whole.contains("\"global_lost_after\":null") && whole.contains("\"status\":[]") && whole.contains("\"converged\":true"), "{whole}");
+    // the actor stops after 3 iterations: degraded is reported, the solve still converges, in more iterations
+    std::fs::write(dir.join("stop.yaml"), "events:\n  - {after_iteration: 3, stop_global_actor: true}\n").unwrap();
+    let o = dyne(&["run", s(&out), "--runtime", s(&dir.join("stop.yaml")), "--stats", s(&dir.join("lost.json"))]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("\"code\":\"W_DEGRADED\""));
+    assert!(text(&o.stdout).contains("stopped after iteration 3") && text(&o.stdout).contains("tolerance: yes"), "{}", text(&o.stdout));
+    let lost = read(&dir.join("lost.json"));
+    assert!(lost.contains("\"global_lost_after\":3") && lost.contains("\"code\":\"W_DEGRADED\",\"iteration\":3") && lost.contains("\"converged\":true"), "{lost}");
+    assert!(lost.contains("\"degraded\":[{\"from_iteration\":3,\"until_iteration\":null,\"reason\":\"no_global\"}]"), "{lost}");
+    assert!(count(&lost) > count(&whole), "{} against {}", count(&lost), count(&whole));
+    // one residual per iteration, the first three the same as with the global component; sweeps for each of the 4 parts
+    let history = |stats: &str| stats.split("\"residual_norm\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(history(&lost).len() as u64, count(&lost));
+    assert_eq!(history(&lost)[..3], history(&whole)[..3]);
+    assert_eq!(lost.matches("\"sweeps\":").count(), 5);
+    // a plan without a global component has no actor to stop
+    let alone = dir.join("alone");
+    ok(&["partition", s(&dir.join("poisson.toml")), "--devices", "1", "-o", s(&alone)]);
+    fails(&["run", s(&alone), "--runtime", s(&dir.join("stop.yaml"))], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }
