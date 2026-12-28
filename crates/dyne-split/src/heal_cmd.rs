@@ -16,6 +16,7 @@
 //! clock: mock                 # mock (default: time moves by step_s per round) or system
 //! step_s: 0.01                # mock time per round
 //! heartbeat_interval_s: 0.1   # and heartbeat_timeout_s, poll_interval_s, switch_margin_steps, summary_interval
+//! move_threshold_m: 1         # a device whose heartbeat says it moved this far has moved: the split is made again
 //! flow_turn_degrees: 45       # a flow: the split is made again when the mean direction stayed this far from
 //! flow_turn_steps: 100        # the direction at the split for this many steps in a row
 //! drop_rate: 0.1              # interface messages lost at the first try: with seed, or
@@ -339,7 +340,9 @@ fn check_names(rt: &Runtime, devices: &DeviceMapInput, units: usize, flow: bool)
     }
     for e in &rt.events {
         match &e.action {
-            Action::Stop(d) | Action::Start(d) | Action::Hold(d, _) | Action::Beat(d, _) => device(d, &e.place)?,
+            Action::Stop(d) | Action::Start(d) | Action::Hold(d, _) => device(d, &e.place)?,
+            // a heartbeat may come from a device nobody listed: it is counted and changes nothing
+            Action::Beat(..) => {}
             Action::LoseMessages(n, _) | Action::Strength(n, _) => network(n, &e.place)?,
             Action::DeviceYaml(_) => {}
         }
@@ -411,7 +414,7 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     let place = path.display().to_string();
     let root = yaml(path)?;
     let Value::Map(map) = &root.value else { return Err(bad(&place, "a mapping of settings is expected")) };
-    const KNOWN: [&str; 18] = ["flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
+    const KNOWN: [&str; 19] = ["move_threshold_m", "flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
     if let Some((k, v)) = map.iter().find(|(k, _)| !KNOWN.contains(&k.as_str())) {
         return Err(bad(&std::format!("{place} line {}", v.line), std::format!("unknown setting {k:?}")));
     }
@@ -440,6 +443,12 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     heal.switch_margin_steps = number(&root, "switch_margin_steps", &place)?.unwrap_or(heal.switch_margin_steps);
     heal.summary_interval = number(&root, "summary_interval", &place)?.unwrap_or(heal.summary_interval);
     heal.undelivered_limit = number(&root, "undelivered_limit", &place)?.unwrap_or(heal.undelivered_limit);
+    if let Some(m) = number::<f64>(&root, "move_threshold_m", &place)? {
+        if !(m > 0.0 && m.is_finite()) {
+            return Err(bad(&std::format!("{place}: move_threshold_m"), std::format!("a distance above 0 m, not {m}")));
+        }
+        heal.move_threshold_m = m;
+    }
     heal.flow_turn_degrees = number(&root, "flow_turn_degrees", &place)?.unwrap_or(heal.flow_turn_degrees);
     heal.flow_turn_steps = number(&root, "flow_turn_steps", &place)?.unwrap_or(heal.flow_turn_steps);
     rt.drops.rate = number(&root, "drop_rate", &place)?.unwrap_or(0.0);
@@ -615,7 +624,8 @@ fn number_json(x: f64) -> String {
 /// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
-/// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `status[] = {code, step, at_s, message}`.
+/// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `strangers` (heartbeats of devices the device map does not list,
+/// by their name), `status[] = {code, step, at_s, message}`.
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
     let s = |x: &str| Json::Str(x.to_string()).to_json();
     let secs = |ns: u64| number_json(ns as f64 / NS_PER_S as f64);
@@ -656,6 +666,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"flow_resplits\":{},", stats.switches.iter().filter(|w| w.cause == crate::heal::Cause::FlowTurned).count());
     out += &std::format!("\"traffic\":{},", stats.traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json));
+    out += &std::format!("\"strangers\":{{{}}},", stats.strangers.iter().map(|(id, n)| std::format!("{}:{n}", s(id))).collect::<Vec<_>>().join(","));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{}}}\n", list(status.collect()));
     out
@@ -693,8 +704,15 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
         let steps = file.steps;
         return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", if arithmetic == Arithmetic::F32 { PROBLEM_F32 } else { "problem" }), Some(steps)));
     }
-    if dir.join("model.dynm").exists() || dir.join("body.xml").exists() {
-        return Err(SplitError::mode_unsupported("self-healing run", "a network or a joint tree cannot yet be run under self-healing; a built-in problem and a coupling graph can"));
+    // what has a computation of its own is not a graph given directly, whose units only count their steps
+    let other = [
+        ("a dense network (inference)", dir.join("model.dynm").exists()),
+        ("a joint tree", dir.join("body.xml").exists()),
+        ("an ONNX model (inference)", crate::commands::onnx_of(dir)?.is_some()),
+        ("a converted model", crate::sn::run::is_converted(dir) || crate::sn::inherit::is_inherited(dir)),
+    ];
+    if let Some((what, _)) = other.iter().find(|x| x.1) {
+        return Err(SplitError::mode_unsupported("self-healing run", std::format!("{what} cannot yet be run under self-healing; a problem file, the training of a network or of an ONNX model, and a coupling graph given directly can")));
     }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     let stepper = CountingStepper::new(&Demand::from_graph(&graph))?;
@@ -864,6 +882,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     }
     let sha = crate::sha256::sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
     let mut text = std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n");
+    for (id, n) in &stats.strangers {
+        text += &std::format!("{n} heartbeats of {id}, which the device map does not list: ignored\n");
+    }
     text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
     for w in &stats.warnings {
         std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
