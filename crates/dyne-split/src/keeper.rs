@@ -52,6 +52,37 @@ pub fn file_source(path: impl AsRef<Path>) -> DeviceMapSource {
 pub struct Heartbeat {
     pub pos: Option<[Signed; 3]>,
     pub zone: Option<String>,
+    /// What the device is, as `device.yaml` would say it. A device the map does not list joins with it
+    /// (REQ-HEAL-9); without it, it is only counted ([`ResourceKeeper::strangers`]). A listed device's is not
+    /// looked at: the user's file says what that device is.
+    pub declares: Option<Declaration>,
+}
+
+/// A device's own declaration, with the networks it is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    device: crate::device_map::DeviceDecl,
+    networks: Vec<String>,
+}
+
+impl Declaration {
+    /// From the settings of a device as one item of `device.yaml`'s `devices` has them, without its `id`:
+    /// `{class: cpu, memory_bytes: 1000000}`. `E_BAD_INPUT` for what `device.yaml` would not take.
+    pub fn new(id: &str, settings: &str, networks: Vec<String>) -> Result<Declaration, SplitError> {
+        let inside = settings.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(|| SplitError::bad_input("declares", "the settings of a device are expected: {class: …}"))?;
+        let quoted = id.replace('\\', "\\\\").replace('"', "\\\"");
+        let map = crate::device_map::DeviceMap::parse(&std::format!("devices:\n  - {{id: \"{quoted}\", {inside}}}\n"))?;
+        let device = map.devices.into_iter().next().ok_or_else(|| SplitError::bad_input("declares", "one device is expected"))?;
+        Ok(Declaration { device, networks })
+    }
+
+    /// `map` with this device. `E_BAD_INPUT` for a network that is not in it.
+    pub fn onto(&self, map: &crate::device_map::DeviceMap) -> Result<crate::device_map::DeviceMap, SplitError> {
+        if let Some(n) = self.networks.iter().find(|n| !map.networks.iter().any(|x| &x.id == *n)) {
+            return Err(SplitError::bad_input("networks", std::format!("there is no network {n:?}")));
+        }
+        Ok(with_joined(map, std::slice::from_ref(self)))
+    }
 }
 
 /// The current resource of a running system. See the module's description.
@@ -76,6 +107,23 @@ pub struct ResourceKeeper<C: Clock> {
     reports: Vec<Report>,
     bad_device_maps: u64,
     strangers: BTreeMap<String, u64>,
+    /// Devices that joined by their own declaration, and that `device.yaml` does not list.
+    joined: Vec<Declaration>,
+}
+
+/// `map` with the devices of `joined` that it does not list. A network that is not in the map (any more) is left out.
+fn with_joined(map: &crate::device_map::DeviceMap, joined: &[Declaration]) -> crate::device_map::DeviceMap {
+    let mut map = map.clone();
+    for j in joined {
+        if map.devices.iter().any(|d| d.id == j.device.id) {
+            continue;
+        }
+        for net in map.networks.iter_mut().filter(|n| j.networks.contains(&n.id)) {
+            net.devices.push(j.device.id.clone());
+        }
+        map.devices.push(j.device.clone());
+    }
+    map
 }
 
 /// So many arrivals in a row put a network's observed strength back to the declared one.
@@ -95,7 +143,7 @@ impl<C: Clock> ResourceKeeper<C> {
         let heard_ns = resource.devices.iter().map(|d| (d.id.clone(), now)).collect();
         let next_poll_ns = now + settings.poll_interval_ns;
         let devices = DeviceMapInput { observed: None, ..devices };
-        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new() })
+        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new(), joined: Vec::new() })
     }
 
     /// Reads `device.yaml` from `source` once per polling interval.
@@ -181,6 +229,9 @@ impl<C: Clock> ResourceKeeper<C> {
         let mut joined = None;
         if !self.resource.devices.iter().any(|d| d.id == device) {
             joined = self.read(Cause::DeviceJoined(device.to_string()))?;
+            if let (Some(declares), false) = (&beat.declares, self.resource.devices.iter().any(|d| d.id == device)) {
+                joined = self.join(device, declares)?;
+            }
             if !self.resource.devices.iter().any(|d| d.id == device) {
                 *self.strangers.entry(device.to_string()).or_insert(0) += 1;
                 return Ok(joined.into_iter().collect());
@@ -298,6 +349,28 @@ impl<C: Clock> ResourceKeeper<C> {
         &self.strangers
     }
 
+    /// A device that is not listed joins with what it says of itself. A declaration that does not fit the map (a
+    /// network that does not exist) is reported and changes nothing.
+    fn join(&mut self, device: &str, declares: &Declaration) -> Result<Option<Rewrite>, SplitError> {
+        let now = self.clock.now_ns();
+        let mut resource = self.resource.clone();
+        let map = match declares.onto(&self.devices.map).and_then(|map| resource.refresh(&map).map(|_| map)) {
+            Ok(map) if declares.device.id == device => map,
+            Ok(_) => return Err(SplitError::bad_input("heartbeat", std::format!("the declaration is of {:?}, the heartbeat of {device:?}", declares.device.id))),
+            Err(e) => {
+                self.reports.push(Report { step: 0, at_ns: now, code: "E_BAD_INPUT".to_string(), message: std::format!("{device} cannot join: {}", e.message) });
+                return Ok(None);
+            }
+        };
+        self.joined.retain(|j| j.device.id != device);
+        self.joined.push(declares.clone());
+        self.resource = resource;
+        // (the user's file, its text and its hash stay what they are)
+        self.devices.map = map;
+        self.heard_ns.insert(device.to_string(), now);
+        Ok(Some(self.changed(Cause::DeviceJoined(device.to_string()))?))
+    }
+
     fn read(&mut self, cause: Cause) -> Result<Option<Rewrite>, SplitError> {
         let Some(source) = self.source.as_mut() else { return Ok(None) };
         let now = self.clock.now_ns();
@@ -314,6 +387,8 @@ impl<C: Clock> ResourceKeeper<C> {
         // (Resource::refresh); a file whose text changed but declares the same changes nothing
         let read = text.and_then(|t| {
             let input = DeviceMapInput::from_yaml(&t)?;
+            // a device that joined by its own word stays until the file lists it
+            let input = DeviceMapInput { map: with_joined(&input.map, &self.joined), ..input };
             let mut resource = self.resource.clone();
             let changed = resource.refresh(&input.map)?;
             Ok((input, resource, changed))
@@ -365,7 +440,7 @@ devices:
     }
 
     fn at(x: &str, y: &str) -> Heartbeat {
-        Heartbeat { pos: Some([Signed::parse(x).unwrap(), Signed::parse(y).unwrap(), Signed::ZERO]), zone: None }
+        Heartbeat { pos: Some([Signed::parse(x).unwrap(), Signed::parse(y).unwrap(), Signed::ZERO]), ..Heartbeat::default() }
     }
 
     #[test]
@@ -423,7 +498,7 @@ devices:
         assert_eq!(k.resource().revision, 2);
         // measured from the recorded position from now on
         assert!(k.heartbeat("a", &at("0.6", "0")).unwrap().is_empty());
-        let zone = Heartbeat { pos: None, zone: Some("lab".to_string()) };
+        let zone = Heartbeat { zone: Some("lab".to_string()), ..Heartbeat::default() };
         assert_eq!(k.heartbeat("a", &zone).unwrap().len(), 1);
         assert_eq!(k.resource().devices[0].observed.zone.as_deref(), Some("lab"));
         assert!(k.heartbeat("a", &zone).unwrap().is_empty());

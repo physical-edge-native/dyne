@@ -104,3 +104,20 @@ fn a_room_that_divides_evenly_is_cut_into_equal_boxes() {
     walled.solid = Some(vec![false; 32 * 32 * 16]);
     assert!(plan_blocks(&walled, 4, &DeviceMapInput::from_nodes(2).unwrap(), &Settings::default(), &PlanOptions::default()).is_err());
 }
+
+/// The large room is computed in 64 bits, so devices of another format stop the run, by name.
+#[test]
+fn devices_in_another_format_stop_the_run() {
+    let inst = room([16, 8, 8], Boundary::Insulated);
+    let map = |format: &str| format!("networks:\n  - {{id: lan, kind: wired, devices: [first, second]}}\ndevices:\n  - {{id: first, class: gpu, memory_bytes: 250000{format}}}\n  - {{id: second, class: gpu, memory_bytes: 250000{format}}}\n");
+    for (format, runs) in [(", numeric: f64", true), ("", false), (", numeric: q15.16", false)] {
+        let devices = DeviceMapInput::from_yaml(&map(format)).unwrap();
+        let (blocks, made) = plan_blocks(&inst, 4, &devices, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        assert_eq!(made.plan.parts.len(), 2);
+        let ran = run_blocks(&inst, &blocks, &made, &density, 2, 0);
+        match ran {
+            Ok(_) => assert!(runs, "{format}"),
+            Err(e) => assert!(!runs && e.code == dyne_split::error::ErrorCode::ModeUnsupported && (e.message.contains("`first`") || e.message.contains("`second`")), "{format}: {}", e.to_json()),
+        }
+    }
+}
