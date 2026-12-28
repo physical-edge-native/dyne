@@ -52,8 +52,11 @@ pub use dyne_wire::abi::split::*;
 
 /// Most vertices one device runs: 2048 for heat and waves, 256 in the build with the network (issue #437: its
 /// network has 171 vertices in all; the smaller arrays bring the device build to 2 pages of linear memory).
-#[cfg(not(feature = "mlp"))]
+#[cfg(not(any(feature = "mlp", feature = "small")))]
 pub const OWN_MAX: usize = 2048;
+/// See above: the build for small parts, one page of linear memory (issue #561).
+#[cfg(all(feature = "small", not(feature = "mlp")))]
+pub const OWN_MAX: usize = 1024;
 /// See above: the build with the network.
 #[cfg(feature = "mlp")]
 pub const OWN_MAX: usize = 256;
@@ -64,8 +67,11 @@ pub const LINK_MAX: usize = 170;
 /// a device holds or receives. A wider range falls back to binary searches. Sized so that the table (2 bytes per
 /// entry) adds no 64 KiB page of linear memory to the device build (8 KiB stack): 8 KiB here, 4 KiB in the build
 /// with the network (whose plans span a few hundred vertices).
-#[cfg(not(feature = "mlp"))]
+#[cfg(not(any(feature = "mlp", feature = "small")))]
 pub const SLOT_MAX: usize = 4096;
+/// See above: the build for small parts.
+#[cfg(all(feature = "small", not(feature = "mlp")))]
+pub const SLOT_MAX: usize = 2048;
 /// See above: the build with the network.
 #[cfg(feature = "mlp")]
 pub const SLOT_MAX: usize = 2048;

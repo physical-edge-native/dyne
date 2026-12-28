@@ -220,3 +220,42 @@ fn every_run_takes_the_small_steps_or_refuses() {
         }
     }
 }
+
+/// Two blocks that do not touch, one needing two small steps and one three: each takes its own number, the split run
+/// equals the single one, and the recorded value is the largest over both. Blocks that touch take the larger one.
+#[test]
+fn regions_that_do_not_touch_take_small_steps_of_their_own() {
+    let (nx, ny) = (16usize, 8usize);
+    let made = |second: std::ops::Range<usize>| {
+        let kind: Vec<u32> = (0..nx * ny).map(|p| if !(2..5).contains(&(p / nx)) { 1 } else if (2..5).contains(&(p % nx)) { 2 } else if second.contains(&(p % nx)) { 3 } else { 1 }).collect();
+        // alpha dt / dx²: 1/8, 15/32 (over two steps 15/64) and 5/8 (over three 5/24); the limit is 1/4
+        let values = kind.iter().map(|&k| [r(5, 16), r(75, 64), r(25, 16)][k as usize - 1]).collect();
+        let mut inst = ProblemInstance::new(&[nx as u32, ny as u32], r(1, 20), r(1, 1000));
+        inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: Some(values) });
+        inst.boundary = Boundary::Insulated;
+        inst.local_time_steps = true;
+        (inst, kind)
+    };
+    let t = builtin_template("heat").unwrap();
+    let (inst, kind) = made(9..12);
+    assert_eq!(substeps(&t, &inst).unwrap()[0], kind);
+    let check = check_stability(&t, &inst, true).unwrap();
+    assert_eq!((check.max_substeps, check.evidence[0].value), (3, r(15, 64)));
+    let graph = builtin("heat", &inst).unwrap().graph;
+    let group = |p: usize| graph.units()[p].group;
+    assert!(group(2 * nx + 2).is_some() && group(2 * nx + 9).is_some() && group(2 * nx + 2) != group(2 * nx + 9));
+    let initial = start(nx * ny);
+    let one = run_heat_multirate_single(&inst, &initial, 200).unwrap();
+    let (lo, hi) = initial.iter().fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+    assert!(one.iter().flatten().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12));
+    let (a, b): (f64, f64) = (initial.iter().sum(), one[199].iter().sum());
+    assert!((a - b).abs() < 1e-10 * a.abs(), "the total moved from {a} to {b}");
+    let map = DeviceMapInput::from_yaml(&devices(2)).unwrap();
+    let part = partition_instance(&t, &inst, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let table = part.plan.exchange_table(&part.demand).unwrap();
+    let split = run_heat_multirate(&inst, &initial, Some(&table), 200).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert!(split.states == one && split.measured.iter().any(|m| m.bytes > 0));
+    // the two blocks side by side are one region
+    let (inst, kind) = made(5..8);
+    assert_eq!(substeps(&t, &inst).unwrap()[0], kind.iter().map(|&k| if k > 1 { 3 } else { 1 }).collect::<Vec<_>>());
+}

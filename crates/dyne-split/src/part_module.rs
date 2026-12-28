@@ -26,6 +26,10 @@
 //! sends fewer bytes than the plan states, never more. The bits and the conservation of the total are the same: both
 //! sides of a cut face compute the same flux from the same two values.
 //!
+//! **Memory.** The library carries the solver in two builds, for parts of up to 1024 and up to 2048 units, both with
+//! a stack of 8 KiB: a module declares one or two pages of 64 KiB, the least that holds its part
+//! ([`module_memory`], [`memory_for`]). A solver given by the caller is used as it is.
+//!
 //! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
 //! solid cells; fixed point for heat only. `node-esp32` does not read the section: it takes the same configuration
 //! as a message, of at most 4 KB ([`crate::board::MAX_CONFIG_BYTES`]).
@@ -121,6 +125,10 @@ fn find_section(bytes: &[u8]) -> Result<Option<(usize, &[u8])>, SplitError> {
 /// `E_BAD_INPUT` when `actor` is not a module of its own; `E_MODE_UNSUPPORTED` when a part is beyond the solver's
 /// limits or mixes number formats.
 pub fn part_modules(actor: &[u8], model: &MixedDiffusion, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    linear_modules(Solver::Given(actor), model, split)
+}
+
+fn linear_modules(actor: Solver<'_>, model: &MixedDiffusion, split: &Split) -> Result<Vec<PartModule>, SplitError> {
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     let mut first = std::vec![None; nd];
     for (v, &d) in split.device.iter().enumerate().take(model.problem().len()) {
@@ -145,6 +153,10 @@ pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Res
 /// [`crate::builtin_run::run_builtin_single_in`]. The solver is told by a model number of its own, so one built
 /// before it knew `f32` refuses the configuration.
 pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    flux_modules(Solver::Given(actor), arithmetic, file, split)
+}
+
+fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
     use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX, MODEL_FLUX_SINGLE};
     let solver = match arithmetic {
         Arithmetic::F64 => MODEL_FLUX,
@@ -173,8 +185,8 @@ fn no(why: String) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the parts cannot run as WebAssembly modules: {why}"))
 }
 
-fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>, format: &dyn Fn(usize) -> Option<Q>) -> Result<Vec<PartModule>, SplitError> {
-    if find_section(actor)?.is_some() {
+fn modules(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>, format: &dyn Fn(usize) -> Option<Q>) -> Result<Vec<PartModule>, SplitError> {
+    if find_section(actor.for_part(MAX_OWN)?)?.is_some() {
         return Err(bad("actor", "this module is a part already; give the solver as it was built"));
     }
     if split.device.len() != p.len() {
@@ -194,21 +206,20 @@ fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -
             }
         }
     }
-    Ok(list
-        .iter()
+    list.iter()
         .map(|c| {
             let text = section_text(c);
             let mut content = Vec::new();
             leb(SECTION.len(), &mut content);
             content.extend_from_slice(SECTION.as_bytes());
             content.extend_from_slice(text.as_bytes());
-            let mut bytes = actor.to_vec();
+            let mut bytes = actor.for_part(c.own.len())?.to_vec();
             bytes.push(0);
             leb(content.len(), &mut bytes);
             bytes.extend_from_slice(&content);
-            PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes }
+            Ok(PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes })
         })
-        .collect())
+        .collect()
 }
 
 /// `cfg`: the pairs for `dyne_cfg`, in order, every value a whole number; `links`: per face, the link's number and
@@ -358,21 +369,135 @@ pub(crate) fn takes_module(d: &crate::device_map::DeviceDecl) -> bool {
     d.class == crate::device_map::DeviceClass::Mcu || matches!(d.numeric, Some(crate::device_map::Numeric::Fixed { .. }))
 }
 
+/// The most units a part may have for the solver's smaller build (its feature `small`).
+pub const SMALL_OWN: usize = 1024;
+
+/// What a module asks of the device it runs on, in bytes ([`module_memory`]). The runtime needs more for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleMemory {
+    /// The linear memory the module declares: whole pages of 65536 bytes. A runtime allocates this when it loads it.
+    pub linear: u64,
+    /// The part of it that holds the stack and the static data (state, message buffers, tables); 0 when the module
+    /// does not say (it does not export `__heap_base`).
+    pub used: u64,
+    /// The module itself: code, constants, and the part's configuration.
+    pub code: u64,
+}
+
+impl ModuleMemory {
+    /// What the device must hold: the linear memory and the module.
+    pub fn total(&self) -> u64 {
+        self.linear + self.code
+    }
+}
+
+/// Reads what a module asks for from its bytes.
+pub fn module_memory(bytes: &[u8]) -> Result<ModuleMemory, SplitError> {
+    if !bytes.starts_with(b"\0asm\x01\0\0\0") {
+        return Err(bad("module", "not a WebAssembly module (version 1)"));
+    }
+    let short = || bad("module", "the module ends inside a section");
+    let (mut linear, mut globals, mut heap_base) = (None, Vec::new(), None);
+    let mut at = 8;
+    while at < bytes.len() {
+        let id = bytes[at];
+        at += 1;
+        let size = read_leb(bytes, &mut at).ok_or_else(short)?;
+        let end = at.checked_add(size).filter(|&e| e <= bytes.len()).ok_or_else(short)?;
+        let mut i = at;
+        let section = &bytes[..end];
+        match id {
+            // memories: a count, then per memory the flags and the smallest number of pages
+            5 if read_leb(section, &mut i).ok_or_else(short)? > 0 => {
+                i += 1;
+                linear = Some(65536 * read_leb(section, &mut i).ok_or_else(short)? as u64);
+            }
+            // globals: type, mutability, and here always one constant of 32 bits; read until something else comes
+            6 => {
+                for _ in 0..read_leb(section, &mut i).ok_or_else(short)? {
+                    if section.get(i) != Some(&0x7F) || section.get(i + 2) != Some(&0x41) {
+                        break;
+                    }
+                    i += 3;
+                    globals.push(read_leb(section, &mut i).ok_or_else(short)? as u64);
+                    i += 1;
+                }
+            }
+            // exports: a name, a kind (3: a global) and an index
+            7 => {
+                for _ in 0..read_leb(section, &mut i).ok_or_else(short)? {
+                    let len = read_leb(section, &mut i).ok_or_else(short)?;
+                    let name = i.checked_add(len).and_then(|e| section.get(i..e)).ok_or_else(short)?;
+                    i += len;
+                    let kind = *section.get(i).ok_or_else(short)?;
+                    i += 1;
+                    let index = read_leb(section, &mut i).ok_or_else(short)?;
+                    if kind == 3 && name == b"__heap_base" {
+                        heap_base = Some(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    let linear = linear.ok_or_else(|| bad("module", "the module declares no memory of its own"))?;
+    Ok(ModuleMemory { linear, used: heap_base.and_then(|i| globals.get(i).copied()).unwrap_or(0), code: bytes.len() as u64 })
+}
+
+/// What the module of a part of `units` units will ask for, before it is made; its configuration, a few bytes per
+/// run of units and per distinct initial value, comes on top. `None` for a part larger than the solver holds.
+pub fn memory_for(units: usize) -> Result<Option<ModuleMemory>, SplitError> {
+    if units > MAX_OWN {
+        return Ok(None);
+    }
+    module_memory(solver_for(units)?).map(Some)
+}
+
+/// The build of this library's solver for a part of `units` units: the smallest that holds it.
+pub fn solver_for(units: usize) -> Result<&'static [u8], SplitError> {
+    static SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_actor_small.wasm"));
+    let large = built()?;
+    Ok(if units <= SMALL_OWN { SMALL } else { large })
+}
+
 /// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library
 /// (`build.rs` builds `crates/split-actor`). `E_BAD_INPUT` with the reason and the way to build it when it is not
 /// there.
 pub fn solver(given: Option<&[u8]>) -> Result<&[u8], SplitError> {
-    static BUILT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_actor.wasm"));
     match given {
         Some(actor) => Ok(actor),
-        None if !BUILT.is_empty() => Ok(BUILT),
-        None => Err(bad(
-            "the solver for microcontrollers",
-            format!(
-                "it is not part of this build ({}); install its target with `rustup target add wasm32-unknown-unknown` and build dyne-split again, or build crates/split-actor (cargo build --release --target wasm32-unknown-unknown) and name the file with --actor",
-                env!("DYNE_SOLVER_MISSING")
-            ),
-        )),
+        None => built(),
+    }
+}
+
+fn built() -> Result<&'static [u8], SplitError> {
+    static BUILT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_actor.wasm"));
+    if !BUILT.is_empty() {
+        return Ok(BUILT);
+    }
+    Err(bad(
+        "the solver for microcontrollers",
+        format!(
+            "it is not part of this build ({}); install its target with `rustup target add wasm32-unknown-unknown` and build dyne-split again, or build crates/split-actor (cargo build --release --target wasm32-unknown-unknown) and name the file with --actor",
+            env!("DYNE_SOLVER_MISSING")
+        ),
+    ))
+}
+
+/// Which solver a part's module is made from: the caller's for every part, or this library's build for its size.
+#[derive(Clone, Copy)]
+enum Solver<'a> {
+    Given(&'a [u8]),
+    Own,
+}
+
+impl<'a> Solver<'a> {
+    fn for_part(self, units: usize) -> Result<&'a [u8], SplitError> {
+        match self {
+            Solver::Given(actor) => Ok(actor),
+            Solver::Own => solver_for(units),
+        }
     }
 }
 
@@ -389,12 +514,19 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
     if chosen.is_empty() {
         return Ok(());
     }
-    let actor = solver(actor)?;
+    let actor = match actor {
+        Some(given) => Solver::Given(given),
+        None => {
+            solver(None)?;
+            Solver::Own
+        }
+    };
     made.modules.clear();
     match modules_of(&made.plan, made.demand.units.len(), file, actor) {
         Ok(mut modules) => {
             modules.retain(|m| chosen.contains(&m.part));
             record_modules(&mut made.plan, &mut made.artifacts, &modules)?;
+            state_what_modules_send(made, &chosen);
             made.modules = modules.into_iter().map(|m| (m.path, m.bytes)).collect();
         }
         Err(e) if e.code == crate::error::ErrorCode::ModeUnsupported => {
@@ -413,8 +545,40 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
     Ok(())
 }
 
+/// For every interface counted in fluxes with a module at one end: a decision that says what the module sends there,
+/// which is values both ways (see "What is sent" in the module's description).
+fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]) {
+    for (i, info) in made.plan.interfaces.iter().zip(&made.matching.interfaces) {
+        let ends: Vec<String> = [i.a, i.b].iter().filter(|p| chosen.contains(p)).map(|p| p.to_string()).collect();
+        if i.exchange.form != crate::plan::Form::Flux || ends.is_empty() {
+            continue;
+        }
+        let bytes = |values: usize| (8 * values as u64).to_string();
+        made.plan.decisions.push(crate::plan::Decision {
+            interface: Some(i.id),
+            rule: "REQ-EXC-2".to_string(),
+            source: std::vec!["device".to_string()],
+            evidence: std::vec![
+                ("module_parts".to_string(), ends.join(",")),
+                ("module_form".to_string(), "values".to_string()),
+                ("module_bytes_a_to_b".to_string(), bytes(info.a_to_b.units.len())),
+                ("module_bytes_b_to_a".to_string(), bytes(info.b_to_a.units.len())),
+            ],
+            alternatives: Vec::new(),
+            text: format!(
+                "Part(s) {} have a WebAssembly module, and modules send values both ways: {} from part {} and {} from part {} per exchange. Each side then works out the flux of a cut face from the same two values. The interface's form and bytes are those of `dyne run`, where the owner sends the flux.",
+                ends.join(", "),
+                info.a_to_b.units.len(),
+                i.a,
+                info.b_to_a.units.len(),
+                i.b
+            ),
+        });
+    }
+}
+
 /// The module of every part of `plan`, a plan of the problem `file` with `units` units.
-fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: &[u8]) -> Result<Vec<PartModule>, SplitError> {
+fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: Solver<'_>) -> Result<Vec<PartModule>, SplitError> {
     let mut device = std::vec![0usize; units];
     let mut formats = std::vec![None; units];
     let mut single = 0;
@@ -435,9 +599,9 @@ fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: &[u
         return Err(no("some parts compute in f32 and others do not; the two sides of a cut would not compute the same flux".to_string()));
     }
     if formats.iter().all(Option::is_none) {
-        flux_part_modules_in(actor, if single > 0 { Arithmetic::F32 } else { Arithmetic::F64 }, file, &split)
+        flux_modules(actor, if single > 0 { Arithmetic::F32 } else { Arithmetic::F64 }, file, &split)
     } else {
-        part_modules(actor, &MixedDiffusion::new(file, formats)?, &split)
+        linear_modules(actor, &MixedDiffusion::new(file, formats)?, &split)
     }
 }
 
@@ -462,7 +626,9 @@ pub fn modules_text(made: &crate::plan::Partitioned) -> String {
     let mut text = String::new();
     for part in &made.plan.parts {
         if let Some((name, bytes)) = made.modules.iter().find(|(name, _)| Some(name) == part.artifact.as_ref()) {
-            text += &format!("part {} on {}: {name} ({} bytes)\n", part.id, part.device, bytes.len());
+            text += &format!("part {} on {}: {name} ({} bytes)", part.id, part.device, bytes.len());
+            text += &module_memory(bytes).map_or(String::new(), |m| format!(", asks for {} bytes of memory", m.linear));
+            text += "\n";
         }
     }
     for note in made.plan.analysis.notes.iter().filter(|n| n.starts_with("no artifact for part(s) ")) {
