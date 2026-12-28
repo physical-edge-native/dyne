@@ -1139,7 +1139,7 @@ if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unkno
     && cargo build --release --quiet --target wasm32-unknown-unknown --features mlp --target-dir target-mlp \
        >> ../../target/ci-split-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
-  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits; one module per part: heat in fixed point and f64 bit-exact against MixedDiffusion, heat, wave and vibration in f64 and in f32 bit-exact against run_builtin_single_in)"
+  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits; one module per part: heat in fixed point and f64 bit-exact against MixedDiffusion, heat, wave and vibration in f64 and in f32 bit-exact against run_builtin_single_in; transport by a flow in both against GridSolver)"
 else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi

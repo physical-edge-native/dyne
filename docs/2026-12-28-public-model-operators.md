@@ -228,9 +228,20 @@ The coupling graph of the whole models, with one unit per token or image row (re
 at most 1,142 MiB. The split run of that plan on the exported inputs has the bits of one device and held at most
 747 MiB, in one process for all four devices.
 
-One training step of the whole SmolVLA with stochastic gradient descent needs, by count and without having been run,
-22.8 GB on one device: weights 1.6 GB, their gradients 1.6 GB, the values kept for the backward pass 19.5 GB, and 0.1 GB
-for the error terms held at one time (15.9 GB if every one were kept to the end of the step).
+One training step of the whole SmolVLA (batch 1, plain gradient descent) was run on one device: 754 s, at most 4,054 MiB.
+It keeps few values: `--recompute 16` lets the step compute them again, in 16 segments, when the backward pass needs them.
+By count a step needs, with the weights (1.57 GB) and their gradients (as much):
+
+| | values and error terms at the fullest moment | all together |
+|---|---:|---:|
+| every value the backward pass reads is kept | 11.1 GB | 14.3 GB |
+| `--recompute 4` | 3.6 GB | 6.7 GB |
+| `--recompute 8` | 1.9 GB | 5.0 GB |
+| `--recompute 16` | 0.9 GB | 4.1 GB |
+
+The targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
+model learns. That computing values again gives the same bits is checked on Depth Anything 3 small and on small models; the
+step of SmolVLA that keeps every value does not fit the computer used (15 GiB).
 
 ## Reproducing
 

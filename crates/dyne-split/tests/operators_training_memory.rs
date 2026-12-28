@@ -74,8 +74,9 @@ fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state()
         // the whole model, by kind: 959 weights; 64 inputs, 4 x 256 results of the convolutions and their Relu, 3 outputs
         let m = training_memory(&g, optimizer);
         assert_eq!((m.weights, m.gradients, m.optimizer_state), (4 * 959, 4 * 959, 4 * 959 * state));
-        // the most error terms at one time are those of two neighbouring results of 256
-        assert_eq!((m.activations, m.backward_pass), (4 * 1091, 4 * 512));
+        // the fullest moment is the backward computation of the dense layer: every value is still to be read, and there are
+        // the error terms of the 3 outputs and of the last Relu's 256 results
+        assert_eq!((m.activations, m.backward_pass), (4 * 1091, 4 * 259));
         // on one part, the units and every shared block once are exactly that
         let one_part = vec![0usize; t.graph.units().len()];
         assert_eq!(t.part_memory(&one_part, 1), [m.total()]);
@@ -93,10 +94,11 @@ fn a_shared_kernel_is_kept_with_gradient_and_state_by_every_part_that_reads_it()
     let bytes = model(&[node("Conv", &["x", "w"], "y", &[])], &[tensor("w", &[1, 1, 1, 2], &[0.5, -0.25], true)], &[1, 1, 1, 4], true);
     let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
     let t = training_coupling(&g, &Options::new(hz()), Optimizer::Adam).unwrap();
-    // (8 bytes of value each, held to the end of the step at position 2, and an output's error term in the backward pass)
+    // (8 bytes of value each: the inputs from position 0, the outputs from 1, all to the backward computation at 2, where an
+    // output has its error term)
     assert!(t.graph.units().iter().all(|u| u.memory == 0));
     let rows = |u: u64| t.graph.held().iter().filter(|h| h.unit == u).map(|h| (h.bytes, h.first, h.last)).collect::<Vec<_>>();
-    assert_eq!((rows(0), rows(4)), (vec![(8, 0, 2)], vec![(8, 0, 2), (8, 2, 2)]));
+    assert_eq!((rows(0), rows(4)), (vec![(8, 0, 2)], vec![(8, 1, 2), (8, 2, 2)]));
     assert_eq!((t.shared[0].bytes, t.shared[0].trainable), (16 * 4, true));
     assert_eq!(training_memory(&g, Optimizer::Adam).total(), 16 * 4 + 7 * 8 + 3 * 8);
     assert_eq!(t.part_memory(&[0, 0, 1, 1, 0, 1, 1], 2), [2 * 8 + 16 + 64, 2 * 8 + 2 * 16 + 64]);
@@ -135,9 +137,12 @@ fn a_split_step_holds_no_more_than_the_graph_says() {
         let whole = sgd_step(&g, &inputs, &targets, 0.1).unwrap();
         let memory = training_memory(&g, Optimizer::Sgd);
         let one = sgd_step_split(&g, &vec![0; g.points()], &inputs, &targets, 0.1).unwrap();
-        assert_eq!(one.most_error_bytes, [memory.backward_pass], "{name}");
+        // values and error terms at the fullest moment
+        assert_eq!(one.most_held_bytes, [memory.activations + memory.backward_pass], "{name}");
         let every: u64 = g.nodes.iter().filter(|n| !g.values[n.out].int).map(|n| g.values[n.out].len() as u64 * g.format.bytes()).sum();
         assert!(memory.backward_pass < every, "{name}: {} of {every}", memory.backward_pass);
+        // and values are given back in time
+        assert!(memory.activations < one.memory_bytes[0] - one.stored_bytes[0], "{name}");
         for grain in [Grain::Element, Grain::Along { axis: 0 }, Grain::Along { axis: 1 }] {
             let t = training_coupling(&g, &Options { grain, ..Options::new(hz()) }, Optimizer::Sgd).unwrap();
             let (n, demand) = (t.graph.units().len(), Demand::from_graph(&t.graph));
@@ -149,11 +154,12 @@ fn a_split_step_holds_no_more_than_the_graph_says() {
                 let planned = demand.part_memory(&of_unit, parts);
                 if parts == 1 {
                     // exactly: the values, the error terms, the weights and the constants the units read, the gradients
-                    assert_eq!(run.memory_bytes[0] + run.most_error_bytes[0] + memory.gradients, planned[0], "{name}, {grain:?}");
+                    assert_eq!(run.stored_bytes[0] + run.most_held_bytes[0] + memory.gradients, planned[0], "{name}, {grain:?}");
                 }
                 for d in 0..run.devices {
                     // (the gradients of the weights a device reads come on top)
-                    let held = run.memory_bytes[d] + run.most_error_bytes[d];
+                    assert!(run.most_held_bytes[d] <= run.memory_bytes[d] - run.stored_bytes[d] + run.most_error_bytes[d]);
+                    let held = run.stored_bytes[d] + run.most_held_bytes[d];
                     assert!(held <= planned[d], "{name}, {grain:?}, part {d} of {parts}: {held} held, {} said", planned[d]);
                     fewer += u32::from(held < planned[d]);
                 }
@@ -161,6 +167,71 @@ fn a_split_step_holds_no_more_than_the_graph_says() {
         }
     }
     assert!(fewer > 0);
+}
+
+/// Values computed again instead of kept: the bits, the messages and the update of the step that keeps them, less memory, and
+/// more work; the step holds what the graph says, or less.
+#[test]
+fn values_computed_again_give_the_same_step_in_less_memory() {
+    use dyne_split::oprun::{sgd_advance_in, Devices};
+    use dyne_split::optrain::{schedule, training_memory_in, Task};
+    // a deep network of convolutions with residual paths, an encoder, a graph network
+    let deep = {
+        let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.4).collect::<Vec<_>>(), false);
+        let pads = ints_attr("pads", &[1, 1, 1, 1]);
+        let (mut nodes, mut constants, mut last) = (Vec::new(), Vec::new(), "x".to_string());
+        for k in 0..8u64 {
+            let (c, r, s, kernel) = (format!("c{k}"), format!("r{k}"), format!("s{k}"), format!("w{k}"));
+            nodes.extend([node("Conv", &[&last, &kernel], &c, &[pads.clone()]), node("Tanh", &[&c], &r, &[]), node("Add", &[&r, &last], &s, &[])]);
+            constants.push(w(&kernel, &[2, 2, 3, 3], k + 1));
+            last = s;
+        }
+        nodes.push(node("GlobalAveragePool", &[&last], "y", &[]));
+        model(&nodes, &constants, &[1, 2, 6, 5], false)
+    };
+    for (name, bytes) in [("deep", deep), ("encoder", encoder(4, false, true)), ("graph network", graph_network(true))] {
+        let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+        let double = g.format.bytes() == 8;
+        let some = |v: usize, seed: u64| input(&g.values[v].dims, seed, double);
+        let inputs: Vec<_> = g.inputs.iter().enumerate().map(|(k, &v)| some(v, 90 + k as u64)).collect();
+        let targets: Vec<_> = g.outputs.iter().enumerate().map(|(k, &v)| some(v, 70 + k as u64)).collect();
+        let whole = sgd_advance_in(&g, None, &inputs, &targets, 0.1, 0).unwrap().0;
+        let kept = training_memory(&g, Optimizer::Sgd);
+        assert_eq!(training_memory_in(&g, Optimizer::Sgd, 1), kept);
+        for segments in [2usize, 3, 6] {
+            let what = format!("{name}, {segments} segments");
+            let step = schedule(&g, segments);
+            let again = step.tasks.iter().filter(|t| matches!(t, Task::Again(_))).count();
+            assert_eq!((again, step.tasks.len()), (step.again.iter().filter(|&&a| a).count(), 2 * g.nodes.len() + again));
+            assert!(again > 0, "{what}");
+            let memory = training_memory_in(&g, Optimizer::Sgd, segments);
+            assert!(memory.total() < kept.total(), "{what}: {} of {}", memory.total(), kept.total());
+            assert!(sgd_advance_in(&g, None, &inputs, &targets, 0.1, segments).unwrap().0.same_bits(&whole), "{what}");
+            for grain in [Grain::Element, Grain::Along { axis: 1 }] {
+                let options = Options { grain, ..Options::new(hz()) };
+                let (plain, t) = (training_coupling(&g, &options, Optimizer::Sgd).unwrap(), training_coupling(&g, &Options { recompute: segments, ..options }, Optimizer::Sgd).unwrap());
+                let work = |c: &dyne_split::opcoupling::OpCoupling| c.graph.units().iter().map(|u| u.compute).sum::<u64>();
+                assert!(work(&t) > work(&plain) && t.graph.sends() == plain.graph.sends());
+                let (n, demand) = (t.graph.units().len(), Demand::from_graph(&t.graph));
+                for parts in [1usize, 2, 3, 5] {
+                    let of_unit: Vec<usize> = (0..n).map(|u| if parts == 5 { u * 7 % 5 } else { u * parts / n }).collect();
+                    let devices = t.device_of_point(&of_unit).unwrap();
+                    let (step, run) = sgd_advance_in(&g, Some(Devices::from(&devices)), &inputs, &targets, 0.1, segments).unwrap();
+                    let (_, plain_run) = sgd_advance_in(&g, Some(Devices::from(&devices)), &inputs, &targets, 0.1, 0).unwrap();
+                    let (run, plain_run) = (run.unwrap(), plain_run.unwrap());
+                    assert!(step.same_bits(&whole), "{what}, {grain:?}, {parts} parts");
+                    assert_eq!((&run.forward_bytes, &run.backward_bytes, &run.update_bytes), (&plain_run.forward_bytes, &plain_run.backward_bytes, &plain_run.update_bytes));
+                    let planned = demand.part_memory(&of_unit, parts);
+                    if parts == 1 {
+                        assert_eq!(run.stored_bytes[0] + run.most_held_bytes[0] + memory.gradients, planned[0], "{what}, {grain:?}");
+                    }
+                    for d in 0..run.devices {
+                        assert!(run.stored_bytes[d] + run.most_held_bytes[d] <= planned[d], "{what}, {grain:?}, part {d} of {parts}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The gradient terms one row of a wide convolution gives for the shared kernel are more than one piece
@@ -185,7 +256,7 @@ fn a_step_with_long_messages_of_gradient_terms_stays_within_the_plan() {
         for d in 0..parts {
             // the gradients of the shared weights a part reads are held as well: half of what a shared block counts
             let gradients: u64 = t.graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| (a..=b).any(|u| of_unit[u as usize] == d))).map(|w| w.bytes / 2).sum();
-            let held = run.memory_bytes[d] + run.most_error_bytes[d] + gradients;
+            let held = run.stored_bytes[d] + run.most_held_bytes[d] + gradients;
             assert!(held <= planned[d], "part {d} of {parts}: {held} held, {} planned", planned[d]);
             let message = (0..n).filter(|&u| of_unit[u] != d).map(|u| demand.sends.iter().filter(|x| x.src == u && x.readers.iter().any(|&(a, b)| (a..=b).any(|v| of_unit[v] == d))).map(|x| x.passing).sum::<u64>()).max().unwrap();
             if message > PASSING_PIECE {

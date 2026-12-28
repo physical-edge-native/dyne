@@ -482,6 +482,18 @@ pub mod split {
     /// [`CFG_PEER_FRAC_BITS`]. With [`CFG_FRAC_BITS`] above 0 a value is a whole number of units `2^-frac` below
     /// `2^int`, and a result outside a format ends the run with [`STEP_OUT_OF_RANGE`].
     pub const MODEL_HEAT_FIXED: u32 = 7;
+    /// Transport by a constant flow, first-order upwind (issue #561), in `f64`: `u' = u − total`, where `total` starts at 0
+    /// and per axis with a [`CFG_COURANT`] other than 0 gains `C·(u − upstream)`, in the order x, y, z. The upstream
+    /// vertex is the lower neighbour, or the upper one with [`CFG_FLOW_NEGATIVE`]; at an insulated edge it is the
+    /// vertex itself, at a fixed one the value 0. Grid, boundary and initial values as for [`MODEL_FLUX`]. The
+    /// operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_UPWIND: u32 = 8;
+    /// [`MODEL_UPWIND`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_UPWIND_SINGLE: u32 = 9;
+    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
+    pub const CFG_COURANT: u32 = 22;
+    /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
+    pub const CFG_FLOW_NEGATIVE: u32 = 25;
     /// Configuration key `CFG_PEER_INT_BITS + face` ([`MODEL_HEAT_FIXED`]): [`CFG_INT_BITS`] of the device at the other
     /// end of the link on `face`.
     pub const CFG_PEER_INT_BITS: u32 = 150;

@@ -359,3 +359,40 @@ fn a_module_of_another_format_is_not_a_replacement() {
     // the neighbour, whose own format is the same, was told another one for its link
     assert_eq!(check_replacement(&same[0].bytes, &other[0].bytes).unwrap_err().code.as_str(), "E_INTERFACE_MISMATCH");
 }
+
+/// Transport by a constant flow, in `f64` and in `f32`: the bits of the PC's solver on one device, for flows along and
+/// against the axes, with parts that only send, and over a network that loses messages.
+#[test]
+fn the_transport_modules_give_the_bits_of_the_solver_on_one_device() {
+    use dyne_split::builtin_run::Arithmetic;
+    use dyne_split::exec::run_single;
+    use dyne_split::part_module::flux_part_modules_in;
+    use dyne_split::solvers::GridSolver;
+    let actor = actor();
+    for (grid, points, velocity) in [("[60]", 60usize, "[1.3]"), ("[60]", 60, "[-1.3]"), ("[10, 8]", 80, "[0.7, -0.9]"), ("[10, 8]", 80, "[0, 0.9]"), ("[5, 4, 6]", 120, "[-0.4, 0.5, 0.6]")] {
+        for boundary in ["insulated", "fixed", "periodic"] {
+            let values: Vec<f64> = (0..points).map(|i| (i % 7) as f64 / 3.0 + if i > points / 2 { 0.7 } else { 0.0 }).collect();
+            let bytes_of: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let text = format!(
+                "[problem]\nkind = \"advection_upwind\"\ngrid = {grid}\nspacing = 0.7\ndt = 0.3\nsteps = 1\n[flow]\nvelocity = {velocity}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+                sha256_hex(&bytes_of)
+            );
+            let mut file = parse(&text).unwrap();
+            file.apply_initial(&bytes_of).unwrap();
+            let problem = file.graph().unwrap().graph.to_problem();
+            let split = Split { device: (0..points).map(|v| v * 3 / points).collect() };
+            let mut last = Vec::new();
+            for arithmetic in [Arithmetic::F64, Arithmetic::F32] {
+                let modules = flux_part_modules_in(&actor, arithmetic, &file, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                let solver = GridSolver::new(&file).unwrap_or_else(|e| panic!("{}", e.to_json())).in_arithmetic(arithmetic);
+                for steps in [1u64, 2, 90] {
+                    let one = run_single(&problem, &solver, steps).unwrap().values;
+                    let (got, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.2, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                    assert!(same_bits(&got, &one), "{} {grid} {velocity} {boundary}, {steps} steps", arithmetic.name());
+                    last = if steps == 90 { [last, vec![one]].concat() } else { last };
+                }
+            }
+            assert_ne!(last[0], last[1], "{grid} {velocity} {boundary}: 32 bits are not 64");
+        }
+    }
+}

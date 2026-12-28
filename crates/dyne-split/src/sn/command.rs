@@ -32,6 +32,10 @@
 //!
 //! **The data file** is text or a NumPy array file, by its content ([`Data::from_bytes`]).
 //!
+//! **`--recovery rollback`**, `--checkpoint-interval N`, `--replicas N`: the values of a model that reads its own
+//! outputs are saved every `N` steps on other devices, for `dyne run --runtime` ([`crate::heal_live`]); the plan counts
+//! them. A model that keeps nothing from one use to the next has nothing to save, which is an error.
+//!
 //! **The output directory** holds `plan.json` ([`Converted::plan_json`]), a description and a weights file per
 //! part, `global.json` (unless the global model was forbidden), `neighbors.json`, `resource.yaml`, `device.yaml`,
 //! `graph.dcg` (the places' coupling graph the split was made from), a copy of the input, and for a network or a
@@ -426,9 +430,9 @@ const INHERIT: [&str; 13] =
     ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file"];
 
 /// `E_BAD_INPUT` with the name of an option or flag that no conversion reads: the parts of a conversion have no
-/// fallback plans, no checkpoints and no replicas, and are not made of operators or for a problem's own solver.
+/// fallback plans, and are not made of operators or for a problem's own solver.
 fn refuse_for_all(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
-    let unread = ["--recovery", "--checkpoint-interval", "--replicas", "--allow-no-fallback", "--fallback", "--grain", "--actor", "--train-guarantee", "--optimizer", "--allow-suspended"];
+    let unread = ["--allow-no-fallback", "--global-replica", "--fallback", "--grain", "--actor", "--train-guarantee", "--optimizer", "--allow-suspended"];
     match options.iter().map(|(k, _)| k).chain(flags).find(|k| unread.contains(k)) {
         Some(k) => Err(bad(k, "it has no effect with --ai-mode structure-native")),
         None => Ok(()),
@@ -448,6 +452,36 @@ fn refuse_for(keeps: bool, options: &[(&str, &str)], flags: &[&str]) -> SplitRes
         Some(k) => Err(bad(k, "it is for a conversion that keeps the weights of a model of message passing (--convert-mode inherit)")),
         None => Ok(()),
     }
+}
+
+/// How the state of a converted model is saved, from the options of the command; `None` if none asks for it.
+/// `E_MODE_UNSUPPORTED` for making a state up.
+pub(crate) fn saving(options: &[(&str, &str)]) -> SplitResult<Option<crate::heal::HealSettings>> {
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|x| x.1);
+    let number = |name: &str| option(name).map(|v| whole(name, v).map(|n: usize| n as u64)).transpose();
+    let given = crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, false, false)?;
+    let Some(mut heal) = given else { return Ok(None) };
+    match heal.recovery {
+        Some(crate::heal::Recovery::Reconstruct) => Err(SplitError::mode_unsupported("--recovery reconstruct", "the values of a converted model's part cannot be made up from what it sends; rollback goes back to saved ones")),
+        Some(crate::heal::Recovery::None) if option("--checkpoint-interval").or(option("--replicas")).is_some() => Err(bad("--recovery", "with none nothing is saved, so --checkpoint-interval and --replicas have no effect")),
+        Some(crate::heal::Recovery::None) => Ok(None),
+        _ => {
+            heal.recovery = Some(crate::heal::Recovery::Rollback);
+            Ok(Some(heal))
+        }
+    }
+}
+
+/// `converted` with its state saved as `options` ask for, and the file that says so. `replaced`: a part has another
+/// solver than the conversion gave it; if the model may then no longer be used again and again, nothing is saved.
+pub(crate) fn with_saves(mut converted: Converted, options: &[(&str, &str)], flags: &[&str], replaced: bool) -> SplitResult<(Converted, Option<(String, Vec<u8>)>)> {
+    let Some(heal) = saving(options)? else { return Ok((converted, None)) };
+    if replaced && converted.state_bytes()?.is_none() {
+        return Ok((converted, None));
+    }
+    let resource = crate::resource::Resource::parse(&converted.resource_yaml)?;
+    converted.save_state(&heal, &resource)?;
+    Ok((converted, Some(("healing.yaml".to_string(), crate::heal_cmd::healing_yaml(&heal, options, flags).into_bytes()))))
 }
 
 fn global_setting(option: &dyn Fn(&str) -> Option<String>) -> SplitResult<GlobalSetting> {
@@ -516,7 +550,10 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let mut original = Json::object([("file", Json::from(name)), ("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("sha256", Json::from(crate::sha256::sha256_hex(&bytes)))]).to_json();
     original.push('\n');
-    write_files(out, devices, &converted, &[("original.json", original.as_bytes())])?;
+    let (converted, healing) = with_saves(converted, options, flags, false)?;
+    let mut more = vec![("original.json", original.as_bytes())];
+    more.extend(healing.iter().map(|(name, text)| (name.as_str(), text.as_slice())));
+    write_files(out, devices, &converted, &more)?;
     Ok(Some(finished(out, &converted)))
 }
 
@@ -638,9 +675,13 @@ pub fn from_command_line(
     exact_inference(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
+    // (what cannot be saved is said before the conversion is made)
+    saving(options)?;
     let converted = partition(input, devices, &arguments, &settings.matcher)?;
+    let (converted, healing) = with_saves(converted, options, flags, false)?;
     // with the options, so that the conversion can be made again (`dyne replace`)
     let mut files = crate::sn::kept::files_of(options, flags, input)?;
+    files.extend(healing);
     match input {
         Input::Problem { text, file } => {
             files.push(("problem.toml".to_string(), text.clone().into_bytes()));

@@ -413,10 +413,16 @@ pub fn run_boards_each(wasms: &[&[u8]], configs: &[BoardConfig], steps: u64, net
 
 /// Starts one board with its configuration, as a run does, and ends there: an error is why `wasm` cannot run it.
 pub fn start_board(wasm: &[u8], config: &BoardConfig) -> Result<(), BoardsError> {
+    start_values(wasm, config).map(|_| ())
+}
+
+/// [`start_board`] with the value of every unit of the board before the first step, in the order of its units.
+pub fn start_values(wasm: &[u8], config: &BoardConfig) -> Result<Vec<f64>, BoardsError> {
     let engine = wasmi::Engine::default();
     let module = wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?;
     let mut board = make_board(&engine, &module, config, config.idx, false)?;
-    board.has_step()
+    board.has_step()?;
+    (0..config.own.len() as u32).map(|k| board.call::<u32, f64>("dyne_get", k)).collect()
 }
 
 /// [`run_boards`] with boards leaving and rejoining by `schedule` (issue #417), the rule of

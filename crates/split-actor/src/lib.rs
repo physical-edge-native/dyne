@@ -14,6 +14,8 @@
 //!   [`CFG_INIT_REPEAT`].
 //! - [`MODEL_FLUX`] (issue #561): the built-in heat, wave and vibration solvers of `dyne_split::builtin_run`, with the
 //!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two. [`MODEL_FLUX_SINGLE`]: the same in `f32`.
+//! - [`MODEL_UPWIND`] and, in `f32`, [`MODEL_UPWIND_SINGLE`] (issue #561): transport by a constant flow, with
+//!   [`CFG_COURANT`] and [`CFG_FLOW_NEGATIVE`] per axis in place of [`CFG_R`].
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -151,6 +153,9 @@ pub struct State {
     frac_bits: u32,
     /// The formats of the devices at the links' other ends (`frac` 0: `f64`)
     peer: [Format; 4],
+    /// [`MODEL_UPWIND`], per axis
+    courant: [f64; 3],
+    flow_negative: [bool; 3],
     n_init: usize,
     leapfrog: bool,
     /// A value left the fixed-point format
@@ -201,6 +206,8 @@ static mut S: State = State {
     int_bits: 0,
     frac_bits: 0,
     peer: [Format { int: 0, frac: 0 }; 4],
+    courant: [0.0; 3],
+    flow_negative: [false; 3],
     n_init: 0,
     leapfrog: false,
     out_of_range: false,
@@ -265,6 +272,8 @@ impl State {
             CFG_INT_BITS => self.int_bits = v,
             CFG_FRAC_BITS => self.frac_bits = v,
             CFG_LEAPFROG => self.leapfrog = v != 0,
+            k if (CFG_COURANT..CFG_COURANT + 3).contains(&k) => self.courant[(k - CFG_COURANT) as usize] = value,
+            k if (CFG_FLOW_NEGATIVE..CFG_FLOW_NEGATIVE + 3).contains(&k) => self.flow_negative[(k - CFG_FLOW_NEGATIVE) as usize] = v != 0,
             k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
             k if (CFG_PEER_FRAC_BITS..CFG_PEER_FRAC_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_FRAC_BITS) as usize].frac = v,
             CFG_INIT => {
@@ -341,7 +350,7 @@ impl State {
         self.out_of_range = false;
         let n = match self.model {
             MODEL_HEAT_FIXED if self.grid_ok() && self.peer.iter().all(|p| p.ok()) => self.nx * self.ny * self.nz,
-            MODEL_FLUX | MODEL_FLUX_SINGLE if self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
+            MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE if self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
@@ -370,13 +379,13 @@ impl State {
                 return INIT_BAD_PLAN;
             }
         }
-        if matches!(self.model, MODEL_HEAT_FIXED | MODEL_FLUX | MODEL_FLUX_SINGLE) {
+        if matches!(self.model, MODEL_HEAT_FIXED | MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE) {
             // one value per own vertex; a leapfrog run has overwritten them, so a new start needs them again
             if self.n_init != self.n_own {
                 return INIT_BAD_PLAN;
             }
             for k in 0..self.n_own {
-                self.u[k] = if self.model == MODEL_FLUX_SINGLE {
+                self.u[k] = if self.model == MODEL_FLUX_SINGLE || self.model == MODEL_UPWIND_SINGLE {
                     self.prev[k] as f32 as f64
                 } else if self.frac_bits == 0 {
                     self.prev[k]
@@ -624,6 +633,40 @@ impl State {
         }
     }
 
+    /// The value upstream of vertex `v` along axis `a`, whose own value is `u` ([`MODEL_UPWIND`]).
+    fn upstream(&self, v: usize, a: usize, u: f64) -> f64 {
+        match self.across(v, a, self.flow_negative[a]) {
+            Ok(w) => self.value(w),
+            Err(true) => 0.0,
+            Err(false) => u,
+        }
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_UPWIND`]).
+    fn upwind_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let mut total = 0.0f64;
+        for a in 0..self.ndim {
+            if self.courant[a] != 0.0 {
+                total += self.courant[a] * (u - self.upstream(v, a, u));
+            }
+        }
+        u - total
+    }
+
+    /// [`State::upwind_update`] in `f32` ([`MODEL_UPWIND_SINGLE`]).
+    fn upwind_update_single(&self, k: usize) -> f32 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let mut total = 0.0f32;
+        for a in 0..self.ndim {
+            let c = self.courant[a] as f32;
+            if c != 0.0 {
+                total += c * (u as f32 - self.upstream(v, a, u) as f32);
+            }
+        }
+        u as f32 - total
+    }
+
     /// [`State::flux_update`] in `f32` ([`MODEL_FLUX_SINGLE`]): the state holds `f32` values, kept as `f64`.
     fn flux_update_single(&self, k: usize) -> f32 {
         let (v, u) = (self.own[k] as usize, self.u[k] as f32);
@@ -703,11 +746,16 @@ impl State {
         if self.out_of_range {
             return STEP_OUT_OF_RANGE;
         }
-        if self.model == MODEL_FLUX || self.model == MODEL_FLUX_SINGLE {
+        if matches!(self.model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE) {
             for k in 0..self.n_own {
-                self.next[k] = if self.model == MODEL_FLUX { self.flux_update(k) } else { self.flux_update_single(k) as f64 };
+                self.next[k] = match self.model {
+                    MODEL_FLUX => self.flux_update(k),
+                    MODEL_FLUX_SINGLE => self.flux_update_single(k) as f64,
+                    MODEL_UPWIND => self.upwind_update(k),
+                    _ => self.upwind_update_single(k) as f64,
+                };
             }
-            if self.leapfrog {
+            if self.leapfrog && self.model != MODEL_UPWIND && self.model != MODEL_UPWIND_SINGLE {
                 self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
                 self.n_init = 0;
             }

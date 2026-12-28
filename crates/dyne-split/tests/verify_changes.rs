@@ -309,6 +309,8 @@ fn files_of_another_split_are_refused_though_their_hashes_agree() {
     let first = std::fs::read_to_string(heat.join("parts/part-0000.json")).unwrap();
     let at = first.find("\"receive\":[").unwrap() + "\"receive\":[".len();
     exchanged(&heat, "parts/part-0000.json", format!("{}99,{}", &first[..at], &first[at..]).as_bytes(), "`interfaces` in parts/part-0000.json");
+    // the part's own, with another solver than the plan's
+    exchanged(&heat, "parts/part-0000.json", first.replace("\"solver\":\"classical\"", "\"solver\":\"neural\"").as_bytes(), "names the solver neural, and the plan classical");
     // the module of another part
     let boards = split("boards", &problem("heat", "alpha = 0.25"), &mcus);
     let module = boards.join("parts/part-0001.wasm");
