@@ -168,6 +168,8 @@ pub(crate) struct Read {
     pub src: UnitId,
     pub strength: Rational,
     pub elements: Runs,
+    /// How many gradient terms the reading unit gives back to those elements in a training step.
+    pub terms: u64,
 }
 
 /// One operand of a product: its lines (rows of the left operand, columns of the right one), each of `inner`
@@ -179,8 +181,8 @@ pub(crate) struct Side<'a> {
     pub stored: Option<&'a dyn Fn(usize, usize) -> f64>,
 }
 
-/// The unit an element belongs to, if any.
-type UnitOf<'a> = &'a dyn Fn((usize, usize)) -> Option<UnitId>;
+/// The unit an element belongs to, if any, and whether it takes gradient terms.
+type UnitOf<'a> = &'a dyn Fn((usize, usize)) -> Option<(UnitId, bool)>;
 
 /// What each unit reads from the operand `side` of a product, `partner` being the other operand. `outputs` holds,
 /// for every output element, (its unit, the line it reads of `side`, the line it reads of `partner`), and is
@@ -189,7 +191,8 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
     outputs.sort_unstable();
     // per different list of partner lines: the strength of a reading at every position along the line
     let mut weights: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
-    let mut strengths: Vec<Vec<Sum>> = Vec::new();
+    // (and how many readings that is)
+    let mut strengths: Vec<(Vec<Sum>, u64)> = Vec::new();
     // per different list of (line, its strengths): what is read, by unit
     let mut results: BTreeMap<Vec<(u32, usize)>, Rc<Vec<Read>>> = BTreeMap::new();
     let mut out = Vec::new();
@@ -213,7 +216,7 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
                             sums
                         }
                     };
-                    strengths.push(sums);
+                    strengths.push((sums, of_line.len() as u64));
                     weights.insert(list, strengths.len() - 1);
                     strengths.len() - 1
                 }
@@ -225,8 +228,9 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
             None => {
                 let mut by_unit = ByUnit::default();
                 for &(line, id) in &key {
-                    for (q, &strength) in strengths[id].iter().enumerate() {
-                        by_unit.add((side.element)(line as usize, q), strength, unit_of)?;
+                    let (sums, readings) = &strengths[id];
+                    for (q, &strength) in sums.iter().enumerate() {
+                        by_unit.add((side.element)(line as usize, q), strength, *readings, unit_of)?;
                     }
                 }
                 let r = Rc::new(by_unit.finish()?);
@@ -240,7 +244,7 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
 }
 
 /// What each unit reads in a `Softmax`: an output element reads every element of its row twice (for the largest
-/// and for the sum) and then its own once. `outputs` holds, for every output element, (its unit, the first
+/// and for the sum) and then its own once, and gives every element of the row one gradient term. `outputs` holds, for every output element, (its unit, the first
 /// element of its row, the element itself) and is sorted here; `offs` are the row's elements from its first.
 pub(crate) fn of_softmax(offs: &[u32], mut outputs: Vec<(UnitId, u32, u32)>, element: &dyn Fn(usize) -> (usize, usize), unit_of: UnitOf<'_>) -> Result<Vec<(UnitId, Rc<Vec<Read>>)>, Refused> {
     outputs.sort_unstable();
@@ -249,10 +253,10 @@ pub(crate) fn of_softmax(offs: &[u32], mut outputs: Vec<(UnitId, u32, u32)>, ele
         let mut by_unit = ByUnit::default();
         for of_row in of_unit.chunk_by(|a, b| a.1 == b.1) {
             for &o in offs {
-                by_unit.add(element((of_row[0].1 + o) as usize), Sum::count(2 * of_row.len() as u64), unit_of)?;
+                by_unit.add(element((of_row[0].1 + o) as usize), Sum::count(2 * of_row.len() as u64), of_row.len() as u64, unit_of)?;
             }
             for o in of_row {
-                by_unit.add(element(o.2 as usize), Sum::count(1), unit_of)?;
+                by_unit.add(element(o.2 as usize), Sum::count(1), 0, unit_of)?;
             }
         }
         out.push((of_unit[0].0, Rc::new(by_unit.finish()?)));
@@ -262,21 +266,22 @@ pub(crate) fn of_softmax(offs: &[u32], mut outputs: Vec<(UnitId, u32, u32)>, ele
 
 /// Readings summed by the unit they come from.
 #[derive(Default)]
-struct ByUnit(BTreeMap<UnitId, (Sum, Vec<(u32, u32)>)>);
+struct ByUnit(BTreeMap<UnitId, (Sum, Vec<(u32, u32)>, u64)>);
 
 impl ByUnit {
-    fn add(&mut self, at: (usize, usize), strength: Sum, unit_of: UnitOf<'_>) -> Result<(), Refused> {
-        let Some(unit) = unit_of(at) else { return Ok(()) };
-        let entry = self.0.entry(unit).or_insert((Sum::ZERO, Vec::new()));
+    fn add(&mut self, at: (usize, usize), strength: Sum, terms: u64, unit_of: UnitOf<'_>) -> Result<(), Refused> {
+        let Some((unit, graded)) = unit_of(at) else { return Ok(()) };
+        let entry = self.0.entry(unit).or_insert((Sum::ZERO, Vec::new(), 0));
         entry.0 = entry.0.add(strength).ok_or(Refused::Sum)?;
         entry.1.push((at.0 as u32, at.1 as u32));
+        entry.2 += if graded { terms } else { 0 };
         Ok(())
     }
 
     fn finish(self) -> Result<Vec<Read>, Refused> {
         self.0
             .into_iter()
-            .map(|(src, (sum, mut elements))| {
+            .map(|(src, (sum, mut elements, terms))| {
                 elements.sort_unstable();
                 let mut runs = Runs::default();
                 for (v, e) in elements {
@@ -286,7 +291,7 @@ impl ByUnit {
                         _ => runs.0.push((v, e, e + 1)),
                     }
                 }
-                Ok(Read { src, strength: sum.rational().ok_or(Refused::Sum)?, elements: runs })
+                Ok(Read { src, strength: sum.rational().ok_or(Refused::Sum)?, elements: runs, terms })
             })
             .collect()
     }

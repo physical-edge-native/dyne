@@ -51,11 +51,12 @@ fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state()
         let shared: Vec<(&str, u64)> = t.shared.iter().map(|s| (s.name.as_str(), s.bytes)).collect();
         let k = 2 + state;
         assert_eq!(shared, [("w1", 4 * 36 * k), ("b1", 4 * 4 * k), ("w2", 4 * 144 * k), ("b2", 4 * 4 * k)], "{optimizer:?}");
-        // the work is the training step's, and nothing else of the graph changed
+        // the work is the training step's, and its couplings are those of inference and of the gradient terms
         let mut train = Options::new(hz());
         train.train = true;
         let work = coupling_graph(&g, &train).unwrap();
-        assert_eq!(t.graph.couplings(), work.graph.couplings());
+        assert_eq!(t.graph.couplings().iter().filter(|e| e.src < e.dst).count(), work.graph.couplings().len());
+        assert!(t.graph.couplings().iter().any(|e| e.src > e.dst));
         assert!(t.graph.units().iter().zip(work.graph.units()).all(|(a, b)| a.compute == b.compute && a.memory > b.memory));
         // the whole model, by kind: 959 weights; 64 inputs, 4 x 256 results of the convolutions and their Relu, 3 outputs
         let m = training_memory(&g, optimizer);

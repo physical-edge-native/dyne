@@ -16,9 +16,10 @@
 //! bytes by asking for less. The report says so.
 //!
 //! **What is sent.** An interface of the plan carries the values sent forward and the gradient terms sent back
-//! (`training`). Parts that share a parameter and nothing else have no interface, because the training graph the
-//! matcher splits has no coupling for a shared parameter; the gradient terms they exchange are then in the plan's
-//! `decisions` (rule REQ-AI-2) and in the report. A parameter that several devices use lives on one of them and is sent to the others after the
+//! (`training`), also between parts that share a parameter and nothing else. Two parts that exchange bytes the
+//! training graph does not state (the receiver of a term can depend on the numbers, see
+//! [`crate::opcoupling::OpCoupling::terms`]) and have no interface are named in the plan's `decisions` (rule REQ-AI-2)
+//! and in the report. A parameter that several devices use lives on one of them and is sent to the others after the
 //! update; those bytes are in the report and not in the plan's interfaces, which have no place for them.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
