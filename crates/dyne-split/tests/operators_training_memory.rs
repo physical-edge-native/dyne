@@ -55,7 +55,13 @@ fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state()
         let mut train = Options::new(hz());
         train.train = true;
         let work = coupling_graph(&g, &train).unwrap();
-        assert_eq!(t.graph.couplings(), work.graph.couplings());
+        // the couplings of the forward values stay as they are; the ones for what training sends besides are new
+        // (tests/train_traffic.rs)
+        for c in work.graph.couplings() {
+            let same = t.graph.coupling(c.src, c.dst).expect("a forward coupling");
+            assert_eq!((same.strength(), same.kind, same.timescale_s), (c.strength(), c.kind, c.timescale_s));
+        }
+        assert!(t.graph.couplings().len() > work.graph.couplings().len());
         assert!(t.graph.units().iter().zip(work.graph.units()).all(|(a, b)| a.compute == b.compute && a.memory > b.memory));
         // the whole model, by kind: 959 weights; 64 inputs, 4 x 256 results of the convolutions and their Relu, 3 outputs
         let m = training_memory(&g, optimizer);

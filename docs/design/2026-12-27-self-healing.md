@@ -77,3 +77,16 @@ Choices marked *provisional* wait for the maintainer.
 - A problem with a voxel file does not run under self-healing.
 - One loss at a time is prepared for. After a second loss a plan is made at that moment, which only a coupling graph
   given directly can do with units left waiting; otherwise the run stops with `E_NO_FALLBACK`.
+
+## Everything placed in the cloud (2026-12-28)
+
+The rule for the global component (go on without it, report `W_DEGRADED`) holds for every unit placed in the cloud.
+When a cloud device is lost and nothing on site can take what ran there in time, those units wait (`suspended`,
+reason `deadline`) and the rest goes on. This is a loss, not a first split, so `--allow-suspended` is not needed, and
+the cloud device is no single point of failure. If the units would fit on site one by one but not together, as few as
+possible wait, the heaviest first.
+
+A cloud device that is up but cannot be reached (the only way to it has the strength 0, or the gateway to it is lost)
+counts as lost for the plan. A group of cloud devices alone is never the group that goes on, whatever its speed.
+
+This needs a graph given directly. The plans of other inputs cannot leave units out yet.

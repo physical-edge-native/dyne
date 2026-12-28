@@ -9,9 +9,9 @@ use dyne_split::plan::*;
 fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
     let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None };
     let mut d = Demand {
-        shared: vec![], sends: vec![],
+        shared: vec![], sends: vec![], received_in_units: false,
         units: vec![unit; n],
-        edges: Vec::new(),
+        edges: Default::default(),
         fields: vec![DemandField { id: 0, name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()), flux_form: false }],
     };
     let e = |src, dst, span| DemandEdge { src, dst, kind: Kind::Flux, bytes: 4, strength: ratio(1, 4), base: Some(ratio(1, 4)), factor: Some(ratio(1, 1)), raw: false, timescale_s: dyne_split::coupling::Timescale::Inf, span };
@@ -28,7 +28,7 @@ fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
             }
         }
     }
-    d.edges.sort_by_key(|e| (e.src, e.dst));
+    d.edges.sort();
     d
 }
 
@@ -139,9 +139,12 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
 
     // a sensor's raw data stays on its device; one device alone would have to be sent all of it
     let mut r = chain(8, false, false);
-    let e = r.edges.iter_mut().find(|e| (e.src, e.dst) == (0, 1)).unwrap();
-    e.raw = true;
-    e.bytes = 100;
+    r.edges.edit(|e| {
+        if (e.src, e.dst) == (0, 1) {
+            e.raw = true;
+            e.bytes = 100;
+        }
+    });
     r.units[0].pin = Some("node0".to_string());
     let mut fast = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
     fast.devices[1].flops *= 2;
@@ -208,9 +211,7 @@ fn an_interface_records_its_latency_and_transfer_time() {
 #[test]
 fn the_plan_says_why_a_split_over_more_devices_was_not_possible() {
     let mut d = chain(8, false, false);
-    for e in d.edges.iter_mut() {
-        e.timescale_s = dyne_split::coupling::Timescale::Seconds(ratio(1, 100));
-    }
+    d.edges.edit(|e| e.timescale_s = dyne_split::coupling::Timescale::Seconds(ratio(1, 100)));
     for u in d.units.iter_mut() {
         u.compute = 1000;
     }

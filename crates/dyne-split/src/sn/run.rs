@@ -35,20 +35,23 @@ use crate::num::Format;
 use crate::plan::{PartitionPlan, J};
 use crate::sha256::sha256_hex;
 use crate::sn::model::{network, GlobalModel, LinearWeights, Local, Model, NetWeights, Summary, Term, Weights};
-use crate::sn::{Arrangement, Places};
+use crate::sn::{Arrangement, Places, ABSENT, MARK};
 
 /// The file with the places' positions and the layout of the original's elements.
 pub const LAYOUT: &str = "layout.json";
 
 /// The content of [`LAYOUT`]. `inputs` and `outputs` ([`Arrangement`]) are `null` when the elements stand place by
-/// place in the model's own order.
+/// place in the model's own order; in them `null` is a value the place does not have and `true` the mark of its
+/// kind.
 pub(crate) fn layout_text(model: &Model, a: &Arrangement) -> String {
-    let order = |list: &[usize]| if a.is_plain() { J::Null } else { J::Arr(list.iter().map(|&e| J::Num(e as u128)).collect()) };
+    let order = |list: &[usize]| if a.is_plain() { J::Null } else { J::Arr(list.iter().map(|&e| match e { ABSENT => J::Null, MARK => J::Bool(true), e => J::Num(e as u128) }).collect()) };
     let mut s = J::Obj(vec![
         ("values_in", J::Num(a.values_in as u128)),
         ("values_out", J::Num(a.values_out as u128)),
         ("inputs_without_place", J::Num(a.free_in as u128)),
         ("outputs_without_place", J::Num(a.free_out as u128)),
+        ("elements_in", J::Num(a.elements_in as u128)),
+        ("elements_out", J::Num(a.elements_out as u128)),
         ("rounds", J::Num(u128::from(model.rounds))),
         ("positions", J::Arr(model.places.pos.iter().map(|p| super::nums(p)).collect())),
         ("boundary", J::Arr(model.places.boundary.iter().map(|&b| J::Num(u128::from(b))).collect())),
@@ -218,19 +221,39 @@ impl Loaded {
         let pos = pos.ok_or_else(|| o.bad("positions"))?;
         let n = pos.len();
         let boundary: Vec<bool> = o.counts("boundary")?.iter().map(|&b| b != 0).collect();
-        let order = |key: &str, many: usize| -> SplitResult<Vec<usize>> {
+        let (elements_in, elements_out) = (o.count("elements_in")?, o.count("elements_out")?);
+        let order = |key: &str, values: usize, elements: usize| -> SplitResult<Vec<usize>> {
             if o.get(key)?.is_null() {
-                return Ok((0..many).collect());
+                return if values == elements { Ok((0..elements).collect()) } else { Err(o.bad(key)) };
             }
-            let list = o.counts(key)?;
-            let mut seen = vec![false; many];
+            let list: Option<Vec<usize>> = o
+                .list(key)?
+                .iter()
+                .map(|v| match v {
+                    Value::Null => Some(ABSENT),
+                    Value::Bool(true) if key == "inputs" => Some(MARK),
+                    v => v.as_u64().map(|e| e as usize).filter(|&e| e < elements),
+                })
+                .collect();
+            let list = list.filter(|l| l.len() == values).ok_or_else(|| o.bad(key))?;
             // every element of the model once
-            if list.len() != many || list.iter().any(|&e| e >= many || core::mem::replace(&mut seen[e], true)) {
+            let mut seen = vec![false; elements];
+            let repeated = list.iter().filter(|&&e| e < MARK).any(|&e| core::mem::replace(&mut seen[e], true));
+            if repeated || seen.contains(&false) {
                 return Err(o.bad(key));
             }
             Ok(list)
         };
-        let arrangement = Arrangement { inputs: order("inputs", n * ci + free_in)?, outputs: order("outputs", n * co + free_out)?, values_in: ci, values_out: co, free_in, free_out };
+        let arrangement = Arrangement {
+            inputs: order("inputs", n * ci + free_in, elements_in)?,
+            outputs: order("outputs", n * co + free_out, elements_out)?,
+            values_in: ci,
+            values_out: co,
+            free_in,
+            free_out,
+            elements_in,
+            elements_out,
+        };
         let v = parse("neighbors.json", &neighbors)?;
         let adjacent: Option<Vec<Vec<usize>>> = v.get("places").and_then(Value::as_arr).and_then(|l| l.iter().map(|p| p.as_arr()?.iter().map(|j| j.as_u64().map(|j| j as usize).filter(|&j| j < n)).collect()).collect());
         let adjacent = adjacent.filter(|a| a.len() == n && boundary.len() == n).ok_or_else(|| SplitError::bad_input("neighbors.json", "\"places\" is missing or does not fit the layout"))?;
@@ -341,8 +364,8 @@ impl Loaded {
     }
 
     fn arranged(&self, x: &[f64]) -> SplitResult<Vec<f64>> {
-        if x.len() != self.arrangement.inputs.len() {
-            return Err(SplitError::bad_input("input", format!("{} values for a model of {} inputs", x.len(), self.arrangement.inputs.len())));
+        if x.len() != self.arrangement.elements_in {
+            return Err(SplitError::bad_input("input", format!("{} values for a model of {} inputs", x.len(), self.arrangement.elements_in)));
         }
         Ok(self.arrangement.input(x).iter().map(|&v| self.format().round(v)).collect())
     }
@@ -493,7 +516,7 @@ impl Loaded {
 
 /// The input of a run: `(values, steps, how the text names it)`.
 fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Vec<f64>, u64, String)> {
-    let n = loaded.arrangement.inputs.len();
+    let n = loaded.arrangement.elements_in;
     if let Some(folder) = &settings.inputs {
         let mut x = Vec::with_capacity(n);
         let mut k = 0;
@@ -528,8 +551,8 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunRepo
     let loaded = Loaded::from_dir(dir)?;
     let a = &loaded.arrangement;
     let (mut x, steps, named) = input(dir, &loaded, settings)?;
-    if steps == 0 || (steps > 1 && a.inputs.len() != a.outputs.len()) {
-        return Err(SplitError::bad_input("--steps", format!("{steps} steps: at least one, and more than one only for a model with as many outputs ({}) as inputs ({})", a.outputs.len(), a.inputs.len())));
+    if steps == 0 || (steps > 1 && a.elements_in != a.elements_out) {
+        return Err(SplitError::bad_input("--steps", format!("{steps} steps: at least one, and more than one only for a model with as many outputs ({}) as inputs ({})", a.elements_out, a.elements_in)));
     }
     let mut equal = settings.verify_single.then_some(true);
     let mut last = SplitOutput { outputs: Vec::new(), exchanged: Vec::new(), summaries: 0, corrections: 0 };

@@ -154,3 +154,56 @@ fn a_converted_directory_runs_split_before_and_after_dyne_replace() {
     assert_eq!((solvers.len(), solvers[1].as_str()), (2, "classical"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn joints_and_image_patches_can_be_places_of_one_model() {
+    use dyne_split::sn::{Arrangement, ABSENT, MARK};
+    let dir = scratch("uneven");
+    // four patches of 2 by 2 pixels in a square and a body of three joints in a row; a joint has two inputs and
+    // three outputs, a patch four inputs and none; one input and one output without a place
+    let places = Places::from_text("place 0 0 0 0\nplace 1 1 0 0\nplace 2 0 1 0\nplace 3 1 1 0\nplace 4 0 0 9\nplace 5 0 0 8\nplace 6 0 0 7\nedge 0 1\nedge 0 2\nedge 1 3\nedge 2 3\nedge 4 5\nedge 5 6\n").unwrap();
+    let elements = Elements::from_text("input image 1 4 4 2\ninput places 4 3 1\ninput places 4 3 1\ninput none 1\noutput places 4 3 1\noutput places 4 3 1\noutput places 4 3 1\noutput none 1\n").unwrap();
+    let (inputs, outputs) = (23, 10);
+    let a = Arrangement::new(Some(&elements), 7, inputs, outputs, true).unwrap();
+    // four values, and one mark for each of the two kinds of place, joints first (2 inputs before 4)
+    assert_eq!((a.values_in, a.values_out, a.free_in, a.free_out), (6, 3, 1, 1));
+    assert_eq!(a.inputs[..6], [0, 1, 4, 5, ABSENT, MARK]);
+    assert_eq!(a.inputs[4 * 6..5 * 6], [16, 19, ABSENT, ABSENT, MARK, ABSENT]);
+    assert_eq!((&a.outputs[..3], &a.outputs[12..15]), (&[ABSENT; 3][..], &[0, 3, 6][..]));
+    let x: Vec<f64> = (1..=inputs).map(|k| k as f64 / 23.0).collect();
+    assert_eq!(a.input(&x)[24..30], [17.0 / 23.0, 20.0 / 23.0, 0.0, 0.0, 1.0, 0.0]);
+    let y: Vec<f64> = (0..outputs).map(|k| k as f64).collect();
+    assert!(a.output(&y)[0].is_nan());
+    assert_eq!(a.output_back(&a.output(&y)), y);
+
+    // the original: what a joint gives depends on the body and on the mean of the picture
+    let mut rows: Vec<Vec<(usize, f64)>> = (0..outputs).map(|o| (0..16).map(|p| (p, 0.03)).chain([(16 + o % 3, 0.6), (19 + o % 3, -0.4), (22, 0.2)]).collect()).collect();
+    rows[9] = (0..23).map(|k| (k, 0.05)).collect();
+    let original = Original::Linear(LinearModel { format: Format::F64, inputs, rows, constant: vec![0.3; outputs] });
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let s = Settings { elements: Some(elements), uneven_places: true, metric_threshold: None, max_steps: 400, hidden: 8, batch: 8, data: Data::generated(4, 64, Distribution::Uniform), ..Settings::default() };
+    assert_eq!(sn::convert(&original, &places, &devices, &Settings { uneven_places: false, ..s.clone() }).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    let c = sn::convert(&original, &places, &devices, &s).unwrap();
+    assert_eq!(c.kind, sn::PlanKind::StructureNative);
+    // it is measured on the outputs the model has, and only on them
+    let held = sn::data::samples(&s.data, inputs, outputs).unwrap().held_out;
+    let got: Vec<Vec<f64>> = held.iter().map(|x| c.run_original(x).unwrap()).collect();
+    let want: Vec<Vec<f64>> = held.iter().map(|x| original.eval(x).unwrap()).collect();
+    let direct = sn::data::one_minus_relative_l2(&got, &want);
+    assert!((direct - c.equivalence.value).abs() < 1e-12 && direct > 0.8, "{direct} {}", c.equivalence.value);
+    // written, read back and run split
+    c.write(&dir).unwrap();
+    let loaded = Loaded::from_dir(&dir).unwrap();
+    assert_eq!(loaded.arrangement, c.arrangement);
+    let split = loaded.run_split(&x).unwrap();
+    assert_eq!(bits(&split.outputs), bits(&c.run_original(&x).unwrap()));
+    assert_eq!(stats(&dir).equal_to_single, Some(true));
+    // a pixel reaches the joints through a summary only
+    let mut other = x.clone();
+    other[0] += 1.0;
+    let (r1, r2) = (c.run(&c.arrangement.input(&x)).unwrap(), c.run(&c.arrangement.input(&other)).unwrap());
+    assert_eq!(bits(&c.model.run_with(&c.arrangement.input(&x), &r1.corrections).unwrap().outputs[12..]), bits(&c.model.run_with(&c.arrangement.input(&other), &r1.corrections).unwrap().outputs[12..]));
+    assert_ne!(r1.summaries, r2.summaries);
+    assert_eq!(c.replace_solver(0, &LinearModel { format: Format::F64, inputs: 42, rows: vec![Vec::new(); 21], constant: vec![0.0; 21] }, &original).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
+    let _ = std::fs::remove_dir_all(&dir);
+}

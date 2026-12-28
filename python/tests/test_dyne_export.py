@@ -185,6 +185,25 @@ class Pairs(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 pairs.write_pairs(path, [np.array([np.nan])])
 
+    def test_the_places_of_a_robot_s_model_are_patches_and_joints(self):
+        from dyne_export import smolvla_pairs
+
+        # 2 cameras of 16 x 32 pixels, 3 words, a state of 4, 2 steps of 4 values, 3 joints in a row
+        places, elements = smolvla_pairs.declaration(2, 16, 32, 3, 4, 2, 4, 3, [(0, 1), (1, 2)])
+        self.assertEqual(places.count('place '), 2 * 2 + 3)
+        self.assertEqual([line for line in places.splitlines() if line.startswith('edge')], ['edge 0 1', 'edge 2 3', 'edge 4 5', 'edge 5 6'])
+        lines = [line.split('#')[0].split() for line in elements.splitlines()]
+        self.assertEqual(lines[1], ['input', 'image', '3', '16', '32', '16', '2'])
+
+        def count(w):
+            n = [int(v) for v in w[2:]]
+            return n[0] * n[1] * n[2] if w[1] == 'image' else n[1] * n[2] if w[1] == 'places' else n[0]
+
+        self.assertEqual(sum(count(w) for w in lines if w[0] == 'input'), 2 * 3 * 16 * 32 + 3 + 3 + 4 + 8 + 1)
+        self.assertEqual(sum(count(w) for w in lines if w[0] == 'output'), 8)
+        with self.assertRaises(ValueError):
+            smolvla_pairs.declaration(1, 16, 16, 3, 4, 2, 4, 3, [(0, 3)])
+
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:
             from PIL import Image
