@@ -12,7 +12,8 @@
 //! the pooling operators, `ReduceMean`/`ReduceSum`, `Softmax`, `Einsum`, `ScatterND` with addition.
 //! [`OpGraph::point_ranges`] lists them in order. The output elements of element-by-element operators (`Relu`,
 //! `Add`, `Mul`, ...) are not points: each is computed on the device of the element it is computed from (the first
-//! operand that is not a constant).
+//! operand that is not a constant). Where such a result reads stored numbers only (the fixed geometry of a mesh times a
+//! weight), its stored operand is first taken over by points of its own, which hold the numbers unchanged.
 //!
 //! **Parameters.** The model's floating-point initializers are its parameters: the tensors a training step
 //! updates ([`OpGraph::params`]). Tensors of `Constant` nodes are constants. The mean and variance of a
@@ -28,7 +29,10 @@
 //! `Sub`, `Mul`, `Sqrt`, `Div`; `Mul` and `ReduceSum`). The reference for one device is that graph.
 //!
 //! **Numbers.** One [`Format`] ([`crate::num`]) for the whole model: every single operation is done in it. A model
-//! that mixes 32-bit and 64-bit floating point stops with `E_MODE_UNSUPPORTED`.
+//! whose inputs and weights mix 32-bit and 64-bit floating point stops with `E_MODE_UNSUPPORTED`; a `Constant` or a
+//! `Cast` inside it that asks for the other format is rounded to the model's, and named in
+//! [`OpGraph::other_format`]. Whole numbers are computed with as 64-bit numbers whatever the format (exact up to
+//! 53 bits) and have no gradient.
 //!
 //! Needs the `std` feature (on by default).
 //!
@@ -509,6 +513,20 @@ impl Op {
         matches!(self, Op::Unary { .. } | Op::Binary { .. } | Op::BatchNorm { .. } | Op::Lookup { .. } | Op::Where { .. })
     }
 
+    /// Makes an element-by-element operator read `to` where it reads `from`.
+    fn replace_operand(&mut self, from: ValueId, to: ValueId) {
+        let slots: Vec<&mut ValueId> = match self {
+            Op::Unary { x, .. } | Op::BatchNorm { x, .. } => vec![x],
+            Op::Binary { a, b, .. } | Op::Where { a, b, .. } => vec![a, b],
+            _ => Vec::new(),
+        };
+        for v in slots {
+            if *v == from {
+                *v = to;
+            }
+        }
+    }
+
     /// The values the node reads.
     pub fn operands(&self) -> Vec<ValueId> {
         match self {
@@ -565,6 +583,9 @@ pub struct OpGraph {
     pub params: Vec<ValueId>,
     /// The fallback blocks the model was read with ([`OpGraph::from_onnx_with_fallback`]); empty otherwise.
     pub fallback: Vec<crate::fallback::FallbackBlock>,
+    /// The nodes (`Constant`, `Cast`) that ask for the other floating-point format than the model's: a model whose
+    /// inputs and weights are all of one format is computed in it as a whole, on one device and split.
+    pub other_format: Vec<String>,
 }
 
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
@@ -684,21 +705,35 @@ impl OpGraph {
         for t in model.left.values() {
             note(if t.dtype == Dtype::F32 { Format::F32 } else { Format::F64 });
         }
-        for n in &model.nodes {
-            if let Some(Attr::Tensor(t)) = n.attrs.get("value") {
-                match t.dtype {
-                    Dtype::F32 => note(Format::F32),
-                    Dtype::F64 => note(Format::F64),
-                    Dtype::I64 => {}
+        // the numbers of Constant nodes decide only where no input and no weight does
+        let inner = |n: &Node| match n.attrs.get("value") {
+            Some(Attr::Tensor(t)) if t.dtype == Dtype::F32 => Some(Format::F32),
+            Some(Attr::Tensor(t)) if t.dtype == Dtype::F64 => Some(Format::F64),
+            _ => None,
+        };
+        if formats.is_empty() {
+            for f in model.nodes.iter().filter_map(inner) {
+                if !formats.contains(&f) {
+                    formats.push(f);
                 }
             }
         }
         let format = match formats[..] {
             [] => Format::F32,
             [f] => f,
-            _ => return Err(SplitError::mode_unsupported("exact", "the model mixes 32-bit and 64-bit floating point: an exact split needs one number format on all devices")),
+            _ => return Err(SplitError::mode_unsupported("exact", "the model's inputs and weights mix 32-bit and 64-bit floating point: an exact split needs one number format on all devices")),
         };
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
+        let other_format: Vec<String> = model
+            .nodes
+            .iter()
+            .filter(|n| match n.op.as_str() {
+                "Constant" => inner(n).is_some_and(|f| f != format),
+                "Cast" => n.int("to", 0).is_ok_and(|to| to == if format == Format::F32 { 11 } else { 1 }),
+                _ => false,
+            })
+            .map(|n| n.name.clone())
+            .collect();
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
         for n in &model.nodes {
             for name in &n.inputs {
                 *b.readers.entry(name.clone()).or_insert(0) += 1;
@@ -847,12 +882,27 @@ impl OpGraph {
         crate::onnx_run::external_files(bytes)
     }
 
+    /// [`OpGraph::external_files`] of a file; the weights inside it are skipped, not read.
+    pub fn external_files_of(path: impl AsRef<std::path::Path>) -> SplitResult<Vec<String>> {
+        let path = path.as_ref();
+        let mut files = crate::onnx_run::external_files(&crate::numbers::leave_weights(path, LEAVE_BYTES)?)?;
+        // the skipped weights refer to the model's own file
+        files.retain(|f| Some(f.as_str()) != path.file_name().and_then(|n| n.to_str()));
+        Ok(files)
+    }
+
     /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
     /// from the model's directory. Stored floating-point tensors of [`LEAVE_BYTES`] or more, in the model's file or in
     /// a separate one, are not read into memory but left there ([`crate::numbers::Numbers::Stored`]); the files must
     /// stay as they are while the graph is used. A graph read this way gives the same bits as one in memory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         OpGraph::from_onnx_file_leaving(path, input_shapes, Some(LEAVE_BYTES))
+    }
+
+    /// [`OpGraph::from_onnx_file`] for a model with fallback blocks ([`OpGraph::from_onnx_with_fallback`]).
+    pub fn from_onnx_file_with_fallback(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock]) -> SplitResult<OpGraph> {
+        let path = path.as_ref();
+        OpGraph::from_onnx_in(&crate::numbers::leave_weights(path, LEAVE_BYTES)?, path.parent(), input_shapes, blocks, Some(LEAVE_BYTES))
     }
 
     /// [`OpGraph::from_onnx_file`] with the size from which a tensor is left in its file (`None`: all are read).
@@ -1111,35 +1161,86 @@ impl Builder {
 
     /// Adds a computing node; if all it reads is stored in the model and none of it is a parameter, its result
     /// is computed now and stored as a constant. A node that reads parameters only (an interpolated position
-    /// embedding) stays a node, so that a training step reaches the parameters; its elements must be points,
-    /// since an element-by-element result belongs to the point of its operand and here there is none.
+    /// embedding, the fixed geometry of a mesh) stays a node, so that a training step reaches the parameters.
     fn compute(&mut self, n: &Node, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
         self.compute_as(n, &n.outputs[0], op, dims)
     }
 
     /// [`Builder::compute`] for a value named `name` (an extra output of the node, or a step inside it).
     fn compute_as(&mut self, n: &Node, name: &str, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
-        let operands = op.operands();
-        let variable = operands.iter().any(|&v| self.g.is_variable(v));
-        let out = self.push(name, dims, false, Kind::Node(self.g.nodes.len()));
+        self.compute_typed(n, name, op, dims, false)
+    }
+
+    /// [`Builder::compute_as`]; `int`: the result is whole numbers.
+    fn compute_typed(&mut self, n: &Node, name: &str, mut op: Op, dims: Vec<usize>, int: bool) -> SplitResult<ValueId> {
+        let mut operands = op.operands();
+        let mut variable = operands.iter().any(|&v| self.g.is_variable(v));
+        let is_param = |g: &OpGraph, v: ValueId| matches!(g.values[v].kind, Kind::Const { param: true, .. }) && g.values[v].len() > 0;
+        let param_in = |g: &OpGraph, v: ValueId| match &g.values[v].kind {
+            Kind::View(map) => map.roots().any(|r| is_param(g, r)),
+            _ => is_param(g, v),
+        };
+        if variable || operands.iter().any(|&v| param_in(&self.g, v)) {
+            if let Some((x, needed)) = self.without_point(&op, dims.iter().product()) {
+                let owned = self.owned(n, x, &needed);
+                op.replace_operand(x, owned);
+                operands = op.operands();
+                variable = true;
+            }
+        }
+        let out = self.push(name, dims, int, Kind::Node(self.g.nodes.len()));
         self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out });
         if !variable {
-            let is_param = |v: ValueId| matches!(self.g.values[v].kind, Kind::Const { param: true, .. }) && self.g.values[v].len() > 0;
-            let uses_param = operands.iter().any(|&v| match &self.g.values[v].kind {
-                Kind::View(map) => map.roots().any(is_param),
-                _ => is_param(v),
-            });
-            if uses_param && self.g.nodes.last().is_some_and(|n| !n.op.is_elementwise()) {
+            if operands.iter().any(|&v| param_in(&self.g, v)) {
                 return Ok(out);
-            }
-            if uses_param {
-                return Err(bad(&n.at(), "an element-by-element operator that reads parameters only is not read here"));
             }
             let data = crate::oprun::fold(&self.g, self.g.nodes.len() - 1)?;
             self.g.nodes.pop();
             self.g.values[out].kind = Kind::Const { data: data.into(), param: false };
         }
         Ok(out)
+    }
+
+    /// The output elements of an element-by-element operator that read stored numbers only have no point to belong
+    /// to. If there are any: the widest floating-point operand, and which of its elements they read.
+    fn without_point(&self, op: &Op, len: usize) -> Option<(ValueId, Vec<bool>)> {
+        let same: Vec<u32> = match op {
+            Op::Unary { .. } | Op::BatchNorm { .. } => (0..len as u32).collect(),
+            _ => Vec::new(),
+        };
+        let reads: Vec<(ValueId, &[u32])> = match op {
+            Op::Unary { x, .. } | Op::BatchNorm { x, .. } => vec![(*x, &same)],
+            Op::Binary { a, b, ia, ib, .. } => vec![(*a, ia), (*b, ib)],
+            Op::Where { c, a, b, ic, ia, ib } => vec![(*a, ia), (*b, ib), (*c, ic)],
+            _ => return None,
+        };
+        let stored = |v: ValueId, e: u32| matches!(self.g.values[self.g.root(v, e as usize).0].kind, Kind::Const { .. });
+        let alone: Vec<usize> = (0..len).filter(|&i| reads.iter().all(|r| stored(r.0, r.1[i]))).collect();
+        if alone.is_empty() {
+            return None;
+        }
+        let &(x, _) = reads.iter().filter(|r| !self.g.values[r.0].int).max_by_key(|r| self.g.values[r.0].len())?;
+        let mut needed = vec![false; self.g.values[x].len()];
+        for r in reads.iter().filter(|r| r.0 == x) {
+            alone.iter().for_each(|&i| needed[r.1[i] as usize] = true);
+        }
+        Some((x, needed))
+    }
+
+    /// The value `x` with its `needed` elements, stored numbers, taken over by points: a node gives each of them
+    /// unchanged (the smallest of one element), so that what is computed from them has a device, and a training
+    /// step reaches them.
+    fn owned(&mut self, n: &Node, x: ValueId, needed: &[bool]) -> ValueId {
+        let taken_from: Vec<(ValueId, usize)> = (0..needed.len()).filter(|&e| needed[e]).map(|e| (x, e)).collect();
+        let count = taken_from.len();
+        let from = self.view(x, "", vec![count], taken_from);
+        let taken = self.push("", vec![count], false, Kind::Node(self.g.nodes.len()));
+        let op = Op::Extreme { x: from, base: (0..count as u32).collect(), offs: vec![0], max: false };
+        self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out: taken });
+        let mut next = 0..count;
+        let src = needed.iter().enumerate().map(|(e, &t)| if t { (taken, next.next().expect("counted")) } else { (x, e) }).collect();
+        let dims = self.dims(x).to_vec();
+        self.view(x, "", dims, src)
     }
 
     fn window(&self, n: &Node, in_spatial: &[usize], kernel: Vec<usize>, pooling: bool) -> SplitResult<Window> {
@@ -1209,15 +1310,20 @@ impl Builder {
 
     /// `Add`, `Sub`, `Mul`, `Div` (toward zero) of whole numbers stored in the model, as exporters write the
     /// arithmetic of shapes and indices: computed now, exactly. Numbers of more than 53 bits stop with
-    /// `E_BAD_INPUT`; whole numbers given or computed at run time with `E_UNSUPPORTED_DTYPE`.
+    /// `E_BAD_INPUT`. Of whole numbers given or computed at run time (positions counted from a mask) it is a node;
+    /// their division is not read (`E_UNSUPPORTED_DTYPE`).
     fn whole(&mut self, n: &Node, f: Binary, a: ValueId, b: ValueId) -> SplitResult<()> {
         const EXACT: i64 = 1 << 53;
         let at = n.at();
-        let (Some(x), Some(y)) = (self.g.stored(a), self.g.stored(b)) else {
-            return Err(SplitError::unsupported_dtype("INT64", at));
-        };
         let dims = broadcast(&at, self.dims(a), self.dims(b))?;
         let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        let (Some(x), Some(y)) = (self.g.stored(a), self.g.stored(b)) else {
+            if f == Binary::Div {
+                return Err(SplitError::unsupported_dtype("INT64", at));
+            }
+            self.compute_typed(n, &n.outputs[0], Op::Binary { a, b, f, ia, ib }, dims, true)?;
+            return Ok(());
+        };
         let exact = |v: Option<i64>| v.filter(|v| (-EXACT..=EXACT).contains(v));
         let mut data = Vec::with_capacity(ia.len());
         for (&i, &j) in ia.iter().zip(&ib) {
@@ -1312,13 +1418,15 @@ impl Builder {
                 return Err(bad(&at, format!("the mean over no element (input of shape {d:?})")));
             }
             let count = dims.iter().product();
-            self.push(&out_name, dims, false, Kind::Const { data: vec![0.0; count].into(), param: false });
+            let int = self.g.values[x].int;
+            self.push(&out_name, dims, int, Kind::Const { data: vec![0.0; count].into(), param: false });
             return Ok(());
         }
         let (offs, all_base) = rows_over(&d, &axes);
         // the output elements in row-major order are the rows in increasing order of their first element
         let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
-        self.compute(n, Op::Reduce { x, base, offs, mean }, dims)?;
+        let int = self.g.values[x].int;
+        self.compute_typed(n, &out_name, Op::Reduce { x, base, offs, mean }, dims, int)?;
         Ok(())
     }
 
@@ -1485,7 +1593,7 @@ impl Builder {
                 let shape = sizes(&at, "size", self.ints(self.arg(n, 0)?)?, 0)?;
                 let (int, value) = match n.attrs.get("value") {
                     None => (false, 0.0),
-                    Some(Attr::Tensor(t)) if t.data.len() == 1 => (t.dtype == Dtype::I64, t.data[0]),
+                    Some(Attr::Tensor(t)) if t.data.len() == 1 => (t.dtype == Dtype::I64, if t.dtype == Dtype::I64 { t.data[0] } else { self.g.format.r(t.data[0]) }),
                     Some(_) => return Err(bad(&at, "value must be a tensor of one element")),
                 };
                 let count = shape.iter().product();
@@ -1670,7 +1778,8 @@ impl Builder {
             "Constant" => {
                 let f = self.g.format;
                 let (dims, int, data) = match (n.attrs.get("value"), n.attrs.get("value_float"), n.attrs.get("value_floats"), n.attrs.get("value_int"), n.attrs.get("value_ints")) {
-                    (Some(Attr::Tensor(t)), None, None, None, None) => (t.dims.clone(), t.dtype == Dtype::I64, t.data.clone()),
+                    (Some(Attr::Tensor(t)), None, None, None, None) if t.dtype == Dtype::I64 => (t.dims.clone(), true, t.data.clone()),
+                    (Some(Attr::Tensor(t)), None, None, None, None) => (t.dims.clone(), false, t.data.iter().map(|&x| f.r(x)).collect()),
                     (None, Some(Attr::Float(v)), None, None, None) => (vec![], false, vec![f.r(*v)]),
                     (None, None, Some(Attr::Floats(v)), None, None) => (vec![v.len()], false, v.iter().map(|&x| f.r(x)).collect()),
                     (None, None, None, Some(Attr::Int(v)), None) => (vec![], true, vec![*v as f64]),
@@ -2038,8 +2147,9 @@ impl Builder {
                 Ok(())
             }
             "ReduceMean" | "ReduceSum" => {
-                let x = self.float_arg(n, 0)?;
-                self.reduce(n, x, n.op == "ReduceMean")
+                let mean = n.op == "ReduceMean";
+                let x = if mean { self.float_arg(n, 0)? } else { self.arg(n, 0)? };
+                self.reduce(n, x, mean)
             }
             // taken apart as ONNX defines it: the sum of x * x
             "ReduceSumSquare" => {
@@ -2069,7 +2179,7 @@ impl Builder {
                 Ok(())
             }
             "ReduceMin" => {
-                let x = self.float_arg(n, 0)?;
+                let x = self.arg(n, 0)?;
                 let d = self.dims(x).to_vec();
                 let axes = match ints_attr(n, "axes")? {
                     Some(a) => Some(a),
@@ -2095,17 +2205,20 @@ impl Builder {
                 let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
                 let (offs, all_base) = rows_over(&d, &axes);
                 let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
-                self.compute(n, Op::Extreme { x, base, offs, max: false }, dims)?;
+                let int = self.g.values[x].int;
+                self.compute_typed(n, &out_name, Op::Extreme { x, base, offs, max: false }, dims, int)?;
                 Ok(())
             }
             "CumSum" => {
-                let x = self.float_arg(n, 0)?;
+                let x = self.arg(n, 0)?;
                 let d = self.dims(x).to_vec();
-                let axis_value = self.ints(self.arg(n, 1)?)?;
-                if axis_value.len() != 1 {
+                let given = self.arg(n, 1)?;
+                if !self.g.values[given].int || self.g.values[given].len() != 1 {
                     return Err(bad(&at, "the axis of a CumSum must be one whole number"));
                 }
-                let axis = axis_of(&at, axis_value[0], d.len())?;
+                // which elements are added depends on the axis, so it must be stored (`E_DYNAMIC_SHAPE`), except
+                // for a tensor with one axis: there is no other
+                let axis = if d.len() == 1 && self.g.stored(given).is_none() { 0 } else { axis_of(&at, self.ints(given)?[0], d.len())? };
                 let (exclusive, reverse) = (n.int("exclusive", 0)? != 0, n.int("reverse", 0)? != 0);
                 let stride: usize = d[axis + 1..].iter().product();
                 let total: usize = d.iter().product();
@@ -2125,7 +2238,8 @@ impl Builder {
                     list.extend(range.map(|c| (first + c * stride) as u32));
                 }
                 start.push(list.len() as u32);
-                self.compute(n, Op::Sums { x, start, list }, d)?;
+                let int = self.g.values[x].int;
+                self.compute_typed(n, &out_name, Op::Sums { x, start, list }, d, int)?;
                 Ok(())
             }
             "Max" | "Min" => {
@@ -2591,7 +2705,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
     // `all_stored`: every operand is taken as stored. For a single node that is no loss, and it lets an
     // operator whose output's shape depends on an operand's values (Range) be evaluated.
     let build = |all_stored: bool| -> SplitResult<(Builder, Vec<Tensor>)> {
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
         let mut given: Vec<Tensor> = Vec::new();
         for (name, t) in n.inputs.iter().zip(args) {
             let Some(t) = t else { continue };

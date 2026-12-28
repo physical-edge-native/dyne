@@ -14,6 +14,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use common::*;
+use dyne_split::commands::{self, PartitionSettings, RunSettings};
+use dyne_split::device_map::DeviceMapInput;
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{infer, infer_split};
 
@@ -73,6 +75,26 @@ fn a_run_keeps_the_weights_of_one_node_and_not_the_models() {
     assert!(split.memory_bytes.iter().all(|&b| b as usize >= weights / 2 && (b as usize) < weights * 6 / 10));
     println!("{weights} bytes of weights, peak {peak} bytes held");
     assert!(peak <= weights / 2, "{peak} bytes held at one time for {weights} bytes of weights");
+
+    // `dyne run` on an output directory: the same bound, the model read again from the directory
+    let out = path.with_extension("out");
+    let _ = std::fs::remove_dir_all(&out);
+    {
+        let source = commands::Input::read(&path).unwrap();
+        let commands::Input::Operators { graph, .. } = &source else { panic!("not read as operators") };
+        assert!(graph.leaves_weights());
+        let devices = DeviceMapInput::from_nodes(2).unwrap();
+        let part = commands::partition(&source, &devices, &PartitionSettings::default()).unwrap();
+        commands::write_output(&out, &source, &devices, &part).unwrap();
+    }
+    let before = HELD.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let report = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
+    let peak = PEAK.load(Relaxed) - before;
+    println!("dyne run: peak {peak} bytes held");
+    assert!(report.text.trim_end().ends_with("equal to one device bit for bit: yes"), "{}", report.text);
+    assert!(peak <= weights / 2, "{peak} bytes held at one time by dyne run for {weights} bytes of weights");
+    std::fs::remove_dir_all(&out).unwrap();
     std::fs::remove_file(&path).unwrap();
     // in memory the same model takes at least 8 bytes a weight
     let bytes_held = 8 * width * width * layers;
