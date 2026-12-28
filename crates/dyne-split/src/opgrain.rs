@@ -129,6 +129,44 @@ pub fn candidates(g: &OpGraph, setting: GrainSetting) -> SplitResult<Vec<Grain>>
     }
 }
 
+/// The bytes of the stored tensors that are read whole, whatever the units are: the weights of matrix products and the
+/// tables looked up in the run, each once. Every split holds each of them somewhere, so this is less than any split
+/// needs in all. Found without making a coupling graph.
+pub fn weights_every_split_holds(g: &OpGraph) -> u64 {
+    let mut whole = std::collections::BTreeSet::new();
+    for node in &g.nodes {
+        match &node.op {
+            Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } if rows * inner * cols > 0 => {
+                for (v, matrix, batches) in [(*a, rows * inner, ba), (*b, inner * cols, bb)] {
+                    let used: std::collections::BTreeSet<u32> = batches.iter().copied().collect();
+                    if used.len() * matrix == g.values[v].len() {
+                        whole.extend(g.whole_stored(v));
+                    }
+                }
+            }
+            Op::Lookup { table, .. } if !g.values[node.out].is_empty() => whole.extend(g.whole_stored(*table)),
+            _ => {}
+        }
+    }
+    whole.into_iter().map(|v| g.values[v].len() as u64 * g.format.bytes()).sum()
+}
+
+/// `E_INFEASIBLE_MEMORY` if [`weights_every_split_holds`] is more than `available`, the memory the `devices` devices
+/// may use together: no split exists for any units, and none needs to be tried.
+pub fn weights_fit(g: &OpGraph, available: u64, devices: usize) -> SplitResult<()> {
+    let need = weights_every_split_holds(g);
+    if need <= available {
+        return Ok(());
+    }
+    let mut e = SplitError::infeasible_memory(need, available);
+    e.message = format!("{need} bytes are needed by the model's weights alone and {available} are available on the {devices} devices together");
+    if let crate::error::Json::Object(o) = &mut e.details {
+        o.insert("proved".into(), crate::error::Json::Bool(true));
+        o.insert("all_devices_together".into(), crate::error::Json::Bool(true));
+    }
+    Err(e)
+}
+
 /// The name of a grain as `--grain` takes it.
 pub fn name(grain: Grain) -> String {
     match grain {

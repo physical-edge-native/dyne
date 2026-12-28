@@ -306,3 +306,44 @@ fn a_transposed_or_reshaped_weight_is_the_whole_weight() {
         assert_eq!(g.whole_stored(of(other)), None, "{other}");
     }
 }
+
+/// Weights that do not fit on all devices together are refused before any units are made; with the same model on
+/// enough memory the split exists. Counted: the weights of products, also behind a Transpose, and a table looked up in
+/// the run, each once; not a weight of which only a part is read.
+#[test]
+fn weights_that_fit_on_no_devices_are_refused_at_once() {
+    use dyne_split::commands::{partition, Input, PartitionSettings};
+    use dyne_split::opgrain::weights_every_split_holds;
+    let (tokens, width) = (64usize, 128usize);
+    let nodes = [
+        node("Gather", &["table", "ids"], "x", &[]),
+        node("MatMul", &["x", "w"], "h", &[]),
+        node("Transpose", &["w"], "turned", &[]),
+        node("MatMul", &["h", "turned"], "i", &[]),
+        node("Slice", &["v", "zero", "end", "zero"], "part", &[]),
+        node("MatMul", &["i", "part"], "y", &[]),
+    ];
+    let constants = [
+        tensor("table", &[300, width], &numbers(1, 300 * width), false),
+        tensor("w", &[width, width], &numbers(2, width * width), false),
+        tensor("v", &[2 * width, width], &numbers(3, 2 * width * width), false),
+        int_tensor("zero", &[1], &[0]),
+        int_tensor("end", &[1], &[width as i64]),
+    ];
+    let path = scratch("large.onnx", &model_with(&nodes, &constants, &[common::Input { name: "ids", int: true, dims: &[Some(1), Some(tokens)] }], &["y"], false, 17));
+    let source = Input::read(&path).unwrap();
+    let Input::Operators { graph, .. } = &source else { panic!("not read as operators") };
+    let need = 4 * (300 * width + width * width) as u64;
+    assert_eq!(weights_every_split_holds(graph), need);
+    // two devices of which nine tenths may be used
+    let on = |bytes: u64| {
+        let devices: String = (0..2).map(|k| format!("  - id: d{k}\n    class: cpu\n    memory_bytes: {bytes}\n")).collect();
+        let map = dyne_split::device_map::DeviceMapInput::from_yaml(&format!("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [d0, d1]\ndevices:\n{devices}")).unwrap();
+        partition(&source, &map, &PartitionSettings::default())
+    };
+    let e = on(need / 2).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InfeasibleMemory);
+    assert!(e.message.starts_with(&format!("{need} bytes are needed by the model's weights alone and {} are available on the 2 devices", need / 2 * 9 / 10 * 2)), "{}", e.message);
+    assert!(e.to_json().contains("\"proved\":true"));
+    on(4 * need).unwrap();
+}
