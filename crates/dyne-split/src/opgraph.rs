@@ -639,7 +639,6 @@ impl OpGraph {
             }
             b.g.fallback = blocks.to_vec();
         }
-        let declared = if blocks.is_empty() { BTreeMap::new() } else { declared_values(bytes)? };
         // the nodes in the order of the file, a block where its last node is; a node of Dyne's own may read a
         // block's output before the block's last node comes, so what cannot be read yet waits
         enum Item {
@@ -664,13 +663,12 @@ impl OpGraph {
                     Item::Block(blk) if ready(&blocks[blk].inputs) => {
                         let block = &blocks[blk];
                         let inputs: Vec<ValueId> = block.inputs.iter().map(|name| b.names[name]).collect();
-                        for (output, name) in block.outputs.iter().enumerate() {
-                            let info: &onnx_ops::ValueInfo = declared.get(name).ok_or_else(|| SplitError::dynamic_shape(name.clone()))?;
-                            let dims: Vec<usize> = match &info.shape {
-                                Some(dims) if dims.iter().all(|d| d.is_some()) => dims.iter().map(|d| d.unwrap() as usize).collect(),
-                                _ => return Err(SplitError::dynamic_shape(name.clone())),
-                            };
-                            let int = match info.elem_type {
+                        // the shapes of the block's outputs, declared in the file or following from its inputs'
+                        let float = if b.g.format == Format::F32 { 1 } else { 11 };
+                        let known = block.inputs.iter().zip(&inputs).map(|(name, &v)| (name.clone(), (b.g.values[v].dims.clone(), if b.g.values[v].int { 7 } else { float }))).collect();
+                        let typed = crate::fallback::size(&model, &mut b.g.fallback[blk], &known)?;
+                        for (output, (name, (dims, elem_type))) in block.outputs.iter().zip(typed).enumerate() {
+                            let int = match elem_type {
                                 1 | 11 => false,
                                 7 => true,
                                 other => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(other), format!("output {name} of a fallback block"))),
@@ -749,25 +747,6 @@ impl OpGraph {
             _ => None,
         }
     }
-}
-
-/// The values a model declares with a type and a shape: its inputs, its outputs and the values in between that
-/// it lists (`GraphProto.input` = 11, `output` = 12, `value_info` = 13), by name.
-fn declared_values(bytes: &[u8]) -> SplitResult<BTreeMap<String, onnx_ops::ValueInfo>> {
-    use crate::onnx_run::{Pb, Val};
-    let mut out = BTreeMap::new();
-    let mut p = Pb::new(bytes);
-    while let Some((field, val)) = p.next()? {
-        let (7, Val::Bytes(graph)) = (field, val) else { continue };
-        let mut g = Pb::new(graph);
-        while let Some((field, val)) = g.next()? {
-            if let (11..=13, Val::Bytes(v)) = (field, val) {
-                let info = onnx_ops::value_info(v)?;
-                out.insert(info.name.clone(), info);
-            }
-        }
-    }
-    Ok(out)
 }
 
 // ---- reading an ONNX model ----
