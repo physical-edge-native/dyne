@@ -40,7 +40,9 @@ fn plan(d: &Demand, s: &Supply) -> PlanFiles {
 
 #[test]
 fn the_plan_has_the_keys_of_the_instructions_in_order_and_is_the_same_bytes_every_time() {
-    let d = chain(64, false, false);
+    // a run in flux form: that is what keeps the heat (REQ-SP-3)
+    let mut d = chain(64, false, false);
+    d.fields[0].flux_form = true;
     let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
     let a = plan(&d, &s);
     let text = a.plan.to_json();

@@ -593,3 +593,38 @@ fn a_small_margin_over_the_latency_is_a_warning() {
     assert_eq!(warned(r(2, 10), "realtime"), 0, "twice that");
     assert_eq!(warned(r(1, 10), "exact"), 0, "the exact mode waits");
 }
+
+/// What a plan says about fluxes is what its run does: conservation by a shared flux only where fluxes are sent and
+/// both sides use one in the same step; the text counts fluxes where fluxes go; and a solve by iteration says that
+/// its traffic is one iteration's.
+#[test]
+fn the_plan_claims_a_shared_flux_only_where_one_is_used() {
+    let map = DeviceMapInput::from_yaml("version: 1\nnetworks:\n  - {id: n, kind: wired, latency_s: 0.001, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu, flops: 1000000}\n  - {id: b, class: cpu, flops: 1000000}\n  - {id: c, class: cpu, flops: 1000000}\n").unwrap();
+    let made = |t: &Template, inst: &ProblemInstance, settings: &Settings| {
+        partition_instance(t, inst, &map, settings, &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json())).plan
+    };
+    let text_of = |p: &dyne_split::plan::PartitionPlan, rule: &str| p.decisions.iter().find(|d| d.rule == rule && d.interface == Some(0)).unwrap().text.clone();
+    let mut heat = ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1000));
+    heat.coefficients.insert("alpha".to_string(), dyne_split::template::Coefficient { reference: r(1, 10), values: None });
+    let t = dyne_split::entries::builtin_template("heat").unwrap();
+    let exact = made(&t, &heat, &Settings::default());
+    assert_eq!(exact.guarantees.conservation.len(), 1);
+    let i = &exact.interfaces[0];
+    let cross = text_of(&exact, "REQ-SP-7");
+    assert!(cross.contains(&format!("{} fluxes go from part {}", i.variables, i.a)) && cross.contains("values back"), "{cross}");
+    assert_eq!(i.exchange.bytes_a_to_b, 8 * i.variables);
+    assert!(!exact.analysis.notes.iter().any(|n| n.contains("one iteration per step")));
+    let late = made(&t, &heat, &Settings { mode: dyne_split::matching::Mode::Realtime, latency_factor: 1, ..Settings::default() });
+    assert!(late.guarantees.conservation.is_empty());
+    assert!(!late.interfaces.is_empty() && text_of(&late, "REQ-SP-3").contains("conservation is not claimed"));
+    // values are sent: no shared flux
+    let lbm = made(&dyne_split::entries::builtin_template("lbm").unwrap(), &{
+        let mut x = ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1));
+        x.coefficients.insert("tau".to_string(), dyne_split::template::Coefficient { reference: r(1, 1), values: None });
+        x
+    }, &Settings::default());
+    assert!(lbm.guarantees.conservation.is_empty() && !text_of(&lbm, "REQ-SP-7").contains("fluxes"));
+    let poisson = made(&equations::poisson(), &ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1000)), &Settings::default());
+    assert!(text_of(&poisson, "REQ-SP-3").contains("values are sent, not fluxes"));
+    assert!(poisson.analysis.notes.iter().any(|n| n.contains("one iteration per step")));
+}
