@@ -1054,3 +1054,35 @@ fn a_directly_given_graph_exchanges_with_its_global_component_and_its_messages_t
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The criterion for the realtime run's difference from one device is a setting: the plan records it, a run says
+/// whether it is inside, and only a run that is asked to compare fails outside.
+#[test]
+fn the_realtime_tolerance_is_a_setting_that_the_plan_records() {
+    let dir = scratch("tolerance");
+    let (heat, map) = (dir.join("heat.toml"), dir.join("device.yaml"));
+    std::fs::write(&heat, HEAT).unwrap();
+    // a message takes some steps, so the realtime run differs from one device
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, latency_s: 0.0035, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let plan_of = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        ok(&[&["partition", s(&heat), "--devices", s(&map), "--mode", "realtime", "--set", "latency_factor=1", "-o", s(&out)][..], extra].concat());
+        ok(&["verify", s(&out)]);
+        out
+    };
+    let config = |out: &Path| between(&read(&out.join("plan.json")), "\"config_sha256\":\"", "\"").to_string();
+    let (plain, wide, narrow) = (plan_of("plain", &[]), plan_of("wide", &["--set", "tolerance=0.5"]), plan_of("narrow", &["--set", "tolerance=1e-12"]));
+    assert!(read(&plain.join("plan.json")).contains("1/100000\"") && read(&wide.join("plan.json")).contains("\"1/2\"") && read(&narrow.join("plan.json")).contains("\"1/1000000000000\""));
+    assert!(config(&plain) != config(&wide) && config(&wide) != config(&narrow));
+    assert!(ok(&["run", s(&wide), "--verify-single"]).trim_end().ends_with("within the tolerance 5e-1: yes"));
+    let outside = ok(&["run", s(&narrow)]);
+    assert!(outside.trim_end().ends_with("within the tolerance 1e-12: NO"), "{outside}");
+    fails(&["run", s(&narrow), "--verify-single"], "E_MODE_UNSUPPORTED");
+    // not a number between 0 and 1, and the exact mode has no such criterion
+    let none = dir.join("none");
+    for value in ["tolerance=0", "tolerance=1", "tolerance=small"] {
+        fails(&["partition", s(&heat), "--devices", s(&map), "--mode", "realtime", "--set", value, "-o", s(&none)], "E_BAD_INPUT");
+    }
+    fails(&["partition", s(&heat), "--devices", s(&map), "--set", "tolerance=0.1", "-o", s(&none)], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

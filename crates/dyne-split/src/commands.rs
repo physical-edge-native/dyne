@@ -116,6 +116,7 @@
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
 //! | `solve_tolerance` | above 0, below 1 | `1/1000000` | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
 //! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
+//! | `tolerance` | above 0, below 1 | `1/100000`, with a fixed-point device `1/1000` | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
 //!
 //! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
 //! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
@@ -455,6 +456,9 @@ pub struct PartitionSettings {
     /// (`--set solve_max_exchanges`, 10000 by default). The plan's interfaces record both and the run reads them.
     pub solve_tolerance: Option<Rational>,
     pub solve_max_exchanges: Option<u64>,
+    /// Realtime mode: the criterion for the relative L2 difference from one device (`--set tolerance`, REQ-EX-2);
+    /// `None`: 1/100000, or 1/1000 when a part computes in fixed point. The plan records it.
+    pub tolerance: Option<Rational>,
     /// The built solver for microcontrollers (the bytes of `--actor FILE`); `None`: the one in this library
     /// ([`crate::part_module::solver`]).
     pub actor: Option<Vec<u8>>,
@@ -482,6 +486,7 @@ impl Default for PartitionSettings {
             recurrent: false,
             solve_tolerance: None,
             solve_max_exchanges: None,
+            tolerance: None,
             actor: None,
             given: Vec::new(),
         }
@@ -562,6 +567,10 @@ impl PartitionSettings {
                 let t = Rational::parse(value).filter(|t| !t.is_zero() && *t < Rational::ONE);
                 self.solve_tolerance = Some(t.ok_or_else(|| SplitError::bad_input(place, format!("a number above 0 and below 1, such as 1e-8 or 1/1000, not {value:?}")))?);
             }
+            "tolerance" => {
+                let t = Rational::parse(value).filter(|t| !t.is_zero() && *t < Rational::ONE);
+                self.tolerance = Some(t.ok_or_else(|| SplitError::bad_input(place, format!("a number above 0 and below 1, such as 1e-4 or 1/10000, not {value:?}")))?);
+            }
             "solve_max_exchanges" => {
                 let n = value.parse::<u64>().ok().filter(|&n| n > 0);
                 self.solve_max_exchanges = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
@@ -639,8 +648,9 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     if let Some(s) = stability {
         part.plan.guarantees.stability = s;
     }
-    if let Some(text) = settings.solve_text() {
-        // these two are not the matcher's, so its hash of the settings does not contain them
+    let tolerance = settings.tolerance.map(|t| format!("tolerance={}\n", t.text()));
+    if let Some(text) = settings.solve_text().or(tolerance) {
+        // these are not the matcher's, so its hash of the settings does not contain them
         part.plan.input.config_sha256 = sha256_hex(format!("{}\n{text}", part.plan.input.config_sha256).as_bytes());
     }
     if let Input::Problem { file, .. } = input {
@@ -698,6 +708,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
     }
     settings.refuse_unimplemented(realtime)?;
+    if settings.tolerance.is_some() && (!realtime || !matches!(input, Input::Problem { .. })) {
+        return Err(SplitError::bad_input("--set tolerance", "it is the realtime mode's criterion for the difference from one device, for a problem file"));
+    }
     if settings.solve_text().is_some() && !matches!(input, Input::Problem { file, .. } if file.kind == "poisson") {
         return Err(SplitError::bad_input("--set", "solve_tolerance and solve_max_exchanges are for a problem solved by iteration (poisson)"));
     }
@@ -706,6 +719,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         allow_unverified: settings.allow_unverified,
         task: settings.task.clone(),
         train_guarantee: settings.train_guarantee.clone(),
+        realtime_tolerance: settings.tolerance,
         ..PlanOptions::default()
     };
     let with = |solver: &str| options(solver);

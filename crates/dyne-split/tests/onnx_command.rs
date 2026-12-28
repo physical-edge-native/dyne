@@ -631,9 +631,45 @@ fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
     assert_eq!(read(&healed.join("model.units")), read(&dir.join("rows").join("model.units")));
     // no axis fits: the error is the first one's and lists all that were tried
     let none = fails(&["partition", s(&model), "--devices", s(&tiny), "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
-    for grain in ["axis:2", "axis:1", "axis:3"] {
+    for grain in ["axis:2", "axis:1", "axis:3", "axis:0"] {
         assert!(none.contains(&format!("\"grain\":\"{grain}\"")), "{none}");
     }
     assert!(!dir.join("none").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With one sample the first axis has length 1 and still makes units of its own: every operator is one, so a model
+/// whose tokens each need all weights can be divided by layers. It is tried last, also for token numbers.
+#[test]
+fn one_unit_per_operator_is_tried_last_also_for_one_sample() {
+    use dyne_split::opcoupling::Grain::Along;
+    use dyne_split::opgrain::{candidates, GrainSetting};
+    let dir = scratch("layers");
+    // 64 tokens through four layers of 64 x 64 weights: above the limit up to which units are points. (Without the
+    // square it would be a chain of dense layers, which is read in a stream.)
+    let layers = |first: Vec<Vec<u8>>, inputs: &[Input<'_>], table: bool| {
+        let mut constants: Vec<Vec<u8>> = (0..4).map(|k| tensor(&format!("w{k}"), &[64, 64], &numbers(k + 1, 64 * 64), false)).collect();
+        if table {
+            constants.push(tensor("table", &[30, 64], &numbers(9, 30 * 64), false));
+        }
+        let mut nodes = first;
+        nodes.extend((0..4).map(|k| node("MatMul", &[&format!("h{k}"), &format!("w{k}")], &format!("h{}", k + 1), &[])));
+        nodes.push(node("Mul", &["h4", "h4"], "y", &[]));
+        model_with(&nodes, &constants, inputs, &["y"], false, 20)
+    };
+    let values = layers(vec![], &[Input { name: "h0", int: false, dims: &[Some(1), Some(64), Some(64)] }], false);
+    let tokens = layers(vec![node("Gather", &["table", "ids"], "h0", &[])], &[Input { name: "ids", int: true, dims: &[Some(1), Some(64)] }], true);
+    let tried = |bytes: &[u8]| candidates(&dyne_split::opgraph::OpGraph::from_onnx(bytes, &[]).unwrap(), GrainSetting::Auto).unwrap();
+    assert_eq!(tried(&values), [Along { axis: 1 }, Along { axis: 2 }, Along { axis: 0 }]);
+    assert_eq!(tried(&tokens), [Along { axis: 1 }, Along { axis: 0 }]);
+    // where nothing fits the error says that it was tried
+    let (model, map, out) = (dir.join("tokens.onnx"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&model, &tokens).unwrap();
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 20000}\n  - {id: b, class: cpu, memory_bytes: 20000}\n").unwrap();
+    let e = fails(&["partition", s(&model), "--devices", s(&map), "-o", s(&out)], "E_INFEASIBLE_MEMORY");
+    assert!(e.contains("\"grain\":\"axis:1\"") && e.contains("\"grain\":\"axis:0\""), "{e}");
+    // and its split runs with the bits of one device
+    ok(&["partition", s(&model), "--devices", "2", "--grain", "axis:0", "-o", s(&out)]);
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
