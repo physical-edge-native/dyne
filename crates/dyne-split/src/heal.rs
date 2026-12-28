@@ -464,6 +464,12 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
     Ok(saves_of(part, resource, heal, memory_share, count_memory)?.on)
 }
 
+/// Writes into the plan where the saves are and what they take, as a split prepared for the loss of a device does.
+pub(crate) fn write_saves(part: &mut Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<(), SplitError> {
+    saves_of(part, resource, heal, memory_share, count_memory)?.write(&mut part.plan);
+    Ok(())
+}
+
 /// [`checkpoint_devices`] with what the saves take.
 fn saves_of(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Saves, SplitError> {
     let graph = resource.graph();

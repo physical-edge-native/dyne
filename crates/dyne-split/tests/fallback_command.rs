@@ -113,6 +113,7 @@ fn a_part_for_onnx_runtime_is_one_unit_at_every_grain() {
         if cfg!(feature = "onnxruntime") {
             let run = run.unwrap();
             assert_eq!(run.equal_to_single, Some(true), "{grain}");
+            assert!(run.text.contains("parts of the model run by onnx ") && run.text.contains(" onnxruntime "), "{}", run.text);
             results.push(run.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         } else {
             assert_eq!(run.map(|_| ()).unwrap_err().code, ErrorCode::UnsupportedOp);

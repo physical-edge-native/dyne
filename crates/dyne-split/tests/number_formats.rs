@@ -466,7 +466,8 @@ fn a_plan_with_fixed_point_states_what_its_run_sends() {
                 let i = plan.interfaces.iter().find(|i| i.id == *interface).unwrap();
                 assert_eq!(*bytes, if *from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, "{form} {mode}");
             }
-            assert!(dyne(&["verify", s(&out)]).status.success(), "{form} {mode}");
+            let checked = dyne(&["verify", s(&out)]);
+            assert!(checked.status.success(), "{name} {mode}: {}", String::from_utf8_lossy(&checked.stderr));
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
