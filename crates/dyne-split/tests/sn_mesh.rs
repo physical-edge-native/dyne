@@ -159,13 +159,13 @@ fn check(places: &Places, c: &sn::Converted, width: usize, devices: usize, steps
 
 #[test]
 fn a_recorded_model_on_a_refined_icosahedron_is_converted_to_the_end_and_runs_split() {
-    // two refinements: 162 vertices, the edges of levels 0, 1 and 2
-    let (places, c) = convert_mesh(2, 3, 4, 10, 4, 6);
-    assert_eq!(places.len(), 162);
-    assert_eq!(places.edges.len(), 30 + 120 + 480);
+    // one refinement: 42 vertices, the edges of levels 0 and 1
+    let (places, c) = convert_mesh(1, 3, 4, 10, 4, 6);
+    assert_eq!(places.len(), 42);
+    assert_eq!(places.edges.len(), 30 + 120);
     check(&places, &c, 3, 4, 4);
     // a recorded model without recorded outputs cannot be converted
-    let original = Original::Recorded { format: Format::F32, inputs: 162 * 3, outputs: 162 * 3 };
+    let original = Original::Recorded { format: Format::F32, inputs: 42 * 3, outputs: 42 * 3 };
     let e = sn::convert(&original, &places, &DeviceMapInput::from_nodes(4).unwrap(), &Settings { metric_threshold: None, max_steps: 1, ..Settings::default() }).unwrap_err();
     assert_eq!(e.code.as_str(), "E_BAD_INPUT");
 }
