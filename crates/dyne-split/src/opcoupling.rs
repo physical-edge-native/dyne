@@ -380,6 +380,10 @@ impl Terms<'_> {
         if self.graded(v) {
             if let Some(home) = home {
                 self.to_unit(unit, home, n as u64);
+                // (the test first: the elements are listed for few values)
+                if self.summed && self.read_as[v] == (true, true) {
+                    self.give(unit, home, &Runs::of((0..n).map(|k| (v as u32, e.wrapping_add_signed(k as isize * step) as u32)).collect()));
+                }
             }
         } else if self.trained(v) {
             if matches!(self.added_by[v], AddedBy::All(_)) {
