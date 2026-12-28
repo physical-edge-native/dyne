@@ -603,3 +603,18 @@ fn layers_cut_one_after_the_other_pay_the_latency_once_per_cut() {
     let m = match_split(&d, &s, &Settings::default()).unwrap();
     assert_eq!(m.objective.rounds, 2);
 }
+
+/// What the devices and the memory limits decided is still told: on identical devices with room for everything
+/// neither did (known without matching again), a device too small for its half did.
+#[test]
+fn what_devices_and_memory_decided_is_told_with_and_without_matching_again() {
+    let d = grid(8, 6, Some((1, 1)), Some((1, 1)), false);
+    let m = match_split(&d, &wired(3), &Settings::default()).unwrap();
+    assert_eq!((m.device_dependent, m.capacity_dependent), (Some(false), Some(false)));
+    // 48 units of 16 bytes: the first device holds 10 units and their halo at most
+    let mut small = wired(3);
+    small.devices[0].memory_bytes = 200;
+    let m = match_split(&d, &small, &Settings::default()).unwrap();
+    assert_eq!((m.device_dependent, m.capacity_dependent), (Some(true), Some(true)));
+    assert!(m.device.iter().filter(|&&x| x == 0).count() <= 10);
+}

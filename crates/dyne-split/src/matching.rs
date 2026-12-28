@@ -795,6 +795,9 @@ struct Ctx<'a> {
     /// the latency of the path between two devices in nanoseconds, row-major (0 without a path)
     pair_lat: Vec<u128>,
     evals: core::cell::Cell<u64>,
+    /// what trying every choice of run ends gave for an order of the groups and an order of the devices
+    #[allow(clippy::type_complexity)]
+    runs_memo: core::cell::RefCell<BTreeMap<(Vec<usize>, Vec<usize>), Option<(Vec<usize>, Objective)>>>,
     /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
     furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
 }
@@ -1482,7 +1485,12 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
         }
     };
     if choose_capped(n as u64 - 1, k as u64 - 1, ctx_limit(ctx)) <= ctx_limit(ctx) {
-        // every choice of run ends, in increasing order
+        // Every choice of run ends, in increasing order. The result does not depend on the shares the caller
+        // sizes parts by, so it is kept for the search: the same order and devices give the same answer again.
+        let memo_key = (order.to_vec(), devs.to_vec());
+        if let Some(found) = ctx.runs_memo.borrow().get(&memo_key) {
+            return found.clone();
+        }
         let mut cuts: Vec<usize> = (1..k).collect();
         loop {
             consider(&cuts, &mut best);
@@ -1490,6 +1498,7 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
             let mut i = k - 1;
             loop {
                 if i == 0 {
+                    ctx.runs_memo.borrow_mut().insert(memo_key, best.clone());
                     return best;
                 }
                 i -= 1;
@@ -2152,6 +2161,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         edge_max_lat,
         pair_lat,
         evals: core::cell::Cell::new(0),
+        runs_memo: core::cell::RefCell::new(BTreeMap::new()),
         furthest: core::cell::RefCell::new(None),
     })
 }
@@ -2674,17 +2684,43 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             let mut p2 = plain.clone();
             p2.parts = Parts::All;
-            m.device_dependent = Some(match match_split(&d2, &flat, &p2) {
-                Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
-                Err(_) => true,
+            // When the device map already is that one (every device alive and used, all alike, one wired network
+            // joining them all, nothing in the model or the settings that tells devices apart), the second
+            // matching would repeat the first: its answer is known without running it.
+            let same_map = settings.parts == Parts::All
+                && used.len() == supply.devices.len()
+                && supply.networks.len() == 1
+                && !supply.networks[0].wireless
+                && supply.devices.iter().all(|d| d.alive && !d.cloud && d.flops == d0.flops && d.memory_bytes == d0.memory_bytes)
+                && (0..supply.devices.len()).all(|a| (0..supply.devices.len()).all(|b| a == b || supply.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1)))
+                && demand.units.iter().all(|u| u.pin.is_none() && u.sensor.is_none())
+                && (supply.devices.iter().all(|d| d.pos.is_none()) || demand.units.iter().all(|u| u.pos.is_none()))
+                && settings.power_budget_w.is_none()
+                && settings.energy_weight.is_zero();
+            m.device_dependent = Some(if same_map {
+                false
+            } else {
+                match match_split(&d2, &flat, &p2) {
+                    Ok(f) => f.device.iter().map(|&d| used[d]).collect::<Vec<_>>() != m.device,
+                    Err(_) => true,
+                }
             });
             let mut roomy = supply.clone();
             for d in roomy.devices.iter_mut() {
                 d.memory_bytes = u64::MAX;
             }
-            m.capacity_dependent = Some(match match_split(demand, &roomy, &plain) {
-                Ok(f) => f.device != m.device,
-                Err(_) => true,
+            // When everything together (every unit and every value that could be received) fits the smallest
+            // device, no memory limit decides anything and the matching without them would repeat the first.
+            let everything = demand.units.iter().fold(0u64, |x, u| x.saturating_add(u.memory)).saturating_add(demand.edges.iter().fold(0u64, |x, e| x.saturating_add(e.bytes)));
+            let share = |d: &SupplyDevice| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+            let roomy_already = supply.devices.iter().filter(|d| d.alive).all(|d| everything <= share(d));
+            m.capacity_dependent = Some(if roomy_already {
+                false
+            } else {
+                match match_split(demand, &roomy, &plain) {
+                    Ok(f) => f.device != m.device,
+                    Err(_) => true,
+                }
             });
         } else {
             m.device_dependent = Some(false);
