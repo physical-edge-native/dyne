@@ -1064,7 +1064,7 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
             }
         }
     }
-    staged.commit()
+    staged.commit_output()
 }
 
 /// `E_BAD_INPUT` unless a file of initial values is named by a path that stays below the problem's directory.

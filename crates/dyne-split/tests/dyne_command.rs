@@ -1416,3 +1416,62 @@ fn likely_mistakes_are_answered_shortly() {
     assert!(said.contains("note: Devices b get no part: no network joins them"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A second split into the same directory leaves nothing of the first that would be taken for its own, and takes away
+/// nothing that Dyne did not write.
+#[test]
+fn a_second_split_into_a_directory_is_only_the_second() {
+    let dir = scratch("again");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [8]\nspacing = 1\ndt = 0.1\nsteps = 4\n\n[coefficients]\nalpha = 0.2\n").unwrap();
+    let files = |out: &Path| {
+        let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut open = vec![out.to_path_buf()];
+        while let Some(d) = open.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    open.push(p);
+                } else {
+                    all.push((p.strip_prefix(out).unwrap().display().to_string(), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        all.sort();
+        all
+    };
+    let plain = dir.join("plain");
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&plain)]);
+    let firsts: [&[&str]; 3] = [
+        &["--recovery", "rollback"],
+        &["--set", "latency_factor=5", "--mode", "realtime"],
+        &["--ai-mode", "structure-native", "--data-gen", "seed=1,count=16"],
+    ];
+    for (k, first) in firsts.iter().enumerate() {
+        let out = dir.join(format!("out{k}"));
+        ok(&[&["partition", s(&heat), "--devices", "3", "-o", s(&out)][..], first].concat());
+        assert_ne!(files(&out), files(&plain));
+        // a file of the reader's own stays
+        std::fs::write(out.join("notes.md"), "mine").unwrap();
+        ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+        assert_eq!(read(&out.join("notes.md")), "mine");
+        std::fs::remove_file(out.join("notes.md")).unwrap();
+        assert_eq!(files(&out), files(&plain), "{first:?}");
+        ok(&["verify", s(&out)]);
+    }
+    // the input of another split could be the reader's only copy: nothing is changed
+    let out = dir.join("out0");
+    std::fs::write(out.join("model.dynm"), "another input").unwrap();
+    let before = files(&out);
+    let e = fails(&["partition", s(&heat), "--devices", "2", "-o", s(&out)], "E_BAD_INPUT");
+    assert!(e.contains("the input of another split"), "{e}");
+    assert_eq!(files(&out), before);
+    // and so could a folder in a directory without a plan
+    let own = dir.join("own");
+    std::fs::create_dir_all(own.join("parts")).unwrap();
+    std::fs::write(own.join("parts/list.txt"), "mine").unwrap();
+    let e = fails(&["partition", s(&heat), "--devices", "2", "-o", s(&own)], "E_BAD_INPUT");
+    assert!(e.contains("not from a split"), "{e}");
+    assert_eq!(files(&own), [("parts/list.txt".to_string(), b"mine".to_vec())]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -903,7 +903,7 @@ pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMap
     for name in crate::opgraph::OpGraph::external_files_of(path)? {
         copy(&beside.join(&name), Path::new(&name))?;
     }
-    staged.commit()?;
+    staged.commit_output()?;
     Ok(Some(c))
 }
 

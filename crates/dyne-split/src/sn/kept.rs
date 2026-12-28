@@ -194,7 +194,7 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     kept.replaced.push((part, problem));
     let files = kept.files();
     let more: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
-    command::write_files(dir, &devices, &after, &more)?;
+    command::update_files(dir, &devices, &after, &more)?;
     Ok(format!(
         "part {part}: the small model replaced by one step of the heat solver of {}; {} {:?} -> {:?}\n",
         solver.display(),
