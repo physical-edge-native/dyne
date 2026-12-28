@@ -878,6 +878,10 @@ struct Ctx<'a> {
     supply: &'a Supply,
     /// devices that may get units (in increasing order)
     used: Vec<usize>,
+    /// [`hop_cost`] between the devices in use, `hops[i * used.len() + k]` for `used[i]` and `used[k]`, and every
+    /// device's place in `used`
+    hops: Vec<u128>,
+    place_in_used: Vec<usize>,
     all_used: bool,
     mem_limit: Vec<u64>,
     /// block of every unit, and every block's units
@@ -1066,6 +1070,11 @@ struct Eval {
 }
 
 impl<'a> Ctx<'a> {
+    /// [`hop_cost`] between two devices in use.
+    fn hop(&self, a: usize, b: usize) -> u128 {
+        self.hops[self.place_in_used[a] * self.used.len() + self.place_in_used[b]]
+    }
+
     fn allowed(&self, block: usize, dev: usize) -> bool {
         if self.block_pin[block].is_some_and(|p| p != dev) {
             return false;
@@ -1813,12 +1822,11 @@ fn hop_cost(s: &Supply, a: usize, b: usize) -> u128 {
 /// most expensive (an end of the map; lowest number on ties) and always goes on to the cheapest device not yet taken
 /// (lowest number on ties).
 fn device_chain(ctx: &Ctx) -> Vec<usize> {
-    let s = ctx.supply;
     let used = &ctx.used;
     if used.len() <= 2 {
         return used.clone();
     }
-    let total = |a: usize| -> u128 { used.iter().filter(|&&b| b != a).map(|&b| hop_cost(s, a, b).min(u128::MAX >> 16)).sum() };
+    let total = |a: usize| -> u128 { used.iter().filter(|&&b| b != a).map(|&b| ctx.hop(a, b).min(u128::MAX >> 16)).sum() };
     let mut start = used[0];
     for &d in used {
         if total(d) > total(start) {
@@ -1831,7 +1839,7 @@ fn device_chain(ctx: &Ctx) -> Vec<usize> {
         let last = *chain.last().unwrap();
         let mut k = 0;
         for i in 1..left.len() {
-            if hop_cost(s, last, left[i]) < hop_cost(s, last, left[k]) {
+            if ctx.hop(last, left[i]) < ctx.hop(last, left[k]) {
                 k = i;
             }
         }
@@ -1981,8 +1989,9 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
     let reach = |x: &[usize], y: &[usize]| -> u128 {
         let mut best = u128::MAX;
         for &a in x {
+            let from_a = &ctx.hops[ctx.place_in_used[a] * ctx.used.len()..][..ctx.used.len()];
             for &b in y {
-                best = best.min(if a == b { 0 } else { hop_cost(ctx.supply, a, b) });
+                best = best.min(if a == b { 0 } else { from_a[ctx.place_in_used[b]] });
             }
         }
         best.min(u128::MAX >> 40)
@@ -2007,7 +2016,7 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
         let mid2 = devs.len(); // twice the middle position
         let mut k = 1;
         for i in 1..devs.len() {
-            let (ci, ck) = (hop_cost(ctx.supply, devs[i - 1], devs[i]), hop_cost(ctx.supply, devs[k - 1], devs[k]));
+            let (ci, ck) = (ctx.hop(devs[i - 1], devs[i]), ctx.hop(devs[k - 1], devs[k]));
             let (di, dk) = ((2 * i).abs_diff(mid2), (2 * k).abs_diff(mid2));
             // equally expensive and equally near the middle: the earlier place, or the later one when asked
             *tied |= ci == ck && di == dk && i != k;
@@ -2255,12 +2264,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     let nd_all = supply.devices.len();
     let mut pair_lat = vec![0u128; nd_all * nd_all];
     let mut least_lat: Option<u128> = None;
+    let mut in_use = vec![false; nd_all];
+    used.iter().for_each(|&d| in_use[d] = true);
     for a in 0..nd_all {
         for b in 0..nd_all {
             if let (true, Some(path)) = (a != b, &supply.paths[a][b]) {
                 let lat: u128 = path.networks.iter().map(|&n| supply.networks[n].latency_ns as u128).sum();
                 pair_lat[a * nd_all + b] = lat;
-                if used.contains(&a) && used.contains(&b) {
+                if in_use[a] && in_use[b] {
                     least_lat = Some(least_lat.map_or(lat, |l| l.min(lat)));
                 }
             }
@@ -2635,7 +2646,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         }
     }
+    let hops = used.iter().flat_map(|&a| used.iter().map(move |&b| hop_cost(supply, a, b))).collect();
+    let mut place_in_used = vec![usize::MAX; nd];
+    for (k, &d) in used.iter().enumerate() {
+        place_in_used[d] = k;
+    }
     Ok(Ctx {
+        hops,
+        place_in_used,
         by_count: core::cell::Cell::new(false),
         edge_face,
         balance,
