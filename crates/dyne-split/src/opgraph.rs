@@ -882,12 +882,27 @@ impl OpGraph {
         crate::onnx_run::external_files(bytes)
     }
 
+    /// [`OpGraph::external_files`] of a file; the weights inside it are skipped, not read.
+    pub fn external_files_of(path: impl AsRef<std::path::Path>) -> SplitResult<Vec<String>> {
+        let path = path.as_ref();
+        let mut files = crate::onnx_run::external_files(&crate::numbers::leave_weights(path, LEAVE_BYTES)?)?;
+        // the skipped weights refer to the model's own file
+        files.retain(|f| Some(f.as_str()) != path.file_name().and_then(|n| n.to_str()));
+        Ok(files)
+    }
+
     /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
     /// from the model's directory. Stored floating-point tensors of [`LEAVE_BYTES`] or more, in the model's file or in
     /// a separate one, are not read into memory but left there ([`crate::numbers::Numbers::Stored`]); the files must
     /// stay as they are while the graph is used. A graph read this way gives the same bits as one in memory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
         OpGraph::from_onnx_file_leaving(path, input_shapes, Some(LEAVE_BYTES))
+    }
+
+    /// [`OpGraph::from_onnx_file`] for a model with fallback blocks ([`OpGraph::from_onnx_with_fallback`]).
+    pub fn from_onnx_file_with_fallback(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock]) -> SplitResult<OpGraph> {
+        let path = path.as_ref();
+        OpGraph::from_onnx_in(&crate::numbers::leave_weights(path, LEAVE_BYTES)?, path.parent(), input_shapes, blocks, Some(LEAVE_BYTES))
     }
 
     /// [`OpGraph::from_onnx_file`] with the size from which a tensor is left in its file (`None`: all are read).
