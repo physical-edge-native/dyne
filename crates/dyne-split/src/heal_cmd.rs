@@ -518,7 +518,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     // the plans made while running must continue the plan of the directory
-    let same = if prepared_with_healing { prepared.partitioned.plan.parts == plan.parts && prepared.partitioned.plan.interfaces == plan.interfaces && prepared.partitioned.plan.fallbacks == plan.fallbacks } else { prepared.partitioned.plan.parts == plan.parts && prepared.partitioned.plan.interfaces == plan.interfaces };
+    let same = prepared.partitioned.plan.same_split(&plan) && (!prepared_with_healing || prepared.partitioned.plan.fallbacks == plan.fallbacks);
     if !same {
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's input again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }

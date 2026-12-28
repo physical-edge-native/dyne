@@ -1032,6 +1032,8 @@ impl Converted {
                     if_reversed: None,
                     training: None,
                     power_w: Rational::ZERO,
+                    latency_s: Rational::ZERO,
+                    transfer_s: Rational::ZERO,
                 },
             };
             i.id = k;
@@ -1109,6 +1111,7 @@ impl Converted {
                 per_step: "each_step".to_string(),
                 bytes_per_part: g.dim as u64 * bytes,
                 links,
+                units: Vec::new(),
                 artifact: Some("global.json".to_string()),
                 artifact_sha256: self.model.global_text().map(|t| sha256_hex(t.as_bytes())),
                 form: Some("size_free".to_string()),

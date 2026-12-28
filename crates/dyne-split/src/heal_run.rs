@@ -738,7 +738,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         };
         let (new, old) = (&next.partitioned.plan, self.plan());
-        if new.parts == old.parts && new.interfaces == old.interfaces {
+        if new.same_split(old) {
             self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices: old.parts.iter().map(|p| p.device.clone()).collect() });
             // the fallback plans are kept up to date all the same
             self.prepared.fallbacks = next.fallbacks;
