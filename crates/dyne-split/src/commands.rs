@@ -328,41 +328,55 @@ impl Input {
             Input::Network { bytes } => crate::blocks::dense_graph(&dense_of(bytes, "model")?, Rational::ONE),
             Input::Body { xml } => crate::entries::mjcf(xml, &BodyCosts::default()).map_err(SplitError::from),
             Input::Graph { graph } => Ok(graph.clone()),
-            Input::Operators { .. } => Ok(self.coupling(None)?.expect("an operator graph").1.graph.clone()),
+            Input::Operators { .. } => Ok(self.coupling()?.expect("an operator graph").graph.clone()),
             Input::Onnx { net, .. } => Ok(net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?.graph),
         }
     }
 
-    /// For a model read as a graph of operators: what its units are, and its coupling graph for one inference
-    /// (`None`) or a training step with an optimizer. `None` for another input.
-    fn coupling(&self, optimizer: Option<crate::train::Optimizer>) -> Result<Option<(Grain, std::sync::Arc<crate::opcoupling::OpCoupling>)>, SplitError> {
+    /// For a model read as a graph of operators: its coupling graph for one inference at the first grain a split
+    /// tries. `None` for another input.
+    fn coupling(&self) -> Result<Option<std::sync::Arc<crate::opcoupling::OpCoupling>>, SplitError> {
         let Input::Operators { graph, grain, made, .. } = self else { return Ok(None) };
-        let grain = crate::opgrain::grain_of(graph, *grain)?;
-        Ok(Some((grain, made.coupling(graph, grain, optimizer)?)))
+        made.coupling(graph, crate::opgrain::candidates(graph, *grain)?[0], None).map(Some)
     }
+}
 
-    /// The part of every point of a model of operators under `plan`, a plan of this input.
-    pub(crate) fn part_of_points(&self, plan: &PartitionPlan) -> Result<Vec<usize>, SplitError> {
-        let Input::Operators { graph, .. } = self else {
-            return Err(SplitError::bad_input("input", "only a model read as a graph of operators has points"));
-        };
-        match self.unit_of_point()? {
-            None => plan.part_of_units(graph.points()),
-            Some(units) => {
-                let part = plan.part_of_units(units.iter().max().map_or(0, |&m| m as usize + 1))?;
-                Ok(units.iter().map(|&u| part[u as usize]).collect())
+/// The unit of every point of a model of operators as `part` split it; `None` when unit `p` is point `p`, and for
+/// another input.
+fn unit_of_point(part: &Partitioned) -> Option<&[u64]> {
+    part.operators.as_ref().map(|c| c.unit_of_point.as_slice()).filter(|u| u.iter().enumerate().any(|(p, &unit)| unit != p as u64))
+}
+
+/// The part of every point of a model of operators under a split of it.
+pub(crate) fn part_of_points(part: &Partitioned) -> Result<Vec<usize>, SplitError> {
+    let c = part.operators.as_ref().ok_or_else(|| SplitError::bad_input("input", "only a model read as a graph of operators has points"))?;
+    c.device_of_point(&part.plan.part_of_units(c.graph.len())?)
+}
+
+/// `input` with the grain a split of it over `devices` takes, so that the splits made for other devices (the
+/// fallback plans) have the same units. Any input but a model of operators that decides by itself is left as it is.
+pub(crate) fn with_fixed_grain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Input, SplitError> {
+    let mut input = input.clone();
+    if let Input::Operators { graph, grain, made, .. } = &input {
+        let all = crate::opgrain::candidates(graph, *grain)?;
+        if all.len() > 1 {
+            let part = partition(&input, devices, settings)?;
+            let optimizer = if settings.task == "train" { Some(settings.optimizer()?) } else { None };
+            for g in all {
+                if part.operators.as_ref().is_some_and(|c| made.has(g, optimizer, c)) {
+                    let fixed = match g {
+                        Grain::Element => GrainSetting::Element,
+                        Grain::Along { axis } => GrainSetting::Along(axis),
+                    };
+                    if let Input::Operators { grain, .. } = &mut input {
+                        *grain = fixed;
+                    }
+                    break;
+                }
             }
         }
     }
-
-    /// The unit of every point of a model of operators whose units are groups of points; `None` when unit `p` is
-    /// point `p`, and for another input.
-    fn unit_of_point(&self) -> Result<Option<Vec<u64>>, SplitError> {
-        Ok(match self {
-            Input::Operators { graph, grain, .. } if !graph.fallback.is_empty() || crate::opgrain::grain_of(graph, *grain)? != Grain::Element => self.coupling(None)?.map(|(_, c)| c.unit_of_point.clone()),
-            _ => None,
-        })
-    }
+    Ok(input)
 }
 
 /// The number format of an operator graph as a device map names it.
@@ -697,22 +711,40 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         // an ONNX model as a graph of operators: its points, or groups of them, are the units; for training the
         // memory and the work of a training step are counted (optrain)
         let train = settings.task == "train";
-        let (grain, made) = input.coupling(if train { Some(settings.optimizer()?) } else { None })?.expect("an operator graph");
-        let coupling = &made.graph;
-        let notes = vec![crate::opgrain::note(graph, grain, &made)];
-        let plan_options = PlanOptions { model_dtype: Some(dtype_of(graph)), ..options("neural") };
-        if !graph.fallback.is_empty() {
+        let optimizer = if train { Some(settings.optimizer()?) } else { None };
+        let Input::Operators { grain, made, .. } = input else { unreachable!("matched above") };
+        let mut tried: Vec<(Grain, SplitError)> = Vec::new();
+        for grain in crate::opgrain::candidates(graph, *grain)? {
+            let units = made.coupling(graph, grain, optimizer)?;
+            let mut notes = vec![crate::opgrain::note(graph, grain, &units)];
+            for (g, e) in &tried {
+                notes.push(format!("units along {} were tried before: {} ({})", crate::opgrain::name(*g), e.code.as_str(), e.message));
+            }
+            let provenance = Provenance { notes, ..Provenance::default() };
+            let plan_options = PlanOptions { model_dtype: Some(dtype_of(graph)), ..options("neural") };
             // parts of the model run by another runtime: each is one unit, placed where that runtime is, and the
             // plan names them (W_FALLBACK)
-            let (part, _) = crate::fallback::partition(coupling, &made.fallback, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &plan_options)?;
-            return Ok(part);
+            let split = if graph.fallback.is_empty() {
+                partition_graph(&units.graph, devices, &matcher, &provenance, &plan_options)
+            } else {
+                crate::fallback::partition(&units.graph, &units.fallback, devices, &matcher, &provenance, &plan_options).map(|(part, _)| part)
+            };
+            use crate::error::ErrorCode as E;
+            match split {
+                Ok(mut part) => {
+                    if train {
+                        part.plan.task = "train".to_string();
+                        part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
+                    }
+                    part.operators = Some(units);
+                    return Ok(part);
+                }
+                // what other units could change
+                Err(e) if matches!(e.code, E::InfeasibleMemory | E::InfeasibleCompute | E::InfeasibleLatency | E::InfeasibleBandwidth | E::InfeasiblePower | E::ConstraintTooLarge) => tried.push((grain, e)),
+                Err(e) => return Err(e),
+            }
         }
-        let mut part = partition_graph(coupling, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &plan_options)?;
-        if train {
-            part.plan.task = "train".to_string();
-            part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
-        }
-        return Ok(part);
+        return Err(crate::opgrain::none_fits(tried));
     }
     if settings.task == "train" {
         // counted for training (REQ-TASK-1): memory for gradients, optimizer state and kept activations, traffic
@@ -789,15 +821,15 @@ pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &
 /// [`write_output`] with more files (`(relative path, content)`: the fallback plans), in the same all-or-nothing
 /// step.
 pub fn write_output_with(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)]) -> Result<(), SplitError> {
-    write_output_of(dir, input, devices, part, more, &input.graph()?)
+    write_output_of(dir, input, devices, part, more, &graph_of(input, &PartitionSettings::default(), part)?)
 }
 
-/// The coupling graph `partition` splits for these settings: the input's own ([`Input::graph`]), or for the task
-/// `train` the network's training graph ([`crate::train::training_graph`]).
-pub fn graph_for(input: &Input, settings: &PartitionSettings) -> Result<CouplingGraph, SplitError> {
-    match (settings.task.as_str(), input) {
-        ("train", Input::Operators { .. }) => Ok(input.coupling(Some(settings.optimizer()?))?.expect("an operator graph").1.graph.clone()),
-        ("train", Input::Network { bytes }) => {
+/// The coupling graph `part` is a split of: for a model of operators the one the split carries, for the task
+/// `train` the network's training graph ([`crate::train::training_graph`]), else the input's own ([`Input::graph`]).
+pub fn graph_of(input: &Input, settings: &PartitionSettings, part: &Partitioned) -> Result<CouplingGraph, SplitError> {
+    match (&part.operators, settings.task.as_str(), input) {
+        (Some(c), _, _) => Ok(c.graph.clone()),
+        (None, "train", Input::Network { bytes }) => {
             let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
             crate::train::training_graph(&net, Rational::ONE, settings.batch, settings.optimizer()?)
         }
@@ -805,7 +837,7 @@ pub fn graph_for(input: &Input, settings: &PartitionSettings) -> Result<Coupling
     }
 }
 
-/// [`write_output_with`] with the graph the plan was made from given ([`graph_for`]).
+/// [`write_output_with`] with the graph the plan was made from given ([`graph_of`]).
 pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)], graph: &CouplingGraph) -> Result<(), SplitError> {
     let more: Vec<(String, Vec<u8>)> = more.iter().map(|(name, text)| (name.clone(), text.clone().into_bytes())).collect();
     write_output_files(dir, input, devices, part, &more, graph)
@@ -846,8 +878,8 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
                 Input::Onnx { path, net } => (path, net.files.iter().filter(|(p, _)| p != path).map(|(p, rel)| (p.clone(), PathBuf::from(rel))).collect::<Vec<_>>()),
                 Input::Operators { path, shapes, .. } => {
                     staged.write("model.shapes", shapes_text(shapes).as_bytes())?;
-                    if let Some(units) = input.unit_of_point()? {
-                        staged.write(crate::opgrain::UNITS_FILE, crate::opgrain::units_text(&units).as_bytes())?;
+                    if let Some(units) = unit_of_point(part) {
+                        staged.write(crate::opgrain::UNITS_FILE, crate::opgrain::units_text(units).as_bytes())?;
                     }
                     let beside = path.parent().unwrap_or(Path::new("."));
                     (path, crate::opgraph::OpGraph::external_files_of(path)?.into_iter().map(|rel| (beside.join(&rel), PathBuf::from(rel))).collect())
@@ -1619,9 +1651,9 @@ pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings
         Input::Network { bytes } => Model::Network(bytes.clone()),
         Input::Graph { .. } => Model::Graph,
         Input::Body { .. } | Input::Onnx { .. } => Model::None,
-        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), input.unit_of_point()?, path.clone()),
+        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), unit_of_point(part).map(<[u64]>::to_vec), path.clone()),
     };
-    run_plan(&part.plan, &input.graph()?, &model, Some(&part.resource_yaml), settings)
+    run_plan(&part.plan, &graph_of(input, &PartitionSettings::default(), part)?, &model, Some(&part.resource_yaml), settings)
 }
 
 /// The fixed-point format of every device of a `resource.yaml` that names one (REQ-MAP-3), by device id.
@@ -2456,7 +2488,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                     let part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
                     // a plan for training keeps the options its split was counted with, for `dyne run`
                     let task = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
-                    write_output_of(&out, &input, &devices, &part, &task, &graph_for(&input, &settings)?)?;
+                    write_output_of(&out, &input, &devices, &part, &task, &graph_of(&input, &settings, &part)?)?;
                     part
                 }
             };
@@ -2486,7 +2518,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let split_only: Vec<(&str, &str)> = options.iter().copied().filter(|(k, _)| !["--steps", "--rate", "--input-seed", "--target-seed"].contains(k)).collect();
             let flags: Vec<&str> = set.iter().copied().filter(|f| *f != "--verify-single").collect();
             let more = [("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&split_only, &flags))];
-            write_output_of(&out, &input, &devices, &report.partitioned, &more, &graph_for(&input, &settings)?)?;
+            write_output_of(&out, &input, &devices, &report.partitioned, &more, &graph_of(&input, &settings, &report.partitioned)?)?;
             report_warnings(&report.partitioned.plan);
             if report.verified == Some(false) {
                 return Err(SplitError::mode_unsupported("task train", format!("the split training does not keep its guarantee ({})", report.text.trim_end().replace('\n', "; "))));

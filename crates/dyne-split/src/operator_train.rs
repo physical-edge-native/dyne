@@ -170,7 +170,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         .ok_or_else(|| SplitError::bad_input("--optimizer", format!("sgd, momentum or adam, not {:?}", settings.optimizer)))?;
     let mut partitioned = crate::commands::partition(input, devices, &settings)?;
     // the points run where the plan puts them: the numbers of the parts stand for the devices
-    let part = input.part_of_points(&partitioned.plan)?;
+    let part = crate::commands::part_of_points(&partitioned)?;
     let inputs: Vec<Tensor> = graph.inputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.input_seed.wrapping_add(k as u64))).collect();
     let targets: Vec<Tensor> = graph.outputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.target_seed.wrapping_add(k as u64))).collect();
     let (rate, hyper) = (run.rate.to_f64(), Hyper::default());
