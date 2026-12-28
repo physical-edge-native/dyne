@@ -242,7 +242,7 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     more.extend(prepared.fallback_modules());
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
     more.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
-    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, crate::commands::graph_of(input, settings, &prepared.partitioned)?.as_ref())?;
     Ok(prepared.partitioned)
 }
 
