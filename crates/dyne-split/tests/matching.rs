@@ -700,7 +700,7 @@ fn different_values_of_one_unit_are_each_sent_once() {
     let set = Settings { parts: Parts::Auto, ..Settings::default() };
     let bytes = |d: &Demand, a: &[usize]| evaluate_assignment(d, &s, &set, a).unwrap().bytes;
     assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (4, 8, 4));
-    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)], passing: 0 }).to_vec();
+    d.sends = [(4, 1), (4, 2)].map(|(b, r)| DemandSends { src: 0, bytes: b, readers: vec![(r, r)], passing: 0, returned: 0 }).to_vec();
     assert_eq!((bytes(&d, &[0, 1, 1]), bytes(&d, &[0, 1, 2]), bytes(&d, &[0, 0, 1])), (8, 8, 4));
     // the readers fixed to one device, the sender to another
     d.units[0].pin = Some("node0".to_string());
@@ -898,7 +898,7 @@ fn bytes_that_pass_through_need_room_for_one_message() {
     let mut d = Demand { units: vec![unit(0); 4], fields: vec![field("u")], ..Demand::default() };
     for u in 1..4 {
         d.edges.push(DemandEdge { bytes: 100, ..edge(u, 0, Kind::Info, (1, 1)) });
-        d.sends.push(DemandSends { src: u, bytes: 100, readers: vec![(0, 0)], passing: 90 });
+        d.sends.push(DemandSends { src: u, bytes: 100, readers: vec![(0, 0)], passing: 90, returned: 0 });
     }
     d.units[0].pin = Some("node0".into());
     d.units[1..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
@@ -1175,7 +1175,7 @@ fn a_long_passing_message_needs_room_for_one_piece() {
     let long = 10 * PASSING_PIECE;
     let mut d = units_of(&[16, 16]);
     d.edges.push(DemandEdge { bytes: long + 7, ..edge(1, 0, Kind::Info, (1, 1)) });
-    d.sends.push(DemandSends { src: 1, bytes: long + 7, readers: vec![(0, 0)], passing: long });
+    d.sends.push(DemandSends { src: 1, bytes: long + 7, readers: vec![(0, 0)], passing: long, returned: 0 });
     (d.units[0].pin, d.units[1].pin) = (Some("node0".into()), Some("node1".into()));
     let settings = Settings { memory_share: (1, 1), ..Settings::default() };
     let room = 16 + 7 + PASSING_PIECE;
