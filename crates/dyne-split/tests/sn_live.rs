@@ -188,13 +188,22 @@ fn a_part_without_a_device_stops_and_goes_on_when_it_is_back() {
     let revised = live.revise(&resource, &[(last, None)]).unwrap().unwrap();
     assert_eq!((revised.stopped.clone(), revised.degraded.clone(), revised.parted.len()), (vec![last], vec![last], 1));
     assert!(revised.warnings.iter().any(|w| w.code.as_str() == "W_DEGRADED" && w.to_json().contains("stopped_parts")));
+    // the neighbours are those a decision from the start gives for these devices, and nothing is sent to or from it
+    let fresh = sn::neighbors::decide(&c.graph, &c.model.part_of_place, &c.device_of_part, &resource).unwrap();
+    assert_eq!(live.converted().decided, fresh);
+    assert!(live.plan().interfaces.iter().all(|i| i.a != last && i.b != last));
+    let mut lost_nothing = Live::from_dir(&written("whole", &c)).unwrap();
+    lost_nothing.set_state(before.clone()).unwrap();
+    let whole = lost_nothing.step().unwrap().outputs;
     let of_last: Vec<bool> = c.model.part_of_place.iter().map(|&p| p == last).collect();
     let single = live.run_single(&before).unwrap();
     let out = live.step().unwrap();
     assert_eq!(bits(&out.outputs), bits(&single));
     let after = live.state().unwrap().to_vec();
     for i in 0..16 {
-        // its places give no output and keep their last values; the others go on and read none of it
+        // its places give no output and keep their last values; the others read those values, which are still the
+        // right ones in the first step, so they give the bits of the model that lost nothing
+        assert!(of_last[i] || after[i].to_bits() == whole[i].to_bits(), "{i}");
         assert_eq!(out.outputs[i].is_nan(), of_last[i], "{i}");
         assert!(!of_last[i] || after[i].to_bits() == before[i].to_bits(), "{i}");
         assert!(after[i].is_finite());
@@ -206,6 +215,17 @@ fn a_part_without_a_device_stops_and_goes_on_when_it_is_back() {
         live.step().unwrap();
         assert_eq!(bits(live.state().unwrap()), bits(&after));
     }
+    // in the second step the last values are old ones
+    live.step().unwrap();
+    lost_nothing.step().unwrap();
+    let edge = (0..16).filter(|&i| !of_last[i] && live.state().unwrap()[i].to_bits() != lost_nothing.state().unwrap()[i].to_bits()).collect::<Vec<_>>();
+    assert!(!edge.is_empty() && edge.iter().all(|&i| c.graph.adj[i].iter().any(|&j| of_last[j])), "{edge:?}");
+    live.set_state(after.clone()).unwrap();
+    // a use with an input: what it says of the stopped part's places is not known to anyone
+    let mut told = after.clone();
+    (0..16).filter(|&i| of_last[i]).for_each(|i| told[i] = 100.0);
+    assert_eq!(bits(&live.run(&told).unwrap().outputs), bits(&live.run(&after).unwrap().outputs));
+    assert_eq!(bits(&live.run_single(&told).unwrap()), bits(&live.run(&after).unwrap().outputs));
     // another change while it is stopped: it need not be named again; then its device is back
     resource.set_observed_strength("w0", Rational::ZERO).unwrap();
     assert_eq!(live.revise(&resource, &[]).unwrap().unwrap().stopped, [last]);
@@ -218,4 +238,26 @@ fn a_part_without_a_device_stops_and_goes_on_when_it_is_back() {
     fresh.step().unwrap();
     live.step().unwrap();
     assert_eq!(bits(live.state().unwrap()), bits(fresh.state().unwrap()));
+}
+
+#[test]
+fn last_values_are_read_in_every_round_as_on_one_device() {
+    let devices = row(4, 0);
+    // trained, two rounds of exchange per step, weights shared
+    let more = Settings { direct_conversion: false, max_steps: 5, hidden: 4, batch: 3, rounds: 2, ..Settings::default() };
+    let c = line(16, &devices, more);
+    let mut live = Live::from_dir(&written("rounds", &c)).unwrap();
+    live.set_state(start(16)).unwrap();
+    live.step().unwrap();
+    let mut resource = devices.resource().unwrap();
+    resource.set_alive("d1", false).unwrap();
+    let part = c.plan.parts.iter().find(|p| p.device == "d1").unwrap().id;
+    assert_eq!(live.revise(&resource, &[(part, None)]).unwrap().unwrap().stopped, [part]);
+    for _ in 0..3 {
+        let single = live.run_single(live.state().unwrap()).unwrap();
+        let out = live.step().unwrap();
+        assert_eq!(bits(&out.outputs), bits(&single));
+        assert_eq!(out.outputs.iter().filter(|v| v.is_nan()).count(), c.model.places_of(part).len());
+        assert!(live.state().unwrap().iter().all(|v| v.is_finite()));
+    }
 }
