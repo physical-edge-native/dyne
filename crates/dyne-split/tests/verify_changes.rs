@@ -181,18 +181,29 @@ fn a_problem_prepared_for_the_loss_of_a_device() {
     check("healing", "p.toml", &problem("wave", "c = 1"), &["--recovery", "rollback", "--checkpoint-interval", "2"]);
 }
 
-const NETWORK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm");
+/// A network file of the widths 6, 5, 4, with small weights.
+fn network() -> Vec<u8> {
+    let widths = [6u32, 5, 4];
+    let layers: Vec<(u32, u32)> = widths.windows(2).map(|w| (w[0], w[1])).collect();
+    let numbers: u32 = layers.iter().map(|(a, b)| (a + 1) * b).sum();
+    let mut out = b"DYNM\x01\x00\x00\x00".to_vec();
+    let mut head = vec![widths[0], layers.len() as u32, numbers, 0];
+    head.extend(layers.iter().flat_map(|&(a, b)| [a, b, 1, 0]));
+    out.extend(head.iter().flat_map(|x| x.to_le_bytes()));
+    out.extend((0..numbers).flat_map(|k| (f64::from(k % 7) / 8.0 - 0.375).to_le_bytes()));
+    out
+}
 
 #[test]
 fn a_network() {
-    check("network", "m.dynm", &std::fs::read(NETWORK).unwrap(), &[]);
-    check("network-healing", "m.dynm", &std::fs::read(NETWORK).unwrap(), &["--checkpoint-interval", "2"]);
+    check("network", "m.dynm", &network(), &[]);
+    check("network-healing", "m.dynm", &network(), &["--checkpoint-interval", "2"]);
 }
 
 #[test]
 fn a_network_for_training() {
-    check("training", "m.dynm", &std::fs::read(NETWORK).unwrap(), &["--task", "train", "--batch", "2", "--optimizer", "adam"]);
-    check("training-healing", "m.dynm", &std::fs::read(NETWORK).unwrap(), &["--task", "train", "--batch", "2", "--optimizer", "adam", "--recovery", "rollback"]);
+    check("training", "m.dynm", &network(), &["--task", "train", "--batch", "2", "--optimizer", "adam"]);
+    check("training-healing", "m.dynm", &network(), &["--task", "train", "--batch", "2", "--optimizer", "adam", "--recovery", "rollback"]);
 }
 
 /// A chain of units that all exchange with one unit of a field that is the global component, given as a graph.
