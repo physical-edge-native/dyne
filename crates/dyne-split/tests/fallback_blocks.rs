@@ -175,6 +175,8 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
     let e = require(&bytes, Policy::Auto, true).unwrap_err();
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
     assert!(matches!(&e.details, Json::Object(m) if m.get("reason").is_some_and(|r| js(r).contains("trained"))), "{}", js(&e.details));
+    // training lists the operators also when the block's shapes are not declared
+    assert_eq!(require(&model(&nodes, &[], &["a"]), Policy::Auto, true).unwrap_err().code, ErrorCode::UnsupportedOp);
     // a model of Dyne's own operators passes every setting
     let own = model(&[node("Relu", &["x"], "y", &[])], &[], &[]);
     for (policy, training) in [(Policy::Auto, true), (Policy::Forbid, true), (Policy::Forbid, false)] {

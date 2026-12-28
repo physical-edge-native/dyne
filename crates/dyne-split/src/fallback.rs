@@ -370,11 +370,11 @@ fn require_in(model: &Model, policy: Policy, training: bool) -> SplitResult<Vec<
     if policy == Policy::Forbid {
         return if not_own.is_empty() { Ok(Vec::new()) } else { Err(SplitError::unsupported_op(not_own)) };
     }
-    let blocks = find_in(model)?;
-    if training && !blocks.is_empty() {
+    // training is refused before the blocks are sized, so that the operators are listed whatever the file declares
+    if training && !not_own.is_empty() {
         return Err(with_reason(SplitError::unsupported_op(not_own), "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
-    Ok(blocks)
+    find_in(model)
 }
 
 /// `E_UNSUPPORTED_OP` for a block that no device can take: `reason` says why (no device lists the runtime, or
