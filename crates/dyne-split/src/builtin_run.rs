@@ -369,6 +369,7 @@ pub fn run_builtin_plan(
     steps: u64,
 ) -> Result<BuiltinRun, SplitError> {
     check_form(kind, plan)?;
+    crate::formats::check_f64(plan, &format!("the run of \"{kind}\""))?;
     let table = plan.exchange_table(demand)?;
     run_builtin(kind, instance, initial, Some(&table), steps)
 }
