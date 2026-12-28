@@ -1797,14 +1797,14 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
-    crate::formats::check_f64(plan, &format!("the realtime run of \"{}\"", pf.kind))?;
+    let arithmetic = crate::formats::floats(plan, &format!("the realtime run of \"{}\"", pf.kind))?;
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
     let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
-    let run = crate::realtime_run::run_builtin_realtime(&pf.kind, &pf.instance, &initial, &table, steps, &options)?;
+    let run = crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?;
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
     let mut text = format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
@@ -1853,7 +1853,13 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
-        crate::formats::check(plan, &format!("the run of \"{}\"", pf.kind), "f64 or fixed point", &|n| matches!(n, crate::device_map::Numeric::F64 | crate::device_map::Numeric::Fixed { .. }))?;
+        let what = format!("the run of \"{}\"", pf.kind);
+        let mut arithmetic = crate::builtin_run::Arithmetic::F64;
+        if fixed.is_empty() && matches!(pf.kind.as_str(), "heat" | "wave" | "vibration" | "lbm") {
+            arithmetic = crate::formats::one_float(plan, &what)?;
+        } else {
+            crate::formats::check(plan, &what, "f64 or fixed point", &|n| matches!(n, crate::device_map::Numeric::F64 | crate::device_map::Numeric::Fixed { .. }))?;
+        }
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
@@ -1909,6 +1915,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             "heat" if pf.instance.local_time_steps && crate::template::check_stability(&pf.template(), &pf.instance, true)?.max_substeps > 1 => {
                 // places that take small steps of their own within one step (REQ-ST-5)
                 crate::builtin_run::check_form(&pf.kind, &out.plan)?;
+                crate::formats::check_f64(plan, "the run of \"heat\" with local time steps")?;
                 let split = crate::multirate_run::run_heat_multirate(&pf.instance, &pattern, Some(&table), steps)?;
                 let most = split.substeps.iter().copied().max().unwrap_or(1);
                 text += &format!("local time steps: {} of {} places take {most} small steps within one step\n", split.substeps.iter().filter(|&&m| m > 1).count(), split.substeps.len());
@@ -1927,12 +1934,15 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
                 }
                 let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
+                if arithmetic != crate::builtin_run::Arithmetic::F64 {
+                    text += &format!("number format of all devices, and of the one device compared with: {}\n", arithmetic.name());
+                }
                 // a plan counted in another form than this run exchanges in stops here with E_PLAN_INVALID
                 let split = crate::builtin_run::run_builtin_plan(&pf.kind, &pf.instance, &initial, &out.plan, &out.demand, steps)?;
                 values = split.states.last().cloned().unwrap_or(initial.clone());
                 measured = as_measured(&split.measured);
                 equal = if settings.verify_single {
-                    let single = crate::builtin_run::run_builtin_single(&pf.kind, &pf.instance, &initial, steps)?;
+                    let single = crate::builtin_run::run_builtin_single_in(arithmetic, &pf.kind, &pf.instance, &initial, steps)?;
                     Some(single.len() == split.states.len() && single.iter().zip(&split.states).all(|(a, b)| same_bits(a, b)))
                 } else {
                     None
