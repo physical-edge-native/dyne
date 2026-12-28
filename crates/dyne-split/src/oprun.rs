@@ -1023,7 +1023,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usiz
     let mut grad: Vec<Vec<f64>> = vec![Vec::new(); g.values.len()];
     if train {
         for (v, value) in g.values.iter().enumerate() {
-            if !value.int && matches!(value.kind, Kind::Node(_) | Kind::Const { param: true, .. }) {
+            if matches!(value.kind, Kind::Node(_) | Kind::Const { param: true, .. }) {
                 grad[v] = vec![0.0; value.len()];
             }
         }
@@ -1298,7 +1298,7 @@ pub fn sgd_step_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor],
     Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes })
 }
 
-pub(crate) struct Zeros;
+struct Zeros;
 
 impl Values for Zeros {
     fn get(&self, _input: usize, _element: usize) -> f64 {

@@ -50,15 +50,10 @@ fn every_optimizer_and_guarantee_trains_on_the_split_with_the_bits_of_one_device
             assert_eq!((plan.task.as_str(), plan.guarantees.training.as_deref(), plan.parts.len()), ("train", Some(guarantee), 3));
             // what went forward and back is on the interfaces, and the plan survives its file
             assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0)), "{}", three.text);
-            // the matcher counted what the step sends, and parts that only share the convolution's weights have an
-            // interface for its gradient terms too: nothing is left to say apart
-            for i in &plan.interfaces {
-                let (forward, backward) = i.training.unwrap_or((0, 0));
-                assert_eq!(i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a, forward + backward, "interface {}: {}", i.id, three.text);
-            }
+            // parts that only share the convolution's weights have no interface: said in the plan, with the bytes
             let apart = plan.decisions.iter().filter(|d| d.rule == "REQ-AI-2" && d.evidence.iter().any(|(k, v)| k == "backward_bytes" && v != "0")).count();
             assert_eq!(apart, three.text.matches("have no interface and exchange").count());
-            assert_eq!(apart, 0, "{}", three.text);
+            assert!(apart > 0, "{}", three.text);
             assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
             // one device ends with the same parameters
             let one = train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings(optimizer, guarantee), &run).unwrap();

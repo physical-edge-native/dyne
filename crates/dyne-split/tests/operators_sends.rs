@@ -12,9 +12,7 @@ use common::*;
 use dyne_split::coupling::Rational;
 use dyne_split::opcoupling::{coupling_graph, coupling_graph_with_blocks, Grain, OpCoupling, Options, UnitSends};
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::{infer_split, sgd_step_split};
-use dyne_split::optrain::training_coupling;
-use dyne_split::train::Optimizer;
+use dyne_split::oprun::infer_split;
 use std::collections::BTreeMap;
 
 /// The bytes between devices for an assignment of units, counted from the graph: a listed unit by its entries,
@@ -143,68 +141,6 @@ fn the_graph_carries_the_list_in_its_text_and_in_training() {
     assert_eq!(c.graph.sends().len(), c.sends.len());
     assert_eq!(c.graph.sends().iter().map(|s| s.bytes).sum::<u64>(), c.sends.iter().map(|s| s.bytes).sum::<u64>());
     assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&c.graph)).unwrap(), c.graph);
-    // in training the units send gradient terms besides, and the graph lists both
-    let t = training_coupling(&g, &options(Grain::Along { axis: 1 }), Optimizer::Sgd).unwrap();
-    assert_eq!(t.graph.sends().iter().map(|s| s.bytes).sum::<u64>(), t.sends.iter().map(|s| s.bytes).sum::<u64>());
-    assert!(t.sends.len() > c.sends.len() && c.terms.is_empty() && !t.terms.is_empty());
-    assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&t.graph)).unwrap(), t.graph);
-}
-
-/// The training graph against a split training step: the bytes from every device to every other one, values and
-/// gradient terms together, for every assignment. The updated parameters sent after the step are not in it.
-#[test]
-fn a_training_graph_states_the_bytes_of_the_step() {
-    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
-    let of = |nodes: &[Vec<u8>], constants: &[Vec<u8>], x: &[usize]| model(nodes, constants, x, false);
-    let pad = ints_attr("pads", &[1, 1, 1, 1]);
-    let convolutions = of(
-        &[
-            node("Conv", &["x", "w0", "b0"], "c", &[pad.clone()]),
-            node("Relu", &["c"], "r", &[]),
-            node("AveragePool", &["r"], "p", &[ints_attr("kernel_shape", &[2, 2])]),
-            node("Conv", &["p", "w1"], "a", &[pad.clone(), int_attr("group", 2)]),
-            node("GlobalAveragePool", &["a"], "g", &[]),
-            node("Flatten", &["g"], "f", &[]),
-            node("Gemm", &["f", "d", "e"], "y", &[int_attr("transB", 1)]),
-        ],
-        &[w("w0", &[4, 2, 3, 3], 1), w("b0", &[4], 2), w("w1", &[4, 2, 3, 3], 3), w("d", &[2, 4], 4), w("e", &[2], 5)],
-        &[2, 2, 5, 4],
-    );
-    // one weight used by two products, a scale used by every element, positions made from a weight alone
-    let tied = of(
-        &[
-            node("Mul", &["p", "s"], "q", &[]),
-            node("Add", &["x", "q"], "h", &[]),
-            node("MatMul", &["h", "w"], "a", &[]),
-            node("Tanh", &["a"], "t", &[]),
-            node("Mul", &["t", "s"], "u", &[]),
-            node("MatMul", &["u", "w"], "b", &[]),
-            node("Softmax", &["b"], "y", &[]),
-        ],
-        &[w("p", &[4, 3], 1), w("s", &[1], 2), w("w", &[3, 3], 3)],
-        &[2, 4, 3],
-    );
-    let models = [("convolutions", convolutions), ("tied weights", tied), ("encoder", encoder(4, false, true)), ("encoder, 64-bit", encoder(3, true, false)), ("graph network", graph_network(false))];
-    for (name, bytes) in &models {
-        let g = OpGraph::from_onnx(bytes, &[]).unwrap();
-        let wide = g.format.bytes() == 8;
-        let inputs: Vec<_> = g.inputs.iter().enumerate().map(|(k, &v)| input(&g.values[v].dims, 90 + k as u64, wide)).collect();
-        let targets: Vec<_> = g.outputs.iter().enumerate().map(|(k, &v)| input(&g.values[v].dims, 95 + k as u64, wide)).collect();
-        for grain in grains() {
-            let c = training_coupling(&g, &options(grain), Optimizer::Sgd).unwrap();
-            for devices in [2usize, 3, 5] {
-                for (k, of_unit) in assignments(c.graph.len(), devices).into_iter().enumerate() {
-                    let step = sgd_step_split(&g, &c.device_of_point(&of_unit).unwrap(), &inputs, &targets, 0.1).unwrap();
-                    let mut sent = vec![0u64; devices * devices];
-                    for a in 0..step.devices {
-                        for b in 0..step.devices {
-                            let at = a * step.devices + b;
-                            sent[a * devices + b] = step.forward_bytes[at] + step.backward_bytes[at];
-                        }
-                    }
-                    assert_eq!(count(&c, &of_unit, devices, true), sent, "{name}, {grain:?}: {devices} devices, assignment {k}");
-                }
-            }
-        }
-    }
+    let t = dyne_split::optrain::training_coupling(&g, &options(Grain::Along { axis: 1 }), dyne_split::train::Optimizer::Sgd).unwrap();
+    assert_eq!(t.graph.sends(), c.graph.sends());
 }
