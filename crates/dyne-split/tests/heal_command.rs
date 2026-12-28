@@ -127,12 +127,13 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     let dir2 = out2.parent().unwrap().to_path_buf();
     std::fs::write(dir2.join("runtime.yaml"), "events:\n  - {step: 13, flip_bit: 0, part: 1}\n").unwrap();
     ok(&["run", s(&out2), "--runtime", s(&dir2.join("runtime.yaml")), "--record", s(&dir2.join("rec"))]);
-    let found = ok(&["replay", s(&dir2.join("rec/record.txt"))]);
-    assert!(found.contains("step 13, part 1") && found.ends_with("{\"first_difference\":{\"step\":13,\"part\":1},\"steps\":40}\n"), "{found}");
+    // (an error: the replay did not give what the record holds)
+    let found = fails(&["replay", s(&dir2.join("rec/record.txt"))], "E_MODE_UNSUPPORTED");
+    assert!(found.contains("step 13, part 1") && found.contains("\"first_difference\":{\"part\":1,\"step\":13}") && found.contains("\"steps\":40"), "{found}");
     // against a clean record of the same run
     ok(&["run", s(&out2), "--record", s(&dir2.join("clean"))]);
-    let compared = ok(&["replay", s(&dir2.join("clean")), "--compare", s(&dir2.join("rec"))]);
-    assert!(compared.contains("\"first_difference\":{\"step\":13,\"part\":1}"), "{compared}");
+    let compared = fails(&["replay", s(&dir2.join("clean")), "--compare", s(&dir2.join("rec"))], "E_MODE_UNSUPPORTED");
+    assert!(compared.contains("\"first_difference\":{\"part\":1,\"step\":13}"), "{compared}");
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&dir2).unwrap();
 }

@@ -97,8 +97,8 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn goes_on_without_all(&self) -> bool {
         (**self).goes_on_without_all()
     }
-    fn corrects(&self) -> bool {
-        (**self).corrects()
+    fn corrects(&self, step: u64) -> bool {
+        (**self).corrects(step)
     }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
         (**self).step_realtime(step, state, flight, table, arrivals)
@@ -240,6 +240,7 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     let mut more: Vec<(String, Vec<u8>)> = prepared.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
     more.extend(prepared.fallback_modules());
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
+    more.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
     crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
     Ok(prepared.partitioned)
 }
@@ -826,7 +827,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         text += &std::format!("did not happen, the run ended before it: {e}\n");
         std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
     }
-    if args.verify_single {
+    if args.verify_single && steps == 0 {
+        text += crate::commands::NOTHING_COMPUTED;
+    } else if args.verify_single {
         let b = model_of(dir)?.1;
         let (units, w) = (b.units(), b.width());
         let mut reference = b.initial();
@@ -1116,8 +1119,13 @@ pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Re
             text += &std::format!("{{\"first_difference\":null,\"steps\":{}}}\n", replayed.steps.len());
         }
         Some(d) => {
-            text += &std::format!("the first difference from {against}: step {}, part {}\n", d.step, d.part);
-            text += &std::format!("{{\"first_difference\":{{\"step\":{},\"part\":{}}},\"steps\":{}}}\n", d.step, d.part, replayed.steps.len());
+            // the replay did not give what the record holds: that is a failure of the command, with the place
+            let mut e = SplitError::mode_unsupported("exact", std::format!("the replay does not equal {against}: the first difference is at step {}, part {}", d.step, d.part));
+            if let Json::Object(details) = &mut e.details {
+                details.insert("first_difference".to_string(), Json::object([("step", Json::UInt(d.step)), ("part", Json::UInt(d.part as u64))]));
+                details.insert("steps".to_string(), Json::UInt(replayed.steps.len() as u64));
+            }
+            return Err(e);
         }
     }
     Ok(text)

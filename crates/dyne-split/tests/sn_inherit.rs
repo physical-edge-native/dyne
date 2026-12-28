@@ -343,6 +343,19 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     let printed = dyne_split::commands::main(&["run", &s(&out), "--inputs", &s(&dir.join("sets")), "--outputs", &s(&dir.join("res"))].map(str::to_string)).unwrap();
     assert!(printed.contains("2 inferences"), "{printed}");
     assert_eq!(std::fs::read(dir.join("res/10/output_0.pb")).unwrap(), std::fs::read(dir.join("output_0.pb")).unwrap());
+    // the parts compute with the model's own weights: there is nothing to put another solver for
+    let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {
+        let e = main(&["replace", &s(&out), "--part", "0", option[0], option[1]]).unwrap_err();
+        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("inherit"), "{}", e.message);
+    }
+    // drawn inputs, by the seed (their statistics hold the values)
+    let values = |seed: &str| {
+        let stats = dir.join("stats.json");
+        main(&["run", &s(&out), "--input-seed", seed, "--stats", &s(&stats)]).unwrap();
+        std::fs::read_to_string(stats).unwrap()
+    };
+    assert_ne!(values("2"), values("3"));
     // a changed division stops the run; training instead of inheriting asks for data
     std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
     assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
