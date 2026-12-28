@@ -387,7 +387,7 @@
 #  95. a large dense ONNX model with its weights in a separate file (issue #561): the test
 #      crates/dyne-split/tests/dense_stream_memory.rs writes a model of 225 MiB of weights to the temporary
 #      directory, reads it in a stream, splits it over two devices and runs it, and counts every allocation: the
-#      peak must stay under 32 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
+#      peak must stay under 24 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
 #      device. Release build; the model is generated, nothing is downloaded.
 #  96. the export helpers and the reference from ONNX Runtime (python/dyne_export, issue #561): the rule
 #      |got - expected| <= 1e-4 * (1 + |expected|) on written examples, the operator table, and, with onnx and
@@ -1980,7 +1980,7 @@ else
   echo "onnx-fallback    SKIP (numpy, onnx or onnxruntime not installed; the default build's tests of the blocks ran with cargo test)"
 fi
 
-echo "== [95] a dense ONNX model of 225 MiB of weights in a separate file, within 32 MiB (issue #561) =="
+echo "== [95] a dense ONNX model of 225 MiB of weights in a separate file, within 24 MiB (issue #561) =="
 if LM_GOT=$(cargo test -q --release -p dyne-split --test dense_stream_memory -- --ignored --nocapture 2>&1); then
   echo "onnx-large       PASS ($(printf '%s\n' "$LM_GOT" | grep '^memory-large:' | head -1))"
 else

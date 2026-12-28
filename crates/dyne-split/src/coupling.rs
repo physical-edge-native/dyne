@@ -303,6 +303,29 @@ impl core::fmt::Display for GraphError {
     }
 }
 
+/// Weights that several units use (a convolution's kernel): a part keeps them once if one of its units is in the
+/// list. They are not in the units' own [`Unit::memory`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedWeights {
+    pub bytes: u64,
+    /// The units that use them, as inclusive ranges in increasing order that do not touch each other.
+    pub units: Vec<(UnitId, UnitId)>,
+}
+
+impl SharedWeights {
+    /// From the units themselves, in increasing order without repeats.
+    pub fn of_units(bytes: u64, units: impl IntoIterator<Item = UnitId>) -> SharedWeights {
+        let mut ranges: Vec<(UnitId, UnitId)> = Vec::new();
+        for u in units {
+            match ranges.last_mut() {
+                Some(r) if r.1 + 1 == u => r.1 = u,
+                _ => ranges.push((u, u)),
+            }
+        }
+        SharedWeights { bytes, units: ranges }
+    }
+}
+
 /// The coupling graph. Build it with [`CouplingGraph::new`]; it is then immutable and in canonical order.
 #[derive(Clone, Debug)]
 pub struct CouplingGraph {
@@ -317,12 +340,14 @@ pub struct CouplingGraph {
     /// Couplings held as blocks ([`crate::blocks::Block`]), sorted by `(dst_first, src_first)`. Empty unless the
     /// graph was made with [`CouplingGraph::with_blocks`].
     blocks: Vec<crate::blocks::Block>,
+    /// Weights that several units use, sorted. Empty unless set with [`CouplingGraph::with_shared`].
+    shared: Vec<SharedWeights>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared
     }
 }
 
@@ -402,7 +427,7 @@ impl CouplingGraph {
         }
         let mut in_order: Vec<usize> = (0..couplings.len()).collect();
         in_order.sort_by_key(|&i| (couplings[i].dst, couplings[i].src));
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new() })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new() })
     }
 
     /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
@@ -444,6 +469,29 @@ impl CouplingGraph {
         }
         g.blocks = blocks;
         Ok(g)
+    }
+
+    /// The graph with weights that several units use, in any order. Each needs at least one byte and one unit, and
+    /// ranges of existing units that increase and do not touch.
+    pub fn with_shared(mut self, mut shared: Vec<SharedWeights>) -> Result<CouplingGraph, GraphError> {
+        shared.sort_by(|a, b| a.units.cmp(&b.units).then(a.bytes.cmp(&b.bytes)));
+        let n = self.units.len() as u64;
+        for (i, w) in shared.iter().enumerate() {
+            let place = || format!("shared[{i}]");
+            if w.bytes == 0 || w.units.is_empty() {
+                return Err(GraphError::new(place(), "shared weights need at least one byte and one unit"));
+            }
+            if w.units.iter().any(|&(a, b)| a > b || b >= n) || w.units.windows(2).any(|r| r[0].1 + 1 >= r[1].0) {
+                return Err(GraphError::new(place(), "the units must be ranges of existing units, first no larger than last, increasing and not touching"));
+            }
+        }
+        self.shared = shared;
+        Ok(self)
+    }
+
+    /// The weights that several units use, sorted by their units.
+    pub fn shared(&self) -> &[SharedWeights] {
+        &self.shared
     }
 
     /// The couplings held as blocks, sorted by `(dst_first, src_first)`.
@@ -617,7 +665,9 @@ impl CouplingGraph {
                 couplings.push(plain(c.dst, c.src));
             }
         }
-        CouplingGraph::new(fields, self.units.clone(), couplings).expect("a valid graph stays valid")
+        let mut g = CouplingGraph::new(fields, self.units.clone(), couplings).expect("a valid graph stays valid");
+        g.shared = self.shared.clone();
+        g
     }
 
     /// The same graph in the crate's first form, for the cost model, the checks and the executors: vertex `v` is

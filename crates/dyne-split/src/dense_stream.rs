@@ -23,7 +23,7 @@
 //! - [`infer`] runs the model on one device and [`infer_split`] over devices; each device reads the rows it has
 //!   by their position in the file. Both have the bits of [`crate::dense::infer`].
 //!
-//! **Memory.** A band is at most [`Limits::memory_bytes`] / 16 bytes of values and never more than 8 MiB (at
+//! **Memory.** A band is at most [`Limits::memory_bytes`] / 16 bytes of values and never more than 1 MiB (at
 //! least one row). Besides the bands, memory grows with the number of rows (units, row sums, activations) and
 //! with the number of runs the matcher sees, not with the number of weights; that part is not limited here.
 //! `tests/dense_stream_memory.rs` measures the peak for a model of 225 MiB of weights.
@@ -64,10 +64,12 @@ use crate::sha256::Sha256;
 pub const DEFAULT_MEMORY_BYTES: u64 = 2 << 30;
 /// The default of [`Limits::edge_limit`].
 pub const DEFAULT_EDGE_LIMIT: u64 = 1 << 20;
-/// The default of [`Limits::runs_per_layer`].
-pub const DEFAULT_RUNS_PER_LAYER: usize = 64;
+/// The default of [`Limits::runs_per_layer`]. The matcher's memory and time grow with the square of it, and most
+/// of the peak of a split is the matcher's: with 64 instead of 32 the peak was about 1.5 times as high and the time
+/// about twice. The price of fewer runs is that a cut falls only at every 32nd part of a layer.
+pub const DEFAULT_RUNS_PER_LAYER: usize = 32;
 /// The most bytes of values one band holds, whatever the limit.
-const BAND_MAX_BYTES: u64 = 8 << 20;
+const BAND_MAX_BYTES: u64 = 1 << 20;
 
 /// What the streamed import, split and run may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
