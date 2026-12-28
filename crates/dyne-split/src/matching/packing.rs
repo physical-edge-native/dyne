@@ -59,7 +59,7 @@ struct Load {
     /// this device's number in the stamps
     stamp: u32,
     /// the groups' own memory and the shared weights
-    held: u64,
+    kept: u64,
     /// the values from units that are not on the device
     received: u64,
 }
@@ -72,29 +72,56 @@ struct Stamps {
     counted: Vec<(u32, u64)>,
     entry: Vec<u32>,
     here: Vec<u32>,
+    /// values held for a time: the device's own, and with those it receives
+    own: memory::Peak,
+    all: memory::Peak,
 }
 
 impl Load {
     fn new(s: &mut Stamps) -> Load {
         s.next += 1;
-        Load { stamp: s.next, held: 0, received: 0 }
+        s.own.clear();
+        s.all.clear();
+        Load { stamp: s.next, kept: 0, received: 0 }
+    }
+
+    /// What the device needs at least, whatever is added to it.
+    fn least(&self, s: &Stamps) -> u64 {
+        self.kept.saturating_add(s.own.most())
+    }
+
+    /// What the device needs as it is.
+    fn now(&self, s: &Stamps) -> u64 {
+        self.kept.saturating_add(self.received).saturating_add(s.all.most())
+    }
+
+    /// `bytes` more (or fewer) are received from unit `from`.
+    fn receive(&mut self, ctx: &Ctx, s: &mut Stamps, from: usize, bytes: i128) {
+        match ctx.held_span.get(from) {
+            Some(Some((first, last))) => s.all.add(bytes, *first, *last),
+            _ => self.received = (self.received as i128 + bytes) as u64,
+        }
     }
 
     fn add(&mut self, ctx: &Ctx, inc: &Incoming, uses: &[Vec<usize>], s: &mut Stamps, b: usize) {
         let t = self.stamp;
         s.here[b] = t;
-        self.held = self.held.saturating_add(ctx.block_memory[b]);
+        self.kept = self.kept.saturating_add(ctx.block_memory[b]);
+        for h in ctx.blocks[b].iter().flat_map(|&u| ctx.held_by(u)) {
+            s.own.add(h.bytes as i128, h.first, h.last);
+            s.all.add(h.bytes as i128, h.first, h.last);
+        }
         for &w in uses.get(b).into_iter().flatten() {
             if s.shared[w] != t {
                 s.shared[w] = t;
-                self.held = self.held.saturating_add(ctx.shared[w].0);
+                self.kept = self.kept.saturating_add(ctx.shared[w].0);
             }
         }
         for &u in &ctx.blocks[b] {
             // what the device was to receive from this unit is now its own
             if s.counted[u].0 == t {
-                self.received -= s.counted[u].1;
-                s.counted[u].1 = 0;
+                let bytes = core::mem::take(&mut s.counted[u].1);
+                self.receive(ctx, s, u, -(bytes as i128));
             }
         }
         for &u in &ctx.blocks[b] {
@@ -124,7 +151,7 @@ impl Load {
                     before.max(bytes)
                 };
                 s.counted[from] = (t, now);
-                self.received += now - before;
+                self.receive(ctx, s, from, (now - before) as i128);
             }
         }
     }
@@ -158,11 +185,11 @@ fn fill(ctx: &Ctx, inc: &Incoming, uses: &[Vec<usize>], placed: &[usize], order:
             }
             load.add(ctx, inc, uses, s, b);
             // what is received can become the device's own again, what it holds only grows
-            if load.held > room {
+            if load.least(s) > room {
                 break;
             }
             taken.push(b);
-            if load.held.saturating_add(load.received) <= room {
+            if load.now(s) <= room {
                 fits = taken.len();
             }
         }
@@ -232,13 +259,13 @@ pub(super) fn pack(ctx: &Ctx) -> (Vec<Candidate>, Vec<String>) {
     let mut placed = vec![usize::MAX; nb];
     let mut room: Vec<i128> = ctx.mem_limit.iter().map(|&x| x as i128).collect();
     let mut bound: Vec<usize> = (0..nb).filter(|&b| ctx.block_pin[b].is_some() || ctx.block_devices[b].is_some() || ctx.block_fits.contains_key(&b)).collect();
-    bound.sort_by(|&x, &y| (ctx.block_pin[y].is_some(), ctx.block_memory[y]).cmp(&(ctx.block_pin[x].is_some(), ctx.block_memory[x])).then(x.cmp(&y)));
+    bound.sort_by(|&x, &y| (ctx.block_pin[y].is_some(), ctx.memory_of(y)).cmp(&(ctx.block_pin[x].is_some(), ctx.memory_of(x))).then(x.cmp(&y)));
     for b in bound {
         let Some(d) = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d)).max_by(|&x, &y| room[x].cmp(&room[y]).then(y.cmp(&x))) else {
             return (Vec::new(), Vec::new());
         };
         placed[b] = d;
-        room[d] -= ctx.block_memory[b] as i128;
+        room[d] -= ctx.memory_of(b) as i128;
     }
     let mut all: Vec<(String, Vec<usize>)> = vec![("unit number".to_string(), (0..nb).collect()), ("connected piece".to_string(), by_piece(ctx))];
     for (name, o) in orders(ctx) {
@@ -260,6 +287,8 @@ pub(super) fn pack(ctx: &Ctx) -> (Vec<Candidate>, Vec<String>) {
         counted: vec![(0, 0); ctx.block_of.len()],
         entry: vec![0; if inc.entries.is_empty() { 0 } else { ctx.demand.sends.len() }],
         here: vec![0; nb],
+        own: memory::Peak::new(ctx.positions),
+        all: memory::Peak::new(ctx.positions),
     };
     // bounded work: a filling visits every edge a few times
     let work = (inc.from.len() + ctx.block_of.len()).max(1) as u64;
@@ -359,7 +388,9 @@ pub(super) fn proof(ctx: &Ctx) -> Option<MatchError> {
             ("group_rule", Json::Str(reason(ctx, b).to_string())),
         ];
     } else {
-        let need = ctx.block_memory.iter().chain(ctx.shared.iter().filter(|w| !w.1.is_empty()).map(|w| &w.0)).fold(0u64, |x, &y| x.saturating_add(y));
+        // (of the values held for a time: those alive at one moment are all somewhere)
+        let alive = memory::peak(ctx.demand.held.iter().map(|h| (h.bytes, h.first, h.last)));
+        let need = ctx.block_memory.iter().chain(ctx.shared.iter().filter(|w| !w.1.is_empty()).map(|w| &w.0)).fold(alive, |x, &y| x.saturating_add(y));
         let have = ctx.used.iter().fold(0u64, |x, &d| x.saturating_add(ctx.mem_limit[d]));
         if need <= have {
             return None;

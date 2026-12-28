@@ -54,6 +54,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub use crate::coupling::{Kind, Reach};
+mod memory;
 mod packing;
 mod step_time;
 
@@ -215,10 +216,24 @@ pub struct Demand {
     /// increasing order of the sending unit. A part gets the sum of a unit's entries that have a reader in it; a
     /// unit without entries sends the largest of its edges into the part.
     pub sends: Vec<DemandSends>,
+    /// Values that are held only for a time, in increasing order of unit: they are in no unit's `memory`. A device
+    /// needs room for the largest set of them (and of the values it receives, held as long as the unit that sends
+    /// them holds its own) alive at one time. Empty: every value is in its unit's `memory` and there all the time.
+    pub held: Vec<DemandHeld>,
     /// The units' `memory` already holds what they receive of values listed in `sends` (the gradient terms of a
     /// training step): a device then needs room for one value per sending unit, not for all of them. `false`: a
     /// device needs room for everything it is sent.
     pub received_in_units: bool,
+}
+
+/// Values of one unit that are held from position `first` to position `last` of the run (the places of the operators
+/// in the order in which they are computed), both included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DemandHeld {
+    pub unit: usize,
+    pub bytes: u64,
+    pub first: u32,
+    pub last: u32,
 }
 
 /// Some of the values one unit sends: those that exactly `readers` read.
@@ -813,6 +828,13 @@ struct Ctx<'a> {
     /// a block's compute per `interval_lcm` steps: every unit's compute times how often it is updated in them
     block_compute: Vec<u128>,
     block_memory: Vec<u64>,
+    /// what the block's own values that are held for a time need at most at one time (not in `block_memory`)
+    block_held: Vec<u64>,
+    /// `held_start[u]..held_start[u + 1]`: unit `u`'s rows in `Demand::held`; when each unit's values are held
+    /// ([`memory::spans`]); one more than the last position. Empty and 0 when nothing is held for a time.
+    held_start: Vec<usize>,
+    held_span: Vec<Option<(u32, u32)>>,
+    positions: usize,
     /// a block's memory with all the shared weights it uses: what a device needs that holds only this block
     block_alone: Vec<u64>,
     /// the shared weights: their bytes and the blocks that use them, in increasing order
@@ -946,6 +968,8 @@ impl Exchanged {
 
 struct Eval {
     objective: Objective,
+    /// bytes each device needs room for
+    memory: Vec<u64>,
     comp_as: Vec<u128>,
     transfer_as: Vec<u128>,
     latency_as: Vec<u128>,
@@ -968,6 +992,11 @@ impl<'a> Ctx<'a> {
             Some(devs) => devs.binary_search(&dev).is_ok(),
             None => true,
         }
+    }
+
+    /// A block's own memory: what is there all the time, and the most of the rest at one time.
+    fn memory_of(&self, b: usize) -> u64 {
+        self.block_memory[b].saturating_add(self.block_held[b])
     }
 
     /// What a block weighs when the candidate builders size the parts: its compute, or its number of units.
@@ -1032,14 +1061,14 @@ impl<'a> Ctx<'a> {
 
     /// Adds what unit `src` on device `ds` sends to the devices in `seen` (device, bytes, steps between
     /// exchanges): to the bytes per pair of devices, to their rate, and to the receivers' memory.
-    fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], exchanged: &mut Exchanged, mem: &mut [u64]) {
+    fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], exchanged: &mut Exchanged, mem: &mut memory::Memory) {
         let nd = self.supply.devices.len();
         // a unit with a list of what it sends: every entry once to each device with a reader of it
         let own = if self.demand.sends.is_empty() || seen.is_empty() { &[][..] } else { self.demand.entries(src) };
         if !own.is_empty() {
             if self.demand.received_in_units {
                 for (dd, b, _) in seen.iter() {
-                    mem[*dd] = mem[*dd].saturating_add(*b);
+                    self.receive(mem, src, *dd, *b);
                 }
             }
             for x in seen.iter_mut() {
@@ -1069,9 +1098,25 @@ impl<'a> Ctx<'a> {
         for (dd, b, p) in seen.iter() {
             exchanged.add(nd, ds, *dd, *b, *b as u128 * (self.interval_lcm / *p) as u128);
             if own.is_empty() || !self.demand.received_in_units {
-                mem[*dd] = mem[*dd].saturating_add(*b);
+                self.receive(mem, src, *dd, *b);
             }
         }
+    }
+
+    /// Device `d` needs room for `bytes` that unit `src` sends it.
+    fn receive(&self, mem: &mut memory::Memory, src: usize, d: usize, bytes: u64) {
+        match self.held_span.get(src) {
+            Some(Some(span)) => mem.hold(d, bytes, *span),
+            _ => mem.keep(d, bytes),
+        }
+    }
+
+    /// Unit `u`'s rows in `Demand::held`.
+    fn held_by(&self, u: usize) -> &[DemandHeld] {
+        if self.held_start.is_empty() {
+            return &[];
+        }
+        &self.demand.held[self.held_start[u]..self.held_start[u + 1]]
     }
 
     fn eval_why(&self, dev_of_block: &[usize]) -> Result<Eval, MatchError> {
@@ -1086,17 +1131,20 @@ impl<'a> Ctx<'a> {
         let nd = self.supply.devices.len();
         let s = self.supply;
         let mut comp = vec![0u128; nd];
-        let mut mem = vec![0u64; nd];
+        let mut mem = memory::Memory::new(nd, self.positions);
         let mut count = vec![0usize; nd];
         for (b, &d) in dev_of_block.iter().enumerate() {
             comp[d] = comp[d].saturating_add(self.block_compute[b]);
-            mem[d] = mem[d].saturating_add(self.block_memory[b]);
+            mem.keep(d, self.block_memory[b]);
             count[d] += 1;
         }
         if self.all_used {
             if let Some(&d) = self.used.iter().find(|&&d| count[d] == 0) {
                 return Err(self.no_unit_for(d));
             }
+        }
+        for h in &self.demand.held {
+            mem.hold(dev_of_block[self.block_of[h.unit]], h.bytes, (h.first, h.last));
         }
         // shared weights: once on every device that has a unit using them
         for (bytes, users) in &self.shared {
@@ -1105,7 +1153,7 @@ impl<'a> Ctx<'a> {
                 let d = dev_of_block[b];
                 if !has[d] {
                     has[d] = true;
-                    mem[d] = mem[d].saturating_add(*bytes);
+                    mem.keep(d, *bytes);
                 }
             }
         }
@@ -1166,7 +1214,7 @@ impl<'a> Ctx<'a> {
                     // it; the other side's value goes to the owner as any value does (below).
                     if self.sends_flux(i, ds, dd) {
                         exchanged.add(nd, ds, dd, e.bytes, e.bytes as u128 * (self.interval_lcm / period) as u128);
-                        mem[dd] = mem[dd].saturating_add(e.bytes);
+                        self.receive(&mut mem, src, dd, e.bytes);
                         continue;
                     }
                     match seen.iter_mut().find(|(d, _, _)| *d == dd) {
@@ -1180,6 +1228,7 @@ impl<'a> Ctx<'a> {
             }
             self.count_sent(src, ds, dev_of_block, &mut seen, exchanged, &mut mem);
         }
+        let mem: Vec<u64> = (0..nd).map(|d| mem.most(d)).collect();
         for &d in &self.used {
             if mem[d] > self.mem_limit[d] {
                 return Err(SplitError::infeasible_memory(mem[d], self.mem_limit[d]));
@@ -1409,6 +1458,7 @@ impl<'a> Ctx<'a> {
         };
         Ok(Eval {
             objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation, distance, rounds },
+            memory: mem,
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
@@ -2214,7 +2264,21 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             (w.bytes, users)
         })
         .collect();
-    let mut block_alone = block_memory.clone();
+    let mut held_start: Vec<usize> = Vec::new();
+    if !demand.held.is_empty() {
+        for (i, h) in demand.held.iter().enumerate() {
+            if h.unit >= n || h.first > h.last || (i > 0 && demand.held[i - 1].unit > h.unit) {
+                return Err(bad(&format!("graph.held[{i}]"), "a row needs an existing unit and a last position not before the first, in increasing order of unit".to_string()));
+            }
+        }
+        held_start = (0..=n).map(|u| demand.held.partition_point(|h| h.unit < u)).collect();
+    }
+    let block_held: Vec<u64> = if held_start.is_empty() {
+        vec![0; nb]
+    } else {
+        blocks.iter().map(|us| memory::peak(us.iter().flat_map(|&u| &demand.held[held_start[u]..held_start[u + 1]]).map(|h| (h.bytes, h.first, h.last)))).collect()
+    };
+    let mut block_alone: Vec<u64> = block_memory.iter().zip(&block_held).map(|(&m, &h)| m.saturating_add(h)).collect();
     for (bytes, users) in &shared {
         for &b in users {
             block_alone[b] = block_alone[b].saturating_add(*bytes);
@@ -2506,6 +2570,10 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_compute,
         block_memory,
         block_alone,
+        block_held,
+        held_start,
+        held_span: memory::spans(demand),
+        positions: demand.held.iter().map(|h| h.last as usize + 1).max().unwrap_or(0),
         shared,
         block_pin,
         block_sensors,
@@ -2868,7 +2936,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         // look only at the memory (largest groups first, each on the allowed device with the most room left, or
         // on the first that still has room), so that a later rule is named when the memory can be kept.
         let mut by_memory: Vec<usize> = (0..nb).collect();
-        by_memory.sort_by(|&x, &y| ctx.block_memory[y].cmp(&ctx.block_memory[x]).then(x.cmp(&y)));
+        by_memory.sort_by(|&x, &y| ctx.memory_of(y).cmp(&ctx.memory_of(x)).then(x.cmp(&y)));
         // (with shared weights: which of them each group uses, and which each device has already)
         let mut uses: Vec<Vec<usize>> = vec![Vec::new(); if ctx.shared.is_empty() { 0 } else { nb }];
         for (w, (_, users)) in ctx.shared.iter().enumerate() {
@@ -2884,7 +2952,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
                 // what the group needs on a device: its own memory and the shared weights not there yet
                 let needs = |d: usize, has: &[Vec<bool>]| -> u64 {
                     let more = uses.get(b).map_or(0, |ws| ws.iter().filter(|&&w| !has[d][w]).fold(0u64, |x, &w| x.saturating_add(ctx.shared[w].0)));
-                    ctx.block_memory[b].saturating_add(more)
+                    ctx.memory_of(b).saturating_add(more)
                 };
                 let allowed: Vec<usize> = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d)).collect();
                 let left = |d: usize| room[d] as i128 - needs(d, &has) as i128;
@@ -3314,7 +3382,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             // When everything together (every unit and every value that could be received) fits the smallest
             // device, no memory limit decides anything and the matching without them would repeat the first.
-            let everything = demand.units.iter().fold(0u64, |x, u| x.saturating_add(u.memory)).saturating_add(demand.edges.iter().fold(0u64, |x, e| x.saturating_add(e.bytes))).saturating_add(demand.shared.iter().fold(0u64, |x, w| x.saturating_add(w.bytes)));
+            let everything = demand.units.iter().fold(0u64, |x, u| x.saturating_add(u.memory)).saturating_add(demand.held.iter().fold(0u64, |x, h| x.saturating_add(h.bytes))).saturating_add(demand.edges.iter().fold(0u64, |x, e| x.saturating_add(e.bytes))).saturating_add(demand.shared.iter().fold(0u64, |x, w| x.saturating_add(w.bytes)));
             let share = |d: &SupplyDevice| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
             let roomy_already = supply.devices.iter().filter(|d| d.alive).all(|d| everything <= share(d));
             m.capacity_dependent = Some(if roomy_already {
@@ -3557,6 +3625,10 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             }
         }
     }
+    if !demand.held.is_empty() {
+        // values held for a time do not add up over the units: the evaluation has the device's figure
+        parts.iter_mut().for_each(|p| p.memory_bytes = ev.memory[p.device]);
+    }
     for ((a, b), x) in acc {
         let (da, db) = (parts[a].device, parts[b].device);
         let path = supply.paths[da][db].as_ref().expect("checked by the evaluation");
@@ -3584,8 +3656,10 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
                 d.bytes
             }
         };
-        parts[b].memory_bytes += room(0, &a_to_b);
-        parts[a].memory_bytes += room(1, &b_to_a);
+        if demand.held.is_empty() {
+            parts[b].memory_bytes += room(0, &a_to_b);
+            parts[a].memory_bytes += room(1, &b_to_a);
+        }
         let variables = if x.flux { x.faces.len() as u64 } else { (a_to_b.units.len() + b_to_a.units.len()) as u64 };
         // bits per second on every network of the path, per direction: every value at its own period
         let mut bytes_per_second = Ratio::ZERO;
@@ -3765,6 +3839,7 @@ impl Demand {
                 })
                 .collect(),
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
+            held: graph.held().iter().map(|h| DemandHeld { unit: h.unit as usize, bytes: h.bytes, first: h.first, last: h.last }).collect(),
             sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             received_in_units: false,
         }
