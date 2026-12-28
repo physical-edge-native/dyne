@@ -389,6 +389,12 @@ impl Default for PartitionSettings {
 impl PartitionSettings {
     /// Reads the input of `dyne partition`: [`Input::read`], with the settings' input shapes for an ONNX model.
     pub fn read_input(&self, path: &Path) -> Result<Input, SplitError> {
+        self.read_input_on(path, None)
+    }
+
+    /// [`PartitionSettings::read_input`] for a split over `devices`: a model with operators for another runtime
+    /// is refused with that reason when no device has the runtime ([`crate::fallback::require_file_on`]).
+    pub fn read_input_on(&self, path: &Path, devices: Option<&DeviceMapInput>) -> Result<Input, SplitError> {
         if path.extension().and_then(|e| e.to_str()) != Some("onnx") {
             return Input::read(path);
         }
@@ -411,7 +417,10 @@ impl PartitionSettings {
             // (fallback::require says whether they can, and stops with its own reason if not); a model with such
             // blocks cannot be placed by this reading yet, so the list of operators is still what is reported.
             Err(e) if e.code == crate::error::ErrorCode::UnsupportedOp && self.fallback == "auto" && self.task != "train" => {
-                crate::fallback::require(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, policy, false)?;
+                match devices {
+                    Some(d) => crate::fallback::require_file_on(path, policy, false, &d.resource()?.graph())?,
+                    None => crate::fallback::require_file(path, policy, false)?,
+                };
                 Err(e)
             }
             other => other,
@@ -1774,7 +1783,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             let (path, out) = (one("input")?, output()?);
             let settings = partition_settings(&options, &set)?;
-            let input = settings.read_input(&path)?;
+            let input = settings.read_input_on(&path, Some(&devices))?;
             // `--ai-mode structure-native` converts instead of splitting: its own module, its own output
             if let Some(text) = crate::sn::command::from_command_line(&options, &set, &input, &devices, &settings, &out)? {
                 return Ok(text);
