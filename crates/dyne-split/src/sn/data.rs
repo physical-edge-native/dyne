@@ -100,6 +100,79 @@ impl Data {
     }
 }
 
+impl Data {
+    /// Reads a data file by its content: a NumPy array file ([`Data::from_npy`]) if it starts as one, else text
+    /// ([`Data::from_text`]).
+    pub fn from_bytes(bytes: &[u8], n: usize, outputs: usize) -> SplitResult<Data> {
+        if bytes.starts_with(NPY_MAGIC) {
+            return Data::from_npy(bytes, n, outputs);
+        }
+        let text = core::str::from_utf8(bytes).map_err(|_| SplitError::bad_input("data", "neither text nor a NumPy array file (.npy)"))?;
+        Data::from_text(text, n, outputs)
+    }
+
+    /// Reads a NumPy array file (`.npy`): an array of two dimensions in row-major order, little-endian floating
+    /// point of 32 or 64 bits, one row per sample with the same numbers a line of [`Data::from_text`] holds. The
+    /// samples set aside are chosen likewise. `E_BAD_INPUT` for any other array or a value that is not finite.
+    pub fn from_npy(bytes: &[u8], n: usize, outputs: usize) -> SplitResult<Data> {
+        let bad = |reason: String| SplitError::bad_input("data", reason);
+        let short = || SplitError::bad_input("data", "the array file ends inside its header");
+        let major = *bytes.get(6).ok_or_else(short)?;
+        let (len, at) = match major {
+            1 => (bytes.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize), 10),
+            _ => (bytes.get(8..12).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize), 12),
+        };
+        let end = len.and_then(|l| l.checked_add(at)).ok_or_else(short)?;
+        let header = bytes.get(at..end).and_then(|h| core::str::from_utf8(h).ok()).ok_or_else(short)?;
+        // the header is a Python dictionary with the keys descr, fortran_order and shape
+        let after = |key: &str| header.split_once(key).map(|(_, rest)| rest.trim_start_matches([' ', ':']));
+        let width = match after("'descr'") {
+            Some(d) if d.starts_with("'<f4'") => 4,
+            Some(d) if d.starts_with("'<f8'") => 8,
+            _ => return Err(bad("the array must hold little-endian floating-point numbers of 32 or 64 bits ('<f4' or '<f8')".into())),
+        };
+        if !after("'fortran_order'").is_some_and(|d| d.starts_with("False")) {
+            return Err(bad("the array must be in row-major order (fortran_order False)".into()));
+        }
+        let shape: Option<Vec<usize>> = after("'shape'")
+            .and_then(|d| d.strip_prefix('('))
+            .and_then(|d| d.split_once(')'))
+            .and_then(|(d, _)| d.split(',').map(str::trim).filter(|w| !w.is_empty()).map(|w| w.parse().ok()).collect());
+        let Some([rows, cols]) = shape.as_deref().and_then(|s| <[usize; 2]>::try_from(s).ok()) else {
+            return Err(bad("the array must have two dimensions: samples, numbers per sample".into()));
+        };
+        if cols != n && cols != n + outputs {
+            return Err(bad(format!("{cols} numbers per sample; the model has {n} inputs (a sample holds {n} numbers, or {} with the right outputs)", n + outputs)));
+        }
+        if rows < 2 {
+            return Err(bad("at least two samples are needed: one to train on and one to measure on".into()));
+        }
+        let body = &bytes[end..];
+        if rows.checked_mul(cols).and_then(|v| v.checked_mul(width)) != Some(body.len()) {
+            return Err(bad(format!("{} bytes of values for an array of {rows} by {cols} numbers of {width} bytes", body.len())));
+        }
+        let mut inputs = Vec::with_capacity(rows);
+        let mut answers = Vec::new();
+        for (r, row) in body.chunks_exact(cols * width).enumerate() {
+            let mut v: Vec<f64> = match width {
+                4 => row.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().expect("4 bytes")))).collect(),
+                _ => row.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes"))).collect(),
+            };
+            if let Some(k) = v.iter().position(|x| !x.is_finite()) {
+                return Err(bad(format!("sample {r}: number {k} is not finite")));
+            }
+            if cols == n + outputs {
+                answers.push(v.split_off(n));
+            }
+            inputs.push(v);
+        }
+        Ok(Data::Given { inputs, answers: (!answers.is_empty()).then_some(answers), held_out: (rows / 8).max(1), sha256: crate::sha256::sha256_hex(bytes) })
+    }
+}
+
+/// The first bytes of a NumPy array file.
+const NPY_MAGIC: &[u8] = b"\x93NUMPY";
+
 /// The data ready for use.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Samples {
@@ -298,6 +371,46 @@ mod tests {
         let e = Data::from_text("1 2\n3\n", 2, 2).unwrap_err();
         assert_eq!(e.code.as_str(), "E_BAD_INPUT");
         assert!(e.to_json().contains("line 2"));
+    }
+
+    fn npy(descr: &str, order: &str, shape: &str, body: &[u8]) -> Vec<u8> {
+        let mut h = format!("{{'descr': '{descr}', 'fortran_order': {order}, 'shape': {shape}, }}");
+        while (h.len() + 11) % 64 != 0 {
+            h.push(' ');
+        }
+        h.push('\n');
+        let mut out = NPY_MAGIC.to_vec();
+        out.extend([1, 0]);
+        out.extend((h.len() as u16).to_le_bytes());
+        out.extend(h.as_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn an_array_file_holds_the_same_samples_as_text() {
+        let values = [1.5f32, -2.0, 3.25, 4.0, 5.0, 6.5, -7.0, 8.0];
+        let body: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a = samples(&Data::from_bytes(&npy("<f4", "False", "(2, 4)", &body), 3, 1).unwrap(), 3, 1).unwrap();
+        let b = samples(&Data::from_bytes(b"1.5 -2 3.25 4\n5 6.5 -7 8\n", 3, 1).unwrap(), 3, 1).unwrap();
+        assert_eq!((&a.train, &a.train_answers, &a.held_out, &a.held_out_answers), (&b.train, &b.train_answers, &b.held_out, &b.held_out_answers));
+        let wide: Vec<u8> = values.iter().flat_map(|&v| f64::from(v).to_le_bytes()).collect();
+        assert_eq!(samples(&Data::from_bytes(&npy("<f8", "False", "(2, 4)", &wide), 4, 9).unwrap(), 4, 9).unwrap().train[0], vec![1.5, -2.0, 3.25, 4.0]);
+        // what is not such an array is refused
+        let nan: Vec<u8> = [f32::NAN; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        for wrong in [
+            npy("<i4", "False", "(2, 4)", &body),
+            npy("<f4", "True", "(2, 4)", &body),
+            npy("<f4", "False", "(8,)", &body),
+            npy("<f4", "False", "(2, 4)", &body[4..]),
+            npy("<f4", "False", "(4, 2)", &body),
+            npy("<f4", "False", "(1, 4)", &body[..16]),
+            npy("<f4", "False", "(2, 4)", &nan),
+            NPY_MAGIC.to_vec(),
+            npy("<f4", "False", "(2, 4)", &[])[..40].to_vec(),
+        ] {
+            assert_eq!(Data::from_bytes(&wrong, 3, 1).unwrap_err().code.as_str(), "E_BAD_INPUT");
+        }
     }
 
     #[test]

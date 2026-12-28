@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use dyne_split::commands::main;
 
+#[allow(dead_code)]
+mod common;
+
 const HEAT: &str = "\
 [problem]
 kind = \"heat\"
@@ -115,4 +118,114 @@ fn wrong_options_are_named() {
     assert_eq!(e.code.as_str(), "E_BAD_INPUT");
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stand-in for a model run elsewhere: an image of 1 colour and 4 by 4 pixels in; one value per pixel near 1
+/// and one number for the whole image near 500 out. Stored as such a model stores them.
+fn recorded(samples: usize) -> String {
+    let x = common::numbers_in(5, samples * 16, -1.0, 1.0);
+    let mut text = String::new();
+    for x in x.chunks_exact(16) {
+        let mean = x.iter().sum::<f64>() / 16.0;
+        let y = x.iter().map(|v| 1.0 + 0.5 * v.tanh()).chain([500.0 + 40.0 * mean]);
+        text += &x.iter().copied().chain(y).map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ");
+        text.push('\n');
+    }
+    text
+}
+
+const IMAGE: &str = "input image 1 4 4 2   # 2 by 2 patches\noutput image 1 4 4 2\noutput none 1\n";
+
+#[test]
+fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
+    let dir = scratch("onnx");
+    // only the file's numbers of inputs and outputs are read: here 16 inputs and 17 outputs
+    let join = common::node("Concat", &["x", "c"], "y", &[common::int_attr("axis", 1)]);
+    let onnx = common::model_with(&[common::node("Tanh", &["x"], "t", &[]), join], &[common::tensor("c", &[1, 1], &[1.0], false)], &[common::Input { name: "x", int: false, dims: &[Some(1), Some(16)] }], &["y"], false, 17);
+    let (model, elements, data, out) = (dir.join("m.onnx"), dir.join("elements.txt"), dir.join("pairs.txt"), dir.join("out"));
+    std::fs::write(&model, onnx).unwrap();
+    std::fs::write(&elements, IMAGE).unwrap();
+    std::fs::write(&data, recorded(40)).unwrap();
+    let base = ["partition", s(&model), "--devices", "2", "--ai-mode", "structure-native", "--metric-threshold", "none", "--max-steps", "60", "-o", s(&out)];
+    let with = |more: &[&str]| run(&base.iter().chain(more).copied().collect::<Vec<_>>());
+    let text = with(&["--places", "2x2", "--elements-file", s(&elements), "--data", s(&data)]).unwrap();
+    assert!(text.contains("kind structure_native") && text.contains("threshold none), 60 training steps"), "{text}");
+    assert!(std::fs::read_to_string(out.join("plan.json")).unwrap().contains("\"kind\":\"structure_native\""));
+    // without its places, or without the recorded outputs, it is refused
+    for (more, place) in [
+        (vec!["--elements-file", s(&elements), "--data", s(&data)], "--places"),
+        (vec!["--places", "2x2", "--data", s(&data)], "places"),
+        (vec!["--places", "2x2", "--elements-file", s(&elements), "--data-gen", "count=8"], "data"),
+    ] {
+        let e = with(&more).unwrap_err();
+        assert_eq!(e.code.as_str(), "E_BAD_INPUT", "{more:?}");
+        assert!(e.to_json().contains(place), "{more:?}: {}", e.to_json());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_recorded_model_needs_no_file_and_its_outputs_may_differ_in_size() {
+    use dyne_split::device_map::DeviceMapInput;
+    use dyne_split::num::Format;
+    use dyne_split::sn::{command, data::one_minus_relative_l2, train::OutputScale};
+    let dir = scratch("recorded");
+    let (elements, data) = (dir.join("elements.txt"), dir.join("pairs.txt"));
+    std::fs::write(&elements, IMAGE).unwrap();
+    std::fs::write(&data, recorded(80)).unwrap();
+    let option = |steps: &'static str| {
+        let (e, d) = (s(&elements).to_string(), s(&data).to_string());
+        move |name: &str| match name {
+            "--places" => Some("2x2".to_string()),
+            "--elements-file" => Some(e.clone()),
+            "--data" => Some(d.clone()),
+            "--metric-threshold" => Some("none".to_string()),
+            "--max-steps" => Some(steps.to_string()),
+            _ => None,
+        }
+    };
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let convert = |steps: &'static str| {
+        let arguments = command::arguments(&option(steps), &|_| false).unwrap();
+        command::partition_recorded(Format::F32, &devices, &arguments, &Default::default()).unwrap()
+    };
+    let c = convert("300");
+    // the output layers start at the training data's means, so the number near 500 is not out of reach, and
+    // both kinds of output follow the input better than any constant does
+    let held: Vec<Vec<f64>> = recorded(80).lines().skip(70).map(|l| l.split(' ').map(|w| w.parse().unwrap()).collect()).collect();
+    let all: Vec<Vec<f64>> = recorded(80).lines().take(70).map(|l| l.split(' ').skip(16).map(|w| w.parse().unwrap()).collect()).collect();
+    let got: Vec<Vec<f64>> = held.iter().map(|r| c.run_original(&r[..16]).unwrap()).collect();
+    let mean: Vec<f64> = (0..17).map(|o| all.iter().map(|y| y[o]).sum::<f64>() / 70.0).collect();
+    for range in [0..16, 16..17] {
+        let want: Vec<Vec<f64>> = held.iter().map(|r| r[16..][range.clone()].to_vec()).collect();
+        let ours: Vec<Vec<f64>> = got.iter().map(|y| y[range.clone()].to_vec()).collect();
+        let constant = vec![mean[range.clone()].to_vec(); want.len()];
+        let (a, b) = (one_minus_relative_l2(&ours, &want), one_minus_relative_l2(&constant, &want));
+        assert!(1.0 - a < 0.7 * (1.0 - b), "{range:?}: {a} against {b}");
+    }
+    // the same call gives the same bytes
+    assert_eq!(convert("30").artifacts, convert("30").artifacts);
+    // the scale: the mean and the deviation of each value of a place over places and samples, and of the rest
+    let scale = OutputScale::of(Format::F64, &[vec![1.0, 10.0, 3.0, 10.0, 7.0], vec![1.0, 10.0, 3.0, 10.0, 9.0]], 2, 2);
+    assert_eq!((scale.place, scale.free), (vec![(2.0, 1.0), (10.0, 0.0)], vec![(8.0, 1.0)]));
+    // what is required is named
+    for missing in ["--places", "--elements-file", "--data"] {
+        let all = option("1");
+        let arguments = command::arguments(&|n: &str| if n == missing { None } else { all(n) }, &|_| false).unwrap();
+        let e = command::partition_recorded(Format::F32, &devices, &arguments, &Default::default()).unwrap_err();
+        assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains(missing), "{}", e.to_json());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_places_of_elements_are_read_from_text() {
+    use dyne_split::sn::Elements;
+    let e = Elements::from_text("# two inputs\ninput image 1 2 4 2\ninput none 1\n\noutput places 0 2 3 # vertices\n").unwrap();
+    assert_eq!(e.inputs, [0, 0, 1, 1, 0, 0, 1, 1].map(Some).into_iter().chain([None]).collect::<Vec<_>>());
+    assert_eq!(e.outputs, [0, 0, 0, 1, 1, 1].map(Some));
+    for wrong in ["x none 1", "input", "input none", "input none -1", "input none 0", "input image 1 3 4 2", "input image 1 4 4", "output places 0 2", "output places 0 99999999 99999999", "input places 18446744073709551615 2 1"] {
+        let e = Elements::from_text(&format!("input none 1\n{wrong}\n")).unwrap_err();
+        assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains("line 2"), "{wrong}: {}", e.to_json());
+    }
 }

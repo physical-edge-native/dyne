@@ -175,6 +175,56 @@ impl Elements {
         }
         Ok(out)
     }
+
+    /// Reads a declaration of the elements' places: one run of elements per line, in the order the model has them
+    /// (the elements of its first input, row-major, then of the next; the outputs likewise),
+    ///
+    /// ```text
+    /// input image <channels> <height> <width> <patch>   # an image, colour by colour; patches row by row
+    /// input places <first> <count> <values>             # <count> places from <first> on, <values> elements each
+    /// input none <count>                                # elements without a place
+    /// output ...                                        # the same three forms
+    /// ```
+    ///
+    /// Empty lines and what follows a `#` are skipped. `E_BAD_INPUT` names the line that is wrong. That the
+    /// elements fit the model and the places is checked by [`convert`].
+    pub fn from_text(text: &str) -> SplitResult<Elements> {
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        for (k, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let wrong = |reason: String| SplitError::bad_input(format!("elements: line {}", k + 1), reason);
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let side = match words[0] {
+                "input" => &mut inputs,
+                "output" => &mut outputs,
+                other => return Err(wrong(format!("a line starts with input or output, not {other:?}"))),
+            };
+            let numbers: Option<Vec<usize>> = words.iter().skip(2).map(|w| w.parse().ok()).collect();
+            let numbers = numbers.ok_or_else(|| wrong("the counts are whole numbers".to_string()))?;
+            // a declaration longer than any model that fits in memory is a mistake in a number
+            let size = |factors: &[usize]| factors.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).filter(|&n| n > 0 && n <= 1 << 32).ok_or_else(|| wrong("the counts are above 0 and their product at most 2^32".to_string()));
+            match (words.get(1).copied(), numbers.as_slice()) {
+                (Some("image"), &[channels, height, width, patch]) => {
+                    size(&[channels, height, width])?;
+                    side.extend(Elements::image(channels, height, width, patch).map_err(|e| wrong(e.message.clone()))?);
+                }
+                (Some("places"), &[first, count, values]) => {
+                    size(&[count, values])?;
+                    let end = first.checked_add(count).ok_or_else(|| wrong("the counts are too large".to_string()))?;
+                    side.extend((first..end).flat_map(|p| core::iter::repeat_n(Some(p), values)));
+                }
+                (Some("none"), &[count]) => {
+                    size(&[count])?;
+                    side.extend(core::iter::repeat_n(None, count));
+                }
+                _ => return Err(wrong("a line is `input|output image <channels> <height> <width> <patch>`, `... places <first> <count> <values>` or `... none <count>`".to_string())),
+            }
+        }
+        Ok(Elements { inputs, outputs })
+    }
 }
 
 /// How the model's elements are laid out for the converted model: the values of the places, place by place,
@@ -941,7 +991,9 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
             }
         };
         let mut name = String::new();
-        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, &mut |m: &Model| {
+        // a recorded model's outputs come in whatever units it has
+        let scale = matches!(original, Original::Recorded { .. }).then(|| train::OutputScale::of(format, &want, n, values_out));
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), &mut |m: &Model| {
             let (metric, value) = measure(original, &arrangement, m, &samples)?;
             name = metric;
             Ok(value)
