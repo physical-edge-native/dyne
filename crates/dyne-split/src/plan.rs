@@ -251,6 +251,11 @@ pub struct PlanInterface {
     pub training: Option<(u64, u64)>,
     /// The power of the communication in watts (REQ-MAP-6).
     pub power_w: Ratio,
+    /// The time one exchange takes on the way (REQ-MAP-2): the latency of every network passed, and the bytes of
+    /// both directions over every network's bandwidth, in seconds. An interface between devices that share no
+    /// network passes several.
+    pub latency_s: Ratio,
+    pub transfer_s: Ratio,
 }
 
 /// One network's load.
@@ -282,6 +287,9 @@ pub struct PlanGlobal {
     pub bytes_per_part: u64,
     /// The path from each part's device to the global component's device, by identifiers.
     pub links: Vec<Vec<String>>,
+    /// For a graph whose fields say `role: global` themselves: the units of those fields, as inclusive ranges.
+    /// They are on `device`, in no part, and outside the balance. Empty otherwise; written only when not empty.
+    pub units: Vec<(u64, u64)>,
     /// For a global model that is a file of its own ([`crate::sn`]): the file, its hash, and how it serves a
     /// domain of another size (`size_free` or `retrained`). `None` otherwise; written only when present.
     pub artifact: Option<String>,
@@ -347,6 +355,9 @@ pub struct FixedPoint {
     pub operations: u64,
     pub bound: Ratio,
     pub magnitude: Ratio,
+    /// A bound worked out for the run's own arithmetic (it also counts the conversion of the coefficients), when
+    /// the caller has one; recorded beside `bound`, never instead of it. Written only when present.
+    pub bound_worked_out: Option<Ratio>,
 }
 
 /// The measure of a rebuilt model against its original, on data set aside ([`crate::sn`]).
@@ -404,6 +415,12 @@ pub struct PartitionPlan {
     /// one-way interfaces do form a cycle (a flow that circulates) the list is empty and only each interface's
     /// `direction` holds. Parts that are neither upstream nor downstream of each other are simply not paired.
     pub part_order: Vec<(usize, usize)>,
+    /// The exchanges that follow one another within one step: 1, or for a model whose fields are computed one
+    /// after the other (the layers of a network) the most cut links between them on any path. The latency
+    /// counts this many times in the step time.
+    pub rounds: u64,
+    /// The most small steps a place takes within one step (local time steps); 1 without, and then not written.
+    pub substeps: u64,
     pub global: Option<PlanGlobal>,
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
@@ -519,8 +536,14 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2); 1/100000 by default.
-    pub realtime_tolerance: Ratio,
+    /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
+    pub fixed_point_bound_worked_out: Option<Ratio>,
+    /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
+    /// when a part's target is a fixed-point format.
+    pub realtime_tolerance: Option<Ratio>,
+    /// The most small steps a place takes within one step (local time steps, REQ-ST-5); 1 without. The exchange
+    /// stays once per whole step. Recorded as the plan's `substeps` when above 1.
+    pub substeps: u64,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -547,7 +570,9 @@ impl Default for PlanOptions {
             model_dtype: None,
             train_guarantee: None,
             fixed_point_run: None,
-            realtime_tolerance: ratio(1, 100_000),
+            fixed_point_bound_worked_out: None,
+            realtime_tolerance: None,
+            substeps: 1,
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -694,6 +719,9 @@ pub fn build_plan_with_means(
         let energy = i.networks.iter().fold(Ratio::ZERO, |e, &n| e.checked_add(supply.networks[n].energy_j_per_bit).unwrap_or(e));
         let per_second = ratio(i.bytes() as u128 * 8 * step.num(), step.den() * period as u128);
         let power_w = per_second.checked_mul(energy).unwrap_or(Ratio::ZERO);
+        let add = |x: Ratio, y: Ratio| x.checked_add(y).unwrap_or(x);
+        let latency_s = i.networks.iter().fold(Ratio::ZERO, |l, &n| add(l, ratio(supply.networks[n].latency_ns as u128, 1_000_000_000)));
+        let transfer_s = i.networks.iter().fold(Ratio::ZERO, |t, &n| add(t, ratio(i.bytes() as u128 * 8, supply.networks[n].capacity_bps.max(1) as u128)));
         interfaces.push(PlanInterface {
             id: i.id,
             a: i.a,
@@ -722,6 +750,8 @@ pub fn build_plan_with_means(
             },
             training: None,
             power_w,
+            latency_s,
+            transfer_s,
         });
     }
     // the global component
@@ -802,6 +832,7 @@ pub fn build_plan_with_means(
             per_step: "each_iteration".to_string(),
             bytes_per_part: bytes,
             links,
+            units: Vec::new(),
             artifact: None,
             artifact_sha256: None,
             form: None,
@@ -861,7 +892,12 @@ pub fn build_plan_with_means(
     let guarantees = Guarantees {
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
-        equivalence_tolerance: if realtime { Some(options.realtime_tolerance) } else { global.as_ref().map(|_| options.tolerance) },
+        equivalence_tolerance: if realtime {
+            let fixed = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
+            Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
+        } else {
+            global.as_ref().map(|_| options.tolerance)
+        },
         task_metric: None,
         conservation,
         stability: options.stability.clone(),
@@ -884,6 +920,7 @@ pub fn build_plan_with_means(
                 operations,
                 bound: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
                 magnitude,
+                bound_worked_out: options.fixed_point_bound_worked_out,
             })
         }),
     };
@@ -909,6 +946,8 @@ pub fn build_plan_with_means(
         networks,
         order: m.order.iter().map(|&(a, b)| (field_id(a), field_id(b))).collect(),
         part_order: parts_in_order,
+        rounds: m.objective.rounds,
+        substeps: options.substeps.max(1),
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1147,7 +1186,38 @@ fn decisions(
             ),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    if !m.ruled_out_devices.is_empty() {
+        let ids: Vec<String> = m.ruled_out_devices.iter().map(|&d| supply.devices[d].id.clone()).collect();
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-SP-7".to_string(),
+            source: vec!["device".to_string(), "equation".to_string()],
+            evidence: vec![("ruled_out_devices".to_string(), ids.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: the mandatory rules leave them no unit (for a device in the cloud: every unit has a coupling too fast for the way there).", ids.join(", ")),
+        });
+    }
+    for (code, message, evidence) in &m.refused {
+        // the rule behind the error: the latency rule, the deadline and memory, the bandwidth, the power budget
+        let (rule, source) = match code.as_str() {
+            "E_INFEASIBLE_LATENCY" => ("REQ-SP-2", vec!["equation", "device"]),
+            "E_INFEASIBLE_COMPUTE" | "E_INFEASIBLE_MEMORY" => ("REQ-SP-5", vec!["capacity"]),
+            "E_INFEASIBLE_BANDWIDTH" => ("REQ-MAP-7", vec!["device"]),
+            "E_INFEASIBLE_POWER" => ("REQ-MAP-6", vec!["device"]),
+            _ => ("REQ-SP-7", vec!["device"]),
+        };
+        let mut evidence = evidence.clone();
+        evidence.insert(0, ("code".to_string(), code.clone()));
+        out.push(Decision {
+            interface: None,
+            rule: rule.to_string(),
+            source: source.into_iter().map(String::from).collect(),
+            evidence,
+            alternatives: Vec::new(),
+            text: format!("A split over another number of devices was not possible: {message}."),
+        });
+    }
+    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,
@@ -1388,6 +1458,8 @@ impl PartitionPlan {
                         ]),
                     ),
                     ("power_w", J::s(i.power_w.text())),
+                    ("latency_s", J::s(i.latency_s.text())),
+                    ("transfer_s", J::s(i.transfer_s.text())),
                     // after the keys of the instructions' section 8, so that their order stays as written
                     ("forward_bytes", i.training.map_or(J::Null, |t| J::Num(t.0 as u128))),
                     ("backward_bytes", i.training.map_or(J::Null, |t| J::Num(t.1 as u128))),
@@ -1421,6 +1493,9 @@ impl PartitionPlan {
                 ("bytes_per_part", J::Num(g.bytes_per_part as u128)),
                 ("links", J::Arr(g.links.iter().map(|l| J::Arr(l.iter().map(|d| J::s(d.clone())).collect())).collect())),
                 ];
+                if !g.units.is_empty() {
+                    members.push(("units", ranges_json(&g.units)));
+                }
                 for (key, value) in [("artifact", &g.artifact), ("artifact_sha256", &g.artifact_sha256), ("form", &g.form)] {
                     if let Some(v) = value {
                         members.push((key, J::s(v.clone())));
@@ -1476,7 +1551,10 @@ impl PartitionPlan {
                     ("operations", J::Num(f.operations as u128)),
                     ("bound", J::s(f.bound.text())),
                     ("magnitude", J::s(f.magnitude.text())),
-                ]),
+                ]
+                .into_iter()
+                .chain(f.bound_worked_out.map(|b| ("bound_worked_out", J::s(b.text()))))
+                .collect()),
             ));
         }
         let guarantees = J::Obj(guarantees);
@@ -1524,12 +1602,17 @@ impl PartitionPlan {
                 ]),
             ),
             ("order", J::Arr(order)),
+            ("rounds", J::Num(self.rounds as u128)),
             ("global", global),
             ("guarantees", guarantees),
             ("fallbacks", J::Arr(fallbacks)),
             ("decisions", J::Arr(decisions)),
             ("seed", self.seed.map_or(J::Null, |s| J::Num(s as u128))),
         ];
+        if self.substeps > 1 {
+            let at = keys.iter().position(|k| k.0 == "global").expect("just written");
+            keys.insert(at, ("substeps", J::Num(self.substeps as u128)));
+        }
         if !self.suspended.is_empty() {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
             let list = self.suspended.iter().map(|(u, r, t)| J::Obj(vec![("unit", J::Num(*u as u128)), ("reason", J::s(r.clone())), ("text", J::s(t.clone()))])).collect();
@@ -1554,6 +1637,20 @@ impl PartitionPlan {
             keys.insert(at, ("fallback_blocks", J::Arr(list)));
         }
         J::Obj(keys)
+    }
+
+    /// Whether `other` splits the model the same way: the same parts and the same interfaces, apart from what
+    /// only describes the networks on the way (an interface's latency and transfer time). A plan made again
+    /// after a network's strength changed is the same split when only those differ, and need not be switched to.
+    pub fn same_split(&self, other: &PartitionPlan) -> bool {
+        self.parts == other.parts
+            && self.interfaces.len() == other.interfaces.len()
+            && self.interfaces.iter().zip(&other.interfaces).all(|(a, b)| {
+                let mut b = b.clone();
+                b.latency_s = a.latency_s;
+                b.transfer_s = a.transfer_s;
+                *a == b
+            })
     }
 
     /// The canonical bytes of `plan.json`: one line, a line end at the end.
@@ -1585,10 +1682,40 @@ impl PartitionPlan {
             }
             part[u] = self.parts.len();
         }
+        // so do the units of a global component that the graph names itself
+        for &(a, b) in self.global.iter().flat_map(|g| g.units.iter()) {
+            for u in a..=b {
+                let u = u as usize;
+                if u >= units || part[u] != usize::MAX {
+                    return Err(SplitError::plan_invalid("REQ-PLAN-1", "global.units", format!("the global unit {u} is outside the graph or in a part")));
+                }
+                part[u] = self.parts.len();
+            }
+        }
         if let Some(u) = part.iter().position(|&p| p == usize::MAX) {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part")));
         }
         Ok(part)
+    }
+
+    /// The part of every unit, `usize::MAX` for a unit that is in none.
+    fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
+        let mut part = vec![usize::MAX; units];
+        for p in &self.parts {
+            for &(a, b) in &p.units {
+                for u in a..=b {
+                    if (u as usize) < units {
+                        part[u as usize] = p.id;
+                    }
+                }
+            }
+        }
+        part
+    }
+
+    /// Whether some units are in no part: suspended ones, or those of a global component the graph names.
+    pub fn has_units_outside_parts(&self) -> bool {
+        !self.suspended.is_empty() || self.global.as_ref().is_some_and(|g| !g.units.is_empty())
     }
 }
 
@@ -1602,9 +1729,9 @@ impl PartitionPlan {
     /// period delivers the value before it is read.
     pub fn exchange_table(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
         use crate::exec::{ExchangeTable, Flow as TableFlow};
-        if !self.suspended.is_empty() {
-            // the table of the units that are computed, with the suspended ones on one more part that exchanges
-            // nothing
+        if self.has_units_outside_parts() {
+            // the table of the units that are computed, with the suspended ones (and those of a global component
+            // the graph names) on one more part that exchanges nothing
             return crate::suspend::exchange_table(self, demand);
         }
         let n = demand.units.len();
@@ -1803,9 +1930,19 @@ pub fn partition_graph(
     options: &PlanOptions,
 ) -> Result<Partitioned, SplitError> {
     // the observed state if the split is made again while running, else the map with its blanks filled
-    let resource = devices.resource()?;
+    // fields that say `role: global` are the global component: their units go to one device together, are in
+    // no part and outside the balance; the rest is split as usual
+    let global_ids = graph.global_fields();
+    let global_units: Vec<u64> = graph.units().iter().filter(|u| global_ids.contains(&u.field)).map(|u| u.id).collect();
+    if !global_units.is_empty() {
+        return partition_with_global_units(graph, devices, settings, provenance, options, &global_ids, &global_units);
+    }
+    // with a power budget or a weight on energy, the paths of least power are recorded and may be used
+    let power = settings.power_budget_w.is_some() || !settings.energy_weight.is_zero();
+    let resource = devices.resource()?.with_power_paths(power);
     let resource_yaml = resource.to_yaml();
-    let supply = Supply::from_device_graph(&resource.graph_with(&settings.sharing));
+    let device_graph = resource.graph_with(&settings.sharing);
+    let supply = Supply::from_device_graph(&device_graph);
     let mut demand = Demand::from_graph(graph);
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
@@ -1817,7 +1954,26 @@ pub fn partition_graph(
             e.span = 1;
         }
     }
-    let matching = crate::matching::match_split(&demand, &supply, settings)?;
+    let mut matching = crate::matching::match_split(&demand, &supply, settings);
+    let mut supply = supply;
+    if power {
+        // the same matching over the paths of least power; the better of the two is taken (the fastest paths
+        // when equal), and its failure is reported only if both fail
+        let frugal = Supply::from_device_graph_least_power(&device_graph);
+        if frugal != supply {
+            let other = crate::matching::match_split(&demand, &frugal, settings);
+            let take = match (&matching, &other) {
+                (Ok(a), Ok(b)) => b.objective < a.objective,
+                (Err(_), Ok(_)) => true,
+                _ => false,
+            };
+            if take {
+                matching = other;
+                supply = frugal;
+            }
+        }
+    }
+    let matching = matching?;
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),
@@ -1837,6 +1993,135 @@ pub fn partition_graph(
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
+}
+
+/// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
+/// usual; the global units are placed together on the device from which the parts are reached soonest (the
+/// largest latency to a part's device is smallest; then the fastest device, then the first), which must have
+/// the memory for them. The plan lists them in `global.units`; what the parts send them and get back is the
+/// summary and the correction. `matching` in the result is the matching of the other units, in their own
+/// numbering; `demand` is the whole graph's.
+fn partition_with_global_units(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+    global_ids: &[crate::coupling::FieldId],
+    global_units: &[u64],
+) -> Result<Partitioned, SplitError> {
+    let leave: Vec<crate::heal::Suspended> = global_units.iter().map(|&u| crate::heal::Suspended { unit: u, reason: "global".to_string(), text: String::new() }).collect();
+    let (rest, old) = crate::suspend::without(graph, &leave)?;
+    let mut out = partition_graph(&rest, devices, settings, provenance, options)?;
+    crate::suspend::lift_plan(&mut out.plan, &old, &[], graph);
+    let supply = &out.supply;
+    let nparts = out.plan.parts.len();
+    let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
+    // the memory the global units need, and what each part sends them and reads from them (a unit once)
+    let is_global = |u: u64| global_units.binary_search(&u).is_ok();
+    let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum();
+    let part = out.plan.part_of_units_partial(graph.len());
+    let mut up: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
+    let mut down: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
+    for c in graph.couplings() {
+        match (is_global(c.src), is_global(c.dst)) {
+            (false, true) => {
+                let e = up[part[c.src as usize]].entry(c.src).or_insert(0);
+                *e = (*e).max(c.bytes);
+            }
+            (true, false) => {
+                let e = down[part[c.dst as usize]].entry(c.src).or_insert(0);
+                *e = (*e).max(c.bytes);
+            }
+            _ => {}
+        }
+    }
+    let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
+    for (d, dev) in supply.devices.iter().enumerate() {
+        let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+        let held: u64 = out.matching.parts.iter().filter(|p| p.device == d).map(|p| p.memory_bytes).sum();
+        if !dev.alive || held.saturating_add(needed) > limit {
+            continue;
+        }
+        let mut worst = 0u128;
+        let mut reached = true;
+        for &pd in &part_device {
+            if pd != d {
+                match &supply.paths[pd][d] {
+                    None => reached = false,
+                    Some(path) => worst = worst.max(path.networks.iter().map(|&n| supply.networks[n].latency_ns as u128).sum()),
+                }
+            }
+        }
+        let key = (worst, core::cmp::Reverse(dev.flops), d);
+        if reached && best.is_none_or(|b| key < b) {
+            best = Some(key);
+        }
+    }
+    let Some((_, _, d)) = best else {
+        return Err(SplitError::global_without_coarse(global_ids.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")));
+    };
+    let step = out.matching.step_rate_hz;
+    let mut links = Vec::new();
+    let mut bytes_per_part = 0u64;
+    for k in 0..nparts {
+        let both: u64 = up[k].values().sum::<u64>() + down[k].values().sum::<u64>();
+        bytes_per_part = bytes_per_part.max(both);
+        if part_device[k] == d {
+            links.push(vec![supply.devices[d].id.clone()]);
+            continue;
+        }
+        let path = supply.paths[part_device[k]][d].as_ref().expect("checked above");
+        links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
+        // one summary up and one correction down per step
+        let per_second = ratio(both as u128 * step.num(), step.den());
+        let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
+        plus(&mut out.plan.traffic.total.summary, per_second);
+        for &n in &path.networks {
+            plus(&mut out.plan.traffic.networks[n].1.summary, per_second);
+            let bits = ratio(both as u128 * 8 * step.num(), step.den());
+            out.plan.networks[n].load_bps = out.plan.networks[n].load_bps.saturating_add(bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64);
+        }
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &u in global_units {
+        match ranges.last_mut() {
+            Some(last) if last.1 + 1 == u => last.1 = u,
+            _ => ranges.push((u, u)),
+        }
+    }
+    out.plan.global = Some(PlanGlobal {
+        kind: "global_field".to_string(),
+        device: supply.devices[d].id.clone(),
+        fields: global_ids.iter().map(|&f| f as u64).collect(),
+        summary_per_part: up.iter().map(|m| m.len() as u64).max().unwrap_or(0),
+        summary_dimension: global_units.len() as u64,
+        correction_per_part: down.iter().map(|m| m.len() as u64).max().unwrap_or(0),
+        period_steps: 1,
+        per_step: "each_step".to_string(),
+        bytes_per_part,
+        links,
+        units: ranges,
+        artifact: None,
+        artifact_sha256: None,
+        form: None,
+    });
+    out.plan.structure_native.global_model = true;
+    out.plan.kind = out.plan.structure_native.kind(out.plan.mode == "exact").to_string();
+    out.plan.decisions.push(Decision {
+        interface: None,
+        rule: "REQ-SP-4".to_string(),
+        source: vec!["equation".to_string(), "device".to_string()],
+        evidence: vec![("global_units".to_string(), global_units.len().to_string()), ("device".to_string(), supply.devices[d].id.clone())],
+        alternatives: Vec::new(),
+        text: format!(
+            "The {} units of the fields with the role global are the global component: together on device {}, in no part and outside the balance.",
+            global_units.len(),
+            supply.devices[d].id
+        ),
+    });
+    out.demand = Demand::from_graph(graph);
+    Ok(out)
 }
 
 /// [`partition_graph`] for a graph that holds couplings as blocks ([`crate::blocks::Block`]): every block is
@@ -1875,13 +2160,19 @@ pub fn partition_instance(
     let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
     // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
-    let evidence = crate::template::check_stability(template, instance, options.allow_unverified)?.evidence;
+    let check = crate::template::check_stability(template, instance, options.allow_unverified)?;
+    // local time steps: places that take `m` small steps within one step (REQ-ST-5)
+    let substeps = check.max_substeps.max(1) as u64;
+    let evidence = check.evidence;
     let mut stability = Stability::default();
     if !evidence.is_empty() {
         let all = evidence.iter().all(|e| e.holds);
         let sufficient = evidence.iter().all(|e| !e.necessary_only);
         stability.status = if all && sufficient { "verified" } else { "unverified" }.to_string();
-        stability.method = "explicit_step_limit".to_string();
+        stability.method = if substeps > 1 { "multirate-local-cfl" } else { "explicit_step_limit" }.to_string();
+        if substeps > 1 {
+            stability.evidence.push(("substeps".to_string(), substeps.to_string()));
+        }
         for e in &evidence {
             stability.evidence.push((format!("field {}: {}", e.field, e.quantity), e.value.text()));
             stability.evidence.push((format!("field {}: limit ({})", e.field, if e.above { "must be above" } else { "must not exceed" }), e.limit.text()));
@@ -1901,6 +2192,7 @@ pub fn partition_instance(
     };
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
+    options.substeps = substeps;
     partition_graph(&made.graph, devices, settings, &provenance, &options)
 }
 
@@ -2075,6 +2367,8 @@ impl PartitionPlan {
                 if_reversed,
                 training,
                 power_w: rational(i, "interfaces[]", "power_w")?,
+                latency_s: rational(i, "interfaces[]", "latency_s")?,
+                transfer_s: rational(i, "interfaces[]", "transfer_s")?,
             });
         }
         if interfaces.iter().enumerate().any(|(k, i)| i.id != k) {
@@ -2114,6 +2408,21 @@ impl PartitionPlan {
                 per_step: text_of(g, "global", "per_step")?,
                 bytes_per_part: num(g, "global", "bytes_per_part")?,
                 links,
+                units: {
+                    let mut units = Vec::new();
+                    if g.get("units").is_some() {
+                        for r in list(g, "global", "units")? {
+                            match r.as_arr() {
+                                Some([a, b]) => match (a.as_u64(), b.as_u64()) {
+                                    (Some(a), Some(b)) if a <= b => units.push((a, b)),
+                                    _ => return Err(bad("global.units", "a range is two whole numbers, first no larger than last")),
+                                },
+                                _ => return Err(bad("global.units", "a range is a list of two numbers")),
+                            }
+                        }
+                    }
+                    units
+                },
                 artifact: g.get("artifact").and_then(Value::as_str).map(str::to_string),
                 artifact_sha256: g.get("artifact_sha256").and_then(Value::as_str).map(str::to_string),
                 form: g.get("form").and_then(Value::as_str).map(str::to_string),
@@ -2170,6 +2479,10 @@ impl PartitionPlan {
                     operations: num(f, "guarantees.fixed_point", "operations")?,
                     bound: rational(f, "guarantees.fixed_point", "bound")?,
                     magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
+                    bound_worked_out: match f.get("bound_worked_out") {
+                        None => None,
+                        Some(_) => Some(rational(f, "guarantees.fixed_point", "bound_worked_out")?),
+                    },
                 }),
             },
         };
@@ -2247,6 +2560,14 @@ impl PartitionPlan {
             networks,
             order,
             part_order,
+            rounds: match root.get("rounds") {
+                None => 1,
+                Some(_) => num(&root, "", "rounds")?,
+            },
+            substeps: match root.get("substeps") {
+                None => 1,
+                Some(_) => num(&root, "", "substeps")?,
+            },
             global,
             guarantees,
             fallbacks,

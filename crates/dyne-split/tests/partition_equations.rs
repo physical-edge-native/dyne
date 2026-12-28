@@ -314,3 +314,114 @@ fn an_unverifiable_field_stops_unless_allowed() {
     let p = partition_instance(&t, &instance(&[8, 8]), &devices, &Settings::default(), &allowed).unwrap();
     assert_eq!(p.plan.guarantees.stability.status, "unverified");
 }
+
+/// With a power budget, the path of least power between two devices is tried before the split is refused for
+/// its power (REQ-MAP-6).
+#[test]
+fn under_a_power_budget_the_path_of_least_power_is_used() {
+    // two pairs of devices joined by a fast bridge that spends a thousand times the energy of the slow one
+    let yaml = "version: 1
+networks:
+  - {id: left, kind: wired, bandwidth_bps: 100000000, latency_s: 0.001, energy_j_per_bit: 0.000000001, devices: [a, b]}
+  - {id: right, kind: wired, bandwidth_bps: 100000000, latency_s: 0.001, energy_j_per_bit: 0.000000001, devices: [c, d]}
+  - {id: fast, kind: wired, bandwidth_bps: 1000000000, latency_s: 0.0001, energy_j_per_bit: 0.000001, devices: [b, c]}
+  - {id: slow, kind: wired, bandwidth_bps: 1000000, latency_s: 0.01, energy_j_per_bit: 0.000000001, devices: [b, c]}
+devices:
+  - {id: a, class: cpu, flops: 200000}
+  - {id: b, class: cpu, flops: 200000}
+  - {id: c, class: cpu, flops: 200000}
+  - {id: d, class: cpu, flops: 200000}
+";
+    let devices = DeviceMapInput::from_yaml(yaml).unwrap();
+    let bridge = |p: &Partitioned| -> Vec<String> { p.plan.interfaces.iter().find(|i| i.link == ["b", "c"]).expect("b and c share an interface").networks.clone() };
+    let plain = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert_eq!(bridge(&plain), ["fast"]);
+    assert!(!plain.resource_yaml.contains("power_paths"));
+    // 4 values of 8 bytes each way, 100 times a second: 51 200 bit/s, 51 mW over the fast bridge
+    let mut budget = Settings::default();
+    budget.set("power_budget_w", "0.001").unwrap();
+    let frugal = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &budget, &PlanOptions::default()).unwrap();
+    assert_eq!(bridge(&frugal), ["slow"]);
+    assert!(frugal.resource_yaml.contains("power_paths"));
+    // a budget that even the slow bridge does not keep
+    budget.set("power_budget_w", "0.00000001").unwrap();
+    let e = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &budget, &PlanOptions::default()).err().expect("must stop");
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_POWER");
+}
+
+/// A graph given directly may say that a field is the global component: its units go to one device together,
+/// are in no part and outside the balance, and the plan lists them (24.1 item 8).
+#[test]
+fn a_field_with_the_role_global_becomes_the_plans_global_component() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Kind, Reach, Timescale, Unit};
+    use dyne_split::plan::{partition_graph, PartitionPlan, Provenance};
+    // a chain of 8 units, and one unit of a global field that reads all of them and is read by all
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let fields = vec![Field::new(0, Reach::Finite { hops: 1 }), global];
+    let mut units: Vec<Unit> = (0..8).map(|u| Unit::new(u, 0, 1000, 64, r(100, 1))).collect();
+    units.push(Unit::new(8, 1, 50_000, 64, r(100, 1)));
+    let mut couplings = Vec::new();
+    for u in 0..8u64 {
+        if u > 0 {
+            couplings.push(Coupling::new(u, u - 1, r(1, 1), Timescale::Inf, Kind::Flux, 8));
+        }
+        if u < 7 {
+            couplings.push(Coupling::new(u, u + 1, r(1, 1), Timescale::Inf, Kind::Flux, 8));
+        }
+        couplings.push(Coupling::new(u, 8, r(1, 1), Timescale::Inf, Kind::Info, 8));
+        couplings.push(Coupling::new(8, u, r(1, 1), Timescale::Inf, Kind::Info, 8));
+    }
+    let graph = CouplingGraph::new(fields, units, couplings).unwrap();
+    let devices = DeviceMapInput::from_yaml(ROOM).unwrap();
+    for parts in ["all", "auto"] {
+        let mut settings = Settings::default();
+        settings.set("parts", parts).unwrap();
+        let p = partition_graph(&graph, &devices, &settings, &Provenance::direct(), &PlanOptions::default()).unwrap();
+        let g = p.plan.global.clone().expect("a global component");
+        assert_eq!((g.kind.as_str(), g.units.clone(), g.fields.clone(), g.summary_dimension), ("global_field", vec![(8, 8)], vec![1], 1));
+        // the chain's units are in the parts, the global unit in none; the heavy global unit does not count in the balance
+        let in_parts: Vec<u64> = p.plan.parts.iter().flat_map(|x| x.units.iter().flat_map(|&(a, b)| a..=b)).collect();
+        assert_eq!(in_parts.len(), 8);
+        assert!(!in_parts.contains(&8));
+        if parts == "all" {
+            assert!(p.plan.parts.iter().all(|x| x.units.iter().map(|&(a, b)| b - a + 1).sum::<u64>() == 2), "{:?}", p.plan.parts);
+        }
+        assert_eq!(p.plan.kind, "structure_native");
+        assert!(p.plan.structure_native.global_model);
+        assert!(p.plan.traffic.total.summary > r(0, 1) || p.plan.parts.len() == 1);
+        let text = p.plan.to_json();
+        assert!(text.contains(r#""units":[[8,8]]"#), "{text}");
+        assert_eq!(PartitionPlan::from_json(&text).unwrap(), p.plan);
+        p.plan.verify(&p.demand).unwrap();
+        // the table exchanges nothing with the global unit: it is on one more part
+        let table = p.plan.exchange_table(&p.demand).unwrap();
+        assert_eq!(table.part[8], p.plan.parts.len());
+        assert!(table.flows.iter().all(|f| !f.units.contains(&8)));
+    }
+}
+
+/// With local time steps the plan says how many small steps a place takes at most and by what method stability
+/// was checked; the exchange stays once per whole step (REQ-ST-5).
+#[test]
+fn local_time_steps_are_recorded_in_the_plan() {
+    use dyne_split::template::Coefficient;
+    // a block of the plate conducts five times better: it takes three small steps
+    let (nx, ny) = (14usize, 10usize);
+    let values = (0..nx * ny).map(|p| if (5..8).contains(&(p % nx)) && (3..7).contains(&(p / nx)) { r(25, 16) } else { r(5, 16) }).collect();
+    let mut inst = ProblemInstance::new(&[nx as u32, ny as u32], r(1, 20), r(1, 1000));
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: Some(values) });
+    inst.local_time_steps = true;
+    let devices = DeviceMapInput::from_yaml(TWO_GROUPS).unwrap();
+    let p = partition_instance(&equations::heat(), &inst, &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert_eq!((p.plan.substeps, p.plan.guarantees.stability.method.as_str()), (3, "multirate-local-cfl"));
+    assert!(p.plan.interfaces.iter().all(|i| i.exchange.period_steps == 1));
+    let text = p.plan.to_json();
+    assert!(text.contains(r#""rounds":1,"substeps":3,"global":"#), "{text}");
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&text).unwrap(), p.plan);
+    // without them nothing is written
+    inst.local_time_steps = false;
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: None });
+    let p = partition_instance(&equations::heat(), &inst, &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert!(p.plan.substeps == 1 && !p.plan.to_json().contains("substeps"));
+}

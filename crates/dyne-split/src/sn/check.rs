@@ -10,7 +10,9 @@
 //! 2. with the corrections fixed and `R` rounds of exchange composed, the output of small model `i` does not
 //!    depend on the input of small model `j` when `j` is more than `R` steps from `i` over the plan's interfaces;
 //! 3. the summary of small model `i` depends on small model `i` only;
-//! 4. the global model's inputs are the summaries only, and a summary is not larger than the limit.
+//! 4. the global model's inputs are the summaries only, and a summary is not larger than the limit. The one
+//!    exception is declared, not found: inputs of the model that have no place (the words of an instruction) go
+//!    to the global model, and to nothing else; no value of a place reaches it except through a summary.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -134,7 +136,15 @@ pub fn check(model: &Model, interfaces: &[(usize, usize)], summary_limit: usize)
     let summary_dim = model.summary.dim();
     let global_reads_summaries_only = match &model.global {
         Some(g) => {
-            let ok = g.dim == summary_dim && summary_dim <= summary_limit && g.own.len() == g.hidden * g.dim && g.mean.len() == g.hidden * g.dim && g.bias.len() == g.hidden && g.out.len() == g.hidden;
+            let ok = g.dim == summary_dim
+                && summary_dim <= summary_limit
+                && g.own.len() == g.hidden * g.dim
+                && g.mean.len() == g.hidden * g.dim
+                && g.bias.len() == g.hidden
+                && g.out.len() == g.hidden
+                && g.extra.len() == g.hidden * g.free_in
+                && g.free_w.len() == g.free_out * g.hidden
+                && g.free_b.len() == g.free_out;
             if !ok {
                 violations.push(format!("the global model takes summaries of dimension {} but the summary has {summary_dim} (limit {summary_limit})", g.dim));
             }

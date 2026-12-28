@@ -84,6 +84,62 @@ pub trait Stepper {
     fn fixed_boundary(&self, _unit: usize) -> Vec<f64> {
         Vec::new()
     }
+    /// [`Stepper::step`] with the running plan at hand, for a computation whose exchange can change without a
+    /// new plan (a flow that reverses: the plan holds the exchange to switch to). Also says whether the step
+    /// used that other exchange.
+    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        Ok((self.step(step, state, table)?, false))
+    }
+}
+
+/// The transport of a quantity by a flow (`advection_upwind`) as a [`Stepper`]. The velocity follows the
+/// problem's schedule. A step whose flow runs against the direction the plan was made for needs values the
+/// plan's one-way exchange does not deliver; it is then computed with the exchange the plan prepared for that
+/// case (both ways), and the run counts a switch of direction. That is not a new split: the split is made again
+/// only when the mean direction stays turned ([`crate::flow_turn`]).
+pub struct AdvectionStepper {
+    pub instance: crate::template::ProblemInstance,
+    pub schedule: crate::flow_run::FlowSchedule,
+    pub initial: Vec<f64>,
+}
+
+impl AdvectionStepper {
+    pub fn from_problem(file: &crate::problem_file::ProblemFile) -> AdvectionStepper {
+        let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
+        let n = g(0) * g(1) * g(2);
+        let initial = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
+        AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial }
+    }
+
+    /// The velocity at `step`.
+    pub fn velocity(&self, step: u64) -> crate::flow_run::Velocity {
+        self.schedule.at(step, crate::flow_run::Velocity::of(&self.instance))
+    }
+
+    fn one(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        let now = self.velocity(step).applied(&self.instance);
+        let mut run = crate::flow_run::run_advection(&now, &crate::flow_run::FlowSchedule::default(), state, table, 1)?;
+        Ok(run.states.pop().expect("one step was asked for"))
+    }
+}
+
+impl Stepper for AdvectionStepper {
+    fn units(&self) -> usize {
+        self.initial.len()
+    }
+    fn initial(&self) -> Vec<f64> {
+        self.initial.clone()
+    }
+    fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        self.one(step, state, table)
+    }
+    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        match self.one(step, state, table) {
+            Ok(after) => Ok((after, false)),
+            Err(e) if e.code == crate::error::ErrorCode::PlanInvalid => Ok((self.one(step, state, &plan.exchange_table_both_ways(demand)?)?, true)),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// A built-in solver (`heat`, `wave`, `vibration`, `lbm`) as a [`Stepper`], on the built-in run that continues
@@ -251,6 +307,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     installed: Vec<(usize, PartitionPlan)>,
     /// For leaving units out while running: the whole graph and the split of another graph.
     suspend: Option<(crate::coupling::CouplingGraph, GraphSplitFn<'a>)>,
+    /// The last step used the exchange the plan prepared for a reversed flow.
+    other_way: bool,
 }
 
 /// A wrong computation, for trying out the record.
@@ -330,6 +388,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             queued: Vec::new(),
             installed: Vec::new(),
             suspend: None,
+            other_way: false,
             prepared,
         };
         run.sums = run.part_sums();
@@ -533,6 +592,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             self.frozen[u] = !self.up.get(&self.owner[u]).copied().unwrap_or(false);
         }
         self.record.plan_changed(self.step, &self.table.part);
+        self.other_way = false;
         self.sums = self.part_sums();
         self.note_suspended();
         if self.plan().global.is_some() {
@@ -678,7 +738,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         };
         let (new, old) = (&next.partitioned.plan, self.plan());
-        if new.parts == old.parts && new.interfaces == old.interfaces {
+        if new.same_split(old) {
             self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices: old.parts.iter().map(|p| p.device.clone()).collect() });
             // the fallback plans are kept up to date all the same
             self.prepared.fallbacks = next.fallbacks;
@@ -805,7 +865,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 before[u * w] += v;
             }
         }
-        let mut after = self.stepper.step(s, &before, &self.table)?;
+        let (mut after, other_way) = self.stepper.step_plan(s, &before, &self.table, &self.prepared.partitioned.plan, &self.prepared.partitioned.demand)?;
+        if other_way && !self.other_way {
+            self.stats.direction_switches.push(s);
+        }
+        self.other_way = other_way;
         for (u, &frozen) in self.frozen.iter().enumerate() {
             if frozen {
                 after[u * w..(u + 1) * w].copy_from_slice(&self.state[u * w..(u + 1) * w]);
