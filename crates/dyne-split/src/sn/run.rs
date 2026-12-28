@@ -44,7 +44,7 @@ pub const LAYOUT: &str = "layout.json";
 /// The content of [`LAYOUT`]. `inputs` and `outputs` ([`Arrangement`]) are `null` when the elements stand place by
 /// place in the model's own order; in them `null` is a value the place does not have and `true` the mark of its
 /// kind.
-pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &super::Sharing, direct: bool) -> String {
+pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &super::Sharing, direct: bool, first_places: Option<usize>) -> String {
     let order = |list: &[usize]| if a.is_plain() { J::Null } else { J::Arr(list.iter().map(|&e| match e { ABSENT => J::Null, MARK => J::Bool(true), e => J::Num(e as u128) }).collect()) };
     let mut s = J::Obj(vec![
         ("values_in", J::Num(a.values_in as u128)),
@@ -58,6 +58,7 @@ pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &s
         ("weights_shared_because", J::Str(sharing.reason.clone())),
         ("weights_form", sharing.form.clone().map_or(J::Null, J::Str)),
         ("weights_from_coefficients", J::Bool(direct)),
+        ("weights_from_places", first_places.map_or(J::Null, |n| J::Num(n as u128))),
         ("positions", J::Arr(model.places.pos.iter().map(|p| super::nums(p)).collect())),
         ("boundary", J::Arr(model.places.boundary.iter().map(|&b| J::Num(u128::from(b))).collect())),
         ("inputs", order(&a.inputs)),

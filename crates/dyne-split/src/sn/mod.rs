@@ -1137,8 +1137,6 @@ impl Converted {
         let plan = loaded.plan.clone();
         let m = plan.guarantees.task_metric.clone().ok_or_else(|| wrong("the measure of a converted model"))?;
         let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps };
-        let raw = crate::json::parse(&read("plan.json")?).map_err(|e| SplitError::bad_input("plan.json", format!("{e:?}")))?;
-        let w = raw.get("weights").ok_or_else(|| wrong("\"weights\""))?;
         // how the weights came about: from the layout, whose hash was checked, and not from what the plan says of it
         let layout = crate::json::parse(&read(run::LAYOUT)?).map_err(|e| SplitError::bad_input(run::LAYOUT, format!("{e:?}")))?;
         let missing = |key: &str| SplitError::bad_input(run::LAYOUT, format!("{key:?} is missing"));
@@ -1204,7 +1202,7 @@ impl Converted {
             sharing: Sharing { shared, reason: text("weights_shared_because").ok_or_else(|| missing("weights_shared_because"))?, form: text("weights_form"), weights_sha256: Vec::new() },
             direct: layout.get("weights_from_coefficients").and_then(|v| v.as_bool()).ok_or_else(|| missing("weights_from_coefficients"))?,
             global_form: plan.global.as_ref().and_then(|g| g.form.clone()),
-            deployed_from_places: w.get("deployed_from_places").and_then(|v| v.as_u64()).map(|n| n as usize),
+            deployed_from_places: layout.get("weights_from_places").and_then(|v| v.as_u64()).map(|n| n as usize),
             arrangement: loaded.arrangement.clone(),
             degraded: Vec::new(),
             warnings: Vec::new(),
@@ -1419,7 +1417,7 @@ impl Converted {
         .text();
         neighbors.push('\n');
         self.artifacts.push(("neighbors.json".to_string(), neighbors));
-        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo, &self.sharing, self.direct)));
+        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo, &self.sharing, self.direct, self.deployed_from_places)));
         // the guarantees
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;

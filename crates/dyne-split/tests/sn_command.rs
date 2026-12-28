@@ -392,6 +392,8 @@ fn the_plan_of_a_conversion_is_made_again_from_its_directory() {
     let dir = scratch("expected");
     let heat = dir.join("heat.toml");
     std::fs::write(&heat, HEAT).unwrap();
+    let uneven = dir.join("uneven.yaml");
+    std::fs::write(&uneven, "version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [big, small]\ndevices:\n  - id: big\n    class: cpu\n  - id: small\n    class: mcu\n    numeric: f64\n").unwrap();
     let plan_of = |d: &Path| PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
     for (name, more) in [
         ("direct", &[][..]),
@@ -400,13 +402,22 @@ fn the_plan_of_a_conversion_is_made_again_from_its_directory() {
         ("alone", &["--global", "forbid"]),
         ("again-and-again", &["--recurrent", "--allow-unverified"]),
         ("settings", &["--set", "memory_share=1/2"]),
+        ("uneven", &["--metric-threshold", "none"]),
     ] {
         let out = dir.join(name);
-        let args: Vec<&str> = ["partition", s(&heat), "--devices", "2", "--ai-mode", "structure-native", "--data-gen", "seed=3,count=32,distribution=uniform", "-o", s(&out)].iter().chain(more).copied().collect();
+        let on = if name == "uneven" { s(&uneven) } else { "2" };
+        let args: Vec<&str> = ["partition", s(&heat), "--devices", on, "--ai-mode", "structure-native", "--data-gen", "seed=3,count=32,distribution=uniform", "-o", s(&out)].iter().chain(more).copied().collect();
         run(&args).unwrap_or_else(|e| panic!("{name}: {}", e.message));
         let plan = plan_of(&out);
         assert_eq!(expected_plan(&out, &plan).unwrap_or_else(|e| panic!("{name}: {}", e.message)), plan, "{name}");
         assert_eq!(out.join("settings.txt").exists(), name == "settings");
+        if name == "uneven" {
+            // the microcontroller cannot take its share: a warning, which cannot be left out
+            let mut other = plan.clone();
+            other.decisions.retain(|d| d.rule != "W_IMBALANCE");
+            assert_ne!(other, plan);
+            assert!(expected_plan(&out, &other).unwrap_err().message.contains("W_IMBALANCE"));
+        }
         // figures nobody but the split can know
         let changes: [fn(&mut PartitionPlan); 6] = [
             |p| p.parts[0].memory_bytes -= 1,
@@ -421,6 +432,19 @@ fn the_plan_of_a_conversion_is_made_again_from_its_directory() {
             change(&mut other);
             assert_ne!(expected_plan(&out, &other).unwrap(), other, "{name}, change {k}");
         }
+        // a figure in the reasons of an interface, and a warning too many
+        let mut other = plan.clone();
+        let d = other.decisions.iter_mut().find(|d| d.interface.is_some()).unwrap();
+        d.evidence.iter_mut().find(|(k, _)| k == "bytes_a_to_b").unwrap().1 += "0";
+        assert!(expected_plan(&out, &other).unwrap_err().message.contains("decisions"), "{name}");
+        let mut other = plan.clone();
+        other.decisions.push(dyne_split::plan::Decision { interface: None, rule: "W_IMBALANCE".to_string(), source: Vec::new(), evidence: Vec::new(), alternatives: Vec::new(), text: String::new() });
+        assert!(expected_plan(&out, &other).unwrap_err().message.contains("W_IMBALANCE"), "{name}");
+        // what the plan says of the places the weights come from
+        let whole = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        std::fs::write(out.join("plan.json"), whole.replace("\"deployed_from_places\":null", "\"deployed_from_places\":7")).unwrap();
+        assert!(expected_plan(&out, &plan).unwrap_err().message.contains("weights"), "{name}");
+        std::fs::write(out.join("plan.json"), whole).unwrap();
         // a part's file that says another device
         let file = out.join("parts/part-0001.json");
         let text = std::fs::read_to_string(&file).unwrap();
