@@ -126,7 +126,7 @@ pub fn model_gain(model: &Model) -> Result<Gain, String> {
     let mut cols = vec![0u128; n * ci];
     let too_large = || "a weight is not finite or too large for the bound".to_string();
     for i in 0..n {
-        let w = match model.local.of_checked(i) {
+        let w = match model.classical.get(&i).or(model.local.of_checked(i)) {
             Some(Weights::Linear(w)) => w,
             _ => return Err("the small models are networks that sum over their neighbours: the product of spectral norms does not bound a network with branches".to_string()),
         };

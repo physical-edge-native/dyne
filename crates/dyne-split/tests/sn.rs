@@ -635,3 +635,77 @@ fn an_image_s_patches_are_places_and_elements_without_a_place_go_through_the_glo
     let e = sn::convert(&original, &places, &devices, &Settings { elements: Some(uneven), ..s }).unwrap_err();
     assert_eq!(e.code.as_str(), "E_BAD_INPUT");
 }
+
+#[test]
+fn a_part_of_a_converted_model_can_be_a_classical_solver_behind_the_same_interface() {
+    // trained small models on four devices, the original a step of heat
+    let (original, places, devices) = heat_on_four();
+    let s = Settings { direct_conversion: false, hidden: 6, batch: 4, max_steps: 60, metric_threshold: None, data: Data::generated(5, 32, Distribution::Uniform), ..Settings::default() };
+    let before = sn::convert(&original, &places, &devices, &s).unwrap();
+    let step = heat_step(8, 4, 0.2, Format::F64);
+    let after = before.replace_solver(1, &step, &original).unwrap();
+    // the part is recorded as classical; every other part, the global model, the interfaces and the kind stay
+    let solvers: Vec<&str> = after.plan.parts.iter().map(|p| p.solver.as_str()).collect();
+    assert_eq!(solvers, ["neural", "classical", "neural", "neural"]);
+    for (p, (a, b)) in before.plan.parts.iter().zip(&after.plan.parts).enumerate() {
+        assert_eq!(a.artifact_sha256 == b.artifact_sha256, p != 1, "part {p}");
+        assert_eq!(before.sharing.weights_sha256[p] == after.sharing.weights_sha256[p], p != 1, "part {p}");
+    }
+    assert_eq!(before.plan.interfaces, after.plan.interfaces);
+    assert_eq!(before.plan.global, after.plan.global);
+    assert_eq!((after.kind, after.conditions), (before.kind, before.conditions));
+    assert!(after.artifacts.iter().any(|(name, text)| name == "parts/part-0001.weights.json" && text.contains("\"solver\":\"classical\"")));
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&after.plan.to_json()).unwrap(), after.plan);
+    // the part's places now give the solver's own step (up to the order of its sums), the others what they gave
+    let x: Vec<f64> = (0..32).map(|k| ((k * 7 % 13) as f64 - 6.0) / 6.0).collect();
+    let (old, new, exact) = (before.run(&x).unwrap(), after.run(&x).unwrap(), step.eval(&x));
+    assert_ne!(old.corrections[1], 0.0);
+    for i in 0..32 {
+        if after.model.part_of_place[i] == 1 {
+            assert!((new.outputs[i] - exact[i]).abs() < 1e-14 && new.outputs[i] != old.outputs[i], "place {i}");
+        } else {
+            assert_eq!(new.outputs[i].to_bits(), old.outputs[i].to_bits(), "place {i}");
+        }
+    }
+    assert_eq!((old.exchanged, old.summaries, old.corrections), (new.exchanged, new.summaries, new.corrections));
+    // the measure is the new model's; with every part classical it is the original
+    assert!(after.equivalence.value > before.equivalence.value);
+    let all = (0..4).fold(before.clone(), |c, p| c.replace_solver(p, &step, &original).unwrap());
+    assert!(all.equivalence.value > 1.0 - 1e-14, "{}", all.equivalence.value);
+    assert_eq!(all.kind, PlanKind::StructureNative);
+    // the coefficients of single places are not laid over another domain
+    assert_eq!(after.deploy(&Places::grid([16, 4, 1], 1.0).unwrap(), &devices).unwrap_err().code.as_str(), "E_BAD_INPUT");
+
+    // another number format, another number of values, or a solver that reads further than the part receives
+    let mut far = step.clone();
+    let place = after.model.places_of(1)[0];
+    let distant = (0..32).find(|j| *j != place && !before.model.neighbors[place].contains(j)).unwrap();
+    far.rows[place].push((distant, 0.1));
+    for wrong in [heat_step(8, 4, 0.2, Format::F32), heat_step(4, 4, 0.2, Format::F64), far.clone()] {
+        assert_eq!(before.replace_solver(1, &wrong, &original).unwrap_err().code.as_str(), "E_INTERFACE_MISMATCH");
+    }
+    // what a part does not compute does not matter to it
+    let other = (0..4).find(|&p| p != 1).unwrap();
+    assert!(before.replace_solver(other, &far, &original).is_ok());
+    assert_eq!(before.replace_solver(4, &step, &original).unwrap_err().code.as_str(), "E_BAD_INPUT");
+}
+
+#[test]
+fn a_classical_part_that_misses_the_threshold_or_the_stability_check_is_refused() {
+    let (original, places, devices) = heat_on_four();
+    let base = Settings { data: Data::generated(11, 64, Distribution::Normal), ..Settings::default() };
+    let c = sn::convert(&original, &places, &devices, &base).unwrap();
+    // a step of another problem is not the original's
+    let wrong = heat_step(8, 4, 3.0, Format::F64);
+    assert_eq!(c.replace_solver(0, &wrong, &original).unwrap_err().code.as_str(), "E_TASK_METRIC");
+    // a model fed its own output: decaying heat has a gain below one, and a growing step in one part does not
+    let scaled = |f: f64| {
+        let mut m = heat_step(8, 4, 0.2, Format::F64);
+        m.rows.iter_mut().flatten().for_each(|(_, a)| *a *= f);
+        m
+    };
+    let decaying = Original::Linear(scaled(0.9));
+    let c = sn::convert(&decaying, &places, &devices, &Settings { recurrent: true, metric_threshold: None, ..base }).unwrap();
+    assert_eq!(c.replace_solver(2, &scaled(0.9), &decaying).unwrap().plan.guarantees.stability.status, "verified");
+    assert_eq!(c.replace_solver(2, &scaled(1.5), &decaying).unwrap_err().code.as_str(), "E_STABILITY_UNVERIFIED");
+}

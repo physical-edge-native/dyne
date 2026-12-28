@@ -130,7 +130,7 @@ fn same_bits(a: &[f64], b: &[f64]) -> bool {
 
 /// The weights of place `i` alone: its rows of the Jacobian. `None` if two of its neighbours with different
 /// coefficients are at the same relative position (the form cannot tell them apart).
-fn of_place(model: &LinearModel, places: &Places, graph: &PlaceGraph, i: usize, ci: usize, co: usize) -> Option<LinearWeights> {
+pub(crate) fn of_place(model: &LinearModel, places: &Places, graph: &PlaceGraph, i: usize, ci: usize, co: usize) -> Option<LinearWeights> {
     let mut terms: Vec<Term> = Vec::new();
     for &j in &graph.adj[i] {
         let rel = places.relative(i, j);
