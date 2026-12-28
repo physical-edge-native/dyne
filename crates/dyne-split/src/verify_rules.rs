@@ -177,6 +177,26 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
             return Err(SplitError::plan_invalid("REQ-SP-5", format!("parts[{}].memory_bytes", p.id), format!("{} bytes on {}, which may use {limit}", p.memory_bytes, p.device)));
         }
     }
+    if let Some(c) = &plan.checkpoint {
+        for (k, (id, bytes)) in c.held.iter().enumerate() {
+            let at = format!("checkpoint.held[{k}]");
+            let Some(d) = devices.iter().find(|d| &d.id == id) else {
+                return Err(SplitError::plan_invalid("REQ-MAP-1", at, format!("{id} is not a device of resource.yaml")));
+            };
+            if !d.observed.alive {
+                return Err(SplitError::plan_invalid("REQ-MAP-8", at, format!("{id} is not alive in resource.yaml")));
+            }
+            let limit = d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128;
+            if *bytes as u128 > limit {
+                return Err(SplitError::plan_invalid("REQ-SP-5", at, format!("{bytes} bytes of saved states on {id}, which may use {limit}")));
+            }
+        }
+    }
+    // a part's memory says the same of the saves as the list of the devices that hold them
+    for p in &plan.parts {
+        let held = plan.checkpoint.iter().flat_map(|c| &c.held).find(|h| h.0 == p.device).map_or(0, |h| h.1);
+        differs("REQ-SP-5", format!("parts[{}].saved_states_bytes", p.id), &p.saved_states_bytes, &held)?;
+    }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
         // only a dense network in the exact mode comes here: its guarantees can be stated without the graph
@@ -338,7 +358,7 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
         let at = |what: &str| format!("parts[{}].{what}", p.id);
         differs("REQ-SP-7", at("device"), &p.device, &e.device)?;
         differs("REQ-PLAN-1", at("units"), &p.units, &e.units)?;
-        differs("REQ-SP-5", at("memory_bytes"), &p.memory_bytes, &e.memory_bytes)?;
+        differs("REQ-SP-5", at("memory_bytes"), &p.without_saves().memory_bytes, &e.without_saves().memory_bytes)?;
         differs("REQ-PLAN-1", at("compute"), &p.compute, &e.compute)?;
         differs("REQ-ST-5", at("substeps"), &p.substeps, &e.substeps)?;
         differs("REQ-MAP-3", at("target"), &p.target, &e.target)?;

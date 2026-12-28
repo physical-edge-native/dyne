@@ -74,7 +74,7 @@ fn without_the_setting_the_problem_is_unstable_and_with_it_the_block_takes_three
     let mut even = ProblemInstance::new(&[6, 6], r(1, 20), r(1, 1000)).with("alpha", r(5, 16));
     even.local_time_steps = true;
     let c = check_stability(&t, &even, true).unwrap();
-    assert_eq!((c.method, c.max_substeps), ("explicit-step-limit", 1));
+    assert_eq!((c.method, c.max_substeps), ("explicit_step_limit", 1));
     assert!(builtin("heat", &even).unwrap().graph.units().iter().all(|u| u.group.is_none()));
 }
 

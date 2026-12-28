@@ -525,7 +525,7 @@ pub(crate) fn check_memory(part: &crate::plan::PlanPart, bytes: &[u8]) -> Result
     let asks = module_memory(bytes)?;
     let (linear, code) = (asks.linear, counted_code(end as u64));
     match &part.module {
-        Some(m) if m.total() - m.code == linear && m.code == code && m.total() == part.memory_bytes => Ok(()),
+        Some(m) if m.total() - m.code == linear && m.code == code && m.total() == part.without_saves().memory_bytes => Ok(()),
         _ => Err(SplitError::plan_invalid("REQ-SP-5", format!("parts[{}].memory", part.id), format!("the module declares {linear} bytes of memory and has {code} bytes of code (in steps of 4096), and the plan says otherwise"))),
     }
 }

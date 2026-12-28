@@ -378,6 +378,8 @@
 #      scripts/onnx_node_check.py runs dyne-onnx-run (crates/dyne-split/src/onnx_run.rs) on every node case of a
 #      supported operator that the onnx package builds; none may fail, and the plain 32-bit cases of Gemm, MatMul,
 #      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
+#      On Linux also scripts/onnx_operator_audit.py: models of one node of every supported operator, for all number types and
+#      many attributes, against ONNX Runtime on random inputs: equal or refused with an error code, never different.
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
@@ -1954,6 +1956,19 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
     echo "onnx-node-cases  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
   else
     printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
+  fi
+  if [ "$(uname -s)" != "Linux" ]; then
+    echo "onnx-audit       SKIP (compared with ONNX Runtime on Linux only)"
+  elif "$PY" -c "import onnxruntime" > /dev/null 2>&1; then
+    if NC_GOT=$("$PY" scripts/onnx_operator_audit.py --out target/ci-561-audit --run-bin "target/release/dyne-onnx-run" 2>&1); then
+      echo "onnx-audit       PASS (equal, refused, wrong, no reference: $(printf '%s\n' "$NC_GOT" | tail -1 | tr -s ' '))"
+    else
+      printf '%s\n' "$NC_GOT"; echo "onnx-audit       FAIL (issue #561)"; fail=1
+    fi
+  elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+    echo "onnx-audit       FAIL (needs: pip install onnxruntime)"; fail=1
+  else
+    echo "onnx-audit       SKIP (onnxruntime not installed)"
   fi
 elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "onnx-node-cases  FAIL (needs: pip install numpy onnx)"; fail=1

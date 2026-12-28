@@ -445,14 +445,12 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
 }
 
 /// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
-/// mode a plan with a part in fixed point exchanges values, says so, and does not claim conservation. The cut has
+/// mode a plan with a part in fixed point exchanges values and says so, and no plan claims conservation. The cut has
 /// corners, where values and fluxes are different numbers of bytes.
 #[test]
 fn a_plan_with_fixed_point_states_what_its_run_sends() {
     for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
         for mode in ["exact", "realtime"] {
-            // (in realtime mode the two sides can use a flux in different steps: no conservation is claimed)
-            let conserved = mode == "exact";
             let form = if name == "float" || mode == "exact" { "flux" } else { "values" };
             let dir = scratch(&format!("form-{name}-{mode}"));
             let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
@@ -460,7 +458,8 @@ fn a_plan_with_fixed_point_states_what_its_run_sends() {
             let out = split(&dir, "heat", &map, &["--mode", mode]);
             let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
             assert!(!plan.interfaces.is_empty() && plan.interfaces.iter().all(|i| i.exchange.form.name() == form), "{form} {mode}");
-            assert_eq!(!plan.guarantees.conservation.is_empty(), conserved, "{form} {mode}");
+            // in realtime mode the two sides use a flux at different steps, so nothing is kept to the last unit
+            assert_eq!(!plan.guarantees.conservation.is_empty(), mode == "exact", "{form} {mode}");
             let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
             assert_eq!(report.equal_to_single, Some(true), "{}", report.text);
             for (interface, from, _, bytes, _) in &report.measured {

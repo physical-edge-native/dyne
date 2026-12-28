@@ -23,8 +23,8 @@
 //!   operators ([`crate::opgraph::OpGraph::from_onnx_with_fallback`]), which completes the figures; until then
 //!   [`find`] leaves such a value out of `activation_bytes` and `compute`.
 //! - **Work.** An estimate from the shapes, in the units of the coupling graph (a multiply-add counts 2, another
-//!   operation on an element 1): per node, 2 for every element of the stored tensors it reads and 1 for every
-//!   element it computes. It is an estimate: Dyne does not know what the operator does with its weights.
+//!   operation on an element 1): per node, 2 for every element of the stored tensors it reads (a recurrent operator's
+//!   weights: for every step of every sample) and 1 for every element it computes. It is an estimate: Dyne does not know what the operator does with its weights.
 //!
 //! [`Policy`] is the setting `--fallback auto|forbid`. With `forbid`, [`require`] stops with `E_UNSUPPORTED_OP`
 //! listing every operator Dyne does not implement, as before this module existed. With `auto` only the operators
@@ -312,10 +312,11 @@ pub(crate) fn find_in(model: &Model) -> SplitResult<Vec<FallbackBlock>> {
         };
         for &k in &nodes {
             let n = &model.nodes[k];
-            for i in n.inputs.iter().filter(|i| !i.is_empty()) {
+            let given = n.inputs.first().and_then(|x| model.stored(x).map(|s| s.1.to_vec()).or_else(|| model.declared.get(x).and_then(declared_shape)));
+            for (j, i) in n.inputs.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
                 if let Some((dtype, dims)) = model.stored(i) {
                     let elements = dims.iter().product::<usize>() as u64;
-                    block.compute += 2 * elements;
+                    block.compute += 2 * elements * times_used(n, j, given.as_deref());
                     if !block.weights.contains(i) {
                         block.weights.push(i.clone());
                         block.weight_bytes += elements * stored_element_bytes(dtype);
@@ -356,6 +357,20 @@ const LIKE_FIRST_INPUT: &[&str] = &[
     "LpNormalization", "MeanVarianceNormalization", "Mish", "PRelu", "Round", "Selu", "Shrink", "Sign", "Sinh", "Softplus", "Softsign", "ThresholdedRelu",
 ];
 const RECURRENT: &[&str] = &["GRU", "LSTM", "RNN"];
+
+fn declared_shape(d: &onnx_ops::ValueInfo) -> Option<Vec<usize>> {
+    d.shape.as_ref()?.iter().map(|x| x.map(|x| x as usize)).collect()
+}
+
+/// How often node `n` uses the stored tensor that is its input number `input`: a recurrent operator uses its weights once
+/// for every step of every sample (`x`: the shape of its first input, if it is known), another operator once.
+fn times_used(n: &crate::onnx_run::Node, input: usize, x: Option<&[usize]>) -> u64 {
+    match x {
+        // W, R, B and P; [steps, batch, input] or [batch, steps, input]. The others are the sequence and its first state
+        Some(&[a, b, _]) if RECURRENT.contains(&n.op.as_str()) && matches!(input, 1..=3 | 7) => (a * b) as u64,
+        _ => 1,
+    }
+}
 
 /// Whether the shapes of the operator's outputs follow from the shapes of its inputs by a rule known here.
 fn shape_follows(op: &str) -> bool {
@@ -406,16 +421,14 @@ pub(crate) fn size(model: &Model, block: &mut FallbackBlock, known: &BTreeMap<St
     (block.activation_bytes, block.compute) = (0, 0);
     for &k in &block.nodes {
         let n = &model.nodes[k];
-        for i in n.inputs.iter() {
+        let given = n.inputs.first().and_then(|x| values.get(x.as_str())).map(|x| x.0.clone());
+        for (j, i) in n.inputs.iter().enumerate() {
             if let Some((_, dims)) = model.stored(i) {
-                block.compute += 2 * dims.iter().product::<usize>() as u64;
+                block.compute += 2 * dims.iter().product::<usize>() as u64 * times_used(n, j, given.as_deref());
             }
         }
         for (j, o) in n.outputs.iter().enumerate().filter(|(_, o)| !o.is_empty()) {
-            let declared = model.declared.get(o).and_then(|d| {
-                let dims = d.shape.as_ref()?.iter().map(|x| x.map(|x| x as usize)).collect::<Option<Vec<usize>>>()?;
-                Some((dims, d.elem_type))
-            });
+            let declared = model.declared.get(o).and_then(|d| Some((declared_shape(d)?, d.elem_type)));
             let typed = match declared {
                 Some(t) => t,
                 None => {
@@ -495,6 +508,11 @@ pub fn no_device(block: &FallbackBlock, reason: impl Into<String>) -> SplitError
 /// block's nodes to ONNX Runtime.
 pub trait Runner {
     fn run(&self, block: &FallbackBlock, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>>;
+
+    /// What ran the blocks so far, with its version, for the report of a run; `None` before the first block.
+    fn versions(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The runner of a build without ONNX Runtime: `E_UNSUPPORTED_OP` naming the block's operators.
