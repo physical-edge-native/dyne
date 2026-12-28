@@ -250,7 +250,14 @@ By count a step needs, with the weights (1.57 GB) and their gradients (as much):
 | `--recompute 8` | 1.9 GB | 5.0 GB |
 | `--recompute 16` | 0.9 GB | 4.1 GB |
 
-The targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
+The same step split over four devices (`dyne train --devices` with four devices of 16 GB, `--recompute 16
+--verify-single`, the exported inputs, targets drawn from a seed) has the bits of one device: loss, gradients and updated
+parameters. Making the split and running both steps took 49 minutes and at most 6,551 MiB, in one process for all four
+devices. **The price of the exact bits is traffic:** the parts send each other 1.4 GB forward and 1.09 TB of gradient terms
+in one step, because every term is sent by itself and added in the order of one device. Over a real network such a step is
+not practical; adding the terms up before they are sent would need far less, and would not give the same bits.
+
+In the run on one device the targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
 model learns. That computing values again gives the same bits is checked on Depth Anything 3 small and on small models; the
 step of SmolVLA that keeps every value does not fit the computer used (15 GiB).
 

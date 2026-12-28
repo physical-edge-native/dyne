@@ -638,11 +638,11 @@ fn the_split_says_what_its_plan_does_not_have() {
     let (advection, boards) = (dir.join("advection.toml"), dir.join("boards.yaml"));
     std::fs::write(&advection, "[problem]\nkind = \"advection_upwind\"\ngrid = [24, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 3\n\n[flow]\nvelocity = [1, 0]\n").unwrap();
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
-    let poisson = dir.join("poisson.toml");
-    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let anisotropic = dir.join("anisotropic.toml");
+    std::fs::write(&anisotropic, "[problem]\nkind = \"anisotropic_diffusion\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[coefficients]\nalpha_x = 0.5\nalpha_y = 0.1\n").unwrap();
     let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
     std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
-    for (k, (input, mode, noted)) in [(s(&poisson), "realtime", true), (s(&advection), "realtime", false), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    for (k, (input, mode, noted)) in [(s(&anisotropic), "realtime", true), (s(&advection), "realtime", false), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");

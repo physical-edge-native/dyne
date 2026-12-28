@@ -112,5 +112,5 @@ fn the_split_counts_modules() {
     assert!(without.plan.parts.iter().all(|p| p.device == "pc" && p.module.is_none()));
     assert!(without.plan.analysis.notes.iter().any(|n| n.contains("no module fits") && n.contains("b0")), "{:?}", without.plan.analysis.notes);
     let e = split(64, &[64_000; 3], false).unwrap_err();
-    assert!(e.code.as_str() == "E_INFEASIBLE_MEMORY" && e.message.contains("the smallest module needs"), "{}", e.to_json());
+    assert!(e.code.as_str() == "E_INFEASIBLE_MEMORY" && e.message.starts_with("a part on a microcontroller is a module, and not every device has room for one: ") && e.message.contains("the smallest module needs"), "{}", e.to_json());
 }
