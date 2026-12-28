@@ -44,7 +44,7 @@ pub const LAYOUT: &str = "layout.json";
 /// The content of [`LAYOUT`]. `inputs` and `outputs` ([`Arrangement`]) are `null` when the elements stand place by
 /// place in the model's own order; in them `null` is a value the place does not have and `true` the mark of its
 /// kind.
-pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &super::Sharing, direct: bool) -> String {
+pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &super::Sharing, direct: bool, first_places: Option<usize>) -> String {
     let order = |list: &[usize]| if a.is_plain() { J::Null } else { J::Arr(list.iter().map(|&e| match e { ABSENT => J::Null, MARK => J::Bool(true), e => J::Num(e as u128) }).collect()) };
     let mut s = J::Obj(vec![
         ("values_in", J::Num(a.values_in as u128)),
@@ -58,6 +58,7 @@ pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &s
         ("weights_shared_because", J::Str(sharing.reason.clone())),
         ("weights_form", sharing.form.clone().map_or(J::Null, J::Str)),
         ("weights_from_coefficients", J::Bool(direct)),
+        ("weights_from_places", first_places.map_or(J::Null, |n| J::Num(n as u128))),
         ("positions", J::Arr(model.places.pos.iter().map(|p| super::nums(p)).collect())),
         ("boundary", J::Arr(model.places.boundary.iter().map(|&b| J::Num(u128::from(b))).collect())),
         ("inputs", order(&a.inputs)),
@@ -581,6 +582,15 @@ fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Ve
     Ok(((0..n).map(|_| rng.symmetric()).collect(), settings.steps.unwrap_or(1), format!("input from the seed {}", settings.input_seed)))
 }
 
+/// The devices the plan of the directory `dir` was made for: those of `device.yaml`. `resource.yaml` may say what a run
+/// observed since (a lost device, a weaker link); it is read only when there is no `device.yaml`.
+pub(crate) fn resource_of(dir: &Path) -> SplitResult<crate::resource::Resource> {
+    if dir.join("device.yaml").exists() {
+        return crate::device_map::DeviceMapInput::from_yaml(&read(dir, "device.yaml")?)?.resource();
+    }
+    crate::resource::Resource::parse(&read(dir, "resource.yaml")?)
+}
+
 /// The traffic a run of a conversion's directory counted, in the plan's classes and bytes per second: `measured` as in
 /// [`RunReport::measured`], and `with_global` the bytes every part sent to and got from the global model, both over
 /// `steps` steps. A step is one use of the model.
@@ -590,7 +600,7 @@ pub(crate) fn counted_traffic(dir: &Path, plan: &PartitionPlan, measured: &[(usi
         // the parts only talk to the global model: the graph says how often the model is used
         None => crate::dcg::read_file(&dir.join("graph.dcg"))?.units().iter().map(|u| u.rate_hz).max().unwrap_or(crate::rational::Rational::ZERO),
     };
-    let resource = crate::resource::Resource::parse(&read(dir, "resource.yaml")?)?;
+    let resource = resource_of(dir)?;
     let supply = crate::matching::Supply::from_device_graph(&resource.graph());
     let measured: Vec<crate::exec::Measured> = measured
         .iter()

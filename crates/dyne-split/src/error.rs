@@ -733,6 +733,45 @@ mod output {
         }
     }
 
+    /// What Dyne writes into an output directory besides the copy of the input: made by a split or by a later command.
+    const GENERATED: [&str; 20] = [
+        "plan.json",
+        "resource.yaml",
+        "device.yaml",
+        "graph.dcg",
+        "parts",
+        "settings.txt",
+        "task.json",
+        "training.json",
+        "model.shapes",
+        "model.units",
+        "healing.yaml",
+        "fallback",
+        "replans",
+        "layout.json",
+        "neighbors.json",
+        "global.json",
+        "inherit.json",
+        "conversion.json",
+        "conversion",
+        "original.json",
+    ];
+
+    /// The copies of a split's input. The input itself can be one of them (`-o .`), so Dyne removes none.
+    const INPUTS: [&str; 5] = ["problem.toml", "model.dynm", "body.xml", "model.onnx", "model"];
+
+    /// Removes a file or a folder, if there is one.
+    fn remove(path: &Path) -> SplitResult<()> {
+        let done = if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else if path.exists() {
+            fs::remove_file(path)
+        } else {
+            return Ok(());
+        };
+        done.map_err(|e| SplitError::io(path, &e))
+    }
+
     /// An output directory that appears only when everything in it is written.
     ///
     /// [`StagedDir::begin`] creates a temporary directory next to the destination. Write every output under
@@ -793,6 +832,33 @@ mod output {
             written.map_err(|e| io(&e))
         }
 
+        /// [`StagedDir::commit`] of a whole output directory (a plan and all that goes with it). Files that an earlier
+        /// split left there would be taken for this one's, so the destination loses them first: every name of
+        /// `GENERATED` that was not written now, if there is a `plan.json`. Files of other names stay.
+        ///
+        /// `E_BAD_INPUT`, with nothing changed, where that could take away something that is not Dyne's: the directory
+        /// holds the input of another split (`INPUTS`), or it holds no plan but a folder of a name written now.
+        pub fn commit_output(self) -> SplitResult<()> {
+            let is_output = self.dest.join("plan.json").exists();
+            let other = "give another directory, or remove it if it is not needed";
+            if is_output {
+                if let Some(name) = INPUTS.iter().find(|n| self.dest.join(n).exists() && !self.tmp.join(n).exists()) {
+                    return Err(SplitError::bad_input(self.dest.join(name).display().to_string(), format!("the output directory holds the input of another split; {other}")));
+                }
+                for name in GENERATED.iter().filter(|n| !self.tmp.join(n).exists()) {
+                    remove(&self.dest.join(name))?;
+                }
+            } else if self.dest.exists() {
+                for entry in fs::read_dir(&self.tmp).map_err(|e| SplitError::io(&self.tmp, &e))? {
+                    let to = self.dest.join(entry.map_err(|e| SplitError::io(&self.tmp, &e))?.file_name());
+                    if to.is_dir() {
+                        return Err(SplitError::bad_input(to.display().to_string(), format!("this folder is not from a split, and the output has one of the same name; {other}")));
+                    }
+                }
+            }
+            self.commit()
+        }
+
         /// Moves the outputs to the destination. If the destination does not exist, the temporary directory is
         /// renamed to it (one step). If it exists, each top-level entry of the temporary directory replaces the
         /// entry of the same name there, and entries of other names stay.
@@ -809,11 +875,7 @@ mod output {
             names.sort();
             for name in names {
                 let (from, to) = (self.tmp.join(&name), self.dest.join(&name));
-                if to.is_dir() {
-                    fs::remove_dir_all(&to).map_err(|e| SplitError::io(&to, &e))?;
-                } else if to.exists() {
-                    fs::remove_file(&to).map_err(|e| SplitError::io(&to, &e))?;
-                }
+                remove(&to)?;
                 fs::rename(&from, &to).map_err(|e| SplitError::io(&to, &e))?;
             }
             Ok(())

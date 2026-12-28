@@ -65,6 +65,8 @@ struct Load {
     /// at least the largest message that only passes through (a unit added later can make it too large, never too
     /// small)
     passing: u64,
+    /// The device's part is a module, with room of its own for what arrives.
+    module: bool,
 }
 
 /// Storage of the filling, kept between fillings. A stamp says for which device's load an item is valid.
@@ -83,11 +85,11 @@ struct Stamps {
 }
 
 impl Load {
-    fn new(s: &mut Stamps) -> Load {
+    fn new(s: &mut Stamps, module: bool) -> Load {
         s.next += 1;
         s.own.clear();
         s.all.clear();
-        Load { stamp: s.next, kept: 0, received: 0, passing: 0 }
+        Load { stamp: s.next, kept: 0, received: 0, passing: 0, module }
     }
 
     /// What the device needs at least, whatever is added to it.
@@ -97,13 +99,16 @@ impl Load {
 
     /// What the device needs as it is.
     fn now(&self, s: &Stamps) -> u64 {
+        if self.module {
+            return self.least(s);
+        }
         self.kept.saturating_add(self.received).saturating_add(self.passing).saturating_add(s.all.most())
     }
 
     /// `bytes` more (or fewer) are received from unit `from`.
     fn receive(&mut self, ctx: &Ctx, s: &mut Stamps, from: usize, bytes: i128) {
-        match ctx.held_span.get(from) {
-            Some(Some((first, last))) => s.all.add(bytes, *first, *last),
+        match ctx.spans.of_unit(from).map(|k| ctx.spans.span(k)) {
+            Some((first, last)) => s.all.add(bytes, first, last),
             _ => self.received = (self.received as i128 + bytes) as u64,
         }
     }
@@ -176,7 +181,7 @@ fn fill(ctx: &Ctx, inc: &Incoming, uses: &[Vec<usize>], placed: &[usize], order:
     let mut first = 0;
     for &d in devs {
         let room = (ctx.mem_limit[d] as u128 * share as u128 / FULL as u128) as u64;
-        let mut load = Load::new(s);
+        let mut load = Load::new(s, ctx.is_module(d));
         for b in 0..nb {
             if placed[b] == d {
                 load.add(ctx, inc, uses, s, b);

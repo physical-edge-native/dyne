@@ -9,6 +9,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use core::cell::Cell;
 use core::ops::{Index, Range};
 
@@ -119,12 +120,14 @@ impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for RunList<T> {
 /// stretches; a list without any order takes 6 bytes an entry instead of 4. Filled from its start to its end.
 ///
 /// Reading remembers the last stretch, so that readings next to each other do not search.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StepList {
     stretches: Vec<Stretch>,
     last: Cell<usize>,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 struct Stretch {
     first: u32,
@@ -134,6 +137,7 @@ struct Stretch {
     end: u32,
 }
 
+#[cfg(feature = "std")]
 impl StepList {
     /// `first`, `first + 1`, ..., `len` of them.
     pub fn counting(first: u32, len: usize) -> StepList {
@@ -229,6 +233,7 @@ impl StepList {
     }
 }
 
+#[cfg(feature = "std")]
 impl FromIterator<u32> for StepList {
     fn from_iter<I: IntoIterator<Item = u32>>(entries: I) -> StepList {
         let mut out = StepList::default();
