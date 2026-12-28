@@ -1004,3 +1004,53 @@ fn a_graph_given_directly_shows_its_messages_in_real_time() {
     fails(&["run", s(&out), "--verify-single"], "E_MODE_UNSUPPORTED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A chain of 12 units at 100 Hz, a third on each of three devices, and one unit of a global component at 10 Hz that
+/// reads the first unit of every third and is read by it.
+fn chain_with_a_global_unit() -> String {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Kind, Reach, Timescale, Unit};
+    use dyne_split::rational::Rational;
+    let r = |n: u128| Rational::new(n, 1).unwrap();
+    let info = |s: u64, d: u64, hz: u128, bytes: u64| Coupling::new(s, d, Rational::ONE, Timescale::Seconds(r(hz)), Kind::Info, bytes);
+    let mut units: Vec<Unit> = (0..12).map(|u| Unit::new(u, 0, 1000, 100, r(100))).collect();
+    for (u, unit) in units.iter_mut().enumerate() {
+        unit.pin = Some(["a", "b", "c"][u / 4].to_string());
+    }
+    units.push(Unit::new(12, 1, 1000, 100, r(10)));
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let mut couplings: Vec<Coupling> = (0..11).flat_map(|u| [info(u, u + 1, 100, 8), info(u + 1, u, 100, 8)]).collect();
+    couplings.extend([0, 4, 8].into_iter().flat_map(|u| [info(u, 12, 10, 16), info(12, u, 10, 24)]));
+    dyne_split::dcg::to_text(&CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap())
+}
+
+#[test]
+fn a_directly_given_graph_exchanges_with_its_global_component_and_its_messages_take_the_plans_paths() {
+    let dir = scratch("graph-global");
+    let (graph, map, out, stats) = (dir.join("graph.dcg"), dir.join("device.yaml"), dir.join("out"), dir.join("stats.json"));
+    std::fs::write(&graph, chain_with_a_global_unit()).unwrap();
+    std::fs::write(&map, "networks:\n  - {id: left, kind: wired, latency_s: 0.004, devices: [a, b]}\n  - {id: right, kind: wired, latency_s: 0.012, devices: [b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    ok(&["partition", s(&graph), "--devices", s(&map), "--mode", "realtime", "-o", s(&out)]);
+    let text = ok(&["run", s(&out), "--stats", s(&stats)]);
+    // on b: a's summaries are in time (4 ms of a 10 ms step), c's and the answers to it a step late
+    let line = |part: usize| text.lines().find(|l| l.starts_with(&format!("part {part} and the global component on b: "))).unwrap_or_else(|| panic!("{text}"));
+    assert!(line(0).contains(" of 16 bytes, ") && line(0).contains(" answers of 24 bytes, 0 late, 0 lost"), "{text}");
+    assert!(line(1).contains(", 0 late, 0 lost") && !line(2).contains(", 0 late,") && line(2).contains(", 0 lost"), "{text}");
+    let (json, plan) = (read(&stats), read(&out.join("plan.json")));
+    assert!(plan.contains("\"global\":{") && between(&json, "\"traffic\":", ",\"values\":").contains("\"summary\":"), "{json}");
+    assert!(plan.contains(&format!("\"traffic\":{}", between(&json, "\"traffic\":", ",\"values\":"))), "{json}\n{plan}");
+
+    // two ways between the devices: the fast cable, and a radio that spends less and takes longer. A plan with a power
+    // budget only the radio keeps is run with the radio's latency
+    std::fs::write(&map, "networks:\n  - {id: cable, kind: wired, latency_s: 0.001, bandwidth_bps: 1000000000, energy_j_per_bit: 1.0e-6, devices: [a, b, c]}\n  - {id: radio, kind: wireless, latency_s: 0.02, bandwidth_bps: 1000000, energy_j_per_bit: 1.0e-9, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    for (name, budget, delay) in [("fast", None, "(delay 0.1 steps"), ("frugal", Some("power_budget_w=0.001"), "(delay 2 steps")] {
+        let out = dir.join(name);
+        let mut args = vec!["partition", s(&graph), "--devices", s(&map), "--mode", "realtime", "-o", s(&out)];
+        args.extend(budget.iter().flat_map(|b| ["--set", b]));
+        ok(&args);
+        let text = ok(&["run", s(&out), "--stats", s(&stats)]);
+        assert_eq!(text.matches(delay).count(), text.matches("(delay ").count(), "{name}: {text}");
+        assert!(read(&out.join("plan.json")).contains(&format!("\"traffic\":{}", between(&read(&stats), "\"traffic\":", ",\"values\":"))), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

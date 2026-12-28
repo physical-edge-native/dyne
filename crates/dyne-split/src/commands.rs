@@ -1620,24 +1620,69 @@ fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
     Ok(fixed)
 }
 
-/// Per flow of `table`, in steps of `dt` seconds: the delay of the path between the two parts' devices, and the
-/// time the sending device needs for its part's step (a slow device's values leave late).
-#[allow(clippy::type_complexity)]
-fn lateness(plan: &PartitionPlan, table: &crate::exec::ExchangeTable, devices: &crate::device_graph::DeviceGraph, dt: Rational) -> Result<(Vec<Rational>, Vec<Rational>), SplitError> {
-    let (mut delay, mut compute) = (Vec::with_capacity(table.flows.len()), Vec::with_capacity(table.flows.len()));
-    let inexact = |what: &str| SplitError::bad_input("the step's length", format!("{what} / step does not fit an exact 128-bit fraction"));
-    for flow in &table.flows {
-        let device = |part: usize| {
-            let id = &plan.parts[part].device;
-            devices.device(id).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", format!("parts[{part}].device"), format!("`{id}` is not a device of resource.yaml")))
+/// The devices of a plan with the paths it was made for: the fastest ones, or, for a plan made with a power setting
+/// that took them, those of least power (its interfaces state the networks, and its global component the devices, that a message passes).
+struct Ways<'a> {
+    devices: &'a crate::device_graph::DeviceGraph,
+    least_power: bool,
+}
+
+impl<'a> Ways<'a> {
+    fn of(plan: &PartitionPlan, devices: &'a crate::device_graph::DeviceGraph) -> Ways<'a> {
+        let least = Ways { devices, least_power: true };
+        let fast = Ways { devices, least_power: false };
+        let fits = |ways: &Ways| {
+            let route = |a: &str, b: &str| devices.device(a).zip(devices.device(b)).and_then(|(a, b)| ways.route(a, b));
+            let same = |stated: &[String], mut passed: Vec<&str>| {
+                let mut stated: Vec<&str> = stated.iter().map(String::as_str).collect();
+                (stated.sort_unstable(), passed.sort_unstable());
+                stated == passed
+            };
+            let networks = |r: &crate::device_graph::Route| r.networks.iter().map(|&k| devices.networks[k].id.as_str()).collect();
+            let passed = |r: &crate::device_graph::Route| r.devices.iter().map(|&d| devices.devices[d].id.as_str()).collect();
+            plan.interfaces.iter().all(|i| route(&plan.parts[i.a].device, &plan.parts[i.b].device).is_some_and(|r| same(&i.networks, networks(r))))
+                && plan.global.iter().all(|g| plan.parts.iter().zip(&g.links).all(|(p, link)| route(&p.device, &g.device).is_some_and(|r| same(link, passed(r)))))
         };
-        let (a, b) = (device(flow.from)?, device(flow.to)?);
-        let latency = devices.latency_s(a, b).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", format!("interfaces[{}]", flow.interface), "there is no path between the two parts' devices"))?;
-        delay.push(latency.checked_div(dt).ok_or_else(|| inexact("latency"))?);
-        let time = Rational::from_int(plan.parts[flow.from].compute).checked_div(devices.devices[a].flops).and_then(|t| t.checked_div(dt));
-        compute.push(time.ok_or_else(|| inexact("a part's computation time"))?);
+        if !fits(&fast) && fits(&least) {
+            least
+        } else {
+            fast
+        }
     }
-    Ok((delay, compute))
+
+    fn route(&self, a: usize, b: usize) -> Option<&crate::device_graph::Route> {
+        if self.least_power {
+            self.devices.power_route(a, b)
+        } else {
+            self.devices.route(a, b)
+        }
+    }
+
+    fn supply(&self) -> crate::matching::Supply {
+        if self.least_power {
+            crate::matching::Supply::from_device_graph_least_power(self.devices)
+        } else {
+            crate::matching::Supply::from_device_graph(self.devices)
+        }
+    }
+
+    /// For a message from device `from` to device `to` after `work` operations there, in steps of `dt` seconds:
+    /// the delay of the path, and the time of the work (a slow device's values leave late).
+    fn message(&self, from: &str, to: &str, work: u64, dt: Rational) -> Result<(Rational, Rational), SplitError> {
+        let inexact = |what: &str| SplitError::bad_input("the step's length", format!("{what} / step does not fit an exact 128-bit fraction"));
+        let device = |id: &str| self.devices.device(id).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "parts[].device", format!("`{id}` is not a device of resource.yaml")));
+        let (a, b) = (device(from)?, device(to)?);
+        let route = self.route(a, b).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", "resource.yaml", format!("there is no path between {from} and {to}")))?;
+        let delay = self.devices.route_latency_s(route).and_then(|l| l.checked_div(dt)).ok_or_else(|| inexact("latency"))?;
+        let time = Rational::from_int(work).checked_div(self.devices.devices[a].flops).and_then(|t| t.checked_div(dt)).ok_or_else(|| inexact("a part's computation time"))?;
+        Ok((delay, time))
+    }
+}
+
+/// Per flow of `table`: [`Ways::message`] between the two parts' devices.
+fn lateness(plan: &PartitionPlan, table: &crate::exec::ExchangeTable, ways: &Ways, dt: Rational) -> Result<(Vec<Rational>, Vec<Rational>), SplitError> {
+    let times = table.flows.iter().map(|f| ways.message(&plan.parts[f.from].device, &plan.parts[f.to].device, plan.parts[f.from].compute, dt));
+    Ok(times.collect::<Result<Vec<_>, _>>()?.into_iter().unzip())
 }
 
 /// The lines about the messages of a realtime run.
@@ -1655,7 +1700,8 @@ fn deliveries_text(deliveries: &[crate::realtime_run::Delivery], delay: &[Ration
 /// A plan of the mode `realtime` whose coupling graph was given directly ([`crate::realtime_run::run_graph_realtime`]):
 /// there is no update rule, so every unit puts out its step number at its own rate, and what is shown is the
 /// split, the messages and their times. By default at least 100 steps, in whole periods of the exchanges, because
-/// only then the measured traffic is the plan's. There is nothing to compare with one device: no output depends
+/// only then the measured traffic is the plan's. A global component of units of the graph exchanges summaries and
+/// answers with every part ([`crate::realtime_run::run_graph_realtime_with_global`]). There is nothing to compare with one device: no output depends
 /// on what is received.
 fn run_graph(plan: &PartitionPlan, out: &Output, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let unsupported = |why: &str| SplitError::mode_unsupported("realtime", why.to_string());
@@ -1664,22 +1710,42 @@ fn run_graph(plan: &PartitionPlan, out: &Output, resource_yaml: Option<&str>, se
     }
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
     let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
+    let ways = Ways::of(plan, &devices);
     let table = plan.exchange_table(&out.demand)?;
     let rate = crate::traffic::step_rate(&out.demand);
     let dt = Rational::ONE.checked_div(rate).ok_or_else(|| SplitError::bad_input("graph.dcg", "no unit has a rate above zero"))?;
-    let period = crate::realtime_run::whole_period(&table).unwrap_or(1).max(1);
+    let period = crate::realtime_run::whole_period_of(plan, &table).unwrap_or(1).max(1);
     let steps = settings.steps.unwrap_or(100u64.div_ceil(period).saturating_mul(period));
-    let (delay, compute) = lateness(plan, &table, &devices, dt)?;
+    let (delay, compute) = lateness(plan, &table, &ways, dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
-    let run = crate::realtime_run::run_graph_realtime(plan, &out.demand, steps, &arrival)?;
+    let run = match &plan.global {
+        None => crate::realtime_run::run_graph_realtime(plan, &out.demand, steps, &arrival)?,
+        Some(g) => {
+            // a summary leaves after its part's computation, the answer after the global units'
+            let work = g.units.iter().flat_map(|&(a, b)| a..=b).try_fold(0u64, |s, u| s.checked_add(out.demand.units.get(u as usize)?.compute));
+            let work = work.ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "global.units", "a unit that the graph does not have, or work beyond 64 bits"))?;
+            let both = plan.parts.iter().map(|p| Ok([ways.message(&p.device, &g.device, p.compute, dt)?, ways.message(&g.device, &p.device, work, dt)?]));
+            let both = both.collect::<Result<Vec<_>, SplitError>>()?;
+            let summary = |part: usize, direction: crate::realtime_run::SummaryWay, s: u64| {
+                let (delay, compute) = both[part][usize::from(direction == crate::realtime_run::SummaryWay::Down)];
+                Some(crate::realtime_run::arrival_time(delay, compute, s))
+            };
+            crate::realtime_run::run_graph_realtime_with_global(plan, &out.demand, steps, &arrival, &summary)?
+        }
+    };
     let values_sha256 = digest(&run.values);
     let mut text = format!("coupling graph given directly: {steps} steps of {} s, every unit puts out its step number at its own rate\n", dt.text());
     text += "mode realtime: a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
     // one exchange's bytes may differ from another's (units of several rates), so the traffic is taken from the bytes
-    let counts = crate::traffic::RunCounts { steps, measured: &run.measured, summaries: 0, corrections: 0 };
-    let traffic = crate::traffic::measured_traffic_at(plan, &counts, rate).ok();
+    for s in &run.summaries {
+        text += &format!(
+            "part {} and the global component on {}: {} summaries of {} bytes, {} answers of {} bytes, {} late, {} lost; the newest answer is of round {}\n",
+            s.part, plan.global.as_ref().map_or("", |g| &g.device), s.summaries, s.summary_bytes, s.corrections, s.correction_bytes, s.late, s.lost, s.newest_answer
+        );
+    }
+    let traffic = crate::traffic::graph_traffic(plan, &run, &ways.supply(), rate).ok();
     let measured = run.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
     Ok(RunReport { values: run.values, values_sha256, steps, measured, text, traffic, ..RunReport::default() })
 }
@@ -1711,7 +1777,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
     let table = plan.exchange_table(&out.demand)?;
-    let (delay, compute) = lateness(plan, &table, &devices, pf.instance.dt)?;
+    let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
