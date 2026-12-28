@@ -62,7 +62,7 @@ fn run(args: &[String]) -> SplitResult<()> {
     println!("{} = {} on the data set aside, {} training steps, {took:.1} s", c.equivalence.metric, c.equivalence.value, c.equivalence.steps);
 
     // the split run on the data set aside, in the model's own order of elements
-    let all = data::samples(&c.settings.data, c.arrangement.inputs.len(), c.arrangement.outputs.len())?;
+    let all = data::samples(&c.settings.data, c.arrangement.elements_in, c.arrangement.elements_out)?;
     let (Some(train), Some(want)) = (&all.train_answers, &all.held_out_answers) else {
         return Err(bad("--data", "the pairs hold no outputs".to_string()));
     };
@@ -73,7 +73,7 @@ fn run(args: &[String]) -> SplitResult<()> {
     let run = c.run(&c.arrangement.input(&all.held_out[0]))?;
     println!("one split run: {} small models; values between neighbours (from, to, count): {:?}", c.plan.parts.len(), run.exchanged);
     println!("every exchange is between neighbours: {}", run.exchanged.iter().all(|&(a, b, _)| c.decided.are_neighbors(a, b)));
-    let outputs = c.arrangement.outputs.len();
+    let outputs = c.arrangement.elements_out;
     let mean: Vec<f64> = (0..outputs).map(|o| train.iter().map(|y| y[o]).sum::<f64>() / train.len() as f64).collect();
     let mut ranges = vec![("all outputs".to_string(), 0, outputs)];
     for (_, v) in options.iter().filter(|(k, _)| *k == "--report") {
