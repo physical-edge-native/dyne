@@ -474,10 +474,7 @@ pub fn partition_observed(
                 text: alloc::format!("{} units are suspended: no alive device that can be reached can take them; their neighbours go on with the last values", left_out.len()),
             });
             if left_out.iter().any(|x| x.reason == "global") {
-                // the model has a global component; it is only away
-                part.plan.structure_native.global_model = true;
-                part.plan.kind = part.plan.structure_native.kind(part.plan.mode == "exact" && part.plan.guarantees.task_metric.is_none()).to_string();
-                part.plan.decisions.push(global_lost_decision(None, "E_INFEASIBLE_COMPUTE"));
+                mark_global_lost(&mut part.plan, None, "E_INFEASIBLE_COMPUTE");
             }
             part
         }
@@ -548,7 +545,9 @@ fn global_lost_decision(device: Option<&str>, code: &str) -> Decision {
 /// too, the other units are split again without the units of the global component (`suspend` must be there for
 /// that); `None` if that cannot be done either.
 fn degraded_without(main: &Partitioned, devices: &DeviceMapInput, without: &Resource, device: &str, why: &SplitError, suspend: Option<&Suspend>) -> Option<(Partitioned, Vec<String>)> {
-    let global = main.plan.global.as_ref().filter(|g| g.device == device)?;
+    if main.plan.global.as_ref().is_none_or(|g| g.device != device) {
+        return None;
+    }
     if main.plan.parts.iter().all(|p| p.device != device) {
         let mut part = main.clone();
         lose_global(&mut part.plan, device, why);
@@ -556,20 +555,38 @@ fn degraded_without(main: &Partitioned, devices: &DeviceMapInput, without: &Reso
         part.plan.input.devices_sha256 = without.sha256();
         return Some((part, Vec::new()));
     }
-    let s = suspend.filter(|_| !global.units.is_empty())?;
-    let text = |u: u64| alloc::format!("unit {u} belongs to the global component, whose device {device} is lost and which no other device can hold");
-    let left_out: Vec<Suspended> = global.units.iter().flat_map(|&(a, b)| a..=b).map(|u| Suspended { unit: u, reason: "global".to_string(), text: text(u) }).collect();
-    let (reduced, old) = crate::suspend::without(s.graph, &left_out).ok()?;
-    let (mut part, unreachable) = partition_observed(devices, without, &|d| (s.split)(&reduced, d), None).ok()?;
+    split_without_global(devices, without, suspend?, Some(device), why)
+}
+
+/// The split of the other units when nothing can hold the global component the graph names: its units are
+/// listed as suspended with the reason `global`, and the plan is that of a lost global component. `None` if the
+/// graph names none, or if the other units cannot be split either.
+fn split_without_global(devices: &DeviceMapInput, resource: &Resource, s: &Suspend, device: Option<&str>, why: &SplitError) -> Option<(Partitioned, Vec<String>)> {
+    let away = device.map(|d| alloc::format!("whose device {d} is lost and ")).unwrap_or_default();
+    let mut left_out: Vec<Suspended> = crate::suspend::global_units(s.graph)
+        .into_iter()
+        .map(|u| Suspended { unit: u, reason: "global".to_string(), text: alloc::format!("unit {u} belongs to the global component, {away}which no alive device can hold") })
+        .collect();
+    if left_out.is_empty() {
+        return None;
+    }
+    // units that nothing can take for another reason wait as well; numbered in the graph of the other units
+    let (rest, old) = crate::suspend::without(s.graph, &left_out).ok()?;
+    let inner = Suspend { graph: &rest, matcher: s.matcher.clone(), split: s.split };
+    let (mut part, unreachable) = partition_observed(devices, resource, &|d| (s.split)(&rest, d), Some(&inner)).ok()?;
+    left_out.extend(part.plan.suspended.iter().map(|(u, reason, text)| Suspended { unit: old[*u as usize], reason: reason.clone(), text: text.clone() }));
+    left_out.sort_by_key(|x| x.unit);
     crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
     part.demand = crate::matching::Demand::from_graph(s.graph);
-    // the structure is the main plan's; only its global component is away
-    part.plan.kind = main.plan.kind.clone();
-    part.plan.structure_native = main.plan.structure_native;
-    part.plan.global = Some(crate::plan::PlanGlobal { units: Vec::new(), ..global.clone() });
-    // (nothing of its traffic was counted in the split without it)
-    lose_global(&mut part.plan, device, why);
+    mark_global_lost(&mut part.plan, device, why.code.as_str());
     Some((part, unreachable))
+}
+
+/// Records in a plan without a global component that the model has one, which is away.
+fn mark_global_lost(plan: &mut crate::plan::PartitionPlan, device: Option<&str>, code: &str) {
+    plan.structure_native.global_model = true;
+    plan.kind = plan.structure_native.kind(plan.mode == "exact" && plan.guarantees.task_metric.is_none()).to_string();
+    plan.decisions.push(global_lost_decision(device, code));
 }
 
 /// Splits over `devices` with `split` (an ordinary split: [`crate::commands::partition`],
@@ -597,7 +614,9 @@ pub fn prepare_with(
     let any_suspend = suspend;
     let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;
-    let (mut partitioned, _) = partition_observed(devices, &base, split, suspend)?;
+    // a running system goes on without a global component that no device can hold
+    let go_on = |resource: &Resource, e: SplitError| suspend.and_then(|s| split_without_global(devices, resource, s, None, &e)).ok_or(e);
+    let (mut partitioned, _) = partition_observed(devices, &base, split, suspend).or_else(|e| go_on(&base, e))?;
     let recovery = heal.recovery_in(mode);
     let saves = recovery != Recovery::None;
     let rollback = recovery == Recovery::Rollback;
@@ -640,7 +659,7 @@ pub fn prepare_with(
                 // the global component alone has nowhere to go: degraded operation, not a stop
                 match degraded_without(&partitioned, devices, &without, &lost.id, &e, any_suspend) {
                     Some(part) => as_fallback(part).map_err(|_| e),
-                    None => Err(e),
+                    None => go_on(&without, e).and_then(&as_fallback),
                 }
             })
         } else {
