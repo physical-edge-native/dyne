@@ -373,7 +373,12 @@ fn a_network_applied_again_and_again_needs_a_certified_gain() {
     // without the option the same network has no such record and is split
     let plain = dir.join("plain");
     ok(&["partition", s(&grows), "--devices", "2", "-o", s(&plain)]);
-    assert!(!read(&plain.join("plan.json")).contains("small_gain"));
+    let once = read(&plain.join("plan.json"));
+    assert!(once.contains("\"stability\":{\"status\":\"not_applicable\",\"method\":\"single_pass\""), "{once}");
+    ok(&["verify", s(&plain)]);
+    // a record that claims more than is known is refused
+    std::fs::write(plain.join("plan.json"), once.replace("\"status\":\"not_applicable\"", "\"status\":\"verified\"")).unwrap();
+    fails(&["verify", s(&plain)], "E_PLAN_INVALID");
     // an output that cannot be the next input
     fails(&["partition", s(&narrow), "--devices", "2", "--recurrent", "-o", s(&none)], "E_BAD_INPUT");
     // the method does not apply to a model that is not a chain of dense layers
@@ -697,5 +702,147 @@ fn one_unit_per_operator_is_tried_last_also_for_one_sample() {
     // and its split runs with the bits of one device
     ok(&["partition", s(&model), "--devices", "2", "--grain", "axis:0", "-o", s(&out)]);
     assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// "Supported" means that a model with the operator goes through `dyne partition` and `dyne run`, and gives on two
+/// devices the bits of one: one small model for every operator of the list, so that a new entry needs a model here.
+#[test]
+fn every_operator_of_the_list_is_split_and_run_by_the_command() {
+    let (x, k, p) = ("x", "k", "p");
+    let one = |op: &str, inputs: &[&str], attrs: &[Vec<u8>]| vec![node(op, inputs, "y", attrs)];
+    let chosen = |op: &str, inputs: &[&str]| vec![node(op, inputs, "c", &[]), node("Where", &["c", x, k], "y", &[])];
+    let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+        ("Add", one("Add", &[x, k], &[])),
+        ("And", vec![node("Greater", &[x, "zero"], "a", &[]), node("Greater", &[k, "zero"], "b", &[]), node("And", &["a", "b"], "c", &[]), node("Where", &["c", x, k], "y", &[])]),
+        ("AveragePool", one("AveragePool", &[x], &[ints_attr("kernel_shape", &[2, 2])])),
+        ("BatchNormalization", one("BatchNormalization", &[x, "two", "two", "two", "two"], &[])),
+        ("Cast", vec![node("Greater", &[x, k], "c", &[]), node("Cast", &["c"], "f", &[int_attr("to", 1)]), node("Add", &["f", x], "y", &[])]),
+        ("Clip", one("Clip", &[x, "zero", "half"], &[])),
+        ("Concat", one("Concat", &[x, k], &[int_attr("axis", 1)])),
+        ("Constant", vec![node("Constant", &[], "h", &[float_attr("value_float", 1.5)]), node("Mul", &[x, "h"], "y", &[])]),
+        ("ConstantOfShape", vec![node("ConstantOfShape", &["shape"], "z", &[]), node("Add", &[x, "z"], "y", &[])]),
+        ("Conv", one("Conv", &[x, "kernel"], &[])),
+        ("ConvTranspose", one("ConvTranspose", &[x, "kernel"], &[])),
+        ("Cos", one("Cos", &[x], &[])),
+        ("CumSum", one("CumSum", &[x, "axis"], &[])),
+        ("Div", one("Div", &[x, k], &[])),
+        ("Einsum", one("Einsum", &[x, "square"], &[str_attr("equation", "abij,jk->abik")])),
+        ("Elu", one("Elu", &[x], &[])),
+        ("Equal", chosen("Equal", &[x, k])),
+        ("Erf", one("Erf", &[x], &[])),
+        ("Exp", one("Exp", &[x], &[])),
+        ("Expand", vec![node("Expand", &["half", "shape"], "z", &[]), node("Mul", &[x, "z"], "y", &[])]),
+        ("Flatten", vec![node("Flatten", &[x], "f", &[]), node("Tanh", &["f"], "y", &[])]),
+        ("Gather", vec![node("Gather", &[x, "picked"], "g", &[int_attr("axis", 3)]), node("Tanh", &["g"], "y", &[])]),
+        ("Gelu", one("Gelu", &[x], &[])),
+        ("Gemm", vec![node("Flatten", &[x], "f", &[int_attr("axis", 3)]), node("Gemm", &["f", "square"], "y", &[])]),
+        ("GlobalAveragePool", one("GlobalAveragePool", &[x], &[])),
+        ("Greater", chosen("Greater", &[x, k])),
+        ("GreaterOrEqual", chosen("GreaterOrEqual", &[x, k])),
+        ("Identity", vec![node("Identity", &[x], "i", &[]), node("Tanh", &["i"], "y", &[])]),
+        ("IsNaN", vec![node("Sqrt", &[x], "r", &[]), node("IsNaN", &["r"], "c", &[]), node("Where", &["c", "zero", "r"], "y", &[])]),
+        ("LayerNormalization", one("LayerNormalization", &[x, "four"], &[])),
+        ("LeakyRelu", one("LeakyRelu", &[x], &[])),
+        ("LessOrEqual", chosen("LessOrEqual", &[x, k])),
+        ("MatMul", one("MatMul", &[x, "square"], &[])),
+        ("Max", one("Max", &[x, k], &[])),
+        ("MaxPool", one("MaxPool", &[x], &[ints_attr("kernel_shape", &[2, 2])])),
+        ("Min", one("Min", &[x, k], &[])),
+        ("Mul", one("Mul", &[x, k], &[])),
+        ("Neg", one("Neg", &[x], &[])),
+        ("Pow", one("Pow", &[p, "half"], &[])),
+        ("Range", vec![node("Range", &["from", "to", "by"], "r", &[]), node("Mul", &[x, "r"], "y", &[])]),
+        ("Reciprocal", one("Reciprocal", &[p], &[])),
+        ("ReduceMean", one("ReduceMean", &[x, "last"], &[])),
+        ("ReduceMin", one("ReduceMin", &[x, "last"], &[])),
+        ("ReduceSum", one("ReduceSum", &[x, "last"], &[])),
+        ("ReduceSumSquare", one("ReduceSumSquare", &[x, "last"], &[])),
+        ("Relu", one("Relu", &[x], &[])),
+        ("Reshape", vec![node("Reshape", &[x, "flat"], "f", &[]), node("Tanh", &["f"], "y", &[])]),
+        ("Resize", one("Resize", &[x, "", "scales"], &[])),
+        ("ScatterND", vec![node("Tanh", &[x], "t", &[]), node("ScatterND", &["zeros", "places", "t"], "y", &[str_attr("reduction", "add")])]),
+        ("Shape", vec![node("Shape", &[x], "d", &[]), node("Cast", &["d"], "f", &[int_attr("to", 1)]), node("Mul", &[x, "f"], "y", &[])]),
+        ("Sigmoid", one("Sigmoid", &[x], &[])),
+        ("Sin", one("Sin", &[x], &[])),
+        ("Slice", vec![node("Slice", &[x, "one", "three", "last"], "z", &[]), node("Tanh", &["z"], "y", &[])]),
+        ("Softmax", one("Softmax", &[x], &[])),
+        ("Split", vec![node_with_outputs("Split", &[x], &["a", "b"], &[int_attr("axis", 3), int_attr("num_outputs", 2)]), node("Mul", &["a", "b"], "y", &[])]),
+        ("Sqrt", one("Sqrt", &[p], &[])),
+        ("Squeeze", vec![node("Squeeze", &[x, "first"], "q", &[]), node("Tanh", &["q"], "y", &[])]),
+        ("Sub", one("Sub", &[x, k], &[])),
+        ("Tan", one("Tan", &[x], &[])),
+        ("Tanh", one("Tanh", &[x], &[])),
+        ("Transpose", vec![node("Transpose", &[x], "t", &[ints_attr("perm", &[0, 1, 3, 2])]), node("Mul", &["t", k], "y", &[])]),
+        ("Unsqueeze", vec![node("Unsqueeze", &[x, "first"], "u", &[]), node("Tanh", &["u"], "y", &[])]),
+        ("Where", chosen("Greater", &[k, x])),
+    ];
+    let tried: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    assert_eq!(tried, dyne_split::onnx_ops::SUPPORTED_OPS, "a model for every operator, in the order of the list");
+    let float = |name: &str, dims: &[usize], v: &[f64]| tensor(name, dims, v, false);
+    let constants = [
+        float("k", &[1, 2, 4, 4], &numbers(5, 32)),
+        float("kernel", &[2, 2, 2, 2], &numbers(6, 16)),
+        float("square", &[4, 4], &numbers(7, 16)),
+        float("two", &[2], &[0.5, 1.5]),
+        float("four", &[4], &[1.0, 2.0, 0.5, 1.5]),
+        float("zero", &[], &[0.0]),
+        float("half", &[], &[0.5]),
+        float("from", &[], &[1.0]),
+        float("to", &[], &[5.0]),
+        float("by", &[], &[1.0]),
+        float("scales", &[4], &[1.0, 1.0, 2.0, 2.0]),
+        float("zeros", &[2, 2, 4, 4], &[0.0; 64]),
+        int_tensor("places", &[1, 1], &[1]),
+        int_tensor("shape", &[4], &[1, 2, 4, 4]),
+        int_tensor("flat", &[2], &[4, 8]),
+        int_tensor("picked", &[3], &[3, 0, 0]),
+        int_tensor("axis", &[], &[3]),
+        int_tensor("last", &[1], &[3]),
+        int_tensor("first", &[1], &[0]),
+        int_tensor("one", &[1], &[1]),
+        int_tensor("three", &[1], &[3]),
+    ];
+    let dir = scratch("every-operator");
+    let mut wrong = Vec::new();
+    for (op, mut nodes) in cases {
+        nodes.insert(0, node("Sigmoid", &[x], p, &[]));
+        // (what no node reads is left out)
+        let bytes = model_with(&nodes, &constants, &[Input { name: x, int: false, dims: &[Some(1), Some(2), Some(4), Some(4)] }], &["y"], false, 20);
+        let (file, out) = (dir.join(format!("{op}.onnx")), dir.join(op));
+        std::fs::write(&file, bytes).unwrap();
+        let (code, _, err) = dyne(&["partition", s(&file), "--devices", "2", "--fallback", "forbid", "-o", s(&out)]);
+        if code != Some(0) {
+            wrong.push(format!("{op}, partition: {err}"));
+            continue;
+        }
+        let (code, text, err) = dyne(&["run", s(&out), "--verify-single"]);
+        if code != Some(0) || !text.contains("bit for bit: yes") {
+            wrong.push(format!("{op}, run: {text}{err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One sum is never divided: when the numbers it adds and their weights fit on no device, the split stops, although
+/// all devices together have room for them.
+#[test]
+fn a_sum_whose_inputs_fit_on_no_device_stops_the_split() {
+    let dir = scratch("one-sum");
+    let file = dir.join("sum.onnx");
+    // 1000 weights and 1000 inputs of 4 bytes
+    std::fs::write(&file, model(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[1000, 1], &numbers(9, 1000), false)], &[1, 1000], false)).unwrap();
+    let devices = |memory: u64| {
+        let map = dir.join(format!("{memory}.yaml"));
+        let each: String = ["a", "b", "c", "d"].iter().map(|d| format!("  - {{id: {d}, class: cpu, memory_bytes: {memory}, flops: 1000000}}\n")).collect();
+        std::fs::write(&map, format!("version: 1\nnetworks:\n  - {{id: n, kind: wired, bandwidth_bps: 1000000000, latency_s: 0.001, devices: [a, b, c, d]}}\ndevices:\n{each}")).unwrap();
+        map
+    };
+    let out = dir.join("out");
+    ok(&["partition", s(&file), "--devices", s(&devices(20000)), "-o", s(&out)]);
+    let none = dir.join("none");
+    fails(&["partition", s(&file), "--devices", s(&devices(6000)), "-o", s(&none)], "E_INFEASIBLE_MEMORY");
+    assert!(!none.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -274,3 +274,35 @@ fn a_graph_of_token_units_names_the_weights_its_units_read() {
     assert_eq!(training.weights(), a.weights());
     assert_eq!(dyne_split::dcg::from_text(&bytes).unwrap().weights(), a.weights());
 }
+
+/// Which views hold every number of a stored tensor exactly once.
+#[test]
+fn a_transposed_or_reshaped_weight_is_the_whole_weight() {
+    let nodes = [
+        node("Transpose", &["w"], "turned", &[ints_attr("perm", &[2, 0, 1])]),
+        node("Reshape", &["turned", "flat"], "reshaped", &[]),
+        node("Slice", &["w", "one", "three", "zero"], "cut", &[]),
+        node("Expand", &["w", "twice"], "repeated", &[]),
+        node("Slice", &["w", "minus", "far", "zero", "minus"], "backwards", &[]),
+        node("Add", &["x", "x"], "y", &[]),
+    ];
+    let one = |name: &str, v: i64| int_tensor(name, &[1], &[v]);
+    let constants = [
+        tensor("w", &[4, 2, 3], &numbers(5, 24), false),
+        int_tensor("flat", &[2], &[6, 4]),
+        int_tensor("twice", &[4], &[2, 4, 2, 3]),
+        one("one", 1),
+        one("three", 3),
+        one("zero", 0),
+        one("minus", -1),
+        one("far", -100),
+    ];
+    let g = OpGraph::from_onnx(&model(&nodes, &constants, &[2], false), &[]).unwrap();
+    let of = |name: &str| g.values.iter().position(|v| v.name == name).unwrap_or_else(|| panic!("no value {name}"));
+    let w = of("w");
+    // a transposed value has no name of its own; the reshaped one is made from it
+    assert_eq!([of("w"), of("reshaped")].map(|v| g.whole_stored(v)), [Some(w), Some(w)]);
+    for other in ["cut", "repeated", "backwards", "x", "y"] {
+        assert_eq!(g.whole_stored(of(other)), None, "{other}");
+    }
+}
