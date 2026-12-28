@@ -37,6 +37,7 @@ use crate::opcoupling::{Grain, OpCoupling, Options};
 use crate::opgraph::{Op, OpGraph};
 use crate::oprun::NodeOperator;
 use crate::rational::Rational;
+use crate::run_list::RunList;
 use crate::train::Optimizer;
 
 /// The file of an output directory with the unit of every point, when units are groups of points.
@@ -215,24 +216,13 @@ impl Made {
 }
 
 /// The text of [`UNITS_FILE`]: the units of the points in order, equal neighbours as one line `UNIT COUNT`.
-pub fn units_text(unit_of_point: &[UnitId]) -> String {
-    let mut text = String::new();
-    let mut runs: Option<(UnitId, u64)> = None;
-    for &u in unit_of_point {
-        match &mut runs {
-            Some((unit, n)) if *unit == u => *n += 1,
-            _ => {
-                if let Some((unit, n)) = runs {
-                    text += &format!("{unit} {n}\n");
-                }
-                runs = Some((u, 1));
-            }
-        }
-    }
-    if let Some((unit, n)) = runs {
-        text += &format!("{unit} {n}\n");
-    }
-    text
+pub fn units_text(unit_of_point: &RunList<UnitId>) -> String {
+    unit_of_point.runs().map(|(unit, n)| format!("{unit} {n}\n")).collect()
+}
+
+/// The number of units: one more than the largest.
+pub(crate) fn units_in(unit_of_point: &RunList<UnitId>) -> usize {
+    unit_of_point.runs().map(|r| *r.0 as usize + 1).max().unwrap_or(0)
 }
 
 /// The fallback block whose output a range of points is, if it is one.
@@ -245,29 +235,29 @@ fn range_block(g: &OpGraph, range: &crate::opgraph::PointRange) -> Option<usize>
 
 /// Reads [`units_text`] back for the model `g`, and checks it: one unit for every point, every unit from 0 to the
 /// largest has a point, and a unit's points are all of one operator, one input, or one part another runtime runs.
-pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<Vec<UnitId>> {
+pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<RunList<UnitId>> {
     let bad = |why: String| SplitError::bad_input(UNITS_FILE, why);
     let points = g.points();
-    let mut out: Vec<UnitId> = Vec::with_capacity(points);
+    let mut out: RunList<UnitId> = RunList::new();
     for (k, line) in text.lines().enumerate() {
         let run = line.split_once(' ').and_then(|(u, n)| Some((u.parse::<UnitId>().ok()?, n.parse::<usize>().ok()?)));
         let (unit, n) = run.ok_or_else(|| bad(format!("line {}: UNIT COUNT, not {line:?}", k + 1)))?;
         if n > points - out.len() {
             return Err(bad(format!("line {}: more points than the model's {points}", k + 1)));
         }
-        out.resize(out.len() + n, unit);
+        out.push(unit, n);
     }
     if out.len() != points {
         return Err(bad(format!("{} points, and the model has {points}", out.len())));
     }
-    let units = out.iter().max().map_or(0, |&m| m as usize + 1);
+    let units = units_in(&out);
     if units > points {
         return Err(bad(format!("unit {} is numbered beyond the {points} points", units - 1)));
     }
     let mut range_of_unit = vec![usize::MAX; units];
     let ranges = g.point_ranges();
     for (r, range) in ranges.iter().enumerate() {
-        for &u in &out[range.first..range.first + range.len] {
+        for (&u, _) in out.runs_in(range.first..range.first + range.len) {
             let slot = &mut range_of_unit[u as usize];
             // all outputs of a part another runtime runs are one unit
             let block = |r: usize| range_block(g, &ranges[r]);

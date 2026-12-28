@@ -137,6 +137,9 @@ pub struct DenseStream {
     /// The files that hold the model's weights and biases, each once, sorted: `(path, name relative to the
     /// model's directory)`. The model file itself is among them when values are inside it.
     pub files: Vec<(PathBuf, String)>,
+    /// `prune_zero_weights`: a weight of exactly zero gives no coupling, and no run, on one device or split, reads the
+    /// value it would multiply. `false` after reading a file.
+    pub prune_zero_weights: bool,
 }
 
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
@@ -515,7 +518,7 @@ impl DenseStream {
         let mut files = files.into_inner();
         files.sort();
         files.dedup();
-        let net = DenseStream { layers, weights_f32: all_f32, arithmetic: Arithmetic::of(if all_f32 { Format::F32 } else { Format::F64 }), files };
+        let net = DenseStream { layers, weights_f32: all_f32, arithmetic: Arithmetic::of(if all_f32 { Format::F32 } else { Format::F64 }), files, prune_zero_weights: false };
         net.check()?;
         Ok(net)
     }
@@ -702,6 +705,8 @@ fn fixed_of(m: u64, e: i32) -> u128 {
 /// The sum, the smallest and the largest magnitude of the weights between two runs of rows.
 #[derive(Clone, Copy, Debug)]
 struct Pair {
+    /// how many couplings
+    count: u64,
     sum: Dyadic,
     min: f64,
     max: f64,
@@ -719,6 +724,11 @@ pub struct Analysed {
     runs: Vec<Vec<usize>>,
     /// For every layer: `pairs[layer][receiving run * sending runs + sending run]`. Empty unless `coarse`.
     pairs: Vec<Vec<Pair>>,
+    /// The number of couplings.
+    edges: u128,
+    /// With pruned weights, for every layer and sending run: how many of its rows exactly these runs of the layer
+    /// read. Empty unless `coarse` and pruned.
+    senders: Vec<Vec<BTreeMap<Vec<usize>, u64>>>,
     /// The mean strength of all couplings, 64.64 fixed point, as the plan's decisions count it.
     mean_strength: u128,
 }
@@ -741,6 +751,29 @@ fn run_lengths(n: usize, most: usize) -> Vec<usize> {
 }
 
 impl DenseStream {
+    /// With `prune_zero_weights`: which weights of every layer are not zero, one bit each, from one pass over the
+    /// weights. `E_BAD_INPUT` before reading them if the tables take more than [`Limits::memory_bytes`].
+    fn marks(&self, limits: &Limits) -> SplitResult<Option<Vec<crate::blocks::WeightMarks>>> {
+        if !self.prune_zero_weights {
+            return Ok(None);
+        }
+        let bytes = self.layers.iter().fold(0u64, |sum, ly| sum.saturating_add(crate::blocks::WeightMarks::bytes_of(ly.n_out as u64, ly.n_in as u64)));
+        if bytes > limits.memory_bytes {
+            return Err(bad("prune_zero_weights", format!("the table of one bit per weight takes {bytes} bytes, more than the limit of {}", limits.memory_bytes)));
+        }
+        let mut band = Vec::new();
+        let mut out = Vec::with_capacity(self.layers.len());
+        for (l, ly) in self.layers.iter().enumerate() {
+            let mut marks = crate::blocks::WeightMarks::new(ly.n_in as u64);
+            for first in (0..ly.n_out).step_by(limits.band_rows(ly.n_in)) {
+                self.read_rows(l, first, limits.band_rows(ly.n_in).min(ly.n_out - first), &mut band)?;
+                band.chunks_exact(ly.n_in).for_each(|row| marks.push_row(row.iter().copied()));
+            }
+            out.push(marks);
+        }
+        Ok(Some(out))
+    }
+
     /// The model's coupling graph in block form, from one pass over the weights (see the module documentation).
     /// `rate_hz`: how often the network is evaluated. A weight that is not finite, or a row whose sum of
     /// magnitudes is not an exact rational of 128 bits, is `E_BAD_INPUT`, as for a model held in memory.
@@ -748,12 +781,14 @@ impl DenseStream {
         self.check()?;
         let widths = self.widths();
         let off = crate::build::mlp_offsets(&widths);
-        let edges = self.edges();
+        let marks = self.marks(limits)?;
+        let edges = marks.as_ref().map_or(self.edges(), |m| m.iter().map(|m| u128::from(m.count())).sum()).max(1);
         let coarse = edges > limits.edge_limit as u128;
         let runs: Vec<Vec<usize>> = if coarse { widths.iter().map(|&w| run_lengths(w, limits.runs_per_layer)).collect() } else { Vec::new() };
         let dtype = if self.weights_f32 { Format::F32 } else { Format::F64 };
         let mut blocks = Vec::with_capacity(self.layers.len());
         let mut pairs = Vec::new();
+        let mut senders = Vec::new();
         let mut mean: u128 = 0;
         let mut band: Vec<f64> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
@@ -761,7 +796,7 @@ impl DenseStream {
             // the sending runs as the run of each column, and the receiving run of each row
             let src_runs: Vec<usize> = if coarse { runs[l].clone() } else { vec![ly.n_in] };
             let dst_run_of: Vec<usize> = if coarse { runs[l + 1].iter().enumerate().flat_map(|(k, &n)| core::iter::repeat(k).take(n)).collect() } else { Vec::new() };
-            let mut layer_pairs = if coarse { vec![Pair { sum: Dyadic::ZERO, min: f64::INFINITY, max: 0.0 }; runs[l + 1].len() * src_runs.len()] } else { Vec::new() };
+            let mut layer_pairs = if coarse { vec![Pair { sum: Dyadic::ZERO, min: f64::INFINITY, max: 0.0, count: 0 }; runs[l + 1].len() * src_runs.len()] } else { Vec::new() };
             let mut hash = Sha256::new();
             let mut row_abs_sum = Vec::with_capacity(ly.n_out);
             let rows_per_band = limits.band_rows(ly.n_in);
@@ -782,15 +817,19 @@ impl DenseStream {
                     let mut c = 0;
                     for (a, &n) in src_runs.iter().enumerate() {
                         let mut part = Dyadic::ZERO;
-                        let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+                        let (mut lo, mut hi, mut count) = (f64::INFINITY, 0.0f64, 0);
                         for &w in &row[c..c + n] {
                             let (m, e) = magnitude(w).ok_or_else(|| bad(&format!("block weight[{r}][{c}]"), "the weight is not finite or is not an exact rational of 128 bits"))?;
                             fits &= part.add(m as u128, e);
                             mean += fixed_of(m, e) / edges;
+                            c += 1;
+                            if self.prune_zero_weights && w == 0.0 {
+                                continue;
+                            }
+                            count += 1;
                             let x = w.abs();
                             lo = lo.min(x);
                             hi = hi.max(x);
-                            c += 1;
                         }
                         fits &= total.add(part.m, part.e);
                         if coarse {
@@ -798,6 +837,7 @@ impl DenseStream {
                             if !fits || !p.sum.add(part.m, part.e) {
                                 return Err(bad(&format!("block weight[{r}][{}]", c - 1), "the sum of the magnitudes between two runs of rows is not an exact rational of 128 bits"));
                             }
+                            p.count += count;
                             p.min = p.min.min(lo);
                             p.max = p.max.max(hi);
                         }
@@ -830,11 +870,27 @@ impl DenseStream {
                 weights: WeightRef { file: ly.weights.file.clone(), offset: ly.weights.offset, shape: [ly.n_out as u64, ly.n_in as u64], dtype, sha256: hash.finish_hex() },
                 row_abs_sum,
                 conv: None,
+                nonzero: marks.as_ref().map(|m| m[l].clone()),
             });
+            if let (true, Some(m)) = (coarse, &marks) {
+                // which runs of this layer read each row of the layer below
+                let mut first = 0u64;
+                let read: Vec<Vec<bool>> = runs[l + 1].iter().map(|&n| { first += n as u64; m[l].columns_read(first - n as u64..first) }).collect();
+                let mut at = 0;
+                senders.push(runs[l].iter().map(|&n| {
+                    let mut of_run: BTreeMap<Vec<usize>, u64> = BTreeMap::new();
+                    for c in at..at + n {
+                        *of_run.entry((0..read.len()).filter(|&b| read[b][c]).collect()).or_insert(0) += 1;
+                    }
+                    at += n;
+                    of_run
+                }).collect::<Vec<_>>());
+            }
             if coarse {
                 pairs.push(layer_pairs);
             }
         }
+        drop((band, bytes, marks));
         // the fields and units of `crate::blocks::dense_graph`
         let mut fields = Vec::with_capacity(widths.len());
         let mut units = Vec::with_capacity(off[widths.len()]);
@@ -848,7 +904,7 @@ impl DenseStream {
             }
         }
         let graph = CouplingGraph::with_blocks(fields, units, Vec::new(), blocks)?;
-        Ok(Analysed { graph, coarse, runs, pairs, mean_strength: mean })
+        Ok(Analysed { graph, coarse, runs, pairs, edges, senders, mean_strength: mean })
     }
 }
 
@@ -869,10 +925,15 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     let resource = devices.resource()?;
     let resource_yaml = resource.to_yaml();
     let supply = Supply::from_device_graph(&resource.graph());
-    let mut rows = Demand::from_graph(graph);
-    for f in rows.fields.iter_mut() {
-        f.flux_form = f.flux_form || options.flux_form;
-    }
+    // the rows as the plan's units; not held while the matcher works
+    let rows_of_graph = || {
+        let mut rows = Demand::from_graph(graph);
+        for f in rows.fields.iter_mut() {
+            f.flux_form = f.flux_form || options.flux_form;
+        }
+        rows
+    };
+    let rows = rows_of_graph();
     // the matcher's view: one unit per run of rows, one edge per pair of runs of neighbouring levels
     let value_bytes = net.arithmetic.format.bytes();
     let mut first_run = Vec::with_capacity(analysed.runs.len()); // the number of the first run of each level
@@ -908,18 +969,34 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             for b in 0..nd {
                 let p = &pairs[b * ns + a];
                 let (src, dst) = (first_run[l] + a, first_run[l + 1] + b);
+                if p.count == 0 {
+                    continue;
+                }
                 let at = || format!("layer {l}, runs {a} and {b}");
                 let not_exact = || bad(&at(), "the strength between two runs of rows is not an exact rational of 128 bits");
                 let strength = p.sum.rational().and_then(|s| s.checked_div(Rational::from_int(run_len[src] as u64))).ok_or_else(not_exact)?;
                 let (lo, hi) = (Rational::from_f64(p.min).ok_or_else(not_exact)?, Rational::from_f64(p.max).ok_or_else(not_exact)?);
-                of_pair.insert((src, dst), ((run_len[src] * run_len[dst]) as u64, lo, hi));
-                coarse.edges.push(DemandEdge { src, dst, kind: Kind::Info, bytes: run_len[src] as u64 * value_bytes, strength, base: Some(strength), factor: Some(Rational::ONE), raw: false, span: 1, timescale_s: Timescale::Inf });
+                let sent = analysed.senders.get(l).map_or(run_len[src] as u64, |s| s[a].iter().filter(|(to, _)| to.contains(&b)).map(|x| x.1).sum());
+                of_pair.insert((src, dst), (p.count, lo, hi));
+                coarse.edges.push(DemandEdge { src, dst, kind: Kind::Info, bytes: sent * value_bytes, strength, base: Some(strength), factor: Some(Rational::ONE), raw: false, span: 1, timescale_s: Timescale::Inf });
             }
         }
     }
     coarse.edges.sort();
+    drop(rows);
+    // different runs may read different rows of one run: which, so that a device is sent each once
+    for (l, runs) in analysed.senders.iter().enumerate() {
+        for (a, groups) in runs.iter().enumerate() {
+            for (to, &rows) in groups.iter().filter(|(to, _)| !to.is_empty()) {
+                let readers = to.iter().map(|&b| (first_run[l + 1] + b, first_run[l + 1] + b)).collect();
+                coarse.sends.push(crate::matching::DemandSends { src: first_run[l] + a, bytes: rows * value_bytes, readers, passing: 0 });
+            }
+        }
+    }
     let found = crate::matching::match_split(&coarse, &supply, settings)?;
-    let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes);
+    let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes, graph.blocks());
+    drop((coarse, of_pair));
+    let rows = rows_of_graph();
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),
@@ -935,11 +1012,11 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     options.analysis.notes.push(format!(
         "{} couplings held as blocks: the matcher worked on runs of consecutive rows (at most {} rows in a run), a row is never divided",
-        net.edges(),
+        analysed.edges,
         run_len.iter().max().copied().unwrap_or(1)
     ));
     // every coupling has the coefficient factor 1; its mean as the decisions count it
-    let edges = net.edges();
+    let edges = analysed.edges;
     let mean_factor = ((1u128 << 64) / edges).saturating_mul(edges);
     let mut files = crate::plan::build_plan_with_means(&rows, &supply, settings, &matching, &options, Some((analysed.mean_strength, Some(mean_factor))))?;
     // the interfaces' bytes per second (the plan counts them on single couplings, which are not listed here)
@@ -961,7 +1038,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
 }
 
 /// The matcher's result on runs of rows, written out for the rows.
-fn expand(found: &Matching, coarse: &Demand, run_first: &[usize], run_len: &[usize], of_pair: &BTreeMap<(usize, usize), (u64, Rational, Rational)>, value_bytes: u64) -> Matching {
+fn expand(found: &Matching, coarse: &Demand, run_first: &[usize], run_len: &[usize], of_pair: &BTreeMap<(usize, usize), (u64, Rational, Rational)>, value_bytes: u64, blocks: &[Block]) -> Matching {
     let mut m = found.clone();
     let rows_of = |runs: &[usize]| -> Vec<usize> { runs.iter().flat_map(|&c| run_first[c]..run_first[c] + run_len[c]).collect() };
     m.device = found.device.iter().enumerate().flat_map(|(c, &d)| core::iter::repeat(d).take(run_len[c])).collect();
@@ -988,9 +1065,13 @@ fn expand(found: &Matching, coarse: &Demand, run_first: &[usize], run_len: &[usi
             .or_insert((n, lo, hi));
     }
     for i in m.interfaces.iter_mut() {
-        for d in [&mut i.a_to_b, &mut i.b_to_a] {
+        for (d, from, to) in [(&mut i.a_to_b, i.a, i.b), (&mut i.b_to_a, i.b, i.a)] {
             d.units = rows_of(&d.units);
             d.readers = rows_of(&d.readers);
+            if blocks.iter().any(|b| b.nonzero.is_some()) {
+                // of a run only the rows that are read across, and that read across
+                (d.units, d.readers) = crossing_rows(blocks, &m.part, from, to);
+            }
             d.reader_bytes = d.readers.len() as u64 * value_bytes;
         }
         i.variables = (i.a_to_b.units.len() + i.b_to_a.units.len()) as u64;
@@ -1002,6 +1083,19 @@ fn expand(found: &Matching, coarse: &Demand, run_first: &[usize], run_len: &[usi
         }
     }
     m
+}
+
+/// The rows of part `from` that a row of part `to` reads, and those that read them, from the tables of the blocks.
+fn crossing_rows(blocks: &[Block], part: &[usize], from: usize, to: usize) -> (Vec<usize>, Vec<usize>) {
+    let (mut units, mut readers) = (Vec::new(), Vec::new());
+    for b in blocks {
+        let Some(marks) = &b.nonzero else { continue };
+        let of = |first: u64, count: u64, p: usize| (0..count).filter(move |&k| part[(first + k) as usize] == p);
+        let read = marks.columns_read(of(b.dst_first, b.dst_count, to));
+        units.extend(of(b.src_first, b.src_count, from).filter(|&c| read[c as usize]).map(|c| (b.src_first + c) as usize));
+        readers.extend(of(b.dst_first, b.dst_count, to).filter(|&r| of(b.src_first, b.src_count, from).any(|c| marks.has(r, c))).map(|r| (b.dst_first + r) as usize));
+    }
+    (units, readers)
 }
 
 /// Checks a plan against a graph whose couplings are blocks, without writing the blocks out: every unit is in
@@ -1055,6 +1149,9 @@ fn apply_rows(net: &DenseStream, l: usize, first: usize, count: usize, limits: &
             for (k, w) in band.chunks_exact(ly.n_in).enumerate() {
                 let mut acc = 0.0f64;
                 for (w, v) in w.iter().zip(a) {
+                    if net.prune_zero_weights && *w == 0.0 {
+                        continue;
+                    }
                     acc = n.add(acc, n.mul(*w, *v));
                 }
                 acc = n.add(acc, ly.bias[row + k]);
@@ -1098,6 +1195,7 @@ fn levels_split(net: &DenseStream, device_of_unit: &[usize], inputs: &[Vec<f64>]
     }
     let mut all: Vec<Vec<Vec<f64>>> = vec![inputs.iter().map(|x| x.iter().map(|&v| n.round(v)).collect()).collect()];
     let mut band = Vec::new();
+    let marks = net.marks(limits)?;
     for (l, ly) in net.layers.iter().enumerate() {
         let owners = &device_of_unit[off[l + 1]..off[l + 2]];
         let mut readers: Vec<usize> = owners.to_vec();
@@ -1107,10 +1205,12 @@ fn levels_split(net: &DenseStream, device_of_unit: &[usize], inputs: &[Vec<f64>]
         readers.sort_unstable();
         readers.dedup();
         // every unit of the layer below goes once per input vector to each other device with a row of this layer
+        // (that reads it, if zero weights are pruned)
+        let reads: Option<Vec<Vec<bool>>> = marks.as_ref().map(|m| readers.iter().map(|&d| m[l].columns_read((0..ly.n_out as u64).filter(|&r| owners[r as usize] == d))).collect());
         for j in 0..ly.n_in {
             let owner = device_of_unit[off[l] + j];
-            for &d in &readers {
-                if d != owner {
+            for (k, &d) in readers.iter().enumerate() {
+                if d != owner && reads.as_ref().is_none_or(|r| r[k][j]) {
                     memory_bytes[d] += n.bytes();
                     bytes[owner * nd + d] += n.bytes() * inputs.len() as u64;
                 }
