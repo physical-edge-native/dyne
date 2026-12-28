@@ -347,6 +347,10 @@ pub struct Demand {
     /// increasing order of the sending unit. A part gets the sum of a unit's entries that have a reader in it; a
     /// unit without entries sends the largest of its edges into the part.
     pub sends: Vec<DemandSends>,
+    /// The units' `memory` already holds what they receive of values listed in `sends` (the gradient terms of a
+    /// training step): a device then needs room for one value per sending unit, not for all of them. `false`: a
+    /// device needs room for everything it is sent.
+    pub received_in_units: bool,
 }
 
 /// Some of the values one unit sends: those that exactly `readers` read.
@@ -359,13 +363,20 @@ pub struct DemandSends {
 }
 
 impl Demand {
+    /// The entries of `src` in `sends`.
+    fn entries(&self, src: usize) -> &[DemandSends] {
+        let first = self.sends.partition_point(|x| x.src < src);
+        let n = self.sends[first..].iter().take_while(|x| x.src == src).count();
+        &self.sends[first..first + n]
+    }
+
     /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
     pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
-        let first = self.sends.partition_point(|x| x.src < src);
-        let own = self.sends[first..].iter().take_while(|x| x.src == src);
-        let mut any = false;
-        let sum = own.inspect(|_| any = true).filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum();
-        any.then_some(sum)
+        let own = self.entries(src);
+        if own.is_empty() {
+            return None;
+        }
+        Some(own.iter().filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum())
     }
 }
 
@@ -1114,15 +1125,44 @@ impl<'a> Ctx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], pair: &mut [u64], rated: &mut [u128], mem: &mut [u64]) {
         let nd = self.supply.devices.len();
-        for (dd, b, p) in seen.iter_mut() {
-            if !self.demand.sends.is_empty() {
-                if let Some(listed) = self.demand.listed_bytes(src, *dd, &|u| dev_of_block[self.block_of[u]]) {
-                    *b = listed;
+        // a unit with a list of what it sends: every entry once to each device with a reader of it
+        let own = if self.demand.sends.is_empty() || seen.is_empty() { &[][..] } else { self.demand.entries(src) };
+        if !own.is_empty() {
+            if self.demand.received_in_units {
+                for (dd, b, _) in seen.iter() {
+                    mem[*dd] = mem[*dd].saturating_add(*b);
                 }
             }
+            for x in seen.iter_mut() {
+                x.1 = 0;
+            }
+            let mut to: Vec<usize> = Vec::new(); // the places in `seen` this entry goes to
+            for x in own {
+                to.clear();
+                for u in x.readers.iter().flat_map(|&(a, b)| a..=b) {
+                    let d = dev_of_block[self.block_of[u]];
+                    if d != ds {
+                        if let Some(k) = seen.iter().position(|y| y.0 == d) {
+                            if !to.contains(&k) {
+                                to.push(k);
+                                if to.len() == seen.len() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                for &k in &to {
+                    seen[k].1 += x.bytes;
+                }
+            }
+        }
+        for (dd, b, p) in seen.iter() {
             pair[ds * nd + *dd] += *b;
             rated[ds * nd + *dd] += *b as u128 * (self.interval_lcm / *p) as u128;
-            mem[*dd] = mem[*dd].saturating_add(*b);
+            if own.is_empty() || !self.demand.received_in_units {
+                mem[*dd] = mem[*dd].saturating_add(*b);
+            }
         }
     }
 
@@ -3574,8 +3614,16 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             }
         };
         let (a_to_b, b_to_a) = (direction(0), direction(1));
-        parts[b].memory_bytes += a_to_b.bytes;
-        parts[a].memory_bytes += b_to_a.bytes;
+        // room for what a part is sent (one value per sender where the units' memory holds the rest)
+        let room = |k: usize, d: &Direction| -> u64 {
+            if demand.received_in_units {
+                x.flux_bytes[k] + x.values[k].iter().map(|(u, &v)| if demand.entries(*u).is_empty() { v } else { x.dirs[k][u].0 }).sum::<u64>()
+            } else {
+                d.bytes
+            }
+        };
+        parts[b].memory_bytes += room(0, &a_to_b);
+        parts[a].memory_bytes += room(1, &b_to_a);
         let variables = if x.flux { x.faces.len() as u64 } else { (a_to_b.units.len() + b_to_a.units.len()) as u64 };
         // bits per second on every network of the path: bytes * 8 * step rate / period, per direction
         for dir in [&a_to_b, &b_to_a] {
@@ -3754,6 +3802,7 @@ impl Demand {
                 .collect(),
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
+            received_in_units: false,
         }
     }
 }

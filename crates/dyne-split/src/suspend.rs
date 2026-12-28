@@ -211,6 +211,7 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
         // (memory and bytes only: which units are exchanged does not depend on them)
         shared: Vec::new(),
         sends: Vec::new(),
+        received_in_units: false,
     };
     let mut reduced_plan = plan.clone();
     reduced_plan.suspended.clear();

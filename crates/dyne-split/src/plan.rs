@@ -549,6 +549,9 @@ pub struct PlanOptions {
     pub substeps: u64,
     /// The same per unit, for each part's `substeps`; empty without local time steps.
     pub unit_substeps: Vec<u32>,
+    /// The units' memory in the graph already holds what they receive of values the graph lists (`sends`), as in
+    /// [`crate::train::training_graph`]: see [`Demand::received_in_units`].
+    pub received_in_units: bool,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -579,6 +582,7 @@ impl Default for PlanOptions {
             realtime_tolerance: None,
             substeps: 1,
             unit_substeps: Vec::new(),
+            received_in_units: false,
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -1970,6 +1974,7 @@ pub fn partition_graph(
     let device_graph = resource.graph_with(&settings.sharing);
     let supply = Supply::from_device_graph(&device_graph);
     let mut demand = Demand::from_graph(graph);
+    demand.received_in_units = options.received_in_units;
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
         f.flux_form = f.flux_form || options.flux_form;
