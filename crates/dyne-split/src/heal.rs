@@ -528,6 +528,84 @@ pub struct Suspend<'a> {
     pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
 }
 
+/// Where the parts of a converted model go when some have lost their device. Such a part has weights of its own, so it
+/// is not split again: it moves as it is. `placed[p]` is the device of part `p` of `plan` now, `None` for one that
+/// waits for a device. The result lists every part whose device is not alive (or not listed) and every waiting one,
+/// in increasing order, with the device it goes to, or `None` if it has to wait.
+///
+/// A device takes a part if it is alive, has no part and not the global component, computes in the part's number
+/// format, has the memory (within `memory_share`) and reaches the devices of all the part's neighbours that have
+/// one. Among such devices the one with the shortest exchanges is taken, then the first by id. As many parts as
+/// possible get a device; if not all can, those with the smaller number go first.
+pub fn moves_of_parts(plan: &crate::plan::PartitionPlan, placed: &[Option<String>], resource: &Resource, memory_share: (u64, u64)) -> Vec<(usize, Option<String>)> {
+    let graph = resource.graph();
+    let at: Vec<Option<usize>> = (0..plan.parts.len())
+        .map(|p| placed.get(p).and_then(|d| d.as_deref()).and_then(|id| graph.device(id)).filter(|&d| graph.devices[d].alive))
+        .collect();
+    let global = plan.global.as_ref().and_then(|g| graph.device(&g.device));
+    let homeless: Vec<usize> = (0..at.len()).filter(|&p| at[p].is_none()).collect();
+    // all parts have to stay together: the devices that reach each other and have the most parts, or, if no part has
+    // a device left, those a new plan would be made for
+    let groups = graph.components();
+    let parts_on = |g: &Vec<usize>| at.iter().flatten().filter(|d| g.contains(d)).count();
+    let most = groups.iter().map(parts_on).max().unwrap_or(0);
+    let together: &[usize] = match groups.iter().find(|g| most > 0 && parts_on(g) == most) {
+        Some(g) => g,
+        None if groups.is_empty() => &[],
+        None => &groups[running_group(&graph, &groups)],
+    };
+    // per part without a device, the devices that can take it, the best first
+    let candidates: Vec<Vec<usize>> = homeless
+        .iter()
+        .map(|&p| {
+            let part = &plan.parts[p];
+            let mut can: Vec<(Rational, usize)> = together
+                .iter()
+                .copied()
+                .filter(|&d| {
+                    let x = &graph.devices[d];
+                    let limit = x.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128;
+                    x.alive && global != Some(d) && !at.contains(&Some(d)) && x.numeric.name() == part.target.1 && part.memory_bytes as u128 <= limit
+                })
+                .filter_map(|d| {
+                    let near = plan.interfaces.iter().filter_map(|i| if i.a == p { Some((i, i.b)) } else { (i.b == p).then_some((i, i.a)) });
+                    let mut cost = Rational::ZERO;
+                    for (i, other) in near {
+                        if let Some(o) = at[other] {
+                            cost = cost.checked_add(graph.transfer_s(d, o, i.exchange.bytes_a_to_b.saturating_add(i.exchange.bytes_b_to_a))?)?;
+                        }
+                    }
+                    Some((cost, d))
+                })
+                .collect();
+            can.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(core::cmp::Ordering::Equal).then(x.1.cmp(&y.1)));
+            can.into_iter().map(|x| x.1).collect()
+        })
+        .collect();
+    // a part gets its best free device; if all are taken, the parts before it make room where they have another
+    fn take(k: usize, candidates: &[Vec<usize>], taken: &mut alloc::collections::BTreeMap<usize, usize>, tried: &mut Vec<usize>) -> bool {
+        let (free, held): (Vec<usize>, Vec<usize>) = candidates[k].iter().partition(|d| !taken.contains_key(d));
+        for d in free.into_iter().chain(held) {
+            if tried.contains(&d) {
+                continue;
+            }
+            tried.push(d);
+            let holder = taken.get(&d).copied();
+            if holder.is_none_or(|h| take(h, candidates, taken, tried)) {
+                taken.insert(d, k);
+                return true;
+            }
+        }
+        false
+    }
+    let mut taken = alloc::collections::BTreeMap::new();
+    for k in 0..homeless.len() {
+        take(k, &candidates, &mut taken, &mut Vec::new());
+    }
+    let device_of = |k: usize| taken.iter().find(|x| *x.1 == k).map(|x| graph.devices[*x.0].id.clone());
+    homeless.iter().enumerate().map(|(k, &p)| (p, device_of(k))).collect()
+}
+
 /// Which of the groups of devices that cannot reach each other a plan is made for (see [`partition_observed`]).
 fn running_group(graph: &crate::device_graph::DeviceGraph, groups: &[Vec<usize>]) -> usize {
     let on_site = |g: &Vec<usize>| g.iter().any(|&d| graph.devices[d].location != crate::device_map::Location::Cloud);

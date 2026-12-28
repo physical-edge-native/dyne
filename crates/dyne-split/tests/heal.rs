@@ -308,3 +308,47 @@ fn a_replica_needs_a_global_component() {
     let e = partition_with_fallbacks(&heat(), &devices(THREE), &PartitionSettings::default(), &heal).unwrap_err();
     assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("global_replica"), "{}", e.to_json());
 }
+
+/// Where the parts of a converted model go after a loss: to a device without a part that has the memory and a way to
+/// the neighbours; every part that can have one gets one, and the others wait.
+#[test]
+fn a_part_that_moves_as_it_is_goes_to_a_free_device_that_can_take_it() {
+    use dyne_split::heal::moves_of_parts;
+    // three strips on a, b and c; two free devices: `small` has little memory, `big` a slower way
+    let map = |more: &str| {
+        // (`apart`: no way between the two free devices but over a, b and c)
+        let (room, link) = more.strip_suffix(" apart").map_or((more, "  - {id: link, kind: wired, bandwidth_bps: 1000, devices: [big, small]}\n"), |room| (room, ""));
+        devices(&format!(
+            "networks:\n{link}  - {{id: cable, kind: wired, bandwidth_bps: 1000000000, devices: [a, b, c, small]}}\n  - {{id: slow, kind: wired, bandwidth_bps: 1000000, devices: [a, b, c, big]}}\n  - {{id: island, kind: wired, devices: [far]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n  - {{id: c, class: cpu}}\n  - {{id: big, class: cpu}}\n  - {{id: far, class: cpu}}\n  - {{id: single, class: cpu, numeric: f32}}\n  - {{id: small, class: cpu, memory_bytes: {room}}}\n"
+        ))
+    };
+    let mut plan = partition(&heat(), &devices(THREE), &PartitionSettings::default()).unwrap().plan;
+    // (memory set by hand, so that parts 0 and 2 fit `small` and part 1 does not)
+    for (p, m) in plan.parts.iter_mut().zip([500, 5000, 500]) {
+        p.memory_bytes = m;
+    }
+    let home: Vec<Option<String>> = plan.parts.iter().map(|p| Some(p.device.clone())).collect();
+    let after = |room: &str, lost: &[&str], placed: &[Option<String>]| {
+        let mut r = map(room).resource().unwrap();
+        for d in lost {
+            r.set_alive(d, false).unwrap();
+        }
+        moves_of_parts(&plan, placed, &r, (9, 10)).into_iter().map(|(p, d)| (p, d.unwrap_or("waits".to_string()))).collect::<Vec<_>>()
+    };
+    let expect = |list: &[(usize, &str)]| list.iter().map(|&(p, d)| (p, d.to_string())).collect::<Vec<_>>();
+    assert_eq!(after("1000", &[], &home), []);
+    // the fast way first; what does not fit goes over the slow one
+    assert_eq!(after("1000", &["a"], &home), expect(&[(0, "small")]));
+    assert_eq!(after("1000", &["b"], &home), expect(&[(1, "big")]));
+    assert_eq!(after("1000", &["a", "b"], &home), expect(&[(0, "small"), (1, "big")]));
+    // 90 % of 555 bytes are less than 500
+    assert_eq!(after("555", &["a"], &home), expect(&[(0, "big")]));
+    // three parts and two devices: the last waits; and part 0 leaves `big` to part 1, which fits nowhere else
+    assert_eq!(after("1000", &["a", "b", "c"], &home), expect(&[(0, "small"), (1, "big"), (2, "waits")]));
+    // without a way between them, the two cannot hold parts that exchange values
+    assert_eq!(after("1000 apart", &["a", "b", "c"], &home), expect(&[(0, "big"), (1, "waits"), (2, "waits")]));
+    assert_eq!(after("1000", &["a", "b", "small"], &home), expect(&[(0, "big"), (1, "waits")]));
+    // a waiting part takes a device that came back
+    let waiting = [Some("small".to_string()), None, Some("c".to_string())];
+    assert_eq!(after("1000", &["big", "a"], &waiting), expect(&[(1, "b")]));
+}

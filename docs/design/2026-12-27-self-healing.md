@@ -153,3 +153,13 @@ includes the saves the part's device holds (its own last one and the copies for 
 and what every device holds, because a device can hold saves and no part. The bytes sent are in none of the four
 classes of `traffic`, whose figures stay as they were. A plan without saves has none of these keys. The statistics
 list the bytes sent for every save (`checkpoint_bytes`).
+
+## Converted models (2026-12-28, provisional)
+
+A part of a converted model has trained weights of its own. A split from the start for the remaining devices would give
+other small models and need training, which a running system cannot do. **This departs from REQ-HEAL-5** (a new plan
+equals a split from the start): the part moves with its weights unchanged to a device without a part that has the
+memory, the part's number format and a way to the neighbours (`heal::moves_of_parts`). If there is none it waits, its
+neighbours use its last values, and `W_DEGRADED` is reported. *Not taken:* two parts on one device (a plan has one part
+per device), and one conversion per device that can be lost (the training time times the number of devices, and other
+answers after a loss). The run that uses this is not there yet: `dyne run --runtime` refuses a converted directory.
