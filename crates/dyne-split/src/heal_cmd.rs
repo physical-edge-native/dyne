@@ -1163,14 +1163,16 @@ fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
     let rate = crate::sn::run::rate_of(dir, plan)?;
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
-    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, args.verify_single)?;
+    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, steps, args.verify_single)?;
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let (values, equal, parts, recurrent) = (run.values().to_vec(), run.equal_to_single(steps), run.plan().parts.len(), run.recurrent());
     let mut stats = run.finish()?;
     stats.without_effect = unreached.clone();
     let sha = crate::sha256::sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
     let mut text = std::format!("converted model ({}): {parts} small models, {steps} steps, {named}\n", plan.kind);
-    text += if recurrent { "every step reads the outputs of the one before\n" } else { "every step has an input of its own\n" };
+    if steps > 1 {
+        text += if recurrent { "every step reads the outputs of the one before\n" } else { "every step has an input of its own\n" };
+    }
     text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
     for (id, n) in &stats.strangers {
         text += &std::format!("{n} heartbeats of {id}, which the device map does not list: ignored\n");

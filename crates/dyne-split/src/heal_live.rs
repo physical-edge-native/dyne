@@ -10,7 +10,7 @@
 //! - the neighbours are decided again for the devices as they are ([`crate::sn::live::Live::revise`]).
 //!
 //! A step is one use of the model. If the model has as many outputs as inputs, a step reads the outputs of the one
-//! before, as with `dyne run`; the directory of a conversion saves no states, so when a part's device is lost the run
+//! before, as with `dyne run` (a run of one step uses it once); the directory of a conversion saves no states, so when a part's device is lost the run
 //! starts again from the first values. Otherwise every step has an input of its own, and only the step that was not
 //! finished is computed again.
 //!
@@ -75,12 +75,13 @@ pub struct LiveRun<C: Clock> {
 impl<C: Clock> LiveRun<C> {
     /// Starts `live`, read from the directory made for `devices`. `first`: the values of the first step. `seed`: of the
     /// inputs drawn for the steps of a model that does not read its own outputs (the first step's is `first`).
-    /// `rate`: uses of the model per second, for the traffic.
+    /// `rate`: uses of the model per second, for the traffic. `steps`: how many the run is to have.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mut live: Live, devices: DeviceMapInput, heal: HealSettings, clock: C, first: Vec<f64>, inputs: crate::sn::data::Rng, rate: crate::rational::Rational, compare: bool) -> Result<LiveRun<C>, SplitError> {
+    pub fn new(mut live: Live, devices: DeviceMapInput, heal: HealSettings, clock: C, first: Vec<f64>, inputs: crate::sn::data::Rng, rate: crate::rational::Rational, steps: u64, compare: bool) -> Result<LiveRun<C>, SplitError> {
         let (n, out) = live.sizes();
-        let recurrent = n == out;
-        if recurrent {
+        // (one use reads nothing of its own, so nothing needs to be known about repeating it)
+        let recurrent = n == out && steps > 1;
+        if n == out {
             live.set_state(first.clone())?;
         }
         let interval_ns = heal.heartbeat_interval_ns;
