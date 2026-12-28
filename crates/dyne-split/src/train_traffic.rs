@@ -52,7 +52,8 @@ fn forward(graph: &CouplingGraph) -> Sent {
         listed.insert(s.src);
         sent.insert((s.src, s.readers.iter().flat_map(|&(a, b)| a..=b).collect()), s.bytes);
     }
-    for of_unit in graph.couplings().chunk_by(|a, b| a.src == b.src).filter(|u| !listed.contains(&u[0].src)) {
+    let couplings: Vec<Coupling> = graph.couplings().iter().filter(|c| !listed.contains(&c.src)).collect();
+    for of_unit in couplings.chunk_by(|a, b| a.src == b.src) {
         let mut below = 0;
         for size in of_unit.iter().map(|c| c.bytes).filter(|&b| b > 0).collect::<BTreeSet<u64>>() {
             let readers: BTreeSet<UnitId> = of_unit.iter().filter(|c| c.bytes >= size).map(|c| c.dst).collect();
