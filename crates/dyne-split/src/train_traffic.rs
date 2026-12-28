@@ -71,13 +71,16 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     if !c.graph.blocks().is_empty() {
         return Ok(c);
     }
-    let mut sent = forward(&c.graph);
+    // bytes, and how many of them only pass through the receiver: a gradient term is added to its sum on arrival, an
+    // updated number takes the place of the old one; the forward values are kept for the backward pass
+    let mut sent: BTreeMap<(UnitId, Vec<UnitId>), (u64, u64)> = forward(&c.graph).into_iter().map(|(k, b)| (k, (b, 0))).collect();
     for s in &c.training {
-        *sent.entry((s.src, s.readers.clone())).or_insert(0) += s.bytes;
+        let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0));
+        *e = (e.0 + s.bytes, e.1 + s.bytes);
     }
     let mut bytes: BTreeMap<(UnitId, UnitId), u64> = BTreeMap::new();
     let mut entries_of: BTreeMap<UnitId, usize> = BTreeMap::new();
-    for ((src, readers), b) in &sent {
+    for ((src, readers), (b, _)) in &sent {
         *entries_of.entry(*src).or_insert(0) += 1;
         for &r in readers {
             *bytes.entry((*src, r)).or_insert(0) += b;
@@ -95,8 +98,8 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     // a forward coupling that a run would not send anything for (it cannot be missing) must stay in the graph
     let rest = known.iter().filter(|(pair, _)| !bytes.contains_key(pair)).map(|(_, &x)| x);
     let couplings: Vec<Coupling> = couplings.into_iter().chain(rest).collect();
-    // a unit that sends one thing only needs no entry: its couplings say it all
-    let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), _)| entries_of[src] > 1).map(|((src, readers), b)| Sends::of_units(src, b, readers)).collect();
+    // a unit that sends one thing only needs no entry: its couplings say it all, unless some of it passes through
+    let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), (_, passing))| entries_of[src] > 1 || *passing > 0).map(|((src, readers), (b, passing))| Sends::of_units(src, b, readers).with_passing(passing)).collect();
     c.graph = CouplingGraph::new(c.graph.fields().to_vec(), c.graph.units().to_vec(), couplings)
         .and_then(|x| x.with_shared(c.graph.shared().to_vec()))
         .and_then(|x| x.with_sends(sends))

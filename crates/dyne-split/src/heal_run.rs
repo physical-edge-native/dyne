@@ -151,8 +151,9 @@ impl Stepper for IterationStepper {
     fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.iteration.round(state, table, false)
     }
-    fn step_plan(&self, _step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        Ok((self.iteration.round(state, table, plan.global.is_some() && !self.actor_stopped.get())?, false))
+    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        // the correction follows a sweep: none in the first round, as in `global::solve_plan`
+        Ok((self.iteration.round(state, table, step > 0 && plan.global.is_some() && !self.actor_stopped.get())?, false))
     }
     fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
         vec![0.0; (2 * self.axes).saturating_sub(self.iteration.inputs(unit))]
@@ -1195,7 +1196,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
         self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
         self.state = after;
-        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects();
+        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects() && (s > 0 || !goes_on);
         if goes_on {
             // an iteration: what its check exchanged is counted by `count_check`
             self.sent_under.last_mut().expect("there is always one").corrections += u64::from(corrected);
