@@ -1280,15 +1280,30 @@ pub(crate) fn largest_line(values: &[f64]) -> (String, bool) {
     if let Some(i) = values.iter().position(|v| !v.is_finite()) {
         return (format!("value {i} is {}: the run did not stay finite, so no comparison of it counts\n", values[i]), false);
     }
-    (format!("largest absolute value: {:?}\n", values.iter().fold(0.0f64, |m, v| m.max(v.abs()))), true)
+    let largest = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if largest == 0.0 {
+        return (format!("largest absolute value: {largest:?}: every value is 0, so that the runs agree proves nothing\n"), true);
+    }
+    (format!("largest absolute value: {largest:?}\n"), true)
 }
+
+/// The line in place of a comparison when a run was asked for no steps.
+pub(crate) const NOTHING_COMPUTED: &str = "no step was computed: there is nothing to compare\n";
 
 /// Completes a report. With `verify_single` the text gets the largest absolute value, before its last line (the
 /// comparison), and a run with a value that is not finite does not pass whatever it equals: two runs that blow up
 /// in the same way have the same bits. [`RunReport::traffic`] comes from the report's own counts; a solve is one
 /// step, whatever number of steps was asked. `step_rate`: the steps of a second, from the graph's demand
 /// ([`crate::traffic::step_rate`]); without it, from an interface that exchanges every step.
+///
+/// A run of no steps has the start values on both sides. It gets [`NOTHING_COMPUTED`] in place of every
+/// comparison, and `equal_to_single` is `None`.
 fn finished(plan: &PartitionPlan, step_rate: Option<crate::matching::Ratio>, mut report: RunReport) -> RunReport {
+    if report.steps == 0 {
+        let kept: Vec<&str> = report.text.lines().filter(|l| !l.ends_with(": yes") && !l.ends_with(": NO")).collect();
+        report.text = kept.iter().map(|l| format!("{l}\n")).collect::<String>() + NOTHING_COMPUTED;
+        report.equal_to_single = None;
+    }
     if report.equal_to_single.is_some() {
         let (line, finite) = largest_line(&report.values);
         let last = report.text.trim_end().rfind('\n').map_or(0, |i| i + 1);
@@ -1421,7 +1436,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
             crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
         }
     }
-    if settings.verify_single && out.plan.mode == "exact" {
+    if settings.verify_single && out.plan.mode == "exact" && report.steps > 0 {
         // the parts' own modules, on simulated boards, must give the run's values
         if let Some(values) = crate::part_module::run_modules_of(dir, &out.plan, report.steps)? {
             let same = same_bits(&values, &report.values);

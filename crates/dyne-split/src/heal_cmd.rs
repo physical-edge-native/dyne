@@ -809,7 +809,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         text += &std::format!("did not happen, the run ended before it: {e}\n");
         std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
     }
-    if args.verify_single {
+    if args.verify_single && steps == 0 {
+        text += crate::commands::NOTHING_COMPUTED;
+    } else if args.verify_single {
         let b = model_of(dir)?.1;
         let (units, w) = (b.units(), b.width());
         let mut reference = b.initial();
