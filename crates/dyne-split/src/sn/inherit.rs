@@ -676,5 +676,5 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     }
     let values: Vec<f64> = outputs.iter().flat_map(|o| o.data.iter().map(|&v| f64::from(v))).collect();
     let values_sha256 = sha256_hex(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-    Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None, training: None })
+    Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None, traffic_error: None, training: None })
 }

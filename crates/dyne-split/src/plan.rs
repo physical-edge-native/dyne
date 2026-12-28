@@ -1140,8 +1140,16 @@ fn decisions(
     let mut evidence = vec![
         ("objective".to_string(), "T = max over devices of compute / flops + sum of interface bytes * 8 / bandwidth + largest interface latency".to_string()),
         ("T_s".to_string(), seconds(m.objective.t_as)),
-        ("T_exact_numerator_high_low".to_string(), format!("{}:{}", m.objective.t_exact.0, m.objective.t_exact.1)),
-        ("T_exact_denominator".to_string(), m.t_denominator.to_string()),
+    ];
+    match &m.objective.t_exact {
+        crate::matching::StepTime::Common((high, low)) => {
+            evidence.push(("T_exact_numerator_high_low".to_string(), format!("{high}:{low}")));
+            evidence.push(("T_exact_denominator".to_string(), m.t_denominator.to_string()));
+        }
+        // the speeds and bandwidths have no common denominator within 128 bits
+        crate::matching::StepTime::Sum(x) => evidence.push(("T_exact_sum".to_string(), x.iter().map(|(n, d)| format!("{n}/{d}")).collect::<Vec<_>>().join(" + "))),
+    }
+    evidence.extend([
         ("largest_relative_deviation_from_share_per_1e9".to_string(), m.objective.deviation.to_string()),
         ("cut_strength_times_bytes".to_string(), fixed_text(m.objective.cut_strength_bytes)),
         ("bytes_per_step".to_string(), m.objective.bytes.to_string()),
@@ -1149,7 +1157,7 @@ fn decisions(
             crate::matching::Parts::All => "all".to_string(),
             crate::matching::Parts::Auto => "auto".to_string(),
         }),
-    ];
+    ]);
     if let Some(p) = slowest {
         evidence.push(("slowest_device".to_string(), supply.devices[p.device].id.clone()));
         evidence.push(("slowest_device_compute_s".to_string(), seconds(p.compute_as)));
@@ -1766,7 +1774,7 @@ impl PartitionPlan {
     }
 
     /// The part of every unit, `usize::MAX` for a unit that is in none.
-    fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
+    pub(crate) fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
         let mut part = vec![usize::MAX; units];
         for p in &self.parts {
             for &(a, b) in &p.units {

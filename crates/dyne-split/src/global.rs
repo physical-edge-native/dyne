@@ -25,7 +25,11 @@
 //!    solves the **coarse problem** (one unknown per part: the system restricted to functions that are constant on
 //!    each part) and returns the **correction**: one number per part;
 //! 4. every part adds its part's correction to its values (and its neighbours' corrections to its copies of their
-//!    border values), then does one Jacobi sweep.
+//!    border values), which completes the iteration that the sweep before it began, then does the next Jacobi sweep.
+//!
+//! An iteration is thus one sweep and **then** one coarse correction, as the maintainer's instructions say; the
+//! correction needs the residual after the sweep, so it follows the next exchange. The first round has no sweep
+//! before it and makes no correction (until 2026-12-28 it did, and every correction came before its sweep).
 //!
 //! Without step 3's correction this is the Jacobi iteration, and the split run then equals the single-device
 //! Jacobi iteration bit for bit ([`solve_plan`] with `use_global = false`, [`solve_single`]). With the correction
@@ -65,7 +69,8 @@ pub struct GlobalRun {
     /// The value of every unit.
     pub values: Vec<f64>,
     /// Iterations: rounds of exchange and residual check. Every round but the one that finds the residual within
-    /// the tolerance also corrects and sweeps, so a converged run did `iterations - 1` sweeps.
+    /// the tolerance also sweeps, so a converged run did `iterations - 1` sweeps; every round between the first and
+    /// the last also corrects.
     pub iterations: u64,
     /// Jacobi sweeps done.
     pub sweeps: u64,
@@ -339,6 +344,8 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         if run.iterations >= max_exchanges {
             break;
         }
+        // the correction follows a sweep: none before the first
+        let global = global.filter(|_| run.iterations > 1);
         let correction = match global {
             None => vec![0.0f64; np],
             Some(_) => {
@@ -572,9 +579,12 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         if iterations >= max_exchanges {
             return Ok((u, iterations, false));
         }
-        let e = solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
-        for i in 0..n {
-            u[i] += e[part[i]];
+        // the correction follows a sweep: none before the first
+        if iterations > 1 {
+            let e = solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
+            for i in 0..n {
+                u[i] += e[part[i]];
+            }
         }
         let mut next = vec![0.0f64; n];
         for i in 0..n {
