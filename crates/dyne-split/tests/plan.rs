@@ -135,7 +135,21 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
     let gl = p.global.clone().unwrap();
     // two parts are not on the global component's device: 2 numbers up and 3 back, each step
     assert_eq!(p.traffic.total.summary, ratio(2 * 5 * gl.bytes_per_part as u128 * 1000, 1));
+    assert!(p.structure_native.neighbor_only);
     p.verify(&g).unwrap();
+    // the same with a third device between the two parts: they are no neighbours (REQ-SN-2)
+    let line = "version: 1\nnetworks:\n  - {id: ab, kind: wired, devices: [a, b]}\n  - {id: bc, kind: wired, devices: [b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n";
+    let line = dyne_split::device_map::DeviceMapInput::from_yaml(line).unwrap();
+    let line = Supply::from_device_graph(&line.resource().unwrap().graph());
+    let mut apart = g.clone();
+    for (i, u) in apart.units.iter_mut().enumerate() {
+        u.pin = Some(if i < 8 { "a" } else { "c" }.to_string());
+    }
+    let p = plan(&apart, &line).plan;
+    assert_eq!((p.interfaces.len(), p.interfaces[0].link.len(), p.interfaces[0].networks.len()), (1, 3, 2));
+    assert_eq!(p.structure_native, StructureNative { device_mapping: true, matching: true, neighbor_only: false, global_model: true });
+    assert_eq!(p.kind, "distributed");
+    p.verify(&apart).unwrap();
 
     // a sensor's raw data stays on its device; one device alone would have to be sent all of it
     let mut r = chain(8, false, false);
