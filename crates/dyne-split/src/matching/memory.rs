@@ -6,10 +6,52 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::Demand;
+
+/// The different spans of positions over which values are held: the operators of a model have few, its units many.
+#[derive(Default)]
+pub(super) struct Spans {
+    /// first and last position
+    list: Vec<(u32, u32)>,
+    /// the number in `list` of every row of [`Demand::held`]
+    row: Vec<u32>,
+    /// of the span over all rows of every unit ([`spans`]), `u32::MAX` for a unit without rows; empty without rows
+    unit: Vec<u32>,
+}
+
+impl Spans {
+    pub(super) fn of(demand: &Demand) -> Spans {
+        let mut number: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut list = Vec::new();
+        let mut find = |span: (u32, u32)| {
+            *number.entry(span).or_insert_with(|| {
+                list.push(span);
+                list.len() as u32 - 1
+            })
+        };
+        let row = demand.held.iter().map(|h| find((h.first, h.last))).collect();
+        let unit = spans(demand).into_iter().map(|x| x.map_or(u32::MAX, &mut find)).collect();
+        Spans { list, row, unit }
+    }
+
+    /// The number of the span of row `i`.
+    pub(super) fn of_row(&self, i: usize) -> u32 {
+        self.row[i]
+    }
+
+    /// The span over which unit `u`'s values are held, by its number; `None` when they are there all the time.
+    pub(super) fn of_unit(&self, u: usize) -> Option<u32> {
+        self.unit.get(u).copied().filter(|&k| k != u32::MAX)
+    }
+
+    pub(super) fn span(&self, k: u32) -> (u32, u32) {
+        self.list[k as usize]
+    }
+}
 
 /// Per device: bytes that are there all the time, and the changes of the others over the positions of the run.
 pub(super) struct Memory {
@@ -20,11 +62,14 @@ pub(super) struct Memory {
     passing: Vec<u64>,
     /// one more than the last position; 0 when nothing is held for a time
     positions: usize,
+    /// `sum[d][k]`: what is held over span `k` of a [`Spans`]; empty until the device holds such a value
+    sum: Vec<Vec<u64>>,
 }
 
 impl Memory {
     pub(super) fn new(devices: usize, positions: usize) -> Memory {
-        Memory { fixed: vec![0; devices], passing: vec![0; devices], change: vec![Vec::new(); if positions == 0 { 0 } else { devices }], positions }
+        let timed = if positions == 0 { 0 } else { devices };
+        Memory { fixed: vec![0; devices], passing: vec![0; devices], change: vec![Vec::new(); timed], positions, sum: vec![Vec::new(); timed] }
     }
 
     /// Bytes that are there all the time.
@@ -45,6 +90,25 @@ impl Memory {
         }
         c[first as usize] += bytes as i128;
         c[last as usize + 1] -= bytes as i128;
+    }
+
+    /// Bytes that are there over span `k` of `spans`: [`Memory::hold`] for many values of few spans.
+    pub(super) fn hold_over(&mut self, d: usize, bytes: u64, k: u32, spans: &Spans) {
+        let s = &mut self.sum[d];
+        if s.is_empty() {
+            s.resize(spans.list.len(), 0);
+        }
+        s[k as usize] += bytes;
+    }
+
+    /// The most a device holds at one time, after what was held over `spans` is put to its positions.
+    pub(super) fn most_with(&mut self, d: usize, spans: &Spans) -> u64 {
+        if let Some(s) = self.sum.get_mut(d).map(core::mem::take) {
+            for (&bytes, &span) in s.iter().zip(&spans.list).filter(|x| *x.0 > 0) {
+                self.hold(d, bytes, span);
+            }
+        }
+        self.most(d)
     }
 
     /// The most a device holds at one time.
@@ -146,6 +210,29 @@ impl Peak {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_added_up_by_their_spans_give_the_same_figure() {
+        let unit = |bytes: u64| crate::matching::DemandHeld { unit: 0, bytes, first: 0, last: 0 };
+        let mut held = Vec::new();
+        for i in 0..200u32 {
+            let (a, b) = (i * 7 % 13, i * 5 % 11);
+            held.push(crate::matching::DemandHeld { unit: i as usize / 4, first: a.min(b), last: a.max(b), ..unit(1 + (i as u64 * 37) % 100) });
+        }
+        let demand = Demand { units: Vec::new(), held, ..Default::default() };
+        let spans = {
+            // (the spans of the units are not needed here)
+            let mut number: Vec<(u32, u32)> = Vec::new();
+            let row = demand.held.iter().map(|h| number.iter().position(|&x| x == (h.first, h.last)).unwrap_or_else(|| { number.push((h.first, h.last)); number.len() - 1 }) as u32).collect();
+            Spans { list: number, row, unit: Vec::new() }
+        };
+        let (mut one, mut other) = (Memory::new(3, 14), Memory::new(3, 14));
+        for (i, h) in demand.held.iter().enumerate() {
+            one.hold(h.unit % 3, h.bytes, (h.first, h.last));
+            other.hold_over(h.unit % 3, h.bytes, spans.of_row(i), &spans);
+        }
+        (0..3).for_each(|d| assert_eq!(one.most(d), other.most_with(d, &spans)));
+    }
 
     #[test]
     fn the_three_ways_to_the_largest_set_alive_agree() {

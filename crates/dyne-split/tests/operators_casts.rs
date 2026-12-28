@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use dyne_split::error::ErrorCode;
-use dyne_split::onnx_run::{Dtype, Tensor};
+use dyne_split::onnx_run::{Dtype, Model, Tensor};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{infer, infer_split};
 
@@ -83,6 +83,9 @@ fn a_whole_number_that_does_not_fit_stops_with_an_error() {
     assert_eq!(result(&[cast("x", "y", INT32)], FLOAT, &[3e9]), Err(ErrorCode::BadInput));
     assert_eq!(result(&[cast("x", "y", INT64)], FLOAT, &[3e9]), Ok(vec![3e9]));
     // arithmetic of 32 bits, and of 64 bits where a number is held exactly up to 2^53
+    // (the evaluation node by node does not know which whole numbers are INT32: it leaves such a result to the graph)
+    let by_node = |x: f64| Model::from_bytes(&model_typed(&[node("Add", &["x", "x"], "y", &[])], &[], &[("x", INT32, &[1])], &["y"], false, 17)).unwrap().run(&[given(INT32, &[x])]).map(|y| y[0].data[0]).map_err(|e| e.code);
+    assert_eq!((by_node(7.0), by_node(2147483647.0)), (Ok(14.0), Err(ErrorCode::UnsupportedDtype)));
     let double = [node("Add", &["x", "x"], "y", &[])];
     let square = [node("Mul", &["x", "x"], "y", &[])];
     let big = 2147483647.0;
