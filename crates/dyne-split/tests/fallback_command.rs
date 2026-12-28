@@ -79,6 +79,9 @@ fn the_command_splits_a_model_with_a_part_for_onnx_runtime() {
         let run = run.unwrap();
         assert_eq!(run.equal_to_single, Some(true));
         assert!(run.text.contains("within 1/10000") && run.values.len() == 8, "{}", run.text);
+        // the report and the statistics name what ran the part, with its version
+        assert!(run.text.contains("were run by onnx ") && run.text.contains(" onnxruntime 1.29.0\n"), "{}", run.text);
+        assert!(run.stats_json().contains("\"fallback_runtime\":\"onnx "), "{}", run.stats_json());
     } else {
         let e = run.map(|_| ()).unwrap_err();
         assert_eq!(e.code, ErrorCode::UnsupportedOp);

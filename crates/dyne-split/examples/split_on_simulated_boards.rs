@@ -4,11 +4,10 @@
 //! network that loses and reorders messages.
 //!
 //!     (cd crates/split-actor && cargo build --release --target wasm32-unknown-unknown)
+//!     (cd crates/split-actor && cargo build --release --target wasm32-unknown-unknown --features mlp --target-dir target-mlp)
 //!     cargo run -p dyne-split --example split_on_simulated_boards
 //!
-//! Part 2 does the same for a 67-48-48-8 network on split-actor's `mlp` build (issue #407):
-//!
-//!     (cd crates/split-actor && cargo build --release --target wasm32-unknown-unknown --features mlp --target-dir target-mlp)
+//! Part 2 does the same for a 67-48-48-8 network on split-actor's `mlp` build (issue #407), the second of the two.
 //!
 //! Part 3 does the whole path in one call, `split_and_run_on_boards`, for split-actor's wave model (issue #413).
 //!
