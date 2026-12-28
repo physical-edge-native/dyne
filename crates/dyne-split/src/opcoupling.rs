@@ -1346,7 +1346,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         label[out].push(position);
                         let unit = units.assign(g, &ranges, r, i, position, true);
                         owners.push(unit as u32);
-                        units.count(unit, work.0 + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                        units.count(unit, work.0 * times + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         for &(o, n) in &rows {
                             reads(unit, i, 1, *x, first + o, n)?;
                         }
@@ -1361,7 +1361,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         label[out].push_steps(position, 0, *row);
                         owners.push_steps(unit as u32, 0, *row);
                         let work = cost(g, k, i);
-                        units.count_several(*row as u64, unit, work.0 + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                        units.count_several(*row as u64, unit, work.0 * times + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         reads(unit, i, *row, *data, i, *row)?;
                         for &from in &list[start[r_out] as usize..start[r_out + 1] as usize] {
                             reads(unit, i, *row, *updates, from as usize * row, *row)?;
