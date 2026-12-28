@@ -402,49 +402,10 @@ impl Runner for NoRunner {
 
 // ---- placing a block: the required rule, and what the plan records ----
 
-/// A runtime as a capability of a device, in the list the matcher checks (a device's sensors and runtimes are
-/// both things a unit can require of the device that runs it).
-pub fn capability(runtime: &str) -> String {
-    format!("runtime:{runtime}")
-}
-
-/// Whether a device of `class` runs ONNX Runtime when its device map says nothing about runtimes: the classes
-/// `cpu` and `gpu` do, a microcontroller does not.
-pub fn runs_by_default(class: crate::device_map::DeviceClass) -> bool {
-    matches!(class, crate::device_map::DeviceClass::Cpu | crate::device_map::DeviceClass::Gpu)
-}
-
-/// What the matcher may require of a device: its sensors, and its runtimes. `runtimes` is what the device map
-/// names for the device (`runtimes` in `device.yaml`); `None`: it names none, and the class decides
-/// ([`runs_by_default`]).
-pub fn capabilities(sensors: &[String], class: crate::device_map::DeviceClass, runtimes: Option<&[String]>) -> Vec<String> {
-    let mut out = sensors.to_vec();
-    match runtimes {
-        Some(named) => out.extend(named.iter().map(|r| capability(r))),
-        None if runs_by_default(class) => out.push(capability(RUNTIME)),
-        None => {}
-    }
-    out
-}
-
-/// Whether a device of the device graph runs ONNX Runtime: as its device map says, else by its class.
+/// Whether a device of the device graph runs ONNX Runtime: whether its runtimes in force (the device map's
+/// `runtimes`, or the default of its class) name it.
 pub fn runs(device: &crate::device_graph::GraphDevice) -> bool {
-    match &device.runtimes {
-        Some(named) => named.iter().any(|r| r == RUNTIME),
-        None => runs_by_default(device.class),
-    }
-}
-
-/// The matcher's error for a unit whose required capability no device has, when that capability is a runtime:
-/// `E_UNSUPPORTED_OP` with the unit and the reason. `None` for a sensor.
-pub fn no_runtime(unit: u64, capability: &str) -> Option<SplitError> {
-    let runtime = capability.strip_prefix("runtime:")?;
-    let mut e = with_reason(SplitError::unsupported_op([]), format!("unit {unit} is a part of the model that {runtime} runs, and no device in use has that runtime"));
-    if let Json::Object(members) = &mut e.details {
-        members.insert("unit".to_string(), Json::UInt(unit));
-    }
-    e.message = format!("no device can run unit {unit}: it needs the runtime {runtime}");
-    Some(e)
+    device.runs(RUNTIME)
 }
 
 /// The required rule before the split is made: every block needs a device that is alive, runs ONNX Runtime and
@@ -481,7 +442,7 @@ pub fn record(partitioned: &mut crate::plan::Partitioned, blocks: &[(u64, Fallba
         let Some(device) = device else {
             return Err(SplitError::plan_invalid("REQ-OPC-3", "fallback_blocks", format!("unit {unit} of a fallback block is not a unit of the plan")));
         };
-        if !device.sensors.contains(&capability(RUNTIME)) {
+        if !device.sensors.contains(&crate::matching::runtime_capability(RUNTIME)) {
             return Err(no_device(block, format!("the split put it on device {}, which does not run ONNX Runtime", device.id)));
         }
         records.push(crate::plan::FallbackRecord {
