@@ -11,7 +11,9 @@ weights under a non-commercial licence, and anything made from them, are not to 
 
 What is exported: `DepthAnything3Net.forward(x)` with x = float32 (1, VIEWS, 3, SIZE, SIZE), SIZE a multiple of
 the patch size 14, without a camera input and without the Gaussian-splat branch. Outputs: depth, depth_conf,
-extrinsics, intrinsics. Resizing and normalising the image stay outside the graph.
+extrinsics, intrinsics. Resizing and normalising the image stay outside the graph. `elements.txt` beside the
+model declares which image patch every element of the inputs and outputs belongs to, for Dyne's conversion (one
+view: the places are the grid of SIZE/14 x SIZE/14 patches; the camera's numbers have no place).
 
 Tool: `torch.onnx.export` with the TorchScript-based exporter (`dynamo=False`). It needs a PyTorch that still
 has TorchScript: written and run with torch 2.8.0 (CPU). The exporter based on `torch.export` (`dynamo=True`)
@@ -112,6 +114,11 @@ def main():
         proto = onnx.load(path)
     common.widen_float16(proto)
     common.save_with_external_weights(proto, a.out)
+    if a.views == 1:
+        with open(os.path.join(a.out, 'elements.txt'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(f'input image 3 {a.size} {a.size} {PATCH}  # {grid} x {grid} places\n')
+            for name, value in zip(OUTPUTS, expected):
+                f.write(f'output image 1 {a.size} {a.size} {PATCH}  # {name}\n' if value.size == a.size * a.size else f'output none {value.size}  # {name}\n')
     # step 4: the check against PyTorch and the record
     record = common.check_and_record(
         a.out, a.name, 'weights and code as downloaded', f'weights {a.revision}, code {a.code_revision}', expected, {'image': x.numpy()},
