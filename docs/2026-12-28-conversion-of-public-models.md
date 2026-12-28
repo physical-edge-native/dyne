@@ -1,8 +1,52 @@
 # Public models converted into small models that talk only to their neighbours
 
-Status: 2026-12-28. Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
-GraphCast (not the whole of GraphCast) are converted.
+Status: 2026-12-28. GraphCast as a whole is converted with its trained weights (first section; the check on
+further real inputs is still running). The conversions by training that follow it are not usable in place of their originals.
+ Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
+GraphCast (not the whole of GraphCast) were converted by training.
 Written by an AI assistant (Claude Code) for issue #561.
+
+## GraphCast as a whole, with its weights kept
+
+GraphCast is message passing over constant lists of edges. Such a model needs no training to be divided
+(`--convert-mode inherit`, `dyne_split::sn::inherit`): the weights and formulas stay, and only who computes what
+changes. The places are its 65,160 grid points and 10,242 mesh vertices. A small model updates its own vertices and
+computes the edges into them, in the encoder, in all 16 rounds and in the decoder, and gets the vertices across
+its interfaces from its neighbours. A grid point is on the device of its nearest mesh vertex. The global model
+computes the 1,260 edges of the three coarsest levels of the mesh: in every round it receives the values of their
+162 vertices as they are, and returns the sums, which the small models add to their own before they update.
+
+Published weights (1 degree, 13 levels, mesh 2to5), 4 devices, one inference on a real ERA5 state. The rule is
+`|got - expected| <= 1e-4 (1 + |expected|)` for each of 5,408,280 values:
+
+| compared with | largest `abs(got - expected) / (1 + abs(expected))` | values outside |
+|---|---:|---:|
+| the original in ONNX Runtime 1.29.0, one device | 4.4e-5 | 0 |
+| the original in JAX, 32 bits | 6.4e-5 | 0 |
+| the original in JAX, 64 bits | 1.5e-5 | 0 |
+
+An earlier version, which added up in 32 bits, failed on this input: 1.11e-4 from the 64-bit result, one value outside.
+Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once. Further real
+inputs are being checked, and this table is not complete until they are in it.
+
+Kind `structure_native`, all four conditions true. One inference sends 38.0 MB between the small models, 5.3 MB to the
+global model and 5.3 MB back. A cut of the vertices by their numbers would send 534 MB between them. An inference
+took about 4 minutes on four cores; making the plan took 3 s.
+
+```text
+python -m dyne_export.graphcast … --out exported/graphcast       # also writes places.txt
+dyne partition exported/graphcast/model.onnx --devices 4 --ai-mode structure-native --representatives 162 \
+    --places-file exported/graphcast/places.txt -o out/
+dyne run out/ --inputs exported/graphcast --verify-single
+```
+
+What this does not show: the devices were threads of one computer, each holding only its own rows and exchanging
+messages; no separate machines were used. The result agrees within a tolerance and not bit for bit, because the edges
+into a vertex are added up in another order. The lists of edges come from the ONNX file; the positions of the vertices
+and the number of coarse ones are declared. A model with attention between all its tokens is not of this form. The
+weights are published for non-commercial use: neither they nor the converted directory are passed on.
+
+# Conversions by training
 
 The conversion (`dyne_split::sn`) replaces a model by small models, one per device, that read the values of
 neighbouring places only, plus one global model that reads a summary of at most eight numbers per small model
@@ -10,8 +54,8 @@ and returns one correction to each. This page records what happened when the ori
 
 **What was checked.** That the procedure runs to the end on the real model's values; that the result meets the
 four conditions of the kind `structure_native`; that it runs split. No accuracy was required (`--metric-threshold
-none`): the values below are recorded, not passed. **They do not show that a converted model can stand in for its
-original. In these runs it cannot.**
+none`): the values below are recorded, not passed. **None of these converted models is usable in place of its
+original: a simple baseline does as well or better.**
 
 ## How
 
@@ -33,7 +77,7 @@ The measure is `1 - |converted - original| / |original|` (Euclidean norms) over 
 training never reads. Next to it stand answers that need no model of the input: every output's mean over the
 training pairs ("constant"), and for the weather the output of the pair before.
 
-## GraphCast, 1 degree: the processor on the mesh
+## GraphCast, 1 degree: the processor on the mesh, by training (superseded by the first section)
 
 GraphCast's inputs and outputs are per grid point; the mesh is inside, between an encoder and a decoder. The part
 converted is the message passing on the mesh (16 steps): 10,242 vertices (places), 81,900 directed edges, 512
