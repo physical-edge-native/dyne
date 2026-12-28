@@ -52,6 +52,13 @@ Choices marked *provisional* wait for the maintainer.
     `--replicas`, `--allow-no-fallback`). *Provisional:* made at every split, a split for one device would stop
     with `E_NO_FALLBACK`.
 
+11. **Losing the global component's device is degraded operation** (*provisional*). If no other device can hold it,
+    the fallback plan has no global component, lists its units as suspended (reason `global`) and says so in a
+    `W_DEGRADED` decision; the plan's `kind` stays, because it is about the structure. Only an ordinary unit
+    without a place makes the device a single point of failure.
+12. **Values that were made up are part of the record.** They cannot be computed again, so without them a replay
+    across a reconstruction would differ. In the realtime mode the record also keeps when each message arrived.
+
 ## Limits
 
 - The self-healing run computes heat problems and coupling graphs given without a model (each unit counts its
@@ -64,4 +71,8 @@ Choices marked *provisional* wait for the maintainer.
   suspended yet, and `dyne verify` does not read a plan with suspended units yet.
 - The loss of the global component's actor alone is run for an iterated solve (`dyne run --runtime` on a poisson
   problem); the step-by-step run (`HealRun`) only tracks it (`W_DEGRADED` from the notice to the switch).
-- In the realtime mode a lost message is counted; the receiver's use of the last value is not simulated here.
+- In the realtime mode the built-in solvers (heat, wave, vibration, lattice Boltzmann) use the last value that has
+  arrived, with the latency of each way; a carried quantity (`advection_upwind`) and the stand-in update of a graph
+  still take every message as in time.
+- A problem with a voxel file does not run under self-healing.
+- One loss at a time is prepared for. A second loss while the global component is away stops the run.

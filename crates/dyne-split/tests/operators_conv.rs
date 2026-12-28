@@ -455,7 +455,69 @@ fn resizing_by_the_nearest_element_and_by_interpolation() {
     let t = input(&[1, 1, 5, 3], 2, true);
     check_split(&g, &[x.clone()], &[t.clone()]);
     check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
-    // cubic interpolation is refused
-    let cubic = model(&[node("Resize", &["x", "", "scales"], "y", &[str_attr("mode", "cubic")])], &[tensor("scales", &[4], &[1.0, 1.0, 2.0, 2.0], true)], &[1, 1, 2, 2], true);
-    assert_eq!(OpGraph::from_onnx(&cubic, &[]).unwrap_err().code, ErrorCode::BadInput);
+}
+
+/// The expected values are ONNX Runtime 1.29.0's (CPU, optimisations off, one thread) for the same models.
+#[test]
+fn resizing_by_cubic_interpolation() {
+    let x = Tensor::new(Dtype::F32, vec![1, 1, 3, 4], vec![1.0, 2.0, 4.0, 8.0, 3.0, 5.0, 9.0, 2.0, 0.0, 1.0, 7.0, 6.0]).unwrap();
+    let resize = |attrs: &[Vec<u8>], scales: &[f64]| {
+        let attrs = [&[str_attr("mode", "cubic")], attrs].concat();
+        OpGraph::from_onnx(&model(&[node("Resize", &["x", "", "scales"], "y", &attrs)], &[tensor("scales", &[4], scales, false)], &[1, 1, 3, 4], false), &[]).unwrap()
+    };
+    let cases: [(OpGraph, &[usize], &[f64]); 4] = [
+        (
+            resize(&[], &[1.0, 1.0, 1.0, 1.5]),
+            &[1, 1, 3, 6],
+            &[0.9131949, 1.3125, 2.3044014, 3.3831034, 6.1875, 8.347222, 2.82639, 3.625, 5.8692136, 9.068287, 5.875, 1.3923628, -0.08680558, -0.0625, 1.9652803, 6.243057, 7.0625, 5.9131956],
+        ),
+        // 4 * 1.05 is 4 again: the size of that axis stays and the positions still move
+        (resize(&[], &[1.0, 1.0, 0.7, 1.05]), &[1, 1, 2, 4], &[1.4409288, 2.5018287, 4.665287, 6.5403023, 1.1213641, 2.215883, 7.7208443, 4.896534]),
+        (
+            resize(&[int_attr("exclude_outside", 1), float_attr("cubic_coeff_a", -0.5)], &[1.0, 1.0, 1.4, 0.8]),
+            &[1, 1, 4, 3],
+            &[0.94668806, 2.3414085, 6.9317918, 2.4294043, 5.2082515, 5.32168, 2.465677, 6.1773367, 4.816596, 0.041006524, 3.1914063, 6.567789],
+        ),
+        (
+            resize(&[str_attr("coordinate_transformation_mode", "align_corners")], &[1.0, 1.0, 1.0, 1.5]),
+            &[1, 1, 3, 6],
+            &[1.0, 1.3959997, 2.3520029, 3.2880006, 5.768, 8.0, 3.0, 3.7919986, 6.064002, 9.016001, 6.715998, 2.0, 0.0, -0.03600025, 2.1760025, 6.064, 7.26, 6.0],
+        ),
+    ];
+    for (k, (g, dims, want)) in cases.iter().enumerate() {
+        let y = &infer(g, &[x.clone()]).unwrap()[0];
+        assert_eq!(y.dims, *dims, "case {k}");
+        for (a, b) in y.data.iter().zip(*want) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "case {k}: {a} and {b}");
+        }
+    }
+}
+
+/// A position embedding of another size than the image's, as vision transformers store it: it is interpolated from
+/// the weights alone and then added. A training step reaches it through the interpolation.
+#[test]
+fn an_interpolated_weight_is_split_and_trained() {
+    let of = |wide: bool| {
+        let nodes = [
+            node("Resize", &["embedding", "", "scales"], "moved", &[str_attr("mode", "cubic")]),
+            node("Reshape", &["moved", "tokens"], "rows", &[]),
+            node("Transpose", &["rows"], "positions", &[ints_attr("perm", &[1, 0])]),
+            node("Add", &["x", "positions"], "h", &[]),
+            node("MatMul", &["h", "w"], "y", &[]),
+        ];
+        let constants = [tensor("embedding", &[1, 2, 5, 5], &numbers(1, 50), wide), tensor("scales", &[4], &[1.0, 1.0, 0.62, 0.62], wide), int_tensor("tokens", &[2], &[2, 9]), tensor("w", &[2, 3], &numbers(2, 6), wide)];
+        OpGraph::from_onnx(&model(&nodes, &constants, &[9, 2], wide), &[]).unwrap()
+    };
+    for wide in [true, false] {
+        let g = of(wide);
+        let (x, t) = (input(&[9, 2], 3, wide), input(&[9, 3], 4, wide));
+        check_split(&g, &[x.clone()], &[t.clone()]);
+        if wide {
+            check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
+        }
+    }
+    // an element-by-element operator on weights alone has no point to belong to
+    let nodes = [node("Neg", &["w"], "minus", &[]), node("MatMul", &["x", "minus"], "y", &[])];
+    let e = OpGraph::from_onnx(&model(&nodes, &[tensor("w", &[2, 3], &numbers(2, 6), true)], &[9, 2], true), &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadInput);
 }

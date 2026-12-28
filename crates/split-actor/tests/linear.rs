@@ -231,3 +231,72 @@ fn the_modules_never_send_more_than_the_flux_form_counts() {
     // the other way round the faces' fluxes come from the outer part, whose units have one cut face each
     assert_eq!(bytes_of(block(1)), (8 * (8 + 9), 8 * (8 + 9)));
 }
+
+/// The call `dyne partition` makes: files and hashes for the microcontrollers' parts, in the update the plan's
+/// number formats ask for; without the built solver, no artifact and a line that says so.
+#[test]
+fn an_output_directory_with_modules_for_the_microcontrollers() {
+    use dyne_split::builtin_run::run_builtin_single;
+    use dyne_split::device_map::DeviceMapInput;
+    use dyne_split::entries::builtin_template;
+    use dyne_split::matching::Settings;
+    use dyne_split::part_module::{run_modules_of, write_modules};
+    use dyne_split::plan::{partition_instance, PartitionPlan, PlanOptions};
+    let file = parse("[problem]\nkind = \"heat\"\ngrid = [30]\nspacing = 1\ndt = 1\nsteps = 80\n[coefficients]\nalpha = 0.3\n").unwrap();
+    let one = run_builtin_single("heat", &file.instance, &file.initial_state().unwrap(), 80).unwrap().pop().unwrap();
+    let made = |devices: [&str; 3]| {
+        let mut y = String::from("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [a, b, c]\ndevices:\n");
+        for (id, d) in ["a", "b", "c"].iter().zip(devices) {
+            y.push_str(&format!("  - {{id: {id}, {d}, flops: 1000000000, memory_bytes: 1000000}}\n"));
+        }
+        let map = DeviceMapInput::from_yaml(&y).unwrap();
+        partition_instance(&builtin_template("heat").unwrap(), &file.instance, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()))
+    };
+    let dir = std::env::temp_dir().join(format!("dyne-modules-{}", std::process::id()));
+    let actor = actor();
+    for (name, devices, module_parts) in [
+        ("f64", ["class: mcu"; 3], 3usize),
+        ("fixed", ["class: mcu, numeric: q15.16"; 3], 3),
+        ("mixed", ["class: mcu, numeric: q15.16", "class: cpu", "class: mcu"], 2),
+        ("none", ["class: cpu"; 3], 0),
+    ] {
+        let out = dir.join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let before = made(devices);
+        let (after, text) = write_modules(before.clone(), &file, Some(&actor), &out).unwrap_or_else(|e| panic!("{name}: {}", e.to_json()));
+        assert_eq!(text.lines().count(), module_parts, "{name}: {text}");
+        if module_parts == 0 {
+            assert_eq!(after, before);
+        }
+        // what the plan says is what is there, and survives plan.json
+        let plan = PartitionPlan::from_json(&after.plan.to_json()).unwrap();
+        for (i, part) in plan.parts.iter().enumerate() {
+            let path = part.artifact.as_ref().unwrap();
+            if part.target.0 == "mcu" {
+                assert_eq!(*path, format!("parts/part-{i:04}.wasm"));
+                assert_eq!(part.artifact_sha256.as_deref(), Some(sha256_hex(&std::fs::read(out.join(path)).unwrap()).as_str()));
+                assert!(after.artifacts.iter().all(|(p, _)| !p.contains(&format!("part-{i:04}"))));
+            } else {
+                assert!(path.ends_with(".json") && after.artifacts.iter().any(|(p, _)| p == path));
+            }
+        }
+        let values = run_modules_of(&out, &plan, 80).unwrap();
+        match name {
+            "f64" => assert!(same_bits(&values.unwrap(), &one)),
+            "fixed" => {
+                let worst = values.unwrap().iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(worst > 0.0 && worst < 80.0 * 4.0 / 65536.0, "{worst}");
+            }
+            _ => assert!(values.is_none()),
+        }
+        if name == "f64" {
+            std::fs::write(out.join("parts/part-0001.wasm"), b"other").unwrap();
+            assert!(run_modules_of(&out, &plan, 80).is_err());
+        }
+        // without the solver
+        let (without, text) = write_modules(before, &file, None, &out).unwrap();
+        assert_eq!(text.matches("has no artifact").count(), module_parts);
+        assert!(without.plan.parts.iter().all(|p| p.artifact.is_none() == (p.target.0 == "mcu") && p.artifact.is_none() == p.artifact_sha256.is_none()));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
