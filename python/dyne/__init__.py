@@ -31,7 +31,7 @@ import os
 import shutil
 import subprocess
 
-__all__ = ["DyneError", "Partitioned", "binary", "analyze", "partition", "train", "resource", "run", "verify", "onnx_coverage",
+__all__ = ["DyneError", "Partitioned", "binary", "analyze", "partition", "train", "resource", "run", "verify", "replay", "replace", "onnx_coverage",
            "onnx_coverage_by_task", "CONVERSION"]
 
 
@@ -105,9 +105,18 @@ def _call(*args):
         raise DyneError("E_BAD_INPUT", "dyne ended with status %d: %s" % (done.returncode, err)) from None
 
 
-def analyze(input, output):
-    """`dyne analyze <input> -o <output>`: writes the input's coupling graph. Returns what the command printed."""
-    return _call("analyze", input, "-o", output)
+def analyze(input, output, grain=None, input_shape=None):
+    """`dyne analyze <input> -o <output>`: writes the input's coupling graph. Returns what the command printed.
+    `grain` and `input_shape` are for an ONNX model, as in `partition`."""
+    return _call("analyze", input, "-o", output, *_options([("grain", grain)] + _shapes(input_shape)))
+
+
+def _shapes(input_shape):
+    if isinstance(input_shape, dict):
+        shapes = ["{}={}".format(name, ",".join(str(d) for d in dims)) for name, dims in input_shape.items()]
+    else:
+        shapes = [] if input_shape is None else [",".join(str(d) for d in input_shape)]
+    return [("input_shape", shape) for shape in shapes]
 
 
 def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
@@ -131,12 +140,8 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
     args = ["partition", input, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
-    if isinstance(input_shape, dict):
-        shapes = ["{}={}".format(name, ",".join(str(d) for d in dims)) for name, dims in input_shape.items()]
-    else:
-        shapes = [] if input_shape is None else [",".join(str(d) for d in input_shape)]
     args += _options([("mode", mode), ("ai_mode", ai_mode), ("task", task), ("train_guarantee", train_guarantee)])
-    args += _options([("input_shape", shape) for shape in shapes])
+    args += _options(_shapes(input_shape))
     args += _options([("grain", grain), ("recurrent", recurrent), ("allow_unverified", allow_unverified),
                       ("allow_suspended", allow_suspended), ("fallback", fallback), ("batch", batch),
                       ("optimizer", optimizer), ("actor", actor), ("recovery", recovery),
@@ -236,9 +241,24 @@ def run(directory, steps=None, verify_single=False, input_seed=None, stats=None,
     return _call(*args)
 
 
-def verify(directory):
-    """`dyne verify <directory>`: checks the plan against its graph and files. Returns what the command printed."""
-    return _call("verify", directory)
+def verify(directory, plan=None):
+    """`dyne verify <directory>`: checks the plan against its graph and files. Returns what the command printed.
+    `plan` is the path, inside the directory, of one of its fallback plans to check instead."""
+    return _call("verify", directory, *_options([("plan", plan)]))
+
+
+def replay(record, compare=None, stats=None):
+    """`dyne replay <record>`: computes a recorded run again on this computer and compares its states with the
+    record's own, or with those of the record `compare`. Returns the result as a dict: `steps`, and
+    `first_difference`, `None` or `{"step": S, "part": P}`."""
+    return json.loads(_call("replay", record, *_options([("compare", compare), ("stats", stats)])).splitlines()[-1])
+
+
+def replace(directory, part, artifact=None, solver=None, allow_unverified=False):
+    """`dyne replace <directory> --part <part>`: puts another description (`artifact`) or another solver (`solver`)
+    in a part's place; give one of the two. Returns what the command printed."""
+    return _call("replace", directory, *_options([("part", part), ("artifact", artifact), ("solver", solver),
+                                                  ("allow_unverified", allow_unverified)]))
 
 
 def onnx_coverage(model):

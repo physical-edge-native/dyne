@@ -191,6 +191,29 @@ class DyneFromPython(unittest.TestCase):
             self.assertEqual(made.plan_json, read(os.path.join(by_command, "plan.json")), words)
         self.assertEqual(sorted(os.listdir(by_python)), sorted(os.listdir(by_command)))
 
+    def test_replay_replace_and_a_fallback_plan(self):
+        out, record = os.path.join(self.dir, "healing"), os.path.join(self.dir, "record")
+        made = dyne.partition(self.heat, self.map, out, recovery="rollback", checkpoint_interval=2)
+        fallback = made.plan["fallbacks"][0]
+        self.assertIn("is valid", dyne.verify(out, plan=fallback["plan"]))
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.verify(out, plan="fallback/none.json")
+        self.assertEqual(e.exception.code, "E_PLAN_INVALID")
+        dyne.run(out, steps=4, record=record)
+        again = dyne.replay(record)
+        self.assertEqual((again["first_difference"], again["steps"]), (None, 4))
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.replace(out, 0)
+        self.assertEqual(e.exception.code, "E_BAD_INPUT")
+
+    def test_analyze_at_a_grain(self):
+        model = os.path.join(self.dir, "chain.onnx")
+        with open(model, "wb") as f:
+            f.write(onnx_model(["Relu", "Neg"], 4))
+        graph = os.path.join(self.dir, "chain.dcg")
+        fine = dyne.analyze(model, graph, grain="element", input_shape={"v0": [1, 4]})
+        self.assertNotEqual(fine, dyne.analyze(model, graph, grain="axis:0", input_shape={"v0": [1, 4]}))
+
     def test_outputs_and_inputs_of_a_model(self):
         model, out = os.path.join(self.dir, "chain.onnx"), os.path.join(self.dir, "out")
         with open(model, "wb") as f:
