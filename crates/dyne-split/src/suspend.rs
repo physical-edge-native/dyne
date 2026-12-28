@@ -160,6 +160,7 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
     let reduced = if shared.is_empty() { reduced } else { reduced.with_shared(shared).map_err(|e| SplitError::bad_input(e.place.clone(), e.reason.clone()))? };
     let held: Vec<crate::coupling::Held> = graph.held().iter().filter_map(|h| Some(crate::coupling::Held { unit: *new.get(&h.unit)?, ..*h })).collect();
     let reduced = if held.is_empty() { reduced } else { reduced.with_held(held).map_err(bad)? };
+    let reduced = reduced.with_weights(graph.weights().to_vec()).map_err(bad)?;
     Ok((reduced, old))
 }
 

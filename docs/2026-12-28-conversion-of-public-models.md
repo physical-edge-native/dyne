@@ -40,12 +40,16 @@ The value outside is ONNX Runtime's own rounding error; the converted model is c
 reference is. Whether that counts as agreement depends on the reference chosen; the rule was not changed here.
 
 An earlier version, which added up in 32 bits, failed by its own error: 1.11e-4 from the 64-bit result on window 1.
-Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once. The same inputs
-on four devices in a line, another division, are still being run.
+Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once.
 
-Kind `structure_native`, all four conditions true. One inference sends 38.0 MB between the small models, 5.3 MB to the
+These runs used a division made before the partitioner's graph held the grid points as units of their own (38.0 MB
+between the small models instead of 37.9). The six inputs on the present division, and on four devices in a line, are
+still being run.
+
+Kind `structure_native`, all four conditions true. One inference sends 37.9 MB between the small models, 5.3 MB to the
 global model and 5.3 MB back. A cut of the vertices by their numbers would send 534 MB between them. An inference
-took about 4 minutes on four cores; making the plan took 3 s.
+took about 4 minutes on four cores; making the plan took 5 s.
+`dyne verify` accepts the directory.
 
 ```text
 python -m dyne_export.graphcast … --out exported/graphcast       # also writes places.txt
