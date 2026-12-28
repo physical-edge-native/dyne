@@ -95,9 +95,9 @@ pub fn train_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64,
 }
 
 /// [`train_step`] with the points spread over devices (`device_of_point`): the same bits for every assignment.
-pub fn train_step_split(
+pub fn train_step_split<'a>(
     g: &OpGraph,
-    device_of_point: &[usize],
+    device_of_point: impl Into<crate::oprun::Devices<'a>>,
     inputs: &[Tensor],
     targets: &[Tensor],
     rate: f64,
@@ -124,7 +124,7 @@ pub fn difference(reference: &Step, step: &Step) -> Difference {
 }
 
 /// SHA-256 of the parameters' eight-byte numbers, in the order of [`OpGraph::params`].
-fn digest(g: &OpGraph) -> SplitResult<String> {
+pub(crate) fn digest(g: &OpGraph) -> SplitResult<String> {
     let mut hash = crate::sha256::Sha256::new();
     for &v in &g.params {
         if let Kind::Const { data, .. } = &g.values[v].kind {
@@ -137,7 +137,7 @@ fn digest(g: &OpGraph) -> SplitResult<String> {
 }
 
 /// `g` with the parameters `updated`, which move into it.
-fn advanced(mut g: OpGraph, updated: Vec<Tensor>) -> OpGraph {
+pub(crate) fn advanced(mut g: OpGraph, updated: Vec<Tensor>) -> OpGraph {
     let params = g.params.clone();
     for (v, t) in params.into_iter().zip(updated) {
         g.values[v].kind = Kind::Const { data: t.data.into(), param: true };

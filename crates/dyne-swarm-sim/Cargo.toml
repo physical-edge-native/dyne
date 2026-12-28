@@ -7,6 +7,6 @@ repository = "https://github.com/physical-edge-native/dyne"
 description = "Swarm (flocking) demo rebuilt on dyne-core and dyne-wire"
 
 [dependencies]
-wasmi = "0.47"
+wasmi = { version = "0.47", default-features = false, features = ["std"] }
 dyne-core = { path = "../dyne-core" }
 dyne-wire = { path = "../dyne-wire" }

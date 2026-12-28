@@ -145,8 +145,9 @@ impl Graph {
     }
 }
 
-/// `rounds` rounds on the mesh alone: 5 values in and 2 out per vertex.
-fn on_the_mesh(rounds: usize) -> Vec<u8> {
+/// `rounds` rounds on the mesh alone: 5 values in and 2 out per vertex. With `keep_edges` the edges' values go on
+/// from round to round; without, every round starts from its own features of the edges.
+fn on_the_mesh(rounds: usize, keep_edges: bool) -> Vec<u8> {
     let (v, edges) = mesh();
     let mut g = Graph::default();
     g.lists("mesh", &edges);
@@ -157,7 +158,12 @@ fn on_the_mesh(rounds: usize) -> Vec<u8> {
     for _ in 0..rounds {
         let (new, sum) = g.round(&e, &x, &x, "mesh", v.len());
         x = g.update(&x, &sum);
-        e = g.op("Add", &[&e, &new], &[]);
+        if keep_edges {
+            e = g.op("Add", &[&e, &new], &[]);
+        } else {
+            let features = g.weights(&[edges.len(), WIDTH], 1.0);
+            e = g.op("Tanh", &[&features], &[]);
+        }
     }
     let y = g.network(&x, WIDTH, 2, false);
     model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(v.len()), Some(5)] }], &[&y], false, 18)
@@ -224,7 +230,7 @@ fn original(path: &Path, x: &Tensor) -> Vec<Block> {
 fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model() {
     let dir = scratch("mesh");
     let path = dir.join("m.onnx");
-    std::fs::write(&path, on_the_mesh(3)).unwrap();
+    std::fs::write(&path, on_the_mesh(3, true)).unwrap();
     let program = Program::from_onnx(&path).unwrap();
     let (vertices, edges) = (program.vertex_spaces(), program.edge_spaces());
     assert_eq!((vertices.len(), edges.len(), program.rounds()), (1, 1, 3));
@@ -268,19 +274,23 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
 fn edges_between_devices_that_do_not_talk_go_to_the_global_model() {
     let dir = scratch("row");
     let path = dir.join("m.onnx");
-    std::fs::write(&path, on_the_mesh(2)).unwrap();
+    std::fs::write(&path, on_the_mesh(2, false)).unwrap();
     // four devices in a row, each wired to the next
     let mut yaml = "version: 1\nnetworks:\n".to_string();
     (0..3).for_each(|k| yaml += &format!("  - id: w{k}\n    kind: wired\n    devices: [d{k}, d{}]\n", k + 1));
     yaml += "devices:\n";
     (0..4).for_each(|k| yaml += &format!("  - id: d{k}\n    class: cpu\n"));
-    let s = Settings { representatives: 12, representative_limit: Rational::ONE, ..Settings::default() };
+    // the limit is one on the declared vertices: 12 of 162, whatever the devices add
+    let s = Settings { representatives: 12, ..Settings::default() };
     let c = convert(Program::from_onnx(&path).unwrap(), &[], &DeviceMapInput::from_yaml(&yaml).unwrap(), &s).unwrap();
     let x = input(&[162, 5], 8, false);
     let (got, sent) = c.run(&[block(&x)], Options::default()).unwrap();
     assert!(worst_difference(&got, &original(&path, &x)) <= TOLERANCE);
     let beyond = c.plan.global.as_ref().unwrap().representative.unwrap();
-    assert_eq!(beyond.edges > 60, !c.decided.dropped.is_empty());
+    // each round has rows of its own for the edges, and an edge still counts once
+    assert_eq!(c.program.edge_spaces().len(), 2);
+    let apart: usize = c.decided.dropped.len();
+    assert!(beyond.edges <= 60 + 2 * apart as u64 && beyond.edges >= 60, "{} edges, {apart} pairs apart", beyond.edges);
     assert_eq!(c.kind, PlanKind::StructureNative);
     assert!(sent.between.keys().all(|&(a, b)| c.decided.are_neighbors(a, b)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -312,6 +322,17 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         let near = (300..462).min_by(|&a, &b| d2(&positions[k], &positions[a]).total_cmp(&d2(&positions[k], &positions[b]))).unwrap();
         assert_eq!(part[k], part[near], "point {k}");
     }
+    // the plan counts the 462 places, the graph has the 162 vertices the split was made on; a place in no part and
+    // a device twice are found all the same
+    assert!(dyne_split::commands::verify(&out).unwrap().contains("the other rules were not evaluated"));
+    let good = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    for change in [|p: &mut dyne_split::plan::PartitionPlan| p.parts[0].units[0].0 += 1, |p: &mut dyne_split::plan::PartitionPlan| p.parts[1].device = p.parts[0].device.clone()] {
+        let mut wrong = plan.clone();
+        change(&mut wrong);
+        std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+        assert!(dyne_split::commands::verify(&out).is_err());
+    }
+    std::fs::write(out.join("plan.json"), good).unwrap();
     // every edge is computed once
     for e in program.edge_spaces() {
         let mut all: Vec<u32> = division.parts.iter().chain(&division.global).flat_map(|w| w.rows[e].iter().copied()).collect();
@@ -325,6 +346,14 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     assert!(printed.contains("weights inherited: 4 small models, 4 rounds") && printed.trim_end().ends_with("yes"), "{printed}");
     let got = block(&Tensor::from_file(dir.join("output_0.pb")).unwrap());
     assert!(worst_difference(&[got], &original(&path, &x)) <= TOLERANCE);
+    // a folder of folders of inputs
+    for name in ["2", "10"] {
+        std::fs::create_dir_all(dir.join("sets").join(name)).unwrap();
+        std::fs::copy(dir.join("input_0.pb"), dir.join("sets").join(name).join("input_0.pb")).unwrap();
+    }
+    let printed = dyne_split::commands::main(&["run", &s(&out), "--inputs", &s(&dir.join("sets")), "--outputs", &s(&dir.join("res"))].map(str::to_string)).unwrap();
+    assert!(printed.contains("2 inferences"), "{printed}");
+    assert_eq!(std::fs::read(dir.join("res/10/output_0.pb")).unwrap(), std::fs::read(dir.join("output_0.pb")).unwrap());
     // the parts compute with the model's own weights: there is nothing to put another solver for
     let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
     for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {

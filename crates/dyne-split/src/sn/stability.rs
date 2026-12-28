@@ -187,6 +187,26 @@ pub fn record(gain: &Result<Gain, String>) -> Stability {
     }
 }
 
+/// The name of the entry that says an unverified result was allowed when the conversion was made.
+const ALLOWED: &str = "allowed";
+
+/// Records in a plan that is not verified that this was allowed (`--allow-unverified`).
+pub fn allow(stability: &mut Stability) {
+    if stability.status != "verified" {
+        stability.evidence.push((ALLOWED.to_string(), "--allow-unverified".to_string()));
+    }
+}
+
+/// Whether a converted model may be fed its own output again and again: its stability was verified, or running it
+/// unverified was allowed when it was made. `E_STABILITY_UNVERIFIED` otherwise.
+pub fn repeated(stability: &Stability) -> SplitResult<()> {
+    let allowed = stability.evidence.iter().any(|(k, _)| k == ALLOWED);
+    if stability.status == "verified" || allowed {
+        return Ok(());
+    }
+    Err(SplitError::stability_unverified("more than one step feeds the model its own output, and its stability was not shown: run one step (--steps 1), or convert with --recurrent (which examines it) or with --allow-unverified"))
+}
+
 /// `E_STABILITY_UNVERIFIED` for a record that is not `verified`, unless unverified results are allowed.
 pub fn require(stability: &Stability, allow_unverified: bool) -> SplitResult<()> {
     if stability.status == "verified" || allow_unverified {
