@@ -111,33 +111,90 @@ pub fn flux_form(net: &Network) -> FluxForm {
 }
 
 /// The stability record of a heat problem in `dims` dimensions with a part whose faces' fluxes come from `net`.
-/// `classical` is the plan's record before the replacement.
+/// `classical` is the record of the problem's own solver.
 pub fn stability(net: &Network, dims: usize, classical: &Stability) -> Stability {
+    stability_of(&[(0, net)], dims, classical)
+}
+
+/// [`stability`] for all replaced parts (their numbers and networks) together: verified when every one of them is
+/// shown to be stable. With more than one the evidence names the part.
+pub fn stability_of(replaced: &[(usize, &Network)], dims: usize, classical: &Stability) -> Stability {
     let limit = Rational::new(1, 2 * dims.max(1) as u128).expect("not zero");
     let mut evidence = vec![("dimensions".to_string(), dims.to_string()), ("limit 1/(2d) (must not exceed)".to_string(), limit.text())];
-    let shown = match flux_form(net) {
-        FluxForm::Proportional { k } => {
-            evidence.push(("form".to_string(), "F = k (u_a - u_b)".to_string()));
-            evidence.push(("k".to_string(), k.text()));
-            k <= limit
-        }
-        FluxForm::Passive { slope } => {
-            evidence.push(("form".to_string(), "(u_a - u_b) F >= 0".to_string()));
-            evidence.push(("slope (upper bound)".to_string(), slope.text()));
-            slope <= limit
-        }
-        FluxForm::Unknown(why) => {
-            evidence.push(("form".to_string(), "flux form only: the total is kept, stability is not shown".to_string()));
-            evidence.push(("reason".to_string(), why));
-            false
-        }
-    };
+    let mut shown = true;
+    for (part, net) in replaced {
+        let mut say = |what: &str, value: String| evidence.push((if replaced.len() > 1 { format!("part {part}: {what}") } else { what.to_string() }, value));
+        shown &= match flux_form(net) {
+            FluxForm::Proportional { k } => {
+                say("form", "F = k (u_a - u_b)".to_string());
+                say("k", k.text());
+                k <= limit
+            }
+            FluxForm::Passive { slope } => {
+                say("form", "(u_a - u_b) F >= 0".to_string());
+                say("slope (upper bound)", slope.text());
+                slope <= limit
+            }
+            FluxForm::Unknown(why) => {
+                say("form", "flux form only: the total is kept, stability is not shown".to_string());
+                say("reason", why);
+                false
+            }
+        };
+    }
     let classical_ok = classical.status == "verified";
     evidence.push(("classical parts".to_string(), format!("{} ({})", classical.status, classical.method)));
     for (k, v) in &classical.evidence {
         evidence.push((format!("classical parts: {k}"), v.clone()));
     }
     Stability { status: if shown && classical_ok { "verified" } else { "unverified" }.to_string(), method: "flux_form".to_string(), evidence }
+}
+
+/// What `plan` says of its solvers, made again from the parts' descriptions, the networks and `problem.toml`: every
+/// part's solver, the stability of all of them together, the reference the bits equal, and the kind. With no part
+/// replaced that is what the split of the problem said. To be called when a part's description was exchanged, and by a
+/// check of the plan.
+pub fn claims_from_files(dir: &Path, plan: &PartitionPlan) -> SplitResult<PartitionPlan> {
+    let text = read_text(&dir.join("problem.toml"))?;
+    let file = crate::problem_file::parse(&text).map_err(SplitError::from)?;
+    let mut out = plan.clone();
+    for (k, p) in out.parts.iter_mut().enumerate() {
+        if let Some((solver, _)) = described(dir, plan, k)? {
+            p.solver = solver;
+        }
+    }
+    let networks = solvers(dir, &out)?;
+    set_claims(&mut out, &file, networks.as_deref().unwrap_or(&[]))?;
+    Ok(out)
+}
+
+/// The claims of a plan whose part `k` is computed by `networks[k]` (`None`: by the problem's own solver).
+fn set_claims(plan: &mut PartitionPlan, file: &crate::problem_file::ProblemFile, networks: &[Option<Network>]) -> SplitResult<()> {
+    let classical = crate::plan::instance_stability(&file.template(), &file.instance, true)?.0;
+    let replaced: Vec<(usize, &Network)> = networks.iter().enumerate().filter_map(|(k, n)| Some((k, n.as_ref()?))).collect();
+    plan.guarantees.stability = if replaced.is_empty() { classical } else { stability_of(&replaced, file.instance.grid.len(), &classical) };
+    // with another solver in one part the run equals the same mixture on one device, not the original solver
+    plan.guarantees.equivalence_reference = (!replaced.is_empty()).then(|| crate::plan::SAME_SOLVERS.to_string());
+    plan.kind = plan.structure_native.kind(plan.keeps_the_original()).to_string();
+    Ok(())
+}
+
+/// The solver part `k`'s description names, and the SHA-256 of its network when it has one. `None` for a part without
+/// a description that can be read (a module). `E_PLAN_INVALID` for a description that is not the plan's.
+fn described(dir: &Path, plan: &PartitionPlan, k: usize) -> SplitResult<Option<(String, Option<String>)>> {
+    let Some(name) = plan.parts[k].artifact.as_ref().filter(|a| !a.ends_with(".wasm")) else { return Ok(None) };
+    let text = read_text(&dir.join(name))?;
+    if plan.parts[k].artifact_sha256.as_deref() != Some(crate::sha256::sha256_hex(text.as_bytes()).as_str()) {
+        return Err(SplitError::plan_invalid("REQ-PLAN-1", name, "the part's description is not the one the plan was written with (its SHA-256 differs)"));
+    }
+    let v = crate::json::parse(&text).map_err(|e| SplitError::bad_input(name, format!("{e:?}")))?;
+    let member = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let Some(solver) = member("solver") else { return Ok(None) };
+    let network = match member("network") {
+        None => None,
+        Some(_) => Some(member("network_sha256").ok_or_else(|| SplitError::bad_input(name, "a network without \"network_sha256\""))?),
+    };
+    Ok(Some((solver, network)))
 }
 
 /// The form a part of the heat solver exchanges in, and the form a network would exchange in, as the details
@@ -384,6 +441,9 @@ fn load(bytes: &[u8], place: &str) -> SplitResult<Network> {
 pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -> SplitResult<String> {
     let plan_path = dir.join("plan.json");
     let mut plan = PartitionPlan::from_json(&read_text(&plan_path)?)?;
+    if plan.mode != "exact" {
+        return Err(SplitError::mode_unsupported("replace", "the run with a network in one part is an exact one; this plan is for the realtime mode"));
+    }
     if part >= plan.parts.len() {
         return Err(SplitError::bad_input("--part", format!("the plan has {} parts", plan.parts.len())));
     }
@@ -398,7 +458,11 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -
     let bytes = std::fs::read(solver).map_err(|e| SplitError::io(solver, &e))?;
     let net = load(&bytes, &solver.display().to_string())?;
     check_interface(&net, &plan, part)?;
-    let record = stability(&net, file.instance.grid.len(), &plan.guarantees.stability);
+    // together with the parts that were replaced before, and the problem's own record for the others
+    let mut networks = solvers(dir, &plan)?.unwrap_or_else(|| vec![None; plan.parts.len()]);
+    networks[part] = Some(net);
+    set_claims(&mut plan, &file, &networks)?;
+    let record = plan.guarantees.stability.clone();
     if record.status != "verified" && !allow_unverified {
         let why = record.evidence.iter().find(|(k, _)| k == "reason").map(|(_, v)| v.clone()).unwrap_or_else(|| {
             "the flux's coefficient or slope exceeds 1/(2d), or the classical parts were not verified".to_string()
@@ -417,15 +481,20 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -
         return Err(SplitError::bad_input(relative, "the part's description does not name its solver once"));
     }
     let network_sha = crate::sha256::sha256_hex(&bytes);
+    // an earlier replacement of this part goes with its solver
+    let mut old = old;
+    for key in ["network", "network_sha256"] {
+        if let Some(at) = old.find(&format!(",\"{key}\":\"")) {
+            let value = at + key.len() + 5;
+            let end = value + old[value..].find('"').ok_or_else(|| SplitError::bad_input(&relative, "the part's description is not of its form"))? + 1;
+            old.replace_range(at..end, "");
+        }
+    }
     let new = old.replace(&from, &format!("\"solver\":\"neural\",\"network\":\"{}\",\"network_sha256\":\"{network_sha}\"", solver_path(part)));
     let before = plan.parts[part].artifact_sha256.clone().unwrap_or_default();
     let after = crate::sha256::sha256_hex(new.as_bytes());
     plan.parts[part].solver = "neural".to_string();
     plan.parts[part].artifact_sha256 = Some(after.clone());
-    plan.guarantees.stability = record.clone();
-    // one part's solver is another now: the run equals the same mixture on one device, not the original solver
-    plan.guarantees.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
-    plan.kind = plan.structure_native.kind(plan.keeps_the_original()).to_string();
     std::fs::create_dir_all(dir.join("parts")).map_err(|e| SplitError::io(&dir.join("parts"), &e))?;
     crate::error::write_file_atomic(dir.join(solver_path(part)), &bytes)?;
     crate::error::write_file_atomic(dir.join(&relative), new.as_bytes())?;
@@ -434,21 +503,37 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -
 }
 
 /// The solvers of a plan's parts as read from its output directory: `None` for a classical part, the network of
-/// a replaced one. `Ok(None)` when no part was replaced.
+/// a replaced one. `Ok(None)` when no part was replaced, or when the directory is not that of a split problem.
+///
+/// `E_PLAN_INVALID` when a part's network is not there or not the one its description names, and when the plan and a
+/// description do not name the same solver.
 pub fn solvers(dir: &Path, plan: &PartitionPlan) -> SplitResult<Option<Vec<Option<Network>>>> {
-    let mut out = Vec::with_capacity(plan.parts.len());
-    let mut any = false;
-    for p in &plan.parts {
-        let path = dir.join(solver_path(p.id));
-        if p.solver == "neural" && path.exists() {
-            let bytes = std::fs::read(&path).map_err(|e| SplitError::io(&path, &e))?;
-            out.push(Some(load(&bytes, &path.display().to_string())?));
-            any = true;
-        } else {
-            out.push(None);
-        }
+    if !dir.join("problem.toml").exists() || plan.parts.iter().all(|p| p.solver != "neural" && !dir.join(solver_path(p.id)).exists()) {
+        return Ok(None);
     }
-    Ok(any.then_some(out))
+    let mut out = Vec::with_capacity(plan.parts.len());
+    for (k, p) in plan.parts.iter().enumerate() {
+        let wrong = |what: &str| SplitError::plan_invalid("REQ-HY-1", format!("parts[{}].solver", p.id), what);
+        let network = match described(dir, plan, k)? {
+            Some((solver, _)) if solver != p.solver => return Err(wrong("the part's description names another solver")),
+            Some((_, network)) => network,
+            None => None,
+        };
+        let Some(sha) = network else {
+            if p.solver == "neural" {
+                return Err(wrong("the part's description names no network"));
+            }
+            out.push(None);
+            continue;
+        };
+        let path = dir.join(solver_path(p.id));
+        let bytes = std::fs::read(&path).map_err(|_| wrong("the part's network is not in the directory"))?;
+        if crate::sha256::sha256_hex(&bytes) != sha {
+            return Err(wrong("the part's network is not the one its description names (its SHA-256 differs)"));
+        }
+        out.push(Some(load(&bytes, &path.display().to_string())?));
+    }
+    Ok(out.iter().any(Option::is_some).then_some(out))
 }
 
 /// What [`run_dir`] gives: the final values, the exchanges, and whether the split run equalled the same mixed
