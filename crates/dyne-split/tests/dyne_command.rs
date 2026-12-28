@@ -1300,6 +1300,28 @@ fn a_network_runs_in_real_time() {
     let whole = ok(&["run", s(&slow), "--verify-single"]);
     assert!(whole.trim_end().ends_with(": yes") && !whole.contains(" 0 late, "), "{whole}");
     assert_eq!(sha(&whole), sha(&fast));
+    // a network whose output is tiny against its input (1-1-1, weights 1 and 1e-6): an output that is not there yet is
+    // not hidden by the units that are right
+    let words = |x: &[u32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let weights: Vec<u8> = [1.0f64, 0.0, 1e-6, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tiny = dir.join("tiny.dynm");
+    std::fs::write(&tiny, [b"DYNM".to_vec(), vec![1, 0, 0, 0], words(&[1, 2, 4, 0, 1, 1, 1, 0, 1, 1, 1, 0]), weights].concat()).unwrap();
+    let split_tiny = |name: &str, latency: &str| {
+        let (devices, out) = (dir.join(format!("{name}.yaml")), dir.join(name));
+        std::fs::write(&devices, format!("networks:\n  - {{id: lan, kind: wired, latency_s: {latency}, devices: [a, b]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n")).unwrap();
+        ok(&["partition", s(&tiny), "--devices", s(&devices), "--mode", "realtime", "-o", s(&out)]);
+        out
+    };
+    let late = split_tiny("tiny", "1.5");
+    for steps in ["1", "2"] {
+        let said = ok(&["run", s(&late), "--steps", steps]);
+        assert!(said.trim_end().ends_with(": NO") && said.contains("note: messages arrive up to 1 steps late"), "{said}");
+        fails(&["run", s(&late), "--steps", steps, "--verify-single"], "E_MODE_UNSUPPORTED");
+    }
+    let said = ok(&["run", s(&late), "--verify-single"]);
+    assert!(said.contains("network: 2 layers, 4 steps") && said.trim_end().ends_with(": yes") && !said.contains("note:"), "{said}");
+    // a run nobody would wait for is not started without being asked for
+    assert!(fails(&["run", s(&split_tiny("far", "10000000"))], "E_BAD_INPUT").contains("steps late, so the output needs"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -2150,10 +2150,14 @@ fn run_graph(plan: &PartitionPlan, out: &Output, resource_yaml: Option<&str>, se
     Ok(report)
 }
 
+/// The most steps a realtime run of a network takes unless it is told a number.
+const REALTIME_STEPS: u64 = 100_000;
+
 /// The realtime run of a dense network (a `.dynm` file; REQ-EX-2): one step computes every row once from the newest
 /// values that have arrived, on the same input all the time, so the output follows `layers` steps behind, and
 /// later where messages are late. Without `--steps` the run is long enough for the slowest message to pass every
-/// layer. The values are compared with one device that takes the same steps.
+/// layer. **The network's output** is compared with the finished inference on one device, not all units together: the
+/// inputs never change and would hide a wrong output.
 fn run_network_realtime(plan: &PartitionPlan, out: &Output, bytes: &[u8], resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let resource_yaml = resource_yaml.ok_or_else(|| SplitError::mode_unsupported("realtime", "the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
     let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
@@ -2168,26 +2172,34 @@ fn run_network_realtime(plan: &PartitionPlan, out: &Output, bytes: &[u8], resour
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     let latest = (0..table.flows.len()).filter_map(|i| arrival(i, 0)).max().unwrap_or(0);
-    let steps = settings.steps.unwrap_or(layers.saturating_mul(latest.saturating_add(1)));
+    // after so many steps every value has passed every layer, whatever was late
+    let enough = layers.saturating_mul(latest.saturating_add(1));
+    if settings.steps.is_none() && enough > REALTIME_STEPS {
+        return Err(SplitError::bad_input("--steps", format!("messages arrive up to {latest} steps late, so the output needs {enough} steps; state the number of steps to run that many")));
+    }
+    let steps = settings.steps.unwrap_or(enough);
     let tolerance = crate::realtime_run::plan_tolerance(plan)?;
     let run = crate::realtime_run::run_model_realtime(&problem, &table, &model, steps, &crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival })?;
+    let single = crate::exec::run_table_single(&problem, &table, &model, layers).map_err(exec_error)?;
+    let error = crate::realtime_run::relative_l2(model.output(&run.values), model.output(&single.values));
+    let within = error <= tolerance;
     let values_sha256 = digest(&run.values);
     let mut text = format!("network: {layers} layers, {steps} steps on the input of seed {}\n", settings.input_seed);
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
-    if steps < layers {
-        text += &format!("note: {steps} steps are fewer than the layers: the output is not computed from the input yet\n");
+    if steps < enough {
+        text += &format!("note: messages arrive up to {latest} steps late, so the output is sure to be computed from the input only after {enough} steps, and these are {steps}\n");
     }
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
     text += &format!(
-        "relative L2 difference of the final state from one device: {:e} (largest over the steps {:e}); within the tolerance {tolerance:e}: {}\n",
+        "relative L2 difference of all units from one device at the same step: {:e} (largest over the steps {:e})\nrelative L2 difference of the output from one device's inference: {error:e}; within the tolerance {tolerance:e}: {}\n",
         run.final_error,
         run.worst_error,
-        yes(run.within)
+        yes(within)
     );
     // (one direction of an interface can be several flows)
     let measured = run.deliveries.iter().zip(&table.flows).map(|(d, f)| (d.interface, d.from, d.to, table.flow_bytes(&problem, f), d.sent)).collect();
-    Ok(finished(plan, Some(rate), RunReport { values: run.values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), text, ..RunReport::default() }))
+    Ok(finished(plan, Some(rate), RunReport { values: run.values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(within), text, ..RunReport::default() }))
 }
 
 /// The run of a plan of the mode `realtime` (REQ-EX-2): every part advances by its own clock and uses the newest
