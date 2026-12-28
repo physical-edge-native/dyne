@@ -18,7 +18,7 @@ use dyne_split::onnx_run::Tensor;
 use dyne_split::rational::Rational;
 use dyne_split::sn::inherit::{self, convert, worst_difference, Settings, TOLERANCE};
 use dyne_split::sn::rows::{self, Block, Division, Options, Program, Rows};
-use dyne_split::sn::{Conditions, PlanKind};
+use dyne_split::sn::{Conditions, GlobalSetting, PlanKind};
 
 const WIDTH: usize = 10;
 
@@ -261,11 +261,17 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert!(worst_difference(&without, &want) > 100.0 * TOLERANCE);
     assert_eq!(dyne_split::plan::PartitionPlan::from_json(&c.plan.to_json()).unwrap(), c.plan);
 
-    // too many representatives, and none at all: then nothing is global and the kind says so
+    // too many representatives; and none at all: that is refused unless the global model is forbidden, and then the
+    // kind says so
     let limit = Settings { representative_limit: Rational::new(1, 15).unwrap(), ..s.clone() };
     let e = convert(program.clone(), &[], &DeviceMapInput::from_nodes(4).unwrap(), &limit).unwrap_err();
     assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains("representative_limit"));
-    let c = convert(program, &[], &DeviceMapInput::from_nodes(4).unwrap(), &Settings::default()).unwrap();
+    let e = convert(program.clone(), &[], &DeviceMapInput::from_nodes(4).unwrap(), &Settings::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");
+    let forbid = Settings { global: GlobalSetting::Forbid, ..Settings::default() };
+    let e = convert(program.clone(), &[], &DeviceMapInput::from_nodes(4).unwrap(), &Settings { representatives: 18, ..forbid.clone() }).unwrap_err();
+    assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("--global"), "{}", e.message);
+    let c = convert(program, &[], &DeviceMapInput::from_nodes(4).unwrap(), &forbid).unwrap();
     assert_eq!((c.kind, c.conditions.global_model, c.plan.global.is_none()), (PlanKind::Distributed, false, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -390,6 +396,14 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     // a changed division stops the run; training instead of inheriting asks for data
     std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
     assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    // what a conversion that keeps the weights does not read is refused by its name, and so is what the other one
+    // does not read
+    for more in [&["--target", "kind=wave,c=1,dt=1,spacing=1"][..], &["--data", "pairs.txt"], &["--recurrent"], &["--allow-unverified"], &["--max-steps", "3"], &["--recovery", "none"], &["--replicas", "2"], &["--fallback", "auto"]] {
+        let e = command(&[more, &["--places-file", &s(&places)]].concat()).unwrap_err();
+        assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains(more[0]), "{}", e.message);
+    }
+    let e = command(&["--convert-mode", "train", "--data", "pairs.txt", "--places-file", &s(&places)]).unwrap_err();
+    assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("--representatives"), "{}", e.message);
     assert!(command(&["--convert-mode", "train", "--places-file", &s(&places)]).is_err());
     assert_eq!(command(&["--convert-mode", "other"]).unwrap_err().code.as_str(), "E_BAD_INPUT");
     let _ = std::fs::remove_dir_all(&dir);
