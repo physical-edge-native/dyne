@@ -401,6 +401,9 @@ struct Split<'g> {
     /// per value given or computed: for each element, one bit per device that holds a copy without owning it (bit
     /// `element * nd + device`; empty until there is a copy)
     held: Vec<Vec<u64>>,
+    /// in a training step, `owner` and `held` of the values of which there are neither numbers nor error terms at the moment:
+    /// as runs, since neighbours mostly belong to one device ([`Split::pack`])
+    packed: Vec<(RunList<u32>, RunList<u64>)>,
     /// per stored value: the elements every device has read
     marks: Vec<Marks>,
     /// per parameter: the device that adds each element's gradient
@@ -480,6 +483,20 @@ impl Split<'_> {
             *most = (*most).max(*now);
         }
         self.look();
+    }
+
+    /// Keeps who has value `v` in little memory until [`Split::unpack`].
+    fn pack(&mut self, v: usize) {
+        if !self.owner[v].is_empty() {
+            self.packed[v] = (std::mem::take(&mut self.owner[v]).into_iter().collect(), std::mem::take(&mut self.held[v]).into_iter().collect());
+        }
+    }
+
+    fn unpack(&mut self, v: usize) {
+        if !self.packed[v].0.is_empty() {
+            let (owner, held) = std::mem::take(&mut self.packed[v]);
+            (self.owner[v], self.held[v]) = (owner.iter().copied().collect(), held.iter().copied().collect());
+        }
     }
 
     /// The error terms of value `v` have been used.
@@ -753,6 +770,7 @@ impl<'g> State<'g> {
             if !value.int && matches!(value.kind, Kind::Node(_)) && self.grad[r].len() != value.len() {
                 self.grad[r] = Held::zeros(self.f, value);
                 if let Some(s) = &mut self.split {
+                    s.unpack(r);
                     s.open_errors(r);
                 }
             }
@@ -1278,8 +1296,12 @@ impl<'g> State<'g> {
         let node = &g.nodes[k];
         let out = node.out;
         let elementwise = node.op.is_elementwise();
-        if let Some(s) = self.split.as_mut().filter(|_| first) {
-            s.open(out, g.values[out].len());
+        if let Some(s) = self.split.as_mut() {
+            if first {
+                s.open(out, g.values[out].len());
+            } else {
+                s.unpack(out);
+            }
         }
         if let Op::Fallback { block, inputs, .. } = &node.op {
             self.run_block(*block, inputs)?;
@@ -1345,6 +1367,9 @@ impl<'g> State<'g> {
                 if later {
                     // the device that computed it will do so again; a copy on another one is not sent twice, but kept
                     s.weigh_copies(v);
+                }
+                if self.grad[v].len() == 0 {
+                    s.pack(v);
                 }
             }
         }
@@ -2015,7 +2040,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
-            let mut split = Split { nd, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
+            let mut split = Split { nd, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], packed: vec![Default::default(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
             g.inputs.iter().for_each(|&v| split.open(v, g.values[v].len()));
             Some(split)
         }
@@ -2087,9 +2112,13 @@ pub struct SplitRun {
     pub most_held_bytes: Vec<u64>,
 }
 
-fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
+fn memory(g: &OpGraph, s: &mut Split<'_>) -> Vec<u64> {
     let mut out = s.kept.clone();
-    (0..g.values.len()).for_each(|v| s.count(v, &mut out));
+    for v in 0..g.values.len() {
+        s.unpack(v);
+        s.count(v, &mut out);
+        s.pack(v);
+    }
     out
 }
 
@@ -2120,8 +2149,8 @@ pub fn infer_split_with<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>
     }
     st.run_forward()?;
     let outputs = st.outputs();
-    let s = st.split.expect("a split");
-    let memory_bytes = memory(g, &s);
+    let mut s = st.split.expect("a split");
+    let memory_bytes = memory(g, &mut s);
     Ok(SplitRun { outputs, devices: s.nd, bytes: s.forward, memory_bytes, most_held_bytes: s.most })
 }
 
@@ -2241,6 +2270,9 @@ fn node_backward(st: &mut State<'_>, k: usize) {
     st.grad[out] = Held::NONE;
     if let Some(s) = &mut st.split {
         s.close_errors(out);
+        if st.val[out].len() == 0 {
+            s.pack(out);
+        }
     }
 }
 
@@ -2464,7 +2496,7 @@ fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: 
     set(&mut st);
     let loss = run_backward(&mut st, targets, rate)?;
     let result = finish(&mut st, rate, loss);
-    let s = st.split.expect("a split");
+    let mut s = st.split.expect("a split");
     let mut update_bytes = vec![0u64; s.nd * s.nd];
     for &v in &g.params {
         for (e, &h) in s.home[v].iter().enumerate() {
@@ -2476,7 +2508,7 @@ fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: 
             }
         }
     }
-    let memory_bytes = memory(g, &s);
+    let memory_bytes = memory(g, &mut s);
     let mut stored_bytes = vec![0; s.nd];
     (0..g.values.len()).filter(|&v| s.marks[v].len > 0).for_each(|v| s.count(v, &mut stored_bytes));
     let none = Step { gradients: Vec::new(), updated: Vec::new(), loss };
