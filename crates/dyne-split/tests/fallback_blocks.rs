@@ -78,27 +78,27 @@ fn names(v: &[&str]) -> Vec<String> {
 
 #[test]
 fn connected_operators_without_an_implementation_are_one_block() {
-    // Relu, then Sin and Cos (neither is Dyne's own), then Relu
-    let nodes = [node("Relu", &["x"], "a", &[]), node("Sin", &["a"], "b", &[]), node("Cos", &["b"], "c", &[]), node("Relu", &["c"], "y", &[])];
+    // Relu, then Sinh and Cosh (neither is Dyne's own), then Relu
+    let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Cosh", &["b"], "c", &[]), node("Relu", &["c"], "y", &[])];
     let blocks = find(&model(&nodes, &[], &["a", "b", "c"])).unwrap();
     assert_eq!(blocks.len(), 1);
     let b = &blocks[0];
     assert_eq!(b.nodes, [1, 2]);
-    assert_eq!(b.node_names, names(&["Sin_b", "Cos_c"]));
-    assert_eq!(b.operators, names(&["Cos", "Sin"]));
+    assert_eq!(b.node_names, names(&["Sinh_b", "Cosh_c"]));
+    assert_eq!(b.operators, names(&["Cosh", "Sinh"]));
     assert_eq!((b.inputs.clone(), b.outputs.clone()), (names(&["a"]), names(&["c"])));
     // no weights; two values of 6 numbers of 4 bytes; one operation per element computed
     assert_eq!((b.weight_bytes, b.activation_bytes, b.compute, b.memory()), (0, 48, 12, 48));
-    assert_eq!(js(&b.to_json()), r#"{"node_names":["Sin_b","Cos_c"],"nodes":[1,2],"operators":["Cos","Sin"]}"#);
+    assert_eq!(js(&b.to_json()), r#"{"node_names":["Sinh_b","Cosh_c"],"nodes":[1,2],"operators":["Cosh","Sinh"]}"#);
     // a model of Dyne's own operators has no block
     assert!(find(&model(&[node("Relu", &["x"], "y", &[])], &[], &[])).unwrap().is_empty());
 }
 
 #[test]
 fn a_block_keeps_its_weights_and_two_branches_that_meet_are_one_block() {
-    // two branches from x, each without an implementation, meet in a Max; PRelu reads a stored slope
+    // two branches from x, each without an implementation, meet in a Mean; PRelu reads a stored slope
     let slope = tensor("slope", &[3], &[0.1, 0.2, 0.3], false);
-    let nodes = [node("Sin", &["x"], "a", &[]), node("PRelu", &["x", "slope"], "b", &[]), node("Max", &["a", "b"], "y", &[])];
+    let nodes = [node("Sinh", &["x"], "a", &[]), node("PRelu", &["x", "slope"], "b", &[]), node("Mean", &["a", "b"], "y", &[])];
     let blocks = find(&model(&nodes, &[slope], &["a", "b"])).unwrap();
     assert_eq!(blocks.len(), 1);
     let b = &blocks[0];
@@ -110,23 +110,23 @@ fn a_block_keeps_its_weights_and_two_branches_that_meet_are_one_block() {
 
 #[test]
 fn a_value_that_leaves_a_block_and_comes_back_starts_another_block() {
-    // Sin; its result goes through Relu (Dyne's own) into Cos, which also reads the Sin directly: one block of
+    // Sinh; its result goes through Relu (Dyne's own) into Cosh, which also reads the Sinh directly: one block of
     // both would have to run before and after the Relu
-    let nodes = [node("Sin", &["x"], "s", &[]), node("Relu", &["s"], "r", &[]), node("Max", &["s", "r"], "y", &[])];
+    let nodes = [node("Sinh", &["x"], "s", &[]), node("Relu", &["s"], "r", &[]), node("Mean", &["s", "r"], "y", &[])];
     let blocks = find(&model(&nodes, &[], &["s", "r"])).unwrap();
     assert_eq!(blocks.iter().map(|b| b.nodes.clone()).collect::<Vec<_>>(), [vec![0], vec![2]]);
     assert_eq!(blocks[1].inputs, names(&["s", "r"]));
     assert_eq!(blocks[0].outputs, names(&["s"]));
 
-    // the same through a third block: Sin -> Relu -> Cos -> Relu -> Tan, and a Max of the Sin and the Tan.
-    // The Max cannot join the Sin (the Tan depends on the Sin through the Cos), so it joins the Tan
+    // the same through a third block: Sinh -> Relu -> Cosh -> Relu -> Softsign, and a Mean of the Sinh and the Softsign.
+    // The Mean cannot join the Sinh (the Softsign depends on the Sinh through the Cosh), so it joins the Softsign
     let nodes = [
-        node("Sin", &["x"], "a", &[]),
+        node("Sinh", &["x"], "a", &[]),
         node("Relu", &["a"], "ar", &[]),
-        node("Cos", &["ar"], "c", &[]),
+        node("Cosh", &["ar"], "c", &[]),
         node("Relu", &["c"], "cr", &[]),
-        node("Tan", &["cr"], "b", &[]),
-        node("Max", &["a", "b"], "y", &[]),
+        node("Softsign", &["cr"], "b", &[]),
+        node("Mean", &["a", "b"], "y", &[]),
     ];
     let blocks = find(&model(&nodes, &[], &["a", "ar", "c", "cr", "b"])).unwrap();
     assert_eq!(blocks.iter().map(|b| b.nodes.clone()).collect::<Vec<_>>(), [vec![0], vec![2], vec![4, 5]]);
@@ -135,7 +135,7 @@ fn a_value_that_leaves_a_block_and_comes_back_starts_another_block() {
 
 #[test]
 fn what_cannot_be_run_or_sized_stops_with_its_code() {
-    let nodes = [node("Relu", &["x"], "a", &[]), node("Sin", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
+    let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Relu", &["b"], "y", &[])];
     // the shape of the block's output is not declared
     let e = find(&model(&nodes, &[], &["a"])).unwrap_err();
     assert_eq!(e.code, ErrorCode::DynamicShape);
@@ -144,7 +144,7 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
     let bytes = model(&nodes, &[], &["a", "b"]);
     let e = require(&bytes, Policy::Forbid, false).unwrap_err();
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
-    assert!(js(&e.details).contains(r#""op":"Sin""#) && !js(&e.details).contains("reason"), "{}", js(&e.details));
+    assert!(js(&e.details).contains(r#""op":"Sinh""#) && !js(&e.details).contains("reason"), "{}", js(&e.details));
     // auto: one block; with training it stops, with the reason
     assert_eq!(require(&bytes, Policy::Auto, false).unwrap().len(), 1);
     let e = require(&bytes, Policy::Auto, true).unwrap_err();
@@ -167,14 +167,14 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
 fn every_operator_has_one_status_and_the_coverage_prints_it() {
     assert_eq!(status("", "Relu"), Status::OwnTraining);
     assert_eq!(status("ai.onnx", "Clip"), Status::OwnInference);
-    assert_eq!(status("", "Sin"), Status::Fallback);
+    assert_eq!(status("", "Sinh"), Status::Fallback);
     assert_eq!(status("", "Loop"), Status::Impossible);
     assert_eq!(status("", "SequenceAt"), Status::Impossible);
     assert_eq!(status("com.example", "Relu"), Status::Impossible);
-    let nodes = [node("Relu", &["x"], "a", &[]), node("Sin", &["a"], "b", &[]), node("Clip", &["b"], "c", &[]), node("Loop", &["c"], "y", &[])];
+    let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Clip", &["b"], "c", &[]), node("Loop", &["c"], "y", &[])];
     let coverage = scan_bytes(&model(&nodes, &[], &["a", "b", "c"])).unwrap();
     let text = coverage.to_text_by_status();
-    assert_eq!(text, "Clip\t1\tsupported\town (inference)\nLoop\t1\tunsupported\timpossible\nRelu\t1\tsupported\town (training)\nSin\t1\tunsupported\tfallback\nsupported for inference: 2 of 4 kinds; for training: 1 of 4 kinds\n");
+    assert_eq!(text, "Clip\t1\tsupported\town (inference)\nLoop\t1\tunsupported\timpossible\nRelu\t1\tsupported\town (training)\nSinh\t1\tunsupported\tfallback\nsupported for inference: 2 of 4 kinds; for training: 1 of 4 kinds\n");
     // the first three columns and the last line are the forms that existed before
     let first_three: String = text.lines().take(4).map(|l| l.rsplit_once('\t').unwrap().0.to_string() + "\n").collect();
     assert_eq!(first_three, coverage.to_text());
@@ -189,7 +189,7 @@ fn onnx_runtime_runs_a_block_and_gives_the_functions_values() {
     use dyne_split::fallback::Runner;
     use dyne_split::fallback_ort::OrtRunner;
     use dyne_split::onnx_run::{Dtype, Tensor};
-    let nodes = [node("Relu", &["x"], "a", &[]), node("Sin", &["a"], "b", &[]), node("Cos", &["b"], "c", &[]), node("Relu", &["c"], "y", &[])];
+    let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Cosh", &["b"], "c", &[]), node("Relu", &["c"], "y", &[])];
     let bytes = model(&nodes, &[], &["a", "b", "c"]);
     let dir = std::env::temp_dir().join(format!("dyne-fallback-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -248,8 +248,8 @@ mod placing {
     fn the_block() -> FallbackBlock {
         FallbackBlock {
             nodes: vec![7, 8],
-            node_names: vec!["Sin_b".into(), "Cos_c".into()],
-            operators: vec!["Cos".into(), "Sin".into()],
+            node_names: vec!["Sinh_b".into(), "Cosh_c".into()],
+            operators: vec!["Cosh".into(), "Sinh".into()],
             inputs: vec!["a".into()],
             outputs: vec!["c".into()],
             weights: Vec::new(),
@@ -282,16 +282,16 @@ mod placing {
         let plan = &p.plan;
         assert_eq!(plan.fallback_blocks.len(), 1);
         let b = &plan.fallback_blocks[0];
-        assert_eq!((b.unit, b.nodes.clone(), b.operators.join(" "), b.device.as_str()), (5, vec![7, 8], "Cos Sin".to_string(), "big"));
+        assert_eq!((b.unit, b.nodes.clone(), b.operators.join(" "), b.device.as_str()), (5, vec![7, 8], "Cosh Sinh".to_string(), "big"));
         // equal to one device within a tolerance, not bit for bit
         assert_eq!((plan.guarantees.equivalence.as_str(), plan.guarantees.equivalence_reference.clone()), ("tolerance", None));
         let json = plan.to_json();
         assert!(json.contains(r#""equivalence":{"kind":"tolerance","tolerance":"1/10000"}"#), "{json}");
-        assert!(json.contains(r#""fallback_blocks":[{"unit":5,"nodes":[7,8],"node_names":["Sin_b","Cos_c"],"operators":["Cos","Sin"],"device":"big"}]"#), "{json}");
+        assert!(json.contains(r#""fallback_blocks":[{"unit":5,"nodes":[7,8],"node_names":["Sinh_b","Cosh_c"],"operators":["Cosh","Sinh"],"device":"big"}]"#), "{json}");
         // the warning, in the plan's decisions and for the command to print
         assert_eq!(plan.decisions.iter().filter(|d| d.rule == "W_FALLBACK").count(), 1);
         let warning = warning.unwrap();
-        assert!(warning.to_json().starts_with(r#"{"code":"W_FALLBACK""#) && js(&warning.details).contains("Sin"), "{}", warning.to_json());
+        assert!(warning.to_json().starts_with(r#"{"code":"W_FALLBACK""#) && js(&warning.details).contains("Sinh"), "{}", warning.to_json());
         // the plan is read back as it was written
         assert_eq!(PartitionPlan::from_json(&json).unwrap().to_json(), json);
         // the same graph without the block: nothing of this in the plan, and bit-exact
@@ -313,7 +313,7 @@ mod placing {
         // only microcontrollers: none runs ONNX Runtime
         let e = run(&devices("mcu", 1_000_000), &PlanOptions::default());
         assert_eq!(e.code, ErrorCode::UnsupportedOp);
-        assert!(js(&e.details).contains(r#""op":"Cos""#) && js(&e.details).contains("no device of the device map runs ONNX Runtime"), "{}", js(&e.details));
+        assert!(js(&e.details).contains(r#""op":"Cosh""#) && js(&e.details).contains("no device of the device map runs ONNX Runtime"), "{}", js(&e.details));
         // the one that does is too small for the block's weights and activations
         let e = run(&devices("gpu", 2000), &PlanOptions::default());
         assert_eq!(e.code, ErrorCode::UnsupportedOp);
