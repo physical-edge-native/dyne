@@ -88,6 +88,9 @@ fn write_plan(part: &Partitioned, staged: Option<&StagedDir>) -> Result<(), Spli
         for (name, text) in &part.artifacts {
             staged.write(name, text.as_bytes())?;
         }
+        for (name, bytes) in &part.modules {
+            staged.write(name, bytes)?;
+        }
     }
     Ok(())
 }

@@ -145,7 +145,7 @@ pub struct DemandUnit {
 }
 
 /// One dependency: `dst` needs `src`'s value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DemandEdge {
     pub src: usize,
     pub dst: usize,
@@ -165,6 +165,156 @@ pub struct DemandEdge {
     /// How many units away `src` is from `dst` in the equation's stencil (1 for a direct neighbour, 2 for the second
     /// neighbour of a wide stencil). Decides the halo width.
     pub span: u32,
+}
+
+/// The edges of a [`Demand`], in a compact form: the two units and a number into a table of everything else an edge
+/// says. The edges of a model on a grid say few different things (one per direction and material), so an edge takes
+/// 12 bytes instead of 200; a dense network with a different weight on every edge takes 12 more. Reads as a list of
+/// [`DemandEdge`]s.
+#[derive(Clone, Debug, Default)]
+pub struct EdgeList {
+    src: Vec<u32>,
+    dst: Vec<u32>,
+    what: Vec<u32>,
+    /// what edges say, each with `src` and `dst` 0
+    table: Vec<DemandEdge>,
+}
+
+impl EdgeList {
+    pub fn new() -> EdgeList {
+        EdgeList::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.src.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.src.is_empty()
+    }
+
+    pub fn src(&self, i: usize) -> usize {
+        self.src[i] as usize
+    }
+
+    pub fn dst(&self, i: usize) -> usize {
+        self.dst[i] as usize
+    }
+
+    /// Everything edge `i` says but its two units (`src` and `dst` are 0 in it).
+    pub fn what(&self, i: usize) -> &DemandEdge {
+        &self.table[self.what[i] as usize]
+    }
+
+    pub fn get(&self, i: usize) -> DemandEdge {
+        DemandEdge { src: self.src(i), dst: self.dst(i), ..*self.what(i) }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = DemandEdge> + Clone + '_ {
+        (0..self.len()).map(|i| self.get(i))
+    }
+
+    /// The number of the edge from `src` to `dst`, in a list sorted by (src, dst).
+    pub fn find(&self, src: usize, dst: usize) -> Option<usize> {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match (self.src(mid), self.dst(mid)).cmp(&(src, dst)) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    pub fn push(&mut self, e: DemandEdge) {
+        let said = DemandEdge { src: 0, dst: 0, ..e };
+        let from = self.table.len().saturating_sub(8);
+        let k = match self.table[from..].iter().position(|x| *x == said) {
+            Some(k) => from + k,
+            None => {
+                self.table.push(said);
+                self.table.len() - 1
+            }
+        };
+        self.add(&e, k);
+    }
+
+    fn add(&mut self, e: &DemandEdge, what: usize) {
+        self.src.push(u32::try_from(e.src).expect("fewer than 2^32 units"));
+        self.dst.push(u32::try_from(e.dst).expect("fewer than 2^32 units"));
+        self.what.push(u32::try_from(what).expect("fewer than 2^32 edges"));
+    }
+
+    /// Changes every edge by `change`.
+    pub fn edit(&mut self, mut change: impl FnMut(&mut DemandEdge)) {
+        *self = self
+            .iter()
+            .map(|mut e| {
+                change(&mut e);
+                e
+            })
+            .collect();
+    }
+
+    /// Sorts by (src, dst).
+    pub fn sort(&mut self) {
+        let mut order: Vec<u32> = (0..self.len() as u32).collect();
+        order.sort_by_key(|&i| (self.src[i as usize], self.dst[i as usize]));
+        let pick = |v: &[u32]| -> Vec<u32> { order.iter().map(|&i| v[i as usize]).collect() };
+        (self.src, self.dst, self.what) = (pick(&self.src), pick(&self.dst), pick(&self.what));
+    }
+}
+
+impl FromIterator<DemandEdge> for EdgeList {
+    fn from_iter<T: IntoIterator<Item = DemandEdge>>(edges: T) -> EdgeList {
+        let edges = edges.into_iter();
+        let n = edges.size_hint().0;
+        let mut out = EdgeList { src: Vec::with_capacity(n), dst: Vec::with_capacity(n), what: Vec::with_capacity(n), table: Vec::new() };
+        // looked up among the first 4096 different ones; beyond that every new one gets its own place
+        let mut known: BTreeMap<DemandEdge, usize> = BTreeMap::new();
+        let mut last: Option<(DemandEdge, usize)> = None;
+        for e in edges {
+            let said = DemandEdge { src: 0, dst: 0, ..e };
+            let k = match last {
+                Some((x, k)) if x == said => k,
+                _ => match known.get(&said) {
+                    Some(&k) => k,
+                    None => {
+                        out.table.push(said);
+                        if known.len() < 4096 {
+                            known.insert(said, out.table.len() - 1);
+                        }
+                        out.table.len() - 1
+                    }
+                },
+            };
+            last = Some((said, k));
+            out.add(&e, k);
+        }
+        out
+    }
+}
+
+impl From<Vec<DemandEdge>> for EdgeList {
+    fn from(edges: Vec<DemandEdge>) -> EdgeList {
+        edges.into_iter().collect()
+    }
+}
+
+impl<'a> IntoIterator for &'a EdgeList {
+    type Item = DemandEdge;
+    type IntoIter = alloc::boxed::Box<dyn Iterator<Item = DemandEdge> + 'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        alloc::boxed::Box::new(self.iter())
+    }
+}
+
+impl PartialEq for EdgeList {
+    fn eq(&self, other: &EdgeList) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
 }
 
 /// One field.
@@ -188,7 +338,7 @@ pub struct DemandField {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Demand {
     pub units: Vec<DemandUnit>,
-    pub edges: Vec<DemandEdge>,
+    pub edges: EdgeList,
     pub fields: Vec<DemandField>,
     /// Weights that several units use (a convolution's kernel): in no unit's `memory`. A device holds each of
     /// them once if it has one of the units.
@@ -197,6 +347,10 @@ pub struct Demand {
     /// increasing order of the sending unit. A part gets the sum of a unit's entries that have a reader in it; a
     /// unit without entries sends the largest of its edges into the part.
     pub sends: Vec<DemandSends>,
+    /// The units' `memory` already holds what they receive of values listed in `sends` (the gradient terms of a
+    /// training step): a device then needs room for one value per sending unit, not for all of them. `false`: a
+    /// device needs room for everything it is sent.
+    pub received_in_units: bool,
 }
 
 /// Some of the values one unit sends: those that exactly `readers` read.
@@ -209,13 +363,20 @@ pub struct DemandSends {
 }
 
 impl Demand {
+    /// The entries of `src` in `sends`.
+    fn entries(&self, src: usize) -> &[DemandSends] {
+        let first = self.sends.partition_point(|x| x.src < src);
+        let n = self.sends[first..].iter().take_while(|x| x.src == src).count();
+        &self.sends[first..first + n]
+    }
+
     /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
     pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
-        let first = self.sends.partition_point(|x| x.src < src);
-        let own = self.sends[first..].iter().take_while(|x| x.src == src);
-        let mut any = false;
-        let sum = own.inspect(|_| any = true).filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum();
-        any.then_some(sum)
+        let own = self.entries(src);
+        if own.is_empty() {
+            return None;
+        }
+        Some(own.iter().filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum())
     }
 }
 
@@ -807,7 +968,7 @@ struct Ctx<'a> {
     block_sensors: Vec<Vec<String>>,
     block_devices: Vec<Option<Vec<usize>>>,
     /// for a cloud device: the latency in nanoseconds of the way to the nearest device that is not in the
-    /// cloud (0 for any other device); and for every block the longest such latency it tolerates: the smallest
+    /// cloud, in use or not (0 for any other device); and for every block the longest such latency it tolerates: the smallest
     /// `timescale_s / latency_factor` over all edges of its units, cut or not
     cloud_lat: Vec<u128>,
     block_tolerates: Vec<u128>,
@@ -923,8 +1084,8 @@ impl<'a> Ctx<'a> {
     /// Whether cut edge `i`, from a unit on side `from` to a unit on side `to` (devices or parts, numbered alike),
     /// stands for a flux that `from` computes and sends (REQ-SP-3, section 9.1 of the instructions).
     fn sends_flux(&self, i: usize, from: usize, to: usize) -> bool {
-        let e = &self.demand.edges[i];
-        if !self.demand.fields[self.demand.units[e.src].field].flux_form {
+        let src = self.demand.edges.src(i);
+        if !self.demand.fields[self.demand.units[src].field].flux_form {
             return false;
         }
         match self.edge_face[i] {
@@ -964,15 +1125,44 @@ impl<'a> Ctx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], pair: &mut [u64], rated: &mut [u128], mem: &mut [u64]) {
         let nd = self.supply.devices.len();
-        for (dd, b, p) in seen.iter_mut() {
-            if !self.demand.sends.is_empty() {
-                if let Some(listed) = self.demand.listed_bytes(src, *dd, &|u| dev_of_block[self.block_of[u]]) {
-                    *b = listed;
+        // a unit with a list of what it sends: every entry once to each device with a reader of it
+        let own = if self.demand.sends.is_empty() || seen.is_empty() { &[][..] } else { self.demand.entries(src) };
+        if !own.is_empty() {
+            if self.demand.received_in_units {
+                for (dd, b, _) in seen.iter() {
+                    mem[*dd] = mem[*dd].saturating_add(*b);
                 }
             }
+            for x in seen.iter_mut() {
+                x.1 = 0;
+            }
+            let mut to: Vec<usize> = Vec::new(); // the places in `seen` this entry goes to
+            for x in own {
+                to.clear();
+                for u in x.readers.iter().flat_map(|&(a, b)| a..=b) {
+                    let d = dev_of_block[self.block_of[u]];
+                    if d != ds {
+                        if let Some(k) = seen.iter().position(|y| y.0 == d) {
+                            if !to.contains(&k) {
+                                to.push(k);
+                                if to.len() == seen.len() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                for &k in &to {
+                    seen[k].1 += x.bytes;
+                }
+            }
+        }
+        for (dd, b, p) in seen.iter() {
             pair[ds * nd + *dd] += *b;
             rated[ds * nd + *dd] += *b as u128 * (self.interval_lcm / *p) as u128;
-            mem[*dd] = mem[*dd].saturating_add(*b);
+            if own.is_empty() || !self.demand.received_in_units {
+                mem[*dd] = mem[*dd].saturating_add(*b);
+            }
         }
     }
 
@@ -1029,7 +1219,7 @@ impl<'a> Ctx<'a> {
                     if dd != ds {
                         cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
                         if !seen.iter().any(|x| x.0 == dd) {
-                            seen.push((dd, edges[first].bytes, self.interval[src].max(self.interval[edges[first].dst])));
+                            seen.push((dd, edges.what(first).bytes, self.interval[src].max(self.interval[edges.dst(first)])));
                         }
                     }
                 }
@@ -1044,7 +1234,7 @@ impl<'a> Ctx<'a> {
             for i in own {
                 let dd = dev_of_block[self.edge_block[i] as usize];
                 if dd != ds {
-                    let e = &edges[i];
+                    let e = &edges.get(i);
                     cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
                     if let Some(&k) = self.edge_link.get(i) {
                         if k != u32::MAX {
@@ -1144,7 +1334,7 @@ impl<'a> Ctx<'a> {
         if self.realtime {
             // a cut edge is slow against the latency between its devices (REQ-SP-2)
             if let Some(i) = late {
-                let e = &edges[i];
+                let e = &edges.get(i);
                 let (a, b) = (dev_of_block[self.block_of[e.src]], dev_of_block[self.block_of[e.dst]]);
                 let timescale = match e.timescale_s {
                     Timescale::Seconds(t) => t.text(),
@@ -1973,7 +2163,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         if e.src >= n || e.dst >= n || e.src == e.dst {
             return Err(bad(&format!("graph.edges[{i}]"), format!("edge ({}, {}) does not join two different units", e.src, e.dst)));
         }
-        if i > 0 && (demand.edges[i - 1].src, demand.edges[i - 1].dst) >= (e.src, e.dst) {
+        if i > 0 && (demand.edges.src(i - 1), demand.edges.dst(i - 1)) >= (e.src, e.dst) {
             return Err(bad(&format!("graph.edges[{i}]"), "edges must be sorted by (src, dst) without repeats".to_string()));
         }
     }
@@ -2217,7 +2407,8 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     let mut block_tolerates = vec![u128::MAX; nb];
     if used.iter().any(|&d| supply.devices[d].cloud) {
         for &c in used.iter().filter(|&&d| supply.devices[d].cloud) {
-            let ways = used.iter().filter(|&&d| !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|&d| pair_lat[c * nd_all + d]);
+            // (the nearest device on site, in use or not: a plan with the cloud alone is no nearer to the site)
+            let ways = (0..nd_all).filter(|&d| supply.devices[d].alive && !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|d| pair_lat[c * nd_all + d]);
             cloud_lat[c] = ways.min().unwrap_or(0);
         }
         for e in &demand.edges {
@@ -2327,7 +2518,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             if e.kind != Kind::Flux {
                 return 0;
             }
-            let back = demand.edges.binary_search_by(|x| (x.src, x.dst).cmp(&(e.dst, e.src))).ok().is_some_and(|k| demand.edges[k].kind == Kind::Flux);
+            let back = demand.edges.find(e.dst, e.src).is_some_and(|k| demand.edges.what(k).kind == Kind::Flux);
             if back {
                 1
             } else {
@@ -2344,7 +2535,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         for &u in us {
             for i in edge_start[u]..edge_start[u + 1] {
                 if edge_block[i] as usize != b {
-                    near.push((edge_block[i], if realtime { 1 + (edge_e[i] >> 32) } else { demand.edges[i].bytes as u128 }));
+                    near.push((edge_block[i], if realtime { 1 + (edge_e[i] >> 32) } else { demand.edges.what(i).bytes as u128 }));
                 }
             }
         }
@@ -2371,8 +2562,8 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             let first = own.start;
             !realtime
                 && own.into_iter().all(|i| {
-                    let (e, f) = (&demand.edges[i], &demand.edges[first]);
-                    (edge_face[i] == 0 || !demand.fields[demand.units[u].field].flux_form) && e.bytes == f.bytes && interval[e.dst] == interval[f.dst] && edge_link.get(i) == edge_link.get(first)
+                    let (e, f) = (demand.edges.what(i), demand.edges.what(first));
+                    (edge_face[i] == 0 || !demand.fields[demand.units[u].field].flux_form) && e.bytes == f.bytes && interval[demand.edges.dst(i)] == interval[demand.edges.dst(first)] && edge_link.get(i) == edge_link.get(first)
                 })
         })
         .collect();
@@ -3423,8 +3614,16 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             }
         };
         let (a_to_b, b_to_a) = (direction(0), direction(1));
-        parts[b].memory_bytes += a_to_b.bytes;
-        parts[a].memory_bytes += b_to_a.bytes;
+        // room for what a part is sent (one value per sender where the units' memory holds the rest)
+        let room = |k: usize, d: &Direction| -> u64 {
+            if demand.received_in_units {
+                x.flux_bytes[k] + x.values[k].iter().map(|(u, &v)| if demand.entries(*u).is_empty() { v } else { x.dirs[k][u].0 }).sum::<u64>()
+            } else {
+                d.bytes
+            }
+        };
+        parts[b].memory_bytes += room(0, &a_to_b);
+        parts[a].memory_bytes += room(1, &b_to_a);
         let variables = if x.flux { x.faces.len() as u64 } else { (a_to_b.units.len() + b_to_a.units.len()) as u64 };
         // bits per second on every network of the path: bytes * 8 * step rate / period, per direction
         for dir in [&a_to_b, &b_to_a] {
@@ -3603,6 +3802,7 @@ impl Demand {
                 .collect(),
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
+            received_in_units: false,
         }
     }
 }
