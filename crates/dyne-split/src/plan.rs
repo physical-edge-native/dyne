@@ -522,7 +522,8 @@ pub struct StructureNative {
     pub device_mapping: bool,
     /// The parts come from matching the model's structure against the device map.
     pub matching: bool,
-    /// Parts exchange with their neighbours only; with the global component only summaries and corrections.
+    /// Parts exchange with their neighbours only: no interface passes a third device (REQ-SN-2). With the global
+    /// component, on whatever path, there are only summaries and corrections.
     pub neighbor_only: bool,
     /// There is a global component.
     pub global_model: bool,
@@ -988,9 +989,11 @@ pub fn build_plan_with_means(
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
     let parts_in_order = part_order(&interfaces, m.parts.len());
-    // the four conditions of a structure-native model: the parts are on one device each and come from the
-    // matcher; they exchange along the model's own couplings, between neighbouring parts only
-    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only: true, global_model: global.is_some() };
+    // the four conditions of a structure-native model: the parts are on one device each and come from the matcher;
+    // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk
+    // directly (REQ-SN-2): over one network, with no third device between them
+    let neighbor_only = interfaces.iter().all(|i| i.networks.len() <= 1);
+    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() };
     let zero_row = || TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: Ratio::ZERO };
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,

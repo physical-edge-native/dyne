@@ -178,10 +178,6 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
-        if matches!(given.source, Source::Rebuilt) {
-            rebuilt_claims(plan)?;
-            return Ok(format!("every part is on a device of its own, within its memory; the plan counts places, and the graph holds only those the split was made on: the other rules were not evaluated{unknown}"));
-        }
         // only a dense network in the exact mode comes here: its guarantees can be stated without the graph
         let g = &plan.guarantees;
         differs("REQ-PLAN-1", "mode".to_string(), &plan.mode.as_str(), &"exact")?;
@@ -356,6 +352,7 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
             differs("REQ-MAP-6", at("power_w"), &i.power_w, &e.power_w)?;
         }
     }
+    differs("REQ-SN-1", "structure_native".to_string(), &plan.structure_native, &expected.structure_native)?;
     let (g, mut want) = (&plan.guarantees, expected.guarantees.clone());
     // parts another runtime runs: the graph's units say so, and then no bit is promised
     let handed_over = given.graph.is_some_and(|graph| graph.units().iter().any(|u| u.requires.is_some()));

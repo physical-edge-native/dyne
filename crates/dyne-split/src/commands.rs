@@ -132,8 +132,9 @@
 //! `--recurrent` says that a network's output is its next input: the plan's stability is then the certified
 //! bound of the network's gain, and the split stops with `E_STABILITY_UNVERIFIED` when that bound is not below 1;
 //! `--fallback auto|forbid` (`auto` by default) says whether an ONNX operator without an implementation of
-//! Dyne's own may be handed to another runtime: none is built in yet, so with either word every unsupported
-//! operator is listed and the command stops with `E_UNSUPPORTED_OP`.
+//! Dyne's own may be handed to ONNX Runtime ([`crate::fallback`]): with `auto` such operators become blocks, each on
+//! a device that has that runtime; with `forbid`, and for training, they are listed and the command stops with
+//! `E_UNSUPPORTED_OP`. Running such a plan needs a build with the feature `onnxruntime`.
 //!
 //! **`--ai-mode structure-native`** converts the input into small models that read their neighbours only, plus
 //! one global model, instead of splitting it as it is: [`crate::sn::command`] lists its options (`--places`,
@@ -444,8 +445,7 @@ pub struct PartitionSettings {
     /// Let a first split leave out units that no device can take (`--allow-suspended`).
     pub allow_suspended: bool,
     /// `auto` or `forbid` (`--fallback`): whether an ONNX operator Dyne has no implementation of may be handed to
-    /// another runtime. No such runtime is built in yet, so both stop with `E_UNSUPPORTED_OP` listing every
-    /// unsupported operator.
+    /// ONNX Runtime ([`crate::fallback`]); `forbid` stops with `E_UNSUPPORTED_OP` listing every such operator.
     pub fallback: String,
     /// The dimensions of an ONNX model's first input (`--input-shape` in its bare form `N,N,...`).
     pub input_shape: Option<Vec<u64>>,
@@ -1218,18 +1218,8 @@ pub(crate) fn verify_to_run(dir: &Path) -> Result<String, SplitError> {
 
 /// [`verify`] on an output directory whose plan and graph are read already; `to_run`: see [`verify_to_run`].
 fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitError> {
-    // a model of message passing divided with its weights may have more places than the graph it was split on has
-    // units (points that follow their nearest vertex): its plan counts places
-    let places = if crate::sn::inherit::is_inherited(dir) {
-        let (_, program, _) = crate::sn::inherit::read_dir(dir)?;
-        Some(program.vertex_spaces().iter().map(|&s| program.spaces[s].rows).sum::<usize>()).filter(|&n| n != out.graph.len())
-    } else {
-        None
-    };
     if out.blocks_only {
         crate::dense_stream::verify_plan(&out.graph, &out.plan)?;
-    } else if let Some(n) = places {
-        out.plan.part_of_units(n)?;
     } else {
         out.plan.verify(&out.demand)?;
     }
@@ -1282,7 +1272,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         }
     }
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
-    let expanded_graph = if out.blocks_only || places.is_some() { None } else { Some(expanded_of(dir, out)?) };
+    let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
     let settings = if settings_path.exists() { Some(read_text(&settings_path)?) } else { None };
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();

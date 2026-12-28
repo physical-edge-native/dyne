@@ -173,8 +173,8 @@ Sorted by the number of models that use the operator, then by occurrences.
   | 1, 1, 3 | 19,866,508 | 70 s, 4.0 GiB | 41 s, 0.5 GiB | 2.8e-6 |
   | 4, 4, 1 | 67,634,318 | 112 s, 10.3 GiB | 93 s, 1.6 GiB | 6.5e-6 |
 
-  The memory the plan states for the parts of such a model is too small: the table of token embeddings (2.1 GB), which
-  is read by numbers given at run time, is not counted on any device yet.
+  In these runs the memory the plan states for the parts is too small: the table of token embeddings (2.1 GB), which is
+  read by numbers given at run time, was not counted then. It is counted now, on every device that looks something up.
 - **Operators of Dyne's first list that none of the six models uses:** `AveragePool`, `Elu`, `LeakyRelu`, and
   `Gelu` as an operator (GELU always arrives as `Erf`, `Tanh` or their decomposition).
 - **Batched `MatMul`.** In DistilBERT and Depth Anything 3 small, `MatMul` multiplies tensors of three and four
