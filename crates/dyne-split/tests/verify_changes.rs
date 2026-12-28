@@ -142,7 +142,7 @@ devices:
 ";
 
 /// Places a change is accepted at in the plan of a conversion, beside [`WORDS`]: the measure it is judged by needs the
-/// data, which are not in the directory, and a few statements about the weights are nowhere else.
+/// data, which are not in the directory.
 const NEEDS_THE_DATA: &[&str] = &[
     "guarantees.equivalence.metric",
     "guarantees.equivalence.value",
@@ -152,11 +152,6 @@ const NEEDS_THE_DATA: &[&str] = &[
     "guarantees.equivalence.batch",
     "guarantees.equivalence.steps",
     "structure_native.matching",
-    // read from the plan alone: how the weights are shared and why, in words, not in the figures the run uses
-    "weights.shared",
-    "weights.reason",
-    "weights.form",
-    "weights.direct_conversion",
 ];
 
 fn check(name: &str, file: &str, content: &[u8], more: &[&str]) {
