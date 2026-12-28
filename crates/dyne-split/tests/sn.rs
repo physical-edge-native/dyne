@@ -564,3 +564,74 @@ fn places_can_hold_several_values() {
     let odd = Original::Linear(LinearModel::from_matrix(Format::F64, 7, 7, &vec![1.0; 49], &vec![0.0; 7]));
     assert_eq!(sn::convert(&odd, &places, &devices, &settings()).unwrap_err().code.as_str(), "E_BAD_INPUT");
 }
+
+#[test]
+fn an_image_s_patches_are_places_and_elements_without_a_place_go_through_the_global_model() {
+    use dyne_split::dense::{Arithmetic, DenseLayer, Network};
+    use dyne_split::sn::{Arrangement, Elements};
+    // the original: an image of 2 colours, 4 by 4 pixels, and 3 numbers that belong to no place (an instruction);
+    // it gives one value per pixel and 2 numbers for the whole image. Stored as the model stores it: colour by
+    // colour, then the numbers without a place.
+    let (inputs, outputs, hidden) = (2 * 16 + 3, 16 + 2, 12);
+    let mut state = 9u64;
+    let mut next = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * 0.4
+    };
+    let net = Network {
+        layers: vec![
+            DenseLayer { n_in: inputs, n_out: hidden, act: 1, w: (0..inputs * hidden).map(|_| next()).collect(), bias: vec![0.0; hidden] },
+            DenseLayer { n_in: hidden, n_out: outputs, act: 0, w: (0..hidden * outputs).map(|_| next()).collect(), bias: vec![0.1; outputs] },
+        ],
+        weights_f32: false,
+        clip: None,
+        arithmetic: Arithmetic::of(Format::F64),
+    };
+    let original = Original::Network(net);
+    // patches of 2 by 2 pixels: 4 places in a 2 by 2 grid, 8 values read and 4 given per place
+    let places = Places::grid([2, 2, 1], 1.0).unwrap();
+    let mut in_places = Elements::image(2, 4, 4, 2).unwrap();
+    in_places.extend([None; 3]);
+    let mut out_places = Elements::image(1, 4, 4, 2).unwrap();
+    out_places.extend([None; 2]);
+    let elements = Elements { inputs: in_places, outputs: out_places };
+    let a = Arrangement::new(Some(&elements), 4, inputs, outputs).unwrap();
+    assert_eq!((a.values_in, a.values_out, a.free_in, a.free_out), (8, 4, 3, 2));
+    // pixel (x, y) of colour c is element c * 16 + y * 4 + x; the first place holds the top-left patch
+    assert_eq!(&a.inputs[..8], &[0, 1, 4, 5, 16, 17, 20, 21]);
+    assert_eq!(&a.inputs[32..], &[32, 33, 34]);
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let s = Settings { elements: Some(elements.clone()), metric_threshold: None, max_steps: 40, hidden: 6, batch: 4, data: Data::generated(4, 32, Distribution::Uniform), ..Settings::default() };
+    let c = sn::convert(&original, &places, &devices, &s).unwrap();
+    assert_eq!(c.equivalence.steps, 40);
+    assert_eq!(c.kind, PlanKind::StructureNative);
+    assert_eq!(c.model.free(), (3, 2));
+    assert!(c.structure.global_reads_summaries_only);
+    // an input in the model's own order gives an output in the model's own order
+    let x: Vec<f64> = (0..inputs).map(|k| ((k * 3 % 11) as f64 - 5.0) / 5.0).collect();
+    let y = c.run_original(&x).unwrap();
+    assert_eq!(y.len(), outputs);
+    assert!(y.iter().all(|v| v.is_finite()));
+    // the numbers without a place reach the places only as the global model's corrections: changing one of
+    // them changes no value that crosses between the small models, and no summary
+    let mut other = x.clone();
+    other[34] += 1.0;
+    let (r1, r2) = (c.run(&c.arrangement.input(&x)).unwrap(), c.run(&c.arrangement.input(&other)).unwrap());
+    assert_eq!(r1.summaries, r2.summaries);
+    assert_eq!(r1.exchanged, r2.exchanged);
+    assert_ne!(r1.corrections, r2.corrections);
+    assert_eq!(r1.free_outputs.len(), 2);
+    assert_ne!(r1.free_outputs, r2.free_outputs);
+    // training moved the weights that read them (they start as they were drawn, the outputs' weights at zero)
+    assert!(c.model.global.as_ref().unwrap().free_w.iter().any(|&w| w != 0.0));
+    // two conversions give the same bytes
+    assert_eq!(sn::convert(&original, &places, &devices, &s).unwrap().artifacts, c.artifacts);
+    // without a global model the elements without a place have nowhere to go
+    let e = sn::convert(&original, &places, &devices, &Settings { global: GlobalSetting::Forbid, ..s.clone() }).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_GLOBAL_WITHOUT_COARSE");
+    // a declaration that gives the places different numbers of elements is refused
+    let mut uneven = elements.clone();
+    uneven.inputs[0] = None;
+    let e = sn::convert(&original, &places, &devices, &Settings { elements: Some(uneven), ..s }).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_BAD_INPUT");
+}

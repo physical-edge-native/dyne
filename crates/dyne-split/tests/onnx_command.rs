@@ -203,3 +203,54 @@ fn a_chain_of_dense_layers_is_read_in_a_stream_and_any_other_model_as_operators(
     assert!(ok(&["run", s(&out_conv), "--verify-single"]).contains("model: one inference"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_models_own_inputs_come_from_tensor_files_and_its_outputs_go_to_tensor_files() {
+    use dyne_split::onnx_run::Tensor;
+    use dyne_split::opgraph::OpGraph;
+    let dir = scratch("inputs");
+    let model = dir.join("net.onnx");
+    let bytes = small_model(false);
+    std::fs::write(&model, &bytes).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&model), "--devices", "3", "-o", s(&out)]);
+    // three inputs, each in a folder of its own (the folder with the largest number last, not "10" before "2")
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let sets = dir.join("sets");
+    let names = ["case-2", "case-10", "case-1"];
+    let inputs: Vec<Tensor> = (0..3).map(|k| input(&[2, 3, 6, 6], 40 + k, false)).collect();
+    for (name, x) in names.iter().zip(&inputs) {
+        std::fs::create_dir_all(sets.join(name)).unwrap();
+        std::fs::write(sets.join(name).join("input_0.pb"), x.to_bytes()).unwrap();
+    }
+    let results = dir.join("results");
+    let report = ok(&["run", s(&out), "--inputs", s(&sets), "--outputs", s(&results), "--verify-single"]);
+    assert!(report.starts_with("model: 3 inferences of the inputs in "), "{report}");
+    assert!(report.trim_end().ends_with("equal to one device bit for bit: yes"), "{report}");
+    let order: Vec<&str> = report.lines().filter_map(|l| l.strip_prefix("inputs ")).map(|l| l.split(':').next().unwrap()).collect();
+    assert_eq!(order, ["case-1", "case-2", "case-10"]);
+    // every output file is the tensor one device computes for that input
+    for (name, x) in names.iter().zip(&inputs) {
+        let want = dyne_split::oprun::infer(&g, std::slice::from_ref(x)).unwrap();
+        let got = Tensor::from_file(results.join(name).join("output_0.pb")).unwrap();
+        assert!(same_bits(&[got], &want), "{name}");
+    }
+    // one folder with the file itself is one inference, with the same output as in the set
+    let one = dir.join("one-result");
+    let single = ok(&["run", s(&out), "--inputs", s(&sets.join("case-2")), "--outputs", s(&one)]);
+    assert!(single.starts_with("model: 1 inferences of the inputs in "), "{single}");
+    assert_eq!(std::fs::read(one.join("output_0.pb")).unwrap(), std::fs::read(results.join("case-2").join("output_0.pb")).unwrap());
+    // a tensor of another shape, a folder without inputs, and both ways of giving inputs at once
+    std::fs::create_dir_all(sets.join("wrong")).unwrap();
+    std::fs::write(sets.join("wrong").join("input_0.pb"), input(&[1, 3, 6, 6], 1, false).to_bytes()).unwrap();
+    assert!(fails(&["run", s(&out), "--inputs", s(&sets.join("wrong"))], "E_BAD_INPUT").contains("shape"));
+    fails(&["run", s(&out), "--inputs", s(&dir.join("results").join("case-1"))], "E_BAD_INPUT");
+    fails(&["run", s(&out), "--inputs", s(&sets.join("case-1")), "--input-seed", "3"], "E_BAD_INPUT");
+    // the options are for a model of operators
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [12]\nspacing = 0.1\ndt = 0.001\nsteps = 5\n\n[coefficients]\nalpha = 1.0\n").unwrap();
+    let out_heat = dir.join("out-heat");
+    ok(&["partition", s(&heat), "--devices", "2", "-o", s(&out_heat)]);
+    fails(&["run", s(&out_heat), "--inputs", s(&sets.join("case-1"))], "E_MODE_UNSUPPORTED");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
