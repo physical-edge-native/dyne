@@ -373,6 +373,8 @@ pub struct RunStats {
     pub warnings: Vec<Report>,
     /// Heartbeats that came from devices the device map does not list, per sender. They change nothing.
     pub strangers: Vec<(String, u64)>,
+    /// Events of the runtime file that changed nothing, because the run ended before they could.
+    pub without_effect: Vec<String>,
     /// What the parts sent in bytes per second, in the plan's classes ([`crate::traffic`]), over all plans that
     /// ran, each weighted by its steps; a step that was computed again counts again. Heartbeats, saved states and
     /// messages sent again (counted in `interfaces`) are not in it. `None` for a run of no steps.
