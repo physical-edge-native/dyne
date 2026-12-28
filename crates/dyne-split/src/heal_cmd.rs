@@ -34,6 +34,8 @@
 //!   - {step: 40, device_yaml: other.yaml}   # from then on device.yaml is read from this file
 //!   - {step: 100, lose_messages: 20, network: radio}         # to_device: b may be added; misses are counted per network
 //!   - {step: 50, heartbeat: b, pos: [3, 0, 1], zone: hall}   # a heartbeat that says where the device is
+//!   - {step: 55, heartbeat: d, declares: {class: cpu, sensors: [thermometer]}, networks: [cable]}   # a new device
+//!                                                           # that says what it is, as device.yaml would: it joins
 //!   - {step: 60, observe_strength: 0.25, network: radio}
 //!   - {after_iteration: 10, stop_global_actor: true}        # a problem solved by iteration (poisson): the global
 //!                                                           # component answers in the first 10 iterations only
@@ -174,6 +176,18 @@ fn number<T: std::str::FromStr>(node: &Node, name: &str, place: &str) -> Result<
     match key(node, name) {
         None => Ok(None),
         Some(v) => text(v).and_then(|t| t.parse::<T>().ok()).map(Some).ok_or_else(|| bad(&std::format!("{place}: {name} (line {})", v.line), "a number is expected")),
+    }
+}
+
+/// A node written as YAML on one line.
+fn yaml_text(node: &Node) -> String {
+    match &node.value {
+        Value::Null => "null".to_string(),
+        // (a number stays a number)
+        Value::Scalar { text, quoted: false } if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "+-._/".contains(c)) => text.clone(),
+        Value::Scalar { text, .. } => std::format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+        Value::Seq(items) => std::format!("[{}]", items.iter().map(yaml_text).collect::<Vec<_>>().join(", ")),
+        Value::Map(items) => std::format!("{{{}}}", items.iter().map(|(k, v)| std::format!("{k}: {}", yaml_text(v))).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -330,6 +344,15 @@ fn check_names(rt: &Runtime, devices: &DeviceMapInput, units: usize, flow: bool)
             }
         }
     }
+    for e in &rt.events {
+        if let Action::Beat(_, crate::keeper::Heartbeat { declares: Some(d), .. }) = &e.action {
+            let with: Vec<_> = maps.iter().map(|m| d.onto(m)).collect();
+            if let Some(Err(e2)) = with.iter().find(|_| with.iter().all(|m| m.is_err())) {
+                return Err(bad(&e.place, e2.message.clone()));
+            }
+            maps.extend(with.into_iter().flatten());
+        }
+    }
     let network = |id: &str, place: &str| -> Result<(), SplitError> {
         let known = maps.iter().any(|m| m.networks.iter().any(|n| n.id == id));
         known.then_some(()).ok_or_else(|| bad(place, std::format!("there is no network {id:?}")))
@@ -484,7 +507,7 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
         ("flip_bit", &["step", "unit", "part"]),
         ("device_yaml", &["step", "at_s"]),
         ("lose_messages", &["step", "at_s", "network", "to_device"]),
-        ("heartbeat", &["step", "at_s", "pos", "zone"]),
+        ("heartbeat", &["step", "at_s", "pos", "zone", "declares", "networks"]),
         ("observe_strength", &["step", "at_s", "network"]),
         ("stop_global_actor", &["after_iteration"]),
     ];
@@ -498,7 +521,7 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
         };
         let keys: Vec<&str> = std::iter::once(kind).chain(with.iter().copied()).collect();
         only(e, &keys, &std::format!("{at}: {kind}"))?;
-        for k in keys.iter().filter(|k| **k != "pos") {
+        for k in keys.iter().filter(|k| !["pos", "declares", "networks"].contains(*k)) {
             word(e, k, &at)?;
         }
         let name = |k: &str| key(e, k).and_then(text).map(str::to_string);
@@ -553,7 +576,16 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
                 }
                 Some(_) => return Err(bad(&at, "pos holds three numbers")),
             };
-            Action::Beat(d, crate::keeper::Heartbeat { pos, zone: name("zone") })
+            let declares = match (key(e, "declares"), list_of(e, "networks", &at)?) {
+                (None, []) => None,
+                (None, _) => return Err(bad(&std::format!("{at}: networks"), "it has no effect without declares: the networks a device joins on")),
+                (Some(_), []) => return Err(bad(&std::format!("{at}: declares"), "a device that joins says which networks it is on (networks: [...])")),
+                (Some(items), networks) => {
+                    let networks = networks.iter().map(|n| text(n).map(str::to_string).ok_or_else(|| bad(&std::format!("{at}: networks"), "names of networks are expected"))).collect::<Result<Vec<_>, _>>()?;
+                    Some(crate::keeper::Declaration::new(&d, &yaml_text(items), networks).map_err(|e| bad(&std::format!("{at}: declares"), e.message))?)
+                }
+            };
+            Action::Beat(d, crate::keeper::Heartbeat { pos, zone: name("zone"), declares })
         } else if let Some(v) = name("observe_strength") {
             let strength = crate::rational::Rational::parse(&v).filter(|r| *r <= crate::rational::Rational::ONE).ok_or_else(|| bad(&at, "observe_strength is a number from 0 to 1"))?;
             Action::Strength(name("network").ok_or_else(|| bad(&at, "observe_strength needs network"))?, strength)

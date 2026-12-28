@@ -404,6 +404,11 @@ fn a_runtime_setting_without_effect_is_refused_by_name() {
         ("events:\n  - {step: 1, stop_device: b, start_device: b}\n", "start_device"),
         ("events:\n  - {step: 1, at_s: 1, stop_device: b}\n", "at_s"),
         ("events:\n  - {step: 1, stop_device: nobody}\n", "nobody"),
+        ("events:\n  - {step: 1, heartbeat: zz, declares: {class: cpu}}\n", "networks"),
+        ("events:\n  - {step: 1, heartbeat: zz, networks: [cable]}\n", "declares"),
+        ("events:\n  - {step: 1, heartbeat: zz, declares: {class: cpu}, networks: [nowhere]}\n", "nowhere"),
+        ("events:\n  - {step: 1, heartbeat: zz, declares: {class: cpu, colour: red}, networks: [cable]}\n", "colour"),
+        ("events:\n  - {step: 1, heartbeat: zz, declares: cpu, networks: [cable]}\n", "declares"),
         ("events:\n  - {step: 1, stop_device: [b]}\n", "stop_device"),
         ("events:\n  - {step: 1, flip_bit: 64, unit: 0}\n", "flip_bit"),
         ("events:\n  - {step: 1, device_yaml: missing.yaml}\n", "missing.yaml"),
@@ -678,6 +683,36 @@ fn a_solve_with_settings_of_its_own_on_two_devices_survives_the_loss_of_one() {
         std::fs::remove_dir_all(&one).unwrap();
     }
     assert!(ended[0] < ended[1], "{ended:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A device nobody listed joins when its heartbeat says what it is and where it is connected: it takes a part at the
+/// next split, and the numbers stay those of one device. The user's `device.yaml` stays as it is, and reading it
+/// again does not take the device away.
+#[test]
+fn a_new_device_joins_by_its_own_declaration() {
+    let (_, out) = prepared("joins", &[]);
+    let dir = out.parent().unwrap().to_path_buf();
+    let (file, stats, map) = (dir.join("joins.yaml"), dir.join("joins.json"), read(&dir.join("device.yaml")));
+    let run = |events: &str| {
+        std::fs::write(&file, format!("clock: mock\nstep_s: 0.05\nevents:\n{events}")).unwrap();
+        let t = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats), "--verify-single"]);
+        (t, read(&stats))
+    };
+    let join = "  - {step: 4, heartbeat: d, declares: {class: cpu, memory_bytes: 100000000}, networks: [cable]}\n";
+    let (t, joined) = run(join);
+    assert!(t.contains("bit for bit"), "{t}");
+    assert!(joined.contains("\"cause\":\"device_joined\"") && joined.contains("\"strangers\":{}"), "{joined}");
+    assert_eq!(joined.matches("\"to\":\"rebuilt\"").count(), 1, "{joined}");
+    assert!(joined.contains("\"devices\":[\"a\",\"b\",\"c\",\"d\"]"), "{joined}");
+    // without the declaration nothing follows
+    let (_, silent) = run("  - {step: 4, heartbeat: d}\n");
+    assert!(silent.contains("\"strangers\":{\"d\":1}") && silent.contains("\"rewrites\":[]"), "{silent}");
+    // the file is read again with another text: d stays; then d is lost like any other device
+    std::fs::write(dir.join("again.yaml"), format!("{map}# read again\n")).unwrap();
+    let (_, lost) = run(&format!("{join}  - {{step: 12, device_yaml: again.yaml}}\n  - {{step: 20, stop_device: d}}\n"));
+    assert_eq!(lost.matches("\"cause\":\"device_lost\",\"subject\":\"d\"").count(), 1, "{lost}");
+    assert_eq!(read(&dir.join("device.yaml")), map);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

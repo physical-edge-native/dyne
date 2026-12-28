@@ -244,7 +244,7 @@ pub enum Cause {
     StrengthChanged(String),
     /// The content of `device.yaml` changed.
     DeviceMapChanged,
-    /// A device that is not in `device.yaml` sent heartbeats.
+    /// A device joined: its first heartbeat after `device.yaml` lists it, or one that carries its declaration.
     DeviceJoined(String),
     /// The mean direction of the flow stayed turned.
     FlowTurned,
