@@ -125,6 +125,9 @@ pub fn lift_plan(plan: &mut PartitionPlan, old: &[u64], suspended: &[Suspended],
         let units: Vec<u64> = p.units.iter().flat_map(|&(a, b)| a..=b).map(|u| old[u as usize]).collect();
         p.units = ranges(units);
     }
+    if let Some(g) = plan.global.as_mut() {
+        g.units = ranges(g.units.iter().flat_map(|&(a, b)| a..=b).map(|u| old[u as usize]).collect());
+    }
     plan.suspended = suspended.iter().map(|s| (s.unit, s.reason.clone(), s.text.clone())).collect();
     plan.input.graph_sha256 = crate::dcg::sha256_hex(graph);
 }

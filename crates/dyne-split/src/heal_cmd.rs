@@ -486,7 +486,7 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     let problem = dir.join("problem.toml");
     if problem.exists() {
         let text = read(&problem)?;
-        // with the files it names (its initial values) from beside it, as the plain run reads it
+        // read_file also loads the file of initial values the problem names
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         let stepper: std::boxed::Box<dyn Stepper> = problem_stepper(&file)?;
         let steps = file.steps;
@@ -505,8 +505,9 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
     let plan = PartitionPlan::from_json(&plan_text)?;
-    if dir.join("problem.toml").exists() {
-        let file = crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?;
+    let problem = dir.join("problem.toml");
+    if problem.exists() {
+        let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         if file.kind == "poisson" {
             return run_iterated(dir, &plan, &file, args);
         }
@@ -539,7 +540,6 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mut turn = flow.as_ref().map(|(f, _)| crate::flow_turn::FlowTurn::new(velocity_f64(&f.velocity(0)), &heal));
     let mut watched: Option<u64> = None;
     let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
-    run = run.with_global_units(crate::heal::global_units_of(&crate::commands::graph_for(&input, &settings)?));
     // a graph given directly can leave units out while running
     if let Input::Graph { graph } = &input {
         run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
@@ -729,8 +729,9 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
 fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     match record.model.split_once('\n') {
         Some(("problem", text)) => {
-            // a replay starts from the state the record holds, so a file of initial values is not needed
             let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
+            // the record holds the state the run started from, so the replay does not need the file of initial
+            // values, only the model
             file.initial_file = None;
             problem_stepper(&file)
         }

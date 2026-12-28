@@ -12,7 +12,13 @@
 //! and gives that model's bits. The solver's bytes come from the caller: they are built from `crates/split-actor`
 //! (`cargo build --release --target wasm32-unknown-unknown`).
 //!
-//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; heat only. `node-esp32`
+//! A plan whose parts all compute in `f64` has [`flux_part_modules`] instead: the built-in heat, wave and vibration
+//! solvers ([`crate::builtin_run`]) in their own order of operations, so the parts give the bits of the run on one
+//! device (REQ-MAP-3 asks this of an `f64` microcontroller). In a plan that mixes fixed point and `f64` the `f64`
+//! parts compute the linear update, and the run is compared by its bound. The parts exchange values both ways; both
+//! sides of a cut face compute the same flux from the same two values.
+//!
+//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no solid cells; fixed point for heat only. `node-esp32`
 //! does not read the section: it takes the same configuration as a message, of at most 4 KB
 //! ([`crate::board::MAX_CONFIG_BYTES`]).
 //!
@@ -22,15 +28,16 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use crate::board::{configs, pairs, BoardConfig, Floats, MAX_OWN};
+use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
 use crate::boards_sim::{run_boards, BoardsRun};
 use crate::error::SplitError;
 use crate::fixed_run::MixedDiffusion;
 use crate::json::{parse, Value};
 use crate::netrun::NetOptions;
 use crate::plan::PartitionPlan;
+use crate::problem_file::ProblemFile;
 use crate::sha256::sha256_hex;
-use crate::Split;
+use crate::{Problem, Split};
 
 /// The name of the custom section with the part's configuration.
 pub const SECTION: &str = "dyne.split.part";
@@ -104,25 +111,55 @@ fn find_section(bytes: &[u8]) -> Result<Option<(usize, &[u8])>, SplitError> {
 /// `E_BAD_INPUT` when `actor` is not a module of its own; `E_MODE_UNSUPPORTED` when a part is beyond the solver's
 /// limits or mixes number formats.
 pub fn part_modules(actor: &[u8], model: &MixedDiffusion, split: &Split) -> Result<Vec<PartModule>, SplitError> {
-    if find_section(actor)?.is_some() {
-        return Err(bad("actor", "this module is a part already; give the solver as it was built"));
-    }
-    let no = |why: String| SplitError::mode_unsupported("exact", format!("the parts cannot run as WebAssembly modules: {why}"));
-    let p = model.problem();
-    if split.device.len() != p.len() {
-        return Err(bad("split", format!("{} units are given a part, the problem has {}", split.device.len(), p.len())));
-    }
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     let mut first = std::vec![None; nd];
-    for (v, &d) in split.device.iter().enumerate() {
+    for (v, &d) in split.device.iter().enumerate().take(model.problem().len()) {
         let format = *first[d].get_or_insert(model.format(v));
         if format != model.format(v) {
             return Err(no(format!("part {d} has units of different number formats")));
         }
     }
+    modules(actor, &model.problem(), split, &|own| model.actor_values(own))
+}
+
+/// The modules of every part of the built-in problem `file` (`heat`, `wave` or `vibration`) split by `split`, every
+/// part in `f64`: [`run_part_modules`] then gives the bits of [`crate::builtin_run::run_builtin_single`].
+///
+/// Errors as [`part_modules`], and `E_MODE_UNSUPPORTED` for another equation, solid cells or a coefficient per place.
+pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX};
+    let inst = &file.instance;
+    if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
+        return Err(no(format!("the solver \"{}\" is not one of heat, wave and vibration", file.kind)));
+    }
+    if inst.solid.is_some() {
+        return Err(no("solid cells".to_string()));
+    }
+    let r = crate::builtin_run::coefficient(&file.kind, inst)?;
+    let grid = crate::fixed_run::grid_only(inst, file.initial_state()?, r);
+    modules(actor, &grid.problem(), split, &|own| {
+        let mut values = grid.actor_values(own);
+        values[0] = (CFG_MODEL, Val::Int(MODEL_FLUX as u64));
+        values.insert(1, (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))));
+        values
+    })
+}
+
+fn no(why: String) -> SplitError {
+    SplitError::mode_unsupported("exact", format!("the parts cannot run as WebAssembly modules: {why}"))
+}
+
+fn modules(actor: &[u8], p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>) -> Result<Vec<PartModule>, SplitError> {
+    if find_section(actor)?.is_some() {
+        return Err(bad("actor", "this module is a part already; give the solver as it was built"));
+    }
+    if split.device.len() != p.len() {
+        return Err(bad("split", format!("{} units are given a part, the problem has {}", split.device.len(), p.len())));
+    }
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     let peers = std::vec![String::new(); nd];
     let zeros = std::vec![0.0; p.len()];
-    let list = configs(&p, split, 0, &zeros, &|_, own| pairs(&model.actor_values(own), Floats::Exact), &peers, 0, MAX_OWN, usize::MAX).map_err(|e| no(e.to_string()))?;
+    let list = configs(p, split, 0, &zeros, &|_, own| pairs(&values(own), Floats::Exact), &peers, 0, MAX_OWN, usize::MAX).map_err(|e| no(e.to_string()))?;
     Ok(list
         .iter()
         .map(|c| {
