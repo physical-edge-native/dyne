@@ -187,6 +187,52 @@ impl Arithmetic {
     }
 }
 
+/// How a flux-form run computes: the flux of a face, and a unit's step from its faces' fluxes. `first`: the first
+/// step of the run (a leapfrog scheme takes half its coefficient there).
+pub(crate) trait FluxRule {
+    /// The initial value `x` as unit `v` holds it.
+    fn start(&self, v: usize, x: f64) -> f64;
+    /// The flux of the face above `lo` along `axis`, to `hi`.
+    fn face(&self, lo: usize, axis: usize, hi: usize, u_lo: f64, u_hi: f64, first: bool) -> f64;
+    /// The flux of a face of `v` on a fixed edge, from the value on its lower side to the one on its upper side.
+    fn edge(&self, v: usize, u_lo: f64, u_hi: f64, first: bool) -> f64;
+    /// The sum of two fluxes in unit `v`.
+    fn add(&self, v: usize, a: f64, b: f64) -> f64;
+    /// Unit `v` after the step ([`Arithmetic::advance`]).
+    fn advance(&self, v: usize, u: f64, before: Option<f64>, acc: f64) -> f64;
+}
+
+/// Every unit in one floating-point format.
+struct FloatRule<'a> {
+    arithmetic: Arithmetic,
+    k: &'a FaceK,
+    leapfrog: bool,
+}
+
+impl FloatRule<'_> {
+    fn of_step(&self, k: f64, first: bool) -> f64 {
+        if self.leapfrog && first { self.arithmetic.mul(0.5, k) } else { k }
+    }
+}
+
+impl FluxRule for FloatRule<'_> {
+    fn start(&self, _v: usize, x: f64) -> f64 {
+        self.arithmetic.round(x)
+    }
+    fn face(&self, lo: usize, axis: usize, _hi: usize, u_lo: f64, u_hi: f64, first: bool) -> f64 {
+        self.arithmetic.flux(self.of_step(self.k.up[lo][axis], first), u_lo, u_hi)
+    }
+    fn edge(&self, v: usize, u_lo: f64, u_hi: f64, first: bool) -> f64 {
+        self.arithmetic.flux(self.of_step(self.k.own[v], first), u_lo, u_hi)
+    }
+    fn add(&self, _v: usize, a: f64, b: f64) -> f64 {
+        self.arithmetic.add(a, b)
+    }
+    fn advance(&self, _v: usize, u: f64, before: Option<f64>, acc: f64) -> f64 {
+        self.arithmetic.advance(u, before, acc)
+    }
+}
+
 /// What is at a relative position of a grid point.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nb {
@@ -474,8 +520,27 @@ fn run_started(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, s
     if kind == "lbm" {
         run_lbm(arithmetic, instance, &grid, start, table, steps)
     } else {
-        run_flux(arithmetic, kind, instance, &grid, start, table, steps)
+        let k = arithmetic.coefficients(face_coefficients(kind, instance, &grid, n)?);
+        let leapfrog = kind != "heat";
+        run_flux(&FloatRule { arithmetic, k: &k, leapfrog }, &k, leapfrog, instance, &grid, start, table, steps)
     }
+}
+
+/// [`run_builtin`] for heat with parts in fixed point: one flux per face, computed by the owner in the coarser of
+/// the two units' formats and applied by both sides ([`crate::fixed_run`]). The reference is
+/// [`crate::fixed_run::MixedDiffusion`] on one device.
+#[cfg(feature = "std")]
+pub fn run_heat_fixed(model: &crate::fixed_run::MixedDiffusion, instance: &ProblemInstance, initial: &[f64], table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+    // the checks of the problem and of the table: one step in floating point
+    run_builtin("heat", instance, initial, Some(table), steps.min(1))?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template("heat").expect("one of the four"), instance)?;
+    let made = crate::entries::builtin("heat", instance)?;
+    let n = made.graph.len();
+    let g = |a: usize| instance.grid.get(a).copied().unwrap_or(1) as usize;
+    // (a problem with solid cells or a coefficient per place has no such model: the units are the grid points)
+    let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of: (0..n).collect() };
+    let k = face_coefficients("heat", instance, &grid, n)?;
+    run_flux(model, &k, false, instance, &grid, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
 }
 
 /// [`run_builtin`] from a partition plan: the exchange table is the plan's, and the plan must have been made for
@@ -639,12 +704,10 @@ pub(crate) fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
         .collect()
 }
 
-fn run_flux(arithmetic: Arithmetic, kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     let n = initial.len();
     let ndim = inst.grid.len();
-    let k = arithmetic.coefficients(face_coefficients(kind, inst, grid, n)?);
-    let leapfrog = kind != "heat";
     let part = &table.part;
     // every unit's upper neighbour along each axis: the faces (v, upper)
     let mut upper = vec![[Nb::None; 3]; n];
@@ -698,12 +761,13 @@ fn run_flux(arithmetic: Arithmetic, kind: &str, inst: &ProblemInstance, grid: &G
         measured[i].values_per_exchange = values;
         measured[i].bytes_per_exchange = 8 * values;
     }
-    let mut cur: Vec<f64> = arithmetic.all(initial);
-    let mut prev: Vec<f64> = arithmetic.all(start.previous.unwrap_or(initial));
+    let own = |x: &[f64]| -> Vec<f64> { x.iter().enumerate().map(|(v, &x)| rule.start(v, x)).collect() };
+    let mut cur: Vec<f64> = own(initial);
+    let mut prev: Vec<f64> = own(start.previous.unwrap_or(initial));
     let mut states = Vec::with_capacity(steps as usize);
     let mut flux_log = Vec::new();
     for step in start.first_step..start.first_step + steps {
-        let ks = |x: f64| if leapfrog && step == 0 { arithmetic.mul(0.5, x) } else { x };
+        let first = step == 0;
         // 1. the values the owners need arrive: halo[part][unit]
         let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
         for (i, f) in table.flows.iter().enumerate() {
@@ -731,7 +795,7 @@ fn run_flux(arithmetic: Arithmetic, kind: &str, inst: &ProblemInstance, grid: &G
                     halo[c.owner].get(&u).copied().ok_or_else(|| invalid(format!("face ({},{})", c.lo, c.hi), "the owner did not receive the other side's value"))
                 }
             };
-            let f = arithmetic.flux(ks(k.up[c.lo][c.axis]), read(c.lo)?, read(c.hi)?);
+            let f = rule.face(c.lo, c.axis, c.hi, read(c.lo)?, read(c.hi)?, first);
             sent.insert((c.lo, c.hi), f);
             wire[c.flux_flow].extend_from_slice(&f.to_le_bytes());
             // what the other side applied is written when it applies it; until then it is not the owner's value
@@ -761,7 +825,7 @@ fn run_flux(arithmetic: Arithmetic, kind: &str, inst: &ProblemInstance, grid: &G
         //    owner's value (computed by the unit's part if it is the owner, received otherwise)
         let mut face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
             if part[lo] == part[hi] {
-                arithmetic.flux(ks(k.up[lo][a]), cur[lo], cur[hi])
+                rule.face(lo, a, hi, cur[lo], cur[hi], first)
             } else if part[me] == part[lo].min(part[hi]) {
                 sent[&(lo, hi)]
             } else {
@@ -778,18 +842,18 @@ fn run_flux(arithmetic: Arithmetic, kind: &str, inst: &ProblemInstance, grid: &G
                 let low = match lower[v][a] {
                     Nb::Unit(w) if k.closed(w, a) => 0.0,
                     Nb::Unit(w) => -face(w, v, a, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => -arithmetic.flux(ks(k.own[v]), 0.0, u),
+                    Nb::None if inst.boundary == Boundary::Fixed => -rule.edge(v, 0.0, u, first),
                     _ => 0.0,
                 };
                 let high = match upper[v][a] {
                     Nb::Unit(_) if k.closed(v, a) => 0.0,
                     Nb::Unit(w) => face(v, w, a, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => arithmetic.flux(ks(k.own[v]), u, 0.0),
+                    Nb::None if inst.boundary == Boundary::Fixed => rule.edge(v, u, 0.0, first),
                     _ => 0.0,
                 };
-                acc = arithmetic.add(if a == 0 { low } else { arithmetic.add(acc, low) }, high);
+                acc = rule.add(v, if a == 0 { low } else { rule.add(v, acc, low) }, high);
             }
-            next[v] = arithmetic.advance(u, (leapfrog && step > 0).then(|| prev[v]), acc);
+            next[v] = rule.advance(v, u, (leapfrog && step > 0).then(|| prev[v]), acc);
         }
         for (record, bits) in applied {
             flux_log[record].receiver_bits = bits;

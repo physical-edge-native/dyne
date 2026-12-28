@@ -216,7 +216,7 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
     let numeric = |d: usize| crate::device_graph::target_numeric(supply.devices[d].numeric, if let Source::Model { dtype, .. } = given.source { *dtype } else { None });
-    if matches!(given.source, Source::Problem { .. }) && device_of.iter().any(|&d| matches!(numeric(d), crate::device_map::Numeric::Fixed { .. })) {
+    if plan.mode == "realtime" && matches!(given.source, Source::Problem { .. }) && device_of.iter().any(|&d| matches!(numeric(d), crate::device_map::Numeric::Fixed { .. })) {
         crate::plan::exchange_values(&mut demand);
     }
     let mut assignment = Vec::with_capacity(number.len());
@@ -371,6 +371,9 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
         want.equivalence = "tolerance".to_string();
         want.equivalence_reference = None;
         want.equivalence_tolerance = crate::rational::Rational::new(crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1);
+    }
+    if replaced {
+        want.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
     }
     differs("REQ-OPC-3", "fallback_blocks".to_string(), &!plan.fallback_blocks.is_empty(), &handed_over)?;
     differs("REQ-EX-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &want.equivalence)?;

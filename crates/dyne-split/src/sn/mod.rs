@@ -1461,7 +1461,11 @@ impl Converted {
     /// the weights were made ([`Converted::deployed_from_places`] says where); it was not measured on the new
     /// domain, which has no original model here.
     ///
-    /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places.
+    /// The stability record is this domain's own: worked out again with `recurrent`, and otherwise none.
+    ///
+    /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places;
+    /// `E_STABILITY_UNVERIFIED` when `recurrent` is set, the gain on this domain is above 1 and unverified results are
+    /// not allowed.
     pub fn deploy(&self, places: &Places, devices: &DeviceMapInput) -> SplitResult<Converted> {
         if !self.model.classical.is_empty() {
             return Err(SplitError::bad_input("weights", "a part with a classical solver holds coefficients of single places, which cannot be laid over another domain"));
@@ -1516,7 +1520,16 @@ impl Converted {
             arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1, false)?,
             deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
         };
-        out.plan.guarantees.stability = self.plan.guarantees.stability.clone();
+        // a gain belongs to one domain: more places have more neighbours. What was shown for the first domain is not
+        // carried over; for a model that runs on its own output it is worked out again, on this one
+        if settings.recurrent {
+            let record = stability::record(&stability::model_gain(&out.model));
+            stability::require(&record, settings.allow_unverified)?;
+            out.plan.guarantees.stability = record;
+        }
+        if settings.allow_unverified {
+            stability::allow(&mut out.plan.guarantees.stability);
+        }
         out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
         Ok(out)
     }

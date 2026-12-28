@@ -371,7 +371,8 @@ pub struct Guarantees {
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
     /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
-    /// which it reaches the solution of the plain single-device iteration. `None` otherwise.
+    /// which it reaches the solution of the plain single-device iteration. With a part whose solver was replaced by
+    /// a network: [`SAME_SOLVERS`], and no tolerance to the solver it had. `None` otherwise.
     pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
     /// For a model that was rebuilt and is compared by a measure (`equivalence` is `task_metric`): the measure.
@@ -596,8 +597,8 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (a
-    /// problem's run does): the plan of such a split then says so, and claims no conservation.
+    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
+    /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
     pub values_in_fixed_point: bool,
     /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
     pub fixed_point_bound_worked_out: Option<Ratio>,
@@ -1584,7 +1585,17 @@ fn decisions(
     out
 }
 
+/// The reference of a split with a replaced solver: the same solvers at the same units, run on one device.
+pub const SAME_SOLVERS: &str = "same_solvers_single_device";
+
 impl PartitionPlan {
+    /// Whether the parts compute the original's own steps with one device's result: an exact split of a model or
+    /// solver that was not made anew, in no part (REQ-SN-1).
+    pub fn keeps_the_original(&self) -> bool {
+        let g = &self.guarantees;
+        self.mode == "exact" && g.task_metric.is_none() && g.conversion.is_none() && g.equivalence_reference.as_deref() != Some(SAME_SOLVERS)
+    }
+
     /// The plan as a JSON value with the keys in the order of the instructions.
     pub fn json(&self) -> J {
         let pairs = |v: &[(String, String)]| J::Arr(v.iter().map(|(a, b)| J::Obj(vec![("name", J::s(a.clone())), ("value", J::s(b.clone()))])).collect());
@@ -1738,6 +1749,7 @@ impl PartitionPlan {
                         ("reference", J::s(r.clone())),
                         ("tolerance_to_plain_single_device", J::s(t.text())),
                     ]),
+                    (Some(r), None) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("reference", J::s(r.clone()))]),
                     (None, Some(t)) => {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
@@ -2090,7 +2102,7 @@ impl PartitionPlan {
             return Err(invalid("structure_native.global_model", "it must say whether the plan has a global component"));
         }
         // a rebuilt model (one compared by a measure) is never an exact partition
-        if self.kind != self.structure_native.kind(self.mode == "exact" && self.guarantees.task_metric.is_none()) {
+        if self.kind != self.structure_native.kind(self.keeps_the_original()) {
             return Err(invalid("kind", "it does not follow from the four conditions in structure_native and the mode"));
         }
         if self.task != "infer" && self.task != "train" {
@@ -2533,10 +2545,11 @@ pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -
     matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
 }
 
-/// The demand of a problem with a part in fixed point. Its run ([`crate::fixed_run`]) and the parts' modules send
-/// values both ways, and each side works out the flux of a cut face for itself, in its own format. What one side
-/// loses is then not to the bit what the other gains, so nothing is claimed to be conserved. (REQ-SP-3 asks for
-/// one flux per face from the owner; in fixed point that is still to be made.)
+/// The demand of a problem in realtime mode with a part in fixed point. Its run
+/// ([`crate::realtime_run::run_heat_realtime_fixed`]) sends values both ways, and each side works out the flux of a
+/// cut face from the newest value it has: a new value is then a weighted mean of values that were there, however
+/// late the messages are, which bounds the error of the conversion. The two sides can use values of different ages,
+/// so nothing is claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
 pub(crate) fn exchange_values(demand: &mut Demand) {
     for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
         f.flux_form = false;
