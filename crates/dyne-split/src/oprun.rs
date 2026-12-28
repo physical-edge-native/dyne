@@ -56,6 +56,7 @@ use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS}
 use crate::fallback::Runner;
 use crate::ops::{Operator, Values};
 use crate::products::{add_products, Real};
+use crate::run_list::RunList;
 
 const FREE: u32 = u32::MAX;
 /// 2 / sqrt(pi)
@@ -275,12 +276,60 @@ impl Marks {
     }
 }
 
+/// The device of every point ([`OpGraph::point_ranges`]): one entry a point, or as runs, which a large model needs.
+#[derive(Clone, Copy, Debug)]
+pub enum Devices<'a> {
+    List(&'a [usize]),
+    Runs(&'a RunList<usize>),
+}
+
+impl Devices<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Devices::List(list) => list.len(),
+            Devices::Runs(runs) => runs.len(),
+        }
+    }
+
+    /// Calls `f(device, how many)` for the points of `range`, in order.
+    fn each_run(&self, range: std::ops::Range<usize>, mut f: impl FnMut(usize, usize)) {
+        match self {
+            Devices::List(list) => list[range].chunk_by(|a, b| a == b).for_each(|c| f(c[0], c.len())),
+            Devices::Runs(runs) => runs.runs_in(range).for_each(|(&d, n)| f(d, n)),
+        }
+    }
+}
+
+impl<'a> From<&'a [usize]> for Devices<'a> {
+    fn from(list: &'a [usize]) -> Self {
+        Devices::List(list)
+    }
+}
+
+impl<'a> From<&'a Vec<usize>> for Devices<'a> {
+    fn from(list: &'a Vec<usize>) -> Self {
+        Devices::List(list)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [usize; N]> for Devices<'a> {
+    fn from(list: &'a [usize; N]) -> Self {
+        Devices::List(list)
+    }
+}
+
+impl<'a> From<&'a RunList<usize>> for Devices<'a> {
+    fn from(runs: &'a RunList<usize>) -> Self {
+        Devices::Runs(runs)
+    }
+}
+
 /// What the devices of a split hold and have sent.
 struct Split<'g> {
     nd: usize,
     words: usize,
     /// the device of every point, and per value the first of its points
-    device_of_point: &'g [usize],
+    device_of_point: Devices<'g>,
     points: Vec<Option<usize>>,
     /// bytes of one element of each value
     bytes: Vec<u64>,
@@ -324,7 +373,11 @@ impl Split<'_> {
     /// them.
     fn open(&mut self, v: usize, len: usize) {
         self.owner[v] = match self.points[v] {
-            Some(first) => self.device_of_point[first..first + len].iter().map(|&d| d as u32).collect(),
+            Some(first) => {
+                let mut of = Vec::with_capacity(len);
+                self.device_of_point.each_run(first..first + len, |d, n| of.resize(of.len() + n, d as u32));
+                of
+            }
             None => vec![FREE; len],
         };
         self.held[v] = vec![0; len * self.words];
@@ -1249,7 +1302,7 @@ fn last_readers(g: &OpGraph) -> Vec<Vec<usize>> {
     out
 }
 
-fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&'g [usize]>, train: bool) -> SplitResult<State<'g>> {
+fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Devices<'g>>, train: bool) -> SplitResult<State<'g>> {
     if inputs.len() != g.inputs.len() {
         return Err(bad("inputs", format!("the model has {} inputs and {} were given", g.inputs.len(), inputs.len())));
     }
@@ -1292,7 +1345,8 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&'g [u
             if devices.len() != points {
                 return Err(bad("device_of_point", format!("{} entries for a model of {points} points", devices.len())));
             }
-            let nd = devices.iter().max().map_or(1, |&d| d + 1);
+            let mut nd = 1;
+            devices.each_run(0..points, |d, _| nd = nd.max(d + 1));
             if nd > u32::MAX as usize / 2 {
                 return Err(bad("device_of_point", "a device number is too large"));
             }
@@ -1373,25 +1427,25 @@ fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
 
 /// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
 /// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
-pub fn infer_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor]) -> SplitResult<SplitRun> {
+pub fn infer_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<SplitRun> {
     infer_split_with(g, device_of_point, inputs, &crate::fallback::NoRunner)
 }
 
 /// [`infer_split`] of a model with fallback blocks: `runner` runs them. All points of one block must be on one
 /// device (a block is not cut); with a block the result equals one device as far as the runner repeats itself,
 /// not by construction.
-pub fn infer_split_with(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<SplitRun> {
-    let mut st = prepare(g, inputs, Some(device_of_point), false)?;
+pub fn infer_split_with<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<SplitRun> {
+    let mut st = prepare(g, inputs, Some(device_of_point.into()), false)?;
     st.runner = Some(runner);
     if let Some(s) = &st.split {
         let mut device_of_block: Vec<Option<usize>> = vec![None; g.fallback.len()];
         for node in &g.nodes {
             if let Op::Fallback { block, .. } = &node.op {
                 let first = s.points[node.out].expect("a block's outputs are points");
-                for &d in &s.device_of_point[first..first + g.values[node.out].len()] {
-                    if *device_of_block[*block].get_or_insert(d) != d {
-                        return Err(bad("device_of_point", format!("the points of fallback block {block} are on several devices: a block is not cut")));
-                    }
+                let mut cut = false;
+                s.device_of_point.each_run(first..first + g.values[node.out].len(), |d, _| cut |= *device_of_block[*block].get_or_insert(d) != d);
+                if cut {
+                    return Err(bad("device_of_point", format!("the points of fallback block {block} are on several devices: a block is not cut")));
                 }
             }
         }
@@ -1519,8 +1573,8 @@ pub struct SplitStep {
 
 /// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
 /// have the bits of [`sgd_step`] for every assignment.
-pub fn sgd_step_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
-    let mut st = prepare(g, inputs, Some(device_of_point), true)?;
+pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
+    let mut st = prepare(g, inputs, Some(device_of_point.into()), true)?;
     let step = run_step(&mut st, targets, rate)?;
     let s = st.split.expect("a split");
     let mut update_bytes = vec![0u64; s.nd * s.nd];
@@ -1767,7 +1821,7 @@ mod tests {
                 let x: Vec<Tensor> = [(0usize, 3u64), (1, 4)].map(|(v, seed)| Tensor { name: String::new(), dtype: Dtype::F32, dims: g.values[v].dims.clone(), data: numbers(f, seed, g.values[v].len()) }).into();
                 let len = g.values[4].len();
                 let devices: Vec<usize> = (0..g.points()).map(|p| p * p % 7 % 3).collect();
-                for split in [None, Some(&devices[..])] {
+                for split in [None, Some(Devices::from(&devices))] {
                     let mut by_element = prepare(&g, &x, split, false).unwrap();
                     let mut by_rows = prepare(&g, &x, split, false).unwrap();
                     for st in [&mut by_element, &mut by_rows] {

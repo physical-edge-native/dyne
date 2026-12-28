@@ -192,6 +192,7 @@ use crate::model_inputs::{numbers, InputRange};
 use crate::plan::{partition_graph, partition_instance, PartitionPlan, Partitioned, PlanOptions, Provenance};
 use crate::problem_file::ProblemFile;
 use crate::rational::Rational;
+use crate::run_list::RunList;
 use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
@@ -347,12 +348,13 @@ impl Input {
 
 /// The unit of every point of a model of operators as `part` split it; `None` when unit `p` is point `p`, and for
 /// another input.
-fn unit_of_point(part: &Partitioned) -> Option<&[u64]> {
-    part.operators.as_ref().map(|c| c.unit_of_point.as_slice()).filter(|u| u.iter().enumerate().any(|(p, &unit)| unit != p as u64))
+fn unit_of_point(part: &Partitioned) -> Option<&RunList<u64>> {
+    // unit `p` is point `p` for every one only when every run is one point
+    part.operators.as_ref().map(|c| &c.unit_of_point).filter(|u| u.runs().enumerate().any(|(k, (&unit, n))| n != 1 || unit != k as u64))
 }
 
 /// The part of every point of a model of operators under a split of it.
-pub(crate) fn part_of_points(part: &Partitioned) -> Result<Vec<usize>, SplitError> {
+pub(crate) fn part_of_points(part: &Partitioned) -> Result<RunList<usize>, SplitError> {
     let c = part.operators.as_ref().ok_or_else(|| SplitError::bad_input("input", "only a model read as a graph of operators has points"))?;
     c.device_of_point(&part.plan.part_of_units(c.graph.len())?)
 }
@@ -1003,6 +1005,8 @@ fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
 /// every unit (the inputs, then each layer's rows). One exchange per interface and direction is reported: all
 /// the values that go that way during the inference.
 fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    // the plan says whether the terms of weight zero are left out
+    let net = &crate::dense_stream::DenseStream { prune_zero_weights: is_pruned(plan), ..net.clone() };
     if plan.mode != "exact" {
         return Err(SplitError::mode_unsupported(plan.mode.clone(), "a dense network read in a stream runs plans of the mode exact"));
     }
@@ -1171,7 +1175,7 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
         // the units of a model of operators are groups of its points: the file must name the graph's units
         let model = onnx_of(dir)?.ok_or_else(|| SplitError::bad_input(crate::opgrain::UNITS_FILE, "there is no model it could belong to"))?;
         let graph = operators_of(&model, &read_text(&dir.join("model.shapes"))?, &out.plan)?;
-        let units = units_of(dir, &out.plan, &graph)?.map_or(0, |u| u.iter().max().map_or(0, |&m| m as usize + 1));
+        let units = units_of(dir, &out.plan, &graph)?.map_or(0, |u| crate::opgrain::units_in(&u));
         if units != out.graph.len() {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", crate::opgrain::UNITS_FILE, format!("it names {units} units, and graph.dcg has {}", out.graph.len())));
         }
@@ -1483,16 +1487,14 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
         let shapes_path = dir.join("model.shapes");
         if !shapes_path.exists() {
-            let mut net = crate::dense_stream::DenseStream::from_onnx_file(&model)?;
-            net.prune_zero_weights = is_pruned(&plan);
-            return run_onnx(&plan, &net, settings);
+            return run_onnx(&plan, &crate::dense_stream::DenseStream::from_onnx_file(&model)?, settings);
         }
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
         }
         let graph = operators_of(&model, &read_text(&shapes_path)?, &plan)?;
         let units = units_of(dir, &plan, &graph)?;
-        return run_operators(&plan, &graph, units.as_deref(), &model, settings);
+        return run_operators(&plan, &graph, units.as_ref(), &model, settings);
     }
     if settings.inputs.is_some() || settings.outputs.is_some() {
         return Err(SplitError::mode_unsupported("exact", "--inputs and --outputs are for an ONNX model; this output directory holds another kind of input"));
@@ -1589,7 +1591,7 @@ fn operators_of(model: &Path, shapes: &str, plan: &PartitionPlan) -> Result<std:
 
 /// The unit of every point as an output directory records it; `None` when unit `p` is point `p`. The file must be
 /// the one whose hash the plan's notes state ([`crate::opgrain::note`]).
-fn units_of(dir: &Path, plan: &PartitionPlan, g: &crate::opgraph::OpGraph) -> Result<Option<Vec<u64>>, SplitError> {
+fn units_of(dir: &Path, plan: &PartitionPlan, g: &crate::opgraph::OpGraph) -> Result<Option<RunList<u64>>, SplitError> {
     let path = dir.join(crate::opgrain::UNITS_FILE);
     if !path.exists() {
         return Ok(None);
@@ -1608,7 +1610,7 @@ enum Model {
     Problem(ProblemFile),
     Network(Vec<u8>),
     /// A graph of operators, the unit of every point when units are not points, and the model's file.
-    Operators(std::boxed::Box<crate::opgraph::OpGraph>, Option<Vec<u64>>, PathBuf),
+    Operators(std::boxed::Box<crate::opgraph::OpGraph>, Option<RunList<u64>>, PathBuf),
     /// A coupling graph given directly.
     Graph,
     /// A joint tree.
@@ -1648,14 +1650,14 @@ impl Drop for BlockRunner {
 /// the device of its part; the inputs are the folder's or drawn from the seed ([`crate::model_inputs`]), in
 /// the order of the model's inputs. `unit_of_point`: the plan's unit of every point (`None`: point
 /// `p` is unit `p`); `model` is the model's file, which a runner of fallback blocks reads.
-fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_point: Option<&[u64]>, model: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
+fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_point: Option<&RunList<u64>>, model: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
     if plan.task == "train" {
         return Err(SplitError::mode_unsupported("task train", "this command runs one inference; a plan counted for training is run by training steps"));
     }
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
     }
-    let units = unit_of_point.map_or(g.points(), |u| u.iter().max().map_or(0, |&m| m as usize + 1));
+    let units = unit_of_point.map_or(g.points(), crate::opgrain::units_in);
     let mut part_of_unit = vec![usize::MAX; units];
     let blocks = BlockRunner::new(model);
     for part in &plan.parts {
@@ -1665,11 +1667,11 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
             }
         }
     }
-    let part_of_point: Vec<usize> = match unit_of_point {
-        Some(units) => units.iter().map(|&u| part_of_unit[u as usize]).collect(),
-        None => part_of_unit,
+    let part_of_point: RunList<usize> = match unit_of_point {
+        Some(units) => units.map(|&u| part_of_unit[u as usize]),
+        None => part_of_unit.into_iter().collect(),
     };
-    if part_of_point.contains(&usize::MAX) {
+    if part_of_point.runs().any(|r| *r.0 == usize::MAX) {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", "a point of the model is in no part"));
     }
     // the sets of inputs: one drawn from the seed, or those of the folder `--inputs` names
@@ -1752,7 +1754,7 @@ pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings
         Input::Network { bytes } => Model::Network(bytes.clone()),
         Input::Graph { .. } => Model::Graph,
         Input::Body { .. } | Input::Onnx { .. } => Model::None,
-        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), unit_of_point(part).map(<[u64]>::to_vec), path.clone()),
+        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), unit_of_point(part).cloned(), path.clone()),
     };
     run_plan(&part.plan, &graph_of(input, &PartitionSettings::default(), part)?, &model, Some(&part.resource_yaml), settings)
 }
@@ -1966,7 +1968,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
         }
-        return run_operators(plan, g, units.as_deref(), path, settings);
+        return run_operators(plan, g, units.as_ref(), path, settings);
     }
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
     let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
