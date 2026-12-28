@@ -1330,7 +1330,7 @@ pub(crate) fn largest_line(values: &[f64]) -> (String, bool) {
     }
     let largest = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     if largest == 0.0 {
-        return (format!("largest absolute value: {largest:?}: every value is 0, so that the runs agree proves nothing\n"), true);
+        return (format!("largest absolute value: {largest:?}\nevery value is 0: that the runs agree proves nothing\n"), true);
     }
     (format!("largest absolute value: {largest:?}\n"), true)
 }

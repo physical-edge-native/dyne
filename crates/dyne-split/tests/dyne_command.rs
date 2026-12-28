@@ -1107,7 +1107,7 @@ fn a_run_without_steps_or_of_zeros_alone_does_not_claim_an_agreement() {
         let out = dir.join(format!("{mode}-zero"));
         ok(&["partition", s(&zero), "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         let ran = ok(&["run", s(&out), "--steps", "2", "--verify-single"]);
-        assert!(ran.contains("every value is 0, so that the runs agree proves nothing"), "{ran}");
+        assert!(ran.contains("every value is 0: that the runs agree proves nothing"), "{ran}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
