@@ -73,7 +73,7 @@ fn encoder_of(layers: usize, tokens: usize, width: usize, heads: usize, inner: u
 fn an_encoder_of_two_layers_cut_between_its_tokens() {
     // 2 layers, 16 tokens of 32 numbers, 2 heads, inner width 128
     let g = OpGraph::from_onnx(&encoder_of(2, 16, 32, 2, 128), &[]).unwrap();
-    let c = coupling_graph(&g, &Options { rate_hz: Rational::new(1, 1).unwrap(), grain: Grain::Along { axis: 1 }, train: false, recompute: 0 }).unwrap();
+    let c = coupling_graph(&g, &Options { rate_hz: Rational::new(1, 1).unwrap(), grain: Grain::Along { axis: 1 }, train: false, recompute: 0, guarantee: dyne_split::train::TrainGuarantee::BitExact }).unwrap();
     // every operator that is a point has one unit per token: 16 units a field
     let ranges = g.point_ranges();
     assert!((0..ranges.len()).all(|f| c.graph.units().iter().filter(|u| u.field == f as u32).count() == 16));
@@ -176,7 +176,7 @@ fn grid_network(side: usize, rounds: usize, edges_as_input: bool) -> Vec<u8> {
 fn a_graph_network_on_a_grid_keeps_the_rounds_of_a_node_together() {
     // 8 x 8 nodes, 2 rounds, the edges stored in the model
     let g = OpGraph::from_onnx(&grid_network(8, 2, false), &[]).unwrap();
-    let c = coupling_graph(&g, &Options { rate_hz: Rational::new(1, 1).unwrap(), grain: Grain::Along { axis: 0 }, train: false, recompute: 0 }).unwrap();
+    let c = coupling_graph(&g, &Options { rate_hz: Rational::new(1, 1).unwrap(), grain: Grain::Along { axis: 0 }, train: false, recompute: 0, guarantee: dyne_split::train::TrainGuarantee::BitExact }).unwrap();
     // units (operator, node): the input and, per round, messages, sums and updates: 7 fields of 64 units
     assert_eq!(c.graph.units().len(), 7 * 64);
     for node in 0..64u64 {

@@ -85,7 +85,7 @@ fn residual() -> OpGraph {
 }
 
 fn options(grain: Grain, train: bool) -> Options {
-    Options { rate_hz: Rational::new(10, 1).unwrap(), grain, train, recompute: 0 }
+    Options { rate_hz: Rational::new(10, 1).unwrap(), grain, train, recompute: 0, guarantee: dyne_split::train::TrainGuarantee::BitExact }
 }
 
 fn pins() -> Vec<(String, String)> {

@@ -221,7 +221,7 @@ impl TrainStepper {
             (Trained::Operators(g, state), Batch::Operators(x, t, coupling)) => {
                 let alone = vec![0; self.units];
                 let points = coupling.device_of_point(part.unwrap_or(&alone))?;
-                let (split, next) = crate::operator_train::train_step_split(g, &points, x, t, self.rate, &hyper, state)?;
+                let (split, next) = crate::operator_train::train_step_split(g, &points, x, t, self.rate, &hyper, state, self.guarantee)?;
                 let n = split.devices;
                 let mut sent = Vec::new();
                 for a in 0..n {

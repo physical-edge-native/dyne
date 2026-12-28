@@ -402,10 +402,11 @@ fn a_model_of_operators_is_trained_by_the_command_by_points_and_by_rows() {
         assert!(read(&out.join("plan.json")).contains(&format!("\"training\":\"{guarantee}\"")));
         assert_eq!(out.join("model.units").exists(), grain != "element");
         ok(&["verify", s(&out)]);
+        assert_eq!(text.contains("largest difference from one device: loss "), guarantee == "deterministic", "{text}");
         results.push(sha(&text));
     }
-    // where the points are computed does not change what is learned
-    assert!(results.iter().all(|r| *r == results[0]), "{results:?}");
+    // where the points are computed does not change what is learned, unless sums of terms are sent
+    assert_eq!(results[0], results[1]);
     // an open batch dimension is fixed as for the split
     let open = dir.join("open.onnx");
     std::fs::write(&open, small_model(true)).unwrap();

@@ -36,7 +36,7 @@ fn settings(optimizer: &str, guarantee: &str) -> PartitionSettings {
     s
 }
 
-/// Both guarantees with one optimizer on three devices: the bits of one device.
+/// Both guarantees with one optimizer on three devices: the bits of one device, or the same bits every time.
 fn both_guarantees(optimizer: &str) {
     let (path, source) = model(optimizer);
     let run = TrainSettings { steps: 4, verify_single: true, ..TrainSettings::default() };
@@ -55,12 +55,16 @@ fn both_guarantees(optimizer: &str) {
         let mut wanted = settings(optimizer, guarantee);
         wanted.task = "train".to_string();
         assert_eq!(dyne_split::commands::partition(&source, &DeviceMapInput::from_nodes(3).unwrap(), &wanted).unwrap().plan.interfaces, plan.interfaces);
-        assert_eq!(three.difference, three.largest_difference);
+        assert!(guarantee == "deterministic" || three.difference == three.largest_difference);
         assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
-        assert_eq!(one.parameters_sha256, three.parameters_sha256);
-        assert_eq!(one.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(), three.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>());
         if guarantee == "deterministic" {
-            assert!(three.text.contains("loss 0e0 relative, parameters 0e0 relative L2"), "{}", three.text);
+            // sums of sums: near one device (measured: Adam's parameters 1.6e-8, all else 0), and the report says so
+            let off = three.largest_difference.unwrap();
+            assert!(off.loss_relative < 1e-5 && off.parameters_relative_l2 < 1e-5, "{}", three.text);
+            assert!(three.text.contains("sends one sum") && three.text.contains("a second split run gave the same bits: yes"), "{}", three.text);
+        } else {
+            assert_eq!(one.parameters_sha256, three.parameters_sha256);
+            assert_eq!(one.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(), three.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>());
         }
     }
     std::fs::remove_file(path).unwrap();

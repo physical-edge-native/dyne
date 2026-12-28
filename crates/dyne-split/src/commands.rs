@@ -150,7 +150,8 @@
 //! gradient going back. `graph.dcg` in the output is that graph. `--train-guarantee bit_exact|deterministic`
 //! names which of the two guarantees a training run is to give ([`crate::train::TrainGuarantee`]). For an ONNX model
 //! `--recompute N` lets a step compute values again in N segments instead of keeping them for the backward pass
-//! ([`crate::optrain::schedule`]): the same bits, less memory, more work; the plan counts both.
+//! ([`crate::optrain::schedule`]): the same bits, less memory, more work; the plan counts both. More segments do not always save
+//! more: compare the plans.
 //!
 //! **`dyne train`** ([`train`]) makes that split and runs training steps on it: the mean of the squared errors on
 //! one fixed batch (`--batch` samples; inputs and targets are numbers between −1 and 1 drawn from `--input-seed`
@@ -730,7 +731,7 @@ impl PartitionSettings {
 
     /// The training step a split for training is counted for.
     fn training(&self) -> Result<Option<crate::opgrain::Training>, SplitError> {
-        (self.task == "train").then(|| Ok(crate::opgrain::Training { optimizer: self.optimizer()?, recompute: self.recompute })).transpose()
+        (self.task == "train").then(|| Ok(crate::opgrain::Training { optimizer: self.optimizer()?, recompute: self.recompute, guarantee: self.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact) })).transpose()
     }
 
     /// `--recompute` is for a model of operators only.
@@ -892,8 +893,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             let units = made.coupling(graph, grain, training)?;
             let mut notes = vec![crate::opgrain::note(graph, grain, &units)];
             if settings.recompute > 0 {
-                let again = crate::optrain::schedule(graph, settings.recompute).again;
-                notes.push(format!("a training step computes values again in {} segments instead of keeping them: {} of {} operators are computed twice; memory and work are counted so", settings.recompute, again.iter().filter(|&&a| a).count(), again.len()));
+                let crate::optrain::Schedule { again, segments, .. } = crate::optrain::schedule(graph, settings.recompute);
+                let asked = if segments == settings.recompute { String::new() } else { format!(" ({} were asked for, more than there is room for)", settings.recompute) };
+                notes.push(format!("a training step computes values again in {segments} segments{asked} instead of keeping them: {} of {} operators are computed twice; memory and work are counted so", again.iter().filter(|&&a| a).count(), again.len()));
             }
             for (g, e) in &tried {
                 notes.push(format!("units along {} were tried before: {} ({})", crate::opgrain::name(*g), e.code.as_str(), e.message));
