@@ -7,7 +7,7 @@ use dyne_split::matching::*;
 use dyne_split::plan::*;
 
 fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
-    let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, pos: None };
+    let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None };
     let mut d = Demand {
         units: vec![unit; n],
         edges: Vec::new(),
@@ -113,6 +113,8 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
     let text = p.to_json();
     assert!(text.contains(r#""mode":"exact","kind":"exact_partition","structure_native":{"device_mapping":true,"matching":true,"neighbor_only":true,"global_model":false},"task":"infer","#), "{text}");
     assert!(text.contains(r#""traffic":{"networks":[{"id":"lan","raw_sensor":"0/1","interface":"8000/1","summary":"0/1","centralized_baseline":"0/1"}],"total":{"raw_sensor":"0/1","interface":"8000/1","summary":"0/1","centralized_baseline":"0/1"}},"order":"#), "{text}");
+    // one exchange per step: the fields are not computed one after the other
+    assert!(p.rounds == 1 && text.contains(r#""rounds":1,"global":null"#), "{text}");
     assert_eq!(PartitionPlan::from_json(&text).unwrap(), p);
     p.verify(&d).unwrap();
     let mut wrong = p.clone();
@@ -165,11 +167,13 @@ fn the_plan_records_targets_the_training_guarantee_and_the_fixed_point_bound() {
     assert_eq!((plain.guarantees.training.clone(), plain.guarantees.fixed_point.clone()), (None, None));
     assert!(!plain.to_json().contains("\"training\"") && !plain.to_json().contains("fixed_point"));
     // 300 steps of 5 operations in q15.16: 1500 * 2^-17
-    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), task: "train".to_string(), ..PlanOptions::default() };
+    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), fixed_point_bound_worked_out: Some(ratio(1, 50)), task: "train".to_string(), ..PlanOptions::default() };
     let p = build_plan(&d, &s, &settings, &m, &o).unwrap().plan;
     let f = p.guarantees.fixed_point.clone().unwrap();
     assert_eq!((f.format.as_str(), f.steps, f.operations, f.bound, f.magnitude), ("q15.16", 300, 5, ratio(1500, 1 << 17), ratio(4, 1)));
     assert_eq!(p.guarantees.training.as_deref(), Some("bit_exact"));
+    assert_eq!(f.bound_worked_out, Some(ratio(1, 50)));
+    assert!(p.to_json().contains(r#""magnitude":"4/1","bound_worked_out":"1/50""#));
     assert_eq!(PartitionPlan::from_json(&p.to_json()).unwrap(), p);
     // a floating-point model keeps its own type on every device
     let o = PlanOptions { model_dtype: Some(Numeric::F32), fixed_point_run: Some((300, 5, ratio(4, 1))), train_guarantee: Some("deterministic".to_string()), task: "train".to_string(), ..PlanOptions::default() };
@@ -182,4 +186,46 @@ fn the_plan_records_targets_the_training_guarantee_and_the_fixed_point_bound() {
     shared.set("sharing", "wired=shared").unwrap();
     assert!(shared.canonical().contains("\"sharing\":\"wired=shared,wireless=shared\"") && !before.contains("sharing"));
     assert!(shared.set("sharing", "wired=sometimes").is_err());
+}
+
+/// An interface says how long one exchange is on the way: the latency and the transfer time of every network it
+/// passes (REQ-MAP-2).
+#[test]
+fn an_interface_records_its_latency_and_transfer_time() {
+    let d = chain(64, false, false);
+    // 2 Mbit/s and 5 ms: 4 bytes each way are 64 bits
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let p = plan(&d, &s).plan;
+    assert_eq!((p.interfaces[0].latency_s, p.interfaces[0].transfer_s), (ratio(5, 1000), ratio(64, 2_000_000)));
+    let text = p.to_json();
+    assert!(text.contains(r#""latency_s":"1/200","transfer_s":"1/31250""#), "{text}");
+    assert_eq!(PartitionPlan::from_json(&text).unwrap(), p);
+}
+
+/// parts = auto in realtime mode ends on one device because every edge is too fast for the latency: the plan
+/// says so, with the time scale and the latency (REQ-SP-2, REQ-SP-8).
+#[test]
+fn the_plan_says_why_a_split_over_more_devices_was_not_possible() {
+    let mut d = chain(8, false, false);
+    for e in d.edges.iter_mut() {
+        e.timescale_s = dyne_split::coupling::Timescale::Seconds(ratio(1, 100));
+    }
+    for u in d.units.iter_mut() {
+        u.compute = 1000;
+    }
+    // 5 ms between the devices: ten times that is more than the edges' 10 ms
+    let s = Supply::uniform(2, 20_000_000, 262_144, 2_000_000, 5_000_000);
+    let settings = Settings { mode: Mode::Realtime, parts: Parts::Auto, ..Settings::default() };
+    let m = match_split(&d, &s, &settings).unwrap();
+    let p = build_plan(&d, &s, &settings, &m, &PlanOptions::default()).unwrap().plan;
+    assert_eq!(p.parts.len(), 1);
+    // the tolerance the run is checked against: 1e-5, or 1e-3 when a part runs in fixed point
+    assert_eq!(p.guarantees.equivalence_tolerance, Some(ratio(1, 100_000)));
+    let mut fixed = s.clone();
+    fixed.devices[0].numeric = dyne_split::device_map::Numeric::Fixed { int_bits: 15, frac_bits: 16 };
+    let q = build_plan(&d, &fixed, &settings, &match_split(&d, &fixed, &settings).unwrap(), &PlanOptions::default()).unwrap().plan;
+    assert_eq!(q.guarantees.equivalence_tolerance, Some(ratio(1, 1000)));
+    let why = p.decisions.iter().find(|x| x.rule == "REQ-SP-2").expect("a decision about the latency rule");
+    let get = |k: &str| why.evidence.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!((get("code"), get("timescale_s"), get("latency_s")), (Some("E_INFEASIBLE_LATENCY"), Some("\"1/100\""), Some("\"1/200\"")));
 }

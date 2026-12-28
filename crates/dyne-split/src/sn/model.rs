@@ -139,30 +139,71 @@ pub struct GlobalModel {
     pub bias: Vec<f64>,
     /// The output layer; all zero until training changes it, so the correction starts at zero.
     pub out: Vec<f64>,
+    /// The model's inputs that have no place (the words of an instruction, for example) and its outputs that
+    /// have none (one answer for the whole domain): how many of each. The global model reads the first besides
+    /// the summaries, through `extra[h * free_in + f]`, and gives the second:
+    /// `Σ_h free_w[o * hidden + h] * tanh(Σ_k (own[h][k] + mean[h][k]) * m[k] + Σ_f extra[h][f] * e[f] + bias[h])
+    /// + free_b[o]`, where `e` are the inputs without a place. All empty when every element has a place.
+    pub free_in: usize,
+    pub free_out: usize,
+    pub extra: Vec<f64>,
+    pub free_w: Vec<f64>,
+    pub free_b: Vec<f64>,
 }
 
 impl GlobalModel {
-    /// The corrections of all parts from all parts' summaries, and nothing else.
-    pub fn corrections(&self, format: Format, summaries: &[Vec<f64>]) -> Vec<f64> {
+    fn mean(&self, format: Format, summaries: &[Vec<f64>]) -> Vec<f64> {
         let n = format;
-        let parts = summaries.len();
-        let mean: Vec<f64> = (0..self.dim).map(|k| n.div(n.sum(summaries.iter().map(|s| s[k])), n.round(parts as f64))).collect();
+        (0..self.dim).map(|k| n.div(n.sum(summaries.iter().map(|s| s[k])), n.round(summaries.len() as f64))).collect()
+    }
+
+    /// The sum before the tanh of hidden unit `h` for the summary `s` (of a part, or the mean itself).
+    fn hidden_sum(&self, n: Format, h: usize, s: &[f64], mean: &[f64], free: &[f64]) -> f64 {
+        let mut z = 0.0f64;
+        for k in 0..self.dim {
+            z = n.add(z, n.mul(self.own[h * self.dim + k], s[k]));
+        }
+        for k in 0..self.dim {
+            z = n.add(z, n.mul(self.mean[h * self.dim + k], mean[k]));
+        }
+        for f in 0..self.free_in {
+            z = n.add(z, n.mul(self.extra[h * self.free_in + f], free[f]));
+        }
+        n.add(z, self.bias[h])
+    }
+
+    /// The corrections of all parts from all parts' summaries and the inputs that have no place, and nothing
+    /// else.
+    pub fn corrections(&self, format: Format, summaries: &[Vec<f64>], free: &[f64]) -> Vec<f64> {
+        let n = format;
+        let mean = self.mean(n, summaries);
         summaries
             .iter()
             .map(|s| {
                 let mut g = 0.0f64;
                 for h in 0..self.hidden {
-                    let mut z = 0.0f64;
-                    for k in 0..self.dim {
-                        z = n.add(z, n.mul(self.own[h * self.dim + k], s[k]));
-                    }
-                    for k in 0..self.dim {
-                        z = n.add(z, n.mul(self.mean[h * self.dim + k], mean[k]));
-                    }
-                    z = n.add(z, self.bias[h]);
-                    g = n.add(g, n.mul(self.out[h], n.tanh(z)));
+                    g = n.add(g, n.mul(self.out[h], n.tanh(self.hidden_sum(n, h, s, &mean, free))));
                 }
                 g
+            })
+            .collect()
+    }
+
+    /// The outputs that have no place, from all parts' summaries and the inputs that have no place.
+    pub fn free_outputs(&self, format: Format, summaries: &[Vec<f64>], free: &[f64]) -> Vec<f64> {
+        let n = format;
+        if self.free_out == 0 {
+            return Vec::new();
+        }
+        let mean = self.mean(n, summaries);
+        let t: Vec<f64> = (0..self.hidden).map(|h| n.tanh(self.hidden_sum(n, h, &mean, &mean, free))).collect();
+        (0..self.free_out)
+            .map(|o| {
+                let mut y = 0.0f64;
+                for h in 0..self.hidden {
+                    y = n.add(y, n.mul(self.free_w[o * self.hidden + h], t[h]));
+                }
+                n.add(y, self.free_b[o])
             })
             .collect()
     }
@@ -200,7 +241,10 @@ pub struct Model {
 /// One run of the model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
+    /// The outputs of the places, place by place.
     pub outputs: Vec<f64>,
+    /// The outputs that have no place (from the global model); empty when every output has a place.
+    pub free_outputs: Vec<f64>,
     /// Every part's summary and correction (the correction is zero without a global model).
     pub summaries: Vec<Vec<f64>>,
     pub corrections: Vec<f64>,
@@ -325,9 +369,14 @@ impl Model {
             .collect()
     }
 
+    /// The number of inputs that have no place, and of outputs that have none.
+    pub fn free(&self) -> (usize, usize) {
+        self.global.as_ref().map_or((0, 0), |g| (g.free_in, g.free_out))
+    }
+
     fn check_input(&self, x: &[f64]) -> SplitResult<()> {
-        if x.len() != self.len() * self.values_in {
-            return Err(SplitError::bad_input("input", format!("{} values for {} places of {} values each", x.len(), self.len(), self.values_in)));
+        if x.len() != self.len() * self.values_in + self.free().0 {
+            return Err(SplitError::bad_input("input", format!("{} values for {} places of {} values each and {} inputs without a place", x.len(), self.len(), self.values_in, self.free().0)));
         }
         if self.rounds > 1 && self.values_in != self.values_out {
             return Err(SplitError::bad_input("rounds", "more than one round needs as many output values per place as input values"));
@@ -337,16 +386,20 @@ impl Model {
 
     /// Runs the model: the parts send their summaries of the input to the global model, which returns the
     /// corrections (zero without a global model); then the small models exchange their neighbours' values and
-    /// compute, `rounds` times.
+    /// compute, `rounds` times. `x` holds the values of the places, place by place, then the inputs that have no
+    /// place; those go to the global model only, which also gives the outputs that have no place.
     pub fn run(&self, x: &[f64]) -> SplitResult<Run> {
         self.check_input(x)?;
         let u: Vec<f64> = x.iter().map(|&v| self.format.round(v)).collect();
-        let summaries = self.summaries(&u);
-        let corrections = match &self.global {
-            Some(g) => g.corrections(self.format, &summaries),
-            None => vec![0.0; self.parts],
+        let (placed, free) = u.split_at(self.len() * self.values_in);
+        let summaries = self.summaries(placed);
+        let (corrections, free_outputs) = match &self.global {
+            Some(g) => (g.corrections(self.format, &summaries, free), g.free_outputs(self.format, &summaries, free)),
+            None => (vec![0.0; self.parts], Vec::new()),
         };
-        self.run_with(x, &corrections)
+        let mut run = self.run_with(x, &corrections)?;
+        run.free_outputs = free_outputs;
+        Ok(run)
     }
 
     /// [`Model::run`] with the corrections given instead of computed by the global model.
@@ -355,7 +408,7 @@ impl Model {
         if corrections.len() != self.parts {
             return Err(SplitError::bad_input("corrections", format!("{} corrections for {} parts", corrections.len(), self.parts)));
         }
-        let mut u: Vec<f64> = x.iter().map(|&v| self.format.round(v)).collect();
+        let mut u: Vec<f64> = x[..self.len() * self.values_in].iter().map(|&v| self.format.round(v)).collect();
         let summaries = self.summaries(&u);
         // what one round sends: every place read across two parts, once per reading part
         let mut sent: Vec<(usize, usize, usize)> = Vec::new();
@@ -378,6 +431,6 @@ impl Model {
         for _ in 0..self.rounds {
             u = (0..self.len()).flat_map(|i| self.place_output(i, &u, corrections[self.part_of_place[i]])).collect();
         }
-        Ok(Run { outputs: u, summaries, corrections: corrections.to_vec(), exchanged })
+        Ok(Run { outputs: u, free_outputs: Vec::new(), summaries, corrections: corrections.to_vec(), exchanged })
     }
 }

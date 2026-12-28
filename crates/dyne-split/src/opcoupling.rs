@@ -103,6 +103,10 @@ pub struct OpCoupling {
     /// For every block of the graph: its first receiving unit and the stored value that holds its weights (a
     /// convolution's kernel). Empty unless the graph was made by [`coupling_graph_with_blocks`].
     pub block_kernels: Vec<(UnitId, ValueId)>,
+    /// The fallback blocks of the model ([`OpGraph::fallback`]) with the one unit each of them is: what
+    /// [`crate::fallback::partition`] takes. Such a unit requires the runtime, is never cut (all the block's
+    /// outputs are in it), and has the block's own figures for work and memory.
+    pub fallback: Vec<(UnitId, crate::fallback::FallbackBlock)>,
 }
 
 impl OpCoupling {
@@ -361,7 +365,20 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
     let mut unit_of_point: Vec<UnitId> = vec![0; points];
     let mut unit_field: Vec<u32> = Vec::new();
     let mut unit_label: Vec<u32> = Vec::new();
+    let mut block_unit: BTreeMap<usize, u64> = BTreeMap::new();
     for (r, range) in ranges.iter().enumerate() {
+        // all outputs of a fallback block are one unit, whatever the grain
+        if let Some(Op::Fallback { block, .. }) = range.node.map(|k| &g.nodes[k].op) {
+            let unit = *block_unit.entry(*block).or_insert_with(|| {
+                unit_field.push(r as u32);
+                unit_label.push(NONE);
+                unit_field.len() as u64 - 1
+            });
+            for p in 0..range.len {
+                unit_of_point[range.first + p] = unit;
+            }
+            continue;
+        }
         match along {
             None => {
                 for p in 0..range.len {
@@ -396,6 +413,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
         compute[unit_of_point[p] as usize] += point_compute[p];
         memory[unit_of_point[p] as usize] += point_memory[p];
         unit_values[unit_of_point[p] as usize] += point_values[p];
+    }
+    // a block's unit has the block's own figures: its weights and every value it computes; its estimate of work
+    for (&block, &unit) in &block_unit {
+        compute[unit as usize] = g.fallback[block].compute;
+        memory[unit as usize] = g.fallback[block].memory();
     }
 
     // stored numbers: a tensor whose every element is read by one point only (a dense layer's rows), or that one
@@ -461,17 +483,25 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
             if grouped && unit_label[u] != NONE {
                 unit.group = Some(u64::from(unit_label[u]));
             }
+            if block_unit.values().any(|&b| b == u as u64) {
+                unit.requires = Some(crate::fallback::RUNTIME.into());
+            }
             unit
         })
         .collect();
     let graph = if blocks.is_empty() { CouplingGraph::new(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings, blocks) }.map_err(graph_error)?;
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels })
+    let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
 /// part of unit `p` in a plan is the device of point `p` for [`crate::oprun::infer_split`] and
 /// [`crate::oprun::sgd_step_split`]. Stored tensors that several units read (a convolution's kernel) are not in
-/// the units' memory; [`coupling_graph`] also returns them.
+/// the units' memory; [`coupling_graph`] also returns them. Not for a model with fallback blocks.
 pub fn point_graph(g: &OpGraph, rate_hz: Rational) -> SplitResult<CouplingGraph> {
+    if !g.fallback.is_empty() {
+        // the points of a block are one unit, so units are not points there
+        return Err(SplitError::bad_input("model", "a model with fallback blocks has units that hold several points: use coupling_graph and OpCoupling::device_of_point"));
+    }
     Ok(coupling_graph(g, &Options::new(rate_hz))?.graph)
 }

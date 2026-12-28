@@ -11,6 +11,7 @@
 //!            [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/
 //! dyne resource device.yaml -o resource.yaml
 //! dyne run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json]
+//! dyne run out/ --inputs FOLDER [--outputs FOLDER] [--verify-single] [--stats stats.json]     (an ONNX model)
 //! dyne run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single]
 //! dyne verify out/
 //! dyne onnx-coverage <model.onnx>
@@ -44,6 +45,10 @@
 //! the plan's split ([`crate::oprun::infer_split`]) and, with `--verify-single`, compares every output with
 //! [`crate::oprun::infer`] bit for bit. With `--task train` the graph that is split counts a training step
 //! ([`crate::optrain::training_coupling`]); running training steps of such a model is not in the command yet.
+//! The model's own inputs: `dyne run out/ --inputs FOLDER` reads `input_<i>.pb` (ONNX tensor files, in the order
+//! of the model's inputs) instead of drawing inputs from the seed; a folder of such folders is run one after the
+//! other in the one process, in the order of their names; `--outputs FOLDER` writes each output as
+//! `output_<j>.pb`. (For the operator form only.)
 //! Either way the output directory gets the model and its weight files under `model/`, under their own names (a
 //! link where the file system allows one, else a copy); the operator form also writes `model.shapes`, the shapes
 //! that were fixed, which is how `run` knows which of the two ways the directory was made.
@@ -165,7 +170,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -779,7 +784,7 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
 }
 
 /// The options of `dyne run`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSettings {
     /// The steps to run; `None`: the problem file's `steps` (a network always runs one inference).
     pub steps: Option<u64>,
@@ -787,6 +792,13 @@ pub struct RunSettings {
     pub verify_single: bool,
     /// The seed of a network's input.
     pub input_seed: u64,
+    /// For a model read as a graph of operators: a folder of inputs as ONNX tensor files, `input_<i>.pb` in the
+    /// order of the model's inputs, instead of inputs drawn from the seed. A folder without `input_0.pb` is taken
+    /// as a folder of such folders: every one of them is run, in the order of their names, in the one process.
+    pub inputs: Option<PathBuf>,
+    /// Where to write the outputs of such a run as `output_<j>.pb` (under the name of the inputs' folder when
+    /// there are several).
+    pub outputs: Option<PathBuf>,
 }
 
 impl RunReport {
@@ -824,7 +836,7 @@ impl RunReport {
 
 impl Default for RunSettings {
     fn default() -> Self {
-        RunSettings { steps: None, verify_single: false, input_seed: 1 }
+        RunSettings { steps: None, verify_single: false, input_seed: 1, inputs: None, outputs: None }
     }
 }
 
@@ -908,6 +920,9 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
         let shapes_path = dir.join("model.shapes");
         if !shapes_path.exists() {
+            if settings.inputs.is_some() || settings.outputs.is_some() {
+                return Err(SplitError::mode_unsupported("exact", "--inputs and --outputs are for an ONNX model read as a graph of operators; a chain of dense layers read in a stream runs the input of --input-seed"));
+            }
             return run_onnx(&plan, &crate::dense_stream::DenseStream::from_onnx_file(&model)?, settings);
         }
         if plan.mode != "exact" {
@@ -915,6 +930,9 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         }
         let Input::Operators { graph, .. } = Input::read_onnx(&model, &shapes_of(&read_text(&shapes_path)?)?)? else { unreachable!("read_onnx gives an operator graph") };
         return run_operators(&plan, &graph, settings);
+    }
+    if settings.inputs.is_some() || settings.outputs.is_some() {
+        return Err(SplitError::mode_unsupported("exact", "--inputs and --outputs are for an ONNX model read as a graph of operators; this output directory holds another kind of input"));
     }
     let out = read_output(dir)?;
     let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
@@ -960,37 +978,99 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, settings: &R
     if part_of_point.contains(&usize::MAX) {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", "a point of the model is in no part"));
     }
+    // the sets of inputs: one drawn from the seed, or those of the folder `--inputs` names
     let float = if g.format == crate::num::Format::F32 { Dtype::F32 } else { Dtype::F64 };
-    let mut inputs = Vec::with_capacity(g.inputs.len());
-    for (k, &v) in g.inputs.iter().enumerate() {
-        let value = &g.values[v];
-        let data = if value.int { vec![0.0; value.len()] } else { network_input(value.len(), settings.input_seed.wrapping_add(k as u64)).into_iter().map(|x| g.format.round(x)).collect() };
-        inputs.push(Tensor { name: value.name.clone(), dtype: if value.int { Dtype::I64 } else { float }, dims: value.dims.clone(), data });
-    }
-    let split = crate::oprun::infer_split(g, &part_of_point, &inputs)?;
-    let values: Vec<f64> = split.outputs.iter().flat_map(|t| t.data.iter().copied()).collect();
-    let values_sha256 = digest(&values);
-    let mut text = format!("model: one inference of the inputs of seed {} ({} points, {} outputs)\n", settings.input_seed, g.points(), split.outputs.len());
-    text += &format!("{} parts ran 1 step; sha256 of the final values {values_sha256}\n", plan.parts.len());
-    let mut measured = Vec::new();
-    for a in 0..split.devices {
-        for b in 0..split.devices {
-            let bytes = split.bytes[a * split.devices + b];
-            if bytes > 0 {
-                let interface = plan.interfaces.iter().find(|i| (i.a, i.b) == (a.min(b), a.max(b))).map_or(usize::MAX, |i| i.id);
-                text += &format!("part {a} to part {b}: {bytes} bytes\n");
-                measured.push((interface, a, b, bytes, 1));
+    let mut sets: Vec<(String, Vec<Tensor>)> = Vec::new();
+    match &settings.inputs {
+        None => {
+            let mut inputs = Vec::with_capacity(g.inputs.len());
+            for (k, &v) in g.inputs.iter().enumerate() {
+                let value = &g.values[v];
+                let data = if value.int { vec![0.0; value.len()] } else { network_input(value.len(), settings.input_seed.wrapping_add(k as u64)).into_iter().map(|x| g.format.round(x)).collect() };
+                inputs.push(Tensor { name: value.name.clone(), dtype: if value.int { Dtype::I64 } else { float }, dims: value.dims.clone(), data });
+            }
+            sets.push((String::new(), inputs));
+        }
+        Some(folder) => {
+            let read_set = |dir: &Path| -> Result<Vec<Tensor>, SplitError> {
+                let mut inputs = Vec::with_capacity(g.inputs.len());
+                for (k, &v) in g.inputs.iter().enumerate() {
+                    let file = dir.join(format!("input_{k}.pb"));
+                    let t = Tensor::from_file(&file)?;
+                    if t.dims != g.values[v].dims {
+                        return Err(SplitError::bad_input(file.display().to_string(), format!("the shape {:?} is not the shape {:?} of the model's input {:?}", t.dims, g.values[v].dims, g.values[v].name)));
+                    }
+                    inputs.push(t);
+                }
+                Ok(inputs)
+            };
+            if folder.join("input_0.pb").exists() {
+                sets.push((String::new(), read_set(folder)?));
+            } else {
+                let mut names: Vec<String> = std::fs::read_dir(folder)
+                    .map_err(|e| SplitError::io(folder, &e))?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().join("input_0.pb").exists())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                names.sort_by(|a, b| crate::device_map::id_order(a, b));
+                if names.is_empty() {
+                    return Err(SplitError::bad_input(folder.display().to_string(), "no input_0.pb here or in a folder directly below"));
+                }
+                for name in names {
+                    let inputs = read_set(&folder.join(&name))?;
+                    sets.push((name, inputs));
+                }
             }
         }
     }
-    let equal = if settings.verify_single {
-        let single = crate::oprun::infer(g, &inputs)?;
-        let same = single.len() == split.outputs.len() && single.iter().zip(&split.outputs).all(|(x, y)| x.dims == y.dims && same_bits(&x.data, &y.data));
-        text += &format!("equal to one device bit for bit: {}\n", yes(same));
-        Some(same)
-    } else {
-        None
+    let mut text = match &settings.inputs {
+        None => format!("model: one inference of the inputs of seed {} ({} points, {} outputs)\n", settings.input_seed, g.points(), g.outputs.len()),
+        Some(folder) => format!("model: {} inferences of the inputs in {} ({} points, {} outputs)\n", sets.len(), folder.display(), g.points(), g.outputs.len()),
     };
+    let devices = plan.parts.len();
+    let mut values: Vec<f64> = Vec::new();
+    let mut bytes = vec![0u64; devices * devices];
+    let mut equal = settings.verify_single.then_some(true);
+    for (name, inputs) in &sets {
+        let split = crate::oprun::infer_split(g, &part_of_point, inputs)?;
+        for a in 0..split.devices.min(devices) {
+            for b in 0..split.devices.min(devices) {
+                bytes[a * devices + b] += split.bytes[a * split.devices + b];
+            }
+        }
+        if settings.verify_single {
+            let single = crate::oprun::infer(g, inputs)?;
+            let same = single.len() == split.outputs.len() && single.iter().zip(&split.outputs).all(|(x, y)| x.dims == y.dims && same_bits(&x.data, &y.data));
+            equal = Some(equal == Some(true) && same);
+        }
+        if let Some(folder) = &settings.outputs {
+            for (j, t) in split.outputs.iter().enumerate() {
+                crate::error::write_file_atomic(&folder.join(name).join(format!("output_{j}.pb")), &t.to_bytes())?;
+            }
+        }
+        let set_values: Vec<f64> = split.outputs.iter().flat_map(|t| t.data.iter().copied()).collect();
+        if !name.is_empty() {
+            text += &format!("inputs {name}: sha256 of the outputs {}\n", digest(&set_values));
+        }
+        values.extend(set_values);
+    }
+    let values_sha256 = digest(&values);
+    text += &format!("{} parts ran 1 step; sha256 of the final values {values_sha256}\n", plan.parts.len());
+    let mut measured = Vec::new();
+    for a in 0..devices {
+        for b in 0..devices {
+            let sent = bytes[a * devices + b];
+            if sent > 0 {
+                let interface = plan.interfaces.iter().find(|i| (i.a, i.b) == (a.min(b), a.max(b))).map_or(usize::MAX, |i| i.id);
+                text += &format!("part {a} to part {b}: {sent} bytes\n");
+                measured.push((interface, a, b, sent / sets.len() as u64, sets.len() as u64));
+            }
+        }
+    }
+    if let Some(same) = equal {
+        text += &format!("equal to one device bit for bit: {}\n", yes(same));
+    }
     Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text })
 }
 
@@ -1640,7 +1720,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
@@ -1781,8 +1861,17 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(text)
         }
         "run" => {
-            allowed(&["--steps", "--verify-single", "--input-seed", "--stats"])?;
-            let settings = RunSettings { steps: number("--steps")?, verify_single: set.contains(&"--verify-single"), input_seed: number("--input-seed")?.unwrap_or(1) };
+            allowed(&["--steps", "--verify-single", "--input-seed", "--stats", "--inputs", "--outputs"])?;
+            let settings = RunSettings {
+                steps: number("--steps")?,
+                verify_single: set.contains(&"--verify-single"),
+                input_seed: number("--input-seed")?.unwrap_or(1),
+                inputs: option("--inputs").map(PathBuf::from),
+                outputs: option("--outputs").map(PathBuf::from),
+            };
+            if settings.inputs.is_some() && option("--input-seed").is_some() {
+                return Err(SplitError::bad_input("command line", "--inputs and --input-seed: give one of the two"));
+            }
             let report = run(&one("output directory")?, &settings)?;
             // the statistics are written whatever the comparison says: they are what was run
             if let Some(stats) = option("--stats") {

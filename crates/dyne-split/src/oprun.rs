@@ -13,8 +13,9 @@
 //! - `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `ReduceSum`: over the window or the reduced axes in
 //!   row-major order, then one division (an average by the elements inside the input, or, if it counts the
 //!   padding, by the size of the kernel). `MaxPool`: the first largest element of the window.
-//! - `Softmax`: `exp(x - max)` divided by the sum of these over the row. `LayerNormalization`: the mean, then the
-//!   mean of the squared differences, then `(x - mean) / sqrt(var + epsilon) * scale + bias`.
+//! - `Softmax`: `exp(x - max)` divided by the sum of these over the row.
+//! - `Gelu`, `LayerNormalization` and `ReduceSumSquare` are taken apart into the operators above when a model is
+//!   read ([`crate::opgraph`]): what is computed is that graph, in these orders.
 //! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.
 //!
 //! No sum is reordered and no product is fused with an addition. `exp`, `tanh`, `erf` and `sigmoid` are Dyne's
@@ -49,17 +50,12 @@ use std::vec::Vec;
 use crate::error::{SplitError, SplitResult};
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS};
+use crate::fallback::Runner;
 use crate::ops::{Operator, Values};
 
 const FREE: u32 = u32::MAX;
-const SQRT_2: f64 = core::f64::consts::SQRT_2;
 /// 2 / sqrt(pi)
 const TWO_OVER_SQRT_PI: f64 = core::f64::consts::FRAC_2_SQRT_PI;
-/// 1 / sqrt(2 pi)
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-/// sqrt(2 / pi)
-const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
-const GELU_CUBIC: f64 = 0.044715;
 
 fn bad(at: &str, reason: impl Into<std::string::String>) -> SplitError {
     SplitError::bad_input(at, reason)
@@ -91,13 +87,22 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
             }
         }
         Unary::Erf => f.erf(x),
-        Unary::Gelu { tanh: false } => f.m(f.m(0.5, x), f.a(1.0, f.erf(f.d(x, f.r(SQRT_2))))),
-        Unary::Gelu { tanh: true } => {
-            let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
-            f.m(f.m(0.5, x), f.a(1.0, f.tanh(u)))
-        }
         Unary::Sqrt => f.sqrt(x),
         Unary::Number => f.r(x),
+        Unary::IsNaN => {
+            if x.is_nan() {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Unary::Neg => f.r(-x),
+        Unary::Reciprocal => f.d(1.0, x),
+        Unary::Exp => f.exp(x),
+        // sine, cosine and tangent are libm's (pure Rust: the same bits on every platform)
+        Unary::Sin => f.r(libm::sin(x)),
+        Unary::Cos => f.r(libm::cos(x)),
+        Unary::Tan => f.r(libm::tan(x)),
         // as ONNX defines it: min(max(x, lo), hi)
         Unary::Clip(lo, hi) => {
             if x < lo {
@@ -140,20 +145,16 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
             }
         }
         Unary::Erf => f.m(g, f.m(f.r(TWO_OVER_SQRT_PI), f.exp(f.r(-f.m(x, x))))),
-        Unary::Gelu { tanh: false } => {
-            let cdf = f.m(0.5, f.a(1.0, f.erf(f.d(x, f.r(SQRT_2)))));
-            let pdf = f.m(f.r(INV_SQRT_2PI), f.exp(f.m(-0.5, f.m(x, x))));
-            f.m(g, f.a(cdf, f.m(x, pdf)))
-        }
-        Unary::Gelu { tanh: true } => {
-            let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
-            let t = f.tanh(u);
-            let du = f.m(f.r(SQRT_2_OVER_PI), f.a(1.0, f.m(f.m(3.0, f.r(GELU_CUBIC)), f.m(x, x))));
-            f.m(g, f.a(f.m(0.5, f.a(1.0, t)), f.m(f.m(f.m(0.5, x), f.s(1.0, f.m(t, t))), du)))
-        }
         Unary::Sqrt => f.d(g, f.m(2.0, y)),
         // a whole number has no gradient
         Unary::Number => 0.0,
+        Unary::IsNaN => 0.0,
+        Unary::Neg => f.r(-g),
+        Unary::Reciprocal => f.r(-f.m(g, f.m(y, y))),
+        Unary::Exp => f.m(g, y),
+        Unary::Sin => f.m(g, f.r(libm::cos(x))),
+        Unary::Cos => f.r(-f.m(g, f.r(libm::sin(x)))),
+        Unary::Tan => f.m(g, f.a(1.0, f.m(y, y))),
         Unary::Clip(lo, hi) => {
             if x >= lo && x <= hi {
                 g
@@ -176,6 +177,30 @@ fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
                 1.0
             } else {
                 0.0
+            }
+        }
+        Binary::Greater => {
+            if a > b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Binary::GreaterOrEqual => f64::from(u8::from(a >= b)),
+        Binary::LessOrEqual => f64::from(u8::from(a <= b)),
+        Binary::And => f64::from(u8::from(a != 0.0 && b != 0.0)),
+        Binary::Max => {
+            if b > a {
+                b
+            } else {
+                a
+            }
+        }
+        Binary::Min => {
+            if b < a {
+                b
+            } else {
+                a
             }
         }
     }
@@ -238,6 +263,9 @@ struct State<'g> {
     grad: Vec<Vec<f64>>,
     split: Option<Split>,
     outside: Option<Outside<'g>>,
+    /// what runs fallback blocks, and which blocks have been run
+    runner: Option<&'g dyn Runner>,
+    ran: Vec<bool>,
     /// two numbers of the row last computed for (node, first element of the row, device)
     row: Option<((usize, usize, u32), (f64, f64))>,
     err: Option<SplitError>,
@@ -299,30 +327,6 @@ impl<'g> State<'g> {
             Some(s) => s.owner[rv].get(re).copied().unwrap_or(FREE),
             None => 0,
         }
-    }
-
-    /// The mean and the deviation of the row of `x` that starts at `b`, for `LayerNormalization`.
-    fn norm_row(&mut self, k: usize, d: u32, x: usize, b: usize, offs: &[u32], eps: f64) -> (f64, f64) {
-        if let Some((key, numbers)) = self.row {
-            if key == (k, b, d) {
-                return numbers;
-            }
-        }
-        let f = self.f;
-        let n = offs.len() as f64;
-        let mut sum = 0.0;
-        for &o in offs {
-            sum = f.a(sum, self.rd(d, x, b + o as usize));
-        }
-        let mean = f.d(sum, n);
-        let mut squares = 0.0;
-        for &o in offs {
-            let dv = f.s(self.rd(d, x, b + o as usize), mean);
-            squares = f.a(squares, f.m(dv, dv));
-        }
-        let sd = f.sqrt(f.a(f.d(squares, n), eps));
-        self.row = Some(((k, b, d), (mean, sd)));
-        (mean, sd)
     }
 
     /// The largest element of a row and the sum of `exp(x - largest)` over it, for `Softmax`.
@@ -447,14 +451,6 @@ impl<'g> State<'g> {
                 let (largest, sum) = self.soft_row(k, d, *x, base[i] as usize, offs);
                 f.d(f.exp(f.s(self.rd(d, *x, i), largest)), sum)
             }
-            Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
-                let (mean, sd) = self.norm_row(k, d, *x, base[i] as usize, offs, *eps);
-                let mut y = f.m(f.d(f.s(self.rd(d, *x, i), mean), sd), self.rd(d, *scale, ps[i] as usize));
-                if let Some(bias) = bias {
-                    y = f.a(y, self.rd(d, *bias, ps[i] as usize));
-                }
-                y
-            }
             Op::ScatterAdd { data, updates, start, list } => {
                 let mut acc = self.rd(d, *data, i);
                 for &e in &list[start[i] as usize..start[i + 1] as usize] {
@@ -473,6 +469,76 @@ impl<'g> State<'g> {
             Op::Binary { a, b, f: kind, ia, ib } => {
                 let (av, bv) = (self.rd(d, *a, ia[i] as usize), self.rd(d, *b, ib[i] as usize));
                 binary_forward(f, *kind, av, bv)
+            }
+            Op::ConvTranspose { x, w, b, group, win } => {
+                // the input elements whose window (of the convolution this is the transpose of) holds this
+                // output element, over (input channel, kernel position in row-major order)
+                let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+                let (mg, cg) = (wd[1], wd[0] / group);
+                let (osz, isz, ksz) = (win.in_len(), win.out_len(), win.kernel_len());
+                let (n, o, sp) = (i / (mg * group * osz), (i / osz) % (mg * group), i % osz);
+                let (grp, og) = (o / mg, o % mg);
+                let mut acc = 0.0;
+                for c in 0..cg {
+                    let ch = grp * cg + c;
+                    let xb = (n * xd[1] + ch) * isz;
+                    let wb = (ch * mg + og) * ksz;
+                    win.sources(sp, |kp, at| {
+                        let p = f.m(self.rd(d, *w, wb + kp), self.rd(d, *x, xb + at));
+                        acc = f.a(acc, p);
+                    });
+                }
+                if let Some(b) = b {
+                    acc = f.a(acc, self.rd(d, *b, o));
+                }
+                acc
+            }
+            Op::Interpolate { x, start, taps } => {
+                let mut acc = 0.0;
+                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
+                    acc = f.a(acc, f.m(weight, self.rd(d, *x, e as usize)));
+                }
+                acc
+            }
+            // a block is run as a whole (`run_forward`); here it only says what an output element reads:
+            // everything the block is given
+            Op::Fallback { inputs, .. } => {
+                for &v in inputs {
+                    for e in 0..g.values[v].len() {
+                        self.rd(d, v, e);
+                    }
+                }
+                f64::NAN
+            }
+            Op::Sums { x, start, list } => {
+                let mut acc = 0.0;
+                for &e in &list[start[i] as usize..start[i + 1] as usize] {
+                    acc = f.a(acc, self.rd(d, *x, e as usize));
+                }
+                acc
+            }
+            Op::Extreme { x, base, offs, max } => {
+                let b = base[i] as usize;
+                let (mut best, mut first) = (f64::NAN, true);
+                for &o in offs {
+                    let v = self.rd(d, *x, b + o as usize);
+                    if first || (*max && v > best) || (!*max && v < best) {
+                        best = v;
+                        first = false;
+                    }
+                }
+                best
+            }
+            Op::Einsum { operands, out_part, sum_part } => {
+                let mut acc = 0.0;
+                for t in 0..sum_part[0].len() {
+                    let mut product = self.rd(d, operands[0], (out_part[0][i] + sum_part[0][t]) as usize);
+                    for k in 1..operands.len() {
+                        product = f.m(product, self.rd(d, operands[k], (out_part[k][i] + sum_part[k][t]) as usize));
+                    }
+                    acc = f.a(acc, product);
+                }
+                acc
             }
             Op::Where { c, a, b, ic, ia, ib } => {
                 // all three are read, so that what is read does not depend on the values
@@ -574,28 +640,6 @@ impl<'g> State<'g> {
                     self.put(d, *x, j, t);
                 }
             }
-            Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
-                let b = base[i] as usize;
-                let (mean, sd) = self.norm_row(k, d, *x, b, offs, *eps);
-                let di = f.s(self.pk(*x, i), mean);
-                let sv = self.pk(*scale, ps[i] as usize);
-                self.put(d, *scale, ps[i] as usize, f.m(gi, f.d(di, sd)));
-                if let Some(bias) = bias {
-                    self.put(d, *bias, ps[i] as usize, gi);
-                }
-                // the slope of (x[i] - mean) / sd by x[j] is ((i == j) - 1/n) / sd - d[i] * d[j] / (n * sd^3)
-                let gs = f.m(gi, sv);
-                let n = offs.len() as f64;
-                let inv_n = f.d(1.0, n);
-                let n_sd3 = f.m(n, f.m(sd, f.m(sd, sd)));
-                for &o in offs {
-                    let j = b + o as usize;
-                    let dj = f.s(self.pk(*x, j), mean);
-                    let same = if j == i { 1.0 } else { 0.0 };
-                    let slope = f.s(f.d(f.s(same, inv_n), sd), f.d(f.m(di, dj), n_sd3));
-                    self.put(d, *x, j, f.m(gs, slope));
-                }
-            }
             Op::ScatterAdd { data, updates, start, list } => {
                 self.put(d, *data, i, gi);
                 for &e in &list[start[i] as usize..start[i + 1] as usize] {
@@ -621,10 +665,86 @@ impl<'g> State<'g> {
                     Binary::Div => (f.d(gi, bv), f.r(-f.d(f.m(gi, y), bv))),
                     Binary::Pow => (f.m(gi, f.m(bv, f.r(libm::pow(av, f.s(bv, 1.0))))), f.m(gi, f.m(y, f.r(libm::log(av))))),
                     // a condition has no gradient
-                    Binary::Equal => return,
+                    Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And => return,
+                    // the gradient goes to the one that was taken (the first of two equal ones)
+                    Binary::Max => {
+                        if bv > av {
+                            (0.0, gi)
+                        } else {
+                            (gi, 0.0)
+                        }
+                    }
+                    Binary::Min => {
+                        if bv < av {
+                            (0.0, gi)
+                        } else {
+                            (gi, 0.0)
+                        }
+                    }
                 };
                 self.put(d, *a, ae, ta);
                 self.put(d, *b, be, tb);
+            }
+            Op::ConvTranspose { x, w, b, group, win } => {
+                let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+                let (mg, cg) = (wd[1], wd[0] / group);
+                let (osz, isz, ksz) = (win.in_len(), win.out_len(), win.kernel_len());
+                let (n, o, sp) = (i / (mg * group * osz), (i / osz) % (mg * group), i % osz);
+                let (grp, og) = (o / mg, o % mg);
+                for c in 0..cg {
+                    let ch = grp * cg + c;
+                    let xb = (n * xd[1] + ch) * isz;
+                    let wb = (ch * mg + og) * ksz;
+                    win.sources(sp, |kp, at| {
+                        let (wv, xv) = (self.pk(*w, wb + kp), self.pk(*x, xb + at));
+                        self.put(d, *w, wb + kp, f.m(gi, xv));
+                        self.put(d, *x, xb + at, f.m(wv, gi));
+                    });
+                }
+                if let Some(b) = b {
+                    self.put(d, *b, o, gi);
+                }
+            }
+            Op::Interpolate { x, start, taps } => {
+                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
+                    self.put(d, *x, e as usize, f.m(weight, gi));
+                }
+            }
+            // a training step with a block is refused before it starts
+            Op::Fallback { .. } => {}
+            Op::Sums { x, start, list } => {
+                for &e in &list[start[i] as usize..start[i + 1] as usize] {
+                    self.put(d, *x, e as usize, gi);
+                }
+            }
+            Op::Extreme { x, base, offs, max } => {
+                // to the first smallest (largest) element
+                let b = base[i] as usize;
+                let (mut best, mut at_best) = (f64::NAN, None);
+                for &o in offs {
+                    let v = self.pk(*x, b + o as usize);
+                    if at_best.is_none() || (*max && v > best) || (!*max && v < best) {
+                        best = v;
+                        at_best = Some(b + o as usize);
+                    }
+                }
+                if let Some(e) = at_best {
+                    self.put(d, *x, e, gi);
+                }
+            }
+            Op::Einsum { operands, out_part, sum_part } => {
+                // each operand's element gets the gradient times the product of the other operands' elements,
+                // multiplied from the left
+                for t in 0..sum_part[0].len() {
+                    let at = |k: usize| (out_part[k][i] + sum_part[k][t]) as usize;
+                    for k in 0..operands.len() {
+                        let mut term = gi;
+                        for other in (0..operands.len()).filter(|&o| o != k) {
+                            term = f.m(term, self.pk(operands[other], at(other)));
+                        }
+                        self.put(d, operands[k], at(k), term);
+                    }
+                }
             }
             Op::Where { c, a, b, ic, ia, ib } => {
                 if self.pk(*c, ic[i] as usize) != 0.0 {
@@ -670,6 +790,17 @@ impl<'g> State<'g> {
         for (k, node) in g.nodes.iter().enumerate() {
             let out = node.out;
             let elementwise = node.op.is_elementwise();
+            if let Op::Fallback { block, inputs, .. } = &node.op {
+                self.run_block(*block, inputs)?;
+                // every element of a block's outputs reads all of the block's inputs: what is sent for it
+                if self.split.is_some() {
+                    for i in 0..g.values[out].len() {
+                        let d = self.split.as_ref().expect("a split").owner[out][i];
+                        self.forward(k, i, d);
+                    }
+                }
+                continue;
+            }
             for i in 0..g.values[out].len() {
                 let d = match &self.split {
                     None => 0,
@@ -688,6 +819,49 @@ impl<'g> State<'g> {
             }
         }
         Ok(())
+    }
+
+    /// Runs fallback block `block` once, from the values `inputs`, and stores all of its outputs.
+    fn run_block(&mut self, block: usize, inputs: &[usize]) -> SplitResult<()> {
+        let g = self.g;
+        if self.ran.get(block).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let description = &g.fallback[block];
+        let given: Vec<Tensor> = inputs.iter().map(|&v| self.tensor_of(v)).collect();
+        let results = match self.runner {
+            Some(r) => r.run(description, &given)?,
+            None => crate::fallback::NoRunner.run(description, &given)?,
+        };
+        if results.len() != description.outputs.len() {
+            return Err(bad("fallback", format!("the runner gave {} values for a block of {} outputs", results.len(), description.outputs.len())));
+        }
+        for node in &g.nodes {
+            let Op::Fallback { block: b, output, .. } = &node.op else { continue };
+            if *b != block {
+                continue;
+            }
+            let (t, value) = (&results[*output], &g.values[node.out]);
+            if t.dims != value.dims || (t.dtype == Dtype::I64) != value.int {
+                return Err(bad("fallback", format!("output {} of a block has shape {:?} ({:?}) and the model declares {:?}", value.name, t.dims, t.dtype, value.dims)));
+            }
+            self.val[node.out] = Cow::Owned(if value.int { t.data.clone() } else { t.data.iter().map(|&x| self.f.r(x)).collect() });
+        }
+        if self.ran.len() <= block {
+            self.ran.resize(block + 1, false);
+        }
+        self.ran[block] = true;
+        Ok(())
+    }
+
+    fn tensor_of(&self, v: usize) -> Tensor {
+        let value = &self.g.values[v];
+        let dtype = match (value.int, self.f) {
+            (true, _) => Dtype::I64,
+            (false, Format::F32) => Dtype::F32,
+            (false, Format::F64) => Dtype::F64,
+        };
+        Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: (0..value.len()).map(|e| self.pk(v, e)).collect() }
     }
 
     fn outputs(&self) -> Vec<Tensor> {
@@ -764,7 +938,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usiz
             Some(Split { nd, words, bytes, owner, held, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd] })
         }
     };
-    Ok(State { g, f, val, grad, split, outside: None, row: None, err: None })
+    Ok(State { g, f, val, grad, split, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -781,7 +955,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, outside: None, row: None, err: None };
+    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -791,7 +965,13 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
 
 /// Runs the model on one device: one tensor per model output.
 pub fn infer(g: &OpGraph, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
+    infer_with(g, inputs, &crate::fallback::NoRunner)
+}
+
+/// [`infer`] of a model with fallback blocks ([`OpGraph::from_onnx_with_fallback`]): `runner` runs them.
+pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<Vec<Tensor>> {
     let mut st = prepare(g, inputs, None, false)?;
+    st.runner = Some(runner);
     st.run_forward()?;
     Ok(st.outputs())
 }
@@ -833,7 +1013,27 @@ fn memory(g: &OpGraph, s: &Split) -> Vec<u64> {
 /// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
 /// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
 pub fn infer_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor]) -> SplitResult<SplitRun> {
+    infer_split_with(g, device_of_point, inputs, &crate::fallback::NoRunner)
+}
+
+/// [`infer_split`] of a model with fallback blocks: `runner` runs them. All points of one block must be on one
+/// device (a block is not cut); with a block the result equals one device as far as the runner repeats itself,
+/// not by construction.
+pub fn infer_split_with(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<SplitRun> {
     let mut st = prepare(g, inputs, Some(device_of_point), false)?;
+    st.runner = Some(runner);
+    if let Some(s) = &st.split {
+        let mut device_of_block: Vec<Option<u32>> = vec![None; g.fallback.len()];
+        for node in &g.nodes {
+            if let Op::Fallback { block, .. } = &node.op {
+                for &d in &s.owner[node.out] {
+                    if *device_of_block[*block].get_or_insert(d) != d {
+                        return Err(bad("device_of_point", format!("the points of fallback block {block} are on several devices: a block is not cut")));
+                    }
+                }
+            }
+        }
+    }
     st.run_forward()?;
     let outputs = st.outputs();
     let s = st.split.expect("a split");
@@ -886,6 +1086,10 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     let count: usize = g.outputs.iter().map(|&v| g.values[v].len()).sum();
     if count == 0 {
         return Err(bad("outputs", "the model has no output element"));
+    }
+    // a part run by ONNX Runtime cannot be trained
+    if let Some(block) = g.fallback.first() {
+        return Err(crate::fallback::no_device(block, "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
     // as in `crate::train`: a model with a Clip can be run and cannot be trained
     let clips: Vec<&crate::opgraph::OpNode> = g.nodes.iter().filter(|n| matches!(n.op, Op::Unary { f: Unary::Clip(..), .. })).collect();
@@ -1015,7 +1219,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 
@@ -1106,10 +1310,6 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             let n = offs.len() as u64;
             (n + 22 * n + 22, n * (22 + 4))
         }
-        Op::LayerNorm { offs, bias, .. } => {
-            let n = offs.len() as u64;
-            (n + 1 + 3 * n + 3 + 3 + u64::from(bias.is_some()), 4 * n + 6 + 7 * n)
-        }
         Op::ScatterAdd { start, .. } => {
             let n = u64::from(start[i + 1] - start[i]);
             (n, n + 1)
@@ -1117,21 +1317,45 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
         Op::Lookup { .. } => (0, 1),
         Op::Unary { f, .. } => match f {
             Unary::Relu | Unary::Clip(..) | Unary::LeakyRelu(_) | Unary::Sqrt => (1, 2),
-            Unary::Number => (1, 0),
+            Unary::Number | Unary::IsNaN => (1, 0),
+            Unary::Neg | Unary::Reciprocal => (1, 3),
+            Unary::Exp => (20, 1),
+            Unary::Sin | Unary::Cos | Unary::Tan => (20, 22),
             Unary::Tanh | Unary::Sigmoid => (20, 4),
             Unary::Elu(_) => (22, 3),
             Unary::Erf => (20, 25),
-            Unary::Gelu { tanh: false } => (24, 50),
-            Unary::Gelu { tanh: true } => (28, 36),
         },
         Op::Binary { f, .. } => match f {
             Binary::Add | Binary::Sub => (1, 2),
             Binary::Mul => (1, 4),
             Binary::Div => (1, 5),
             Binary::Pow => (20, 46),
-            Binary::Equal => (1, 0),
+            Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And => (1, 0),
+            Binary::Max | Binary::Min => (1, 2),
         },
         Op::Where { .. } => (1, 1),
+        Op::Sums { start, .. } => {
+            let n = u64::from(start[i + 1] - start[i]);
+            (n, n)
+        }
+        Op::Extreme { offs, .. } => (offs.len() as u64, offs.len() as u64 + 1),
+        // counted for the block as a whole (`crate::opcoupling`)
+        Op::Fallback { .. } => (0, 0),
+        Op::ConvTranspose { w, b, group, win, .. } => {
+            let mut taps = 0u64;
+            win.sources(i % win.in_len(), |_, _| taps += 1);
+            let terms = taps * (g.values[*w].dims[0] / group) as u64;
+            let bias = u64::from(b.is_some());
+            (2 * terms + bias, 4 * terms + bias)
+        }
+        Op::Interpolate { start, .. } => {
+            let n = u64::from(start[i + 1] - start[i]);
+            (2 * n, 2 * n)
+        }
+        Op::Einsum { operands, sum_part, .. } => {
+            let (terms, factors) = (sum_part[0].len() as u64, operands.len() as u64);
+            (terms * factors, terms * factors * factors)
+        }
         Op::BatchNorm { .. } => (6, 9),
     }
 }

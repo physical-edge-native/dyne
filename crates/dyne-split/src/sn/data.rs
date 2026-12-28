@@ -104,6 +104,8 @@ impl Data {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Samples {
     pub train: Vec<Vec<f64>>,
+    /// The right outputs of the training inputs, if the data came with them.
+    pub train_answers: Option<Vec<Vec<f64>>>,
     pub held_out: Vec<Vec<f64>>,
     /// The right outputs of the held-out inputs, if the data came with them.
     pub held_out_answers: Option<Vec<Vec<f64>>>,
@@ -211,7 +213,7 @@ pub fn samples(data: &Data, n: usize, outputs: usize) -> SplitResult<Samples> {
             };
             let train = draw(*count);
             let held = draw(*held_out);
-            Ok(Samples { train, held_out: held, held_out_answers: None, sha256: hash.finish_hex() })
+            Ok(Samples { train, train_answers: None, held_out: held, held_out_answers: None, sha256: hash.finish_hex() })
         }
         Data::Given { inputs, answers, held_out, sha256 } => {
             if let Some(k) = inputs.iter().position(|x| x.len() != n) {
@@ -228,6 +230,7 @@ pub fn samples(data: &Data, n: usize, outputs: usize) -> SplitResult<Samples> {
             let cut = inputs.len() - held_out;
             Ok(Samples {
                 train: inputs[..cut].to_vec(),
+                train_answers: answers.as_ref().map(|a| a[..cut].to_vec()),
                 held_out: inputs[cut..].to_vec(),
                 held_out_answers: answers.as_ref().map(|a| a[cut..].to_vec()),
                 sha256: sha256.clone(),
