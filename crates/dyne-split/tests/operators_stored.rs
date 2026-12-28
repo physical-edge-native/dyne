@@ -347,3 +347,29 @@ fn weights_that_fit_on_no_devices_are_refused_at_once() {
     assert!(e.to_json().contains("\"proved\":true"));
     on(4 * need).unwrap();
 }
+
+/// A `Where` whose stored condition is the same everywhere is one of its two sides, repeated if it is smaller, without
+/// a list of elements; any other stored condition still chooses element by element.
+#[test]
+fn a_condition_that_is_the_same_everywhere_takes_one_side() {
+    let run = |cond: [i64; 3]| {
+        let nodes = [
+            node("Gather", &["x", "rows"], "g", &[]),
+            node("Equal", &["c", "ones"], "is_one", &[]),
+            node("Where", &["is_one", "g", "small"], "h", &[]),
+            node("MatMul", &["h", "w"], "y", &[]),
+        ];
+        let constants = [int_tensor("rows", &[3], &[2, 0, 2]), int_tensor("c", &[3, 1], &cond), int_tensor("ones", &[1], &[1]), tensor("small", &[1, 4], &numbers(4, 4), true), tensor("w", &[4, 1], &[1.0, 10.0, 100.0, 1000.0], true)];
+        let g = OpGraph::from_onnx(&model(&nodes, &constants, &[3, 4], true), &[]).unwrap();
+        let x = input(&[3, 4], 6, true);
+        let (small, rows) = (numbers(4, 4), [2usize, 0, 2]);
+        let want: Vec<f64> = (0..3).map(|r| (0..4).fold(0.0, |sum, c| sum + if cond[r] == 1 { x.data[rows[r] * 4 + c] } else { small[c] } * [1.0, 10.0, 100.0, 1000.0][c])).collect();
+        assert_eq!(infer(&g, &[x]).unwrap()[0].data, want);
+        let h = g.values.iter().find(|v| v.name == "h").unwrap();
+        (matches!(h.kind, Kind::View(Elements::List(_))), h.dims.clone())
+    };
+    // (three rows of four are few: rows chosen from an input are a list here, a repeated constant is not)
+    assert_eq!(run([1, 1, 1]), (true, vec![3, 4]));
+    assert_eq!(run([0, 0, 0]), (false, vec![3, 4]));
+    assert_eq!(run([1, 0, 1]), (true, vec![3, 4]));
+}
