@@ -1240,7 +1240,7 @@ pub fn stability(template: &Template, instance: &ProblemInstance) -> Result<Vec<
 pub fn check_stability(template: &Template, instance: &ProblemInstance, allow_unverified: bool) -> Result<StabilityCheck, crate::error::SplitError> {
     use crate::error::SplitError;
     let mut evidence = stability(template, instance)?;
-    let mut method = "explicit-step-limit";
+    let mut method = "explicit_step_limit";
     let mut max_substeps = 1u32;
     if instance.local_time_steps {
         // a condition that the whole step breaks holds for the small steps of the places that take them
@@ -1280,7 +1280,7 @@ pub struct StabilityCheck {
     /// Every field has conditions that hold, or needs none. `false` only when `allow_unverified` let a field
     /// without conditions through.
     pub verified: bool,
-    /// `explicit-step-limit`, or `multirate-local-cfl` when places take small steps of their own.
+    /// `explicit_step_limit`, or `multirate-local-cfl` when places take small steps of their own.
     pub method: &'static str,
     /// The most small steps a place takes within one step (1 without local time steps).
     pub max_substeps: u32,

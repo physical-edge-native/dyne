@@ -46,7 +46,10 @@ the networks:
 | four devices that all talk to each other | 37.9 MB | 3.9 MB | 3.9 MB |
 | four devices in a line | 49.8 MB | 4.1 MB | 4.1 MB |
 
-The small model on the global model's own device exchanges with it without a network, which is not counted. A cut of
+The small model on the global model's own device exchanges with it without a network, which is not counted. Earlier
+versions of this page said 5.3 MB each way to and from the global model: that was counted wrongly, with the exchange on
+that device in it. The plans of the conversions by training below, and the statistics of all runs, said 0 bytes for
+the global model until the same correction; no figure of theirs is quoted here. A cut of
 the vertices by their numbers would send 534 MB between the small models. An inference took about 4 minutes on four
 cores; making the plan took 5 s.
 

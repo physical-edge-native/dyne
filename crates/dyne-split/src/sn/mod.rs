@@ -1090,6 +1090,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     if settings.allow_unverified {
         stability::allow(&mut part.plan.guarantees.stability);
     }
+    // small models trained on data are networks, whatever the original was
+    if !direct && settings.solver == "classical" {
+        part.plan.parts.iter_mut().for_each(|p| p.solver = "neural".to_string());
+    }
     let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, steps };
     model.neighbors = decided.place.clone();
     let mut out = Converted {
