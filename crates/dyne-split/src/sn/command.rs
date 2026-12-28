@@ -23,7 +23,7 @@
 //! for such a model, and `train` for every other. `--representatives N`: the first N vertices of the mesh are its
 //! coarse ones, whose edges the global model computes; at most `--representative-limit` (1/10) of all vertices.
 //! `--places-file` gives the position of every vertex, set after set, when there are several sets. `--rate-hz`: how
-//! often the model runs, for the plan's traffic (default 1/3600 with the weights kept, otherwise 1).
+//! often the model runs, for the plan's traffic (default: 1/3600 with the weights kept; a problem's own step rate; otherwise a neutral 1. The plan's notes say which).
 //!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
@@ -142,6 +142,9 @@ pub struct Arguments {
     pub elements_file: Option<String>,
     /// The path of `--data`, read by [`partition`] once the number of places is known.
     pub data_file: Option<String>,
+    /// `--rate-hz`: how often the model is used. Without it, once per time step for a problem, and 1 Hz as a neutral
+    /// value for a model that says nothing about time; the plan's notes say which.
+    pub rate_hz: Option<Rational>,
 }
 
 /// Reads the conversion's options: `option(name)` gives the value of an option that was given, `flag(name)`
@@ -173,8 +176,9 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
         s.seed = whole("--seed", &v)?;
     }
     s.global = global_setting(option)?;
-    if let Some(v) = option("--rate-hz") {
-        s.rate_hz = Rational::parse(&v).ok_or_else(|| bad("--rate-hz", format!("a number, not {v:?}")))?;
+    let rate_hz = option("--rate-hz").map(|v| Rational::parse(&v).ok_or_else(|| bad("--rate-hz", format!("a number, not {v:?}")))).transpose()?;
+    if let Some(r) = rate_hz {
+        s.rate_hz = r;
     }
     if let Some(v) = option("--direct-conversion") {
         s.direct_conversion = match v.as_str() {
@@ -208,7 +212,7 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     if places.is_some() && places_file.is_some() {
         return Err(bad("--places-file", "--places and --places-file: give one of the two"));
     }
-    Ok(Arguments { settings: s, places, places_file, elements_file: option("--elements-file"), data_file })
+    Ok(Arguments { settings: s, places, places_file, elements_file: option("--elements-file"), data_file, rate_hz })
 }
 
 /// One explicit step of the built-in heat solver as a linear model: the single-device solver run for one step on
@@ -271,16 +275,34 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
 pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
     let declared = arguments.places_file.as_ref().map(|path| Places::from_text(&read_text(path)?)).transpose()?;
     let (model, places, solver) = original(input, arguments.places, declared)?;
-    let mut converted = convert_given(&model, &places, solver, devices, arguments, matcher)?;
+    // one use of a problem's converted step is one time step of the problem
+    let own_rate = match input {
+        Input::Problem { file, .. } => file.graph().map_err(SplitError::from)?.graph.units().iter().map(|u| u.rate_hz).max(),
+        _ => None,
+    };
+    let timed = Arguments { settings: Settings { rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
+    if arguments.rate_hz.is_none() {
+        let rate = timed.settings.rate_hz.text();
+        converted.plan.analysis.notes.push(match own_rate {
+            Some(_) => format!("one use of the model is one time step of the problem: {rate} per second"),
+            None => neutral_rate(&rate),
+        });
+    }
     // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
     if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
         converted.plan.guarantees.stability = crate::plan::Stability {
             status: "verified".to_string(),
-            method: "explicit-step-limit".to_string(),
+            method: "explicit_step_limit".to_string(),
             evidence: vec![("inherited".to_string(), "the weights are the coefficients of the problem's own step, which meets its stability condition".to_string())],
         };
     }
     Ok(converted)
+}
+
+/// The plan's note when nobody said how often the model is used.
+pub(crate) fn neutral_rate(rate: &str) -> String {
+    format!("{rate} uses of the model per second is a neutral value, not a measured one: the plan's bytes per second, network loads and power are for it (--rate-hz sets another)")
 }
 
 /// The conversion with the files `--elements-file` and `--data` name.
@@ -477,7 +499,10 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let model = declared_original(&bytes)?;
     let (inputs, outputs) = model.elements()?;
-    let converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
+    let mut converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
+    if arguments.rate_hz.is_none() {
+        converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
+    }
     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let mut original = Json::object([("file", Json::from(name)), ("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("sha256", Json::from(crate::sha256::sha256_hex(&bytes)))]).to_json();
     original.push('\n');
