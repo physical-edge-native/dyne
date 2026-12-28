@@ -153,6 +153,7 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     let mut named: Vec<(String, &str)> = plan.parts.iter().map(|p| (format!("parts[{}].device", p.id), p.device.as_str())).collect();
     named.extend(plan.global.iter().map(|g| ("global.device".to_string(), g.device.as_str())));
+    named.extend(plan.global.iter().filter_map(|g| g.replica.as_ref()).map(|r| ("global.replica.device".to_string(), r.device.as_str())));
     for (place, id) in &named {
         let Some(d) = devices.iter().find(|d| d.id == *id) else {
             return Err(SplitError::plan_invalid("REQ-MAP-1", place.clone(), format!("{id} is not a device of resource.yaml")));
@@ -251,7 +252,15 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
         if !out.is_empty() {
             crate::suspend::lift_plan(&mut expected, &number, &[], graph);
         }
-        claims(plan, &expected, given, known.is_some())
+        claims(plan, &expected, given, known.is_some())?;
+        // what goes to the global component and to its replica; its units are numbered in the whole graph
+        let whole = plan.global.as_ref().filter(|g| !g.units.is_empty()).and(given.graph).map(Demand::from_graph);
+        crate::replica::check(plan, whole.as_ref().unwrap_or(&demand), supply, &matching, &settings).map_err(|e| {
+            if e.code == ErrorCode::PlanInvalid {
+                return e;
+            }
+            SplitError::plan_invalid(rule_of(e.code), "global.replica", format!("{} ({})", e.message, e.code.as_str()))
+        })
     };
     // with a power budget the split was made over the fastest paths or those of least power
     let mut result = again(&supply);

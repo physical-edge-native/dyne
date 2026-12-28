@@ -303,6 +303,17 @@ pub struct PlanGlobal {
     /// ([`crate::sn::inherit`]): what it computes. The summaries are then the values of these vertices as they are
     /// (`summary: {"mode":"representative"}`). `None` otherwise; written only when present.
     pub representative: Option<Representative>,
+    /// A second device that gets the summaries as well and can go on with the component
+    /// ([`crate::replica::add_global_replica`]). `None` without one; written only when present.
+    pub replica: Option<GlobalReplica>,
+}
+
+/// The replica of the global component (REQ-HEAL-4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalReplica {
+    pub device: String,
+    /// The path from each part's device to the replica's device, by identifiers.
+    pub links: Vec<Vec<String>>,
 }
 
 /// The vertices whose values the global model reads as they are, and the edges it computes.
@@ -879,6 +890,7 @@ pub fn build_plan_with_means(
             artifact_sha256: None,
             form: None,
             representative: None,
+            replica: None,
         })
     };
     let networks: Vec<PlanNetwork> = supply
@@ -1616,6 +1628,10 @@ impl PartitionPlan {
                 if let Some(r) = &g.representative {
                     members.push(("summary", J::Obj(vec![("mode", J::s("representative"))])));
                     members.push(("representative", J::Obj(vec![("vertices", J::Num(r.vertices as u128)), ("edges", J::Num(r.edges as u128))])));
+                }
+                if let Some(r) = &g.replica {
+                    let links = r.links.iter().map(|l| J::Arr(l.iter().map(|d| J::s(d.clone())).collect())).collect();
+                    members.push(("replica", J::Obj(vec![("device", J::s(r.device.clone())), ("links", J::Arr(links))])));
                 }
                 members
             }),
@@ -2381,6 +2397,7 @@ fn partition_with_global_units(
         artifact_sha256: None,
         form: None,
         representative: None,
+            replica: None,
     });
     out.plan.structure_native.global_model = true;
     out.plan.kind = out.plan.structure_native.kind(out.plan.mode == "exact").to_string();
@@ -2729,11 +2746,15 @@ impl PartitionPlan {
         let global = if g.is_null() {
             None
         } else {
-            let mut links = Vec::new();
-            for l in list(g, "global", "links")? {
-                let l = l.as_arr().ok_or_else(|| bad("global.links", "lists of device identifiers"))?;
-                links.push(l.iter().map(|d| d.as_str().map(|s| s.to_string()).ok_or_else(|| bad("global.links", "device identifiers"))).collect::<Result<Vec<_>, _>>()?);
-            }
+            let links_of = |of: &Value, place: &str| -> Result<Vec<Vec<String>>, SplitError> {
+                let mut links = Vec::new();
+                for l in list(of, place, "links")? {
+                    let l = l.as_arr().ok_or_else(|| bad(&format!("{place}.links"), "lists of device identifiers"))?;
+                    links.push(l.iter().map(|d| d.as_str().map(|s| s.to_string()).ok_or_else(|| bad(&format!("{place}.links"), "device identifiers"))).collect::<Result<Vec<_>, _>>()?);
+                }
+                Ok(links)
+            };
+            let links = links_of(g, "global")?;
             Some(PlanGlobal {
                 kind: text_of(g, "global", "kind")?,
                 device: text_of(g, "global", "device")?,
@@ -2766,6 +2787,10 @@ impl PartitionPlan {
                 representative: match g.get("representative") {
                     None => None,
                     Some(r) => Some(Representative { vertices: num(r, "global.representative", "vertices")?, edges: num(r, "global.representative", "edges")? }),
+                },
+                replica: match g.get("replica") {
+                    None => None,
+                    Some(r) => Some(GlobalReplica { device: text_of(r, "global.replica", "device")?, links: links_of(r, "global.replica")? }),
                 },
             })
         };

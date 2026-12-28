@@ -1242,6 +1242,7 @@ impl Converted {
                 artifact_sha256: self.model.global_text().map(|t| sha256_hex(t.as_bytes())),
                 form: Some("size_free".to_string()),
                 representative: None,
+                replica: None,
             });
             self.global_form = Some("size_free".to_string());
             global_ok = true;

@@ -87,7 +87,10 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
         let remote = g.links.iter().filter(|l| l.len() > 1).count() as u128;
         // per part: 2 numbers per summary, one number per part per correction
         let bytes = (run.summaries as u128 / np) * 2 * 8 + (run.corrections as u128 / np) * np * 8;
-        let total = ratio(bytes * remote, run.steps as u128).checked_mul(steps_per_second).ok_or_else(wide)?;
+        // the replica gets every summary as well, and sends nothing
+        let copies = g.replica.iter().flat_map(|r| &r.links).filter(|l| l.len() > 1).count() as u128;
+        let bytes = bytes * remote + (run.summaries as u128 / np) * 2 * 8 * copies;
+        let total = ratio(bytes, run.steps as u128).checked_mul(steps_per_second).ok_or_else(wide)?;
         out.total.summary = total;
         if !plan.traffic.total.summary.is_zero() {
             for ((_, row), (_, planned)) in out.networks.iter_mut().zip(&plan.traffic.networks) {
@@ -157,14 +160,14 @@ pub fn graph_traffic(plan: &PartitionPlan, run: &crate::realtime_run::GraphRun, 
         supply.devices.iter().position(|d| d.id == id).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", place, format!("`{id}` is not a device of the supply")))
     };
     let there = device(&g.device, "global.device".to_string())?;
-    for s in &run.summaries {
+    // the replica gets every summary as well, and sends nothing
+    let second = g.replica.as_ref().map(|r| device(&r.device, "global.replica.device".to_string())).transpose()?;
+    for (s, to, answers) in run.summaries.iter().flat_map(|s| [(s, Some(there), 1u128), (s, second, 0)]) {
         let place = format!("parts[{}].device", s.part);
         let from = device(&plan.parts[s.part].device, place.clone())?;
-        if from == there {
-            continue;
-        }
-        let path = supply.paths[from][there].as_ref().ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", place, "there is no path to the global component's device"))?;
-        let bytes = s.summary_bytes as u128 * s.summaries as u128 + s.correction_bytes as u128 * s.corrections as u128;
+        let Some(to) = to.filter(|&t| t != from) else { continue };
+        let path = supply.paths[from][to].as_ref().ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", place, "there is no path to the global component's device"))?;
+        let bytes = s.summary_bytes as u128 * s.summaries as u128 + answers * s.correction_bytes as u128 * s.corrections as u128;
         let per_second = ratio(bytes, run.steps as u128).checked_mul(steps_per_second).ok_or_else(wide)?;
         out.total.summary = out.total.summary.checked_add(per_second).ok_or_else(wide)?;
         for &n in &path.networks {
