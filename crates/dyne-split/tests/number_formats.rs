@@ -139,7 +139,7 @@ fn devices_in_64_bits_run_as_before() {
 
 #[test]
 fn a_realtime_run_checks_the_formats_too() {
-    for (kind, format) in [("heat", "q12.3"), ("wave", "q12.3"), ("lbm", "f16"), ("heat", "f16")] {
+    for (kind, format) in [("vibration", "q12.3"), ("wave", "q12.3"), ("lbm", "f16"), ("heat", "f16")] {
         let dir = scratch(&format!("realtime-{kind}-{format}"));
         let out = split(&dir, kind, &devices("cpu", [None, Some(format)]), &["--mode", "realtime"]);
         stops(&["run", s(&out)], "right", format);
@@ -166,6 +166,8 @@ fn the_split_says_when_its_plan_has_no_run() {
         ("heat", half.as_str(), &["--mode", "realtime"][..], false),
         ("wave", &devices("mcu", [Some("q15.16"), None]), &[], false),
         ("heat", &devices("mcu", [Some("q15.16"), None]), &[], true),
+        ("heat", &devices("mcu", [Some("q15.16"), None]), &["--mode", "realtime"], true),
+        ("wave", &devices("mcu", [Some("q15.16"), None]), &["--mode", "realtime"], false),
         ("wave", &devices("gpu", [Some("f64"), Some("f64")]), &[], true),
     ];
     for (kind, map, more, runs) in cases {
@@ -289,5 +291,49 @@ fn a_realtime_run_computes_every_part_in_its_own_format() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
         assert!(seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2], "{kind}: {seen:?}");
+    }
+}
+
+/// The number after `label` in a report.
+fn number(report: &str, label: &str) -> f64 {
+    let rest = report.split(label).nth(1).unwrap_or_else(|| panic!("{label}: {report}"));
+    rest.split([' ', ';', ':', ',', '\n', ')']).next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn fixed_point_in_the_realtime_mode_shows_the_conversions_error() {
+    let mut errors = Vec::new();
+    for format in ["q12.3", "q7.12", "q7.24"] {
+        let dir = scratch(&format!("realtime-{format}"));
+        let out = split(&dir, "heat", &devices("cpu", [None, Some(format)]), &["--mode", "realtime"]);
+        let ran = runs_or_not(&["run", s(&out)]);
+        assert!(ran.contains(&format!("on right: {format}")), "{ran}");
+        let error = number(&ran, "from one device: ");
+        // the plan's tolerance is the one of a converted run, 1e-3; the coarse format is outside it, and says so
+        assert_eq!(number(&ran, "within the tolerance "), 1e-3, "{ran}");
+        assert!(ran.contains(if error <= 1e-3 { "1e-3: yes" } else { "1e-3: NO" }), "{ran}");
+        errors.push(error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(errors[0] > 1e-3 && errors[0] > errors[1] && errors[1] > errors[2] && errors[2] > 0.0 && errors[2] < 1e-3, "{errors:?}");
+}
+
+fn runs_or_not(args: &[&str]) -> String {
+    text(&dyne(args).stdout)
+}
+
+#[test]
+fn a_bound_as_large_as_the_values_is_not_called_a_success() {
+    for (format, useless) in [("q12.3", true), ("q7.24", false)] {
+        let dir = scratch(&format!("bound-{format}"));
+        let out = split(&dir, "heat", &devices("cpu", [Some(format), Some(format)]), &[]);
+        let ran = runs(&["run", s(&out), "--verify-single"]);
+        let (bound, size) = (number(&ran, "after 20 steps: "), number(&ran, "assumed magnitude of the values "));
+        assert_eq!(bound >= size, useless, "{ran}");
+        let last = ran.lines().find(|l| l.starts_with("within the bound of the fixed-point conversion: yes")).unwrap_or_else(|| panic!("{ran}"));
+        assert_eq!(last.contains("says nothing about how good the result is"), useless, "{ran}");
+        // without the comparison the report says it too
+        assert_eq!(runs(&["run", s(&out)]).contains("says nothing about how good the result is"), useless);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

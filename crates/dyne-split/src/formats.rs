@@ -26,9 +26,10 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
         let numeric = Numeric::from_name(name)
             .ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{}].target.numeric", part.id), format!("`{name}` is not a number format")))?;
         if !computes(numeric) {
+            let kind = if matches!(numeric, Numeric::Fixed { .. }) { " (a fixed-point format)" } else { "" };
             return Err(SplitError::mode_unsupported(
                 plan.mode.clone(),
-                format!("the device `{}` (part {}) computes in {name}, and {what} computes in {formats}; a run in another format would not give this device's values. To run this split here, state `numeric: f64` for the device in the device map and split again; the plan itself is valid for the device", part.device, part.id),
+                format!("the device `{}` (part {}) computes in {name}{kind}, and {what} computes in {formats}; a run in another format would not give this device's values. To run this split here, state `numeric: f64` for the device in the device map and split again; the plan itself is valid for the device", part.device, part.id),
             ));
         }
     }
@@ -38,6 +39,11 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
 /// [`check`] for a run that computes in 64-bit floating point only.
 pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
     check(plan, what, "f64 only", &|n| n == Numeric::F64)
+}
+
+/// [`check`] for the heat step, whose fixed-point form goes with parts in 64-bit floating point.
+pub fn check_f64_or_fixed(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
+    check(plan, what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))
 }
 
 fn of(numeric: Numeric) -> Option<Arithmetic> {
@@ -76,14 +82,14 @@ pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitEr
 /// floating-point format it computes in (parts in fixed point apart, which only the explicit heat step has).
 pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Arithmetic, SplitError> {
     let built_in = matches!(kind, "heat" | "wave" | "vibration" | "lbm");
-    if plan.mode == "realtime" {
-        return Ok(floats(plan, &format!("the realtime run of \"{kind}\""))?.first().copied().unwrap_or_default());
-    }
-    let what = format!("the run of \"{kind}\"");
+    let realtime = plan.mode == "realtime";
+    let what = format!("the {}run of \"{kind}\"", if realtime { "realtime " } else { "" });
     let fixed = plan.parts.iter().any(|p| matches!(Numeric::from_name(&p.target.1), Some(Numeric::Fixed { .. })));
     match (fixed, kind) {
-        (true, "heat") => check(plan, &what, "f64 or fixed point where a device is fixed-point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?,
+        (true, "heat") => check_f64_or_fixed(plan, &what)?,
         (true, _) => check(plan, &what, "floating point only (just the explicit heat step has a bound of the fixed-point error)", &|n| of(n).is_some())?,
+        // every part in its own format
+        (false, _) if realtime => return Ok(floats(plan, &what)?.first().copied().unwrap_or_default()),
         (false, _) if built_in => return one_float(plan, &what),
         (false, _) => check_f64(plan, &what)?,
     }
