@@ -302,14 +302,25 @@ impl VertexModel for GridSolver {
 
 /// The right-hand side of a `poisson` problem file for [`crate::global::solve_plan`] and
 /// [`crate::global::solve_single`], which solve `u_i - sum w_ij u_j = c_i`: `c_i = dx² f_i / (2 d)`, with `f` the
-/// file's initial pattern (for this equation the pattern is the source term).
+/// file's initial values (for this equation they are the source term): the values of its `[initial] file` when
+/// one was loaded, its pattern otherwise.
 pub fn poisson_rhs(file: &ProblemFile) -> Vec<f64> {
     let inst = &file.instance;
+    if let Some(f) = &file.initial_values {
+        return poisson_constants(inst, f);
+    }
     let g = |a: usize| inst.grid.get(a).copied().unwrap_or(1) as usize;
     let dims = [g(0), g(1), g(2)];
-    let dx = inst.spacing.to_f64();
-    let scale = dx * dx / (2.0 * inst.grid.len() as f64);
-    (0..dims[0] * dims[1] * dims[2])
-        .map(|p| scale * file.initial.value(&inst.grid, [p % dims[0], p / dims[0] % dims[1], p / (dims[0] * dims[1])]))
-        .collect()
+    let f: Vec<f64> = (0..dims[0] * dims[1] * dims[2]).map(|p| file.initial.value(&inst.grid, [p % dims[0], p / dims[0] % dims[1], p / (dims[0] * dims[1])])).collect();
+    poisson_constants(inst, &f)
+}
+
+/// The constants `c_i = dx² f_i / (2 d)` of the iteration `u_i = c_i + sum w_ij u_j` for `-laplace(u) = f` on
+/// `instance`'s grid (`d` dimensions, spacing `dx`), from the source term `f` at every grid point: what
+/// [`crate::global::solve_plan`] takes as `rhs`. (Passing `f` itself solves for a source `2 d / dx²` times as
+/// large.)
+pub fn poisson_constants(instance: &crate::template::ProblemInstance, f: &[f64]) -> Vec<f64> {
+    let dx = instance.spacing.to_f64();
+    let scale = dx * dx / (2.0 * instance.grid.len() as f64);
+    f.iter().map(|x| scale * x).collect()
 }

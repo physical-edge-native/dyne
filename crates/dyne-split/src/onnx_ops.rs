@@ -35,11 +35,13 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 /// activations that [`crate::dense`] and `scripts/onnx_import.py` take, and the operators of [`crate::opgraph`]
 /// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
-    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "Conv", "Div", "Elu",
-    "Equal", "Erf", "Expand", "Flatten", "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Identity",
-    "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Pow", "ReduceMean", "ReduceSum", "Relu",
-    "Reshape", "ScatterND", "Shape", "Sigmoid", "Slice", "Softmax", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose",
-    "Unsqueeze", "Where",
+    "Add", "And", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape",
+    "Conv", "ConvTranspose", "Cos", "CumSum", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten",
+    "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Greater", "GreaterOrEqual", "Identity", "IsNaN",
+    "LayerNormalization", "LeakyRelu", "LessOrEqual", "MatMul", "Max", "MaxPool", "Min", "Mul", "Neg", "Pow",
+    "Range", "Reciprocal", "ReduceMean", "ReduceMin", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize",
+    "ScatterND", "Shape", "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh",
+    "Transpose", "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -73,42 +75,64 @@ pub struct ValueInfo {
 /// `Clip` has no gradient outside its limits and is accepted at a network's output only: inference only.
 pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Add", true, true),
+    ("And", true, true),
     ("AveragePool", true, true),
     ("BatchNormalization", true, true),
     ("Cast", true, true),
     ("Clip", true, false),
     ("Concat", true, true),
     ("Constant", true, true),
+    ("ConstantOfShape", true, true),
     ("Conv", true, true),
+    ("ConvTranspose", true, true),
+    ("Cos", true, true),
+    ("CumSum", true, true),
     ("Div", true, true),
+    ("Einsum", true, true),
     ("Elu", true, true),
     ("Equal", true, true),
     ("Erf", true, true),
+    ("Exp", true, true),
     ("Expand", true, true),
     ("Flatten", true, true),
     ("Gather", true, true),
     ("Gelu", true, true),
     ("Gemm", true, true),
     ("GlobalAveragePool", true, true),
+    ("Greater", true, true),
+    ("GreaterOrEqual", true, true),
     ("Identity", true, true),
+    ("IsNaN", true, true),
     ("LayerNormalization", true, true),
     ("LeakyRelu", true, true),
+    ("LessOrEqual", true, true),
     ("MatMul", true, true),
+    ("Max", true, true),
     ("MaxPool", true, true),
+    ("Min", true, true),
     ("Mul", true, true),
+    ("Neg", true, true),
     ("Pow", true, true),
+    ("Range", true, true),
+    ("Reciprocal", true, true),
     ("ReduceMean", true, true),
+    ("ReduceMin", true, true),
     ("ReduceSum", true, true),
+    ("ReduceSumSquare", true, true),
     ("Relu", true, true),
     ("Reshape", true, true),
+    ("Resize", true, true),
     ("ScatterND", true, true),
     ("Shape", true, true),
     ("Sigmoid", true, true),
+    ("Sin", true, true),
     ("Slice", true, true),
     ("Softmax", true, true),
+    ("Split", true, true),
     ("Sqrt", true, true),
     ("Squeeze", true, true),
     ("Sub", true, true),
+    ("Tan", true, true),
     ("Tanh", true, true),
     ("Transpose", true, true),
     ("Unsqueeze", true, true),
@@ -134,8 +158,9 @@ pub fn is_supported(domain: &str, op: &str) -> bool {
 }
 
 /// The operators that are taken apart into operators of [`OPERATORS`] when a model is read, sorted. The
-/// single-device reference of a model that uses one is the graph after that.
-pub const DECOMPOSED: &[&str] = &[];
+/// single-device reference of a model that uses one is the graph after that. They are also in [`OPERATORS`]:
+/// a model that uses one runs and trains ([`crate::opgraph`] takes them apart as ONNX defines them).
+pub const DECOMPOSED: &[&str] = &["Gelu", "LayerNormalization", "ReduceSumSquare"];
 
 /// Operators of the default domain that cannot be handed to ONNX Runtime as a unit of a split: they hold
 /// sub-graphs or values that are not tensors.
@@ -189,9 +214,9 @@ impl Status {
 pub fn status(domain: &str, op: &str) -> Status {
     let default_domain = domain.is_empty() || domain == "ai.onnx";
     match entry(domain, op) {
+        _ if default_domain && DECOMPOSED.contains(&op) => Status::Decomposed,
         Some(e) if e.1 && e.2 => Status::OwnTraining,
         Some(e) if e.1 => Status::OwnInference,
-        _ if default_domain && DECOMPOSED.contains(&op) => Status::Decomposed,
         _ if default_domain && !NOT_A_TENSOR_OPERATOR.contains(&op) && !op.starts_with("Sequence") && !op.starts_with("Optional") => Status::Fallback,
         _ => Status::Impossible,
     }
@@ -283,7 +308,8 @@ impl Coverage {
             }
         }
         for (name, t) in &self.constants {
-            if ![TYPE_F32, TYPE_F64, TYPE_I64].contains(t) {
+            // stored whole numbers of the other kinds (INT32, BOOL) are read as 64-bit whole numbers
+            if ![TYPE_F32, TYPE_F64, TYPE_I64, 6, 9].contains(t) {
                 return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(*t), std::format!("constant {name}")));
             }
         }
@@ -354,9 +380,10 @@ const NAME_MAX: u64 = 1 << 16;
 /// How deep sub-graphs may nest.
 const DEPTH_MAX: u32 = 64;
 
-struct Reader<R> {
+/// A reader of the wire format over a file: it seeks past what is not asked for.
+pub(crate) struct Reader<R> {
     r: BufReader<R>,
-    pos: u64,
+    pub(crate) pos: u64,
 }
 
 fn bad(pos: u64, reason: &str) -> SplitError {
@@ -364,14 +391,18 @@ fn bad(pos: u64, reason: &str) -> SplitError {
 }
 
 impl<R: Read + Seek> Reader<R> {
-    fn byte(&mut self) -> SplitResult<u8> {
+    pub(crate) fn new(source: R) -> Reader<R> {
+        Reader { r: BufReader::new(source), pos: 0 }
+    }
+
+    pub(crate) fn byte(&mut self) -> SplitResult<u8> {
         let mut b = [0u8; 1];
         self.r.read_exact(&mut b).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
         self.pos += 1;
         Ok(b[0])
     }
 
-    fn varint(&mut self) -> SplitResult<u64> {
+    pub(crate) fn varint(&mut self) -> SplitResult<u64> {
         let start = self.pos;
         let mut value = 0u64;
         for i in 0..10 {
@@ -384,14 +415,14 @@ impl<R: Read + Seek> Reader<R> {
         Err(bad(start, "a number is longer than 10 bytes"))
     }
 
-    fn skip(&mut self, n: u64) -> SplitResult<()> {
+    pub(crate) fn skip(&mut self, n: u64) -> SplitResult<()> {
         let step = i64::try_from(n).map_err(|_| bad(self.pos, "a field is too long"))?;
         self.r.seek_relative(step).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
         self.pos += n;
         Ok(())
     }
 
-    fn text(&mut self, len: u64) -> SplitResult<String> {
+    pub(crate) fn text(&mut self, len: u64) -> SplitResult<String> {
         if len > NAME_MAX {
             return Err(bad(self.pos, "a name is longer than 65536 bytes"));
         }
@@ -402,7 +433,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// A small message read whole (a declared value, an operator set id).
-    fn small(&mut self, len: u64) -> SplitResult<Vec<u8>> {
+    pub(crate) fn small(&mut self, len: u64) -> SplitResult<Vec<u8>> {
         if len > 1 << 20 {
             return Err(bad(self.pos, "a declaration is longer than 1 MiB"));
         }
@@ -413,7 +444,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The next field's number and wire type, or `None` at `end`.
-    fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
+    pub(crate) fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
         if self.pos >= end {
             return Ok(None);
         }
@@ -427,7 +458,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The length of a length-delimited field, checked against `end`.
-    fn len(&mut self, end: u64) -> SplitResult<u64> {
+    pub(crate) fn len(&mut self, end: u64) -> SplitResult<u64> {
         let start = self.pos;
         let n = self.varint()?;
         if n > end.saturating_sub(self.pos) {
@@ -437,7 +468,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Skips the value of a field that the reader does not use.
-    fn skip_value(&mut self, wire: u8, end: u64) -> SplitResult<()> {
+    pub(crate) fn skip_value(&mut self, wire: u8, end: u64) -> SplitResult<()> {
         match wire {
             0 => self.varint().map(|_| ()),
             1 => self.skip(8),
@@ -799,21 +830,21 @@ mod tests {
     fn every_unsupported_operator_is_listed_with_its_count_and_first_node() {
         let nodes = [
             node("Gemm", "l0"),
-            node("Resize", "sm_a"),
+            node("NonZero", "sm_a"),
             node("Loop", "conv_a"),
-            node("Resize", "sm_b"),
+            node("NonZero", "sm_b"),
             node("Loop", ""),
             node_in("com.example", "Gemm", "custom", &[]),
-            node("Resize", "sm_c"),
+            node("NonZero", "sm_c"),
         ];
         let e = scan_bytes(&model_of(&graph_of(&nodes))).unwrap().require_supported().unwrap_err();
         assert_eq!(e.code, ErrorCode::UnsupportedOp);
         assert_eq!(
             e.to_json(),
             "{\"code\":\"E_UNSUPPORTED_OP\",\"message\":\"the model uses 3 unsupported ONNX operators: Loop, \
-             Resize, com.example::Gemm\",\"details\":{\"ops\":[\
+             NonZero, com.example::Gemm\",\"details\":{\"ops\":[\
              {\"count\":2,\"first_node\":\"conv_a\",\"first_node_index\":2,\"op\":\"Loop\"},\
-             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"Resize\"},\
+             {\"count\":3,\"first_node\":\"sm_a\",\"first_node_index\":1,\"op\":\"NonZero\"},\
              {\"count\":1,\"first_node\":\"custom\",\"first_node_index\":5,\"op\":\"com.example::Gemm\"}]}}"
         );
         // the same nodes in another order give the same operators and counts
@@ -845,15 +876,15 @@ mod tests {
 
     #[test]
     fn nodes_inside_sub_graphs_are_read() {
-        let branch = graph_of(&[node("Relu", "inner_relu"), node("Einsum", "inner_einsum")]);
+        let branch = graph_of(&[node("Relu", "inner_relu"), node("Det", "inner_einsum")]);
         let mut attr = field(1, b"then_branch");
         attr.extend(field(6, &branch));
-        let m = model_of(&graph_of(&[node_in("", "If", "if0", &[attr]), node("Einsum", "outer_einsum")]));
+        let m = model_of(&graph_of(&[node_in("", "If", "if0", &[attr]), node("Det", "outer_einsum")]));
         let c = scan_bytes(&m).unwrap();
         assert_eq!(c.nodes, 4);
         let bad = c.unsupported();
         assert_eq!(bad.len(), 2);
-        assert_eq!((bad[0].op.as_str(), bad[0].count, bad[0].first_node.as_str()), ("Einsum", 2, "inner_einsum"));
+        assert_eq!((bad[0].op.as_str(), bad[0].count, bad[0].first_node.as_str()), ("Det", 2, "inner_einsum"));
         assert_eq!((bad[1].op.as_str(), bad[1].count, bad[1].first_node.as_str()), ("If", 1, "if0"));
     }
 

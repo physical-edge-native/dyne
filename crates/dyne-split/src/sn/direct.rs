@@ -76,10 +76,6 @@ impl LinearModel {
         self.rows.iter().zip(&self.constant).map(|(row, &b)| n.add(n.sum_products(row.iter().map(|&(j, a)| (a, n.round(x[j])))), b)).collect()
     }
 
-    fn entry(&self, i: usize, j: usize) -> f64 {
-        self.rows[i].iter().find(|&&(k, _)| k == j).map_or(0.0, |&(_, a)| a)
-    }
-
     /// The values per place of a model over `places` places: `(inputs, outputs)`, if they divide evenly.
     pub fn values_per_place(&self, places: usize) -> Option<(usize, usize)> {
         (places > 0 && self.inputs % places == 0 && self.len() % places == 0 && self.inputs > 0 && !self.is_empty()).then(|| (self.inputs / places, self.len() / places))

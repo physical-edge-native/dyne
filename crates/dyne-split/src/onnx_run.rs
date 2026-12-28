@@ -231,7 +231,7 @@ impl Tensor {
         let (mut location, mut offset, mut length) = (None, 0u64, None);
         let loaded: Vec<u8>;
         let (mut dims, mut data_type, mut name) = (Vec::new(), 0u64, String::new());
-        let (mut f32s, mut f64s, mut i64s) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut f32s, mut f64s, mut i64s, mut i32s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut raw: Option<&[u8]> = None;
         let mut external = false;
         while let Some((field, val)) = p.next()? {
@@ -239,6 +239,8 @@ impl Tensor {
                 (1, v) => ints(v, &mut dims)?,
                 (2, Val::Varint(v)) => data_type = v,
                 (4, v) => floats32(v, &mut f32s)?,
+                // int32_data: the values of INT32 and BOOL tensors
+                (5, v) => ints(v, &mut i32s)?,
                 (7, v) => ints(v, &mut i64s)?,
                 (8, Val::Bytes(b)) => name = text(b),
                 (9, Val::Bytes(b)) => raw = Some(b),
@@ -294,6 +296,9 @@ impl Tensor {
             1 => (Dtype::F32, 4, "FLOAT"),
             11 => (Dtype::F64, 8, "DOUBLE"),
             7 => (Dtype::I64, 8, "INT64"),
+            // other whole numbers are held as 64-bit whole numbers: every INT32 and every truth value is one exactly
+            6 => (Dtype::I64, 4, "INT32"),
+            9 => (Dtype::I64, 1, "BOOL"),
             other => return Err(SplitError::unsupported_dtype(onnx_type_name(other), at)),
         };
         let data = match raw {
@@ -305,14 +310,19 @@ impl Tensor {
                     .map(|c| match dtype {
                         Dtype::F32 => f64::from(f32::from_le_bytes(c.try_into().unwrap())),
                         Dtype::F64 => f64::from_le_bytes(c.try_into().unwrap()),
-                        Dtype::I64 => i64::from_le_bytes(c.try_into().unwrap()) as f64,
+                        Dtype::I64 if width == 8 => i64::from_le_bytes(c.try_into().unwrap()) as f64,
+                        Dtype::I64 if width == 4 => f64::from(i32::from_le_bytes(c.try_into().unwrap())),
+                        Dtype::I64 => f64::from(u8::from(c[0] != 0)),
                     })
                     .collect()
             }
             None => match dtype {
                 Dtype::F32 => f32s,
                 Dtype::F64 => f64s,
-                Dtype::I64 => i64s.iter().map(|&v| v as f64).collect(),
+                Dtype::I64 if width == 8 => i64s.iter().map(|&v| v as f64).collect(),
+                // an INT32 is written as a 64-bit varint with its sign; a truth value as 0 or 1
+                Dtype::I64 if width == 4 => i32s.iter().map(|&v| f64::from(v as i32)).collect(),
+                Dtype::I64 => i32s.iter().map(|&v| f64::from(u8::from(v != 0))).collect(),
             },
         };
         let mut shape = Vec::with_capacity(dims.len());
@@ -449,7 +459,7 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     Ok((name, attr))
 }
 
-fn node(bytes: &[u8]) -> SplitResult<Node> {
+pub(crate) fn node(bytes: &[u8]) -> SplitResult<Node> {
     let mut p = Pb::new(bytes);
     let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new() };
     while let Some((field, val)) = p.next()? {
@@ -469,7 +479,7 @@ fn node(bytes: &[u8]) -> SplitResult<Node> {
     Ok(n)
 }
 
-fn value_name(bytes: &[u8]) -> SplitResult<String> {
+pub(crate) fn value_name(bytes: &[u8]) -> SplitResult<String> {
     let mut p = Pb::new(bytes);
     let mut name = String::new();
     while let Some((field, val)) = p.next()? {
@@ -1037,10 +1047,35 @@ mod tests {
         let t = Tensor::from_bytes(&tensor_f32("x", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.5])).unwrap();
         assert_eq!((t.name.as_str(), t.dtype, &t.dims[..]), ("x", Dtype::F32, &[2usize, 3][..]));
         assert_eq!(t.data, [1.0, 2.0, 3.0, 4.0, 5.0, 6.5]);
-        // a type that is not read
+        // a type that is not read (8: texts)
         let mut bad_type = int_field(1, 1);
-        bad_type.extend(int_field(2, 9));
+        bad_type.extend(int_field(2, 8));
         assert_eq!(Tensor::from_bytes(&bad_type).unwrap_err().code, ErrorCode::UnsupportedDtype);
+        // whole numbers of 32 bits and truth values are read as whole numbers, from raw bytes or from the list
+        let whole = |data_type: u64, payload: Vec<u8>| {
+            let mut t = int_field(1, 3);
+            t.extend(int_field(2, data_type));
+            t.extend(payload);
+            Tensor::from_bytes(&t).unwrap()
+        };
+        let raw32: Vec<u8> = [7i32, -2, 100_000].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t = whole(6, bytes_field(9, &raw32));
+        assert_eq!((t.dtype, t.data.clone()), (Dtype::I64, vec![7.0, -2.0, 100_000.0]));
+        let t = whole(9, bytes_field(9, &[1, 0, 1]));
+        assert_eq!((t.dtype, t.data.clone()), (Dtype::I64, vec![1.0, 0.0, 1.0]));
+        // the list form: one varint per value, a negative INT32 as its 64-bit two's complement
+        let mut list = Vec::new();
+        for v in [7i64, -2, 100_000] {
+            list.extend(int_field(5, v as u64));
+        }
+        assert_eq!(whole(6, list).data, [7.0, -2.0, 100_000.0]);
+        let mut truth = Vec::new();
+        for v in [0u64, 1, 1] {
+            truth.extend(int_field(5, v));
+        }
+        assert_eq!(whole(9, truth).data, [0.0, 1.0, 1.0]);
+        // and written back they are whole numbers of 64 bits with the same values
+        assert_eq!(Tensor::from_bytes(&whole(9, bytes_field(9, &[1, 0, 1])).to_bytes()).unwrap().data, [1.0, 0.0, 1.0]);
         // fewer values than the shape
         assert_eq!(Tensor::from_bytes(&tensor_f32("x", &[4], &[1.0])).unwrap_err().code, ErrorCode::BadInput);
     }
