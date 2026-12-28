@@ -1,7 +1,9 @@
 //! Suspended units: units no alive, reachable device can take (issue #561).
 //!
-//! Some units can only be computed on particular devices: a unit pinned to a device, or a unit that uses a kind
-//! of sensor directly (and, if it names a zone, a sensor of that zone). When no alive device of the group of
+//! Some units can only be computed on particular devices: a unit pinned to a device, a unit that uses a kind
+//! of sensor directly (and, if it names a zone, a sensor of that zone), and, in the realtime mode, a unit whose
+//! work only a fast device finishes within the deadline (`deadline`), or only a cloud device to which the way is too
+//! slow for the unit's couplings (`cloud`; [`crate::matching::units_out_of_time`]). When no alive device of the group of
 //! devices that goes on can take such a unit, the unit is not moved elsewhere: it is **suspended**. So is every
 //! unit joined to a suspended one by something that must not be cut (the same constraint group, or a coupling
 //! that carries raw sensor data). The other units are split as usual, the plan lists the suspended ones with the
@@ -13,8 +15,9 @@
 //! [`exchange_table`] gives the table a runtime follows, in which the suspended units sit on an extra, last part
 //! that exchanges nothing.
 //!
-//! Not covered here: units that are suspended because no device meets their deadline, or because only a cloud
-//! device is fast enough and the way to it is gone. Those need the matcher's own figures.
+//! The units of a field with the role global belong together. If one of them has no device in time, all of them
+//! wait with the reason `global`, and the plan is that of a lost global component
+//! ([`crate::plan::PartitionPlan::global_lost`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
@@ -33,8 +36,8 @@ use crate::resource::Resource;
 
 /// The units of `graph` that no device of `resource` can take, in the order of their ids. A device counts if it
 /// is alive (a caller that leaves devices out, because they cannot reach the others, marks them as not alive
-/// first).
-pub fn suspended_units(graph: &CouplingGraph, resource: &Resource) -> Vec<Suspended> {
+/// first). `matcher`: the split's settings, for the units that no device finishes in time (`None`: not asked).
+pub fn suspended_units(graph: &CouplingGraph, resource: &Resource, matcher: Option<&crate::matching::Settings>) -> Vec<Suspended> {
     let alive: Vec<&crate::resource::ResourceDevice> = resource.devices.iter().filter(|d| d.observed.alive).collect();
     let n = graph.len();
     let mut why: Vec<Option<(String, String)>> = vec![None; n];
@@ -54,6 +57,19 @@ pub fn suspended_units(graph: &CouplingGraph, resource: &Resource) -> Vec<Suspen
             if !alive.iter().any(|d| fits(d)) {
                 let place = u.zone.as_ref().map(|z| std::format!(" in zone {z}")).unwrap_or_default();
                 why[i] = Some(("sensor".to_string(), std::format!("unit {} uses a {kind} sensor{place}, and no alive device that can be reached has one", u.id)));
+            }
+        }
+    }
+    if let Some(m) = matcher {
+        let supply = crate::matching::Supply::from_device_graph(&resource.graph_with(&m.sharing));
+        for (u, reason, text) in crate::matching::units_out_of_time(graph, &supply, m) {
+            why[u as usize].get_or_insert((reason.to_string(), text));
+        }
+        let global = global_units(graph);
+        if global.iter().any(|&u| why[u as usize].is_some()) {
+            for &u in &global {
+                let because = why[u as usize].take().map(|w| w.1).unwrap_or_else(|| "it goes with the other units of the component".to_string());
+                why[u as usize] = Some(("global".to_string(), std::format!("unit {u} belongs to the global component, which no alive device that can be reached can hold: {because}")));
             }
         }
     }
@@ -82,6 +98,12 @@ pub fn suspended_units(graph: &CouplingGraph, resource: &Resource) -> Vec<Suspen
         }
     }
     why.into_iter().enumerate().filter_map(|(u, w)| w.map(|(reason, text)| Suspended { unit: u as u64, reason, text })).collect()
+}
+
+/// The units of the fields with the role global, in the order of their ids.
+pub fn global_units(graph: &CouplingGraph) -> Vec<u64> {
+    let fields = graph.global_fields();
+    graph.units().iter().filter(|u| fields.contains(&u.field)).map(|u| u.id).collect()
 }
 
 /// The graph of the units that are not suspended, renumbered without gaps in the same order, with the old number

@@ -207,7 +207,7 @@ pub fn partition_plain(input: &Input, devices: &DeviceMapInput, settings: &Parti
     match input {
         Input::Graph { graph } if settings.allow_suspended => {
             let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings);
-            let suspend = crate::heal::Suspend { graph, split: &split_graph };
+            let suspend = crate::heal::Suspend { graph, matcher: crate::heal::matcher_of(settings), split: &split_graph };
             Ok(crate::heal::partition_observed(devices, &devices.resource()?, &|d| crate::commands::partition(input, d, settings), Some(&suspend))?.0)
         }
         _ => crate::commands::partition(input, devices, settings),
@@ -548,7 +548,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?.with_memory_share(settings.matcher.memory_share);
     // a graph given directly can leave units out while running
     if let Input::Graph { graph } = &input {
-        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
+        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref))).with_matcher(crate::heal::matcher_of(settings_ref));
     }
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
