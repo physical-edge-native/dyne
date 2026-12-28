@@ -840,6 +840,10 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     let solver = dir.join("nn.dynm");
     std::fs::write(&solver, &nn).unwrap();
     let text = ok(&["replace", s(&out), "--part", "2", "--solver", s(&solver)]);
+    // the plan no longer claims the original solver's bits: its kind and its reference say what it is now
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert_eq!((plan.kind.as_str(), plan.guarantees.equivalence.as_str(), plan.guarantees.equivalence_reference.as_deref()), ("distributed", "bit_exact", Some("same_solvers_single_device")));
+    ok(&["verify", s(&out)]);
     assert!(text.contains("stability verified"), "{text}");
     let plan = read(&out.join("plan.json"));
     assert_eq!(plan.matches("\"solver\":\"neural\"").count(), 1, "{plan}");

@@ -135,6 +135,17 @@ impl Default for HealSettings {
 }
 
 impl HealSettings {
+    /// [`HealSettings::for_split`] for a given input. An inference has no state: nothing is saved and nothing can be
+    /// made up, whatever way of restoring was asked for.
+    pub fn for_input(&self, input: &crate::commands::Input, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
+        use crate::commands::Input;
+        let mut heal = self.for_split(settings)?;
+        if settings.task != "train" && matches!(input, Input::Network { .. } | Input::Onnx { .. } | Input::Operators { .. }) {
+            heal.recovery = Some(Recovery::None);
+        }
+        Ok(heal)
+    }
+
     /// These settings for a split with `settings`: what is state to save depends on the task. Training goes back to
     /// a save or starts again; parameters are not made up from their neighbours (`E_MODE_UNSUPPORTED`).
     pub fn for_split(&self, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
@@ -233,7 +244,7 @@ pub enum Cause {
     StrengthChanged(String),
     /// The content of `device.yaml` changed.
     DeviceMapChanged,
-    /// A device that is not in `device.yaml` sent heartbeats.
+    /// A device joined: its first heartbeat after `device.yaml` lists it, or one that carries its declaration.
     DeviceJoined(String),
     /// The mean direction of the flow stayed turned.
     FlowTurned,
@@ -782,7 +793,7 @@ fn split_without_global(devices: &DeviceMapInput, resource: &Resource, s: &Suspe
 /// Records in a plan without a global component that the model has one, which is away.
 fn mark_global_lost(plan: &mut crate::plan::PartitionPlan, device: Option<&str>, code: &str) {
     plan.structure_native.global_model = true;
-    plan.kind = plan.structure_native.kind(plan.mode == "exact" && plan.guarantees.task_metric.is_none()).to_string();
+    plan.kind = plan.structure_native.kind(plan.keeps_the_original()).to_string();
     plan.decisions.push(global_lost_decision(device, code));
 }
 
@@ -993,7 +1004,7 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
-    let heal = heal.for_split(settings)?;
+    let heal = heal.for_input(input, settings)?;
     let split = |d: &DeviceMapInput| crate::commands::partition(input, d, settings);
     let side_by_side = |states: &[Resource]| -> Vec<Observed> {
         std::thread::scope(|scope| {

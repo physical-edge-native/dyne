@@ -34,6 +34,8 @@
 //!   - {step: 40, device_yaml: other.yaml}   # from then on device.yaml is read from this file
 //!   - {step: 100, lose_messages: 20, network: radio}         # to_device: b may be added; misses are counted per network
 //!   - {step: 50, heartbeat: b, pos: [3, 0, 1], zone: hall}   # a heartbeat that says where the device is
+//!   - {step: 55, heartbeat: d, declares: {class: cpu, sensors: [thermometer]}, networks: [cable]}   # a new device
+//!                                                           # that says what it is, as device.yaml would: it joins
 //!   - {step: 60, observe_strength: 0.25, network: radio}
 //!   - {after_iteration: 10, stop_global_actor: true}        # a problem solved by iteration (poisson): the global
 //!                                                           # component answers in the first 10 iterations only
@@ -98,6 +100,9 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     }
     fn goes_on_without_all(&self) -> bool {
         (**self).goes_on_without_all()
+    }
+    fn stateless(&self) -> bool {
+        (**self).stateless()
     }
     fn round(&self, value: f64) -> f64 {
         (**self).round(value)
@@ -171,6 +176,18 @@ fn number<T: std::str::FromStr>(node: &Node, name: &str, place: &str) -> Result<
     match key(node, name) {
         None => Ok(None),
         Some(v) => text(v).and_then(|t| t.parse::<T>().ok()).map(Some).ok_or_else(|| bad(&std::format!("{place}: {name} (line {})", v.line), "a number is expected")),
+    }
+}
+
+/// A node written as YAML on one line.
+fn yaml_text(node: &Node) -> String {
+    match &node.value {
+        Value::Null => "null".to_string(),
+        // (a number stays a number)
+        Value::Scalar { text, quoted: false } if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "+-._/".contains(c)) => text.clone(),
+        Value::Scalar { text, .. } => std::format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+        Value::Seq(items) => std::format!("[{}]", items.iter().map(yaml_text).collect::<Vec<_>>().join(", ")),
+        Value::Map(items) => std::format!("{{{}}}", items.iter().map(|(k, v)| std::format!("{k}: {}", yaml_text(v))).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -327,6 +344,15 @@ fn check_names(rt: &Runtime, devices: &DeviceMapInput, units: usize, flow: bool)
             }
         }
     }
+    for e in &rt.events {
+        if let Action::Beat(_, crate::keeper::Heartbeat { declares: Some(d), .. }) = &e.action {
+            let with: Vec<_> = maps.iter().map(|m| d.onto(m)).collect();
+            if let Some(Err(e2)) = with.iter().find(|_| with.iter().all(|m| m.is_err())) {
+                return Err(bad(&e.place, e2.message.clone()));
+            }
+            maps.extend(with.into_iter().flatten());
+        }
+    }
     let network = |id: &str, place: &str| -> Result<(), SplitError> {
         let known = maps.iter().any(|m| m.networks.iter().any(|n| n.id == id));
         known.then_some(()).ok_or_else(|| bad(place, std::format!("there is no network {id:?}")))
@@ -366,10 +392,10 @@ pub struct RunArgs {
     pub stats: Option<PathBuf>,
     pub record: Option<PathBuf>,
     pub verify_single: bool,
-    /// For a directory of the task `train`: the rate, the batch. `training_option`: the first of these options that
-    /// was given, which another directory refuses.
+    /// For a directory of the task `train`: the rate, the batch. `training_options`: the names of
+    /// these options that were given. An inference takes the seed and the ranges; anything else refuses all of them.
     pub training: crate::commands::TrainSettings,
-    pub training_option: Option<String>,
+    pub training_options: Vec<String>,
 }
 
 enum Action {
@@ -481,7 +507,7 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
         ("flip_bit", &["step", "unit", "part"]),
         ("device_yaml", &["step", "at_s"]),
         ("lose_messages", &["step", "at_s", "network", "to_device"]),
-        ("heartbeat", &["step", "at_s", "pos", "zone"]),
+        ("heartbeat", &["step", "at_s", "pos", "zone", "declares", "networks"]),
         ("observe_strength", &["step", "at_s", "network"]),
         ("stop_global_actor", &["after_iteration"]),
     ];
@@ -495,7 +521,7 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
         };
         let keys: Vec<&str> = std::iter::once(kind).chain(with.iter().copied()).collect();
         only(e, &keys, &std::format!("{at}: {kind}"))?;
-        for k in keys.iter().filter(|k| **k != "pos") {
+        for k in keys.iter().filter(|k| !["pos", "declares", "networks"].contains(*k)) {
             word(e, k, &at)?;
         }
         let name = |k: &str| key(e, k).and_then(text).map(str::to_string);
@@ -550,7 +576,16 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
                 }
                 Some(_) => return Err(bad(&at, "pos holds three numbers")),
             };
-            Action::Beat(d, crate::keeper::Heartbeat { pos, zone: name("zone") })
+            let declares = match (key(e, "declares"), list_of(e, "networks", &at)?) {
+                (None, []) => None,
+                (None, _) => return Err(bad(&std::format!("{at}: networks"), "it has no effect without declares: the networks a device joins on")),
+                (Some(_), []) => return Err(bad(&std::format!("{at}: declares"), "a device that joins says which networks it is on (networks: [...])")),
+                (Some(items), networks) => {
+                    let networks = networks.iter().map(|n| text(n).map(str::to_string).ok_or_else(|| bad(&std::format!("{at}: networks"), "names of networks are expected"))).collect::<Result<Vec<_>, _>>()?;
+                    Some(crate::keeper::Declaration::new(&d, &yaml_text(items), networks).map_err(|e| bad(&std::format!("{at}: declares"), e.message))?)
+                }
+            };
+            Action::Beat(d, crate::keeper::Heartbeat { pos, zone: name("zone"), declares })
         } else if let Some(v) = name("observe_strength") {
             let strength = crate::rational::Rational::parse(&v).filter(|r| *r <= crate::rational::Rational::ONE).ok_or_else(|| bad(&at, "observe_strength is a number from 0 to 1"))?;
             Action::Strength(name("network").ok_or_else(|| bad(&at, "observe_strength needs network"))?, strength)
@@ -706,13 +741,11 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     }
     // what has a computation of its own is not a graph given directly, whose units only count their steps
     let other = [
-        ("a dense network (inference)", dir.join("model.dynm").exists()),
         ("a joint tree", dir.join("body.xml").exists()),
-        ("an ONNX model (inference)", crate::commands::onnx_of(dir)?.is_some()),
         ("a converted model", crate::sn::run::is_converted(dir) || crate::sn::inherit::is_inherited(dir)),
     ];
     if let Some((what, _)) = other.iter().find(|x| x.1) {
-        return Err(SplitError::mode_unsupported("self-healing run", std::format!("{what} cannot yet be run under self-healing; a problem file, the training of a network or of an ONNX model, and a coupling graph given directly can")));
+        return Err(SplitError::mode_unsupported("self-healing run", std::format!("{what} cannot yet be run under self-healing; a problem file, a network, an ONNX model (inference and training), and a coupling graph given directly can")));
     }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     let stepper = CountingStepper::new(&Demand::from_graph(&graph))?;
@@ -748,8 +781,12 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     if plan.task == "train" {
         return train_under_healing(dir, args);
     }
-    if let Some(name) = &args.training_option {
-        return Err(bad(name, "it is for a plan of the task `train`"));
+    let converted = crate::sn::run::is_converted(dir) || crate::sn::inherit::is_inherited(dir);
+    if !converted && (dir.join("model.dynm").exists() || crate::commands::onnx_of(dir)?.is_some()) {
+        return infer_under_healing(dir, &plan, args);
+    }
+    if let Some(name) = args.training_options.first() {
+        return Err(bad(name, "it is for a plan of the task `train`, or for the inferences of a model"));
     }
     let problem = dir.join("problem.toml");
     if problem.exists() {
@@ -916,9 +953,123 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     Ok(text)
 }
 
+/// Runs `steps` steps of `run` with the events of the file, and writes the plans that were put in place. Returns
+/// their names with the numbers of their switches, and the events the run ended before.
+#[allow(clippy::type_complexity)]
+fn drive<S: Stepper>(dir: &Path, run: &mut HealRun<AnyClock, S>, rt: Runtime, clock: &AnyClock, mock: &MockClock, steps: u64) -> Result<(Vec<(usize, String)>, Vec<String>), SplitError> {
+    let source = Rc::new(RefCell::new(dir.join("device.yaml")));
+    let reads = source.clone();
+    run.keeper().set_source(std::boxed::Box::new(move || {
+        let path = reads.borrow().clone();
+        std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
+    }));
+    run.keeper().set_output(dir.join("resource.yaml"))?;
+    run.set_drops(rt.drops.clone());
+    let mut events = rt.events;
+    let mut idle = 0u64;
+    while run.next_step() < steps {
+        let (finished, now) = (run.next_step(), clock.now_ns());
+        fire(run, &mut events, finished, now, &source)?;
+        idle = if matches!(run.step()?, Progress::Computed(_)) { 0 } else { idle + 1 };
+        if idle > 1_000_000 {
+            return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
+        }
+        if rt.mock {
+            mock.advance_ns(rt.step_ns);
+        } else if idle > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let mut plans: Vec<(usize, String)> = Vec::new();
+    for (k, p) in run.installed() {
+        let name = std::format!("replans/{:04}-step-{}.json", plans.len() + 1, run.stats().switches[*k].step);
+        let path = dir.join(&name);
+        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
+        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
+        plans.push((*k, name));
+    }
+    Ok((plans, events.iter().filter(|e| !e.done).map(|e| e.place.clone()).collect()))
+}
+
+/// A directory with a network or an ONNX model, not for training, under `dyne run --runtime`: `--steps` inferences
+/// (1 by default), each of an input of its own ([`crate::heal_infer`]), with the events of the file. With
+/// `--verify-single` every answer is compared with one device's.
+fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Result<String, SplitError> {
+    if let Some(name) = args.training_options.iter().find(|n| !["--input-seed", "--input-range"].contains(&n.as_str())) {
+        return Err(bad(name, "not possible for inferences under --runtime: their inputs are drawn, with --input-seed and --input-range"));
+    }
+    let (heal, mut settings, prepared_with_healing) = healing_of(dir, plan)?;
+    settings.task = "infer".to_string();
+    let input = match crate::commands::onnx_of(dir)? {
+        Some(model) => crate::commands::model_input(dir, &model, &settings)?,
+        None => Input::read(&dir.join("model.dynm"))?,
+    };
+    let mut heal = heal.for_input(&input, &settings)?;
+    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let refuse = |what: &str| Err(SplitError::mode_unsupported("inferences under --runtime", std::format!("{what} is not possible")));
+    if rt.given.iter().any(|k| k == "inputs") {
+        return refuse("the setting inputs (every inference draws its own input)");
+    }
+    if let Some(f) = rt.faults.first() {
+        return refuse(&std::format!("the event {}", f.4));
+    }
+    if args.record.is_some() {
+        return refuse("--record");
+    }
+    let steps = args.steps.unwrap_or(1);
+    if steps == 0 {
+        return Err(bad("--steps", "at least one inference"));
+    }
+    let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
+    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
+    let made = &prepared.partitioned.plan;
+    if !made.same_split(plan) || (prepared_with_healing && made.fallbacks != plan.fallbacks) {
+        return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's model again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
+    }
+    check_names(&rt, &devices, prepared.partitioned.demand.units.len(), false)?;
+    let stepper = Rc::new(crate::heal_infer::InferStepper::new(&input, &prepared.partitioned, &args.training)?);
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let (input_ref, settings_ref) = (&input, &settings);
+    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
+    let parts = run.plan().parts.len();
+    let (mut stats, record, _) = run.finish();
+    stats.traffic = stepper.traffic();
+    let answers = stepper.answers(steps);
+    let mut text = std::format!("inference: {steps} inputs of the seeds from {}\n", args.training.input_seed);
+    for (k, a) in answers.iter().enumerate() {
+        text += &std::format!("inference {}: sha256 of the outputs {}\n", k + 1, crate::heal_infer::digest(a));
+    }
+    text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    for e in &unreached {
+        text += &std::format!("did not happen, the run ended before it: {e}\n");
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
+    }
+    let values = answers.concat();
+    text += &std::format!("{parts} parts ran {steps} steps; sha256 of the final values {}\n", crate::heal_infer::digest(&values));
+    if args.verify_single {
+        let mut equal = true;
+        for (k, a) in answers.iter().enumerate() {
+            let one = stepper.infer(k as u64, None)?.0;
+            equal &= one.len() == a.len() && one.iter().zip(a).all(|(x, y)| x.to_bits() == y.to_bits());
+        }
+        let (line, finite) = crate::commands::largest_line(&values);
+        text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal && finite { "yes" } else { "NO" });
+    }
+    if let Some(path) = &args.stats {
+        crate::error::write_file_atomic(path, stats_json(&stats, &record, &values, &plans).as_bytes())?;
+    }
+    Ok(text)
+}
+
 /// A directory of the task `train` under `dyne run --runtime`: its training steps with the events of the file
-/// ([`crate::heal_train`]). With `--verify-single` and the guarantee `bit_exact`, the parameters and the optimizer's
-/// state at the end are compared with as many steps on one device, whatever was lost on the way.
+/// ([`crate::heal_train`]). With `--verify-single` and the guarantee `bit_exact`, the loss, the parameters and the optimizer's
+/// state after every step are compared with the same step on one device, whatever was lost on the way.
 fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let (plan, input, devices, settings) = crate::commands::training_of(dir)?;
     let (heal, _, prepared_with_healing) = healing_of(dir, &plan)?;
@@ -950,43 +1101,13 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's model again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }
     check_names(&rt, &devices, prepared.partitioned.demand.units.len(), false)?;
-    let (stepper, header) = crate::heal_train::TrainStepper::new(&input, &prepared.partitioned, &settings, &args.training, heal.checkpoint_interval)?;
+    let (stepper, header) = crate::heal_train::TrainStepper::new(&input, &prepared.partitioned, &settings, &args.training, heal.checkpoint_interval, args.verify_single || !bit_exact)?;
     let stepper = Rc::new(stepper);
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
-    let source = Rc::new(RefCell::new(dir.join("device.yaml")));
-    let reads = source.clone();
-    run.keeper().set_source(std::boxed::Box::new(move || {
-        let path = reads.borrow().clone();
-        std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
-    }));
-    run.keeper().set_output(dir.join("resource.yaml"))?;
-    run.set_drops(rt.drops.clone());
-    let mut events = rt.events;
-    let mut idle = 0u64;
-    while run.next_step() < steps {
-        let (finished, now) = (run.next_step(), clock.now_ns());
-        fire(&mut run, &mut events, finished, now, &source)?;
-        idle = if matches!(run.step()?, Progress::Computed(_)) { 0 } else { idle + 1 };
-        if idle > 1_000_000 {
-            return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
-        }
-        if rt.mock {
-            mock.advance_ns(rt.step_ns);
-        } else if idle > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-    let mut plans: Vec<(usize, String)> = Vec::new();
-    for (k, p) in run.installed() {
-        let name = std::format!("replans/{:04}-step-{}.json", plans.len() + 1, run.stats().switches[*k].step);
-        let path = dir.join(&name);
-        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
-        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
-        plans.push((*k, name));
-    }
+    let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let partitioned = run.prepared().partitioned.clone();
     let (mut stats, record, _) = run.finish();
     stats.traffic = stepper.traffic();
@@ -1002,20 +1123,24 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     for w in &stats.warnings {
         std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
     }
-    for e in events.iter().filter(|e| !e.done) {
-        text += &std::format!("did not happen, the run ended before it: {}\n", e.place);
-        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {}", e.place)).to_json());
+    for e in &unreached {
+        text += &std::format!("did not happen, the run ended before it: {e}\n");
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
     }
     text += &std::format!("{} parts ran {steps} steps; sha256 of the final values {sha}\n", partitioned.plan.parts.len());
     if !finite {
         text += "a loss, a gradient or a parameter was not finite: the training blew up, so no comparison of it counts\n";
     }
-    let verified = if args.verify_single { Some(finite && end.same(&stepper.on_one_device(steps)?)?) } else { None };
+    let differences = stepper.differences(steps);
+    let verified = differences.filter(|_| args.verify_single).map(|d| finite && d.2);
+    if let (Some((now, worst, _)), false) = (differences, bit_exact) {
+        text += &crate::commands::differences_text(&now, &worst);
+    }
     if let Some(v) = verified {
         text += &std::format!("equal to one device bit for bit: {}\n", if v { "yes" } else { "NO" });
     }
     if let Some(path) = &args.stats {
-        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: None, largest_difference: None, text: String::new() };
+        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: differences.map(|d| d.0), largest_difference: differences.map(|d| d.1), text: String::new() };
         // the statistics of any run under self-healing, with those of the training in front; it has no unit values
         let rest = stats_json(&stats, &record, &[], &plans);
         let rest = rest.replacen(&std::format!("\"values_sha256\":\"{}\"", crate::sha256::sha256_hex(&[])), &std::format!("\"values_sha256\":\"{sha}\""), 1);
@@ -1113,7 +1238,7 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", plan.parts.len(), args.steps.unwrap_or(file.steps));
     if args.verify_single {
         // the reference: the same iteration with every value on one device
-        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single(&demand, &rhs, crate::global::convergence_of(plan).0, crate::global::convergence_of(plan).1 - 1).0 };
+        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single_in(crate::formats::one_float(plan, "the solve by iteration")?, &demand, &rhs, crate::global::convergence_of(plan).0, crate::global::convergence_of(plan).1 - 1).0 };
         let (line, finite) = crate::commands::largest_line(&solved.values);
         let equal = finite && single.iter().zip(&solved.values).all(|(a, b)| a.to_bits() == b.to_bits());
         text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });

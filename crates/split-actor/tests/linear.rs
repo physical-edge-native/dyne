@@ -166,12 +166,12 @@ fn a_plan_for_fixed_point_microcontrollers_has_modules_as_artifacts() {
     assert!((d / r as f64).sqrt() < 1e-3);
 }
 
-/// Every part in `f64`: the modules give the bits of the built-in solver on one device, as an `f64` microcontroller
-/// must, for the three flux-form equations.
+/// Every part in `f64`, or every part in `f32`: the modules give the bits of the built-in solver on one device in
+/// that format, as a microcontroller must, for the three flux-form equations.
 #[test]
 fn the_flux_modules_give_the_bits_of_the_built_in_solver_on_one_device() {
-    use dyne_split::builtin_run::run_builtin_single;
-    use dyne_split::part_module::flux_part_modules;
+    use dyne_split::builtin_run::{run_builtin_single, run_builtin_single_in, Arithmetic};
+    use dyne_split::part_module::{flux_part_modules, flux_part_modules_in};
     let actor = actor();
     for (kind, coefficients) in [("heat", "alpha = 0.3"), ("wave", "c = 7"), ("vibration", "k = 90\nm = 2")] {
         for (grid, points, parts) in [("[60]", 60usize, 4usize), ("[10, 8]", 80, 3), ("[5, 4, 6]", 120, 3), ("[1, 12]", 12, 2)] {
@@ -192,6 +192,13 @@ fn the_flux_modules_give_the_bits_of_the_built_in_solver_on_one_device() {
                     assert!(same_bits(&got, &one[steps as usize - 1]), "{kind} {grid} {boundary}, {steps} steps");
                 }
                 assert_ne!(one[149], values);
+                let modules = flux_part_modules_in(&actor, Arithmetic::F32, &file, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                let single = run_builtin_single_in(Arithmetic::F32, kind, &file.instance, &values, 150).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                for steps in [1u64, 2, 150] {
+                    let (got, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.2, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                    assert!(same_bits(&got, &single[steps as usize - 1]), "f32 {kind} {grid} {boundary}, {steps} steps");
+                }
+                assert_ne!(single[149], one[149], "{kind} {grid} {boundary}: 32 bits are not 64");
             }
         }
     }

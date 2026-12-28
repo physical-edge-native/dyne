@@ -3,19 +3,30 @@
 //! 64-bit floating point has a worked-out bound.
 //!
 //! A device computes in 64-bit floating point unless its `numeric` in the device map is a fixed-point format
-//! `q<I>.<F>`. The arithmetic and the bounds of fixed point are [`crate::fixed`]'s ([`Q`], [`linear_step`],
-//! [`linear_step_bound`]); this module applies them to a split in which some devices are fixed-point and others
+//! `q<I>.<F>`. The arithmetic and the bounds of fixed point are [`crate::fixed`]'s ([`Q`], [`Q::mul`],
+//! [`LinearBound`]); this module applies them to a split in which some devices are fixed-point and others
 //! are not.
 //!
 //! # What is converted
 //!
-//! The explicit diffusion step (the built-in `heat`, one coefficient for the whole grid, no solid cells), written
-//! as the linear update `u' = c0 × u + Σ r × neighbour`, with `r = alpha dt / dx²` and `c0 = 1 − r × (the number
-//! of the unit's faces)`; a face on an insulated boundary is not there, one on a fixed boundary counts with the
-//! value 0. A unit on a fixed-point device keeps its value as a whole number of units of its format, converts what
-//! it receives (to the nearest, as [`Q::to_fixed`] does) and computes [`linear_step`] with the converted
-//! coefficients; a unit on a floating-point device computes the same sum in `f64`, in the same order. Values travel
-//! as `f64` (a fixed-point value of up to 52 bits is exactly an `f64`; wider formats are refused).
+//! The explicit diffusion step (the built-in `heat`, one coefficient for the whole grid, no solid cells), in the
+//! flux form of [`crate::builtin_run`]: between two neighbouring units there is one flux, `F = r × (u_hi − u_lo)`
+//! with `r = alpha dt / dx²`, which one side loses and the other gains. A unit on a fixed-point device keeps its
+//! value as a whole number of units of its format. The flux of a face is computed **in the coarser format of its
+//! two units** ([`face_format`]: the fewer bits after the point, the more before it; fixed point is coarser than
+//! `f64`): `r` and the two values are converted to it, their difference is exact, the product is rounded to the
+//! nearest. Such a flux is a whole number of units of the finer format too, so both sides add the same number.
+//! Between units in `f64` the step is the built-in one, bit for bit. Values and fluxes travel as `f64` (a
+//! fixed-point value of up to 52 bits is exactly an `f64`; wider formats are refused).
+//!
+//! In a split run the owner of a face computes its flux and the other part applies what it receives
+//! ([`crate::builtin_run::run_heat_fixed`]). A board's module computes the flux on both sides, from the same two
+//! values and with the same operations, and so gets the same bits ([`crate::part_module`]).
+//!
+//! **Conservation.** When every unit is in fixed point, of one format or several, and nothing leaves through a fixed
+//! edge, the total is the same after every step, to the bit: every flux is added on one side and subtracted on the
+//! other, and sums in fixed point are exact. A unit in `f64` rounds when it adds the flux; there it is the flux, not the total, that
+//! both sides agree on to the bit, as in a run that is `f64` throughout.
 //!
 //! The wave equation and the other steps are not converted: their errors are not damped from step to step, so no
 //! bound of this kind holds, and a run without a bound is refused ([`MixedDiffusion::new`] stops with
@@ -24,26 +35,32 @@
 //! # The bound
 //!
 //! Compare the mixed run with the same update in `f64` on every unit ([`MixedDiffusion::floating`]). `U`, the
-//! largest magnitude of an initial value, bounds the exact values of every step (for a stable step, `c0 ≥ 0`, a new
-//! value is a weighted mean of old ones and the boundary value 0). For a unit on a fixed-point device,
-//! [`linear_step_bound`] gives `E' ≤ L × E + ε` with `L` the sum of the converted coefficients' magnitudes and `ε`
-//! the coefficients' conversion and the products' rounding. Two things are added here:
+//! largest magnitude of an initial value, bounds the exact values of every step (for a stable step a new value is a
+//! weighted mean of old ones and the boundary value 0), and `2U` the difference of two of them. Let `E` bound the
+//! error of every value before a step, `r'` be the converted coefficient of a face and `h` half a unit of the
+//! face's format. The error of a face's flux is at most `r'·|e_hi − e_lo| + |r − r'|·2U + h`, and `2 r' h` more
+//! where the values had to be converted to the face's format. The errors `e` go through the step as the values do, so
 //!
-//! - what a unit receives is converted to its own format, at most half a unit per neighbour before it is
-//!   multiplied: at most `L × half a unit` more per step;
-//! - for a unit on a floating-point device the difference does not grow (`E' ≤ E`, the coefficients sum to at most
-//!   1), up to the rounding of `f64` itself, which both runs have: at most `(faces + 2) × 2^-52 × (U + bound)` per
-//!   step and run.
+//! ```text
+//! E' <= (|1 − sum r'| + sum r') E + sum over the faces of (|r − r'| 2U + h (+ 2 r' h))
+//! ```
 //!
-//! [`MixedDiffusion::error_bound`] takes the largest `L`, `ε` and half unit over the units' formats and face
-//! counts and applies [`crate::fixed::LinearBound::after`]. It bounds the largest absolute difference of any unit
-//! after the given number of steps. `crates/dyne-split/tests/fixed_run.rs` measures the real difference on grids of
-//! one to three dimensions and checks that it is within the bound.
+//! and the factor is 1 as long as `sum r' <= 1`. The same holds when a unit reads older values of its
+//! neighbours, if both runs read the same ones, because `E` never falls: the bound is also that of a realtime run
+//! in which each side computes the flux from the newest values it has
+//! ([`crate::realtime_run::run_heat_realtime_fixed`]). It does not hold for fluxes that arrive late.
+//! The rounding of `f64` itself, which both runs have, adds at most `(faces + 2) × 2^-52 × (U + bound)` per step and
+//! run.
+//!
+//! [`MixedDiffusion::error_bound`] takes the largest factor and the largest sum over the units and applies
+//! [`crate::fixed::LinearBound::after`]. It bounds the largest absolute difference of any unit after the given
+//! number of steps. `crates/dyne-split/tests/fixed_run.rs` measures the real difference on grids of one to three
+//! dimensions and checks that it is within the bound.
 //!
 //! The instructions (24.1 item 13) also name a short form that a plan records: `steps × operations of one update ×
 //! 2^-(fraction bits + 1)` with the assumed magnitude next to it. [`MixedDiffusion::recorded_bound`] gives that
 //! number (operations: one product per face and one for the unit itself). It leaves out the conversion of the
-//! coefficients, so it can be below the bound above; a comparison is judged by [`MixedDiffusion::error_bound`].
+//! coefficient, so it can be below the bound above; a comparison is judged by [`MixedDiffusion::error_bound`].
 //!
 //! Needs the `std` feature, as [`crate::fixed`] does.
 //!
@@ -54,7 +71,8 @@ use std::vec::Vec;
 
 use crate::error::SplitError;
 use crate::exec::VertexModel;
-use crate::fixed::{linear_step, linear_step_bound, LinearBound, Q};
+use crate::builtin_run::{Arithmetic, FluxRule};
+use crate::fixed::{LinearBound, Q};
 use crate::problem_file::ProblemFile;
 use crate::template::Boundary;
 
@@ -112,8 +130,7 @@ impl MixedDiffusion {
                 if q.int_bits as u32 + q.frac_bits as u32 > 52 {
                     return Err(no(&format!("{} is wider than the 52 bits a value is exchanged with", q.name())));
                 }
-                let (c0, _) = m.coefficients(v);
-                if q.to_fixed(r).is_err() || q.to_fixed(c0).is_err() || q.to_fixed(m.start(v)).is_err() {
+                if q.to_fixed(r).is_err() || q.to_fixed(m.start(v)).is_err() {
                     return Err(no(&format!("a coefficient or an initial value does not fit {}", q.name())));
                 }
             }
@@ -135,7 +152,7 @@ impl MixedDiffusion {
         crate::Problem { vertices: std::vec![vertex; self.format.len()], inputs, couplings: Vec::new() }
     }
 
-    /// What `split-actor`'s [`dyne_wire::abi::split::MODEL_HEAT_LINEAR`] is told about the units `own` of one device
+    /// What `split-actor`'s [`dyne_wire::abi::split::MODEL_HEAT_FIXED`] is told about the units `own` of one device
     /// (which must share one number format): the grid, the step, the format and the initial values.
     pub(crate) fn actor_values(&self, own: &[usize]) -> Vec<(u32, crate::board::Val)> {
         use crate::board::Val::{Float, Int};
@@ -147,7 +164,7 @@ impl MixedDiffusion {
             Boundary::Periodic => 2,
         };
         let mut out = std::vec![
-            (CFG_MODEL, Int(MODEL_HEAT_LINEAR as u64)),
+            (CFG_MODEL, Int(MODEL_HEAT_FIXED as u64)),
             (CFG_NX, Int(self.dims[0] as u64)),
             (CFG_NY, Int(self.dims[1] as u64)),
             (CFG_NZ, Int(self.dims[2] as u64)),
@@ -196,10 +213,14 @@ impl MixedDiffusion {
         (0..self.format.len()).map(|v| self.start(v).abs()).fold(0.0, f64::max)
     }
 
-    /// The coefficient of the unit's own value and how many faces count (units and fixed boundary values).
-    fn coefficients(&self, v: usize) -> (f64, usize) {
-        let k = self.neighbours(v).iter().filter(|n| !matches!(n, Neighbour::None)).count();
-        (1.0 - self.r * k as f64, k)
+    /// The flux from the value `lo` on the lower side of a face to `hi` on its upper side, computed in `format`.
+    fn flux(&self, format: Option<Q>, lo: f64, hi: f64) -> f64 {
+        let Some(q) = format else { return Arithmetic::F64.flux(self.r, lo, hi) };
+        // A value outside the format cannot arise within the bound's assumptions (the values stay below the
+        // initial magnitude plus the bound); if one does, the step stops loudly instead of wrapping round.
+        let r = q.to_fixed(self.r).expect("checked when the model was made");
+        let [lo, hi] = [lo, hi].map(|x| q.to_fixed(x).expect("a value outside the fixed-point format of a face"));
+        q.to_f64(q.mul(r, hi - lo).expect("a flux outside the fixed-point format"))
     }
 
     /// The format with the fewest bits after the point among the units'; `None` if every unit is in floating point.
@@ -211,25 +232,42 @@ impl MixedDiffusion {
     /// `steps` steps (the module's description). `0` if no unit is in fixed point; infinite if the format is too
     /// coarse for the bound to stay finite.
     pub fn error_bound(&self, steps: u64) -> Result<f64, SplitError> {
-        let Some(coarsest) = self.coarsest() else { return Ok(0.0) };
+        if self.coarsest().is_none() {
+            return Ok(0.0);
+        }
         let u = self.magnitude();
-        // one bound per format and count of faces that occurs
-        let mut seen: Vec<(Q, usize)> = Vec::new();
+        // one bound per format of a unit and formats of its faces that occurs
+        let mut seen: Vec<(Option<Q>, Vec<Option<Q>>)> = Vec::new();
         let mut worst = LinearBound { start: 0.0, gain: 0.0, per_step: 0.0 };
         for v in 0..self.format.len() {
-            let Some(q) = self.format[v] else { continue };
-            let (c0, k) = self.coefficients(v);
-            if seen.contains(&(q, k)) {
+            let own = self.format[v];
+            let faces: Vec<Option<Option<Q>>> = self.neighbours(v).iter().map(|nb| match nb {
+                Neighbour::Unit(w) => Some(face_format(own, self.format[*w])),
+                Neighbour::Zero => Some(own),
+                Neighbour::None => None,
+            }).collect();
+            let faces: Vec<Option<Q>> = faces.into_iter().flatten().collect();
+            if seen.iter().any(|(o, f)| *o == own && *f == faces) {
                 continue;
             }
-            seen.push((q, k));
-            let mut coefficients = std::vec![self.r; k + 1];
-            coefficients[0] = c0;
-            let b = linear_step_bound(q, &coefficients, u)?;
-            worst = LinearBound { start: worst.start.max(b.start), gain: worst.gain.max(b.gain), per_step: worst.per_step.max(b.per_step) };
+            let (mut sum, mut per_step) = (0.0f64, 0.0f64);
+            for &face in &faces {
+                let Some(q) = face else {
+                    sum += self.r;
+                    continue;
+                };
+                let r = q.to_f64(q.to_fixed(self.r)?);
+                sum += r;
+                per_step += (self.r - r).abs() * 2.0 * u + q.half_unit();
+                // a value of another format is converted to the face's; the faces of a unit of this format can
+                // have one on the other side
+                per_step += 2.0 * r * q.half_unit();
+            }
+            // (1 up to rounding, where the coefficient is that of a stable step)
+            let gain = if sum <= 1.0 { 1.0 } else { 2.0 * sum - 1.0 };
+            seen.push((own, faces));
+            worst = LinearBound { start: worst.start.max(own.map_or(0.0, |q| q.half_unit())), gain: worst.gain.max(gain), per_step: worst.per_step.max(per_step) };
         }
-        // what is received is converted before it is multiplied
-        worst.per_step += worst.gain * coarsest.half_unit();
         let fixed = worst.after(steps);
         // the rounding of f64 itself, in both runs
         let floating = 2.0 * steps as f64 * (self.faces() as f64 + 2.0) * f64::EPSILON * (u + fixed);
@@ -307,32 +345,55 @@ impl VertexModel for MixedDiffusion {
     }
 
     fn update(&self, v: usize, _step: u64, u: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
-        let (c0, _) = self.coefficients(v);
-        match self.format[v] {
-            None => {
-                let mut sum = c0 * *u;
-                for nb in self.neighbours(v) {
-                    if let Neighbour::Unit(w) = nb {
-                        sum += self.r * input(w);
-                    }
-                }
-                sum
-            }
-            Some(q) => {
-                // Whole numbers throughout; what was received is converted first. A value outside the format
-                // cannot arise within the bound's assumptions (the values stay below the initial magnitude plus
-                // the bound); if one does, the step stops loudly instead of wrapping round.
-                let r = q.to_fixed(self.r).expect("checked when the model was made");
-                let mut coefficients = std::vec![q.to_fixed(c0).expect("checked when the model was made")];
-                let mut values = std::vec![q.to_fixed(*u).expect("a fixed-point unit holds a value of its format")];
-                for nb in self.neighbours(v) {
-                    if let Neighbour::Unit(w) = nb {
-                        coefficients.push(r);
-                        values.push(q.to_fixed(input(w)).expect("a received value outside the fixed-point format"));
-                    }
-                }
-                q.to_f64(linear_step(q, &coefficients, &values).expect("a result outside the fixed-point format"))
-            }
+        // the neighbours come axis by axis, the lower one first: the order of the built-in solver's sums
+        let own = self.format[v];
+        let mut acc = 0.0;
+        for (i, nb) in self.neighbours(v).into_iter().enumerate() {
+            let (other, format) = match nb {
+                Neighbour::Unit(w) => (Some(input(w)), face_format(own, self.format[w])),
+                Neighbour::Zero => (Some(0.0), own),
+                Neighbour::None => (None, own),
+            };
+            let gained = match other {
+                Some(x) if i % 2 == 0 => -self.flux(format, x, *u),
+                Some(x) => self.flux(format, *u, x),
+                None => 0.0,
+            };
+            acc = if i == 0 { gained } else { acc + gained };
         }
+        self.advance(v, *u, None, acc)
+    }
+}
+
+/// The format the flux between two units is computed in: the coarser of the two, with the fewer bits after the point
+/// and the more before it. Fixed point is coarser than floating point (`None`).
+pub fn face_format(a: Option<Q>, b: Option<Q>) -> Option<Q> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Q { int_bits: a.int_bits.max(b.int_bits), frac_bits: a.frac_bits.min(b.frac_bits) }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The same step for a split run ([`crate::builtin_run::run_heat_fixed`]).
+impl FluxRule for MixedDiffusion {
+    fn start(&self, v: usize, _x: f64) -> f64 {
+        self.init(v)
+    }
+    fn face(&self, lo: usize, _axis: usize, hi: usize, u_lo: f64, u_hi: f64, _first: bool) -> f64 {
+        self.flux(face_format(self.format[lo], self.format[hi]), u_lo, u_hi)
+    }
+    fn edge(&self, v: usize, u_lo: f64, u_hi: f64, _first: bool) -> f64 {
+        self.flux(self.format[v], u_lo, u_hi)
+    }
+    fn add(&self, _v: usize, a: f64, b: f64) -> f64 {
+        // whole numbers of units of the unit's format, below 2^53 of them: exact
+        a + b
+    }
+    fn advance(&self, v: usize, u: f64, _before: Option<f64>, acc: f64) -> f64 {
+        let next = u + acc;
+        if let Some(q) = self.format[v] {
+            q.to_fixed(next).expect("a result outside the fixed-point format");
+        }
+        next
     }
 }

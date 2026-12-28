@@ -1166,6 +1166,7 @@ impl Converted {
             i.a = pair.a;
             i.b = pair.b;
             i.kind = Kind::Info;
+            i.rate_hz = rate_hz;
             i.owner = None;
             i.variables = (pair.a_to_b.len().max(pair.b_to_a.len()) * self.model.values_in) as u64;
             i.bytes = to_b.max(to_a);
@@ -1197,7 +1198,6 @@ impl Converted {
         self.warnings.clear();
         self.plan.global = None;
         self.global_form = None;
-        let mut global_links: Vec<Vec<usize>> = Vec::new();
         if let Some(g) = &self.model.global {
             let alive_parts: Vec<usize> = part_devices.iter().copied().filter(|&d| supply.devices[d].alive).collect();
             let Some(d) = global_device(supply, &alive_parts, g.dim as u64 * bytes, kept) else {
@@ -1208,15 +1208,12 @@ impl Converted {
                 if p != d && (supply.paths[p][d].is_none() || !supply.devices[p].alive || !supply.devices[d].alive) {
                     self.degraded.push(k);
                     links.push(Vec::new());
-                    global_links.push(Vec::new());
                     continue;
                 }
                 if p == d {
                     links.push(vec![supply.devices[d].id.clone()]);
-                    global_links.push(Vec::new());
                 } else if let Some(path) = &supply.paths[p][d] {
                     links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
-                    global_links.push(path.networks.clone());
                 }
             }
             if !self.degraded.is_empty() {
@@ -1246,32 +1243,33 @@ impl Converted {
             self.global_form = Some("size_free".to_string());
             global_ok = true;
         }
-        // the load of every network: the interfaces' values both ways, and a summary up and a correction down
-        let mut bits: Vec<Rational> = vec![Rational::ZERO; supply.networks.len()];
-        let mut add = |network: usize, bytes_per_step: u64| {
-            let b = Rational::from_int(bytes_per_step * 8).checked_mul(rate_hz).unwrap_or(Rational::ZERO);
-            bits[network] = bits[network].checked_add(b).unwrap_or(bits[network]);
-        };
-        for i in &self.plan.interfaces {
-            for name in &i.networks {
-                if let Some(k) = supply.networks.iter().position(|x| &x.id == name) {
-                    add(k, (i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a) * u64::from(self.model.rounds));
-                }
-            }
-        }
-        if let Some(g) = &self.model.global {
-            for path in &global_links {
-                for &k in path {
-                    add(k, (g.dim as u64 + 1) * bytes);
-                }
-            }
-        }
-        self.plan.networks = supply
-            .networks
+        // the traffic, and with it the load of every network: the interfaces' values both ways in every round, and a
+        // summary up and a correction down for every part on another device than the global model
+        let per_step = |bytes: u64| crate::exec::Measured { interface: 0, from: 0, to: 0, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: 1, period_steps: 1, bytes };
+        let measured: Vec<crate::exec::Measured> = self
+            .plan
+            .interfaces
             .iter()
-            .zip(&bits)
-            .map(|(net, load)| PlanNetwork { id: net.id.clone(), load_bps: load.num().div_ceil(load.den()).min(u64::MAX as u128) as u64, capacity_bps: net.capacity_bps })
+            .map(|i| crate::exec::Measured { interface: i.id, from: i.a, to: i.b, ..per_step((i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a) * u64::from(self.model.rounds)) })
             .collect();
+        let sent: Vec<(usize, u128)> = match &self.model.global {
+            Some(g) => (0..part_devices.len()).filter(|p| !self.degraded.contains(p)).map(|p| (p, u128::from((g.dim as u64 + 1) * bytes))).collect(),
+            None => Vec::new(),
+        };
+        if self.plan.traffic.networks.len() != supply.networks.len() {
+            let none = crate::plan::TrafficRow { raw_sensor: Rational::ZERO, interface: Rational::ZERO, summary: Rational::ZERO, centralized_baseline: Rational::ZERO };
+            self.plan.traffic.networks = supply.networks.iter().map(|n| (n.id.clone(), none.clone())).collect();
+        }
+        let raw: Vec<Rational> = self.plan.traffic.networks.iter().map(|(_, r)| r.raw_sensor).collect();
+        let raw_total = self.plan.traffic.total.raw_sensor;
+        let counts = crate::traffic::RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 };
+        let traffic = crate::traffic::measured_traffic_at(&self.plan, &counts, rate_hz)?;
+        let mut traffic = crate::traffic::with_summaries(traffic, &self.plan, &sent, 1, supply, rate_hz)?;
+        traffic.networks.iter_mut().zip(raw).for_each(|((_, r), raw)| r.raw_sensor = raw);
+        traffic.total.raw_sensor = raw_total;
+        let load = |r: &crate::plan::TrafficRow| r.interface.checked_add(r.summary).and_then(|b| b.checked_mul(Rational::from_int(8))).map_or(u64::MAX, |b| b.num().div_ceil(b.den()).min(u64::MAX as u128) as u64);
+        self.plan.networks = supply.networks.iter().zip(&traffic.networks).map(|(net, (_, r))| PlanNetwork { id: net.id.clone(), load_bps: load(r), capacity_bps: net.capacity_bps }).collect();
+        self.plan.traffic = traffic;
         // the files
         self.artifacts.clear();
         self.sharing.weights_sha256.clear();
@@ -1368,7 +1366,7 @@ impl Converted {
         self.resource_yaml = resource.to_yaml();
         let supply = crate::matching::Supply::from_device_graph(&resource.graph());
         let halo = self.plan.interfaces.first().map_or(1, |i| i.exchange.halo_width);
-        let rate = self.plan.interfaces.first().map_or(Rational::ONE, |i| i.rate_hz);
+        let rate = self.settings.rate_hz;
         self.plan.input.devices_sha256 = resource.sha256();
         self.rebuild(resource, &supply, halo, rate, false)?;
         Ok(true)
@@ -1462,7 +1460,11 @@ impl Converted {
     /// the weights were made ([`Converted::deployed_from_places`] says where); it was not measured on the new
     /// domain, which has no original model here.
     ///
-    /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places.
+    /// The stability record is this domain's own: worked out again with `recurrent`, and otherwise none.
+    ///
+    /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places;
+    /// `E_STABILITY_UNVERIFIED` when `recurrent` is set, the gain on this domain is above 1 and unverified results are
+    /// not allowed.
     pub fn deploy(&self, places: &Places, devices: &DeviceMapInput) -> SplitResult<Converted> {
         if !self.model.classical.is_empty() {
             return Err(SplitError::bad_input("weights", "a part with a classical solver holds coefficients of single places, which cannot be laid over another domain"));
@@ -1517,7 +1519,16 @@ impl Converted {
             arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1, false)?,
             deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
         };
-        out.plan.guarantees.stability = self.plan.guarantees.stability.clone();
+        // a gain belongs to one domain: more places have more neighbours. What was shown for the first domain is not
+        // carried over; for a model that runs on its own output it is worked out again, on this one
+        if settings.recurrent {
+            let record = stability::record(&stability::model_gain(&out.model));
+            stability::require(&record, settings.allow_unverified)?;
+            out.plan.guarantees.stability = record;
+        }
+        if settings.allow_unverified {
+            stability::allow(&mut out.plan.guarantees.stability);
+        }
         out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
         Ok(out)
     }

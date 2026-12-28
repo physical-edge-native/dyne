@@ -2,6 +2,9 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use dyne_split::commands::RunSettings;
@@ -213,5 +216,34 @@ fn joints_and_image_patches_can_be_places_of_one_model() {
     assert_eq!(bits(&c.model.run_with(&c.arrangement.input(&x), &r1.corrections).unwrap().outputs[12..]), bits(&c.model.run_with(&c.arrangement.input(&other), &r1.corrections).unwrap().outputs[12..]));
     assert_ne!(r1.summaries, r2.summaries);
     assert_eq!(c.replace_solver(0, &LinearModel { format: Format::F64, inputs: 42, rows: vec![Vec::new(); 21], constant: vec![0.0; 21] }, &original).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_networks_and_run_count_the_same_traffic_with_the_global_model_in_it() {
+    let dir = scratch("traffic");
+    // trained: 4 devices, every pair joined; one of them holds the global model
+    let (_, c) = image_model();
+    c.write(dir.join("trained")).unwrap();
+    let r = stats(&dir.join("trained"));
+    common::assert_traffic_as_planned(&c.plan, &r);
+    let g = c.plan.global.as_ref().unwrap();
+    // three parts send a summary and get a correction over a network, once a second
+    assert_eq!(c.plan.traffic.total.summary, dyne_split::rational::Rational::from_int(3 * 4 * (g.summary_dimension + 1)));
+    // coefficients of a heat problem on devices in a row, several steps: a summary passes every network of its path
+    let row = "version: 1\nnetworks:\n  - id: w0\n    kind: wired\n    devices: [d0, d1]\n  - id: w1\n    kind: wired\n    devices: [d1, d2]\n  - id: w2\n    kind: wired\n    devices: [d2, d3]\ndevices:\n  - id: d0\n    class: cpu\n  - id: d1\n    class: cpu\n  - id: d2\n    class: cpu\n  - id: d3\n    class: cpu\n";
+    let n = 16;
+    let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().map(|j| (j, if i == j { 0.5 } else { 0.25 })).collect()).collect();
+    let step = LinearModel { format: Format::F64, inputs: n, rows, constant: vec![0.0; n] };
+    let s = Settings { recurrent: true, allow_unverified: true, metric_threshold: None, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
+    let c = sn::convert(&Original::Linear(step), &Places::sequence(n).unwrap(), &DeviceMapInput::from_yaml(row).unwrap(), &s).unwrap();
+    c.write(dir.join("direct")).unwrap();
+    let r = run_dir(&dir.join("direct"), &RunSettings { steps: Some(5), ..settings() }).unwrap().unwrap();
+    common::assert_traffic_as_planned(&c.plan, &r);
+    let t = &c.plan.traffic;
+    let over_all = t.networks.iter().fold(dyne_split::rational::Rational::ZERO, |a, (_, r)| a.checked_add(r.summary).unwrap());
+    assert!(!t.total.summary.is_zero() && over_all > t.total.summary, "{t:?}");
+    // the statistics of the command are these figures
+    assert!(dyne_split::commands::run(&dir.join("direct"), &RunSettings { steps: Some(5), ..settings() }).unwrap().traffic == r.traffic);
     let _ = std::fs::remove_dir_all(&dir);
 }
