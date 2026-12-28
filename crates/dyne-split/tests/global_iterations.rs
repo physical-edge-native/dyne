@@ -87,8 +87,9 @@ fn the_parts_go_on_when_the_global_component_is_lost() {
     assert_eq!(lost.global_lost_after, Some(k));
     // up to the loss the run is the one with the global component
     assert!(lost.residual_history[..k as usize].iter().zip(&with.residual_history).all(|(a, b)| a.to_bits() == b.to_bits()));
-    // no summary or correction after it: one summary per part and check, one correction per part and sweep
-    assert_eq!((lost.summaries, lost.corrections), (4 * k, 4 * k));
+    // no summary or correction after it: one summary per part and check, one correction per part and check but the
+    // first, which no sweep precedes
+    assert_eq!((lost.summaries, lost.corrections), (4 * k, 4 * (k - 1)));
     assert!(with.iterations < lost.iterations && lost.iterations < without.iterations, "{} < {} < {}", with.iterations, lost.iterations, without.iterations);
     assert_eq!(lost.sweeps_per_part, vec![lost.sweeps; 4]);
     let worst = lost.values.iter().zip(&with.values).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));

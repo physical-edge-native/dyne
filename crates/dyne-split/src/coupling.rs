@@ -454,6 +454,18 @@ fn check_couplings(n: usize, couplings: &mut dyn Iterator<Item = Coupling>) -> R
     Ok(())
 }
 
+/// Values of a unit that a run holds only for a time: from position `first` to position `last`, both included. A
+/// position is an operator's place in the order in which the run computes them; `first` is that of the operator that
+/// makes the values (0 for what is given to the model), `last` that of their last reader anywhere (the last
+/// position of all for the model's outputs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub unit: UnitId,
+    pub bytes: u64,
+    pub first: u32,
+    pub last: u32,
+}
+
 /// The coupling graph. Build it with [`CouplingGraph::new`]; it is then immutable and in canonical order.
 #[derive(Clone, Debug)]
 pub struct CouplingGraph {
@@ -472,12 +484,14 @@ pub struct CouplingGraph {
     shared: Vec<SharedWeights>,
     /// What the units that hold several values send, sorted. Empty unless set with [`CouplingGraph::with_sends`].
     sends: Vec<Sends>,
+    /// Values that are held only for a time, sorted. Empty unless set with [`CouplingGraph::with_held`].
+    held: Vec<Held>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends && self.held == o.held
     }
 }
 
@@ -532,7 +546,7 @@ impl CouplingGraph {
             in_order[*at] = i as u32;
             *at += 1;
         }
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new() })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new(), held: Vec::new() })
     }
 
     /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
@@ -642,6 +656,32 @@ impl CouplingGraph {
     /// What the units that hold several values send, sorted by the sending unit and then the readers.
     pub fn sends(&self) -> &[Sends] {
         &self.sends
+    }
+
+    /// The graph with values that are held only for a time, in any order ([`Held`]). They are in no unit's `memory`.
+    /// Checked: existing units, at least one byte, the last position not before the first; rows of one unit over
+    /// the same positions are one row.
+    pub fn with_held(mut self, mut held: Vec<Held>) -> Result<CouplingGraph, GraphError> {
+        held.sort_unstable_by_key(|h| (h.unit, h.first, h.last));
+        for (i, h) in held.iter().enumerate() {
+            let wrong = |reason: &str| Err(GraphError::new(format!("held[{i}]"), reason));
+            if h.unit >= self.units.len() as u64 || h.bytes == 0 {
+                return wrong("a row needs an existing unit and at least one byte");
+            }
+            if h.first > h.last || h.last == u32::MAX {
+                return wrong("the last position is not before the first, and below 4294967295");
+            }
+            if i > 0 && (held[i - 1].unit, held[i - 1].first, held[i - 1].last) == (h.unit, h.first, h.last) {
+                return wrong("two rows of one unit over the same positions: they are one row");
+            }
+        }
+        self.held = held;
+        Ok(self)
+    }
+
+    /// The values that are held only for a time, by `(unit, first, last)`.
+    pub fn held(&self) -> &[Held] {
+        &self.held
     }
 
     /// The couplings held as blocks, sorted by `(dst_first, src_first)`.
@@ -817,6 +857,7 @@ impl CouplingGraph {
         let mut g = CouplingGraph::new(fields, self.units.clone(), couplings).expect("a valid graph stays valid");
         g.shared = self.shared.clone();
         g.sends = self.sends.clone();
+        g.held = self.held.clone();
         g
     }
 
