@@ -26,6 +26,9 @@ mlp-core = { path = "../mlp-core", optional = true }
 # A multilayer perceptron built into the solver (models/test-67-48-48-8.dynm); off by default to keep the heat
 # build small
 mlp = ["dep:mlp-core"]
+# Smaller arrays, for a device with at most 1024 vertices: with an 8 KiB stack the module asks for one 64 KiB page of
+# memory instead of two. Not together with mlp, which has its own sizes
+small = []
 
 [dev-dependencies]
 # Runs the built .wasm in the tests and routes its messages by link id

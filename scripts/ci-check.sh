@@ -396,7 +396,7 @@
 #      made by ONNX Runtime with graph optimisations off. Nothing is downloaded.
 #  97. the microcontrollers' solver that dyne-split's build puts into the library (crates/dyne-split/build.rs, issue
 #      #561), built with the pinned toolchain of step 49: its SHA-256 and size equal
-#      crates/dyne-split/data/solver_sha256.txt on every system and from every directory. A change of
+#      crates/dyne-split/data/solver_sha256.txt (a line per build: parts of up to 2048 units, up to 1024) on every system and from every directory. A change of
 #      crates/split-actor or dyne-wire changes the file: write the new line with
 #      `cargo +1.97.0 run -q -p dyne-split --example solver_sha256 > crates/dyne-split/data/solver_sha256.txt`;
 #      a difference between systems is a fault of the build
