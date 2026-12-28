@@ -15,12 +15,18 @@
 //! A plan whose parts all compute in `f64` has [`flux_part_modules`] instead: the built-in heat, wave and vibration
 //! solvers ([`crate::builtin_run`]) in their own order of operations, so the parts give the bits of the run on one
 //! device (REQ-MAP-3 asks this of an `f64` microcontroller). In a plan that mixes fixed point and `f64` the `f64`
-//! parts compute the linear update, and the run is compared by its bound. The parts exchange values both ways; both
+//! parts compute the linear update, and the run is compared by its bound.
+//!
+//! **What is sent.** The parts send values both ways, 8 bytes per unit that the other part reads. A plan for these
+//! solvers counts the flux form: values one way and one flux per cut face the other way. Where every unit has at most
+//! one cut face to the other part (a straight cut) the two are the same number of bytes. Where a unit has two or
+//! more (a corner), the plan counts a flux for each face and the module sends that unit's value once, so the module
+//! sends fewer bytes than the plan states, never more. The bits and the conservation of the total are the same: both
 //! sides of a cut face compute the same flux from the same two values.
 //!
-//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no solid cells; fixed point for heat only. `node-esp32`
-//! does not read the section: it takes the same configuration as a message, of at most 4 KB
-//! ([`crate::board::MAX_CONFIG_BYTES`]).
+//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
+//! solid cells; fixed point for heat only. `node-esp32` does not read the section: it takes the same configuration
+//! as a message, of at most 4 KB ([`crate::board::MAX_CONFIG_BYTES`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -31,6 +37,7 @@ use std::vec::Vec;
 use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
 use crate::boards_sim::{run_boards, BoardsRun};
 use crate::error::SplitError;
+use crate::fixed::Q;
 use crate::fixed_run::MixedDiffusion;
 use crate::json::{parse, Value};
 use crate::netrun::NetOptions;
@@ -274,6 +281,86 @@ pub fn run_part_modules(modules: &[&[u8]], steps: u64, net: &NetOptions) -> Resu
         }
     }
     Ok((values, run))
+}
+
+/// Whether part `p` of a plan is to be a module: it is on a microcontroller, or its device computes in fixed point.
+fn wants_module(p: &crate::plan::PlanPart) -> bool {
+    p.target.0 == "mcu" || p.target.1.starts_with('q')
+}
+
+/// The one call of `dyne partition` for these artifacts: every part on a microcontroller or on a fixed-point device
+/// gets its module, written under `folder` (the directory the output is being put together in) as
+/// `parts/part-NNNN.wasm`, and the returned partitioning names it, with its SHA-256, in place of the part's JSON
+/// description. Write `plan.json` and the remaining descriptions from what is returned.
+///
+/// `actor` is the built solver. Without it such a part has no artifact (`null` in the plan), and the returned text
+/// says so in one line per part. The text is empty for a plan without such parts, which comes back as it was.
+///
+/// When every part of the plan computes in `f64` the modules are [`flux_part_modules`]'; with a fixed-point part
+/// they are [`part_modules`]'. Errors are theirs, and `E_MODE_UNSUPPORTED` for a module part whose number format is
+/// neither `f64` nor fixed point.
+pub fn write_modules(mut made: crate::plan::Partitioned, file: &ProblemFile, actor: Option<&[u8]>, folder: &std::path::Path) -> Result<(crate::plan::Partitioned, String), SplitError> {
+    let chosen: Vec<usize> = (0..made.plan.parts.len()).filter(|&i| wants_module(&made.plan.parts[i])).collect();
+    if chosen.is_empty() {
+        return Ok((made, String::new()));
+    }
+    let Some(actor) = actor else {
+        let mut text = String::new();
+        for &i in &chosen {
+            let part = &mut made.plan.parts[i];
+            if let Some(old) = part.artifact.take() {
+                made.artifacts.retain(|(path, _)| *path != old);
+            }
+            part.artifact_sha256 = None;
+            text += &format!("part {i} on {} ({}, {}) has no artifact: the built solver for microcontrollers was not given (--actor FILE)\n", part.device, part.target.0, part.target.1);
+        }
+        return Ok((made, text));
+    };
+    let mut device = std::vec![0usize; made.demand.units.len()];
+    let mut formats = std::vec![None; device.len()];
+    for (i, part) in made.plan.parts.iter().enumerate() {
+        let numeric = crate::device_map::Numeric::from_name(&part.target.1).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{i}].target.numeric"), "not a number format"))?;
+        let format = Q::of(&numeric)?;
+        if wants_module(part) && format.is_none() && numeric != crate::device_map::Numeric::F64 {
+            return Err(no(format!("part {i} computes in {}, and the solver knows f64 and fixed point", part.target.1)));
+        }
+        for unit in part.units.iter().flat_map(|&(a, b)| a..=b) {
+            device[unit as usize] = i;
+            formats[unit as usize] = format;
+        }
+    }
+    let split = Split { device };
+    let mut modules = if formats.iter().all(Option::is_none) { flux_part_modules(actor, file, &split)? } else { part_modules(actor, &MixedDiffusion::new(file, formats)?, &split)? };
+    modules.retain(|m| chosen.contains(&m.part));
+    record_modules(&mut made.plan, &mut made.artifacts, &modules)?;
+    let mut text = String::new();
+    for m in &modules {
+        let path = folder.join(&m.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| SplitError::io(parent, &e))?;
+        }
+        std::fs::write(&path, &m.bytes).map_err(|e| SplitError::io(&path, &e))?;
+        text += &format!("part {} on {}: {} ({} bytes)\n", m.part, made.plan.parts[m.part].device, m.path, m.bytes.len());
+    }
+    Ok((made, text))
+}
+
+/// Runs the modules an output directory holds, when all parts of `plan` have one: every unit's value after `steps`
+/// steps, in unit order. `None` when a part has another artifact or none. Each file is checked against the plan's
+/// SHA-256 first (`E_PLAN_INVALID`).
+pub fn run_modules_of(dir: &std::path::Path, plan: &PartitionPlan, steps: u64) -> Result<Option<Vec<f64>>, SplitError> {
+    let mut files = Vec::with_capacity(plan.parts.len());
+    for (i, part) in plan.parts.iter().enumerate() {
+        let Some(name) = part.artifact.as_ref().filter(|a| a.ends_with(".wasm")) else { return Ok(None) };
+        let path = dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|e| SplitError::io(&path, &e))?;
+        if part.artifact_sha256.as_deref() != Some(sha256_hex(&bytes).as_str()) {
+            return Err(SplitError::plan_invalid("REQ-OPS-2", format!("parts[{i}].artifact_sha256"), format!("it is not the hash of {name}")));
+        }
+        files.push(bytes);
+    }
+    let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+    Ok(Some(run_part_modules(&files, steps, &NetOptions::new(0.0, 1000, 0))?.0))
 }
 
 /// Records `modules` as their parts' artifacts in `plan` (path and SHA-256) and takes those parts' descriptions out
