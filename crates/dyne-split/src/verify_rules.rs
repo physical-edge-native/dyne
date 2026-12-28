@@ -220,6 +220,10 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let supply = Supply::from_device_graph(&device_graph);
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
+    if !matches!(given.source, Source::Model { .. }) {
+        // a run with a fixed-point device sends values, and the plan counts them
+        demand.exchange_for(device_of.iter().map(|&d| supply.devices[d].numeric));
+    }
     let mut assignment = Vec::with_capacity(number.len());
     for &u in &number {
         match device_of.get(part_of[u as usize]) {
