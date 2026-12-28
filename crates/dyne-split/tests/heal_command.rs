@@ -899,6 +899,17 @@ fn a_joined_device_neither_replaces_a_lost_save_nor_takes_a_plan_away() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A run whose values overflow is refused for that, though one device overflows in the same way.
+#[test]
+fn an_overflow_under_events_is_an_error_of_its_own() {
+    let (dir, out) = prepared("overflow", &[]);
+    let file = dir.join("big.yaml");
+    std::fs::write(&file, "inputs:\n  - {unit: 20, add: 1.0e308}\n").unwrap();
+    let e = fails(&["run", s(&out), "--runtime", s(&file), "--verify-single"], "E_MODE_UNSUPPORTED");
+    assert!(e.contains("the run gave a value that is not finite") && !e.contains("the run does not equal"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// How far a device must move to count as moved is a setting; a heartbeat of a device nobody listed changes nothing
 /// and is counted.
 #[test]

@@ -385,14 +385,11 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     claims(plan, &want)?;
     every_field(plan, &want)?;
     // every part's file is that part's: the same units, and the same values sent and received
-    let mut other_solver: Vec<String> = Vec::new();
     if suspended.is_empty() {
         for (k, p) in plan.parts.iter().enumerate() {
             let Some(file) = given.files.get(k).and_then(Option::as_ref) else { continue };
             let made = artifacts.iter().find(|(name, _)| Some(name) == p.artifact.as_ref()).map(|(_, text)| text.as_str());
-            if !is_the_parts(p, file, made)? {
-                other_solver.push(p.id.to_string());
-            }
+            is_the_parts(p, file, made)?;
         }
         if let Source::Problem { file, .. } = given.source {
             if !crate::part_module::are_the_parts(plan, graph.len(), file, given.files)? {
@@ -400,11 +397,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             }
         }
     }
-    let mut said = if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) };
-    if !other_solver.is_empty() {
-        said += &format!("; the description of part(s) {} names another solver than the plan, as `dyne replace --artifact` allows", other_solver.join(", "));
-    }
-    Ok(said)
+    Ok(if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) })
 }
 
 /// `E_PLAN_INVALID` with the place of the first field in which `plan` is not `want`.
@@ -471,13 +464,12 @@ fn explained_as_planned(plan: &PartitionPlan) -> Result<(), SplitError> {
 }
 
 /// Whether the description `file` is the one of part `p`; `made` is the description the split gives. Only what the part
-/// is and what it exchanges is compared: `dyne replace --artifact` may change the rest. `false`: it names another solver
-/// than the plan.
-fn is_the_parts(p: &crate::plan::PlanPart, file: &[u8], made: Option<&str>) -> Result<bool, SplitError> {
+/// is and what it exchanges is compared: `dyne replace --artifact` may change the rest.
+fn is_the_parts(p: &crate::plan::PlanPart, file: &[u8], made: Option<&str>) -> Result<(), SplitError> {
     let place = format!("parts[{}].artifact", p.id);
-    let (Some(name), Some(made)) = (&p.artifact, made) else { return Ok(true) };
+    let (Some(name), Some(made)) = (&p.artifact, made) else { return Ok(()) };
     if !name.ends_with(".json") {
-        return Ok(true);
+        return Ok(());
     }
     let read = |text: &str| crate::json::parse(text).map_err(|_| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} is not JSON")));
     let text = std::str::from_utf8(file).map_err(|_| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} is not UTF-8 text")))?;
@@ -487,7 +479,11 @@ fn is_the_parts(p: &crate::plan::PlanPart, file: &[u8], made: Option<&str>) -> R
             return Err(SplitError::plan_invalid("REQ-OPS-2", place, format!("`{key}` in {name} is not what the plan gives part {}", p.id)));
         }
     }
-    Ok(said.get("solver").and_then(crate::json::Value::as_str) == Some(p.solver.as_str()))
+    let solver = said.get("solver").and_then(crate::json::Value::as_str);
+    if solver != Some(p.solver.as_str()) {
+        return Err(SplitError::plan_invalid("REQ-OPS-2", place, format!("{name} names the solver {}, and the plan {}", solver.unwrap_or("nothing"), p.solver)));
+    }
+    Ok(())
 }
 
 /// The first place where two JSON values differ, with what stands there in each.

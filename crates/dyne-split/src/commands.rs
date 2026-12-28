@@ -718,6 +718,7 @@ impl PartitionSettings {
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
+        plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -1378,7 +1379,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     }
     let files = descriptions_are_the_plans(dir, &out.plan)?;
     for (part, bytes) in out.plan.parts.iter().zip(&files) {
-        if let (Some(_), Some(bytes)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), bytes) {
+        if let Some(bytes) = bytes.as_ref().filter(|_| part.artifact.as_ref().is_some_and(|a| a.ends_with(".wasm"))) {
             crate::part_module::check_memory(part, bytes)?;
         }
     }
@@ -1407,7 +1408,8 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     };
     let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref(), from_files: from_files.as_ref(), files: &files };
     let rules = crate::verify_rules::check(&out.plan, &given)?;
-    prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some())?;
+    // (a converted model's parts move as they are: there are no plans for a loss)
+    prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some() && !matches!(source, crate::verify_rules::Source::Rebuilt))?;
     for (failed, file) in &out.plan.fallbacks {
         let named = |e: SplitError| SplitError::plan_invalid("REQ-HEAL-1", file.clone(), format!("the plan without {failed}: {}", e.message));
         let plan = read_text(&dir.join(file)).and_then(|t| PartitionPlan::from_json(&t)).map_err(named)?;
@@ -2384,7 +2386,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         return run_network_realtime(plan, out, bytes, resource_yaml, settings);
     }
     let Model::Problem(pf) = model else {
-        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
+        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
     };
     crate::formats::problem_run(plan, &pf.kind)?;
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
@@ -2397,8 +2399,8 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
-    // (in fixed point the run sends values, whatever the form)
-    if formats != crate::formats::Formats::WithFixed {
+    // (in fixed point, and for transport by a flow, the run sends values, whatever the form)
+    if formats != crate::formats::Formats::WithFixed && pf.kind != "advection_upwind" {
         crate::builtin_run::check_form(&pf.kind, plan)?;
     }
     let table = plan.exchange_table(&out.demand)?;
@@ -2418,6 +2420,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
             conversion += "the bound is of the conversion alone: against the same run, with the same messages, in 64-bit floating point\n";
             crate::realtime_run::run_heat_realtime_fixed(&model, &pf.instance, &initial, &table, steps, &options)?
         }
+        crate::formats::Formats::Floats(arithmetic) if pf.kind == "advection_upwind" => crate::realtime_run::run_transport_realtime(&arithmetic, pf, &table, steps, &options)?,
         crate::formats::Formats::Floats(arithmetic) => crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?,
     };
     let values = run.states.last().cloned().unwrap_or(initial);
@@ -3287,7 +3290,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 text += "note: `dyne run` cannot run this plan: a joint tree has no arithmetic here; the plan's guarantees are for the program that runs it\n";
             } else {
                 if part.plan.mode == "realtime" && !matches!(input, Input::Network { .. }) {
-                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs\n";
+                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, dense networks from a .dynm file and coupling graphs\n";
                 }
                 let small: Vec<&str> = part.plan.parts.iter().filter(|p| p.target.0 == "mcu").map(|p| p.device.as_str()).collect();
                 if !small.is_empty() {
@@ -3370,8 +3373,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 training_options: given.map(str::to_string).collect(),
             };
             let dir = one("output directory")?;
-            if crate::sn::run::is_converted(&dir) || crate::sn::inherit::is_inherited(&dir) {
-                return Err(SplitError::mode_unsupported("--runtime", "a converted model has no run under self-healing yet (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
+            if crate::sn::inherit::is_inherited(&dir) {
+                return Err(SplitError::mode_unsupported("--runtime", "a model converted with its weights kept has no run under self-healing (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
             }
             if !set.contains(&"--skip-verify") {
                 verify_to_run(&dir)?;
@@ -3381,7 +3384,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 return Err(not_converged(&text));
             }
             if text.contains("bit for bit: NO") {
-                return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
+                let why = if text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the run does not equal one device" };
+                return Err(SplitError::mode_unsupported("exact", format!("{why} ({})", text.replace('\n', "; "))));
             }
             Ok(text)
         }

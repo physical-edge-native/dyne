@@ -14,7 +14,8 @@
 //!
 //! A plan whose parts all compute in `f64`, or all in `f32`, has [`flux_part_modules`] instead: the built-in heat,
 //! wave and vibration solvers ([`crate::builtin_run`]) in their own order of operations and in that format, so the
-//! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). A plan that mixes
+//! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). Transport by a
+//! constant flow has them too, with the bits of [`crate::solvers::GridSolver`]. A plan that mixes
 //! `f32` with another format has no modules. In a plan with a part in fixed point
 //! every part computes the flux of a cut face in the coarser of the two sides' formats, so both sides get the same
 //! one ([`crate::fixed_run::face_format`]); each module is told its neighbours' formats.
@@ -157,6 +158,9 @@ pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &Problem
 }
 
 fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    if file.kind == "advection_upwind" {
+        return upwind_modules(actor, arithmetic, file, split);
+    }
     use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX, MODEL_FLUX_SINGLE};
     let solver = match arithmetic {
         Arithmetic::F64 => MODEL_FLUX,
@@ -164,7 +168,7 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
     };
     let inst = &file.instance;
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
-        return Err(no(format!("the solver \"{}\" is not one of heat, wave and vibration", file.kind)));
+        return Err(no(format!("the solver \"{}\" is not one of heat, wave, vibration and advection_upwind", file.kind)));
     }
     if inst.solid.is_some() {
         return Err(no("solid cells".to_string()));
@@ -177,6 +181,30 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
         let mut values = grid.actor_values(own);
         values[0] = (CFG_MODEL, Val::Int(solver as u64));
         values.insert(1, (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))));
+        values
+    }, &|_| None)
+}
+
+/// The modules of transport by a constant flow: the bits of [`crate::solvers::GridSolver`]. What a part reads comes
+/// from upstream only, so on most links values go one way.
+fn upwind_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_COURANT, CFG_FLOW_NEGATIVE, CFG_MODEL, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
+    // (it refuses what it does not compute: a flow that changes, solid cells, a speed per place)
+    let solver = crate::solvers::GridSolver::new(file)?;
+    let (courant, negative) = solver.upwind().ok_or_else(|| no("the solver is not that of a flow".to_string()))?;
+    let model = match arithmetic {
+        Arithmetic::F64 => MODEL_UPWIND,
+        Arithmetic::F32 => MODEL_UPWIND_SINGLE,
+    };
+    let grid = crate::fixed_run::grid_only(&file.instance, file.initial_state()?, 0.0);
+    let problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
+    modules(actor, &problem, split, &|own| {
+        let mut values = grid.actor_values(own);
+        values[0] = (CFG_MODEL, Val::Int(model as u64));
+        for a in 0..3 {
+            values.insert(1, (CFG_FLOW_NEGATIVE + a as u32, Val::Int(u64::from(negative[a]))));
+            values.insert(1, (CFG_COURANT + a as u32, Val::Float(courant[a])));
+        }
         values
     }, &|_| None)
 }
@@ -287,10 +315,11 @@ fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
 
 /// The form a part's module exchanges in (REQ-OPS-2): the part, its units, its links, the grid the units' numbers are
 /// of, which units go over which link each way, and what decides the flux of a cut face, which both sides work out for
-/// themselves: the solver's model, the part's number format and its neighbours'. The coefficients and the initial
-/// values are not in it.
+/// themselves: the solver's model, its coefficient, the part's number format and its neighbours'. (Transport by a
+/// flow exchanges values alone: its coefficients are not in it.) The initial values are not in it:
+/// [`check_replacement`] compares them.
 fn interface_form(c: &BoardConfig) -> Json {
-    use dyne_wire::abi::split::{CFG_CLEAR, CFG_FRAC_BITS, CFG_INT_BITS, CFG_MODEL, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
+    use dyne_wire::abi::split::{CFG_BITS_HI, CFG_CLEAR, CFG_EXACT, CFG_FRAC_BITS, CFG_INT_BITS, CFG_LEAPFROG, CFG_MODEL, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_R, CFG_SEND, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
     let pair = |a: u64, b: u64| Json::Array(std::vec![Json::UInt(a), Json::UInt(b)]);
     let mut units: Vec<(u64, u64)> = Vec::new();
     for &v in &c.own {
@@ -301,28 +330,50 @@ fn interface_form(c: &BoardConfig) -> Json {
     }
     let exchange = |k: u32| (CFG_SEND..CFG_CLEAR).contains(&k);
     let grid = |k: u32| [CFG_NX, CFG_NY, CFG_NZ, CFG_NDIM].contains(&k);
-    let format = |k: u32| [CFG_MODEL, CFG_INT_BITS, CFG_FRAC_BITS].contains(&k);
+    let format = |k: u32| [CFG_MODEL, CFG_LEAPFROG, CFG_INT_BITS, CFG_FRAC_BITS].contains(&k);
     let of = |chosen: &dyn Fn(u32) -> bool| Json::Array(c.cfg.iter().filter(|(k, _)| chosen(*k)).map(|&(k, v)| pair(k as u64, v as u64)).collect());
+    // the coefficient of a flux, given exactly as the two halves of its bits (`CFG_BITS_HI`, then `CFG_EXACT + key`)
+    let model = c.cfg.iter().find(|(k, _)| *k == CFG_MODEL).map_or(0, |x| x.1 as u32);
+    let mut coefficient = Vec::new();
+    if model != MODEL_UPWIND && model != MODEL_UPWIND_SINGLE {
+        let mut high = 0u64;
+        for &(k, v) in &c.cfg {
+            match k {
+                CFG_BITS_HI => high = v as u64,
+                k if k == CFG_EXACT + CFG_R => coefficient = std::vec![Json::UInt(high << 32 | v as u64)],
+                CFG_R => coefficient = std::vec![Json::UInt(v.to_bits())],
+                _ => {}
+            }
+        }
+    }
     Json::object([
         ("part", Json::UInt(c.idx as u64)),
         ("units", Json::Array(units.into_iter().map(|(a, b)| pair(a, b)).collect())),
         ("links", Json::Array(c.links.iter().map(|&(id, e)| pair(id as u64, e as u64)).collect())),
         ("grid", of(&grid)),
         ("format", of(&format)),
+        ("coefficient_bits", Json::Array(coefficient)),
         ("exchange", of(&exchange)),
     ])
 }
 
-/// Whether the module `new` can take the place of the part's module `old`: it must exchange in the same form
-/// (`E_INTERFACE_MISMATCH` with both forms otherwise) and start with its configuration (`E_BAD_INPUT`). The solver
-/// may be another build.
+/// Whether the module `new` can take the place of the part's module `old`: it must exchange in the same form and start
+/// from the same values, which are the problem's (`E_INTERFACE_MISMATCH` with what was expected and what `new` has
+/// otherwise), and start with its configuration (`E_BAD_INPUT`). The solver may be another build.
 pub fn check_replacement(old: &[u8], new: &[u8]) -> Result<(), SplitError> {
-    let config = read_part_module(new)?;
-    let (expected, actual) = (interface_form(&read_part_module(old)?), interface_form(&config));
+    let (before, config) = (read_part_module(old)?, read_part_module(new)?);
+    let (expected, actual) = (interface_form(&before), interface_form(&config));
     if expected != actual {
         return Err(SplitError::interface_mismatch(expected, actual));
     }
-    crate::boards_sim::start_board(solver_of(new)?, &config).map_err(|e| bad("module", format!("it does not start as part {}: {e:?}", config.idx)))
+    let start = |module: &[u8], c: &BoardConfig| crate::boards_sim::start_values(solver_of(module)?, c).map_err(|e| bad("module", format!("it does not start as part {}: {e:?}", c.idx)));
+    let (is, has) = (start(old, &before)?, start(new, &config)?);
+    // as the modules hold them, in the part's number format; the first unit that differs is named
+    if let Some(k) = (0..is.len()).find(|&k| is[k].to_bits() != has[k].to_bits()) {
+        let at = |x: f64| Json::object([("unit", Json::UInt(before.own[k] as u64)), ("start_value", Json::Str(format!("{x}")))]);
+        return Err(SplitError::interface_mismatch(at(is[k]), at(has[k])));
+    }
+    Ok(())
 }
 
 /// Runs the modules of all parts of one plan for `steps` steps, one simulated board per part, their messages over
@@ -468,7 +519,8 @@ fn counted_code(solver: u64) -> u64 {
 /// when this library was built without the solver.
 pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
     let inst = &file.instance;
-    let computed = ["heat", "wave", "vibration"].contains(&file.kind.as_str()) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
+    let computed = (steady_flow || ["heat", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
     if !computed {
         return Ok(None);
     }
@@ -617,7 +669,12 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
                 part.artifact_sha256 = None;
             }
             let list: Vec<String> = chosen.iter().map(|i| i.to_string()).collect();
-            made.plan.analysis.notes.push(format!("no artifact for part(s) {} on microcontrollers or fixed-point devices: {}", list.join(", "), e.message));
+            // (the reason alone: the message names a mode, and it is the modules that are not there, in any mode)
+            let reason = match &e.details {
+                Json::Object(details) => details.get("reason").and_then(|r| if let Json::Str(s) = r { Some(s.as_str()) } else { None }),
+                _ => None,
+            };
+            made.plan.analysis.notes.push(format!("no artifact for part(s) {} on microcontrollers or fixed-point devices: {}", list.join(", "), reason.unwrap_or(&e.message)));
         }
         Err(e) => return Err(e),
     }
@@ -701,7 +758,8 @@ fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: Sol
     }
     let split = Split { device };
     if single > 0 && single < plan.parts.len() {
-        return Err(no("some parts compute in f32 and others do not; the two sides of a cut would not compute the same flux".to_string()));
+        // (in exact mode the two sides of a cut would not compute the same flux; in realtime they need not)
+        return Err(no("some parts compute in f32 and others do not, and there are no modules for such a mix".to_string()));
     }
     if formats.iter().all(Option::is_none) {
         flux_modules(actor, if single > 0 { Arithmetic::F32 } else { Arithmetic::F64 }, file, &split)

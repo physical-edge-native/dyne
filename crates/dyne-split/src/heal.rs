@@ -475,14 +475,27 @@ pub(crate) fn write_saves(part: &mut Partitioned, resource: &Resource, heal: &He
 
 /// [`checkpoint_devices`] with what the saves take.
 fn saves_of(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Saves, SplitError> {
+    saves_for(&part.plan, &state_bytes(part, heal.saved_share), resource, heal, memory_share, count_memory)
+}
+
+/// Writes into the plan of a converted model, which has no saves in it, where the parts' states are saved and what
+/// that takes. `bytes`: the state of every part; 0 for one that waits for a device.
+pub(crate) fn write_state_saves(plan: &mut crate::plan::PartitionPlan, bytes: &[u64], resource: &Resource, heal: &HealSettings, memory_share: (u64, u64)) -> Result<(), SplitError> {
+    let mut saves = saves_for(plan, bytes, resource, heal, memory_share, true)?;
+    saves.on.iter_mut().zip(bytes).filter(|x| *x.1 == 0).for_each(|(on, _)| on.clear());
+    saves.write(plan);
+    Ok(())
+}
+
+/// The same for the states `bytes` of the parts of `plan`.
+fn saves_for(plan: &crate::plan::PartitionPlan, bytes: &[u64], resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Saves, SplitError> {
     let graph = resource.graph();
     let replicas = heal.replicas;
-    let bytes = state_bytes(part, heal.saved_share);
     let mut out = Vec::new();
     let mut held = alloc::vec![0u64; graph.devices.len()];
     let mut saved = held.clone();
     let mut sent = 0u64;
-    for (p, pp) in part.plan.parts.iter().enumerate() {
+    for (p, pp) in plan.parts.iter().enumerate() {
         let Some(d) = graph.device(&pp.device) else {
             out.push(Vec::new());
             continue;
