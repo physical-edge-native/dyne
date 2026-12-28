@@ -126,3 +126,30 @@ fn a_two_dimensional_airflow_carries_a_concentration_in_the_two_field_plan() {
     let air_table = air_only.plan.exchange_table(&air_only.demand).unwrap();
     assert_eq!(run_transport(&inst, &density, &scalar, &air_table, steps).unwrap().scalar, one);
 }
+
+/// The flow the couplings were computed for (`u_ref`) is checked against the flow that comes out, at every step.
+#[test]
+fn an_airflow_faster_than_the_plan_assumed_stops_the_run() {
+    let base = ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1)).with("tau", r(3, 5));
+    let n = 16 * 12;
+    let density: Vec<f64> = (0..n).map(|i| 1.0 + if i % 16 < 8 { 0.05 } else { 0.0 }).collect();
+    let scalar = vec![1.0; n];
+    let table = dyne_split::exec::ExchangeTable { part: vec![0; n], parts: 1, flows: Vec::new(), interval: vec![1; n] };
+    // without u_ref nothing was assumed; with a large one the run is the same
+    let (free, _) = run_transport_single(&base, &density, &scalar, 30).unwrap();
+    assert_eq!(run_transport_single(&base.clone().with("u_ref", r(1, 10)), &density, &scalar, 30).unwrap().0, free);
+    // the step where the flow first passes a small one, named by both runs alike; before it all is well
+    let slow = base.with("u_ref", r(1, 100));
+    let e = run_transport_single(&slow, &density, &scalar, 30).unwrap_err();
+    assert_eq!(e.code, dyne_split::error::ErrorCode::BadInput);
+    let text = e.to_json();
+    let after = |key: &str| text.split(key).nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u64>().unwrap();
+    let (cell, step) = (after("at cell "), after("in step "));
+    assert!(cell < n as u64 && step > 0 && step < 30, "{text}");
+    assert_eq!(run_transport_single(&slow, &density, &scalar, step).unwrap().0[..], free[..step as usize]);
+    assert_eq!(run_transport(&slow, &density, &scalar, &table, 30).unwrap_err().to_json(), text);
+    // the spacing and the time step turn metres per second into lattice units
+    let mut finer = slow;
+    finer.dt = r(10, 1);
+    assert!(run_transport_single(&finer, &density, &scalar, 30).is_ok());
+}

@@ -878,7 +878,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     let mut first_run = Vec::with_capacity(analysed.runs.len()); // the number of the first run of each level
     let mut run_first = Vec::new(); // the first row (unit number) of each run
     let mut run_len = Vec::new();
-    let mut coarse = Demand { units: Vec::new(), edges: Vec::new(), fields: rows.fields.clone(), shared: Vec::new(), sends: Vec::new() };
+    let mut coarse = Demand { units: Vec::new(), edges: Default::default(), fields: rows.fields.clone(), shared: Vec::new(), sends: Vec::new(), received_in_units: false };
     let mut unit = 0usize;
     for level in &analysed.runs {
         first_run.push(run_first.len());
@@ -917,7 +917,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             }
         }
     }
-    coarse.edges.sort_by_key(|e| (e.src, e.dst));
+    coarse.edges.sort();
     let found = crate::matching::match_split(&coarse, &supply, settings)?;
     let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes);
     let mut options = options.clone();
@@ -957,7 +957,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             }
         }
     }
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), resource_yaml, matching, demand: rows, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), operators: None, resource_yaml, matching, demand: rows, supply })
 }
 
 /// The matcher's result on runs of rows, written out for the rows.

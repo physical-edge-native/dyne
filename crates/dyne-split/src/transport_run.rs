@@ -29,6 +29,11 @@
 //! run checks this at every step and stops with `E_UNSTABLE` otherwise, since the velocity is a result and cannot
 //! be checked beforehand.
 //!
+//! A plan of the two-field template was made for a flow no faster than the coefficient `u_ref` (m/s): the couplings'
+//! strengths and time scales come from it. When the instance has `u_ref`, the run also checks at every step that no
+//! velocity component exceeds `u_ref * dt / dx`, and stops with `E_BAD_INPUT` naming the step and the cell
+//! otherwise: the split was then decided for another flow.
+//!
 //! In three dimensions the airflow is the nineteen-direction scheme of `flow3d-core`; in two dimensions it is the
 //! nine-direction scheme written here ([`d2q9`]), with the same fixed order of operations. The exchange table may
 //! be the airflow's own plan (one unit per cell) or the plan of the two-field template
@@ -267,6 +272,29 @@ fn face_flux(u_lo: f64, u_hi: f64, c_lo: f64, c_hi: f64) -> f64 {
     }
 }
 
+/// The largest velocity component the plan assumed, in lattice units (`u_ref dt / dx`); `None` without `u_ref`.
+fn assumed_speed(instance: &ProblemInstance) -> Result<Option<f64>, SplitError> {
+    let Some(u) = instance.coefficients.get("u_ref") else { return Ok(None) };
+    if u.values.is_some() {
+        return Err(unsupported("a coefficient given per place"));
+    }
+    let x = u.reference.checked_mul(instance.dt).and_then(|x| x.checked_div(instance.spacing));
+    x.map(|x| Some(x.to_f64())).ok_or_else(|| SplitError::bad_input("coefficients.u_ref", "u_ref dt / dx does not fit an exact 128-bit fraction"))
+}
+
+/// The two checks of a step's velocities: the scheme's stability, then the plan's assumption.
+fn check_speeds(step: u64, u: &[[f64; 3]], lat: Lattice, assumed: Option<f64>) -> Result<(), SplitError> {
+    let above = |limit: f64| u.iter().position(|u| u.iter().any(|x| !(x.abs() <= limit)));
+    if let Some(v) = above(lat.limit()) {
+        return Err(too_fast(step, v, u[v], lat));
+    }
+    if let Some((limit, v)) = assumed.and_then(|limit| above(limit).map(|v| (limit, v))) {
+        let worst = u[v].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        return Err(SplitError::bad_input("coefficients.u_ref", format!("the airflow reached the speed {worst} at cell {v} in step {step}, above u_ref dt / dx = {limit} (lattice units): the couplings were computed for a slower flow; give a larger u_ref")));
+    }
+    Ok(())
+}
+
 fn too_fast(step: u64, v: usize, u: [f64; 3], lat: Lattice) -> SplitError {
     let worst = u.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     SplitError::unstable(format!("|u| <= 1/{} for the carried scalar (cell {v}, step {step})", lat.ndim), format!("{worst}"), format!("1/{}", lat.ndim))
@@ -278,6 +306,7 @@ fn too_fast(step: u64, v: usize, u: [f64; 3], lat: Lattice) -> SplitError {
 pub fn run_transport_single(instance: &ProblemInstance, density: &[f64], scalar: &[f64], steps: u64) -> Result<(Vec<Vec<f64>>, Vec<f64>), SplitError> {
     let made_n = crate::entries::builtin("lbm", instance)?.graph.len();
     let (omega, lat) = check(instance, density, scalar, made_n)?;
+    let assumed = assumed_speed(instance)?;
     let cl = cells(instance, lat)?;
     let n = cl.n;
     let mut f: Vec<[f64; Q]> = density.iter().map(|&rho| lat.rest(rho)).collect();
@@ -285,9 +314,7 @@ pub fn run_transport_single(instance: &ProblemInstance, density: &[f64], scalar:
     let mut out = Vec::with_capacity(steps as usize);
     for step in 0..steps {
         let u: Vec<[f64; 3]> = f.iter().map(|p| lat.velocity(p)).collect();
-        if let Some(v) = (0..n).find(|&v| u[v].iter().any(|x| !(x.abs() <= lat.limit()))) {
-            return Err(too_fast(step, v, u[v], lat));
-        }
+        check_speeds(step, &u, lat, assumed)?;
         let mut next_c = vec![0.0f64; n];
         for v in 0..n {
             let mut acc = 0.0f64;
@@ -330,6 +357,7 @@ pub fn run_transport_single(instance: &ProblemInstance, density: &[f64], scalar:
 pub fn run_transport(instance: &ProblemInstance, density: &[f64], scalar: &[f64], table: &ExchangeTable, steps: u64) -> Result<TransportRun, SplitError> {
     let made_n = crate::entries::builtin("lbm", instance)?.graph.len();
     let (omega, lat) = check(instance, density, scalar, made_n)?;
+    let assumed = assumed_speed(instance)?;
     let cl = cells(instance, lat)?;
     let n = cl.n;
     let two_fields = table.part.len() == 2 * n;
@@ -388,9 +416,7 @@ pub fn run_transport(instance: &ProblemInstance, density: &[f64], scalar: &[f64]
             }
         };
         let own_u: Vec<[f64; 3]> = f.iter().map(|p| lat.velocity(p)).collect();
-        if let Some(v) = (0..n).find(|&v| own_u[v].iter().any(|x| !(x.abs() <= lat.limit()))) {
-            return Err(too_fast(step, v, own_u[v], lat));
-        }
+        check_speeds(step, &own_u, lat, assumed)?;
         // 2. the scalar's exchange: over every cut face the upstream side sends its value, decided on both sides
         //    from the same two velocities; a face with no flow sends nothing
         let mut scalar_halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
