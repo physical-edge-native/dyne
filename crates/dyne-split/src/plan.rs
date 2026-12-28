@@ -2273,17 +2273,28 @@ pub fn partition_instance(
 }
 
 impl Partitioned {
-    /// Writes `plan.json`, the parts' descriptions and `resource.yaml` under `dir`. Everything is written to a
-    /// staging directory first and moved into place at the end, so a failure leaves nothing behind (REQ-ERR-2).
+    /// Writes `plan.json`, every file the plan names (the parts' descriptions and modules) and `resource.yaml` under
+    /// `dir`. Everything is written to a staging directory first and moved into place at the end, so a failure
+    /// leaves nothing behind (REQ-ERR-2).
     #[cfg(feature = "std")]
     pub fn write(&self, dir: impl AsRef<std::path::Path>) -> Result<(), SplitError> {
         let staged = crate::error::StagedDir::begin(dir)?;
+        self.write_into(&staged)?;
+        staged.commit()
+    }
+
+    /// The files of [`Partitioned::write`], into a directory that a caller adds more to
+    /// ([`crate::commands::write_output_files`]): the one place that knows which files a plan names.
+    #[cfg(feature = "std")]
+    pub fn write_into(&self, staged: &crate::error::StagedDir) -> Result<(), SplitError> {
         staged.write("plan.json", self.plan.to_json().as_bytes())?;
         for (path, text) in &self.artifacts {
             staged.write(path, text.as_bytes())?;
         }
-        staged.write("resource.yaml", self.resource_yaml.as_bytes())?;
-        staged.commit()
+        for (path, bytes) in &self.modules {
+            staged.write(path, bytes)?;
+        }
+        staged.write("resource.yaml", self.resource_yaml.as_bytes())
     }
 }
 
