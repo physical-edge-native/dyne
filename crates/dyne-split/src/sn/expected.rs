@@ -122,5 +122,10 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
     if member(&c.plan_json()) != member(&read(dir, "plan.json")?) {
         return Err(SplitError::plan_invalid("REQ-SN-1", "weights", "it is not what the files of the weights give"));
     }
+    // the saves of its state, as healing.yaml asks for them
+    if let Some(heal) = crate::heal_cmd::saving_of(dir)? {
+        // (for the devices as device.yaml gives them: resource.yaml may have been changed by a run)
+        c.save_state(&heal, &resource)?;
+    }
     Ok(c.plan)
 }

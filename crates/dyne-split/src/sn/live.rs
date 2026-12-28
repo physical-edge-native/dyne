@@ -72,6 +72,20 @@ impl Live {
         &self.converted.plan
     }
 
+    /// The bytes of every part's state ([`Converted::state_bytes`]).
+    pub fn state_bytes(&self) -> SplitResult<Option<Vec<u64>>> {
+        self.converted.state_bytes()
+    }
+
+    /// Takes the saves out of the plan: they are where the parts were, and the parts can move. Who runs the model
+    /// works them out for every plan ([`crate::heal_live`]).
+    pub(crate) fn without_saves(&mut self) {
+        for plan in [&mut self.converted.plan, &mut self.loaded.plan] {
+            plan.parts.iter_mut().for_each(|p| *p = p.without_saves());
+            plan.checkpoint = None;
+        }
+    }
+
     /// The model with its present neighbours, for writing it out ([`Converted::write`]).
     pub fn converted(&self) -> &Converted {
         &self.converted
@@ -91,6 +105,36 @@ impl Live {
         self.last = Some(values.clone());
         self.state = Some(values);
         Ok(())
+    }
+
+    /// The first input of a run of the directory `dir` the model was read from, the steps, and how a text names the
+    /// input: as `dyne run` has them.
+    pub(crate) fn first_input(&self, dir: &Path, settings: &crate::commands::RunSettings) -> SplitResult<(Vec<f64>, u64, String)> {
+        crate::sn::run::input(dir, &self.loaded, settings)
+    }
+
+    /// The numbers the model takes in and gives out.
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.loaded.arrangement.elements_in, self.loaded.arrangement.elements_out)
+    }
+
+    /// The bytes of one exchanged number, and how often the parts exchange in one step.
+    pub fn exchange_form(&self) -> (u64, u64) {
+        (self.loaded.format().bytes(), u64::from(self.loaded.parts[0].rounds))
+    }
+
+    /// Whether every output of a part that computes at present is finite.
+    pub fn finite(&self, outputs: &[f64]) -> bool {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        let mut waits = vec![false; outputs.len()];
+        for i in (0..model.len()).filter(|&i| self.loaded.stopped[model.part_of_place[i]]) {
+            for &e in &a.outputs[i * a.values_out..(i + 1) * a.values_out] {
+                if let Some(w) = waits.get_mut(e) {
+                    *w = true;
+                }
+            }
+        }
+        outputs.iter().zip(waits).all(|(x, w)| w || x.is_finite())
     }
 
     /// The parts that compute nothing at present.

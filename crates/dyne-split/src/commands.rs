@@ -1377,7 +1377,8 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     };
     let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref(), from_files: from_files.as_ref(), files: &files };
     let rules = crate::verify_rules::check(&out.plan, &given)?;
-    prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some())?;
+    // (a converted model's parts move as they are: there are no plans for a loss)
+    prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some() && !matches!(source, crate::verify_rules::Source::Rebuilt))?;
     for (failed, file) in &out.plan.fallbacks {
         let named = |e: SplitError| SplitError::plan_invalid("REQ-HEAL-1", file.clone(), format!("the plan without {failed}: {}", e.message));
         let plan = read_text(&dir.join(file)).and_then(|t| PartitionPlan::from_json(&t)).map_err(named)?;
@@ -3334,8 +3335,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 training_options: given.map(str::to_string).collect(),
             };
             let dir = one("output directory")?;
-            if crate::sn::run::is_converted(&dir) || crate::sn::inherit::is_inherited(&dir) {
-                return Err(SplitError::mode_unsupported("--runtime", "a converted model has no run under self-healing yet (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
+            if crate::sn::inherit::is_inherited(&dir) {
+                return Err(SplitError::mode_unsupported("--runtime", "a model converted with its weights kept has no run under self-healing (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
             }
             if !set.contains(&"--skip-verify") {
                 verify_to_run(&dir)?;

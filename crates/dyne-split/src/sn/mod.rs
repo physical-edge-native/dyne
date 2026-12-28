@@ -1131,6 +1131,37 @@ impl Converted {
     /// The conversion as its output directory `dir` holds it, `loaded` being what was read from there: the parts'
     /// weights put together again. The settings are those the plan shows; the training data and the options of the
     /// training are not in it.
+    /// The bytes of every part's state: the values of its places that the next step reads. `None` for a model that does
+    /// not read its own outputs, or that may not be used again and again ([`stability::repeated`]): it keeps nothing
+    /// from one use to the next. `E_MODE_UNSUPPORTED` for a model with values that belong to no place, which the
+    /// device of the global model alone has.
+    pub fn state_bytes(&self) -> SplitResult<Option<Vec<u64>>> {
+        let a = &self.arrangement;
+        if a.elements_in != a.elements_out || stability::repeated(&self.plan.guarantees.stability).is_err() {
+            return Ok(None);
+        }
+        if a.free_in + a.free_out > 0 {
+            return Err(SplitError::mode_unsupported("--recovery rollback", "the model has values without a place, which are with the global model alone and are not saved"));
+        }
+        let mut out = vec![0; self.plan.parts.len()];
+        for (i, &p) in self.model.part_of_place.iter().enumerate() {
+            let own = a.inputs[i * a.values_in..(i + 1) * a.values_in].iter().filter(|&&e| e < a.elements_in).count();
+            out[p] += own as u64 * self.model.format.bytes();
+        }
+        Ok(Some(out))
+    }
+
+    /// Writes into the plan how the state is saved ([`crate::heal`]); `resource`: the devices the conversion was made
+    /// for.
+    /// `E_BAD_INPUT` when there is nothing to save, `E_INFEASIBLE_MEMORY` when the saves do not fit.
+    pub fn save_state(&mut self, heal: &crate::heal::HealSettings, resource: &Resource) -> SplitResult<()> {
+        let bytes = self.state_bytes()?.ok_or_else(|| {
+            SplitError::bad_input("--recovery", "there is nothing to save: the model keeps no values from one use to the next (it does not read its own outputs, or repeating it was neither examined with --recurrent nor allowed with --allow-unverified)")
+        })?;
+        let share = self.settings.matcher.memory_share;
+        crate::heal::write_state_saves(&mut self.plan, &bytes, resource, heal, share)
+    }
+
     pub(crate) fn from_loaded(dir: &std::path::Path, loaded: &run::Loaded) -> SplitResult<Converted> {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
         let wrong = |what: &str| SplitError::bad_input("plan.json", format!("{what} is missing or not of its form"));
