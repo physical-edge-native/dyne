@@ -180,6 +180,21 @@ impl<C: Clock> ResourceKeeper<C> {
         self.devices.with_observed(self.resource.clone())
     }
 
+    /// The devices that joined by their own word and that `device.yaml` does not list, in the order they came.
+    pub fn joined(&self) -> Vec<String> {
+        self.joined.iter().map(|j| j.device.id.clone()).collect()
+    }
+
+    /// [`Self::devices`] without the devices `ids`.
+    pub fn devices_without(&self, ids: &[String]) -> Result<DeviceMapInput, SplitError> {
+        let mut input = self.devices.clone();
+        input.map.devices.retain(|d| !ids.contains(&d.id));
+        input.map.networks.iter_mut().for_each(|n| n.devices.retain(|d| !ids.contains(d)));
+        let mut resource = self.resource.clone();
+        resource.refresh(&input.map)?;
+        Ok(input.with_observed(resource))
+    }
+
     /// Every change so far, oldest first.
     pub fn rewrites(&self) -> &[Rewrite] {
         &self.rewrites
@@ -387,13 +402,14 @@ impl<C: Clock> ResourceKeeper<C> {
         // (Resource::refresh); a file whose text changed but declares the same changes nothing
         let read = text.and_then(|t| {
             let input = DeviceMapInput::from_yaml(&t)?;
-            // a device that joined by its own word stays until the file lists it
-            let input = DeviceMapInput { map: with_joined(&input.map, &self.joined), ..input };
+            // a device that joined by its own word stays until the file lists it; from then on the file decides
+            let joined: Vec<Declaration> = self.joined.iter().filter(|j| !input.map.devices.iter().any(|d| d.id == j.device.id)).cloned().collect();
+            let input = DeviceMapInput { map: with_joined(&input.map, &joined), ..input };
             let mut resource = self.resource.clone();
             let changed = resource.refresh(&input.map)?;
-            Ok((input, resource, changed))
+            Ok((input, resource, changed, joined))
         });
-        let (input, resource, changed) = match read {
+        let (input, resource, changed, joined) = match read {
             Ok(x) => x,
             Err(e) => {
                 // the run goes on with the last valid content; the same bad content is reported once
@@ -412,6 +428,7 @@ impl<C: Clock> ResourceKeeper<C> {
         self.heard_ns.retain(|id, _| resource.devices.iter().any(|d| &d.id == id));
         self.resource = resource;
         self.devices = input;
+        self.joined = joined;
         if !changed {
             return Ok(None);
         }
