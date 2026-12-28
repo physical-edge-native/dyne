@@ -255,7 +255,13 @@ The same step split over four devices (`dyne train --devices` with four devices 
 parameters. Making the split and running both steps took 49 minutes and at most 6,551 MiB, in one process for all four
 devices. **The price of the exact bits is traffic:** the parts send each other 1.4 GB forward and 1.09 TB of gradient terms
 in one step, because every term is sent by itself and added in the order of one device. Over a real network such a step is
-not practical; adding the terms up before they are sent would need far less, and would not give the same bits.
+not practical.
+
+With `--train-guarantee deterministic` every device adds up its own terms for a number and sends one sum. The same step then
+sends 1.27 GB forward and 1.26 GB of sums back, on every interface what the plan says. A second split run gave the same bits.
+From the step on one device the loss does not differ and the updated parameters differ by 3.5e-11 (relative L2, at the
+small rate of 0.0001, with which the parameters hardly move). Making the split and running the three steps took 52 minutes
+and at most 10,029 MiB in one process.
 
 In the run on one device the targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
 model learns. That computing values again gives the same bits is checked on Depth Anything 3 small and on small models; the

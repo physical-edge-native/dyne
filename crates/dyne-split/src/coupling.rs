@@ -645,6 +645,24 @@ impl CouplingGraph {
         Ok(self)
     }
 
+    /// The same graph with other couplings and other entries of what units send; nothing else is copied.
+    #[cfg(feature = "std")]
+    pub(crate) fn with_couplings(self, couplings: CouplingList, sends: Vec<Sends>) -> Result<CouplingGraph, GraphError> {
+        let CouplingGraph { fields, units, couplings: before, shared, held, weights, .. } = self;
+        drop(before);
+        let g = CouplingGraph::from_list(fields, units, couplings)?;
+        // (these name units only, and the units are the same)
+        CouplingGraph { shared, held, weights, ..g }.with_sends(sends)
+    }
+
+    /// Changes the memory of every unit.
+    #[cfg(feature = "std")]
+    pub(crate) fn edit_memory(&mut self, memory: impl Fn(&Unit) -> u64) {
+        for u in self.units.iter_mut() {
+            u.memory = memory(u);
+        }
+    }
+
     /// The weights that several units use, sorted by their units.
     pub fn shared(&self) -> &[SharedWeights] {
         &self.shared

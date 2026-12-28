@@ -16,7 +16,7 @@
 //! - for every stored number in its memory that the step updates: its gradient, and the optimizer's state (none
 //!   for stochastic gradient descent, one value for momentum, two for Adam).
 //!
-//! The values and the error terms are the graph's [`CouplingGraph::held`], over the positions of a training step
+//! The values and the error terms are the graph's [`CouplingGraph::held`](crate::coupling::CouplingGraph::held), over the positions of a training step
 //! ([`schedule`]); the weights, their gradients and the optimizer's state are in the units' `memory`. A run of the
 //! step ([`crate::oprun::sgd_step_split`]) drops the error terms at the same places.
 //!
@@ -37,7 +37,6 @@
 use std::vec;
 use std::vec::Vec;
 
-use crate::coupling::CouplingGraph;
 use crate::error::{SplitError, SplitResult};
 use crate::opcoupling::{coupling_graph, coupling_graph_with_blocks, OpCoupling, Options};
 use crate::opgraph::{Kind, OpGraph};
@@ -62,16 +61,15 @@ fn with_training_memory(g: &OpGraph, options: &Options, optimizer: Optimizer, bl
     let mut c = if blocks { coupling_graph_with_blocks(g, &options) } else { coupling_graph(g, &options) }?;
     let b = g.format.bytes();
     let per_param = 1 + optimizer.state_per_weight();
-    let mut units = c.graph.units().to_vec();
-    for u in units.iter_mut() {
-        u.memory += b * c.unit_params[u.id as usize] * per_param;
-    }
+    let params = std::mem::take(&mut c.unit_params);
+    c.graph.edit_memory(|u| u.memory + b * params[u.id as usize] * per_param);
+    c.unit_params = params;
     for s in c.shared.iter_mut() {
         if s.trainable {
             s.bytes *= 1 + per_param;
         }
     }
-    c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).and_then(|g| g.with_shared(crate::opcoupling::shared_weights(&c.shared))).and_then(|g| g.with_sends(c.graph.sends().to_vec())).and_then(|g| g.with_weights(c.graph.weights().to_vec())).and_then(|g| g.with_held(c.graph.held().to_vec())).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
+    c.graph = c.graph.with_shared(crate::opcoupling::shared_weights(&c.shared)).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     // what the step sends back and after the update, besides the forward values
     crate::train_traffic::with_training_traffic(c)
 }
