@@ -44,7 +44,7 @@ fn component(plan: &PartitionPlan, demand: &Demand, step: Ratio) -> Result<Compo
     let np = plan.parts.len();
     match g.kind.as_str() {
         "coarse_space" => {
-            let value = g.bytes_per_part;
+            let value = g.bytes_per_part / (g.summary_per_part + g.correction_per_part).max(1);
             // the coarse problem's matrix and right-hand side, and the summaries it is made of
             let n = np as u64;
             let memory = value * (n * n + n + g.summary_per_part * n);
@@ -250,6 +250,7 @@ pub fn add_global_replica(part: &mut Partitioned, device: &str, settings: &Setti
         text: format!("The parts send their summaries to device {device} as well: it goes on with the global component when device {} is lost.", g.device),
     });
     g.replica = Some(GlobalReplica { device: device.to_string(), links: more.links });
+    crate::plan::state_iteration_basis(plan);
     Ok(())
 }
 

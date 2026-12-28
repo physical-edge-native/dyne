@@ -613,7 +613,8 @@ fn the_plan_claims_a_shared_flux_only_where_one_is_used() {
     let cross = text_of(&exact, "REQ-SP-7");
     assert!(cross.contains(&format!("{} fluxes go from part {}", i.variables, i.a)) && cross.contains("values back"), "{cross}");
     assert_eq!(i.exchange.bytes_a_to_b, 8 * i.variables);
-    assert!(!exact.analysis.notes.iter().any(|n| n.contains("one iteration per step")));
+    let basis = |p: &dyne_split::plan::PartitionPlan| p.decisions.iter().filter(|d| d.rule == "REQ-TRAF-1").map(|d| d.evidence.clone()).collect::<Vec<_>>();
+    assert!(basis(&exact).is_empty());
     let late = made(&t, &heat, &Settings { mode: dyne_split::matching::Mode::Realtime, latency_factor: 1, ..Settings::default() });
     assert!(late.guarantees.conservation.is_empty());
     assert!(!late.interfaces.is_empty() && text_of(&late, "REQ-SP-3").contains("conservation is not claimed"));
@@ -626,5 +627,57 @@ fn the_plan_claims_a_shared_flux_only_where_one_is_used() {
     assert!(lbm.guarantees.conservation.is_empty() && !text_of(&lbm, "REQ-SP-7").contains("fluxes"));
     let poisson = made(&equations::poisson(), &ProblemInstance::new(&[8, 6], r(1, 1), r(1, 1000)), &Settings::default());
     assert!(text_of(&poisson, "REQ-SP-3").contains("values are sent, not fluxes"));
-    assert!(poisson.analysis.notes.iter().any(|n| n.contains("one iteration per step")));
+    let stated = basis(&poisson);
+    assert_eq!(stated.len(), 1);
+    let value = |k: &str| stated[0].iter().find(|(x, _)| x == k).unwrap().1.clone();
+    assert_eq!((value("basis").as_str(), value("max_iterations_per_step").as_str()), ("one_iteration_per_step", "10000"));
+    assert_eq!(value("interface_bytes_per_second_at_most"), poisson.traffic.total.interface.checked_mul(r(10_000, 1)).unwrap().text());
+}
+
+/// A part on a microcontroller is a module, and modules send values both ways where the plan's own run sends fluxes
+/// one way: the plan says so with the bytes, which are what the modules' configurations list.
+#[test]
+fn the_plan_says_what_a_module_sends() {
+    use dyne_wire::abi::split::{CFG_SEND_RUN, RUN_SCALE};
+    let file = dyne_split::problem_file::parse("[problem]\nkind = \"heat\"\ngrid = [12, 9]\nspacing = 1\ndt = 1\nsteps = 3\n\n[coefficients]\nalpha = 0.1\n").unwrap();
+    let map = "version: 1\nnetworks:\n  - {id: n, kind: wired, latency_s: 0.0001, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu, flops: 20000}\n  - {id: b, class: mcu, flops: 20000, numeric: f64}\n  - {id: c, class: mcu, flops: 20000, numeric: f64}\n";
+    let mut p = partition_instance(&file.template(), &file.instance, &DeviceMapInput::from_yaml(map).unwrap(), &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    dyne_split::part_module::add_modules(&mut p, &file, None).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let modules: Vec<_> = p.modules.iter().map(|(_, bytes)| dyne_split::part_module::read_part_module(bytes).unwrap()).collect();
+    assert!(!modules.is_empty());
+    let (mut said, mut differs) = (0, false);
+    for i in &p.plan.interfaces {
+        let stated = p.plan.decisions.iter().find(|d| d.rule == "REQ-EXC-2" && d.interface == Some(i.id));
+        let ends: Vec<&dyne_split::board::BoardConfig> = modules.iter().filter(|m| m.idx == i.a || m.idx == i.b).collect();
+        assert_eq!(stated.is_some(), !ends.is_empty());
+        for m in ends {
+            let (key, planned) = if m.idx == i.a { ("module_bytes_a_to_b", i.exchange.bytes_a_to_b) } else { ("module_bytes_b_to_a", i.exchange.bytes_b_to_a) };
+            let other = i.a + i.b - m.idx;
+            let face = m.links.iter().position(|l| l.1 == other).unwrap() as u32;
+            // a run of sent values is `length * RUN_SCALE + first`
+            let sent: u64 = m.cfg.iter().filter(|(k, _)| *k == CFG_SEND_RUN + face).map(|(_, v)| *v as u64 / RUN_SCALE as u64).sum();
+            let evidence = &stated.unwrap().evidence;
+            assert_eq!(evidence.iter().find(|(k, _)| k == key).unwrap().1, (8 * sent).to_string());
+            differs |= 8 * sent != planned;
+            said += 1;
+        }
+    }
+    assert!(said >= 2, "{said}");
+    assert!(differs, "a cut with corners: more faces than values");
+}
+
+/// An exact plan of a model that nothing here computes says that no run has shown its equivalence.
+#[test]
+fn a_plan_nothing_runs_says_that_its_equivalence_was_not_shown() {
+    let graph = dyne_split::entries::builtin("heat", &{
+        let mut x = ProblemInstance::new(&[12], r(1, 1), r(1, 1));
+        x.coefficients.insert("alpha".to_string(), dyne_split::template::Coefficient { reference: r(1, 10), values: None });
+        x
+    })
+    .unwrap();
+    let map = DeviceMapInput::from_nodes(2).unwrap();
+    let note = |p: Partitioned| p.plan.analysis.notes.iter().any(|n| n == dyne_split::plan::NOT_RUN);
+    let split = |provenance: &dyne_split::plan::Provenance| dyne_split::plan::partition_graph(&graph.graph, &map, &Settings::default(), provenance, &PlanOptions::default()).unwrap();
+    assert!(note(split(&dyne_split::plan::Provenance::direct())));
+    assert!(!note(split(&dyne_split::plan::Provenance::default())));
 }

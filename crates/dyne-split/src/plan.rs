@@ -287,9 +287,8 @@ pub struct PlanGlobal {
     /// `each_iteration`: one summary up and one correction down per iteration of the field's solve. `each_step`: one
     /// of each every `period_steps` steps, at the slower rate of the units on the two sides.
     pub per_step: String,
-    /// For a `coarse_space`: the bytes of one number (a summary is `summary_per_part` of them, a correction
-    /// `correction_per_part`). For a `global_field`: the bytes of the summary and the correction of the part that
-    /// exchanges most, together.
+    /// For a classical solver: the bytes of the summary and the correction of the part that exchanges most, together
+    /// and for one exchange (every part's of a `coarse_space`).
     pub bytes_per_part: u64,
     /// The path from each part's device to the global component's device, by identifiers.
     pub links: Vec<Vec<String>>,
@@ -905,7 +904,7 @@ pub fn build_plan_with_means(
             correction_per_part: m.parts.len() as u64,
             period_steps: 1,
             per_step: "each_iteration".to_string(),
-            bytes_per_part: bytes,
+            bytes_per_part: (2 + m.parts.len() as u64) * bytes,
             links,
             units: Vec::new(),
             artifact: None,
@@ -1005,9 +1004,6 @@ pub fn build_plan_with_means(
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
-    if m.interfaces.iter().any(|i| i.iterative) {
-        analysis.notes.push("a field is solved by iteration: the traffic, the networks' load, the power and the estimated step time count one iteration per step; a run sends as much again in every further iteration".to_string());
-    }
     let parts_in_order = part_order(&interfaces, m.parts.len());
     // the four conditions of a structure-native model: the parts are on one device each and come from the matcher;
     // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk
@@ -1078,7 +1074,38 @@ pub fn build_plan_with_means(
             }
         }
     }
+    state_iteration_basis(&mut plan);
     Ok(PlanFiles { plan, artifacts })
+}
+
+/// The name of the basis of the figures of a plan whose field is solved by iteration ([`state_iteration_basis`]).
+pub const ONE_ITERATION: &str = "one_iteration_per_step";
+
+/// For a plan with a field solved by iteration: states on what basis its figures per second are (one iteration per
+/// step), and what the traffic is at most, with the largest number of iterations its interfaces allow. A statement
+/// that is there already is replaced. Other plans stay as they are.
+pub(crate) fn state_iteration_basis(plan: &mut PartitionPlan) {
+    plan.decisions.retain(|d| !(d.rule == "REQ-TRAF-1" && d.evidence.first().is_some_and(|(k, v)| k == "basis" && v == ONE_ITERATION)));
+    let Some(most) = plan.interfaces.iter().find_map(|i| match i.exchange.per_step {
+        PerStep::UntilConverged { max_exchanges, .. } => Some(max_exchanges),
+        PerStep::Times(_) => None,
+    }) else {
+        return;
+    };
+    let at_most = |x: Ratio| x.checked_mul(Ratio::from_int(most)).map_or("too large to state".to_string(), |x| x.text());
+    plan.decisions.push(Decision {
+        interface: None,
+        rule: "REQ-TRAF-1".to_string(),
+        source: vec!["equation".to_string()],
+        evidence: vec![
+            ("basis".to_string(), ONE_ITERATION.to_string()),
+            ("max_iterations_per_step".to_string(), most.to_string()),
+            ("interface_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.interface)),
+            ("summary_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.summary)),
+        ],
+        alternatives: Vec::new(),
+        text: format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
+    });
 }
 
 impl Traffic {
@@ -2108,6 +2135,9 @@ pub struct Partitioned {
     pub supply: Supply,
 }
 
+/// The note of an exact plan whose model nothing here computes.
+pub const NOT_RUN: &str = "guarantees.equivalence is what a run gives that follows this plan's exchange: dyne has no solver for this model, so no run has shown it";
+
 /// What comes with a graph besides the graph: where it came from and what is known about its stability.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Provenance {
@@ -2218,6 +2248,9 @@ pub fn partition_graph(
     if direct {
         options.artifacts = false;
         options.analysis.notes.push("no artifacts: a coupling graph given directly comes without the model they would be made from".to_string());
+        if settings.mode == crate::matching::Mode::Exact {
+            options.analysis.notes.push(NOT_RUN.to_string());
+        }
         options.stability = Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());

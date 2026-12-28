@@ -74,10 +74,24 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
         let bytes = if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
         assert_eq!((m.exchanges, m.bytes_per_exchange), (checks, bytes));
     }
+    // the plan's figures are those of one iteration, and it says so with the most a step can send
+    let rate = dyne_split::traffic::step_rate(&p.demand);
+    let per_second = |bytes: u64| rate.checked_mul(Rational::from_int(bytes)).unwrap();
+    let sent: u64 = two.measured.iter().map(|m| m.bytes).sum();
+    assert_eq!(per_second(sent), p.plan.traffic.total.interface.checked_mul(Rational::from_int(checks)).unwrap());
+    let stated = &p.plan.decisions.iter().find(|d| d.rule == "REQ-TRAF-1").expect("the basis").evidence;
+    let value = |k: &str| stated.iter().find(|(x, _)| x == k).unwrap().1.clone();
+    assert_eq!(value("basis"), "one_iteration_per_step");
+    let most = |k: &str| Rational::parse(&value(k)).unwrap();
+    assert!(per_second(sent) <= most("interface_bytes_per_second_at_most"));
+    let remote = |all: u64| all / 4 * g.links.iter().filter(|l| l.len() > 1).count() as u64;
+    assert!(per_second(remote(two.summary_bytes + two.correction_bytes)) <= most("summary_bytes_per_second_at_most"));
+    // a part's summary and correction of one iteration
+    assert_eq!(g.bytes_per_part, two.summary_bytes / two.summaries + two.correction_bytes / two.corrections);
     assert_eq!(two.summaries, checks * 4);
-    assert_eq!(two.summary_bytes, checks * 4 * g.summary_per_part * g.bytes_per_part);
+    assert_eq!(two.summary_bytes, checks * 4 * g.summary_per_part * 8);
     assert_eq!(two.corrections, (two.sweeps - 1) * 4);
-    assert_eq!(two.correction_bytes, (two.sweeps - 1) * 4 * g.correction_per_part * g.bytes_per_part);
+    assert_eq!(two.correction_bytes, (two.sweeps - 1) * 4 * g.correction_per_part * 8);
 
     // the same two-level iteration on one device: the split run equals it bit for bit, iteration for iteration
     let (one, rounds, ok) = solve_two_level_single(&p.demand, &p.plan, &c).unwrap();

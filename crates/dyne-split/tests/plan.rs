@@ -136,7 +136,8 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
     assert!(p.structure_native.global_model);
     let gl = p.global.clone().unwrap();
     // two parts are not on the global component's device: 2 numbers up and 3 back, each step
-    assert_eq!(p.traffic.total.summary, ratio(2 * 5 * gl.bytes_per_part as u128 * 1000, 1));
+    assert_eq!(gl.bytes_per_part, 5 * 8, "a summary of 2 numbers and a correction of 3");
+    assert_eq!(p.traffic.total.summary, ratio(2 * gl.bytes_per_part as u128 * 1000, 1));
     assert!(p.structure_native.neighbor_only);
     p.verify(&g).unwrap();
     // the same with a third device between the two parts: they are no neighbours (REQ-SN-2)
