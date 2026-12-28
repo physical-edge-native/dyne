@@ -11,7 +11,7 @@
 //! - `none` starts again from the first parameters. `reconstruct` is refused: parameters cannot be made up from the
 //!   values at a part's interfaces.
 //!
-//! [`HealRun`] holds one number per unit as the state of a step; here that is only the count of the steps done, and
+//! [`HealRun`](crate::heal_run::HealRun) holds one number per unit as the state of a step; here that is only the count of the steps done, and
 //! [`TrainStepper`] keeps the parameters that belong to each count it may be asked to go on from.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
