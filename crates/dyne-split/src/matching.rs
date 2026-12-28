@@ -193,6 +193,30 @@ pub struct Demand {
     /// Weights that several units use (a convolution's kernel): in no unit's `memory`. A device holds each of
     /// them once if it has one of the units.
     pub shared: Vec<DemandShared>,
+    /// For units that hold several values of which their readers read different ones: what each sends, in
+    /// increasing order of the sending unit. A part gets the sum of a unit's entries that have a reader in it; a
+    /// unit without entries sends the largest of its edges into the part.
+    pub sends: Vec<DemandSends>,
+}
+
+/// Some of the values one unit sends: those that exactly `readers` read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemandSends {
+    pub src: usize,
+    pub bytes: u64,
+    /// The units that read them, as inclusive ranges in increasing order.
+    pub readers: Vec<(usize, usize)>,
+}
+
+impl Demand {
+    /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
+    pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
+        let first = self.sends.partition_point(|x| x.src < src);
+        let own = self.sends[first..].iter().take_while(|x| x.src == src);
+        let mut any = false;
+        let sum = own.inspect(|_| any = true).filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum();
+        any.then_some(sum)
+    }
 }
 
 /// Weights that several units use, held once by every device that has one of the units.
@@ -1001,6 +1025,13 @@ impl<'a> Ctx<'a> {
                             *p = gcd(*p as u128, period as u128) as u64;
                         }
                         None => seen.push((dd, e.bytes, period)),
+                    }
+                }
+            }
+            if !self.demand.sends.is_empty() {
+                for x in seen.iter_mut() {
+                    if let Some(b) = self.demand.listed_bytes(src, x.0, &|u| dev_of_block[self.block_of[u]]) {
+                        x.1 = b;
                     }
                 }
             }
@@ -3197,6 +3228,17 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
     }
     let mut interfaces: Vec<InterfaceInfo> = Vec::new();
     let mut net_bits: Vec<Ratio> = vec![Ratio::ZERO; supply.networks.len()];
+    if !demand.sends.is_empty() {
+        for (&(a, b), x) in acc.iter_mut() {
+            for (dir, to) in [(0, b), (1, a)] {
+                for (&u, v) in x.values[dir].iter_mut() {
+                    if let Some(bytes) = demand.listed_bytes(u, to, &|w| part[w]) {
+                        *v = bytes;
+                    }
+                }
+            }
+        }
+    }
     for ((a, b), x) in acc {
         let (da, db) = (parts[a].device, parts[b].device);
         let path = supply.paths[da][db].as_ref().expect("checked by the evaluation");
@@ -3395,6 +3437,7 @@ impl Demand {
                 })
                 .collect(),
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
+            sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
         }
     }
 }

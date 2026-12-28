@@ -614,6 +614,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         // these two are not the matcher's, so its hash of the settings does not contain them
         part.plan.input.config_sha256 = sha256_hex(format!("{}\n{text}", part.plan.input.config_sha256).as_bytes());
     }
+    if let Input::Problem { file, .. } = input {
+        // a part on a microcontroller has no artifact until the output is written with the built solver
+        // ([`write_output_built`]): the plan here is the one the command writes without `--actor`
+        part = crate::part_module::write_modules(part, file, None, Path::new(""))?.0;
+    }
     Ok(part)
 }
 
