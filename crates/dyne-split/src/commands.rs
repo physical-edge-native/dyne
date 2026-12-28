@@ -30,25 +30,23 @@
 //! | `.dynm` | a trained dense network (mlp-core's format) | [`crate::entries::mlp`] |
 //! | `.xml` | a body's joint tree (MJCF) | [`crate::entries::mjcf`] with [`BodyCosts::default`] |
 //! | `.dcg` | a coupling graph | read as it is |
-//! | `.onnx` | an ONNX model, read as a graph of operators ([`crate::opgraph`]) | [`crate::opcoupling::point_graph`]: one unit per point |
-//! | `.onnx` that is a chain of dense layers and activations | the same file, its weights not loaded ([`crate::dense_stream`]) | couplings as blocks, one per layer |
+//! | `.onnx` | an ONNX model that is a chain of dense layers and activations | [`crate::dense_stream`]: couplings as blocks, one per layer, the weights read in a stream |
+//! | `.onnx` | any other ONNX model, read as a graph of operators ([`crate::opgraph`]) | [`crate::opcoupling::point_graph`]: one unit per point |
 //!
-//! **Which way an `.onnx` goes.** A model that is a chain of dense layers and activations
-//! ([`crate::dense_stream::DenseStream::from_onnx_file`] reads it) goes the bounded-memory way: its weights are not
-//! loaded; they stay in the file, or in the separate file the model names (ONNX external data), and are read in
-//! a stream. The output directory gets the model and its weight files under `model/` (a link where the file
-//! system allows one, else a copy), and `run` reads each part's rows from there by their position
-//! (the input is drawn from `--input-seed`). Above 2^20 weights it is split with runs of rows
-//! as the matcher's units ([`crate::dense_stream::partition`]). Every other model goes the operator graph's way:
-//!
-//! An `.onnx` model with an operator outside Dyne's table stops with `E_UNSUPPORTED_OP`, which lists them all; an
-//! input whose shape the model leaves open stops with `E_DYNAMIC_SHAPE` unless `--input-shape` fixes it
-//! (`--input-shape NAME=N,N,...` per input, or the bare `N,N,...` for the model's first input). Weights the model keeps
-//! in separate files are read from the model's directory. The output directory holds `model.onnx`, the separate
-//! weight files under their names, and `model.shapes` (the shapes that were fixed). `run` does one inference of inputs drawn from `--input-seed` on the plan's split
-//! ([`crate::oprun::infer_split`]) and, with `--verify-single`, compares every output with
+//! **An `.onnx` model** goes one of two ways, by its form. A chain of dense layers is read without its weights
+//! ([`crate::dense_stream`]): they stay in the file, or in the separate file the model names (ONNX external
+//! data), and are read in a stream; a model above 2^20 weights is split with runs of rows as the matcher's units
+//! ([`crate::dense_stream::partition`]), and `run` reads each part's rows from the file by their position. Every
+//! other model, and every model with `--task train`, is read as a graph of operators: an operator outside
+//! Dyne's table stops with `E_UNSUPPORTED_OP`, which lists them all; an input whose shape the model leaves open
+//! stops with `E_DYNAMIC_SHAPE` unless `--input-shape` fixes it (`--input-shape NAME=N,N,...` per input, or the
+//! bare `N,N,...` for the model's first input); `run` does one inference of inputs drawn from `--input-seed` on
+//! the plan's split ([`crate::oprun::infer_split`]) and, with `--verify-single`, compares every output with
 //! [`crate::oprun::infer`] bit for bit. With `--task train` the graph that is split counts a training step
 //! ([`crate::optrain::training_coupling`]); running training steps of such a model is not in the command yet.
+//! Either way the output directory gets the model and its weight files under `model/`, under their own names (a
+//! link where the file system allows one, else a copy); the operator form also writes `model.shapes`, the shapes
+//! that were fixed, which is how `run` knows which of the two ways the directory was made.
 //!
 //! **The device map is required.** `--devices` takes a `device.yaml`, or a whole number as the shorthand that
 //! generates the device map of that many identical devices on one wired network (`--nodes N` is the same
@@ -180,19 +178,12 @@ pub enum Input {
     Body { xml: String },
     /// A coupling graph given directly.
     Graph { graph: CouplingGraph },
+    /// An ONNX model read as a graph of operators ([`crate::opgraph::OpGraph`]): the file, the shapes that fix
+    /// its open input dimensions (by input name), and the graph.
+    Operators { path: PathBuf, shapes: Vec<(String, Vec<usize>)>, graph: std::boxed::Box<crate::opgraph::OpGraph> },
     /// A dense network in an ONNX file, read without its weights: they stay in the file, or in the separate
     /// file the model names, and are read in a stream ([`crate::dense_stream`]).
     Onnx { path: PathBuf, net: crate::dense_stream::DenseStream },
-    /// An ONNX model read as a graph of operators ([`crate::opgraph::OpGraph`]): the file's bytes, the shapes
-    /// that fix its open input dimensions (by input name), and the graph.
-    Operators {
-        bytes: Vec<u8>,
-        shapes: Vec<(String, Vec<usize>)>,
-        graph: std::boxed::Box<crate::opgraph::OpGraph>,
-        /// The files next to the model that hold weights (ONNX's external data): `(path below the model's
-        /// directory, content)`.
-        external: Vec<(String, Vec<u8>)>,
-    },
 }
 
 fn read_text(path: &Path) -> Result<String, SplitError> {
@@ -247,7 +238,11 @@ impl Input {
             }
             "xml" => Ok(Input::Body { xml: read_text(path)? }),
             "dcg" => Ok(Input::Graph { graph: crate::dcg::read_file(path).map_err(SplitError::from)? }),
-            "onnx" => Input::read_onnx(path, &[]),
+            // a chain of dense layers is read in a stream; every other model as a graph of operators
+            "onnx" => match crate::dense_stream::DenseStream::from_onnx_file(path) {
+                Ok(net) => Ok(Input::Onnx { path: path.to_path_buf(), net }),
+                Err(_) => Input::read_onnx(path, &[]),
+            },
             other => Err(SplitError::bad_input(place, format!("an input ends in .toml (a problem), .dynm (a network), .xml (a joint tree) or .dcg (a coupling graph), not {other:?}"))),
         }
     }
@@ -259,13 +254,6 @@ impl Input {
     /// is still open; the other errors are [`crate::opgraph::OpGraph::from_onnx_file`]'s. Weights the model keeps
     /// in separate files are read from the model's directory.
     pub fn read_onnx(path: &Path, shapes: &[(String, Vec<usize>)]) -> Result<Input, SplitError> {
-        // a chain of dense layers goes the bounded-memory way (its weights stay in their file); every other
-        // model, and every refusal, is the operator graph's
-        if shapes.is_empty() {
-            if let Ok(net) = crate::dense_stream::DenseStream::from_onnx_file(path) {
-                return Ok(Input::Onnx { path: path.to_path_buf(), net });
-            }
-        }
         let read = |shapes: &[(String, Vec<usize>)]| {
             let borrowed: Vec<(&str, &[usize])> = shapes.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
             crate::opgraph::OpGraph::from_onnx_file(path, &borrowed)
@@ -292,13 +280,7 @@ impl Input {
             shape.0 = first.clone();
         }
         shapes.retain(|(n, _)| !n.is_empty());
-        let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
-        let mut external = Vec::new();
-        for name in crate::opgraph::OpGraph::external_files(&bytes)? {
-            let file = path.parent().unwrap_or(Path::new(".")).join(&name);
-            external.push((name, std::fs::read(&file).map_err(|e| SplitError::io(&file, &e))?));
-        }
-        Ok(Input::Operators { bytes, shapes, graph: std::boxed::Box::new(graph), external })
+        Ok(Input::Operators { path: path.to_path_buf(), shapes, graph: std::boxed::Box::new(graph) })
     }
 
     /// `dyne analyze`: the input's coupling graph.
@@ -309,9 +291,9 @@ impl Input {
             Input::Network { bytes } => crate::blocks::dense_graph(&dense_of(bytes, "model")?, Rational::ONE),
             Input::Body { xml } => crate::entries::mjcf(xml, &BodyCosts::default()).map_err(SplitError::from),
             Input::Graph { graph } => Ok(graph.clone()),
-            Input::Onnx { net, .. } => Ok(net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?.graph),
             // one unit per point of the operator graph: unit p is point p
             Input::Operators { graph, .. } => crate::opcoupling::point_graph(graph, Rational::ONE),
+            Input::Onnx { net, .. } => Ok(net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?.graph),
         }
     }
 }
@@ -411,6 +393,13 @@ impl PartitionSettings {
             shapes.push((String::new(), usizes(d)));
         }
         let policy = crate::fallback::Policy::from_name(&self.fallback).ok_or_else(|| SplitError::bad_input("--fallback", format!("auto or forbid, not {:?}", self.fallback)))?;
+        // a chain of dense layers is read in a stream (inference); every other model, and every model that is to
+        // be trained, as a graph of operators
+        if self.task != "train" {
+            if let Ok(net) = crate::dense_stream::DenseStream::from_onnx_file(path) {
+                return Ok(Input::Onnx { path: path.to_path_buf(), net });
+            }
+        }
         match Input::read_onnx(path, &shapes) {
             // An operator Dyne has no implementation of. With `forbid`, and for training, that is the answer: every
             // such operator is listed. With `auto` the operators may be handed to another runtime as blocks
@@ -634,12 +623,20 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
         Input::Network { bytes } => staged.write("model.dynm", bytes)?,
         Input::Body { xml } => staged.write("body.xml", xml.as_bytes())?,
         Input::Graph { .. } => {}
-        // the model and the files of its weights, under their own names: a link where the file system allows
-        // one, else a copy (never read into memory)
-        Input::Onnx { path, net } => {
-            let name = path.file_name().map(PathBuf::from).unwrap_or_default();
-            let mut files = vec![(path.clone(), name)];
-            files.extend(net.files.iter().filter(|(p, _)| p != path).map(|(p, rel)| (p.clone(), PathBuf::from(rel))));
+        // An ONNX model and the files of its weights go under `model/`, under their own names: a link where the
+        // file system allows one, else a copy (never read into memory). The same for both ways of reading it.
+        Input::Onnx { .. } | Input::Operators { .. } => {
+            let (path, mut files) = match input {
+                Input::Onnx { path, net } => (path, net.files.iter().filter(|(p, _)| p != path).map(|(p, rel)| (p.clone(), PathBuf::from(rel))).collect::<Vec<_>>()),
+                Input::Operators { path, shapes, .. } => {
+                    staged.write("model.shapes", shapes_text(shapes).as_bytes())?;
+                    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+                    let beside = path.parent().unwrap_or(Path::new("."));
+                    (path, crate::opgraph::OpGraph::external_files(&bytes)?.into_iter().map(|rel| (beside.join(&rel), PathBuf::from(rel))).collect())
+                }
+                _ => unreachable!("matched above"),
+            };
+            files.insert(0, (path.clone(), path.file_name().map(PathBuf::from).unwrap_or_default()));
             for (from, rel) in files {
                 let to = staged.path().join(ONNX_DIR).join(rel);
                 if let Some(parent) = to.parent() {
@@ -649,14 +646,6 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
                     std::fs::copy(&from, &to).map_err(|e| SplitError::io(&to, &e))?;
                 }
             }
-        }
-        Input::Operators { bytes, shapes, external, .. } => {
-            staged.write("model.onnx", bytes)?;
-            // weights the model keeps in separate files go next to it, under the same relative names
-            for (name, content) in external {
-                staged.write(name, content)?;
-            }
-            staged.write("model.shapes", shapes_text(shapes).as_bytes())?;
         }
     }
     staged.commit()
@@ -901,10 +890,6 @@ fn exec_error(e: crate::exec::ExecError) -> SplitError {
 /// `dyne run out/`: runs the plan of an output directory. See the module's description for what runs and what
 /// `verify_single` compares. A comparison that does not hold is reported in the result, not as an error.
 pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
-    if let Some(model) = onnx_of(dir)? {
-        let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
-        return run_onnx(&plan, &crate::dense_stream::DenseStream::from_onnx_file(&model)?, settings);
-    }
     // a part whose solver was replaced by a network (`dyne replace --solver`): the mixed run
     if let Some(r) = crate::sn::replace::run_dir(dir, settings.steps, settings.verify_single)? {
         let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
@@ -915,16 +900,28 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
             .collect();
         return Ok(RunReport { values_sha256: digest(&r.values), values: r.values, steps: r.steps, measured, equal_to_single: r.equal_to_single, text: r.text });
     }
+    // An ONNX model: the plan and the model are all the run needs. The coupling graph is not read (for a model of
+    // some thousand points it is by far the largest file of the directory, and reading it was most of the time
+    // of a run). `model.shapes` is there when the model was read as a graph of operators; without it the model
+    // is a dense chain read in a stream.
+    if let Some(model) = onnx_of(dir)? {
+        let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
+        let shapes_path = dir.join("model.shapes");
+        if !shapes_path.exists() {
+            return run_onnx(&plan, &crate::dense_stream::DenseStream::from_onnx_file(&model)?, settings);
+        }
+        if plan.mode != "exact" {
+            return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
+        }
+        let Input::Operators { graph, .. } = Input::read_onnx(&model, &shapes_of(&read_text(&shapes_path)?)?)? else { unreachable!("read_onnx gives an operator graph") };
+        return run_operators(&plan, &graph, settings);
+    }
     let out = read_output(dir)?;
     let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
     let model = if problem_path.exists() {
         Model::Problem(crate::problem_file::read_file(&problem_path).map_err(SplitError::from)?)
     } else if model_path.exists() {
         Model::Network(std::fs::read(&model_path).map_err(|e| SplitError::io(&model_path, &e))?)
-    } else if dir.join("model.onnx").exists() {
-        let shapes = shapes_of(&std::fs::read_to_string(dir.join("model.shapes")).unwrap_or_default())?;
-        let Input::Operators { graph, .. } = Input::read_onnx(&dir.join("model.onnx"), &shapes)? else { unreachable!("read_onnx gives an operator graph") };
-        Model::Operators(graph)
     } else {
         Model::None
     };
