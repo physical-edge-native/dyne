@@ -120,6 +120,61 @@ impl MixedDiffusion {
         Ok(m)
     }
 
+    /// The problem's graph: every unit reads its neighbours across the faces.
+    pub fn problem(&self) -> crate::Problem {
+        let inputs = (0..self.format.len())
+            .map(|v| {
+                let mut ins: Vec<usize> = self.neighbours(v).iter().filter_map(|n| if let Neighbour::Unit(w) = n { Some(*w) } else { None }).collect();
+                ins.sort_unstable();
+                ins.dedup();
+                ins
+            })
+            .collect();
+        let vertex = crate::Vertex { ops: 2.0 * self.faces() as f64 + 2.0, memory: 8, out_bytes: 8, raw_owner: None };
+        crate::Problem { vertices: std::vec![vertex; self.format.len()], inputs, couplings: Vec::new() }
+    }
+
+    /// What `split-actor`'s [`dyne_wire::abi::split::MODEL_HEAT_LINEAR`] is told about the units `own` of one device
+    /// (which must share one number format): the grid, the step, the format and the initial values.
+    pub(crate) fn actor_values(&self, own: &[usize]) -> Vec<(u32, crate::board::Val)> {
+        use crate::board::Val::{Float, Int};
+        use dyne_wire::abi::split::*;
+        let q = own.first().and_then(|&v| self.format[v]);
+        let boundary = match self.boundary {
+            Boundary::Insulated => 0,
+            Boundary::Fixed => 1,
+            Boundary::Periodic => 2,
+        };
+        let mut out = std::vec![
+            (CFG_MODEL, Int(MODEL_HEAT_LINEAR as u64)),
+            (CFG_NX, Int(self.dims[0] as u64)),
+            (CFG_NY, Int(self.dims[1] as u64)),
+            (CFG_NZ, Int(self.dims[2] as u64)),
+            (CFG_NDIM, Int(self.ndim as u64)),
+            (CFG_BOUNDARY, Int(boundary)),
+            (CFG_INT_BITS, Int(q.map_or(0, |q| q.int_bits as u64))),
+            (CFG_FRAC_BITS, Int(q.map_or(0, |q| q.frac_bits as u64))),
+            (CFG_R, Float(self.r)),
+        ];
+        // one value and how often it repeats
+        let mut i = 0;
+        while i < own.len() {
+            let x = self.start(own[i]);
+            let same = own[i..].iter().take_while(|&&v| self.start(v).to_bits() == x.to_bits()).count();
+            out.push((CFG_INIT, Float(x)));
+            if same > 1 {
+                out.push((CFG_INIT_REPEAT, Int(same as u64 - 1)));
+            }
+            i += same;
+        }
+        out
+    }
+
+    /// The number format of unit `v`'s device (`None`: 64-bit floating point).
+    pub fn format(&self, v: usize) -> Option<Q> {
+        self.format[v]
+    }
+
     fn coords(&self, v: usize) -> [usize; 3] {
         [v % self.dims[0], v / self.dims[0] % self.dims[1], v / (self.dims[0] * self.dims[1])]
     }
