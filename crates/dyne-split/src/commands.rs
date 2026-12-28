@@ -614,6 +614,35 @@ impl PartitionSettings {
         self.solve_text().or(self.tolerance.map(|t| format!("tolerance={}\n", t.text())))
     }
 
+    /// What the plan of a split with these settings is built with.
+    pub(crate) fn plan_options(&self, solver: &str) -> PlanOptions {
+        PlanOptions {
+            solver: solver.to_string(),
+            allow_unverified: self.allow_unverified,
+            task: self.task.clone(),
+            train_guarantee: self.train_guarantee.clone(),
+            realtime_tolerance: self.tolerance,
+            ..PlanOptions::default()
+        }
+    }
+
+    /// [`Self::plan_options`] for a problem file.
+    pub(crate) fn problem_options(&self, file: &ProblemFile) -> Result<PlanOptions, SplitError> {
+        // what a run on fixed-point devices will do, for the bound the plan records (it is written only when a
+        // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
+        // itself, and the largest magnitude of an initial value
+        let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
+        let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
+        let mut plan_options = PlanOptions { fixed_point_run, ..self.plan_options("classical") };
+        if let Some(t) = self.solve_tolerance {
+            plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
+        }
+        if let Some(n) = self.solve_max_exchanges {
+            plan_options.max_exchanges = n;
+        }
+        Ok(plan_options)
+    }
+
     /// The optimizer of `--optimizer`.
     fn optimizer(&self) -> Result<crate::train::Optimizer, SplitError> {
         match self.optimizer.as_str() {
@@ -733,14 +762,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
     if settings.solve_text().is_some() && !matches!(input, Input::Problem { file, .. } if file.kind == "poisson") {
         return Err(SplitError::bad_input("--set", "solve_tolerance and solve_max_exchanges are for a problem solved by iteration (poisson)"));
     }
-    let options = |solver: &str| PlanOptions {
-        solver: solver.to_string(),
-        allow_unverified: settings.allow_unverified,
-        task: settings.task.clone(),
-        train_guarantee: settings.train_guarantee.clone(),
-        realtime_tolerance: settings.tolerance,
-        ..PlanOptions::default()
-    };
+    let options = |solver: &str| settings.plan_options(solver);
     let with = |solver: &str| options(solver);
     if settings.task == "train" && realtime {
         return Err(SplitError::mode_unsupported("realtime", "a split for training is made in the exact mode"));
@@ -812,18 +834,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         // the template's fields say the form their run exchanges in (flux for heat, wave and vibration), and the plan
         // is counted in it; `run` checks the plan's form before it runs
         Input::Problem { file, .. } => {
-            // what a run on fixed-point devices will do, for the bound the plan records (it is written only when a
-            // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
-            // itself, and the largest magnitude of an initial value
-            let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
-            let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-            let mut plan_options = PlanOptions { fixed_point_run, ..with("classical") };
-            if let Some(t) = settings.solve_tolerance {
-                plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
-            }
-            if let Some(n) = settings.solve_max_exchanges {
-                plan_options.max_exchanges = n;
-            }
+            let plan_options = settings.problem_options(file)?;
             let part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
             if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
                 // the plan states them on its interfaces, and the run takes them from there
@@ -849,7 +860,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
                 return Err(SplitError::mode_unsupported("realtime", "a dense network read in a stream is split in the exact mode"));
             }
             let analysed = net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?;
-            crate::dense_stream::partition(net, &analysed, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
+            // the model's own data type wins over the devices' number formats
+            let model_dtype = Some(if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 });
+            crate::dense_stream::partition(net, &analysed, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") })
         }
         // a graph given directly: the plan alone, no stability, and nothing in the plan that says how it came here,
         // so that the command and a call of `partition_graph` with `Provenance::direct()` give the same bytes
@@ -1112,6 +1125,39 @@ fn expanded_of(dir: &Path, out: &Output) -> Result<CouplingGraph, SplitError> {
     expanded(&out.graph, std::fs::read(dir.join("model.dynm")).ok().as_deref())
 }
 
+/// What an output directory's plan was made of, for [`verify`].
+fn source_of<'a>(dir: &Path, out: &Output, problem: Option<&'a ProblemFile>) -> Result<crate::verify_rules::Source<'a>, SplitError> {
+    use crate::verify_rules::Source;
+    if crate::sn::run::is_converted(dir) || dir.join(crate::sn::inherit::FILE).exists() {
+        return Ok(Source::Rebuilt);
+    }
+    if let Some(file) = problem {
+        return Ok(Source::Problem { file, replaced: crate::sn::replace::solvers(dir, &out.plan)?.is_some() });
+    }
+    // the record of applying a network again and again is worked out only when the plan has one
+    let recorded = out.plan.guarantees.stability != crate::plan::Stability::default();
+    if let Some(onnx) = onnx_of(dir)? {
+        let shapes = dir.join("model.shapes");
+        // read with the parts that another runtime runs as the plan has them
+        let (dtype, input) = if shapes.exists() {
+            let text = read_text(&shapes)?;
+            let dtype = dtype_of(&*operators_of(&onnx, &text, &out.plan)?);
+            (dtype, if recorded { Some(Input::read_onnx(&onnx, &shapes_of(&text)?)?) } else { None })
+        } else {
+            let net = crate::dense_stream::DenseStream::from_onnx_file(&onnx)?;
+            (if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 }, if recorded { Some(Input::read(&onnx)?) } else { None })
+        };
+        return Ok(Source::Model { dtype: Some(dtype), recurrent: input.and_then(|i| recurrent_stability(&i, true).ok()) });
+    }
+    if dir.join("model.dynm").exists() {
+        let input = Input::read(&dir.join("model.dynm"))?;
+        let Input::Network { bytes } = &input else { unreachable!("a .dynm file is a network") };
+        let dtype = Some(if dense_of(bytes, "model.dynm")?.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 });
+        return Ok(Source::Model { dtype, recurrent: if recorded { recurrent_stability(&input, true).ok() } else { None } });
+    }
+    Ok(if dir.join("body.xml").exists() { Source::Body } else { Source::Direct })
+}
+
 /// `dyne verify out/`: the plan against the graph it was made from and against the files next to it.
 ///
 /// `E_PLAN_VERSION`, or `E_PLAN_INVALID` naming the rule and the place: the plan's exchange settings contradict
@@ -1160,7 +1206,16 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
     let settings = if settings_path.exists() { Some(read_text(&settings_path)?) } else { None };
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
-    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units };
+    let problem = if dir.join("problem.toml").exists() { Some(crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?) } else { None };
+    let source = source_of(dir, &out, problem.as_ref())?;
+    let reconstructs = dir.join("healing.yaml").exists() && crate::heal_cmd::reconstructs(dir, &out.plan.mode)?;
+    let training = if out.plan.task == "train" && dir.join(TASK_FILE).exists() {
+        let (options, _) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
+        Some(options.into_iter().find(|(k, _)| k == "--train-guarantee").map_or("bit_exact".to_string(), |(_, v)| v))
+    } else {
+        None
+    };
+    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref() };
     let rules = crate::verify_rules::check(&out.plan, &given)?;
     for (failed, file) in &out.plan.fallbacks {
         let named = |e: SplitError| SplitError::plan_invalid("REQ-HEAL-1", file.clone(), format!("the plan without {failed}: {}", e.message));
@@ -2685,9 +2740,6 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 Err(e) => return Err(e),
             }
             let input = settings.read_input_on(&path, Some(&devices))?;
-            if option("--fallback").is_some() && !matches!(input, Input::Onnx { .. } | Input::Operators { .. }) {
-                return Err(SplitError::bad_input("--fallback", "it says what happens with an ONNX model's operators that have no implementation here; this input is not an ONNX model"));
-            }
             // `--ai-mode structure-native` converts instead of splitting: its own module, its own output
             if let Some(text) = crate::sn::command::from_command_line(&options, &set, &input, &devices, &settings, &out)? {
                 return Ok(text);
