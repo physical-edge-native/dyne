@@ -254,3 +254,124 @@ fn a_models_own_inputs_come_from_tensor_files_and_its_outputs_go_to_tensor_files
     fails(&["run", s(&out_heat), "--inputs", s(&sets.join("case-1"))], "E_MODE_UNSUPPORTED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two convolutions, a pooling, a global average and a dense layer on an image of `side` rows.
+fn image_model(side: usize) -> Vec<u8> {
+    let constants = [
+        tensor("w", &[8, 3, 3, 3], &numbers(1, 216), false),
+        tensor("v", &[16, 8, 3, 3], &numbers(2, 1152), false),
+        tensor("d", &[4, 16], &numbers(3, 64), false),
+    ];
+    let nodes = [
+        node("Conv", &["x", "w"], "c", &[ints_attr("pads", &[1, 1, 1, 1])]),
+        node("Relu", &["c"], "r", &[]),
+        node("MaxPool", &["r"], "p", &[ints_attr("kernel_shape", &[2, 2]), ints_attr("strides", &[2, 2])]),
+        node("Conv", &["p", "v"], "k", &[ints_attr("pads", &[1, 1, 1, 1])]),
+        node("GlobalAveragePool", &["k"], "g", &[]),
+        node("Flatten", &["g"], "f", &[]),
+        node("Gemm", &["f", "d"], "y", &[int_attr("transB", 1)]),
+    ];
+    model(&nodes, &constants, &[1, 3, side, side], false)
+}
+
+#[test]
+fn a_large_model_is_split_by_rows_and_a_small_one_by_points() {
+    let dir = scratch("grain");
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    // small: the default is one unit per point, as if asked for, and no file names the units
+    let small = dir.join("small.onnx");
+    std::fs::write(&small, image_model(8)).unwrap();
+    let (auto, element, rows) = (dir.join("auto"), dir.join("element"), dir.join("rows"));
+    ok(&["partition", s(&small), "--devices", "3", "-o", s(&auto)]);
+    ok(&["partition", s(&small), "--devices", "3", "--grain", "element", "-o", s(&element)]);
+    assert_eq!(read(&auto.join("plan.json")), read(&element.join("plan.json")));
+    assert_eq!(read(&auto.join("graph.dcg")), read(&element.join("graph.dcg")));
+    assert!(!auto.join("model.units").exists());
+    // the same model by rows: fewer units, the same outputs, and the units' file is checked
+    ok(&["partition", s(&small), "--devices", "3", "--grain", "axis:2", "-o", s(&rows)]);
+    ok(&["verify", s(&rows)]);
+    let plan = read(&rows.join("plan.json"));
+    assert!(plan.contains("position along axis 2 of the inputs, "), "{plan}");
+    assert!(plan.contains("are not counted in the parts' memory"), "{plan}");
+    let by_rows = ok(&["run", s(&rows), "--verify-single"]);
+    assert!(by_rows.contains("bit for bit: yes") && by_rows.contains("part 0 to part "), "{by_rows}");
+    assert_eq!(sha(&by_rows), sha(&ok(&["run", s(&auto)])));
+    ok(&["analyze", s(&small), "--grain", "axis:2", "-o", s(&dir.join("rows.dcg"))]);
+    assert_eq!(read(&dir.join("rows.dcg")), read(&rows.join("graph.dcg")));
+    let units = read(&rows.join("model.units"));
+    for wrong in [String::new(), units.replacen("0 ", "x ", 1), format!("{units}0 1\n"), units.replacen("0 ", "99999999 ", 1)] {
+        std::fs::write(rows.join("model.units"), &wrong).unwrap();
+        fails(&["verify", s(&rows)], "E_BAD_INPUT");
+        fails(&["run", s(&rows)], "E_BAD_INPUT");
+    }
+    // points moved to another unit of the same operator: a possible file, but not the plan's
+    let moved = units.replacen("\n1 ", "\n0 ", 1);
+    assert_ne!(moved, units);
+    std::fs::write(rows.join("model.units"), &moved).unwrap();
+    fails(&["verify", s(&rows)], "E_PLAN_INVALID");
+    fails(&["run", s(&rows)], "E_PLAN_INVALID");
+    // large: rows by default
+    let large = dir.join("large.onnx");
+    std::fs::write(&large, image_model(48)).unwrap();
+    let out = dir.join("large");
+    ok(&["partition", s(&large), "--devices", "3", "-o", s(&out)]);
+    ok(&["verify", s(&out)]);
+    assert!(read(&out.join("plan.json")).contains("one unit per operator and position along axis 2 of the inputs"));
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
+    // training by rows is planned the same way
+    let train = dir.join("train");
+    ok(&["partition", s(&large), "--devices", "2", "--task", "train", "-o", s(&train)]);
+    ok(&["verify", s(&train)]);
+    assert_eq!(read(&train.join("model.units")), read(&out.join("model.units")));
+    // what cannot be meant
+    let none = dir.join("none");
+    for grain in ["axis:4", "axis:", "rows"] {
+        fails(&["partition", s(&small), "--devices", "2", "--grain", grain, "-o", s(&none)], "E_BAD_INPUT");
+    }
+    let dense = dir.join("dense.onnx");
+    std::fs::write(&dense, chain(1.0, 3)).unwrap();
+    assert!(fails(&["partition", s(&dense), "--devices", "2", "--grain", "axis:1", "-o", s(&none)], "E_BAD_INPUT").contains("--grain"));
+    assert!(!none.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Three inputs, a layer that doubles nothing, a rectifier, and `outputs` rows of `gain` times the identity.
+fn chain(gain: f64, outputs: usize) -> Vec<u8> {
+    let identity = |rows: usize, x: f64| (0..rows * 3).map(|i| if i / 3 == i % 3 { x } else { 0.0 }).collect::<Vec<f64>>();
+    let constants = [tensor("a", &[3, 3], &identity(3, 1.0), false), tensor("b", &[outputs, 3], &identity(outputs, gain), false)];
+    let nodes = [node("Gemm", &["x", "a"], "h", &[int_attr("transB", 1)]), node("Relu", &["h"], "r", &[]), node("Gemm", &["r", "b"], "y", &[int_attr("transB", 1)])];
+    model(&nodes, &constants, &[1, 3], false)
+}
+
+#[test]
+fn a_network_applied_again_and_again_needs_a_certified_gain() {
+    let dir = scratch("recurrent");
+    let file = |name: &str, bytes: Vec<u8>| {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        dir.join(name)
+    };
+    let (shrinks, grows, narrow) = (file("shrinks.onnx", chain(0.5, 3)), file("grows.onnx", chain(2.0, 3)), file("narrow.onnx", chain(0.5, 2)));
+    let out = dir.join("out");
+    ok(&["partition", s(&shrinks), "--devices", "2", "--recurrent", "-o", s(&out)]);
+    let plan = read(&out.join("plan.json"));
+    assert!(plan.contains("\"stability\":{\"status\":\"verified\",\"method\":\"small_gain\""), "{plan}");
+    ok(&["verify", s(&out)]);
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
+    // a bound that is not below 1 stops the split, or is recorded when that is allowed
+    let none = dir.join("none");
+    fails(&["partition", s(&grows), "--devices", "2", "--recurrent", "-o", s(&none)], "E_STABILITY_UNVERIFIED");
+    assert!(!none.exists());
+    let allowed = dir.join("allowed");
+    ok(&["partition", s(&grows), "--devices", "2", "--recurrent", "--allow-unverified", "-o", s(&allowed)]);
+    assert!(read(&allowed.join("plan.json")).contains("\"stability\":{\"status\":\"unverified\",\"method\":\"small_gain\""));
+    // without the option the same network has no such record and is split
+    let plain = dir.join("plain");
+    ok(&["partition", s(&grows), "--devices", "2", "-o", s(&plain)]);
+    assert!(!read(&plain.join("plan.json")).contains("small_gain"));
+    // an output that cannot be the next input
+    fails(&["partition", s(&narrow), "--devices", "2", "--recurrent", "-o", s(&none)], "E_BAD_INPUT");
+    // the method does not apply to a model that is not a chain of dense layers
+    let branches = file("sum.onnx", model(&[node("Relu", &["x"], "r", &[]), node("Add", &["x", "r"], "y", &[])], &[], &[1, 4], false));
+    fails(&["partition", s(&branches), "--devices", "2", "--recurrent", "-o", s(&none)], "E_STABILITY_UNVERIFIED");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
