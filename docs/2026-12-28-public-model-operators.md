@@ -1,18 +1,20 @@
 # Operators used by public models exported to ONNX
 
-Status: in progress, 2026-12-28. Five of six models are counted; pi0 follows.
+Status: 2026-12-28. All six models are exported and counted; five exports are checked against their original,
+pi0's is not (ONNX Runtime could not load it in the 15 GiB of the computer used).
 Written by an AI assistant (Claude Code) for issue #561.
 
 Dyne reads ONNX. Before Dyne's own operators are written, this table says which ONNX operators public models
 actually use, so that the operators used by the most models come first (then those with the most
 occurrences). The counts come from the export scripts in `python/dyne_export/` (each writes `export.json` with
 them) and the table from `python -m dyne_export.table`. The counts cover the graph, its subgraphs and local
-functions; none of the five models has a subgraph or a local function.
+functions; none of the six models has a subgraph or a local function.
 
 No model and no weights are stored in this repository. Each model was downloaded from its publisher, exported
-outside the repository, and checked: ONNX Runtime 1.29.0 (CPU, graph optimisations off, one thread) against the
+outside the repository, and (pi0 excepted) checked: ONNX Runtime 1.29.0 (CPU, graph optimisations off, one thread) against the
 original on one input, every element within `|got - expected| <= 1e-4 * (1 + |expected|)`. GraphCast's weights
-are published for non-commercial use; they and the exported file were deleted after counting.
+are published for non-commercial use and pi0's under the terms of its base model; they and the exported files
+were deleted after counting.
 
 ## The models
 
@@ -23,77 +25,79 @@ are published for non-commercial use; they and the exported file were deleted af
 | Depth Anything 3 small | Hugging Face `depth-anything/DA3-SMALL` (revision `e08cab65`), code `ByteDance-Seed/Depth-Anything-3` (commit `3d835ec1`) | `torch.onnx.export` (TorchScript-based, `dynamo=False`), torch 2.8.0 CPU (`dyne_export.depth_anything_3`) | `image` float32 [1, 1, 3, 224, 224] (one view, 16 x 16 patches) | 17 | 3090 | 105.3 MB, 26,179,435 parameters in the graph |
 | GraphCast 1 degree | `GraphCast_small` (1.0 degree, 13 pressure levels, mesh 2to5) from the publisher's storage `dm_graphcast`, SHA-256 `e9438d8a…bc29`; code `google-deepmind/graphcast` tag `v0.1.1` (commit `97d1ad50`) | `jax2onnx.to_onnx` 0.23.0, jax 0.12.1, Python 3.12 (`dyne_export.graphcast`); one 6-hour step of the network; normalisation and the loop over steps stay outside | `grid_node_features` float32 [65160, 1, 183] | 18 | 1421 | 694.4 MB; 35,979,347 learned parameters |
 | SmolVLA | Hugging Face `lerobot/smolvla_base` (revision `5e8d12a6`), code `lerobot` 0.7.1 | `torch.onnx.export` (TorchScript-based, `dynamo=False`), torch 2.12.1 CPU, Python 3.12 (`dyne_export.smolvla`); the prefix (3 camera images, language tokens, state) and ONE denoising step as one graph; the sampling loop stays outside | `images` float32 [1, 3, 3, 512, 512], `lang_tokens` int64 [1, 48], `lang_mask` bool [1, 48], `state` float32 [1, 32], `x_t` float32 [1, 50, 32], `timestep` float32 [1] | 17 | 12943 | 1598.2 MB; 393,496,416 parameters in the graph |
+| pi0 | Hugging Face `lerobot/pi0_base` (revision `6e245399`), code `lerobot` 0.7.1 | `torch.onnx.export` (TorchScript-based, `dynamo=False`, `export_params=False`), torch 2.12.1 CPU, Python 3.12 (`dyne_export.pi0`); the prefix and ONE denoising step as one graph; **not checked against PyTorch** | `images` float32 [1, 3, 3, 224, 224], `lang_tokens` int64 [1, 48], `lang_mask` bool [1, 48], `state` float32 [1, 32], `x_t` float32 [1, 50, 32], `timestep` float32 [1] | 17 | 15667 | 12,519.9 MB; 3,128,992,528 parameters in the graph |
 
-All five use 32-bit floating point for weights and 64-bit integers for indices and shapes (GraphCast also
-32-bit integers; SmolVLA has a boolean input and boolean masks inside).
+All six use 32-bit floating point for weights and 64-bit integers for indices and shapes (GraphCast also
+32-bit integers; SmolVLA and pi0 have a boolean input and boolean masks inside; pi0's constants also include 64-bit floating
+point and 32-bit integers).
 
 ## Operators by model
 
 Sorted by the number of models that use the operator, then by occurrences.
 
-| operator | ResNet-18 | DistilBERT SST-2 | Depth Anything 3 small | GraphCast 1 degree | SmolVLA | models | occurrences |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Add | 8 | 81 | 166 | 204 | 585 | 5 | 1044 |
-| Mul |  | 25 | 281 | 132 | 1356 | 4 | 1794 |
-| Unsqueeze |  | 37 | 121 | 84 | 690 | 4 | 932 |
-| MatMul |  | 48 | 73 | 86 | 576 | 4 | 783 |
-| Reshape |  | 30 | 115 | 107 | 479 | 4 | 731 |
-| Where |  | 6 | 31 | 60 | 614 | 4 | 711 |
-| Cast |  | 6 | 107 | 42 | 489 | 4 | 644 |
-| Equal |  | 6 | 31 | 18 | 511 | 4 | 566 |
-| Concat |  | 30 | 137 | 87 | 293 | 4 | 547 |
-| Div |  | 25 | 80 | 126 | 119 | 4 | 350 |
-| Sub |  | 13 | 20 | 126 | 58 | 4 | 217 |
-| Gather |  | 16 | 150 | 36 | 8 | 4 | 210 |
-| Sqrt |  | 13 | 36 | 42 | 64 | 4 | 155 |
-| Gemm | 1 | 2 | 5 |  | 1 | 4 | 9 |
-| Constant |  | 115 | 1083 |  | 4347 | 3 | 5545 |
-| Expand |  | 6 | 47 |  | 622 | 3 | 675 |
-| ConstantOfShape |  |  | 31 | 6 | 514 | 3 | 551 |
-| Transpose |  | 24 | 49 |  | 373 | 3 | 446 |
-| Slice |  | 1 | 139 |  | 161 | 3 | 301 |
-| Shape |  | 19 | 66 |  | 114 | 3 | 199 |
-| Pow |  | 13 | 28 |  | 122 | 3 | 163 |
-| ScatterND |  |  | 6 | 18 | 110 | 3 | 134 |
-| ReduceMean |  | 26 |  | 42 | 64 | 3 | 132 |
-| Softmax |  | 6 | 12 |  | 67 | 3 | 85 |
-| Conv | 20 |  | 31 |  | 3 | 3 | 54 |
-| ReduceSum |  |  | 1 | 42 | 1 | 3 | 44 |
-| Relu | 17 | 1 | 18 |  |  | 3 | 36 |
-| Identity |  |  | 1 |  | 178 | 2 | 179 |
-| LayerNormalization |  |  | 48 |  | 75 | 2 | 123 |
-| Reciprocal |  |  | 28 |  | 55 | 2 | 83 |
-| Cos |  |  | 26 |  | 56 | 2 | 82 |
-| Sin |  |  | 26 |  | 56 | 2 | 82 |
-| Sigmoid |  |  |  | 43 | 32 | 2 | 75 |
-| Split |  |  | 1 |  | 55 | 2 | 56 |
-| Erf |  | 6 | 12 |  |  | 2 | 18 |
-| Flatten | 1 |  |  |  | 3 | 2 | 4 |
-| Greater |  |  |  | 42 |  | 1 | 42 |
-| ReduceSumSquare |  |  |  | 42 |  | 1 | 42 |
-| IsNaN |  |  |  |  | 36 | 1 | 36 |
-| Tanh |  |  |  |  | 36 | 1 | 36 |
-| Neg |  |  | 35 |  |  | 1 | 35 |
-| Einsum |  |  | 26 |  |  | 1 | 26 |
-| BatchNormalization | 20 |  |  |  |  | 1 | 20 |
-| Max |  |  |  | 18 |  | 1 | 18 |
-| Min |  |  |  | 18 |  | 1 | 18 |
-| And |  |  |  |  | 10 | 1 | 10 |
-| Resize |  |  | 6 |  |  | 1 | 6 |
-| Squeeze |  |  | 5 |  |  | 1 | 5 |
-| CumSum |  |  |  |  | 4 | 1 | 4 |
-| Range |  |  | 4 |  |  | 1 | 4 |
-| GreaterOrEqual |  |  |  |  | 3 | 1 | 3 |
-| Clip |  |  | 2 |  |  | 1 | 2 |
-| ConvTranspose |  |  | 2 |  |  | 1 | 2 |
-| Exp |  |  | 2 |  |  | 1 | 2 |
-| LessOrEqual |  |  |  |  | 2 | 1 | 2 |
-| Tan |  |  | 2 |  |  | 1 | 2 |
-| GlobalAveragePool | 1 |  |  |  |  | 1 | 1 |
-| MaxPool | 1 |  |  |  |  | 1 | 1 |
-| ReduceMin |  |  |  |  | 1 | 1 | 1 |
-| **nodes** | 69 | 555 | 3090 | 1421 | 12943 | | |
-| **operator kinds** | 8 | 24 | 42 | 22 | 41 | | 59 |
+| operator | ResNet-18 | DistilBERT SST-2 | Depth Anything 3 small | GraphCast 1 degree | SmolVLA | pi0 | models | occurrences |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Add | 8 | 81 | 166 | 204 | 585 | 1211 | 6 | 2255 |
+| Unsqueeze |  | 37 | 121 | 84 | 690 | 3051 | 5 | 3983 |
+| Mul |  | 25 | 281 | 132 | 1356 | 1371 | 5 | 3165 |
+| MatMul |  | 48 | 73 | 86 | 576 | 972 | 5 | 1755 |
+| Reshape |  | 30 | 115 | 107 | 479 | 615 | 5 | 1346 |
+| Concat |  | 30 | 137 | 87 | 293 | 766 | 5 | 1313 |
+| Cast |  | 6 | 107 | 42 | 489 | 395 | 5 | 1039 |
+| Where |  | 6 | 31 | 60 | 614 | 78 | 5 | 789 |
+| Equal |  | 6 | 31 | 18 | 511 | 76 | 5 | 642 |
+| Div |  | 25 | 80 | 126 | 119 | 72 | 5 | 422 |
+| Sqrt |  | 13 | 36 | 42 | 64 | 234 | 5 | 389 |
+| Sub |  | 13 | 20 | 126 | 58 | 2 | 5 | 219 |
+| Gather |  | 16 | 150 | 36 | 8 | 5 | 5 | 215 |
+| Gemm | 1 | 2 | 5 |  | 1 | 1 | 5 | 10 |
+| Constant |  | 115 | 1083 |  | 4347 | 4634 | 4 | 10179 |
+| Transpose |  | 24 | 49 |  | 373 | 1244 | 4 | 1690 |
+| Expand |  | 6 | 47 |  | 622 | 77 | 4 | 752 |
+| ConstantOfShape |  |  | 31 | 6 | 514 | 76 | 4 | 627 |
+| Slice |  | 1 | 139 |  | 161 | 146 | 4 | 447 |
+| Shape |  | 19 | 66 |  | 114 | 80 | 4 | 279 |
+| ReduceMean |  | 26 |  | 42 | 64 | 72 | 4 | 204 |
+| Softmax |  | 6 | 12 |  | 67 | 116 | 4 | 201 |
+| Conv | 20 |  | 31 |  | 3 | 3 | 4 | 57 |
+| ReduceSum |  |  | 1 | 42 | 1 | 1 | 4 | 45 |
+| LayerNormalization |  |  | 48 |  | 75 | 165 | 3 | 288 |
+| Pow |  | 13 | 28 |  | 122 |  | 3 | 163 |
+| ScatterND |  |  | 6 | 18 | 110 |  | 3 | 134 |
+| Cos |  |  | 26 |  | 56 | 3 | 3 | 85 |
+| Sin |  |  | 26 |  | 56 | 3 | 3 | 85 |
+| Sigmoid |  |  |  | 43 | 32 | 1 | 3 | 76 |
+| Relu | 17 | 1 | 18 |  |  |  | 3 | 36 |
+| Identity |  |  | 1 |  | 178 |  | 2 | 179 |
+| Tanh |  |  |  |  | 36 | 116 | 2 | 152 |
+| Neg |  |  | 35 |  |  | 71 | 2 | 106 |
+| Reciprocal |  |  | 28 |  | 55 |  | 2 | 83 |
+| Split |  |  | 1 |  | 55 |  | 2 | 56 |
+| Erf |  | 6 | 12 |  |  |  | 2 | 18 |
+| And |  |  |  |  | 10 | 4 | 2 | 14 |
+| CumSum |  |  |  |  | 4 | 4 | 2 | 8 |
+| Flatten | 1 |  |  |  | 3 |  | 2 | 4 |
+| LessOrEqual |  |  |  |  | 2 | 2 | 2 | 4 |
+| Greater |  |  |  | 42 |  |  | 1 | 42 |
+| ReduceSumSquare |  |  |  | 42 |  |  | 1 | 42 |
+| IsNaN |  |  |  |  | 36 |  | 1 | 36 |
+| Einsum |  |  | 26 |  |  |  | 1 | 26 |
+| BatchNormalization | 20 |  |  |  |  |  | 1 | 20 |
+| Max |  |  |  | 18 |  |  | 1 | 18 |
+| Min |  |  |  | 18 |  |  | 1 | 18 |
+| Resize |  |  | 6 |  |  |  | 1 | 6 |
+| Squeeze |  |  | 5 |  |  |  | 1 | 5 |
+| Range |  |  | 4 |  |  |  | 1 | 4 |
+| GreaterOrEqual |  |  |  |  | 3 |  | 1 | 3 |
+| Clip |  |  | 2 |  |  |  | 1 | 2 |
+| ConvTranspose |  |  | 2 |  |  |  | 1 | 2 |
+| Exp |  |  | 2 |  |  |  | 1 | 2 |
+| Tan |  |  | 2 |  |  |  | 1 | 2 |
+| GlobalAveragePool | 1 |  |  |  |  |  | 1 | 1 |
+| MaxPool | 1 |  |  |  |  |  | 1 | 1 |
+| ReduceMin |  |  |  |  | 1 |  | 1 | 1 |
+| **nodes** | 69 | 555 | 3090 | 1421 | 12943 | 15667 | | |
+| **operator kinds** | 8 | 24 | 42 | 22 | 41 | 33 | | 59 |
 
 ## Notes
 
@@ -125,7 +129,7 @@ Sorted by the number of models that use the operator, then by occurrences.
   from, which is why it is larger than its 36 million parameters. The check used a real example input
   (ERA5, 2022-01-01, normalised), largest absolute difference 1.2e-4 on values up to 49.7. The adapted script
   in `python/dyne_export/` has not been run again since it was adapted from the one that made these counts
-  (the same holds for the SmolVLA script at the time of writing). The mesh has 10,242 vertices and 81,900
+  (the SmolVLA script was run again in its adapted form and passes; the pi0 script was not). The mesh has 10,242 vertices and 81,900
   directed edges (all six levels merged); the script writes it to `mesh_places.txt`.
 - **SmolVLA.** The published checkpoint stores part of its weights in 16 bits (bfloat16); the script widens
   everything to 32 bits before the export. Two exporter defects are worked around in the script without
@@ -134,6 +138,20 @@ Sorted by the number of models that use the operator, then by occurrences.
   boolean mask. The policy has 450,046,176 parameters; the parts this pass does not reach are not in the graph.
   Largest absolute difference to PyTorch 3.9e-6 on values up to 4.7. Most `Equal`, `Where`, `Expand`,
   `ConstantOfShape`, `Shape` and `Constant` nodes are mask and shape arithmetic left by tracing.
+- **pi0.** The checkpoint is 14 GB of 32-bit values, more than the memory of the computer used (15 GiB) can
+  hold twice. The script builds the model with empty parameters, maps the checkpoint, exports the graph alone
+  and then points the graph's parameters at one separate file written in a stream. Because the exporter did
+  not hold the weights it folded no constants: every dense layer is `Transpose` of its weight and `MatMul`,
+  which is why `Transpose` and `Unsqueeze` are so frequent. The graph passes the ONNX checker and strict shape
+  inference, but ONNX Runtime 1.29.0 could not load it in 15 GiB (it keeps separate weights as private
+  memory), so **the export is not compared with PyTorch**; that needs a computer with about 32 GiB. No file
+  of the base model's gated repository was needed.
+- **Depth Anything 3 large (1.1)** was exported with the same script and checked (largest absolute difference
+  1.8e-4, within the rule): 4865 nodes and the same operator kinds as the small model, with more occurrences.
+  It is not a column of the table. Its licence is stated differently in two official places (the model card
+  and the code's README); it was treated as non-commercial and deleted after counting.
+- **Operators of Dyne's first list that none of the six models uses:** `AveragePool`, `Elu`, `LeakyRelu`, and
+  `Gelu` as an operator (GELU always arrives as `Erf`, `Tanh` or their decomposition).
 - **Batched `MatMul`.** In DistilBERT and Depth Anything 3 small, `MatMul` multiplies tensors of three and four
   dimensions (attention), not only matrices.
 
@@ -148,12 +166,14 @@ python -m dyne_export.depth_anything_3 --code-src Depth-Anything-3/src --config 
 python -m dyne_export.graphcast --code graphcast --checkpoint params.npz --example example.nc \
     --stats stats --out exported/graphcast
 python -m dyne_export.smolvla --checkpoint smolvla_base --out exported/smolvla
+python -m dyne_export.pi0 --checkpoint pi0_base --out exported/pi0 --skip-check
 python -m dyne_export.table "ResNet-18=exported/resnet18/export.json" \
     "DistilBERT SST-2=exported/distilbert/export.json" "Depth Anything 3 small=exported/da3-small/export.json" \
-    "GraphCast 1 degree=exported/graphcast/export.json" "SmolVLA=exported/smolvla/export.json"
+    "GraphCast 1 degree=exported/graphcast/export.json" "SmolVLA=exported/smolvla/export.json" \
+    "pi0=exported/pi0/export.json"
 ```
 
 Tools used here: Python 3.13.18, onnx 1.24.0, onnxruntime 1.29.0, numpy 2.5.5 (2.2.6 with torch 2.8.0);
 for Depth Anything 3: torch 2.8.0+cpu, omegaconf 2.4.0, safetensors 0.8.0, einops 0.8.2, addict 2.4.0;
 for GraphCast: Python 3.12, jax 0.12.1, dm-haiku 0.0.17, jax2onnx 0.23.0, xarray 2024.11.0, pandas 2.2.3;
-for SmolVLA: Python 3.12, torch 2.12.1+cpu, lerobot 0.7.1, transformers 5.22.2.
+for SmolVLA and pi0: Python 3.12, torch 2.12.1+cpu, lerobot 0.7.1, transformers 5.22.2, accelerate 1.16.0.

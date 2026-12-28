@@ -333,12 +333,12 @@ fn the_command_splits_and_runs_a_model_with_its_weights_in_a_separate_file() {
     assert_eq!(stats.split("\"values_bits\":[").nth(1).unwrap().split(']').next().unwrap().split(',').count(), 69);
     let verified = main(&args(&["verify", o]));
     assert!(verified.is_ok(), "{:?}", verified.map_err(|e| e.to_json()));
-    // a model that is not a chain of dense layers is still refused, with the reason
-    let conv = dir.join("flatten.onnx");
-    std::fs::write(&conv, dense_files::single_node_model("Flatten")).unwrap();
-    let e = main(&args(&["partition", conv.to_str().unwrap(), "--devices", y, "-o", dir.join("out2").to_str().unwrap()])).unwrap_err();
-    assert_eq!(e.code, ErrorCode::BadInput, "{}", e.to_json());
-    assert!(!dir.join("out2").exists());
+    // a model that is not a chain of dense layers goes the operator graph's way, a dense chain the streamed way
+    let other = dir.join("flatten.onnx");
+    std::fs::write(&other, dense_files::single_node_model("Flatten")).unwrap();
+    assert!(matches!(dyne_split::commands::Input::read(&other), Ok(dyne_split::commands::Input::Operators { .. })));
+    let again = write_model(&dir.join("in2"), "net.onnx", &layers, false, 9, Place::Inside);
+    assert!(matches!(dyne_split::commands::Input::read(&again), Ok(dyne_split::commands::Input::Onnx { .. })));
 }
 
 /// The command on a model above the edge limit (2^20 weights): split on runs of rows, run, and checked on the
