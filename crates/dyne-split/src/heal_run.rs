@@ -94,6 +94,13 @@ pub trait Stepper {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
         Ok((self.step(step, state, table)?, false))
     }
+    /// Whether the computation goes on while a device is missing, in the exact mode too: an iteration, which
+    /// reaches the same solution from any values. The missing units keep their last values, and the plan given to
+    /// [`Stepper::step_plan`] then has no global component (a sum of all parts cannot be formed). `false`: the
+    /// run waits until every device is there or the plan was switched.
+    fn goes_on_without_all(&self) -> bool {
+        false
+    }
     /// The time one step stands for, in seconds: a message's latency divided by it is its delay in steps. `None`:
     /// not known, and messages are never late.
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
@@ -118,6 +125,37 @@ fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> 
         return Err(SplitError::mode_unsupported("self-healing run", "a problem with a voxel file cannot yet be run under self-healing"));
     }
     Ok(())
+}
+
+/// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one iteration, the correction of the
+/// global component and one sweep ([`crate::global::Iteration`]). It goes on while a device is missing.
+pub struct IterationStepper {
+    pub iteration: crate::global::Iteration,
+    /// The grid's dimensions with more than one point, for the values fixed outside the grid.
+    pub axes: usize,
+    /// The global component's actor is gone: no corrections, though its device is up.
+    pub actor_stopped: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Stepper for IterationStepper {
+    fn units(&self) -> usize {
+        self.iteration.units()
+    }
+    fn initial(&self) -> Vec<f64> {
+        vec![0.0; self.iteration.units()]
+    }
+    fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
+        self.iteration.round(state, table, false)
+    }
+    fn step_plan(&self, _step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        Ok((self.iteration.round(state, table, plan.global.is_some() && !self.actor_stopped.get())?, false))
+    }
+    fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
+        vec![0.0; (2 * self.axes).saturating_sub(self.iteration.inputs(unit))]
+    }
+    fn goes_on_without_all(&self) -> bool {
+        true
+    }
 }
 
 /// The transport of a quantity by a flow (`advection_upwind`) as a [`Stepper`]. The velocity follows the
@@ -621,6 +659,21 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         &self.record
     }
 
+    /// Whether the device of the plan's global component is down.
+    fn global_down(&self) -> bool {
+        self.plan().global.as_ref().is_some_and(|g| !self.up.get(&g.device).copied().unwrap_or(false))
+    }
+
+    /// Whether every device the running plan needs is there.
+    pub fn complete(&self) -> bool {
+        !self.global_down() && !self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty())
+    }
+
+    /// The exchanges of the running plan.
+    pub fn table(&self) -> &ExchangeTable {
+        &self.table
+    }
+
     /// The mode of the plan: `exact` or `realtime`.
     pub fn mode(&self) -> &str {
         &self.mode
@@ -1023,8 +1076,19 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // the exact mode waits for every device of the plan; the realtime mode goes on with the last values
         // (a suspended unit has no device to wait for)
         let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
-        if missing && self.mode != "realtime" {
+        let goes_on = self.stepper.goes_on_without_all();
+        if missing && self.mode != "realtime" && !goes_on {
             return Ok(Progress::Waiting);
+        }
+        let missing = missing || (goes_on && self.global_down());
+        // without all parts and the global component there is no correction
+        let without_global = (goes_on && missing && self.plan().global.is_some()).then(|| {
+            let mut plan = self.plan().clone();
+            plan.global = None;
+            plan
+        });
+        if without_global.is_some() {
+            self.open_degraded("no_global", Vec::new());
         }
         let s = self.step;
         // saves and sums are taken of the state before the step
@@ -1068,7 +1132,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.flight = Some(flight);
                 (after, false)
             }
-            None => self.stepper.step_plan(s, &before, &self.table, &self.prepared.partitioned.plan, &self.prepared.partitioned.demand)?,
+            None => self.stepper.step_plan(s, &before, &self.table, without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
         };
         if other_way && !self.other_way {
             self.stats.direction_switches.push(s);
