@@ -1,0 +1,112 @@
+//! `dyne partition --actor` with the built solver (issue #561): every part on a microcontroller gets a module of
+//! its own, `dyne verify` checks it, and `dyne run --verify-single` runs the modules on simulated boards.
+//!
+//! Build the solver first: `cargo build --release --target wasm32-unknown-unknown`.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+use std::path::{Path, PathBuf};
+
+const ACTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/split_actor.wasm");
+
+fn dyne(args: &[&str]) -> Result<String, String> {
+    dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_json())
+}
+
+fn ok(args: &[&str]) -> String {
+    dyne(args).unwrap_or_else(|e| panic!("dyne {args:?}: {e}"))
+}
+
+fn fails(args: &[&str], code: &str) {
+    let e = dyne(args).expect_err("an error");
+    assert!(e.contains(&format!("\"code\":\"{code}\"")), "dyne {args:?}: {e}");
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-actor-command-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn map(formats: [&str; 3], last: &str) -> String {
+    let devices: Vec<String> = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: {}, numeric: {f}}}\n", if i == 2 { last } else { "mcu" })).collect();
+    format!("networks:\n  - {{id: radio, kind: wireless, devices: [m0, m1, m2]}}\ndevices:\n{}", devices.concat())
+}
+
+#[test]
+fn parts_on_microcontrollers_are_modules_that_give_the_runs_values() {
+    let dir = scratch("modules");
+    let actor = std::fs::read(ACTOR).expect("build the solver first: cargo build --release --target wasm32-unknown-unknown");
+    let start: Vec<u8> = (0..60).flat_map(|p| (((p * 7 + 3) % 11) as f64 / 11.0).to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &start).unwrap();
+    let problem = |kind: &str, coefficients: &str| {
+        format!(
+            "[problem]\nkind = \"{kind}\"\ngrid = [10, 6]\nspacing = 0.1\ndt = 0.0025\nsteps = 40\n[coefficients]\n{coefficients}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n",
+            dyne_split::sha256::sha256_hex(&start)
+        )
+    };
+    let (file, devices) = (dir.join("problem.toml"), dir.join("device.yaml"));
+    let cases = [("heat", "alpha = 0.5", ["f64"; 3]), ("wave", "c = 1.0", ["f64"; 3]), ("vibration", "k = 1000\nm = 1", ["f64"; 3]), ("heat", "alpha = 0.5", ["q15.16", "f64", "q7.24"])];
+    for (n, (kind, coefficients, formats)) in cases.into_iter().enumerate() {
+        std::fs::write(&file, problem(kind, coefficients)).unwrap();
+        std::fs::write(&devices, map(formats, "mcu")).unwrap();
+        let out = dir.join(format!("out-{n}"));
+        let text = ok(&["partition", s(&file), "--devices", s(&devices), "--actor", ACTOR, "-o", s(&out)]);
+        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        for part in 0..3 {
+            let name = format!("parts/part-{part:04}.wasm");
+            assert!(text.contains(&name) && plan.contains(&format!("\"artifact\":\"{name}\"")), "{text}{plan}");
+            let module = std::fs::read(out.join(&name)).unwrap();
+            assert!(module.len() > actor.len() && plan.contains(&dyne_split::sha256::sha256_hex(&module)));
+            assert!(!out.join(format!("parts/part-{part:04}.json")).exists());
+        }
+        ok(&["verify", s(&out)]);
+        let ran = ok(&["run", s(&out), "--verify-single"]);
+        assert!(ran.contains("the parts' modules on simulated boards give the same values bit for bit: yes\n"), "{ran}");
+        assert!(ran.trim_end().ends_with(": yes"), "{ran}");
+        // a module is not a description that can be exchanged for another, and a changed one is found
+        fails(&["replace", s(&out), "--part", "0", "--artifact", s(&file)], "E_MODE_UNSUPPORTED");
+        std::fs::write(out.join("parts/part-0001.wasm"), &actor).unwrap();
+        fails(&["verify", s(&out)], "E_PLAN_INVALID");
+        fails(&["run", s(&out), "--verify-single"], "E_PLAN_INVALID");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_without_the_solver_has_no_artifact_and_the_others_keep_theirs() {
+    let dir = scratch("without");
+    let (file, devices) = (dir.join("problem.toml"), dir.join("device.yaml"));
+    std::fs::write(&file, "[problem]\nkind = \"heat\"\ngrid = [30]\nspacing = 0.1\ndt = 0.0025\nsteps = 20\n[coefficients]\nalpha = 0.5\n").unwrap();
+    std::fs::write(&devices, map(["f64"; 3], "cpu").replace("class: mcu", "class: mcu, flops: 1000000000").replace("class: cpu", "class: cpu, flops: 1000000000")).unwrap();
+    for more in [&[][..], &["--recovery", "rollback"][..]] {
+        let out = dir.join(format!("out-{}", more.len()));
+        let mut args = vec!["partition", s(&file), "--devices", s(&devices), "-o", s(&out)];
+        args.extend(more);
+        let text = ok(&args);
+        assert_eq!(text.matches("has no artifact: the built solver for microcontrollers was not given (--actor FILE)").count(), 2, "{text}");
+        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        assert_eq!((plan.matches("\"artifact\":null").count(), plan.matches("\"artifact\":\"parts/part-").count()), (2, 1), "{plan}");
+        ok(&["verify", s(&out)]);
+        assert!(ok(&["run", s(&out), "--verify-single"]).trim_end().ends_with("equal to one device bit for bit: yes"));
+        // the self-healing run makes the split again and compares the splits, not the artifacts
+        std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+        assert!(ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"]).contains("bit for bit: yes"));
+        // mixed: the microcontrollers get modules, the computer keeps its description
+        args.extend(["--actor", ACTOR]);
+        let mixed = dir.join(format!("mixed-{}", more.len()));
+        args[5] = s(&mixed);
+        ok(&args);
+        let plan = std::fs::read_to_string(mixed.join("plan.json")).unwrap();
+        assert_eq!((plan.matches(".wasm\"").count(), plan.matches(".json\"").count() >= 1), (2, true), "{plan}");
+        ok(&["verify", s(&mixed)]);
+        assert!(ok(&["run", s(&mixed), "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"]).contains("bit for bit: yes"));
+    }
+    fails(&["partition", s(&file), "--devices", s(&devices), "--actor", s(&dir.join("absent.wasm")), "-o", s(&dir.join("none"))], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

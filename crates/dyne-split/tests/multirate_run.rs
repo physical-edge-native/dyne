@@ -170,10 +170,11 @@ fn a_table_that_cuts_the_block_and_an_instance_without_the_setting_are_refused()
     assert_eq!(e.code, ErrorCode::PlanInvalid);
 }
 
-/// No run computes a problem with fast places in whole steps: every run that takes whole steps only refuses it.
+/// No run computes a problem with fast places in whole steps: the built-in run takes the small steps by itself, and
+/// every other run refuses the problem.
 /// (With whole steps the values blow up, equally on one device and on several.)
 #[test]
-fn runs_with_whole_steps_refuse_the_problem() {
+fn every_run_takes_the_small_steps_or_refuses() {
     use dyne_split::builtin_run::{run_builtin, run_builtin_from, run_builtin_plan, run_builtin_single, BuiltinState};
     use dyne_split::fixed_run::MixedDiffusion;
     use dyne_split::realtime_run::{run_builtin_realtime, RealtimeOptions};
@@ -189,14 +190,18 @@ fn runs_with_whole_steps_refuse_the_problem() {
     assert_eq!(p.plan.guarantees.stability.method, "multirate-local-cfl");
     let table = p.plan.exchange_table(&p.demand).unwrap();
     let in_time = |_: usize, s: u64| Some(s);
+    let expected = run_heat_multirate_single(&inst, &initial, 60).unwrap();
+    assert!(expected[59].iter().all(|x| x.abs() < 10.0));
+    assert_eq!(run_builtin_single("heat", &inst, &initial, 60).unwrap(), expected);
+    assert_eq!(run_builtin("heat", &inst, &initial, None, 60).unwrap().states, expected);
+    let planned = run_builtin_plan("heat", &inst, &initial, &p.plan, &p.demand, 60).unwrap();
+    assert_eq!(planned.states, expected);
+    assert!(planned.measured.iter().any(|m| m.bytes > 0));
     let codes = [
-        run_builtin("heat", &inst, &initial, Some(&table), 5).unwrap_err().code,
-        run_builtin_plan("heat", &inst, &initial, &p.plan, &p.demand, 5).unwrap_err().code,
-        run_builtin_single("heat", &inst, &initial, 5).unwrap_err().code,
         run_builtin_from("heat", &inst, &BuiltinState::initial("heat", &initial), Some(&table), 5).unwrap_err().code,
         run_builtin_realtime("heat", &inst, &initial, &table, 5, &RealtimeOptions { tolerance: 1.0, arrival: &in_time }).unwrap_err().code,
     ];
-    assert_eq!(codes, [ErrorCode::ModeUnsupported; 5]);
+    assert_eq!(codes, [ErrorCode::ModeUnsupported; 2]);
     // uniform coefficients, stable only in small steps
     for (kind, coefficients) in [("heat", "alpha = 0.6"), ("anisotropic_diffusion", "alpha_x = 0.6\nalpha_y = 0.6")] {
         let file = dyne_split::problem_file::parse(&format!(

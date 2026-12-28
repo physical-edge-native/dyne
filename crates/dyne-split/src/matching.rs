@@ -860,6 +860,8 @@ struct Ctx<'a> {
     /// what trying every choice of run ends gave for an order of the groups and an order of the devices
     #[allow(clippy::type_complexity)]
     runs_memo: core::cell::RefCell<BTreeMap<(Vec<usize>, Vec<usize>), Option<(Vec<usize>, Objective)>>>,
+    /// the assignments the candidate builders evaluated, with their objectives (see [`Ctx::key_once`])
+    evaluated: core::cell::RefCell<BTreeMap<Vec<u32>, Option<Objective>>>,
     /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
     furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
 }
@@ -1278,6 +1280,21 @@ impl<'a> Ctx<'a> {
     fn key(&self, dev_of_block: &[usize]) -> Option<Objective> {
         self.eval(dev_of_block).map(|e| e.objective)
     }
+
+    /// [`Ctx::key`] for the candidate builders, which come to the same assignment by several ways: an assignment
+    /// evaluated before is not evaluated again (up to a bounded store, about 32 MB).
+    fn key_once(&self, dev_of_block: &[usize]) -> Option<Objective> {
+        let packed: Vec<u32> = dev_of_block.iter().map(|&d| d as u32).collect();
+        if let Some(o) = self.evaluated.borrow().get(&packed) {
+            return o.clone();
+        }
+        let o = self.key(dev_of_block);
+        let mut store = self.evaluated.borrow_mut();
+        if (store.len() + 1).saturating_mul(packed.len()) <= 8_000_000 {
+            store.insert(packed, o.clone());
+        }
+        o
+    }
 }
 
 /// The place of a mandatory rule in the order in which the rules are looked at when no assignment keeps them
@@ -1647,8 +1664,9 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
         }
     }
     let cuts = proportional_cuts(ctx, order, devs, weight);
-    consider(&cuts, &mut best);
-    best
+    let mut a = runs_assign(order, devs, &cuts);
+    ctx.repair(&mut a);
+    ctx.key_once(&a).map(|o| (a, o))
 }
 
 fn ctx_limit(ctx: &Ctx) -> u64 {
@@ -1666,7 +1684,7 @@ fn ctx_limit(ctx: &Ctx) -> u64 {
 /// devices, plus the bytes between each half and the blocks outside times the cheapest path to those blocks'
 /// devices. So a half goes next to the blocks whose devices it reaches cheaply. `only` restricts the choice to
 /// one order.
-fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool) -> Option<Vec<usize>> {
+fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool, tied: &mut bool) -> Option<Vec<usize>> {
     let nb = ctx.blocks.len();
     if chain.len() > nb {
         return None;
@@ -1705,6 +1723,7 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
             let (ci, ck) = (hop_cost(ctx.supply, devs[i - 1], devs[i]), hop_cost(ctx.supply, devs[k - 1], devs[k]));
             let (di, dk) = ((2 * i).abs_diff(mid2), (2 * k).abs_diff(mid2));
             // equally expensive and equally near the middle: the earlier place, or the later one when asked
+            *tied |= ci == ck && di == dk && i != k;
             if ci > ck || (ci == ck && (di < dk || (later && di == dk))) {
                 k = i;
             }
@@ -1772,6 +1791,10 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
                             _ => continue,
                         };
                         cost = cost.saturating_add(amount.saturating_mul(per_byte));
+                    }
+                    // no better than the best way so far: the rest cannot make it better
+                    if best.as_ref().is_some_and(|(c, _, _)| cost >= *c) {
+                        break;
                     }
                 }
                 for &b in &set {
@@ -2360,6 +2383,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         pair_lat,
         evals: core::cell::Cell::new(0),
         runs_memo: core::cell::RefCell::new(BTreeMap::new()),
+        evaluated: core::cell::RefCell::new(BTreeMap::new()),
         furthest: core::cell::RefCell::new(None),
     })
 }
@@ -2542,11 +2566,16 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         for (dname, devs) in &dev_orders {
             // halving along the order with the fewest bytes across at each level, and along each order alone
             for only in core::iter::once(None).chain((0..orders.len()).map(Some)) {
+                let mut tied = false;
                 for later in [false, true] {
-                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later) {
+                    if later && !tied {
+                        // there were no equal places to choose between: the same halving again
+                        continue;
+                    }
+                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later, &mut tied) {
                         ctx.repair(&mut a);
                         if pinned_ok(&a) {
-                            if let Some(o) = ctx.key(&a) {
+                            if let Some(o) = ctx.key_once(&a) {
                                 let along = only.map_or("the order with the fewest bytes across".to_string(), |k| orders[k].0.clone());
                                 let side = if later { ", device chain cut at the later of equal places" } else { "" };
                                 add(format!("recursive halving by {along}{side}, {dname}, {sized}"), a, o, cands);

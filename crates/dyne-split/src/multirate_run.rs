@@ -25,8 +25,9 @@
 //! other part sends its value. The split run and [`run_heat_multirate_single`] do the same additions in the same
 //! order, so their states are equal bit for bit.
 //!
-//! The runs that take whole steps only ([`crate::builtin_run`] and the others) refuse an instance that has fast
-//! places ([`crate::template::whole_steps_only`]); `dyne run` calls this one for it.
+//! [`crate::builtin_run::run_builtin`] and [`crate::builtin_run::run_builtin_single`] come here by themselves when
+//! the instance has fast places; the runs that take whole steps only refuse such an instance
+//! ([`crate::template::whole_steps_only`]).
 //!
 //! Limits: `heat` only; no solid cells; the exchange every step.
 
