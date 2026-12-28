@@ -182,12 +182,7 @@ pub fn plan_blocks(
 ) -> Result<(BlockGrid, crate::plan::Partitioned), SplitError> {
     let blocks = BlockGrid::new(instance, edge)?;
     let graph = block_graph(instance, &blocks)?;
-    let check = crate::template::check_stability(&crate::template::equations::lbm(), instance, options.allow_unverified)?;
-    let mut stability = crate::plan::Stability { status: if check.verified { "verified" } else { "unverified" }.into(), method: "explicit_step_limit".into(), evidence: Vec::new() };
-    for e in &check.evidence {
-        stability.evidence.push((format!("field {}: {}", e.field, e.quantity), e.value.text()));
-        stability.evidence.push((format!("field {}: limit ({})", e.field, if e.above { "must be above" } else { "must not exceed" }), e.limit.text()));
-    }
+    let (stability, _) = crate::plan::instance_stability(&crate::template::equations::lbm(), instance, options.allow_unverified)?;
     let [x, y, z] = blocks.counts;
     let note = format!("a unit is a block of at most {edge} x {edge} x {edge} cells: {x} x {y} x {z} blocks for {} x {} x {} cells", blocks.grid[0], blocks.grid[1], blocks.grid[2]);
     let provenance = crate::plan::Provenance {

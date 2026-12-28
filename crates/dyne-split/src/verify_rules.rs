@@ -188,9 +188,7 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
         differs("REQ-EX-1", "guarantees.equivalence".to_string(), &(g.equivalence.as_str(), &g.equivalence_reference, &g.equivalence_tolerance), &("bit_exact", &None, &None))?;
         differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation.len(), &0)?;
         if let Source::Model { dtype, recurrent } = given.source {
-            if g.stability != Stability::default() {
-                differs("REQ-ST-1", "guarantees.stability".to_string(), &Some(&g.stability), &recurrent.as_ref())?;
-            }
+            differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &recurrent.clone().unwrap_or_else(|| Stability::of_network(&plan.task)))?;
             for p in &plan.parts {
                 let target = devices.iter().find(|d| d.id == p.device).map(|d| crate::device_graph::target_numeric(d.numeric, *dtype).name());
                 differs("REQ-MAP-3", format!("parts[{}].target", p.id), &Some(&p.target.1), &target.as_ref())?;
@@ -284,8 +282,8 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
         Source::Model { dtype, recurrent } => {
             let mut o = PlanOptions { model_dtype: *dtype, ..settings.plan_options("neural") };
             // the split says which of the two it is; a record of repeated use must be the one the network gives
-            if plan.guarantees.stability != Stability::default() {
-                o.stability = recurrent.clone().unwrap_or_default();
+            if let Some(r) = recurrent {
+                o.stability = r.clone();
             }
             o
         }

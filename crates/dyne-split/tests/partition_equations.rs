@@ -313,6 +313,25 @@ fn an_unverifiable_field_stops_unless_allowed() {
     let allowed = PlanOptions { allow_unverified: true, ..PlanOptions::default() };
     let p = partition_instance(&t, &instance(&[8, 8]), &devices, &Settings::default(), &allowed).unwrap();
     assert_eq!(p.plan.guarantees.stability.status, "unverified");
+
+    // a second field without a condition is not covered by the first one's
+    let mut two = equations::heat();
+    let mut second = two.fields[0].clone();
+    second.stability.clear();
+    two.fields.push(second);
+    let p = partition_instance(&two, &instance(&[8, 8]), &devices, &Settings::default(), &allowed).unwrap();
+    let st = &p.plan.guarantees.stability;
+    assert_eq!(st.status, "unverified", "{st:?}");
+    assert!(st.evidence.iter().any(|(k, v)| k == "field 1: condition" && v.starts_with("not known")), "{st:?}");
+}
+
+/// A field that needs no step limit is verified, and the record says why instead of `not_checked` (REQ-ST-1).
+#[test]
+fn a_field_without_a_step_limit_says_so() {
+    let p = split(&equations::poisson(), &[8, 8], ROOM);
+    let st = &p.plan.guarantees.stability;
+    assert_eq!((st.status.as_str(), st.method.as_str()), ("verified", "no_step_limit"));
+    assert!(st.evidence.iter().any(|(k, _)| k == "field 0: condition"), "{st:?}");
 }
 
 /// With a power budget, the path of least power between two devices is tried before the split is refused for

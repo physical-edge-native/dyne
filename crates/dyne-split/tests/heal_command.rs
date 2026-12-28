@@ -83,6 +83,16 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     let plan = read(&out.join("plan.json"));
     assert!(plan.contains("{\"failed_device\":\"b\",\"plan\":\"fallback/without-b.json\"}"), "{plan}");
     assert!(plan.contains("\"checkpoint_on\":[\"a\"]"));
+    // the split that takes over has the same guarantee of stability as the one before (REQ-ST-4)
+    let stability = |plan: &str| plan.split("\"stability\":").nth(1).unwrap().split("]}").next().unwrap().to_string();
+    assert!(stability(&plan).contains("\"status\":\"verified\""), "{plan}");
+    for lost in ["a", "b", "c"] {
+        let file = out.join("fallback").join(format!("without-{lost}.json"));
+        if file.exists() {
+            assert_eq!(stability(&read(&file)), stability(&plan), "{lost}");
+        }
+    }
+    assert!(out.join("fallback/without-b.json").exists());
     // the ordinary check, and the check of one fallback plan
     ok(&["verify", s(&out)]);
     let v = ok(&["verify", s(&out), "--plan", "fallback/without-b.json"]);

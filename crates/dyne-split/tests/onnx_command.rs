@@ -370,7 +370,12 @@ fn a_network_applied_again_and_again_needs_a_certified_gain() {
     // without the option the same network has no such record and is split
     let plain = dir.join("plain");
     ok(&["partition", s(&grows), "--devices", "2", "-o", s(&plain)]);
-    assert!(!read(&plain.join("plan.json")).contains("small_gain"));
+    let once = read(&plain.join("plan.json"));
+    assert!(once.contains("\"stability\":{\"status\":\"not_applicable\",\"method\":\"single_pass\""), "{once}");
+    ok(&["verify", s(&plain)]);
+    // a record that claims more than is known is refused
+    std::fs::write(plain.join("plan.json"), once.replace("\"status\":\"not_applicable\"", "\"status\":\"verified\"")).unwrap();
+    fails(&["verify", s(&plain)], "E_PLAN_INVALID");
     // an output that cannot be the next input
     fails(&["partition", s(&narrow), "--devices", "2", "--recurrent", "-o", s(&none)], "E_BAD_INPUT");
     // the method does not apply to a model that is not a chain of dense layers

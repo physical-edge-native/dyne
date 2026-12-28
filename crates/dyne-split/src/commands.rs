@@ -639,6 +639,7 @@ impl PartitionSettings {
             task: self.task.clone(),
             train_guarantee: self.train_guarantee.clone(),
             realtime_tolerance: self.tolerance,
+            stability: if solver == "neural" { crate::plan::Stability::of_network(&self.task) } else { Default::default() },
             ..PlanOptions::default()
         }
     }
@@ -1176,7 +1177,7 @@ fn source_of<'a>(dir: &Path, out: &Output, problem: Option<&'a ProblemFile>) -> 
         return Ok(Source::Problem { file, replaced: crate::sn::replace::solvers(dir, &out.plan)?.is_some() });
     }
     // the record of applying a network again and again is worked out only when the plan has one
-    let recorded = out.plan.guarantees.stability != crate::plan::Stability::default();
+    let recorded = out.plan.guarantees.stability.method == crate::sn::stability::METHOD;
     if let Some(onnx) = onnx_of(dir)? {
         let shapes = dir.join("model.shapes");
         // read with the parts that another runtime runs as the plan has them
