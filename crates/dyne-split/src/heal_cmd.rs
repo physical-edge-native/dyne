@@ -61,6 +61,7 @@ use crate::clock::{Clock, MockClock, SystemClock, NS_PER_S};
 use crate::commands::{Input, PartitionSettings};
 use crate::device_map::DeviceMapInput;
 use crate::error::{Json, SplitError};
+use crate::builtin_run::Arithmetic;
 use crate::exec::ExchangeTable;
 use crate::heal::{partition_with_fallbacks, HealSettings, Recovery, RunStats};
 use crate::heal_run::{BuiltinStepper, CountingStepper, Drops, Fault, HealRun, Progress, Stepper};
@@ -634,12 +635,16 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out
 }
 
+/// The first line of a record's model when its devices computed the problem in `f32`.
+const PROBLEM_F32: &str = "problem f32";
+
 /// The stepper of a problem file: a built-in solver, or the transport by a flow.
-fn problem_stepper(file: &crate::problem_file::ProblemFile) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
+/// `arithmetic` is the format of the devices; the transport computes in `f64` only and refuses a plan with another.
+fn problem_stepper(file: &crate::problem_file::ProblemFile, arithmetic: Arithmetic) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     if file.kind == "advection_upwind" {
         return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)?));
     }
-    Ok(std::boxed::Box::new(BuiltinStepper::from_problem(file)?))
+    Ok(std::boxed::Box::new(BuiltinStepper { arithmetic, ..BuiltinStepper::from_problem(file)? }))
 }
 
 fn velocity_f64(v: &crate::flow_run::Velocity) -> [f64; 3] {
@@ -653,9 +658,14 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
         let text = read(&problem)?;
         // read_file also loads the file of initial values the problem names
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
-        let stepper: std::boxed::Box<dyn Stepper> = problem_stepper(&file)?;
+        let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
+        let arithmetic = match file.kind.as_str() {
+            "heat" | "wave" | "vibration" | "lbm" => crate::formats::one_float(&plan, &std::format!("the self-healing run of \"{}\"", file.kind))?,
+            _ => Arithmetic::F64,
+        };
+        let stepper = problem_stepper(&file, arithmetic)?;
         let steps = file.steps;
-        return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", "problem"), Some(steps)));
+        return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", if arithmetic == Arithmetic::F32 { PROBLEM_F32 } else { "problem" }), Some(steps)));
     }
     if dir.join("model.dynm").exists() || dir.join("body.xml").exists() {
         return Err(SplitError::mode_unsupported("self-healing run", "a network or a joint tree cannot yet be run under self-healing; a built-in problem and a coupling graph can"));
@@ -1078,12 +1088,12 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
 
 fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     match record.model.split_once('\n') {
-        Some(("problem", text)) => {
+        Some((tag @ ("problem" | PROBLEM_F32), text)) => {
             let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
             // the record holds the state the run started from, so the replay does not need the file of initial
             // values, only the model
             file.initial_file = None;
-            problem_stepper(&file)
+            problem_stepper(&file, if tag == PROBLEM_F32 { Arithmetic::F32 } else { Arithmetic::F64 })
         }
         Some(("counting", list)) => {
             let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();

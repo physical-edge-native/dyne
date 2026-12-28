@@ -11,7 +11,9 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use std::format;
+use std::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::device_map::Numeric;
 use crate::error::SplitError;
 use crate::plan::PartitionPlan;
@@ -35,4 +37,35 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
 /// [`check`] for a run that computes in 64-bit floating point only.
 pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
     check(plan, what, "f64 only", &|n| n == Numeric::F64)
+}
+
+fn of(numeric: Numeric) -> Option<Arithmetic> {
+    match numeric {
+        Numeric::F64 => Some(Arithmetic::F64),
+        Numeric::F32 => Some(Arithmetic::F32),
+        _ => None,
+    }
+}
+
+/// The floating-point format of every part, for a run that lets every part compute in its own.
+pub fn floats(plan: &PartitionPlan, what: &str) -> Result<Vec<Arithmetic>, SplitError> {
+    check(plan, what, "f64 or f32", &|n| of(n).is_some())?;
+    Ok(plan.parts.iter().map(|p| Numeric::from_name(&p.target.1).and_then(of).expect("checked above")).collect())
+}
+
+/// The one floating-point format all parts compute in, for an exact run. Parts of different formats have no exact
+/// run: equal bits are promised between devices of one format only (REQ-DET-2).
+pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitError> {
+    let formats = floats(plan, what)?;
+    let first = formats.first().copied().unwrap_or_default();
+    if let Some(i) = formats.iter().position(|&f| f != first) {
+        return Err(SplitError::mode_unsupported(
+            plan.mode.clone(),
+            format!(
+                "the device `{}` (part {}) computes in {}, and the device `{}` (part {}) in {}; devices of different floating-point formats do not give the bits of one device, so {what} needs one format on all of them (`numeric` in the device map) or the realtime mode",
+                plan.parts[i].device, plan.parts[i].id, formats[i].name(), plan.parts[0].device, plan.parts[0].id, first.name()
+            ),
+        ));
+    }
+    Ok(first)
 }
