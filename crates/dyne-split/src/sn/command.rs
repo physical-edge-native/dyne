@@ -212,7 +212,7 @@ pub fn heat_step(instance: &crate::template::ProblemInstance) -> SplitResult<Lin
             }
         }
     }
-    Ok(LinearModel { format: Format::F64, rows, constant })
+    Ok(LinearModel { format: Format::F64, inputs: n, rows, constant })
 }
 
 /// The original model and the places of an input (see the module's description). `E_MODE_UNSUPPORTED` for an
@@ -253,7 +253,8 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
     settings.solver = solver.to_string();
     if let Some(path) = &arguments.data_file {
         let text = std::fs::read_to_string(path).map_err(|e| SplitError::io(Path::new(path), &e))?;
-        settings.data = Data::from_text(&text, places.len())?;
+        let (values_in, values_out) = model.values_per_place(places.len())?;
+        settings.data = Data::from_text(&text, places.len() * values_in, places.len() * values_out)?;
     }
     convert(&model, &places, devices, &settings)
 }

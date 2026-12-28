@@ -66,10 +66,10 @@ impl Data {
     }
 
     /// Reads the text of a data file: one sample per line, numbers separated by spaces or commas; `n` numbers
-    /// (the input) or `2 n` numbers (the input, then the right output), the same on every line. Empty lines and
+    /// (the input) or `n + outputs` numbers (the input, then the right output), the same on every line. Empty lines and
     /// lines starting with `#` are skipped. One eighth of the samples, the last ones, are set aside (at least
     /// one). `E_BAD_INPUT` with the line otherwise.
-    pub fn from_text(text: &str, n: usize) -> SplitResult<Data> {
+    pub fn from_text(text: &str, n: usize, outputs: usize) -> SplitResult<Data> {
         let mut inputs = Vec::new();
         let mut answers = Vec::new();
         for (k, line) in text.lines().enumerate() {
@@ -82,10 +82,10 @@ impl Data {
             for word in line.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
                 row.push(word.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| bad(format!("{word:?} is not a finite number")))?);
             }
-            if row.len() == 2 * n {
+            if row.len() == n + outputs {
                 answers.push(row.split_off(n));
             } else if row.len() != n {
-                return Err(bad(format!("{} numbers; the model has {n} inputs (a line holds {n} numbers, or {} with the right outputs)", row.len(), 2 * n)));
+                return Err(bad(format!("{} numbers; the model has {n} inputs (a line holds {n} numbers, or {} with the right outputs)", row.len(), n + outputs)));
             }
             inputs.push(row);
         }
@@ -183,9 +183,9 @@ fn inverse_normal(p: f64) -> f64 {
     }
 }
 
-/// Makes the samples for a model of `n` inputs. `E_BAD_INPUT` for data of another width, for no training sample
-/// or for none set aside.
-pub fn samples(data: &Data, n: usize) -> SplitResult<Samples> {
+/// Makes the samples for a model of `n` inputs and `outputs` outputs. `E_BAD_INPUT` for data of another width,
+/// for no training sample or for none set aside.
+pub fn samples(data: &Data, n: usize, outputs: usize) -> SplitResult<Samples> {
     match data {
         Data::Generated { seed, count, held_out, distribution } => {
             if *count == 0 || *held_out == 0 {
@@ -218,7 +218,7 @@ pub fn samples(data: &Data, n: usize) -> SplitResult<Samples> {
                 return Err(SplitError::bad_input(format!("data[{k}]"), format!("{} values; the model has {n} inputs", inputs[k].len())));
             }
             if let Some(a) = answers {
-                if a.len() != inputs.len() || a.iter().any(|y| y.len() != n) {
+                if a.len() != inputs.len() || a.iter().any(|y| y.len() != outputs) {
                     return Err(SplitError::bad_input("data", "every input needs its right output, as many values as the model has outputs"));
                 }
             }
@@ -273,11 +273,11 @@ mod tests {
     #[test]
     fn generated_data_are_the_same_for_the_same_seed_and_normal() {
         let d = Data::generated(7, 4000, Distribution::Normal);
-        let a = samples(&d, 3).unwrap();
-        let b = samples(&d, 3).unwrap();
+        let a = samples(&d, 3, 3).unwrap();
+        let b = samples(&d, 3, 3).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.held_out.len(), 500);
-        assert_ne!(a.sha256, samples(&Data::generated(8, 4000, Distribution::Normal), 3).unwrap().sha256);
+        assert_ne!(a.sha256, samples(&Data::generated(8, 4000, Distribution::Normal), 3, 3).unwrap().sha256);
         let all: Vec<f64> = a.train.iter().flatten().copied().collect();
         let mean = all.iter().sum::<f64>() / all.len() as f64;
         let var = all.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / all.len() as f64;
@@ -286,13 +286,13 @@ mod tests {
 
     #[test]
     fn a_data_file_is_read_line_by_line() {
-        let d = Data::from_text("# two inputs\n1 2\n3, 4\n\n5 6\n", 2).unwrap();
-        let s = samples(&d, 2).unwrap();
+        let d = Data::from_text("# two inputs\n1 2\n3, 4\n\n5 6\n", 2, 2).unwrap();
+        let s = samples(&d, 2, 2).unwrap();
         assert_eq!((s.train.len(), s.held_out.len()), (2, 1));
         assert_eq!(s.held_out[0], vec![5.0, 6.0]);
-        let with = Data::from_text("1 2 3 4\n5 6 7 8\n", 2).unwrap();
-        assert_eq!(samples(&with, 2).unwrap().held_out_answers, Some(vec![vec![7.0, 8.0]]));
-        let e = Data::from_text("1 2\n3\n", 2).unwrap_err();
+        let with = Data::from_text("1 2 3 4\n5 6 7 8\n", 2, 2).unwrap();
+        assert_eq!(samples(&with, 2, 2).unwrap().held_out_answers, Some(vec![vec![7.0, 8.0]]));
+        let e = Data::from_text("1 2\n3\n", 2, 2).unwrap_err();
         assert_eq!(e.code.as_str(), "E_BAD_INPUT");
         assert!(e.to_json().contains("line 2"));
     }
