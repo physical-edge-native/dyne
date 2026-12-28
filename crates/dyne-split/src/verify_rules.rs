@@ -369,6 +369,9 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
     }
     differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion, &g.sums), &(&None, &None, &None))?;
     differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation, &want.conservation)?;
+    if plan.mode == "realtime" && !plan.interfaces.is_empty() && g.stability.status == "verified" {
+        return Err(SplitError::plan_invalid("REQ-ST-1", "guarantees.stability", format!("a realtime split is not verified: {}", crate::plan::LATE_VALUES)));
+    }
     if !replaced {
         differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &want.stability)?;
     }
