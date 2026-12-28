@@ -165,7 +165,14 @@ equals a split from the start): the part moves with its weights unchanged to a d
 memory, the part's number format and a way to the neighbours (`heal::moves_of_parts`). If there is none it waits, its
 neighbours use its last values, and `W_DEGRADED` is reported. *Not taken:* two parts on one device (a plan has one part
 per device), and one conversion per device that can be lost (the training time times the number of devices, and other
-answers after a loss). The run that uses this is not there yet: `dyne run --runtime` refuses a converted directory.
+answers after a loss). 
+`dyne run --runtime` on a converted directory does this (`heal_live`). It does not go through the split at all: the
+keeper sees the changes, `moves_of_parts` chooses the devices, and `sn::live` decides the neighbours again. Every plan
+it puts in place says in its decisions that it is not the plan of a split from the start. A conversion saves no states,
+so a model that reads its own outputs starts again from the first values when a part's device is lost; a part that
+waits keeps its first values then. A model with an input per step only computes the unfinished step again. Comparison
+is with the same model, with the same neighbours, on one device, in every step. Not possible: `--record`, faults, lost
+messages by rate, and models converted with their weights kept.
 
 ## What a run can go back to (corrected 2026-12-28)
 

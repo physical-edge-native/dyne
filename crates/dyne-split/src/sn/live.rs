@@ -91,6 +91,22 @@ impl Live {
         Ok(())
     }
 
+    /// The first input of a run of the directory `dir` the model was read from, the steps, and how a text names the
+    /// input: as `dyne run` has them.
+    pub(crate) fn first_input(&self, dir: &Path, settings: &crate::commands::RunSettings) -> SplitResult<(Vec<f64>, u64, String)> {
+        crate::sn::run::input(dir, &self.loaded, settings)
+    }
+
+    /// The numbers the model takes in and gives out.
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.loaded.arrangement.elements_in, self.loaded.arrangement.elements_out)
+    }
+
+    /// The bytes of one exchanged number, and how often the parts exchange in one step.
+    pub fn exchange_form(&self) -> (u64, u64) {
+        (self.loaded.format().bytes(), u64::from(self.loaded.parts[0].rounds))
+    }
+
     /// The parts that compute nothing at present.
     pub fn stopped(&self) -> Vec<usize> {
         (0..self.loaded.stopped.len()).filter(|&p| self.loaded.stopped[p]).collect()

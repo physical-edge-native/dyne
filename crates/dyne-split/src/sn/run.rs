@@ -371,7 +371,7 @@ impl Loaded {
         Ok(Loaded { plan, arrangement, parts, global, reached, stopped, halo })
     }
 
-    fn format(&self) -> Format {
+    pub(crate) fn format(&self) -> Format {
         self.parts[0].format
     }
 
@@ -551,7 +551,7 @@ impl Loaded {
 }
 
 /// The input of a run: `(values, steps, how the text names it)`.
-fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Vec<f64>, u64, String)> {
+pub(crate) fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Vec<f64>, u64, String)> {
     let n = loaded.arrangement.elements_in;
     if let Some(folder) = &settings.inputs {
         let mut x = Vec::with_capacity(n);
@@ -578,16 +578,26 @@ fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Ve
     Ok(((0..n).map(|_| rng.symmetric()).collect(), settings.steps.unwrap_or(1), format!("input from the seed {}", settings.input_seed)))
 }
 
+/// How often per second the model of the directory `dir` is used.
+pub(crate) fn rate_of(dir: &Path, plan: &PartitionPlan) -> SplitResult<crate::rational::Rational> {
+    Ok(match plan.interfaces.first() {
+        Some(i) => i.rate_hz,
+        // the parts only talk to the global model: the graph says how often the model is used
+        None => crate::dcg::read_file(&dir.join("graph.dcg"))?.units().iter().map(|u| u.rate_hz).max().unwrap_or(crate::rational::Rational::ZERO),
+    })
+}
+
 /// The traffic a run of a conversion's directory counted, in the plan's classes and bytes per second: `measured` as in
 /// [`RunReport::measured`], and `with_global` the bytes every part sent to and got from the global model, both over
 /// `steps` steps. A step is one use of the model.
 pub(crate) fn counted_traffic(dir: &Path, plan: &PartitionPlan, measured: &[(usize, usize, usize, u64, u64)], with_global: &[(usize, u128)], steps: u64) -> SplitResult<crate::plan::Traffic> {
-    let rate = match plan.interfaces.first() {
-        Some(i) => i.rate_hz,
-        // the parts only talk to the global model: the graph says how often the model is used
-        None => crate::dcg::read_file(&dir.join("graph.dcg"))?.units().iter().map(|u| u.rate_hz).max().unwrap_or(crate::rational::Rational::ZERO),
-    };
+    let rate = rate_of(dir, plan)?;
     let resource = crate::resource::Resource::parse(&read(dir, "resource.yaml")?)?;
+    traffic_on(&resource, plan, measured, with_global, steps, rate)
+}
+
+/// [`counted_traffic`] for the devices of `resource` and `rate` uses of the model per second.
+pub(crate) fn traffic_on(resource: &crate::resource::Resource, plan: &PartitionPlan, measured: &[(usize, usize, usize, u64, u64)], with_global: &[(usize, u128)], steps: u64, rate: crate::rational::Rational) -> SplitResult<crate::plan::Traffic> {
     let supply = crate::matching::Supply::from_device_graph(&resource.graph());
     let measured: Vec<crate::exec::Measured> = measured
         .iter()
