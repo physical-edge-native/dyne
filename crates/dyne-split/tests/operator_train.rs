@@ -82,8 +82,8 @@ fn training_lowers_the_loss_and_the_optimizers_follow_their_rules() {
     let Source::Operators { graph: g, .. } = &source else { unreachable!() };
     let data = |v: usize, seed| dyne_split::onnx_run::Tensor { name: String::new(), dtype: dyne_split::onnx_run::Dtype::F32, dims: g.values[v].dims.clone(), data: numbers(seed, g.values[v].len()).iter().map(|&x| x as f32 as f64).collect() };
     let (x, t) = (data(g.inputs[0], 7), data(g.outputs[0], 8));
-    let before = parameters(g);
-    let step = |optimizer| train_step(g, &[x.clone()], &[t.clone()], 0.1, &Hyper::default(), &optimizer_state(g, optimizer)).unwrap();
+    let before = parameters(g).unwrap();
+    let step = |optimizer| train_step(g, &[x.clone()], &[t.clone()], 0.1, &Hyper::default(), &optimizer_state(g, optimizer).unwrap()).unwrap();
     // plain descent is the operators' own step; momentum's first step is the same, from a velocity of zero
     let (sgd, _) = step(Optimizer::Sgd);
     assert!(sgd.same_bits(&dyne_split::oprun::sgd_step(g, &[x.clone()], &[t.clone()], 0.1).unwrap()));

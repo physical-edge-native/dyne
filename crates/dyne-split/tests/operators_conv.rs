@@ -252,6 +252,7 @@ fn a_folded_normalisation_computes_what_the_separate_one_computes() {
     let eps = f64::from(1e-3f32);
     let Kind::Const { data: wf, .. } = &gf.values[gf.params[0]].kind else { panic!() };
     let Kind::Const { data: bf, .. } = &gf.values[gf.params[1]].kind else { panic!() };
+    let (wf, bf) = (wf.held().unwrap(), bf.held().unwrap());
     for ch in 0..2 {
         let a = s[ch] / (v[ch] + eps).sqrt();
         assert_eq!(bf[ch].to_bits(), ((b[ch] - m[ch]) * a + o[ch]).to_bits());

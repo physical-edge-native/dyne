@@ -13,10 +13,13 @@
 //! A read that fails (the file is gone or was cut) gives not-a-number and is remembered: [`Reader::finish`] returns
 //! it as an error, so one check at the end is enough to know that every number was the file's.
 //!
+//! [`leave_weights`] reads an ONNX file for that: everything but its large weights, which it leaves in the file.
+//!
 //! Needs the `std` feature (on by default).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
+use std::borrow::Cow;
 use std::format;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -46,6 +49,12 @@ pub struct Place {
 pub enum Numbers {
     Held(Vec<f64>),
     Stored(Place),
+}
+
+impl From<Vec<f64>> for Numbers {
+    fn from(v: Vec<f64>) -> Numbers {
+        Numbers::Held(v)
+    }
 }
 
 impl Numbers {
@@ -93,6 +102,34 @@ impl Numbers {
         }
     }
 
+    /// The numbers as a slice: those in memory, or all of them read from the file for as long as the caller keeps
+    /// the result.
+    pub fn slice(&self) -> SplitResult<Cow<'_, [f64]>> {
+        match self {
+            Numbers::Held(v) => Ok(Cow::Borrowed(v)),
+            Numbers::Stored(_) => self.to_vec().map(Cow::Owned),
+        }
+    }
+
+    /// The numbers to be changed: brought into memory first if they are in the file (which is not changed).
+    pub fn held_mut(&mut self) -> SplitResult<&mut Vec<f64>> {
+        if let Numbers::Stored(_) = self {
+            *self = Numbers::Held(self.to_vec()?);
+        }
+        match self {
+            Numbers::Held(v) => Ok(v),
+            Numbers::Stored(_) => unreachable!("held since the line above"),
+        }
+    }
+
+    /// The type the numbers have in the file, if they are there.
+    pub fn stored_type(&self) -> Option<Format> {
+        match self {
+            Numbers::Held(_) => None,
+            Numbers::Stored(p) => Some(p.dtype),
+        }
+    }
+
     /// A reader that keeps at most `cache_bytes` of the file (at least one block). It costs nothing for numbers in
     /// memory.
     pub fn reader(&self, cache_bytes: usize) -> Reader<'_> {
@@ -103,6 +140,101 @@ impl Numbers {
         };
         Reader { numbers: self, file: None, blocks: vec![(usize::MAX, Vec::new()); blocks], error: None }
     }
+}
+
+/// The bytes of an ONNX file in which every initializer of `min_bytes` or more of raw or packed floating-point numbers
+/// is replaced by a reference to where the numbers are in the file itself (ONNX's external data, with the file's
+/// own name as the location). The numbers are skipped, not read, so the result is small however large the file is.
+/// A model read from the result with the file's directory is the model of the file.
+pub fn leave_weights(path: impl AsRef<Path>, min_bytes: u64) -> SplitResult<Vec<u8>> {
+    let path = path.as_ref();
+    let file = File::open(path).map_err(|e| SplitError::io(path, &e))?;
+    let size = file.metadata().map_err(|e| SplitError::io(path, &e))?.len();
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        // a name that cannot be written into the model: the whole file then
+        return std::fs::read(path).map_err(|e| SplitError::io(path, &e));
+    };
+    let mut r = crate::onnx_ops::Reader::new(file);
+    let mut out = Vec::new();
+    while let Some((field, wire)) = r.tag(size)? {
+        if (field, wire) != (7, 2) {
+            copy_field(&mut r, field, wire, size, &mut out)?;
+            continue;
+        }
+        let len = r.len(size)?;
+        let end = r.pos + len;
+        let mut graph = Vec::new();
+        while let Some((field, wire)) = r.tag(end)? {
+            if (field, wire) != (5, 2) {
+                copy_field(&mut r, field, wire, end, &mut graph)?;
+                continue;
+            }
+            let len = r.len(end)?;
+            if len < min_bytes {
+                put_bytes(5, &r.bytes(len)?, &mut graph);
+                continue;
+            }
+            let stop = r.pos + len;
+            let mut tensor = Vec::new();
+            while let Some((field, wire)) = r.tag(stop)? {
+                // raw bytes, packed 32-bit and packed 64-bit numbers are the same bytes in the file
+                if wire != 2 || !matches!(field, 4 | 9 | 10) {
+                    copy_field(&mut r, field, wire, stop, &mut tensor)?;
+                    continue;
+                }
+                let len = r.len(stop)?;
+                if len < min_bytes {
+                    put_bytes(field, &r.bytes(len)?, &mut tensor);
+                    continue;
+                }
+                for (key, value) in [("location", name.to_string()), ("offset", r.pos.to_string()), ("length", len.to_string())] {
+                    let mut entry = Vec::new();
+                    put_bytes(1, key.as_bytes(), &mut entry);
+                    put_bytes(2, value.as_bytes(), &mut entry);
+                    put_bytes(13, &entry, &mut tensor);
+                }
+                put_varint(14 << 3, &mut tensor);
+                put_varint(1, &mut tensor);
+                r.skip(len)?;
+            }
+            put_bytes(5, &tensor, &mut graph);
+        }
+        put_bytes(7, &graph, &mut out);
+    }
+    Ok(out)
+}
+
+fn put_varint(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn put_bytes(field: u64, body: &[u8], out: &mut Vec<u8>) {
+    put_varint(field << 3 | 2, out);
+    put_varint(body.len() as u64, out);
+    out.extend_from_slice(body);
+}
+
+fn copy_field<R: Read + Seek>(r: &mut crate::onnx_ops::Reader<R>, field: u64, wire: u8, end: u64, out: &mut Vec<u8>) -> SplitResult<()> {
+    match wire {
+        2 => {
+            let len = r.len(end)?;
+            put_bytes(field, &r.bytes(len)?, out);
+        }
+        0 => {
+            put_varint(field << 3, out);
+            put_varint(r.varint()?, out);
+        }
+        1 | 5 => {
+            put_varint(field << 3 | u64::from(wire), out);
+            out.extend_from_slice(&r.bytes(if wire == 1 { 8 } else { 4 })?);
+        }
+        _ => return r.skip_value(wire, end),
+    }
+    Ok(())
 }
 
 /// Reads single elements of [`Numbers`]. See the module documentation for what it keeps and how errors are given.
@@ -182,6 +314,18 @@ impl Reader<'_> {
         }
     }
 
+    /// Gives back the memory of the kept pieces; the reader can go on.
+    pub fn forget(&mut self) {
+        for b in self.blocks.iter_mut().filter(|b| b.0 != usize::MAX) {
+            *b = (usize::MAX, Vec::new());
+        }
+    }
+
+    /// Whether every read so far succeeded: the first error, if one did not.
+    pub fn check(&self) -> SplitResult<()> {
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
     /// The first error of this reader, if a read failed.
     pub fn finish(self) -> SplitResult<()> {
         self.error.map_or(Ok(()), Err)
@@ -221,6 +365,11 @@ mod tests {
             let stored = Numbers::in_file(&path, 13, dtype, rows * cols).unwrap();
             assert_eq!((stored.len(), stored.held()), (rows * cols, None));
             assert_eq!(stored.to_vec().unwrap(), held.to_vec().unwrap());
+            assert_eq!(stored.slice().unwrap(), held.slice().unwrap());
+            assert_eq!((stored.stored_type(), held.stored_type()), (Some(dtype), None));
+            let mut changed = stored.clone();
+            changed.held_mut().unwrap()[0] = 7.0;
+            assert_eq!((changed.held().unwrap()[0], stored.reader(0).get(0)), (7.0, held.held().unwrap()[0]));
             for cache in [0, 3 * BLOCK_BYTES, 1 << 30] {
                 let (mut a, mut b) = (stored.reader(cache), held.reader(cache));
                 assert!(a.blocks.len() * BLOCK_BYTES <= cache.max(BLOCK_BYTES));
@@ -229,6 +378,10 @@ mod tests {
                 for e in by_columns.chain(jumping) {
                     assert_eq!(a.get(e).to_bits(), b.get(e).to_bits());
                 }
+                a.forget();
+                assert!(a.blocks.iter().all(|k| k.1.capacity() == 0));
+                assert_eq!(a.get(5).to_bits(), b.get(5).to_bits());
+                a.check().unwrap();
                 a.finish().unwrap();
                 b.finish().unwrap();
             }

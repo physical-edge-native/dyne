@@ -1,10 +1,13 @@
 //! What a plan says goes between two devices, against what a split run sends (issue #561).
 //!
-//! The matcher counts an interface from the coupling graph: each distinct value of a sending unit once per receiving
-//! part. The run (`oprun::infer_split`) counts the elements it really sends, each once to every other device that
-//! reads it. The two must agree at every grain of the units: one unit per element, one per row of an image over all
-//! channels, one per token; also when a unit holds several values that different units on one device read (`x` and
-//! an element-by-element result of `x`, as in a layer normalisation).
+//! The matcher counts an interface from the coupling graph: every sending unit once per receiving part. The run
+//! (`oprun::infer_split`) counts the elements it really sends, each once to every other device that reads it. The
+//! two must agree at every grain of the units: one unit per element, one per row of an image over all channels,
+//! one per token.
+//!
+//! That holds when every unit sends one kind of value (a convolutional network, at both grains) and when a unit
+//! holds several values that different units on one device read (`x` and an element-by-element result of `x`, as
+//! in a layer normalisation): the graph then lists what such a unit sends to whom (`coupling::Sends`).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
