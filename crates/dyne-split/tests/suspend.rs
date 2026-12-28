@@ -177,14 +177,14 @@ fn a_remade_plan_uses_where_a_device_was_observed() {
         }
     };
     go(&mut run, 10);
-    run.heartbeat_from("a", &Heartbeat { pos: None, zone: Some("lab".to_string()) }).unwrap();
+    run.heartbeat_from("a", &Heartbeat { zone: Some("lab".to_string()), ..Heartbeat::default() }).unwrap();
     go(&mut run, 30);
     assert_eq!(run.keeper().resource().revision, 2);
     assert_eq!(run.plan().suspended.iter().map(|s| (s.0, s.1.as_str())).collect::<Vec<_>>(), [(0, "sensor")]);
     assert!(run.stats().switches.iter().any(|s| s.changed && s.cause.name() == "device_moved"));
     let stopped = run.state()[0];
     assert!(stopped <= 11.0);
-    run.heartbeat_from("a", &Heartbeat { pos: None, zone: Some("hall".to_string()) }).unwrap();
+    run.heartbeat_from("a", &Heartbeat { zone: Some("hall".to_string()), ..Heartbeat::default() }).unwrap();
     go(&mut run, 50);
     assert!(run.plan().suspended.is_empty());
     assert!(run.state()[0] > stopped);
