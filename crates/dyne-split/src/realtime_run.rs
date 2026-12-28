@@ -16,6 +16,10 @@
 //! - `lbm`: each part collides the latest populations it has of its neighbours' border cells (their initial ones
 //!   before anything arrives).
 //!
+//! - `advection_upwind` ([`run_transport_realtime`]) and heat with a part in fixed point
+//!   ([`run_heat_realtime_fixed`]): values are exchanged, and a unit takes the newest it has of its neighbours'. A new
+//!   value is then a weighted mean of values that were there, whatever is late or lost.
+//!
 //! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
 //! single-device run; [`RealtimeRun::error`] gives the relative L2 difference after every step
 //! (`|x - reference| / |reference|` over all values), and [`RealtimeRun::within`] whether the final state is within
@@ -325,15 +329,64 @@ pub fn run_heat_realtime_fixed(
     steps: u64,
     options: &RealtimeOptions<'_>,
 ) -> Result<RealtimeRun, SplitError> {
-    use crate::exec::VertexModel;
     let reference = run_builtin_single_in(Arithmetic::F64, "heat", instance, initial, steps)?;
     run_builtin("heat", instance, initial, Some(table), steps.min(1))?;
-    let n = initial.len();
-    let mut cur: Vec<f64> = (0..n).map(|v| model.init(v)).collect();
-    // what every part last received: before the first message, the initial values it was given
+    let run = run_values_realtime(&|_| model, &|_, x| x, initial.len(), reference, table, steps, options)?;
+    model.check_states(&run.states)?;
+    Ok(run)
+}
+
+/// The realtime run of transport by a constant flow (`advection_upwind`, REQ-EX-2): a message carries the values of the
+/// flow's units, and every unit takes the newest value of its upstream neighbours that has arrived, before any has
+/// the initial one. Every part computes in its own floating-point format (`arithmetic`, one per part), and the state
+/// is compared with one device in the parts' format, or in `f64` when they differ.
+///
+/// However late the messages are and whichever are lost, the values stay within the initial ones (and 0, at a fixed
+/// edge): for a stable step `sum C <= 1`, and `u' = (1 - sum C) u + sum C × (an earlier value upstream)` is a weighted
+/// mean of values that were there. That bounds their size, not the difference from the run on one device.
+///
+/// `E_MODE_UNSUPPORTED` for a flow that changes during the run, solid cells and a speed per place;
+/// `E_PLAN_INVALID` when a part needs a value the table does not deliver.
+#[cfg(feature = "std")]
+pub fn run_transport_realtime(arithmetic: &[Arithmetic], file: &crate::problem_file::ProblemFile, table: &ExchangeTable, steps: u64, options: &RealtimeOptions<'_>) -> Result<RealtimeRun, SplitError> {
+    if file.kind != "advection_upwind" {
+        return Err(unsupported(&format!("the equation \"{}\" in the realtime run of transport by a flow", file.kind)));
+    }
+    if !file.velocity_schedule.entries.is_empty() {
+        return Err(SplitError::mode_unsupported("realtime", "a flow that changes during the run has no realtime run yet: when it turns round, the parts must switch to another exchange together"));
+    }
+    let one = reference_format(arithmetic, table)?;
+    let solver = crate::solvers::GridSolver::new(file)?;
+    let of_part: Vec<crate::solvers::GridSolver> = arithmetic.iter().map(|&a| solver.clone().in_arithmetic(a)).collect();
+    let initial = file.initial_state()?;
+    let reference = crate::flow_run::run_advection_single_in(one, &file.instance, &file.velocity_schedule, &initial, steps)?;
+    // the checks of the table against the problem: one exact step
+    crate::flow_run::run_advection(&file.instance, &file.velocity_schedule, &initial, table, steps.min(1))?;
+    run_values_realtime(&|p| &of_part[p], &|p, x| arithmetic[p].round(x), initial.len(), reference, table, steps, options)
+}
+
+/// A realtime run in which every message carries the values of its flow's units: every unit takes `model(part)`'s step
+/// from the newest values its part has of the others', which are the initial ones until a message has arrived.
+/// `received(part, x)` is the value as the part takes it in. The table must deliver every value a part reads, and
+/// every step.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn run_values_realtime<'m, M: crate::exec::VertexModel + 'm>(
+    model: &dyn Fn(usize) -> &'m M,
+    received: &dyn Fn(usize, f64) -> f64,
+    n: usize,
+    reference: Vec<Vec<f64>>,
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<RealtimeRun, SplitError> {
+    let part = &table.part;
+    let mut state: Vec<M::State> = (0..n).map(|v| model(part[v]).init(v)).collect();
+    let values = |state: &[M::State]| -> Vec<f64> { (0..n).map(|v| model(part[v]).value(v, &state[v])).collect() };
+    let mut cur = values(&state);
     let mut known: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
     for f in &table.flows {
-        known[f.to].extend(f.units.iter().map(|&u| (u, cur[u])));
+        known[f.to].extend(f.units.iter().map(|&u| (u, received(f.to, cur[u]))));
     }
     let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
     let mut deliveries: Vec<Delivery> = table
@@ -357,7 +410,7 @@ pub fn run_heat_realtime_fixed(
             }
             channel.deliver(step);
             if let Some((_, payload)) = &channel.latest {
-                known[f.to].extend(f.units.iter().copied().zip(payload.iter().copied()));
+                known[f.to].extend(f.units.iter().zip(payload).map(|(&u, &x)| (u, received(f.to, x))));
             }
             if channel.latest.as_ref().is_some_and(|(s, _)| *s == step) {
                 stale_run[i] = 0;
@@ -367,11 +420,12 @@ pub fn run_heat_realtime_fixed(
                 d.longest_stale_run = d.longest_stale_run.max(stale_run[i]);
             }
         }
-        // the table delivers every value a part reads: checked by the exact step above
-        cur = (0..n).map(|v| model.update(v, step, &cur[v], &|u| if table.part[u] == table.part[v] { cur[u] } else { known[table.part[v]][&u] })).collect();
+        // the table delivers every value a part reads: the caller has checked it
+        let next = (0..n).map(|v| model(part[v]).update(v, step, &state[v], &|u| if part[u] == part[v] { cur[u] } else { known[part[v]][&u] })).collect();
+        state = next;
+        cur = values(&state);
         states.push(cur.clone());
     }
-    model.check_states(&states)?;
     let error: Vec<f64> = states.iter().zip(&reference).map(|(x, r)| relative_l2(x, r)).collect();
     let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
     let final_error = error.last().copied().unwrap_or(0.0);

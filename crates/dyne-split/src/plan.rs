@@ -701,6 +701,10 @@ pub struct PlanOptions {
     /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
     /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
     pub values_in_fixed_point: bool,
+    /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
+    /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
+    /// mode. The plan of a realtime split says so.
+    pub weighted_mean: bool,
     /// The parts on microcontrollers are modules that ask for this ([`crate::part_module`]); `None`: the model has
     /// no modules, and a part needs what its units need.
     pub modules: Option<crate::matching::ModuleSizes>,
@@ -747,6 +751,7 @@ impl Default for PlanOptions {
             fixed_point_run: None,
             fixed_point_bound_worked_out: None,
             values_in_fixed_point: false,
+            weighted_mean: false,
             modules: None,
             fixed_point_modules: false,
             realtime_tolerance: None,
@@ -1659,7 +1664,11 @@ fn decisions(
             source: vec!["equation".to_string()],
             evidence: vec![("method".to_string(), options.stability.method.clone())],
             alternatives: Vec::new(),
-            text: format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound."),
+            text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from the exact one is not bounded by that.")
+            } else {
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound.")
+            },
         });
     }
     for &(a, b) in &m.order {

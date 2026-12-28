@@ -708,6 +708,7 @@ impl PartitionSettings {
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
+        plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -2356,7 +2357,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         return run_network_realtime(plan, out, bytes, resource_yaml, settings);
     }
     let Model::Problem(pf) = model else {
-        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
+        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
     };
     crate::formats::problem_run(plan, &pf.kind)?;
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
@@ -2369,8 +2370,8 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
-    // (in fixed point the run sends values, whatever the form)
-    if formats != crate::formats::Formats::WithFixed {
+    // (in fixed point, and for transport by a flow, the run sends values, whatever the form)
+    if formats != crate::formats::Formats::WithFixed && pf.kind != "advection_upwind" {
         crate::builtin_run::check_form(&pf.kind, plan)?;
     }
     let table = plan.exchange_table(&out.demand)?;
@@ -2390,6 +2391,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
             conversion += "the bound is of the conversion alone: against the same run, with the same messages, in 64-bit floating point\n";
             crate::realtime_run::run_heat_realtime_fixed(&model, &pf.instance, &initial, &table, steps, &options)?
         }
+        crate::formats::Formats::Floats(arithmetic) if pf.kind == "advection_upwind" => crate::realtime_run::run_transport_realtime(&arithmetic, pf, &table, steps, &options)?,
         crate::formats::Formats::Floats(arithmetic) => crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?,
     };
     let values = run.states.last().cloned().unwrap_or(initial);
@@ -3252,7 +3254,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 text += "note: `dyne run` cannot run this plan: a joint tree has no arithmetic here; the plan's guarantees are for the program that runs it\n";
             } else {
                 if part.plan.mode == "realtime" && !matches!(input, Input::Network { .. }) {
-                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs\n";
+                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, dense networks from a .dynm file and coupling graphs\n";
                 }
                 let small: Vec<&str> = part.plan.parts.iter().filter(|p| p.target.0 == "mcu").map(|p| p.device.as_str()).collect();
                 if !small.is_empty() {
