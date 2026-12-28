@@ -1,0 +1,134 @@
+//! The bytes one device sends another, counted from the coupling graph of a model of operators, against the bytes
+//! a split run sends (issue #561): exact for every assignment, also when a unit holds several values that different
+//! units read ([`dyne_split::opcoupling::OpCoupling::sends`]).
+//!
+//! The models are built in the tests.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+mod common;
+
+use common::*;
+use dyne_split::coupling::Rational;
+use dyne_split::opcoupling::{coupling_graph, coupling_graph_with_blocks, Grain, OpCoupling, Options, UnitSends};
+use dyne_split::opgraph::OpGraph;
+use dyne_split::oprun::infer_split;
+use std::collections::BTreeMap;
+
+/// The bytes between devices for an assignment of units, counted from the graph: a listed unit by its entries,
+/// any other by its largest coupling into the device. `listed`: whether to use the entries at all.
+fn count(c: &OpCoupling, device: &[usize], devices: usize, listed: bool) -> Vec<u64> {
+    let mut out = vec![0u64; devices * devices];
+    let entries: Vec<&UnitSends> = c.sends.iter().filter(|_| listed).collect();
+    let is_listed = |u: u64| entries.binary_search_by(|e| e.src.cmp(&u)).is_ok();
+    for s in &entries {
+        let from = device[s.src as usize];
+        for to in (0..devices).filter(|&to| to != from && s.readers.iter().any(|&r| device[r as usize] == to)) {
+            out[from * devices + to] += s.bytes;
+        }
+    }
+    let mut largest: BTreeMap<(u64, usize), u64> = BTreeMap::new();
+    let mut edge = |src: u64, dst: u64, bytes: u64| {
+        let to = device[dst as usize];
+        if to != device[src as usize] && !is_listed(src) {
+            let l = largest.entry((src, to)).or_insert(0);
+            *l = (*l).max(bytes);
+        }
+    };
+    c.graph.couplings().iter().for_each(|e| edge(e.src, e.dst, e.bytes));
+    for b in c.graph.blocks() {
+        for src in b.src_first..b.src_first + b.src_count {
+            (b.dst_first..b.dst_first + b.dst_count).filter(|&dst| b.covers(src, dst)).for_each(|dst| edge(src, dst, b.bytes));
+        }
+    }
+    for ((src, to), bytes) in largest {
+        out[device[src as usize] * devices + to] += bytes;
+    }
+    out
+}
+
+/// Runs of consecutive units, units dealt out in turn, and three assignments without any order.
+fn assignments(units: usize, devices: usize) -> Vec<Vec<usize>> {
+    let mixed = |seed: u64| numbers(seed, units).iter().map(|x| ((x + 1.0) * 0.5 * devices as f64) as usize % devices).collect::<Vec<_>>();
+    vec![(0..units).map(|u| u * devices / units).collect(), (0..units).map(|u| u % devices).collect(), mixed(71), mixed(72), mixed(73)]
+}
+
+/// Checks the count against the run; returns whether the count WITHOUT the entries was wrong somewhere.
+fn check(name: &str, g: &OpGraph, c: &OpCoupling) -> bool {
+    let inputs: Vec<_> = g.inputs.iter().enumerate().map(|(k, &v)| input(&g.values[v].dims, 90 + k as u64, g.format.bytes() == 8)).collect();
+    let mut wrong_without = false;
+    for devices in [2usize, 3, 5] {
+        for (k, of_unit) in assignments(c.graph.len(), devices).into_iter().enumerate() {
+            let run = infer_split(g, &c.device_of_point(&of_unit).unwrap(), &inputs).unwrap();
+            let mut sent = vec![0u64; devices * devices];
+            for a in 0..run.devices {
+                for b in 0..run.devices {
+                    sent[a * devices + b] = run.bytes[a * run.devices + b];
+                }
+            }
+            assert_eq!(count(c, &of_unit, devices, true), sent, "{name}: {devices} devices, assignment {k}");
+            wrong_without |= count(c, &of_unit, devices, false) != sent;
+        }
+    }
+    wrong_without
+}
+
+fn grains() -> Vec<Grain> {
+    let mut v = vec![Grain::Element];
+    v.extend((0..3).map(|axis| Grain::Along { axis }));
+    v
+}
+
+fn options(grain: Grain) -> Options {
+    Options { grain, ..Options::new(Rational::ONE) }
+}
+
+#[test]
+fn models_whose_units_hold_several_values_are_counted_exactly_at_every_grain() {
+    let models = [("encoder", encoder(4, false, true)), ("encoder, 64-bit", encoder(3, true, false)), ("graph network", graph_network(false))];
+    let mut needed = 0;
+    for (name, bytes) in &models {
+        let g = OpGraph::from_onnx(bytes, &[]).unwrap();
+        for grain in grains() {
+            let c = coupling_graph(&g, &options(grain)).unwrap();
+            let wrong_without = check(&format!("{name}, {grain:?}"), &g, &c);
+            // an empty list means that the couplings alone are always enough
+            assert!(!wrong_without || !c.sends.is_empty(), "{name}, {grain:?}");
+            needed += usize::from(wrong_without);
+        }
+    }
+    assert!(needed >= 4, "the entries are needed: {needed}");
+}
+
+#[test]
+fn a_convolutional_network_lists_nothing_unless_two_values_of_a_unit_are_read() {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
+    let pad = ints_attr("pads", &[1, 1, 1, 1]);
+    // the second convolution reads the Relu; `shortcut`: the third reads what comes before the Relu
+    let network = |shortcut: bool| {
+        let nodes = [
+            node("Conv", &["x", "w0"], "c", &[pad.clone()]),
+            node("Relu", &["c"], "r", &[]),
+            node("Conv", &["r", "w1"], "a", &[pad.clone()]),
+            node("Conv", &[if shortcut { "c" } else { "r" }, "w2"], "b", &[]),
+            node("Add", &["a", "b"], "s", &[]),
+            node("GlobalAveragePool", &["s"], "y", &[]),
+        ];
+        let constants = [w("w0", &[3, 2, 3, 3], 1), w("w1", &[2, 3, 3, 3], 2), w("w2", &[2, 3, 1, 1], 3)];
+        OpGraph::from_onnx(&model(&nodes, &constants, &[1, 2, 5, 4], false), &[]).unwrap()
+    };
+    for shortcut in [false, true] {
+        let g = network(shortcut);
+        for grain in [Grain::Element, Grain::Along { axis: 2 }] {
+            let c = coupling_graph(&g, &options(grain)).unwrap();
+            assert_eq!(check("convolutions", &g, &c), shortcut);
+            assert_eq!(c.sends.is_empty(), !shortcut);
+        }
+        // the form with blocks lists the same entries, the readers inside a block included
+        let edges = coupling_graph(&g, &options(Grain::Element)).unwrap();
+        let blocks = coupling_graph_with_blocks(&g, &options(Grain::Element)).unwrap();
+        assert_eq!(blocks.graph.blocks().len(), 3);
+        assert_eq!(blocks.sends, edges.sends);
+        check("convolutions as blocks", &g, &blocks);
+    }
+}

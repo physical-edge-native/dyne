@@ -88,6 +88,15 @@ pub struct SharedParams {
     pub trainable: bool,
 }
 
+/// Values of one unit that are read together: the bytes of every value of unit `src` whose readers are exactly
+/// the units `readers` (increasing). See [`OpCoupling::sends`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitSends {
+    pub src: UnitId,
+    pub bytes: u64,
+    pub readers: Vec<UnitId>,
+}
+
 /// The coupling graph of a model and how its units map to the model's points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpCoupling {
@@ -107,6 +116,14 @@ pub struct OpCoupling {
     /// [`crate::fallback::partition`] takes. Such a unit requires the runtime, is never cut (all the block's
     /// outputs are in it), and has the block's own figures for work and memory.
     pub fallback: Vec<(UnitId, crate::fallback::FallbackBlock)>,
+    /// What the units send whose couplings alone do not say it. A unit may hold several values (`x` and `Relu(x)`),
+    /// and different units may read different ones. A device that reads the unit gets every value that some unit on
+    /// it reads, each once. The largest coupling from the unit into the device is that amount for every assignment
+    /// if and only if the sets of values its couplings read form a chain (each contains the next). The units for
+    /// which they do not are listed here, with ALL their values grouped by their readers; the bytes such a unit
+    /// sends to a device are the sum over its entries with a reader there. Sorted by unit; empty for a model in
+    /// which every unit's values are read together, a convolutional network for one.
+    pub sends: Vec<UnitSends>,
 }
 
 impl OpCoupling {
@@ -176,6 +193,58 @@ pub fn coupling_graph_with_blocks(g: &OpGraph, options: &Options) -> SplitResult
     build(g, options, true)
 }
 
+/// [`OpCoupling::sends`]: `edges` are the couplings with the values they read (`sources`), `blocks` the couplings
+/// held as blocks, `block_reads[b][s]` the one value block `b` reads of its sending unit number `s`.
+fn unit_sends<E>(
+    edges: &BTreeMap<(UnitId, UnitId), E>,
+    sources: impl Fn(&E) -> &BTreeSet<(u32, u32)>,
+    blocks: &[crate::blocks::Block],
+    block_reads: &[Vec<(u32, u32)>],
+    bytes: &dyn Fn(u32) -> u64,
+) -> Vec<UnitSends> {
+    // the values blocks read of each unit
+    let mut by_block: BTreeMap<UnitId, Vec<(usize, (u32, u32))>> = BTreeMap::new();
+    for (b, reads) in block_reads.iter().enumerate() {
+        for (s, &value) in reads.iter().enumerate() {
+            by_block.entry(blocks[b].src_first + s as u64).or_default().push((b, value));
+        }
+    }
+    let mut out = Vec::new();
+    let mut one_unit = |src: UnitId, reads: &[(UnitId, &BTreeSet<(u32, u32)>)]| {
+        let in_blocks = by_block.get(&src).map_or(&[][..], |v| &v[..]);
+        // a chain: sorted by size, each set is contained in the next (a block reads one value of the unit)
+        let singles: Vec<BTreeSet<(u32, u32)>> = in_blocks.iter().map(|&(_, value)| BTreeSet::from([value])).collect();
+        let mut sets: Vec<&BTreeSet<(u32, u32)>> = reads.iter().map(|r| r.1).chain(singles.iter()).collect();
+        sets.sort_by_key(|s| s.len());
+        if sets.windows(2).all(|w| w[0].is_subset(w[1])) {
+            return;
+        }
+        let mut readers: BTreeMap<(u32, u32), BTreeSet<UnitId>> = BTreeMap::new();
+        for (dst, values) in reads {
+            for &value in values.iter() {
+                readers.entry(value).or_default().insert(*dst);
+            }
+        }
+        for &(b, value) in in_blocks {
+            let block = &blocks[b];
+            readers.entry(value).or_default().extend((block.dst_first..block.dst_first + block.dst_count).filter(|&dst| block.covers(src, dst)));
+        }
+        let mut grouped: BTreeMap<BTreeSet<UnitId>, u64> = BTreeMap::new();
+        for ((v, _), who) in readers {
+            *grouped.entry(who).or_insert(0) += bytes(v);
+        }
+        out.extend(grouped.into_iter().map(|(who, bytes)| UnitSends { src, bytes, readers: who.into_iter().collect() }));
+    };
+    let mut units: BTreeMap<UnitId, Vec<(UnitId, &BTreeSet<(u32, u32)>)>> = by_block.keys().map(|&u| (u, Vec::new())).collect();
+    for (&(src, dst), e) in edges {
+        units.entry(src).or_default().push((dst, sources(e)));
+    }
+    for (src, reads) in &units {
+        one_unit(*src, reads);
+    }
+    out
+}
+
 /// The shared tensors in the form the coupling graph carries them, so that the matcher counts each once per device
 /// that has a unit reading it.
 pub(crate) fn shared_weights(shared: &[SharedParams]) -> Vec<crate::coupling::SharedWeights> {
@@ -233,6 +302,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
     let mut readers: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); g.values.len()];
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
+    // per block: the value (value, element) each of its sending units is read for
+    let mut block_reads: Vec<Vec<(u32, u32)>> = Vec::new();
 
     // units: per point, or per (range, position). They are numbered as the ranges come (the inputs, then the nodes
     // in order), and within a range in the order in which its positions first appear, so a point's unit is known
@@ -566,6 +637,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                     let block = crate::blocks::Block::conv(src_first, dst_first, CouplingKind::Info, g.format.bytes(), Timescale::Inf, g.format, window.clone(), &|row, col| kernel[(row * columns + col) as usize])?;
                     blocks.push(block);
                     block_kernels.push((dst_first, *w));
+                    let per_sample = channels * win.in_len();
+                    block_reads.push((0..per_sample).map(|e| g.root(*x, n * per_sample + e)).map(|(v, e)| (v as u32, e as u32)).collect());
                 }
             }
         }
@@ -612,6 +685,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
         }
     }
 
+    let sends = unit_sends(&edges, |e| &e.sources, &blocks, &block_reads, &|v| bytes_of(v as usize));
+
     // couplings between units
     let couplings: Vec<Coupling> = edges
         .into_iter()
@@ -650,7 +725,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
         .and_then(|g| g.with_shared(shared_weights(&shared)))
         .map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback })
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
