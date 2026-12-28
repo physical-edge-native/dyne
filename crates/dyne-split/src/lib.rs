@@ -85,6 +85,8 @@ pub mod lbm_digest;
 pub mod matching;
 pub mod measures;
 pub mod num;
+#[cfg(feature = "std")]
+pub mod numbers;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
@@ -130,6 +132,8 @@ pub mod optrain;
 pub mod fallback;
 #[cfg(feature = "onnxruntime")]
 pub mod fallback_ort;
+#[cfg(feature = "std")]
+pub mod opgrain;
 #[cfg(feature = "std")]
 pub mod opgraph;
 #[cfg(feature = "std")]

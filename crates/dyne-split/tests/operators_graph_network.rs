@@ -145,20 +145,19 @@ fn every_node_is_an_operator_of_the_common_interface() {
 #[test]
 fn the_list_of_operators() {
     assert!(OPERATORS.windows(2).all(|w| w[0].op < w[1].op));
-    // every operator of the list runs; all but Clip train
-    assert!(OPERATORS.iter().all(|o| o.infer));
-    assert_eq!(OPERATORS.iter().filter(|o| !o.train).map(|o| o.op).collect::<Vec<_>>(), ["Clip"]);
+    // every operator of the list runs and trains
+    assert!(OPERATORS.iter().all(|o| o.infer && o.train));
     for op in ["Conv", "BatchNormalization", "MaxPool", "AveragePool", "GlobalAveragePool", "Flatten", "Reshape", "Transpose", "Concat", "Softmax", "LayerNormalization", "Gelu", "Erf", "Mul", "Div", "Sub", "Sqrt", "Pow", "ReduceMean", "Gather", "ScatterND", "Slice", "Unsqueeze", "Squeeze", "Cast", "Constant"] {
         assert!(dyne_split::opgraph::reads("", op), "{op}");
     }
     assert!(!dyne_split::opgraph::reads("", "LSTM") && !dyne_split::opgraph::reads("com.example", "Conv"));
-    // a model with a Clip runs and is refused by a training step, naming the operator
-    let g = OpGraph::from_onnx(&model(&[node("Mul", &["x", "k"], "a", &[]), node("Clip", &["a"], "y", &[float_attr("min", -0.5), float_attr("max", 0.5)])], &[tensor("k", &[3], &[2.0, 2.0, 2.0], true)], &[3], true), &[]).unwrap();
-    let x = Tensor::new(Dtype::F64, vec![3], vec![-1.0, 0.125, 1.0]).unwrap();
-    assert_eq!(infer(&g, &[x.clone()]).unwrap()[0].data, [-0.5, 0.25, 0.5]);
-    let e = sgd_step(&g, &[x.clone()], &[x], 0.1).unwrap_err();
-    assert_eq!(e.code, ErrorCode::UnsupportedOp);
-    assert!(e.to_json().contains("Clip"));
+    // a Clip passes the gradient between its limits (the limits included) and nothing outside them
+    let g = OpGraph::from_onnx(&model(&[node("Mul", &["x", "k"], "a", &[]), node("Clip", &["a"], "y", &[float_attr("min", -0.5), float_attr("max", 0.5)])], &[tensor("k", &[4], &[2.0; 4], true)], &[4], true), &[]).unwrap();
+    let x = Tensor::new(Dtype::F64, vec![4], vec![-1.0, 0.125, 1.0, 0.25]).unwrap();
+    let t = Tensor::new(Dtype::F64, vec![4], vec![0.0; 4]).unwrap();
+    assert_eq!(check_split(&g, &[x.clone()], &[t.clone()])[0].data, [-0.5, 0.25, 0.5, 0.5]);
+    // 2 (y - 0) / 4 * x
+    assert_eq!(sgd_step(&g, &[x], &[t], 0.1).unwrap().gradients[0].data, [0.0, 0.015625, 0.0, 0.0625]);
 }
 
 #[test]
