@@ -66,7 +66,7 @@ into a vertex are added up in another order. The lists of edges come from the ON
 and the number of coarse ones are declared. A model with attention between all its tokens is not of this form.
 A model converted in this way cannot change its neighbours while it runs: when a device or a link is lost, its edges
 would have to be divided again between the small models and the global one, which is not built; `dyne run --runtime`
-refuses it. (Conversions by training can: `dyne_split::sn::live`.) The weights are published for non-commercial use: neither they nor the converted directory are passed on.
+refuses it. (Other conversions can: see "While devices change" below.) The weights are published for non-commercial use: neither they nor the converted directory are passed on.
 
 # Conversions by training
 
@@ -98,6 +98,34 @@ cargo run --release -p dyne-split --example convert_recorded -- --devices 8 --pl
 The measure is `1 - |converted - original| / |original|` (Euclidean norms) over the last eighth of the pairs, which
 training never reads. Next to it stand answers that need no model of the input: every output's mean over the
 training pairs ("constant"), and for the weather the output of the pair before.
+
+## While devices change
+
+A model converted by training, or from the coefficients of a problem, can be used while devices are lost, come back or
+join. This was tried on small generated models and heat problems, not on the public models of this page.
+
+```text
+dyne partition heat.toml --devices 4 --ai-mode structure-native --recovery rollback --checkpoint-interval 5 -o out/
+dyne run out/ --runtime runtime.yaml --stats stats.json --verify-single
+```
+
+with the events to simulate in `runtime.yaml`:
+
+```yaml
+clock: mock
+step_s: 0.05
+events:
+  - {step: 10, stop_device: node1}
+  - {step: 25, start_device: node1}
+```
+
+The part of a lost device goes on, with its weights unchanged, on a device that has no part; without one it waits, its
+neighbours use its last values, and the run reports `W_DEGRADED`. The neighbours are decided again for the devices that
+are there. Nothing is trained. A model that reads its own outputs goes back to the last save, or to the first values when
+nothing was saved. The comparison with one device is with the same model and the same neighbours at every step: it shows
+that the split run computes what it should, not that a run with a waiting part is as accurate as one without. The run
+writes what it observed into `resource.yaml`; `dyne verify` then says so and refuses, and the next run starts from
+`device.yaml` again. The devices are simulated in one process.
 
 ## GraphCast, 1 degree: the processor on the mesh, by training (superseded by the first section)
 

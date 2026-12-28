@@ -67,6 +67,7 @@ use crate::error::{Json, SplitError};
 use crate::builtin_run::Arithmetic;
 use crate::exec::ExchangeTable;
 use crate::heal::{partition_with_fallbacks, HealSettings, Recovery, RunStats};
+use crate::heal_live::LiveRun;
 use crate::heal_run::{BuiltinStepper, CountingStepper, Drops, Fault, HealRun, Progress, Stepper};
 use crate::matching::Demand;
 use crate::plan::{PartitionPlan, Partitioned};
@@ -247,7 +248,7 @@ pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replica
 }
 
 /// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again.
-fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
+pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
     let q = |s: &str| std::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let mut s = String::from("version: 1\n");
     s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
@@ -627,6 +628,15 @@ pub(crate) fn saves_of(dir: &Path, plan: &PartitionPlan) -> Result<Option<crate:
     Ok(Some(crate::verify_rules::Saves { settings, rollback: recovery == Recovery::Rollback, none: recovery == Recovery::None }))
 }
 
+/// How the state of the converted model in `dir` is saved; `None` if nothing is.
+pub(crate) fn saving_of(dir: &Path) -> Result<Option<HealSettings>, SplitError> {
+    if !dir.join("healing.yaml").exists() {
+        return Ok(None);
+    }
+    let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
+    Ok(Some(healing_of(dir, &plan)?.0).filter(|h| h.recovery == Some(Recovery::Rollback)))
+}
+
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
 /// a device without a fallback plan, and the settings its `plan` was split with.
 fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
@@ -771,7 +781,7 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     // what has a computation of its own is not a graph given directly, whose units only count their steps
     let other = [
         ("a joint tree", dir.join("body.xml").exists()),
-        ("a converted model", crate::sn::run::is_converted(dir) || crate::sn::inherit::is_inherited(dir)),
+        ("a model converted with its weights kept", crate::sn::inherit::is_inherited(dir)),
     ];
     if let Some((what, _)) = other.iter().find(|x| x.1) {
         return Err(SplitError::mode_unsupported("self-healing run", std::format!("{what} cannot yet be run under self-healing; a problem file, a network, an ONNX model (inference and training), and a coupling graph given directly can")));
@@ -782,8 +792,70 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     Ok((Input::Graph { graph }, std::boxed::Box::new(stepper), model, None))
 }
 
+/// A run that events can happen to: of a plan that is split again ([`HealRun`]), or of a converted model
+/// ([`crate::heal_live::LiveRun`]).
+trait Eventful {
+    fn keeper(&mut self) -> &mut crate::keeper::ResourceKeeper<AnyClock>;
+    fn stats(&self) -> &RunStats;
+    fn installed(&self) -> &[(usize, PartitionPlan)];
+    fn next_step(&self) -> u64;
+    fn step(&mut self) -> Result<Progress, SplitError>;
+    fn lose(&mut self, device: &str);
+    fn bring_back(&mut self, device: &str);
+    fn hold_heartbeats(&mut self, device: &str, until_ns: u64);
+    fn lose_messages(&mut self, network: &str, count: u64) -> Result<(), SplitError>;
+    fn heartbeat_from(&mut self, device: &str, beat: &crate::keeper::Heartbeat) -> Result<(), SplitError>;
+    fn observe_strength(&mut self, network: &str, strength: crate::rational::Rational) -> Result<(), SplitError>;
+}
+
+macro_rules! eventful {
+    ($run:ident) => {
+        fn keeper(&mut self) -> &mut crate::keeper::ResourceKeeper<AnyClock> {
+            $run::keeper(self)
+        }
+        fn stats(&self) -> &RunStats {
+            $run::stats(self)
+        }
+        fn installed(&self) -> &[(usize, PartitionPlan)] {
+            $run::installed(self)
+        }
+        fn next_step(&self) -> u64 {
+            $run::next_step(self)
+        }
+        fn step(&mut self) -> Result<Progress, SplitError> {
+            $run::step(self)
+        }
+        fn lose(&mut self, device: &str) {
+            $run::lose(self, device)
+        }
+        fn bring_back(&mut self, device: &str) {
+            $run::bring_back(self, device)
+        }
+        fn hold_heartbeats(&mut self, device: &str, until_ns: u64) {
+            $run::hold_heartbeats(self, device, until_ns)
+        }
+        fn lose_messages(&mut self, network: &str, count: u64) -> Result<(), SplitError> {
+            $run::lose_messages(self, network, count)
+        }
+        fn heartbeat_from(&mut self, device: &str, beat: &crate::keeper::Heartbeat) -> Result<(), SplitError> {
+            $run::heartbeat_from(self, device, beat)
+        }
+        fn observe_strength(&mut self, network: &str, strength: crate::rational::Rational) -> Result<(), SplitError> {
+            $run::observe_strength(self, network, strength)
+        }
+    };
+}
+
+impl<S: Stepper> Eventful for HealRun<'_, AnyClock, S> {
+    eventful!(HealRun);
+}
+
+impl Eventful for LiveRun<AnyClock> {
+    eventful!(LiveRun);
+}
+
 /// Lets the events happen that are due when `finished` steps are done and the clock shows `now`.
-fn fire<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], finished: u64, now: u64, source: &RefCell<PathBuf>) -> Result<(), SplitError> {
+fn fire<R: Eventful>(run: &mut R, events: &mut [Event], finished: u64, now: u64, source: &RefCell<PathBuf>) -> Result<(), SplitError> {
     for e in events.iter_mut().filter(|e| !e.done) {
         let due = e.step.is_some_and(|s| finished > s) || e.at_ns.is_some_and(|t| now >= t);
         if !due {
@@ -804,7 +876,7 @@ fn fire<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], finish
 }
 
 /// The events without effect: the run ended before them, or (another device map) before `device.yaml` was read again.
-fn without_effect<S: Stepper>(events: &[Event], run: &mut HealRun<AnyClock, S>) -> Vec<String> {
+fn without_effect<R: Eventful>(events: &[Event], run: &mut R) -> Vec<String> {
     let read_ns = run.keeper().last_read_ns();
     let unread = |e: &&Event| e.done && matches!(e.action, Action::DeviceYaml(_)) && read_ns.is_none_or(|t| t < e.fired_ns);
     let ended = events.iter().filter(|e| !e.done).map(|e| e.place.clone());
@@ -818,7 +890,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     if plan.task == "train" {
         return train_under_healing(dir, args);
     }
-    let converted = crate::sn::run::is_converted(dir) || crate::sn::inherit::is_inherited(dir);
+    if crate::sn::run::is_converted(dir) {
+        return live_under_healing(dir, &plan, args);
+    }
+    let converted = crate::sn::inherit::is_inherited(dir);
     if !converted && (dir.join("model.dynm").exists() || crate::commands::onnx_of(dir)?.is_some()) {
         return infer_under_healing(dir, &plan, args);
     }
@@ -989,7 +1064,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
 
 /// Writes the plans that were put in place while running into `replans/`, and takes away those an earlier run left
 /// there. `unit`: what the run counts, for the names. The names with the numbers of their switches.
-fn write_replans<S: Stepper>(dir: &Path, run: &HealRun<AnyClock, S>, unit: &str) -> Result<Vec<(usize, String)>, SplitError> {
+fn write_replans<R: Eventful>(dir: &Path, run: &R, unit: &str) -> Result<Vec<(usize, String)>, SplitError> {
     let folder = dir.join("replans");
     if let Ok(old) = std::fs::read_dir(&folder) {
         for path in old.flatten().map(|f| f.path()) {
@@ -1013,7 +1088,7 @@ fn write_replans<S: Stepper>(dir: &Path, run: &HealRun<AnyClock, S>, unit: &str)
 }
 
 /// `result`, which `run` gave. If it is an error, what was reported until then is printed first: it often says why.
-fn or_say<S: Stepper, T>(run: &HealRun<AnyClock, S>, result: Result<T, SplitError>) -> Result<T, SplitError> {
+fn or_say<R: Eventful, T>(run: &R, result: Result<T, SplitError>) -> Result<T, SplitError> {
     if result.is_err() {
         for w in &run.stats().warnings {
             std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
@@ -1023,7 +1098,7 @@ fn or_say<S: Stepper, T>(run: &HealRun<AnyClock, S>, result: Result<T, SplitErro
 }
 
 /// One round of a run with an event file.
-fn round<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], now: u64, source: &Rc<RefCell<PathBuf>>) -> Result<Progress, SplitError> {
+fn round<R: Eventful>(run: &mut R, events: &mut [Event], now: u64, source: &Rc<RefCell<PathBuf>>) -> Result<Progress, SplitError> {
     let finished = run.next_step();
     let done = fire(run, events, finished, now, source).and_then(|()| run.step());
     or_say(run, done)
@@ -1032,7 +1107,7 @@ fn round<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], now: 
 /// Runs `steps` steps of `run` with the events of the file, and writes the plans that were put in place. Returns
 /// their names with the numbers of their switches, and the events the run ended before.
 #[allow(clippy::type_complexity)]
-fn drive<S: Stepper>(dir: &Path, run: &mut HealRun<AnyClock, S>, rt: Runtime, clock: &AnyClock, mock: &MockClock, steps: u64) -> Result<(Vec<(usize, String)>, Vec<String>), SplitError> {
+fn drive<R: Eventful>(dir: &Path, run: &mut R, rt: Runtime, clock: &AnyClock, mock: &MockClock, steps: u64) -> Result<(Vec<(usize, String)>, Vec<String>), SplitError> {
     let source = Rc::new(RefCell::new(dir.join("device.yaml")));
     let reads = source.clone();
     run.keeper().set_source(std::boxed::Box::new(move || {
@@ -1040,7 +1115,6 @@ fn drive<S: Stepper>(dir: &Path, run: &mut HealRun<AnyClock, S>, rt: Runtime, cl
         std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
     }));
     run.keeper().set_output(dir.join("resource.yaml"))?;
-    run.set_drops(rt.drops.clone());
     let mut events = rt.events;
     let mut idle = 0u64;
     while run.next_step() < steps {
@@ -1056,6 +1130,82 @@ fn drive<S: Stepper>(dir: &Path, run: &mut HealRun<AnyClock, S>, rt: Runtime, cl
     }
     let plans = write_replans(dir, run, "step")?;
     Ok((plans, without_effect(&events, run)))
+}
+
+/// A directory of `dyne partition --ai-mode structure-native` under `dyne run --runtime`: the converted model is used
+/// `--steps` times while its devices change ([`crate::heal_live`]). `--verify-single`: every step is compared with the
+/// same model, with the same neighbours, on one device.
+fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Result<String, SplitError> {
+    let refuse = |what: &str| Err(SplitError::mode_unsupported("a converted model under --runtime", std::format!("{what} is not possible")));
+    if let Some(name) = args.training_options.iter().find(|n| n.as_str() != "--input-seed") {
+        return refuse(name);
+    }
+    if args.record.is_some() {
+        return refuse("--record");
+    }
+    let mut heal = HealSettings::default();
+    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    if let Some(k) = rt.given.iter().find(|k| ["inputs", "drop_rate", "drop_pattern", "drop_network", "summary_interval", "switch_margin_steps"].contains(&k.as_str())) {
+        return refuse(&std::format!("the setting {k}"));
+    }
+    if let Some(f) = rt.faults.first() {
+        return refuse(&std::format!("the event {}", f.4));
+    }
+    let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
+    check_names(&rt, &devices, 0, false)?;
+    // an earlier run wrote what it observed; a run starts from the state the model was made for
+    let made_for = [false, true].into_iter().map(|power| Ok(devices.resource()?.with_power_paths(power))).collect::<Result<Vec<_>, SplitError>>()?;
+    if let Some(r) = made_for.iter().find(|r| r.sha256() == plan.input.devices_sha256) {
+        crate::error::write_file_atomic(&dir.join("resource.yaml"), r.to_yaml().as_bytes())?;
+    }
+    let live = crate::sn::live::Live::from_dir(dir)?;
+    let saving = saving_of(dir)?;
+    let settings = crate::commands::RunSettings { steps: args.steps, input_seed: args.training.input_seed, ..Default::default() };
+    let (first, steps, named) = live.first_input(dir, &settings)?;
+    if steps == 0 {
+        return Err(bad("--steps", "at least one step"));
+    }
+    let mut inputs = crate::sn::data::Rng(settings.input_seed);
+    // (the first input is the start of the same sequence)
+    first.iter().for_each(|_| {
+        inputs.next_u64();
+    });
+    let rate = crate::sn::run::rate_of(dir, plan)?;
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let mut run = LiveRun::new(live, devices, heal, clock.clone(), first, inputs, rate, steps, args.verify_single)?.with_memory_share(healing_of(dir, plan)?.1.matcher.memory_share).saving(saving)?;
+    let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
+    let overflow = run.not_finite();
+    let (values, equal, parts, recurrent) = (run.values().to_vec(), run.equal_to_single(steps), run.plan().parts.len(), run.recurrent());
+    let mut stats = run.finish()?;
+    stats.without_effect = unreached.clone();
+    let sha = crate::sha256::sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    let mut text = std::format!("converted model ({}): {parts} small models, {steps} steps, {named}\n", plan.kind);
+    if steps > 1 {
+        text += if recurrent { "every step reads the outputs of the one before\n" } else { "every step has an input of its own\n" };
+    }
+    text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
+    for (id, n) in &stats.strangers {
+        text += &std::format!("{n} heartbeats of {id}, which the device map does not list: ignored\n");
+    }
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    for e in &unreached {
+        text += &std::format!("did not happen, the run ended before it: {e}\n");
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
+    }
+    text += &std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n");
+    if let Some(k) = overflow {
+        text += &std::format!("a value after step {k} was not finite: the run did not stay finite, so no comparison of it counts\n");
+    }
+    if let Some(e) = equal {
+        text += &std::format!("equal to the same converted model on one device, every step, bit for bit: {}\n", if e { "yes" } else { "NO" });
+    }
+    if let Some(path) = &args.stats {
+        crate::error::write_file_atomic(path, stats_json(&stats, &Record::new(0, 1, &[], &[]), &values, &plans).as_bytes())?;
+    }
+    Ok(text)
 }
 
 /// A directory with a network or an ONNX model, not for training, under `dyne run --runtime`: `--steps` inferences
@@ -1100,6 +1250,7 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    run.set_drops(rt.drops.clone());
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let parts = run.plan().parts.len();
     let (mut stats, record, _) = run.finish();
@@ -1175,6 +1326,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    run.set_drops(rt.drops.clone());
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let partitioned = run.prepared().partitioned.clone();
     let (mut stats, record, _) = run.finish();

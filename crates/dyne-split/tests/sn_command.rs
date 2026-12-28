@@ -320,17 +320,20 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     assert_eq!(run(&["run", s(&out), "--steps", "1", "--verify-single"]).unwrap(), calm);
     dyne_split::sn::live::Live::from_dir(&out).unwrap();
     std::fs::write(out.join("resource.yaml"), written).unwrap();
-    // a run under self-healing is refused as what it is
-    for more in [["--runtime", "runtime.yaml"], ["--record", "record"]] {
-        let e = run(&["run", s(&out), more[0], more[1]]).unwrap_err();
-        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("--runtime"), "{}", e.message);
-    }
+    // under events it runs, with the bits of one device; a record is refused by name
+    let events = dir.join("runtime.yaml");
+    std::fs::write(&events, "step_s: 0.05\nevents:\n  - {step: 1, hold_heartbeat: node0, for_s: 0.1}\n").unwrap();
+    let under_events = || run(&["run", s(&out), "--runtime", s(&events), "--steps", "1", "--verify-single"]).unwrap();
+    assert!(under_events().contains("bit for bit: yes"));
+    let e = run(&["run", s(&out), "--record", s(&dir.join("record"))]).unwrap_err();
+    assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("--record"), "{}", e.message);
     let text = run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap();
     assert!(text.starts_with("part 0: the small model replaced"), "{text}");
     assert_ne!(read("plan.json"), plan);
     assert!(read("parts/part-0000.weights.json").contains("\"solver\":\"classical\""));
     assert_eq!(read("parts/part-0001.weights.json"), other);
     run(&["verify", s(&out)]).unwrap();
+    assert!(under_events().contains("bit for bit: yes"));
     // the second replacement builds on the first
     run(&["replace", s(&out), "--part", "1", "--solver", s(&solver)]).unwrap();
     let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();

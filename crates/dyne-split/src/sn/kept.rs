@@ -186,17 +186,29 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     for (k, (part, problem)) in kept.replaced.iter().enumerate() {
         converted = converted.replace_solver(*part, &solver_of(problem, &solver_file(k), &converted)?, &original)?;
     }
-    if converted.plan_json() != text("plan.json")? {
+    if command::with_saves(converted.clone(), &options, &flags, !kept.replaced.is_empty())?.0.plan_json() != text("plan.json")? {
         return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("the conversion made again from {FILE} does not give it")));
     }
     let problem = std::fs::read_to_string(solver).map_err(|e| SplitError::io(solver, &e))?;
     let after = converted.replace_solver(part, &solver_of(&problem, &solver.display().to_string(), &converted)?, &original)?;
     kept.replaced.push((part, problem));
-    let files = kept.files();
+    let (after, healing) = command::with_saves(after, &options, &flags, true)?;
+    let unsaved = if command::saving(&options)?.is_some() && healing.is_none() {
+        "its state is not saved any more: that the model may read its own outputs again and again is not shown with this part, so it is used once at a time\n"
+    } else {
+        ""
+    };
+    let mut files = kept.files();
+    files.extend(healing);
     let more: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
     command::write_files(dir, &devices, &after, &more)?;
+    // (writing the directory leaves a file alone that is not written again)
+    let old = dir.join("healing.yaml");
+    if !files.iter().any(|(name, _)| name == "healing.yaml") && old.exists() {
+        std::fs::remove_file(&old).map_err(|e| SplitError::io(&old, &e))?;
+    }
     Ok(format!(
-        "part {part}: the small model replaced by one step of the heat solver of {}; {} {:?} -> {:?}\n",
+        "part {part}: the small model replaced by one step of the heat solver of {}; {} {:?} -> {:?}\n{unsaved}",
         solver.display(),
         after.equivalence.metric,
         converted.equivalence.value,
