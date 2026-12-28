@@ -253,6 +253,55 @@ impl Demand {
         &self.sends[first..first + n]
     }
 
+    /// The bytes each of `parts` parts needs room for, `part_of_unit[u]` being the part of unit `u`: its units'
+    /// memory, the shared weights once, and the largest set alive at one time of the values it holds or receives
+    /// ([`Demand::held`]; without rows there, all of them). The figure the matcher holds against a device's memory
+    /// and the plan states, for the values form of exchange; a field in flux form sends fluxes in place of some
+    /// values, which only the plan's own figure counts.
+    pub fn part_memory(&self, part_of_unit: &[usize], parts: usize) -> Vec<u64> {
+        let mut m = memory::Memory::new(parts, self.held.iter().map(|h| h.last as usize + 1).max().unwrap_or(0));
+        for (u, x) in self.units.iter().enumerate() {
+            m.keep(part_of_unit[u], x.memory);
+        }
+        for h in &self.held {
+            m.hold(part_of_unit[h.unit], h.bytes, (h.first, h.last));
+        }
+        let mut has = vec![usize::MAX; parts]; // the last shared weights a part was seen to use
+        for (k, w) in self.shared.iter().enumerate() {
+            for u in w.units.iter().flat_map(|&(a, b)| a..=b) {
+                let p = part_of_unit[u];
+                if has[p] != k {
+                    has[p] = k;
+                    m.keep(p, w.bytes);
+                }
+            }
+        }
+        let spans = memory::spans(self);
+        let mut to: Vec<(usize, u64)> = Vec::new(); // the parts a unit sends to, with its largest edge there
+        let mut at = 0;
+        for u in 0..self.units.len() {
+            to.clear();
+            while at < self.edges.len() && self.edges.src(at) == u {
+                let (p, bytes) = (part_of_unit[self.edges.dst(at)], self.edges.what(at).bytes);
+                if p != part_of_unit[u] {
+                    match to.iter_mut().find(|x| x.0 == p) {
+                        Some(x) => x.1 = x.1.max(bytes),
+                        None => to.push((p, bytes)),
+                    }
+                }
+                at += 1;
+            }
+            for &(p, largest) in &to {
+                let bytes = if self.received_in_units { largest } else { self.listed_bytes(u, p, &|v| part_of_unit[v]).unwrap_or(largest) };
+                match spans.get(u) {
+                    Some(Some(span)) => m.hold(p, bytes, *span),
+                    _ => m.keep(p, bytes),
+                }
+            }
+        }
+        (0..parts).map(|p| m.most(p)).collect()
+    }
+
     /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
     pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
         let own = self.entries(src);

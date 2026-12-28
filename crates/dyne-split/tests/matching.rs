@@ -684,6 +684,8 @@ fn shared_weights_count_once_on_every_device_that_uses_them() {
     let m = match_split(&d, &small, &settings).unwrap();
     assert_eq!(m.device, [0, 0, 0, 0, 0, 0, 1, 1]);
     assert_eq!(match_split(&chain, &small, &settings).unwrap().device, plain.device);
+    // the public count is the parts' own
+    assert_eq!(d.part_memory(&m.part, 2), memory(&m));
     // weights no device has room for
     d.shared[0].bytes = 2000;
     assert_eq!(match_split(&d, &small, &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
@@ -843,6 +845,7 @@ fn values_held_for_a_time_count_only_while_they_are_alive() {
     let m = match_split(&d, &s(450), &Settings::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert!((0..(ops - 1) * wide).all(|u| m.device[u] == m.device[u + wide]), "no chain is cut: {:?}", m.device);
     assert_eq!(m.parts.iter().map(|p| p.memory_bytes).collect::<Vec<_>>(), [400, 400]);
+    assert_eq!(d.part_memory(&m.part, 2), [400, 400]);
     // the same values in the units' memory do not fit
     let mut all = d.clone();
     all.held.clear();
@@ -855,6 +858,7 @@ fn values_held_for_a_time_count_only_while_they_are_alive() {
     // four values of operator 3 beside those of operator 4 at position 4
     let cut: Vec<usize> = (0..ops * wide).map(|u| usize::from(u >= 4 * wide)).collect();
     assert!(evaluate_assignment(&d, &s(889), &Settings::default(), &cut).is_ok());
+    assert_eq!(d.part_memory(&cut, 2), [800, 800]);
     let e = evaluate_assignment(&d, &s(888), &Settings::default(), &cut).unwrap_err().to_json();
     assert!(e.contains(r#""required_bytes":800"#), "{e}");
 }
