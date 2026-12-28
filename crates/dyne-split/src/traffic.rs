@@ -98,6 +98,24 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
     Ok(out)
 }
 
+/// The traffic of training in bytes per second, from what a step sent: the values, updated parameters and gradient
+/// terms the plan's interfaces carry after a run ([`PartitionPlan::set_training`]). All of it is `interface`; every
+/// step sends the same.
+///
+/// It equals the plan's figure where the plan can count exactly. A step sends less under the guarantee
+/// `deterministic` (sums in place of single terms) and for an operator that passes its gradient to one of several
+/// values (a maximum: counted for all of them); it sends more for a look-up by indices that are known only when the
+/// model runs (its table is not counted, [`crate::train_traffic`]).
+pub fn training_traffic(plan: &PartitionPlan, steps_per_second: Ratio) -> Result<Traffic, SplitError> {
+    let mut measured = alloc::vec::Vec::new();
+    for i in &plan.interfaces {
+        let (forward, backward) = i.training.unwrap_or((0, 0));
+        let sent = forward + backward;
+        measured.push(Measured { interface: i.id, from: i.a, to: i.b, bytes_per_exchange: sent, values_per_exchange: 0, exchanges: 1, period_steps: 1, bytes: sent });
+    }
+    measured_traffic_at(plan, &RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 }, steps_per_second)
+}
+
 /// [`measured_traffic_at`] for the run of a graph given directly ([`crate::realtime_run::GraphRun`]), with what the
 /// parts exchanged with the plan's global component as `summary`: every message's bytes, on every network of the
 /// path between the part's device and the component's (`supply`: the devices and paths the plan was made for). A part

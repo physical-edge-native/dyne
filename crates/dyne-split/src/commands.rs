@@ -783,7 +783,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         part.plan.task = "train".to_string();
         part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
         // the network's own data type wins over the devices' number formats, as for inference
-        let dtype = if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 };
+        let dtype = net.numeric();
         for p in part.plan.parts.iter_mut() {
             p.target.1 = dtype.name();
         }
@@ -817,7 +817,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             let net = dense_of(bytes, "model")?;
             let weight = |block: usize, row: u64, col: u64| net.weight(block, row as usize, col as usize);
             // a network has a data type of its own: it wins over a device's number format in parts[].target
-            let model_dtype = Some(if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 });
+            let model_dtype = Some(net.numeric());
             crate::plan::partition_graph_with_weights(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") }, &weight)
         }
         Input::Body { .. } => {
@@ -1446,7 +1446,8 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     if let Some(v) = report.verified {
         text += &if split.train_guarantee.as_deref() == Some("deterministic") { format!("the same bits when the split run is repeated: {}\n", yes(v)) } else { format!("equal to one device bit for bit: {}\n", yes(v)) };
     }
-    Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, training: Some(report.to_json(&split)), ..RunReport::default() })
+    let traffic = Some(crate::traffic::training_traffic(&report.partitioned.plan, crate::traffic::step_rate(&report.partitioned.demand))?);
+    Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, traffic, training: Some(report.to_json(&split)), ..RunReport::default() })
 }
 
 /// The operator graph of an output directory's model: with the shapes that were fixed, and with the parts another
