@@ -1414,22 +1414,27 @@ impl<'g> State<'g> {
         let f = self.f;
         if self.split.is_some() {
             // every device reads the rows of `a` and the columns of `b` its elements are computed from, once
-            let mut seen = vec![usize::MAX; self.split.as_ref().map_or(0, |s| s.nd)];
-            let mut line = 0;
+            // (one bit per line and device that has read it: a weight is the right side of every batch, and reading a line
+            // again changes nothing)
+            let words = self.split.as_ref().map_or(0, |s| s.nd.div_ceil(64));
+            let bits = |batches: &[u32], lines: usize| vec![0u64; batches.iter().max().map_or(0, |&m| m as usize + 1) * lines * words];
+            let mut seen = [bits(ba, *rows), bits(bb, *cols)];
             let mut readers: Vec<u32> = Vec::new();
             for t in 0..ba.len() {
                 let owner = |s: &Self, r: usize, col: usize| s.split.as_ref().map_or(FREE, |x| x.owner[node.out][(t * rows + r) * cols + col]);
                 for (lines, across, by_row) in [(*rows, *cols, true), (*cols, *rows, false)] {
+                    let (seen, matrix) = if by_row { (&mut seen[0], ba[t]) } else { (&mut seen[1], bb[t]) };
                     for l in 0..lines {
-                        line += 1;
+                        let seen = &mut seen[(matrix as usize * lines + l) * words..][..words];
                         readers.clear();
                         for m in 0..across {
                             let d = if by_row { owner(self, l, m) } else { owner(self, m, l) };
-                            if d != FREE && std::mem::replace(&mut seen[d as usize], line) != line {
+                            if d != FREE && seen[d as usize / 64] & 1 << (d % 64) == 0 {
+                                seen[d as usize / 64] |= 1 << (d % 64);
                                 readers.push(d);
                             }
                         }
-                        for q in 0..*inner {
+                        for q in 0..if readers.is_empty() { 0 } else { *inner } {
                             let (rv, re) = if by_row { g.root(*a, (ba[t] as usize * rows + l) * inner + q) } else { g.root(*b, (bb[t] as usize * inner + q) * cols + l) };
                             for &d in &readers {
                                 self.split.as_mut().expect("a split").read(d, rv, re);

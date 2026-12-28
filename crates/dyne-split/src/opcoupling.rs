@@ -47,7 +47,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use crate::coupling_rows::{of_products, of_softmax, Outputs, Refused, Runs, Side};
+use crate::coupling_rows::{of_products, of_softmax, Outputs, Refused, Runs, Side, Stretch};
 use crate::coupling::{Coupling, CouplingGraph, CouplingList, Field, Held, Kind as CouplingKind, Reach, Timescale, Unit, UnitId};
 use crate::error::{SplitError, SplitResult};
 use crate::numbers::Reader;
@@ -548,6 +548,14 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             add_edge(edges, src, dst, Rational::from_int(elements.len() as u64))?.insert_all(&Runs::of(elements));
         }
         Ok(())
+    }
+    /// Of the `n` elements of a value from `e` on, those that belong to one unit ([`Side::stretch`]).
+    fn of_one_unit(owner: &StepList, (v, e, n): (ValueId, usize, usize), graded: bool) -> Stretch {
+        match owner.stretch(e) {
+            // a stored value, or elements no unit computes
+            None => (v, e, n, None),
+            Some((u, step, m)) => (v, e, if step == 0 { n.min(m) } else { 1 }, (u != NONE).then_some((u64::from(u), graded))),
+        }
     }
     let mut last_reader: Vec<Option<usize>> = vec![None; g.values.len()];
     let roots_of = |v: ValueId| -> Vec<ValueId> {
@@ -1147,14 +1155,21 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 None => left_in_file[&v].borrow_mut().get(e),
                             }
                         };
-                        let left = Side { element: &a_at, stored: a_stored.then_some(&number as _) };
-                        let right = Side { element: &b_at, stored: b_stored.then_some(&number as _) };
-                        let unit_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&u| u != NONE).map(|u| (u64::from(u), terms.graded(v)));
+                        let a_from = |l: usize, q: usize| {
+                            let (v, e, step, n) = g.root_stretch(*a, None, l * inner + q);
+                            of_one_unit(&owner[v], (v, e, if step == 1 { n.min(inner - q) } else { 1 }), terms.graded(v))
+                        };
+                        let b_from = |l: usize, q: usize| {
+                            let (v, e) = b_at(l, q);
+                            of_one_unit(&owner[v], (v, e, 1), terms.graded(v))
+                        };
+                        let left = Side { stretch: &a_from, stored: a_stored.then_some(&number as _) };
+                        let right = Side { stretch: &b_from, stored: b_stored.then_some(&number as _) };
                         if !b_stored {
-                            read_rows.push(of_products(&right, &left, inner, Outputs::turned(&outputs), &unit_of));
+                            read_rows.push(of_products(&right, &left, inner, Outputs::turned(&outputs)));
                         }
                         if !a_stored {
-                            read_rows.push(of_products(&left, &right, inner, outputs, &unit_of));
+                            read_rows.push(of_products(&left, &right, inner, outputs));
                         }
                     }
                 }
@@ -1281,6 +1296,81 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             if let Some(((src, dst), elements)) = run {
                 add_readings(&mut edges, src, dst, elements)?;
             }
+        }
+
+        // sums over a row, and rows added at the places of a list, for units that hold rows: what an element reads stands
+        // next to each other for long stretches
+        if let (true, true, false, Some(r), Op::Reduce { .. } | Op::ScatterAdd { .. }) = (by_rows, along.is_some(), terms.on, own_range, &node.op) {
+            walked = false;
+            let mut owners = StepList::default();
+            // output elements `i..i + of` of unit `unit` read the elements of `v` from `e` on, one each (`of` > 1), or
+            // element `i` reads all `n` of them
+            let mut reads = |unit: UnitId, i: usize, of: usize, v: ValueId, e: usize, n: usize| -> SplitResult<()> {
+                let mut at = 0;
+                while at < n {
+                    let (v, e, step, m) = g.root_stretch(v, None, e + at);
+                    let m = if step == 1 { m.min(n - at) } else { 1 };
+                    if matches!(g.values[v].kind, Kind::Const { .. }) {
+                        if !matches!(read[v], ReadBy::All(MANY)) {
+                            for k in 0..m {
+                                let point = ranges[r].first + i + if of > 1 { at + k } else { 0 };
+                                read[v].mark(g.values[v].len(), e + k, 1, point as u32);
+                            }
+                        }
+                        readers[v].insert(unit);
+                        at += m;
+                        continue;
+                    }
+                    let (_, _, m, from) = of_one_unit(&owner[v], (v, e, m), false);
+                    if let Some((from, _)) = from.filter(|f| f.0 != unit) {
+                        add_edge(&mut edges, from, unit, Rational::from_int(m as u64))?.insert_range(v as u32, e as u32, m as u32);
+                    }
+                    at += m;
+                }
+                Ok(())
+            };
+            match &node.op {
+                Op::Reduce { x, base, offs, .. } => {
+                    // the row's places as stretches
+                    let mut rows: Vec<(usize, usize)> = Vec::new();
+                    for &o in offs {
+                        match rows.last_mut() {
+                            Some(last) if last.0 + last.1 == o as usize => last.1 += 1,
+                            _ => rows.push((o as usize, 1)),
+                        }
+                    }
+                    let work = if len > 0 { cost(g, k, 0) } else { (0, 0) };
+                    for i in 0..len {
+                        let first = base[i] as usize;
+                        let position = offs.iter().find_map(|&o| label_at(&label, g.root(*x, first + o as usize))).unwrap_or(NONE);
+                        label[out].push(position);
+                        let unit = units.assign(g, &ranges, r, i, position, true);
+                        owners.push(unit as u32);
+                        units.count(unit, work.0 + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                        for &(o, n) in &rows {
+                            reads(unit, i, 1, *x, first + o, n)?;
+                        }
+                    }
+                }
+                Op::ScatterAdd { data, updates, row, start, list } => {
+                    // a row of the result has one position, so it is one unit
+                    let width: usize = g.values[out].dims[1..].iter().product();
+                    for i in (0..len).step_by((*row).max(1)) {
+                        let (r_out, position) = (i / row, (i / width) as u32);
+                        let unit = (i..i + row).map(|i| units.assign(g, &ranges, r, i, position, true)).last().expect("a row of a tensor with elements");
+                        label[out].push_steps(position, 0, *row);
+                        owners.push_steps(unit as u32, 0, *row);
+                        let work = cost(g, k, i);
+                        units.count_several(*row as u64, unit, work.0 + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                        reads(unit, i, *row, *data, i, *row)?;
+                        for &from in &list[start[r_out] as usize..start[r_out + 1] as usize] {
+                            reads(unit, i, *row, *updates, from as usize * row, *row)?;
+                        }
+                    }
+                }
+                _ => unreachable!("matched above"),
+            }
+            owner[out] = owners;
         }
 
         // readings without a weight, one after the other between the same two units (the sum of a row): put together
