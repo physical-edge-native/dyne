@@ -136,7 +136,9 @@ fn added(plan: &PartitionPlan, demand: &Demand, supply: &Supply, matching: &Matc
         }
     }
     let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
-    let held: u64 = plan.parts.iter().filter(|p| p.device == device).map(|p| p.memory_bytes).sum();
+    // (a device without a part can hold saved states)
+    let saves = plan.checkpoint.iter().flat_map(|c| &c.held).find(|h| h.0 == device).map_or(0, |h| h.1);
+    let held = plan.parts.iter().find(|p| p.device == device).map_or(saves, |p| p.memory_bytes);
     let needed = held.saturating_add(c.memory);
     if needed > limit {
         return Err(SplitError::infeasible_memory(needed, limit));

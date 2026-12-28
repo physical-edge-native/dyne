@@ -358,6 +358,8 @@ pub struct RunStats {
     pub reconstructed: Vec<Reconstructed>,
     /// The steps at which every device's state was saved and acknowledged.
     pub checkpoints: Vec<u64>,
+    /// The bytes sent between devices for each of them.
+    pub checkpoint_bytes: Vec<u64>,
     /// Readings of `device.yaml` that were not a valid device map; the run went on with the last valid one.
     pub bad_device_maps: u64,
     /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
@@ -428,17 +430,49 @@ fn state_bytes(part: &Partitioned, share: (u64, u64)) -> Vec<u64> {
     out.iter().map(|&b| (b as u128 * share.0 as u128).div_ceil(share.1.max(1) as u128) as u64).collect()
 }
 
+/// Where the saves are and what they take.
+struct Saves {
+    /// Per part, the devices that keep a copy.
+    on: Vec<Vec<String>>,
+    /// `None` when nothing is saved to go back to.
+    figures: Option<crate::plan::PlanCheckpoint>,
+}
+
+impl Saves {
+    fn none(parts: usize) -> Saves {
+        Saves { on: alloc::vec![Vec::new(); parts], figures: None }
+    }
+
+    /// Writes them into `plan`, which has none yet: a part's memory then includes what its device holds of saves
+    /// (REQ-SP-5).
+    fn write(&self, plan: &mut crate::plan::PartitionPlan) {
+        for (p, on) in plan.parts.iter_mut().zip(&self.on) {
+            p.checkpoint_on = on.clone();
+            p.saved_states_bytes = self.figures.iter().flat_map(|c| &c.held).find(|h| h.0 == p.device).map_or(0, |h| h.1);
+            p.memory_bytes = p.memory_bytes.saturating_add(p.saved_states_bytes);
+        }
+        plan.checkpoint = self.figures.clone();
+    }
+}
+
 /// Where every part's state is saved: for the part's device, the alive devices it reaches directly, by the time
 /// its state takes to get there and then by id; the first `replicas` of them.
 ///
 /// With `count_memory` (the recovery goes back to saved state), a device also holds its own last save and the
 /// saves others send it, and all of that must fit in its share of memory: `E_INFEASIBLE_MEMORY` otherwise.
 pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Vec<Vec<String>>, SplitError> {
+    Ok(saves_of(part, resource, heal, memory_share, count_memory)?.on)
+}
+
+/// [`checkpoint_devices`] with what the saves take.
+fn saves_of(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Saves, SplitError> {
     let graph = resource.graph();
     let replicas = heal.replicas;
     let bytes = state_bytes(part, heal.saved_share);
     let mut out = Vec::new();
     let mut held = alloc::vec![0u64; graph.devices.len()];
+    let mut saved = held.clone();
+    let mut sent = 0u64;
     for (p, pp) in part.plan.parts.iter().enumerate() {
         let Some(d) = graph.device(&pp.device) else {
             out.push(Vec::new());
@@ -451,12 +485,13 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
         // the devices are in the order of their ids, so the index breaks ties by id
         near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
         near.truncate(replicas);
-        held[d] = held[d].saturating_add(pp.memory_bytes);
+        held[d] = held[d].saturating_add(pp.without_saves().memory_bytes);
         if count_memory {
-            held[d] = held[d].saturating_add(bytes[p]);
-            for &(_, x) in &near {
+            for x in core::iter::once(d).chain(near.iter().map(|n| n.1)) {
                 held[x] = held[x].saturating_add(bytes[p]);
+                saved[x] = saved[x].saturating_add(bytes[p]);
             }
+            sent = sent.saturating_add(bytes[p].saturating_mul(near.len() as u64));
         }
         out.push(near.iter().map(|&(_, x)| graph.devices[x].id.clone()).collect());
     }
@@ -464,7 +499,7 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
         for (d, dev) in graph.devices.iter().enumerate() {
             let limit = (dev.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128) as u64;
             if held[d] > limit {
-                let saves = held[d] - part.plan.parts.iter().filter(|p| p.device == dev.id).map(|p| p.memory_bytes).sum::<u64>();
+                let saves = saved[d];
                 let mut e = SplitError::infeasible_memory(held[d], limit);
                 e.message = alloc::format!(
                     "device {} needs {} bytes and {limit} are available: {saves} of them are for saved states (its own part's last state and those of the parts that save on it, --recovery rollback with --replicas {replicas}). Less is needed with a smaller --replicas, or with --recovery reconstruct or none, which save nothing; --set memory_share= says how much of a memory may be used",
@@ -478,7 +513,9 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
             }
         }
     }
-    Ok(out)
+    let held: Vec<(String, u64)> = graph.devices.iter().zip(&saved).filter(|x| *x.1 > 0).map(|(d, &b)| (d.id.clone(), b)).collect();
+    let figures = (!held.is_empty()).then(|| crate::plan::PlanCheckpoint { interval_steps: heal.checkpoint_interval, bytes_per_checkpoint: sent, held });
+    Ok(Saves { on: out, figures })
 }
 
 /// What a split needs to leave units out: the whole graph, and the ordinary split of another graph (the graph of
@@ -874,7 +911,8 @@ fn prepare(
     let recovery = heal.recovery_in(&partitioned.plan.mode);
     let saves = recovery != Recovery::None;
     let rollback = recovery == Recovery::Rollback;
-    let checkpoint_on = if saves { checkpoint_devices(&partitioned, &base, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); partitioned.plan.parts.len()] };
+    let kept = if saves { saves_of(&partitioned, &base, heal, memory_share, rollback)? } else { Saves::none(partitioned.plan.parts.len()) };
+    let checkpoint_on = kept.on.clone();
     let mut fallbacks = Vec::new();
     let mut single_points = Vec::new();
     let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive).collect();
@@ -921,10 +959,9 @@ fn prepare(
             }
             let mut part = part;
             share_demand(&mut part, &partitioned);
-            let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
-            for (p, on) in checkpoint_on.iter().enumerate() {
-                part.plan.parts[p].checkpoint_on = on.clone();
-            }
+            let kept = if saves { saves_of(&part, &without, heal, memory_share, rollback)? } else { Saves::none(part.plan.parts.len()) };
+            kept.write(&mut part.plan);
+            let checkpoint_on = kept.on;
             if recovery == Recovery::Reconstruct {
                 part.plan.guarantees.recovery = Some("approximate".to_string());
             }
@@ -960,9 +997,7 @@ fn prepare(
     }
     partitioned.plan.fallbacks = fallbacks.iter().map(|f| (f.failed_device.clone(), f.path.clone())).collect();
     partitioned.plan.single_points = single_points.iter().map(|s| (s.device.clone(), s.reason.clone())).collect();
-    for (p, on) in checkpoint_on.iter().enumerate() {
-        partitioned.plan.parts[p].checkpoint_on = on.clone();
-    }
+    kept.write(&mut partitioned.plan);
     if recovery == Recovery::Reconstruct {
         partitioned.plan.guarantees.recovery = Some("approximate".to_string());
     }

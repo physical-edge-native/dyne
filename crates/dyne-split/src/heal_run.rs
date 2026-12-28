@@ -1225,6 +1225,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && s % self.heal.checkpoint_interval.max(1) == 0 && !missing && self.saved.0 != s {
             self.saved = (s, self.state.clone());
             self.stats.checkpoints.push(s);
+            let sent = self.plan().checkpoint.as_ref().map_or(0, |c| c.bytes_per_checkpoint);
+            self.stats.checkpoint_bytes.push(sent);
         }
         if s % self.heal.summary_interval.max(1) == 0 && !missing {
             self.sums = self.part_sums();
