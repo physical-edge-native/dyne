@@ -127,9 +127,9 @@ Sorted by the number of models that use the operator, then by occurrences.
   jax2onnx writes broadcast constants at full size (about 14 GB); the script reduces those that do not vary
   along an axis to the form that broadcasts. The file still holds 18 all-zero tensors that the sums start
   from, which is why it is larger than its 36 million parameters. The check used a real example input
-  (ERA5, 2022-01-01, normalised), largest absolute difference 1.2e-4 on values up to 49.7. The adapted script
-  in `python/dyne_export/` has not been run again since it was adapted from the one that made these counts
-  (the SmolVLA script was run again in its adapted form and passes; the pi0 script was not). The mesh has 10,242 vertices and 81,900
+  (ERA5, 2022-01-01, normalised), largest absolute difference 1.2e-4 on values up to 49.7. The scripts
+  for GraphCast and SmolVLA were run in the form they have in `python/dyne_export/` and pass; the pi0 script was
+  run only in the form it was adapted from. The mesh has 10,242 vertices and 81,900
   directed edges (all six levels merged); the script writes it to `mesh_places.txt`.
 - **SmolVLA.** The published checkpoint stores part of its weights in 16 bits (bfloat16); the script widens
   everything to 32 bits before the export. Two exporter defects are worked around in the script without
