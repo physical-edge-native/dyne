@@ -3,8 +3,8 @@
 //! 64-bit floating point has a worked-out bound.
 //!
 //! A device computes in 64-bit floating point unless its `numeric` in the device map is a fixed-point format
-//! `q<I>.<F>`. The arithmetic and the bounds of fixed point are [`crate::fixed`]'s ([`Q`], [`linear_step`],
-//! [`linear_step_bound`]); this module applies them to a split in which some devices are fixed-point and others
+//! `q<I>.<F>`. The arithmetic and the bounds of fixed point are [`crate::fixed`]'s ([`Q`], [`Q::mul`],
+//! [`LinearBound`]); this module applies them to a split in which some devices are fixed-point and others
 //! are not.
 //!
 //! # What is converted
