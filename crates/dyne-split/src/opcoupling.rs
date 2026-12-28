@@ -464,14 +464,14 @@ pub(crate) fn shared_weights(shared: &[SharedParams]) -> Vec<crate::coupling::Sh
 
 fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> SplitResult<OpCoupling> {
     let ranges = g.point_ranges();
-    let points = ranges.last().map_or(0, |r| r.first + r.len);
     let bytes_of = |v: ValueId| if g.values[v].int { 8 } else { g.format.bytes() };
     let scatter = g.nodes.iter().any(|n| matches!(n.op, Op::ScatterAdd { .. }));
 
-    // home[v][e]: the point an element of a given or computed value belongs to
+    // home[v][e]: the point an element of a given or computed value belongs to, and owner[v][e] that point's unit
     // label[v][e]: its position along the axis (Grain::Along)
-    // (both made when the value is given or computed, and dropped after the last node that reads it)
+    // (made when the value is given or computed, and dropped after the last node that reads it)
     let mut home: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
+    let mut owner: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
     let mut label: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
     let along = match options.grain {
         Grain::Element => None,
@@ -543,7 +543,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     // in order), and within a range in the order in which its positions first appear, so a point's unit is known
     // as soon as the point is walked
     struct Units {
-        of_point: Vec<UnitId>,
+        // filled point by point: as runs of points of one unit, the list of all points is short
+        of_point: RunList<UnitId>,
         field: Vec<u32>,
         label: Vec<u32>,
         of_block: BTreeMap<usize, u64>,
@@ -589,7 +590,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             } else {
                 *self.by_label.entry(label).or_insert_with(|| fresh(label))
             };
-            self.of_point[range.first + p] = unit;
+            debug_assert_eq!(self.of_point.len(), range.first + p, "the points are numbered in order");
+            self.of_point.push(unit, 1);
             unit
         }
 
@@ -635,11 +637,12 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             self.values[u] += u64::from(!int);
         }
     }
-    let mut units = Units { of_point: vec![0; points], field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), errors: BTreeMap::new(), row: ((0, 0, 0), 0), error_row: ((0, 0, 0), 0), error_span: None };
+    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), errors: BTreeMap::new(), row: ((0, 0, 0), 0), error_row: ((0, 0, 0), 0), error_span: None };
     for (r, range) in ranges.iter().enumerate() {
         if range.node.is_none() {
             for p in 0..range.len {
                 let unit = units.assign(g, &ranges, r, p, label[range.value][p], along.is_some());
+                owner[range.value].push(unit as u32);
                 units.count(unit, 0, bytes_of(range.value), g.values[range.value].int, span(range.value, 0));
             }
         }
@@ -661,6 +664,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             None => vec![NONE; len],
         };
         label[out] = vec![NONE; len];
+        owner[out] = vec![NONE; len];
 
         // a convolution as blocks, one per sample: its couplings from the input are not listed
         let mut as_block: Option<(BTreeSet<usize>, Vec<u32>)> = None;
@@ -715,14 +719,14 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                             let mut unit = None;
                             for c in 0..cg {
                                 let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
-                                let h = if matches!(g.values[v].kind, Kind::Const { .. }) { NONE } else { home[v].get(e).copied().unwrap_or(NONE) };
-                                if h == NONE || unit.is_some_and(|u| u != units.of_point[h as usize]) {
+                                let h = if matches!(g.values[v].kind, Kind::Const { .. }) { NONE } else { owner[v].get(e).copied().unwrap_or(NONE) };
+                                if h == NONE || unit.is_some_and(|u| u != h) {
                                     uniform = false;
                                     break 'positions;
                                 }
-                                unit = Some(units.of_point[h as usize]);
+                                unit = Some(h);
                             }
-                            source_unit.push(unit.unwrap_or(0));
+                            source_unit.push(u64::from(unit.unwrap_or(0)));
                         }
                     }
                 }
@@ -785,6 +789,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         }
                         label[out][i] = position;
                         let unit = units.assign(g, &ranges, r, i, position, along.is_some());
+                        owner[out][i] = unit as u32;
                         let (forward, backward) = work[sp];
                         units.count(unit, forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
                         if !taps[sp].is_empty() {
@@ -846,7 +851,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         for n in 0..samples {
                             for gi in 0..*group {
                                 for (sp, taps) in taps.iter().enumerate() {
-                                    let unit = units.of_point[first + (n * m + gi * per_group) * osz + sp];
+                                    let unit = u64::from(owner[out][(n * m + gi * per_group) * osz + sp]);
                                     for &(kp, at) in taps {
                                         let at_input = (n * group + gi) * isz + at;
                                         let from = source_unit[at_input];
@@ -949,6 +954,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                             };
                             label[out][i] = l;
                             let unit = units.assign(g, &ranges, r, i, l, true);
+                            owner[out][i] = unit as u32;
                             outputs.push((unit, la as u32, lb as u32));
                             let point = (first + i) as u32;
                             a_used[la] = (a_used[la].0 + 1, point);
@@ -1036,7 +1042,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         };
                         let left = Side { element: &a_at, stored: a_stored.then_some(&number as _) };
                         let right = Side { element: &b_at, stored: b_stored.then_some(&number as _) };
-                        let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| (units.of_point[h as usize], terms.graded(v)));
+                        let unit_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&&u| u != NONE).map(|&u| (u64::from(u), terms.graded(v)));
                         if !b_stored {
                             let turned = outputs.iter().map(|&(u, la, lb)| (u, lb, la)).collect();
                             read_rows.push(of_products(&right, &left, inner, turned, &unit_of));
@@ -1053,9 +1059,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let row = base.at(i) as u32;
                         let l = *row_position.entry(row).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (row + o) as usize))).unwrap_or(NONE));
                         label[out][i] = l;
-                        outputs.push((units.assign(g, &ranges, r, i, l, true), row, i as u32));
+                        let unit = units.assign(g, &ranges, r, i, l, true);
+                        owner[out][i] = unit as u32;
+                        outputs.push((unit, row, i as u32));
                     }
-                    let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| (units.of_point[h as usize], terms.graded(v)));
+                    let unit_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&&u| u != NONE).map(|&u| (u64::from(u), terms.graded(v)));
                     read_rows.push(of_softmax(offs, outputs, &|e| g.root(*x, e), &unit_of));
                 }
                 _ => {}
@@ -1063,7 +1071,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             if !walked && !matches!(node.op, Op::Conv { .. }) {
                 for i in 0..len {
                     let (forward, backward) = cost(g, k, i);
-                    units.count(units.of_point[first + i], forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
+                    units.count(u64::from(owner[out][i]), forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
                 }
             }
         }
@@ -1104,13 +1112,15 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 let read_of = |r: &Option<(ValueId, Option<&crate::opgraph::Even>)>| r.map(|(v, at)| g.root(v, at.map_or(i, |at| at.at(i))));
                 let both = [read_of(&reads[0]), read_of(&reads[1])];
                 let each = || both.iter().copied().flatten();
-                let point = each().find(|r| !is_stored(r.0)).map_or(NONE, |(v, e)| home[v][e]);
+                let first_variable = each().find(|r| !is_stored(r.0));
+                let point = first_variable.map_or(NONE, |(v, e)| home[v][e]);
                 home[out][i] = point;
                 label[out][i] = each().find_map(|r| label_at(&label, r)).unwrap_or(NONE);
                 if point == NONE {
                     continue;
                 }
-                let unit = units.of_point[point as usize];
+                owner[out][i] = first_variable.map_or(NONE, |(v, e)| owner[v][e]);
+                let unit = u64::from(owner[out][i]);
                 units.count(unit, work, bytes_of(out), g.values[out].int, out_span);
                 for (v, e) in each() {
                     if is_stored(v) {
@@ -1121,8 +1131,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         }
                         continue;
                     }
-                    let Some(&from) = home[v].get(e).filter(|&&h| h != NONE) else { continue };
-                    let pair = (units.of_point[from as usize], unit);
+                    let Some(&from) = owner[v].get(e).filter(|&&u| u != NONE) else { continue };
+                    let pair = (u64::from(from), unit);
                     if pair.0 == pair.1 {
                         continue;
                     }
@@ -1154,6 +1164,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             let point = if elementwise {
                 let h = first_variable.map_or(NONE, |(v, e)| home[v][e]);
                 home[out][i] = h;
+                owner[out][i] = first_variable.map_or(NONE, |(v, e)| owner[v][e]);
                 h
             } else {
                 home[out][i]
@@ -1166,13 +1177,13 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 _ => raw.iter().map(|&(v, e)| label[v].get(e).copied().unwrap_or(NONE)).find(|&l| l != NONE).unwrap_or(NONE),
             };
             if let Some(r) = own_range {
-                units.assign(g, &ranges, r, i, label[out][i], along.is_some());
+                owner[out][i] = units.assign(g, &ranges, r, i, label[out][i], along.is_some()) as u32;
             }
             if point == NONE {
                 continue;
             }
             let (forward, backward) = cost(g, k, i);
-            let unit = units.of_point[point as usize];
+            let unit = u64::from(owner[out][i]);
             units.count(unit, forward + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span);
             // the weight a value is multiplied by: its partner in a product of a Conv or a MatMul
             let mut strengths: Vec<((usize, usize), Option<f64>)> = Vec::new();
@@ -1198,7 +1209,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 strengths.extend(raw.iter().filter(|&&r| stored(r).is_none()).map(|&r| (r, None)));
             }
             for ((v, e), w) in strengths {
-                let Some(&from_point) = home[v].get(e).filter(|&&h| h != NONE) else { continue };
+                let Some(&from) = owner[v].get(e).filter(|&&u| u != NONE) else { continue };
                 if as_block.as_ref().is_some_and(|b| b.0.contains(&v)) {
                     continue;
                 }
@@ -1206,7 +1217,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     None => Rational::ONE,
                     Some(w) => Rational::from_f64_abs(w).ok_or_else(|| SplitError::bad_input(format!("node {}", node.name), "a weight is not finite or is not an exact rational of 128 bits"))?,
                 };
-                let (src, dst) = (units.of_point[from_point as usize], units.of_point[point as usize]);
+                let (src, dst) = (u64::from(from), unit);
                 if src != dst {
                     add_edge(&mut edges, src, dst, strength)?.insert(v as u32, e as u32);
                 }
@@ -1220,7 +1231,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             // a look-up by indices known only in the run: which row it reads is not known here, nothing is counted
             if terms.on && !g.values[out].int && !matches!(node.op, Op::Lookup { .. }) {
                 raw.iter().for_each(|&(v, e)| terms.read(v, e, unit));
-                let home_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
+                let home_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&&u| u != NONE).map(|&u| u64::from(u));
                 // the gradient goes to one of several elements, by their values: to every unit with a candidate, once
                 let candidates: Option<Vec<(usize, usize)>> = match &node.op {
                     Op::Pool { max: true, .. } | Op::Extreme { .. } => Some(raw.clone()),
@@ -1274,7 +1285,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
         // a table looked up by indices given at run time: any row may be asked for, so whoever looks up keeps it whole
         if let Op::Lookup { table, .. } = &node.op {
-            let looking: BTreeSet<UnitId> = home[out].iter().filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]).collect();
+            let looking: BTreeSet<UnitId> = owner[out].iter().filter(|&&u| u != NONE).map(|&u| u64::from(u)).collect();
             for v in roots_of(*table).into_iter().filter(|&v| matches!(g.values[v].kind, Kind::Const { .. })) {
                 read[v] = ReadBy::All(MANY);
                 readers[v].extend(looking.iter().copied());
@@ -1284,6 +1295,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         for v in operands.iter().copied().flat_map(roots_of).chain([out]) {
             if last_reader[v].is_none_or(|last| last <= k) {
                 home[v] = Vec::new();
+                owner[v] = Vec::new();
                 label[v] = Vec::new();
             }
         }
@@ -1301,6 +1313,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     // stored numbers: a tensor whose every element is read by one point only (a dense layer's rows), or that one
     // unit alone reads, is in the memory of the units that read it; any other is a shared block
     let mut shared = Vec::new();
+    let is_read: Vec<bool> = readers.iter().map(|r| !r.is_empty()).collect();
     for (v, value) in g.values.iter().enumerate() {
         let units = std::mem::take(&mut readers[v]);
         let bytes = bytes_of(v);
@@ -1364,9 +1377,21 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         .and_then(|g| g.with_sends(sends.iter().map(|s| crate::coupling::Sends::of_units(s.src, s.bytes, s.readers.iter().copied())).collect()))
         .map_err(graph_error)?;
     let graph = graph.with_held(held.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect()).map_err(graph_error)?;
+    // the stored numbers the units read, also inside a part another runtime runs; with blocks too, so that the graph
+    // with blocks written out is the one without
+    let elsewhere: BTreeSet<&str> = g.fallback.iter().flat_map(|b| b.weights.iter().map(|w| w.as_str())).collect();
+    let mut weights = Vec::new();
+    for (v, value) in g.values.iter().enumerate() {
+        if let Kind::Const { data, .. } = &value.kind {
+            let read = is_read[v] || elsewhere.contains(value.name.as_str());
+            if read && !value.int && !value.is_empty() {
+                weights.push(crate::coupling::StoredNumbers { count: value.len() as u64, dtype: g.format, sha256: data.sha256(g.format)? });
+            }
+        }
+    }
+    let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
     let errors = errors.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect();
-    let unit_of_point = unit_of_point.into_iter().collect();
     Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training: terms.finish(), errors })
 }
 

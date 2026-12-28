@@ -155,6 +155,13 @@ fn a_network_a_graph_and_a_poisson_problem() {
     ok(&["partition", s(&graph), "--devices", "2", "-o", s(&from_graph)]);
     assert!(!from_graph.join("parts").exists() && !from_graph.join("problem.toml").exists());
     assert!(read(&from_graph.join("plan.json")).contains("\"status\":\"not_applicable\""));
+    // the graph's file as the option of that name gives the same plan; the option takes nothing else, and one input
+    let by_option = dir.join("by-option");
+    ok(&["partition", "--from-graph", s(&graph), "--devices", "2", "-o", s(&by_option)]);
+    assert_eq!(read(&by_option.join("plan.json")), read(&from_graph.join("plan.json")));
+    fails(&["partition", "--from-graph", s(&graph), "-o", s(&by_option)], "E_NO_DEVICE_MAP");
+    fails(&["partition", "--from-graph", s(&heat), "--devices", "2", "-o", s(&dir.join("none"))], "E_BAD_INPUT");
+    fails(&["partition", s(&heat), "--from-graph", s(&graph), "--devices", "2", "-o", s(&dir.join("none"))], "E_BAD_INPUT");
     ok(&["verify", s(&from_graph)]);
     assert!(fails(&["run", s(&from_graph)], "E_MODE_UNSUPPORTED").contains("no arithmetic"));
     // the command and the library's call for a graph given directly write the same plan, byte for byte
@@ -616,6 +623,30 @@ fn the_coverage_list_has_one_line_form() {
     let trained = lines[..3].iter().filter(|l| l.contains("\ttraining:yes\t")).count();
     assert_eq!(lines[3], format!("supported for inference: 2 of 3 kinds; for training: {trained} of 3 kinds"));
     assert_eq!(lines[4], "supported kinds: 2/3");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `dyne partition` says at once what its plan does not have: a realtime run of the input, or modules for the parts
+/// of a network on microcontrollers. (The refused run gives the same reason.)
+#[test]
+fn the_split_says_what_its_plan_does_not_have() {
+    let dir = scratch("what-is-missing");
+    let (advection, boards) = (dir.join("advection.toml"), dir.join("boards.yaml"));
+    std::fs::write(&advection, "[problem]\nkind = \"advection_upwind\"\ngrid = [24, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 3\n\n[flow]\nvelocity = [1, 0]\n").unwrap();
+    std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
+    let no_run = "note: `dyne run` cannot run this plan: the realtime run is for";
+    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (MODEL, "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+        let out = dir.join(format!("out{k}"));
+        let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
+        assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
+        if noted {
+            assert!(fails(&["run", s(&out)], "E_MODE_UNSUPPORTED").contains("the realtime run is for"));
+        } else {
+            ok(&["run", s(&out), "--verify-single"]);
+        }
+    }
+    let printed = ok(&["partition", MODEL, "--devices", s(&boards), "-o", s(&dir.join("boards"))]);
+    assert!(printed.contains("note: the parts on microcontrollers (a) are written as descriptions"), "{printed}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

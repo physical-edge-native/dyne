@@ -636,13 +636,15 @@ impl Program {
         self.ops.iter().filter(|o| matches!(o.kind, Kind::Scatter { .. })).count()
     }
 
-    /// The most numbers of one row of vertex space `s` that are gathered at once.
-    pub fn gathered_width(&self, s: usize) -> u64 {
+    /// How many numbers an edge of space `e` reads in one run from the vertices it comes from: over all gatherings
+    /// but those at the vertices the edges go to.
+    pub fn read_width(&self, e: usize) -> u64 {
+        let Rows::Edges { to, .. } = &self.spaces[e].kind else { return 0 };
         let width = |o: &Op| match (&o.kind, o.inputs[0]) {
-            (Kind::Gather { .. }, Operand::Value(v)) if self.value_space[v] == s => self.value_row[v].iter().product::<usize>() as u64,
+            (Kind::Gather { list }, Operand::Value(v)) if self.value_space[o.out] == e && !Arc::ptr_eq(list, to) => self.value_row[v].iter().product::<usize>() as u64,
             _ => 0,
         };
-        self.ops.iter().map(width).max().unwrap_or(0)
+        self.ops.iter().map(width).sum()
     }
 
     /// Numbers of every shared constant (the weights each small model holds).

@@ -266,7 +266,7 @@ pub(super) fn pack(ctx: &Ctx) -> (Vec<Candidate>, Vec<String>) {
     // groups that only some devices may hold go first, the largest first, each to the device with the most room
     let mut placed = vec![usize::MAX; nb];
     let mut room: Vec<i128> = ctx.mem_limit.iter().map(|&x| x as i128).collect();
-    let mut bound: Vec<usize> = (0..nb).filter(|&b| ctx.block_pin[b].is_some() || ctx.block_devices[b].is_some() || ctx.block_fits.contains_key(&b)).collect();
+    let mut bound: Vec<usize> = (0..nb).filter(|&b| ctx.block_pin[b].is_some() || ctx.block_devices.contains_key(&b) || ctx.block_fits.contains_key(&b)).collect();
     bound.sort_by(|&x, &y| (ctx.block_pin[y].is_some(), ctx.memory_of(y)).cmp(&(ctx.block_pin[x].is_some(), ctx.memory_of(x))).then(x.cmp(&y)));
     for b in bound {
         let Some(d) = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d)).max_by(|&x, &y| room[x].cmp(&room[y]).then(y.cmp(&x))) else {

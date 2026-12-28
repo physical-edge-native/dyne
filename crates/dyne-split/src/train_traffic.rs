@@ -104,6 +104,7 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
         .and_then(|x| x.with_shared(c.graph.shared().to_vec()))
         .and_then(|x| x.with_held(c.graph.held().to_vec()))
         .and_then(|x| x.with_sends(sends))
+        .and_then(|x| x.with_weights(c.graph.weights().to_vec()))
         .map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     Ok(c)
 }
