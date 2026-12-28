@@ -171,6 +171,7 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     let mut named: Vec<(String, &str)> = plan.parts.iter().map(|p| (format!("parts[{}].device", p.id), p.device.as_str())).collect();
     named.extend(plan.global.iter().map(|g| ("global.device".to_string(), g.device.as_str())));
+    named.extend(plan.global.iter().filter_map(|g| g.replica.as_ref()).map(|r| ("global.replica.device".to_string(), r.device.as_str())));
     for (place, id) in &named {
         let Some(d) = devices.iter().find(|d| d.id == *id) else {
             return Err(SplitError::plan_invalid("REQ-MAP-1", place.clone(), format!("{id} is not a device of resource.yaml")));
@@ -193,6 +194,26 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
         if p.memory_bytes as u128 > limit {
             return Err(SplitError::plan_invalid("REQ-SP-5", format!("parts[{}].memory_bytes", p.id), format!("{} bytes on {}, which may use {limit}", p.memory_bytes, p.device)));
         }
+    }
+    if let Some(c) = &plan.checkpoint {
+        for (k, (id, bytes)) in c.held.iter().enumerate() {
+            let at = format!("checkpoint.held[{k}]");
+            let Some(d) = devices.iter().find(|d| &d.id == id) else {
+                return Err(SplitError::plan_invalid("REQ-MAP-1", at, format!("{id} is not a device of resource.yaml")));
+            };
+            if !d.observed.alive {
+                return Err(SplitError::plan_invalid("REQ-MAP-8", at, format!("{id} is not alive in resource.yaml")));
+            }
+            let limit = d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128;
+            if *bytes as u128 > limit {
+                return Err(SplitError::plan_invalid("REQ-SP-5", at, format!("{bytes} bytes of saved states on {id}, which may use {limit}")));
+            }
+        }
+    }
+    // a part's memory says the same of the saves as the list of the devices that hold them
+    for p in &plan.parts {
+        let held = plan.checkpoint.iter().flat_map(|c| &c.held).find(|h| h.0 == p.device).map_or(0, |h| h.1);
+        differs("REQ-SP-5", format!("parts[{}].saved_states_bytes", p.id), &p.saved_states_bytes, &held)?;
     }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
@@ -255,7 +276,7 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
         rebuilt_claims(plan)?;
         return Ok(format!("the split keeps the mandatory rules; the measure a converted model is judged by needs its data and was not worked out again{unknown}"));
     }
-    let left_out = compare(plan, made, given, &number, &suspended, known.is_some())?;
+    let left_out = compare(plan, made, given, &number, &suspended, &matcher, known.is_some())?;
     let guarantees = match given.source {
         Source::Problem { replaced: true, .. } => "; its figures and guarantees are those the inputs give, but for the replaced solver's stability",
         _ => "; its figures and guarantees are those the inputs give",
@@ -265,17 +286,24 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
 
 /// Compares the whole plan with `made`, the split its inputs give for its own division. The result says what could
 /// not be compared, beside the words (the decisions and the notes).
-fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'_>, number: &[u64], suspended: &[crate::heal::Suspended], known: bool) -> Result<String, SplitError> {
+fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'_>, number: &[u64], suspended: &[crate::heal::Suspended], matcher: &Settings, known: bool) -> Result<String, SplitError> {
     let mut made = made;
     let graph = given.graph.expect("only called with a graph");
     let mut not_compared: Vec<&str> = Vec::new();
     // what is recorded after the split: the units left out, a training step's traffic, the saves
     if let Some(saves) = &given.saves {
-        let share = settings_of(plan, given.settings)?.map_or((1, 1), |s| s.matcher.memory_share);
-        let on = if saves.none { std::vec![Vec::new(); made.plan.parts.len()] } else { crate::heal::checkpoint_devices(&made, given.resource, &saves.settings, share, saves.rollback)? };
-        for (p, on) in made.plan.parts.iter_mut().zip(on) {
-            p.checkpoint_on = on;
+        let share = matcher.memory_share;
+        if !saves.none {
+            crate::heal::write_saves(&mut made, given.resource, &saves.settings, share, saves.rollback)?;
         }
+    }
+    if let Some(replica) = plan.global.as_ref().and_then(|g| g.replica.as_ref()) {
+        crate::replica::add_global_replica(&mut made, &replica.device, matcher).map_err(|e| {
+            if e.code == ErrorCode::PlanInvalid {
+                return e;
+            }
+            SplitError::plan_invalid(rule_of(e.code), "global.replica", format!("{} ({})", e.message, e.code.as_str()))
+        })?;
     }
     if !suspended.is_empty() {
         crate::suspend::lift_plan(&mut made.plan, number, suspended, graph);
@@ -413,7 +441,7 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan) -> Result<(), SplitErr
         let at = |what: &str| format!("parts[{}].{what}", p.id);
         differs("REQ-SP-7", at("device"), &p.device, &e.device)?;
         differs("REQ-PLAN-1", at("units"), &p.units, &e.units)?;
-        differs("REQ-SP-5", at("memory_bytes"), &p.memory_bytes, &e.memory_bytes)?;
+        differs("REQ-SP-5", at("memory_bytes"), &p.without_saves().memory_bytes, &e.without_saves().memory_bytes)?;
         differs("REQ-PLAN-1", at("compute"), &p.compute, &e.compute)?;
         differs("REQ-ST-5", at("substeps"), &p.substeps, &e.substeps)?;
         differs("REQ-MAP-3", at("target"), &p.target, &e.target)?;

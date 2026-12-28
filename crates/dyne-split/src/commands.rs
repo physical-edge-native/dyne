@@ -202,7 +202,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -889,7 +889,8 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             crate::plan::partition_graph_with_weights(&graph, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") }, &weight)
         }
         Input::Body { .. } => {
-            let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
+            let mut notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
+            notes.extend((!realtime).then(|| crate::plan::NOT_RUN.to_string()));
             partition_graph(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
         }
         Input::Onnx { net, .. } => {
@@ -1279,15 +1280,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             return Err(SplitError::plan_invalid("REQ-PLAN-1", crate::opgrain::UNITS_FILE, format!("it names {units} units, and graph.dcg has {}", out.graph.len())));
         }
     }
-    for part in &out.plan.parts {
-        if let (Some(name), Some(hash)) = (&part.artifact, &part.artifact_sha256) {
-            let place = format!("parts[{}].artifact_sha256", part.id);
-            let bytes = std::fs::read(dir.join(name)).map_err(|e| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} cannot be read: {e}")))?;
-            if *hash != sha256_hex(&bytes) {
-                return Err(SplitError::plan_invalid("REQ-OPS-2", place, format!("it is not the hash of {name}")));
-            }
-        }
-    }
+    descriptions_are_the_plans(dir, &out.plan)?;
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
     let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
@@ -1313,7 +1306,22 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         let plan = read_text(&dir.join(file)).and_then(|t| PartitionPlan::from_json(&t)).map_err(named)?;
         let mut without = resource.clone();
         without.set_alive(failed, false)?;
-        crate::verify_rules::check(&plan, &crate::verify_rules::Given { resource: &without, ..given }).map_err(named)?;
+        // a plan of the same split: the same graph, settings, mode and task
+        let of = |p: &PartitionPlan| [("input.graph_sha256", p.input.graph_sha256.clone()), ("input.config_sha256", p.input.config_sha256.clone()), ("mode", p.mode.clone()), ("task", p.task.clone())];
+        if let Some(((what, said), (_, is))) = of(&plan).into_iter().zip(of(&out.plan)).find(|(a, b)| a != b) {
+            return Err(named(SplitError::plan_invalid("REQ-PLAN-1", what, format!("it says {said:?}, and plan.json {is:?}"))));
+        }
+        if !plan.fallbacks.is_empty() || !plan.single_points.is_empty() {
+            return Err(named(SplitError::plan_invalid("REQ-HEAL-1", "fallbacks", "a fallback plan has none of its own")));
+        }
+        // (its parts' descriptions are below a directory of its own)
+        descriptions_are_the_plans(&dir.join(file.strip_suffix(".json").unwrap_or(file)), &plan).map_err(named)?;
+        // a replaced solver belongs to the part of the plan it was put in: a fallback plan has the problem's own
+        let own = match &source {
+            crate::verify_rules::Source::Problem { file, .. } => Some(crate::verify_rules::Source::Problem { file, replaced: false }),
+            _ => None,
+        };
+        crate::verify_rules::check(&plan, &crate::verify_rules::Given { resource: &without, source: own.as_ref().unwrap_or(&source), ..given }).map_err(named)?;
     }
     Ok(format!(
         "plan in {}: {} parts, {} interfaces; {rules}; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
@@ -1321,6 +1329,25 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         out.plan.parts.len(),
         out.plan.interfaces.len()
     ))
+}
+
+/// Every part's description is the file the plan names, by its hash; a plan that names none has none beside it.
+fn descriptions_are_the_plans(dir: &Path, plan: &PartitionPlan) -> Result<(), SplitError> {
+    for part in &plan.parts {
+        let place = format!("parts[{}].artifact_sha256", part.id);
+        let invalid = |why: String| Err(SplitError::plan_invalid("REQ-OPS-2", place.clone(), why));
+        match (&part.artifact, &part.artifact_sha256) {
+            (Some(name), Some(hash)) => {
+                let bytes = std::fs::read(dir.join(name)).map_err(|e| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} cannot be read: {e}")))?;
+                if *hash != sha256_hex(&bytes) {
+                    return invalid(format!("it is not the hash of {name}"));
+                }
+            }
+            (None, None) => {}
+            _ => return invalid("a description has both a file and a hash".to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// Every device whose loss a plan is prepared for has a fallback plan or is named as a single point of failure, once;
@@ -1744,7 +1771,7 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     // the hashes of the graph, the devices and the settings determine a plan; its interfaces are not compared,
     // because `dyne train` writes on them what a step sent
     // (where a part's state is saved is not the split's: a plan prepared for the loss of a device names it)
-    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| crate::plan::PlanPart { checkpoint_on: Vec::new(), ..x.clone() }).collect::<Vec<_>>();
+    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
     if split_only(&report.partitioned.plan) != split_only(&plan) || report.partitioned.plan.input != plan.input {
         return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("splitting the directory's model again with the options of {TASK_FILE} does not give it")));
     }
@@ -2347,7 +2374,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 crate::formats::check_f64(plan, "the run of \"heat\" with local time steps")?;
                 let split = crate::multirate_run::run_heat_multirate(&pf.instance, &pattern, Some(&table), steps)?;
                 let most = split.substeps.iter().copied().max().unwrap_or(1);
-                text += &format!("local time steps: {} of {} places take {most} small steps within one step\n", split.substeps.iter().filter(|&&m| m > 1).count(), split.substeps.len());
+                let least = split.substeps.iter().copied().filter(|&m| m > 1).min().unwrap_or(1);
+                let small = if least == most { most.to_string() } else { format!("{least} to {most}") };
+                text += &format!("local time steps: {} of {} places take {small} small steps within one step\n", split.substeps.iter().filter(|&&m| m > 1).count(), split.substeps.len());
                 substeps = Some(most);
                 equal = if settings.verify_single {
                     let single = crate::multirate_run::run_heat_multirate_single(&pf.instance, &pattern, steps)?;
@@ -2965,7 +2994,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
     let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range"];
-    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--skip-verify"];
+    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
     let flags: Vec<&str> = flags.iter().copied().chain(crate::sn::command::FLAGS).collect();
@@ -3031,7 +3060,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
         }
         "partition" => {
-            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--fallback", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--grain", "--actor", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--allow-no-fallback"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
+            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--fallback", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--grain", "--actor", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--global-replica", "--allow-no-fallback"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
             allowed(&own)?;
             // the device map first: without one nothing is read or split
             let devices = devices_of(option("--devices"), option("--nodes"))?;
@@ -3063,7 +3092,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if settings.actor.is_some() && !devices.map.devices.iter().any(crate::part_module::takes_module) {
                 return Err(SplitError::bad_input("--actor", "the solver is for microcontrollers and fixed-point devices; the device map has none"));
             }
-            let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
+            let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"), set.contains(&"--global-replica"))? {
                 Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
                 None => {
                     let mut part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;

@@ -3,7 +3,7 @@
 //!
 //! | Command | What it does |
 //! |---|---|
-//! | `dyne partition … --recovery rollback\|reconstruct\|none`, `--checkpoint-interval N`, `--replicas N`, `--allow-no-fallback` | Any of these makes the split prepare for the loss of every device ([`crate::heal::partition_with_fallbacks`]): the fallback plans are written under `fallback/`, and `healing.yaml` keeps the settings for `dyne run` |
+//! | `dyne partition … --recovery rollback\|reconstruct\|none`, `--checkpoint-interval N`, `--replicas N`, `--global-replica`, `--allow-no-fallback` | Any of these makes the split prepare for the loss of every device ([`crate::heal::partition_with_fallbacks`]): the fallback plans are written under `fallback/`, and `healing.yaml` keeps the settings for `dyne run` |
 //! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` written beside it, and that it uses no device that is not alive there |
 //! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` (`--runtime` or `--record` selects this run) | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
 //! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
@@ -226,11 +226,11 @@ fn only(node: &Node, known: &[&str], place: &str) -> Result<(), SplitError> {
 
 /// The self-healing settings of a `dyne partition` command line; `None` if it names none of them (then the split
 /// is the ordinary one, without fallback plans).
-pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replicas: Option<u64>, allow_no_fallback: bool) -> Result<Option<HealSettings>, SplitError> {
-    if recovery.is_none() && checkpoint_interval.is_none() && replicas.is_none() && !allow_no_fallback {
+pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replicas: Option<u64>, allow_no_fallback: bool, global_replica: bool) -> Result<Option<HealSettings>, SplitError> {
+    if recovery.is_none() && checkpoint_interval.is_none() && replicas.is_none() && !allow_no_fallback && !global_replica {
         return Ok(None);
     }
-    let mut heal = HealSettings { allow_no_fallback, ..HealSettings::default() };
+    let mut heal = HealSettings { allow_no_fallback, global_replica, ..HealSettings::default() };
     if let Some(r) = recovery {
         heal.recovery = Some(Recovery::from_name(r).ok_or_else(|| bad("--recovery", std::format!("rollback, reconstruct or none, not {r:?}")))?);
     }
@@ -252,6 +252,9 @@ fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -
     let mut s = String::from("version: 1\n");
     s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
     s += &std::format!("checkpoint_interval: {}\nreplicas: {}\nallow_no_fallback: {}\n", heal.checkpoint_interval, heal.replicas, heal.allow_no_fallback);
+    if heal.global_replica {
+        s += "global_replica: true\n";
+    }
     s += if options.is_empty() { "partition_options: []\n" } else { "partition_options:\n" };
     for (k, v) in options {
         s += &std::format!("  - [{}, {}]\n", q(k), q(v));
@@ -638,6 +641,7 @@ fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, Partiti
     heal.checkpoint_interval = number(&root, "checkpoint_interval", &place)?.unwrap_or(heal.checkpoint_interval);
     heal.replicas = number(&root, "replicas", &place)?.unwrap_or(heal.replicas);
     heal.allow_no_fallback = key(&root, "allow_no_fallback").and_then(text) == Some("true");
+    heal.global_replica = key(&root, "global_replica").and_then(text) == Some("true");
     let mut options: Vec<(String, String)> = Vec::new();
     for pair in key(&root, "partition_options").map(items).unwrap_or(&[]) {
         match items(pair) {
@@ -665,7 +669,7 @@ fn number_json(x: f64) -> String {
 /// state after it), `step_max` (one per step: the largest value after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, devices, plan}` (`device`: the device the cause names; `devices`: the devices that run the plan from `step` on, each of which switched at that step; `plan`:
 /// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
-/// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
+/// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`, `checkpoint_bytes`,
 /// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
@@ -706,6 +710,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     });
     out += &std::format!("\"degraded\":{},", list(degraded.collect()));
     out += &std::format!("\"checkpoints\":{},", list(stats.checkpoints.iter().map(|c| c.to_string()).collect()));
+    out += &std::format!("\"checkpoint_bytes\":{},", list(stats.checkpoint_bytes.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"interfaces\":{},", list(stats.interfaces.iter().map(|i| std::format!("{{\"id\":{},\"resent\":{},\"missed\":{}}}", i.0, i.1, i.2)).collect()));
     out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
     out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
@@ -1105,7 +1110,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     }
     let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
-    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| crate::plan::PlanPart { checkpoint_on: Vec::new(), ..x.clone() }).collect::<Vec<_>>();
+    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
     let made = &prepared.partitioned.plan;
     if split_only(made) != split_only(&plan) || made.input != plan.input || (prepared_with_healing && made.fallbacks != plan.fallbacks) {
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's model again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
@@ -1268,6 +1273,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     heal.checkpoint_interval = made_with.checkpoint_interval;
     heal.replicas = made_with.replicas;
     heal.allow_no_fallback = made_with.allow_no_fallback;
+    heal.global_replica = made_with.global_replica;
     let device_yaml = dir.join("device.yaml");
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
     let input = Input::Problem { file: file.clone(), text: read(&dir.join("problem.toml"))? };

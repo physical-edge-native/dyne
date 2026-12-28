@@ -123,7 +123,8 @@ def _shapes(input_shape):
 def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
               allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False,
               fallback=None, batch=None, optimizer=None, actor=None, tolerance=None, recovery=None,
-              checkpoint_interval=None, replicas=None, allow_no_fallback=False, **conversion):
+              checkpoint_interval=None, replicas=None, global_replica=False,
+              allow_no_fallback=False, **conversion):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
     command refuses with E_NO_DEVICE_MAP. Returns the output directory as a `Partitioned`.
@@ -133,8 +134,8 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
       realtime: the relative L2 difference from one device that still counts as inside).
     - `input_shape`: a sequence of whole numbers for the model's first input, or a dict `{name: sequence}`.
     - `fallback`: "auto" or "forbid", whether another runtime may run operators Dyne does not have.
-    - `recovery`, `checkpoint_interval`, `replicas`, `allow_no_fallback`: the split also prepares for the loss of
-      every device.
+    - `recovery`, `checkpoint_interval`, `replicas`, `global_replica`, `allow_no_fallback`: the split also prepares
+      for the loss of every device. `global_replica=True` keeps a copy of the global component on a second device.
     - `conversion`: with `ai_mode="structure-native"`, the options of the conversion (`CONVERSION`), for example
       `convert_mode="inherit"`, `places_file="places.txt"`, `representatives=16`; `uneven_places=True` is a flag.
     - the other arguments are the command's options of the same name."""
@@ -147,7 +148,7 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
                       ("allow_suspended", allow_suspended), ("fallback", fallback), ("batch", batch),
                       ("optimizer", optimizer), ("actor", actor), ("recovery", recovery),
                       ("checkpoint_interval", checkpoint_interval), ("replicas", replicas),
-                      ("allow_no_fallback", allow_no_fallback)])
+                      ("global_replica", global_replica), ("allow_no_fallback", allow_no_fallback)])
     for name in conversion:
         if name not in CONVERSION:
             raise TypeError("partition() got an unexpected keyword argument {!r}".format(name))

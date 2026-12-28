@@ -141,6 +141,9 @@ pub struct OpCoupling {
     /// gradient terms and updated parameters. [`crate::train_traffic`] defines them and puts them into the graph.
     /// Empty for inference and with blocks.
     pub training: Vec<UnitSends>,
+    /// With [`Options::train`]: the error terms each unit holds and over which positions of a training step
+    /// ([`crate::optrain::error_spans`]). They are in no unit's memory here; [`crate::optrain`] puts them into the graph.
+    pub errors: Vec<Held>,
     /// The part of `training` that is updated parameters, sent forward after the update; the rest is gradient terms.
     pub updates: Vec<UnitSends>,
 }
@@ -522,6 +525,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     // the positions over which a run of inference holds a value made at `first`; training holds every value to the end
     // of its step and counts that by itself
+    let error_spans = if options.train { crate::optrain::error_spans(g) } else { vec![None; g.nodes.len()] };
     let mut kept_to_end = vec![false; g.values.len()];
     g.outputs.iter().copied().flat_map(roots_of).for_each(|v| kept_to_end[v] = true);
     let span = |v: ValueId, first: usize| -> Option<(u32, u32)> {
@@ -560,8 +564,13 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         values: Vec<u64>,
         // the bytes held only for a time, by unit and positions
         held: BTreeMap<(UnitId, u32, u32), u64>,
+        // in training: the bytes of error terms, by unit and positions ([`OpCoupling::errors`])
+        errors: BTreeMap<(UnitId, u32, u32), u64>,
         // the row being added to: elements next to each other mostly belong to one
         row: ((UnitId, u32, u32), u64),
+        error_row: ((UnitId, u32, u32), u64),
+        /// Over which positions the error terms of the value being counted are held, if it has any.
+        error_span: Option<(u32, u32)>,
     }
     impl Units {
         fn assign(&mut self, g: &OpGraph, ranges: &[crate::opgraph::PointRange], r: usize, p: usize, label: u32, along: bool) -> UnitId {
@@ -597,6 +606,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             if self.row.1 > 0 {
                 *self.held.entry(self.row.0).or_insert(0) += std::mem::take(&mut self.row.1);
             }
+            if self.error_row.1 > 0 {
+                *self.errors.entry(self.error_row.0).or_insert(0) += std::mem::take(&mut self.error_row.1);
+            }
         }
 
         /// Adds one element that belongs to `unit`.
@@ -617,12 +629,22 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     }
                     self.row.1 += bytes;
                 }
-                None => self.memory[u] += bytes,
+                None => {
+                    self.memory[u] += bytes;
+                    // (an error term is a number of the model's format, as its value)
+                    if let Some((first, last)) = self.error_span {
+                        if self.error_row.0 != (unit, first, last) {
+                            self.close_row();
+                            self.error_row.0 = (unit, first, last);
+                        }
+                        self.error_row.1 += bytes;
+                    }
+                }
             }
             self.values[u] += u64::from(!int);
         }
     }
-    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), row: ((0, 0, 0), 0) };
+    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: BTreeMap::new(), errors: BTreeMap::new(), row: ((0, 0, 0), 0), error_row: ((0, 0, 0), 0), error_span: None };
     for (r, range) in ranges.iter().enumerate() {
         if range.node.is_none() {
             for p in 0..range.len {
@@ -641,6 +663,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         let elementwise = node.op.is_elementwise();
         // a block run elsewhere has its own figure for memory, its outputs included
         let out_span = if matches!(node.op, Op::Fallback { .. }) { None } else { span(out, k + 1) };
+        units.error_span = error_spans[k];
         // the node's range of points, if it has one of its own
         let own_range = if elementwise { None } else { range_of_value.get(&out).copied() };
         home[out] = match own_range {
@@ -1285,7 +1308,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
     }
     units.close_row();
-    let Units { of_point: unit_of_point, field: unit_field, label: unit_label, of_block: block_unit, mut compute, mut memory, values: unit_values, held, .. } = units;
+    let Units { of_point: unit_of_point, field: unit_field, label: unit_label, of_block: block_unit, mut compute, mut memory, values: unit_values, held, errors, .. } = units;
     let n_units = unit_field.len();
     let mut unit_params = vec![0u64; n_units];
     // a block's unit has the block's own figures: its weights and every value it computes; its estimate of work
@@ -1375,8 +1398,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
+    let errors = errors.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect();
     let (training, updates) = terms.finish();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates })
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates, errors })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
