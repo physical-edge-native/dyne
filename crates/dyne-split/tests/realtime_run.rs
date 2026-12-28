@@ -201,3 +201,21 @@ fn the_tolerance_is_the_plans() {
     let e = run_builtin_realtime_plan(kind, &inst, &initial, &exact.plan, &exact.demand, 40, &late, None).unwrap_err();
     assert_eq!(e.code, dyne_split::error::ErrorCode::PlanInvalid);
 }
+
+/// Heat with a coefficient per place in the real-time mode: in time it is the exact run, late it stays close.
+#[test]
+fn heat_with_a_coefficient_per_place_runs_in_real_time() {
+    use dyne_split::template::Coefficient;
+    let (kind, mut inst, initial) = problems().remove(0);
+    let values = (0..16 * 12).map(|p| if p % 16 >= 8 { r(1, 256) } else if p % 13 == 4 { r(0, 1) } else { r(5, 256) }).collect();
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 256), values: Some(values) });
+    let t = table(kind, &inst, 4);
+    let exact = run_builtin(kind, &inst, &initial, Some(&t), 30).unwrap();
+    let in_time = |_: usize, s: u64| Some(s);
+    let run = run_builtin_realtime(kind, &inst, &initial, &t, 30, &RealtimeOptions { tolerance: TOLERANCE, arrival: &in_time }).unwrap();
+    assert_eq!(run.states, exact.states);
+    assert_eq!(run.final_error, 0.0);
+    let late = |_: usize, s: u64| Some(s + 1);
+    let run = run_builtin_realtime(kind, &inst, &initial, &t, 30, &RealtimeOptions { tolerance: TOLERANCE_FIXED_POINT, arrival: &late }).unwrap();
+    assert!(run.final_error > 0.0 && run.within, "error {}", run.final_error);
+}

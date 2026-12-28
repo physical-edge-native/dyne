@@ -171,6 +171,14 @@ pub struct Demand {
     pub fields: Vec<DemandField>,
 }
 
+const RUNTIME_PREFIX: &str = "runtime:";
+
+/// A runtime as a capability of a device, in the list the required rule checks: a device's sensors and its
+/// runtimes are both things a unit can require of the device that runs it ([`SupplyDevice::sensors`]).
+pub fn runtime_capability(runtime: &str) -> String {
+    format!("{RUNTIME_PREFIX}{runtime}")
+}
+
 /// One device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SupplyDevice {
@@ -1821,7 +1829,10 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 None => used.iter().any(|&d| has(d)),
             };
             if !ok {
-                return Err(crate::fallback::no_runtime(u as u64, s).unwrap_or_else(|| SplitError::no_sensor_device(u as u64, s.clone())));
+                return Err(match s.strip_prefix(RUNTIME_PREFIX) {
+                    Some(runtime) => SplitError::no_runtime_device(u as u64, runtime),
+                    None => SplitError::no_sensor_device(u as u64, s.clone()),
+                });
             }
         }
     }
@@ -2693,7 +2704,7 @@ impl Demand {
                     pin: u.pin.clone(),
                     group: u.group,
                     // a runtime the unit requires is a capability of the device, checked as a sensor is
-                    sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(crate::fallback::capability)),
+                    sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(runtime_capability)),
                     pos: u.pos,
                 })
                 .collect(),
@@ -2743,7 +2754,7 @@ impl Supply {
                 flops: whole(d.flops).max(1),
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
-                sensors: crate::fallback::capabilities(&d.sensors, d.class),
+                sensors: d.sensors.iter().cloned().chain(d.runtimes.iter().map(|r| runtime_capability(r))).collect(),
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),

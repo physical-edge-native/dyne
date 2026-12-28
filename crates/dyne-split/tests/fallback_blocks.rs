@@ -109,6 +109,31 @@ fn a_block_keeps_its_weights_and_two_branches_that_meet_are_one_block() {
 }
 
 #[test]
+fn weights_kept_in_a_separate_file_are_read_from_the_models_directory() {
+    use dyne_split::fallback::{find_file, require_file};
+    // the slope of the PRelu is in weights.bin next to the model, after 8 other bytes
+    let slope = common::external_tensor("slope", &[3], "weights.bin", 8, 12);
+    let nodes = [node("PRelu", &["x", "slope"], "y", &[])];
+    let bytes = model(&nodes, &[slope], &[]);
+    let dir = std::env::temp_dir().join(format!("dyne-fallback-external-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.onnx"), &bytes).unwrap();
+    let mut weights = vec![0u8; 8];
+    for v in [0.1f32, 0.2, 0.3] {
+        weights.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(dir.join("weights.bin"), &weights).unwrap();
+    let blocks = find_file(dir.join("model.onnx")).unwrap();
+    assert_eq!((blocks.len(), blocks[0].weights.clone(), blocks[0].weight_bytes), (1, names(&["slope"]), 12));
+    assert_eq!(require_file(dir.join("model.onnx"), Policy::Auto, false).unwrap(), blocks);
+    assert_eq!(require_file(dir.join("model.onnx"), Policy::Forbid, false).unwrap_err().code, ErrorCode::UnsupportedOp);
+    // the bytes alone do not say where the weights are
+    assert!(find(&bytes).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_value_that_leaves_a_block_and_comes_back_starts_another_block() {
     // Sin; its result goes through Relu (Dyne's own) into Cos, which also reads the Sin directly: one block of
     // both would have to run before and after the Relu
@@ -150,6 +175,8 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
     let e = require(&bytes, Policy::Auto, true).unwrap_err();
     assert_eq!(e.code, ErrorCode::UnsupportedOp);
     assert!(matches!(&e.details, Json::Object(m) if m.get("reason").is_some_and(|r| js(r).contains("trained"))), "{}", js(&e.details));
+    // training lists the operators also when the block's shapes are not declared
+    assert_eq!(require(&model(&nodes, &[], &["a"]), Policy::Auto, true).unwrap_err().code, ErrorCode::UnsupportedOp);
     // a model of Dyne's own operators passes every setting
     let own = model(&[node("Relu", &["x"], "y", &[])], &[], &[]);
     for (policy, training) in [(Policy::Auto, true), (Policy::Forbid, true), (Policy::Forbid, false)] {
@@ -304,6 +331,30 @@ mod placing {
         let with = dcg::to_text(&chain(true));
         assert!(with.contains(r#""requires":"onnxruntime""#) && !dcg::to_text(&chain(false)).contains("requires"));
         assert_eq!(dcg::from_text(&with).unwrap(), chain(true));
+    }
+
+    #[test]
+    fn the_device_map_says_which_devices_run_onnx_runtime() {
+        let blocks = [(5u64, the_block())];
+        let with = |big: &str, m2: &str| {
+            let mut yaml = String::from("version: 1\nnetworks:\n  - id: lan\n    kind: wired\n    devices: [m0, m1, m2, big]\ndevices:\n");
+            for i in 0..2 {
+                yaml += &format!("  - id: m{i}\n    class: mcu\n    memory_bytes: 100000\n");
+            }
+            yaml += &format!("  - id: m2\n    class: mcu\n    memory_bytes: 100000\n{m2}");
+            yaml += &format!("  - id: big\n    class: cpu\n    memory_bytes: 1000000\n{big}");
+            DeviceMapInput::from_yaml(&yaml).unwrap()
+        };
+        let place = |d: &DeviceMapInput| partition(&chain(true), &blocks, d, &settings(), &Provenance::default(), &PlanOptions::default());
+        // named on a microcontroller, and taken away from the cpu: the block goes to the microcontroller
+        let (p, _) = place(&with("    runtimes: []\n", "    runtimes: [onnxruntime]\n")).unwrap();
+        assert_eq!(p.plan.fallback_blocks[0].device, "m2");
+        // taken away from the cpu and named nowhere: no device can take it
+        let e = place(&with("    runtimes: []\n", "")).map(|_| ()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedOp);
+        // named nowhere: the cpu by default
+        let (p, _) = place(&with("", "")).unwrap();
+        assert_eq!(p.plan.fallback_blocks[0].device, "big");
     }
 
     #[test]

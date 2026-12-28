@@ -64,9 +64,9 @@ use crate::template::Boundary;
 pub struct MixedDiffusion {
     dims: [usize; 3],
     ndim: usize,
-    grid: Vec<u32>,
     boundary: Boundary,
-    initial: crate::problem_file::Initial,
+    /// The value of every grid point before the first step (the problem's pattern, or its file of initial values).
+    initial: Vec<f64>,
     /// `r = alpha dt / dx²` as the nearest `f64`.
     r: f64,
     /// Per unit: its device's fixed-point format, or `None` for `f64`.
@@ -105,7 +105,7 @@ impl MixedDiffusion {
         if format.len() != dims[0] * dims[1] * dims[2] {
             return Err(SplitError::bad_input("formats", format!("{} formats for {} units", format.len(), dims[0] * dims[1] * dims[2])));
         }
-        let m = MixedDiffusion { dims, ndim: inst.grid.len(), grid: inst.grid.clone(), boundary: inst.boundary, initial: file.initial, r, format };
+        let m = MixedDiffusion { dims, ndim: inst.grid.len(), boundary: inst.boundary, initial: file.initial_state()?, r, format };
         for (v, q) in m.format.iter().enumerate() {
             if let Some(q) = q {
                 if q.int_bits as u32 + q.frac_bits as u32 > 52 {
@@ -126,7 +126,7 @@ impl MixedDiffusion {
 
     /// The initial value of unit `v` as the problem gives it.
     fn start(&self, v: usize) -> f64 {
-        self.initial.value(&self.grid, self.coords(v))
+        self.initial[v]
     }
 
 

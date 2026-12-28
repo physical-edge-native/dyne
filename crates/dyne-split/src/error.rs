@@ -367,6 +367,16 @@ impl SplitError {
     }
 
     /// `E_NO_SENSOR_DEVICE`. `unit`: the unit that reads the sensor; `sensor`: the kind of sensor.
+    /// A unit requires a runtime that no device in use has: `E_UNSUPPORTED_OP` with the unit, the runtime and the
+    /// reason (the unit stands for a part of the model that only that runtime runs).
+    pub fn no_runtime_device(unit: u64, runtime: impl Into<String>) -> SplitError {
+        let runtime = runtime.into();
+        let message = alloc::format!("no device can run unit {unit}: it needs the runtime {runtime}");
+        let reason = alloc::format!("unit {unit} is a part of the model that {runtime} runs, and no device in use has that runtime");
+        let details = Json::object([("ops", Json::Array(Vec::new())), ("reason", Json::Str(reason)), ("runtime", Json::Str(runtime)), ("unit", Json::UInt(unit))]);
+        SplitError::new(ErrorCode::UnsupportedOp, message, details)
+    }
+
     pub fn no_sensor_device(unit: u64, sensor: impl Into<String>) -> SplitError {
         let sensor = sensor.into();
         let message = alloc::format!("unit {unit} needs a sensor of kind {sensor:?}, and no device has one");
