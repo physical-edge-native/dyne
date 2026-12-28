@@ -983,8 +983,13 @@ pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Re
             text += &std::format!("{{\"first_difference\":null,\"steps\":{}}}\n", replayed.steps.len());
         }
         Some(d) => {
-            text += &std::format!("the first difference from {against}: step {}, part {}\n", d.step, d.part);
-            text += &std::format!("{{\"first_difference\":{{\"step\":{},\"part\":{}}},\"steps\":{}}}\n", d.step, d.part, replayed.steps.len());
+            // the replay did not give what the record holds: that is a failure of the command, with the place
+            let mut e = SplitError::mode_unsupported("exact", std::format!("the replay does not equal {against}: the first difference is at step {}, part {}", d.step, d.part));
+            if let Json::Object(details) = &mut e.details {
+                details.insert("first_difference".to_string(), Json::object([("step", Json::UInt(d.step)), ("part", Json::UInt(d.part as u64))]));
+                details.insert("steps".to_string(), Json::UInt(replayed.steps.len() as u64));
+            }
+            return Err(e);
         }
     }
     Ok(text)
