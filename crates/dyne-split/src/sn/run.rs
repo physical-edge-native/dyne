@@ -559,6 +559,7 @@ pub(crate) fn counted_traffic(dir: &Path, plan: &PartitionPlan, measured: &[(usi
     let supply = crate::matching::Supply::from_device_graph(&resource.graph());
     let measured: Vec<crate::exec::Measured> = measured
         .iter()
+        .filter(|m| plan.interfaces.get(m.0).is_none_or(|i| !i.networks.is_empty()))
         .map(|&(interface, from, to, bytes, n)| crate::exec::Measured { interface, from, to, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: n, period_steps: 1, bytes: bytes * n })
         .collect();
     let counts = crate::traffic::RunCounts { steps, measured: &measured, summaries: 0, corrections: 0 };

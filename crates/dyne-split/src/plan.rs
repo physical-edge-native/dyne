@@ -407,6 +407,9 @@ pub struct TaskMetric {
     pub threshold: Option<Ratio>,
     pub data_sha256: String,
     pub seed: u64,
+    /// The samples of one training step, which change the value as the seed does. `None` without training; written only
+    /// when present.
+    pub batch: Option<u64>,
     /// Training steps (0 for a conversion without training).
     pub steps: u64,
 }
@@ -1656,7 +1659,7 @@ impl PartitionPlan {
                 match (&self.guarantees.equivalence_reference, self.guarantees.equivalence_tolerance) {
                     _ if self.guarantees.task_metric.is_some() => {
                         let m = self.guarantees.task_metric.as_ref().expect("checked");
-                        J::Obj(vec![
+                        let mut members = vec![
                             ("kind", J::s(self.guarantees.equivalence.clone())),
                             ("metric", J::s(m.metric.clone())),
                             ("value", J::s(m.value.clone())),
@@ -1664,7 +1667,9 @@ impl PartitionPlan {
                             ("data_sha256", J::s(m.data_sha256.clone())),
                             ("seed", J::Num(u128::from(m.seed))),
                             ("steps", J::Num(u128::from(m.steps))),
-                        ])
+                        ];
+                        members.extend(m.batch.map(|b| ("batch", J::Num(u128::from(b)))));
+                        J::Obj(members)
                     }
                     (Some(r), Some(t)) => J::Obj(vec![
                         ("kind", J::s(self.guarantees.equivalence.clone())),
@@ -2848,6 +2853,10 @@ impl PartitionPlan {
                     },
                     data_sha256: text_of(eq, "guarantees.equivalence", "data_sha256")?,
                     seed: num(eq, "guarantees.equivalence", "seed")?,
+                    batch: match eq.get("batch") {
+                        None => None,
+                        Some(_) => Some(num(eq, "guarantees.equivalence", "batch")?),
+                    },
                     steps: num(eq, "guarantees.equivalence", "steps")?,
                 }),
             },
