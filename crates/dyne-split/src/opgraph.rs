@@ -189,24 +189,24 @@ pub enum Kind {
 pub enum Elements {
     /// Element `e` is element `list[e].1` of value `list[e].0`.
     List(Vec<(u32, u32)>),
-    /// The elements lie at even distances in one value: a transposed, reshaped or sliced weight, without a list.
-    Even(Even),
+    /// The elements lie at even distances in one value: a transposed, reshaped, sliced or repeated value, without a
+    /// list.
+    Even(ValueId, Even),
 }
 
-/// Elements at even distances in value `root`: element `e`, written as the index `(i0, i1, …)` into `dims` (the last
+/// Elements at even distances in one value: element `e`, written as the index `(i0, i1, …)` into `dims` (the last
 /// varies fastest), is element `first + i0 * steps[0] + i1 * steps[1] + …`. In the shortest form: no dimension of 1,
 /// and no two neighbours that are one dimension. So a reshaped view is the same `Even`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Even {
-    root: ValueId,
     first: usize,
     dims: Vec<usize>,
     steps: Vec<isize>,
 }
 
 impl Even {
-    fn new(root: ValueId, first: usize, dims: &[usize], steps: &[isize]) -> Even {
-        let mut out = Even { root, first, dims: Vec::new(), steps: Vec::new() };
+    pub(crate) fn new(first: usize, dims: &[usize], steps: &[isize]) -> Even {
+        let mut out = Even { first, dims: Vec::new(), steps: Vec::new() };
         for (&d, &s) in dims.iter().zip(steps) {
             match (out.dims.last_mut(), out.steps.last_mut()) {
                 _ if d == 1 => {}
@@ -223,15 +223,18 @@ impl Even {
         out
     }
 
-    fn len(&self) -> usize {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.dims.iter().product()
     }
 
+    /// Which element number `e` is.
     #[inline]
-    fn at(&self, e: usize) -> usize {
+    pub fn at(&self, e: usize) -> usize {
         // the two cases of a stored matrix, plain and transposed, without the loop
         match (&self.dims[..], &self.steps[..]) {
             ([_], &[s]) => self.first.wrapping_add_signed(e as isize * s),
+            ([], _) => self.first,
             (&[_, d], &[s0, s1]) => self.first.wrapping_add_signed((e / d) as isize * s0 + (e % d) as isize * s1),
             (dims, steps) => {
                 let (mut rest, mut at) = (e, self.first);
@@ -276,14 +279,14 @@ impl Elements {
     pub fn get(&self, e: usize) -> (ValueId, usize) {
         match self {
             Elements::List(list) => (list[e].0 as usize, list[e].1 as usize),
-            Elements::Even(v) => (v.root, v.at(e)),
+            Elements::Even(root, v) => (*root, v.at(e)),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
             Elements::List(list) => list.len(),
-            Elements::Even(v) => v.len(),
+            Elements::Even(_, v) => v.len(),
         }
     }
 
@@ -295,7 +298,7 @@ impl Elements {
     pub fn roots(&self) -> impl Iterator<Item = ValueId> + '_ {
         let (list, one) = match self {
             Elements::List(list) => (&list[..], None),
-            Elements::Even(v) => (&[][..], (v.len() > 0).then_some(v.root)),
+            Elements::Even(root, v) => (&[][..], (v.len() > 0).then_some(*root)),
         };
         // a list runs through one value for long stretches
         let changes = list.iter().enumerate().filter(move |&(e, &(r, _))| e == 0 || list[e - 1].0 != r).map(|(_, &(r, _))| r as usize);
@@ -469,8 +472,8 @@ pub enum Op {
     Pool { x: ValueId, max: bool, include_pad: bool, win: Window },
     /// `ReduceSum`, or `ReduceMean` (`mean`): output element `i` reads the elements `base[i] + offs[..]` of `x`.
     Reduce { x: ValueId, base: Vec<u32>, offs: Vec<u32>, mean: bool },
-    /// Element `i` is in the row `base[i] + offs[..]` of `x`.
-    Softmax { x: ValueId, base: Vec<u32>, offs: Vec<u32> },
+    /// Element `i` is in the row `base.at(i) + offs[..]` of `x`.
+    Softmax { x: ValueId, base: Even, offs: Vec<u32> },
     /// `ScatterND` with `reduction = "add"`: output element `i` is `data[i]` plus the elements
     /// `list[start[i]..start[i + 1]]` of `updates`, in this (increasing) order.
     ScatterAdd { data: ValueId, updates: ValueId, start: Vec<u32>, list: Vec<u32> },
@@ -478,8 +481,8 @@ pub enum Op {
     /// `[pre, dim, post]`-shaped, the output `[pre, indices..., post]`.
     Lookup { table: ValueId, indices: ValueId, dim: usize, post: usize },
     Unary { x: ValueId, f: Unary },
-    /// Output element `i` reads `a[ia[i]]` and `b[ib[i]]`.
-    Binary { a: ValueId, b: ValueId, f: Binary, ia: Vec<u32>, ib: Vec<u32> },
+    /// Output element `i` reads `a[ia.at(i)]` and `b[ib.at(i)]`.
+    Binary { a: ValueId, b: ValueId, f: Binary, ia: Even, ib: Even },
     /// `ConvTranspose`: `x` is `[N, C, spatial...]`, `w` is `[C, M / group, kernel...]`. `win` is the window of
     /// the convolution it is the transpose of: `win.in_spatial` is this operator's output, `win.out_spatial` its
     /// input.
@@ -500,8 +503,8 @@ pub enum Op {
     /// order, of the product of one element of every operand: operand `k` reads element
     /// `out_part[k][i] + sum_part[k][t]`.
     Einsum { operands: Vec<ValueId>, out_part: Vec<Vec<u32>>, sum_part: Vec<Vec<u32>> },
-    /// `Where`: output element `i` is `a[ia[i]]` where `c[ic[i]]` is not zero, else `b[ib[i]]`.
-    Where { c: ValueId, a: ValueId, b: ValueId, ic: Vec<u32>, ia: Vec<u32>, ib: Vec<u32> },
+    /// `Where`: output element `i` is `a[ia.at(i)]` where `c[ic.at(i)]` is not zero, else `b[ib.at(i)]`.
+    Where { c: ValueId, a: ValueId, b: ValueId, ic: Even, ia: Even, ib: Even },
     /// `BatchNormalization` that could not be folded; `x` is `[N, C, ...]`, the others `[C]`.
     BatchNorm { x: ValueId, scale: ValueId, bias: ValueId, mean: ValueId, var: ValueId, eps: f64 },
 }
@@ -990,7 +993,24 @@ fn broadcast(at: &str, a: &[usize], b: &[usize]) -> SplitResult<Vec<usize>> {
     Ok(out)
 }
 
-/// For every element of the broadcast shape `out`, the element of a tensor of shape `dims` it reads.
+/// For every element of the broadcast shape `out`, the element of a tensor of shape `dims` it reads: a repeated
+/// dimension has distance 0.
+fn broadcast_steps(dims: &[usize], out: &[usize], strides: &[isize]) -> Vec<isize> {
+    let mut steps = vec![0; out.len() - dims.len()];
+    steps.extend(dims.iter().zip(strides).map(|(&d, &s)| if d == 1 { 0 } else { s }));
+    steps
+}
+
+fn strides_along(dims: &[usize]) -> Vec<isize> {
+    strides_of(dims).into_iter().map(|s| s as isize).collect()
+}
+
+/// [`broadcast_steps`] of a tensor that holds its elements in order.
+fn broadcast_even(dims: &[usize], out: &[usize]) -> Even {
+    Even::new(0, out, &broadcast_steps(dims, out, &strides_along(dims)))
+}
+
+/// [`broadcast_even`] as a list.
 fn broadcast_index(dims: &[usize], out: &[usize]) -> Vec<u32> {
     let total: usize = out.iter().product();
     let offset = out.len() - dims.len();
@@ -1125,22 +1145,22 @@ impl Builder {
         self.push(name, dims, int, Kind::View(Elements::List(map)))
     }
 
-    /// Where the elements of `v` are, if they lie at even distances in one stored tensor: the tensor, the first
-    /// element, and the distance between neighbours along each dimension of `v`. Weights are followed this way, so
-    /// that a transposed matrix needs no list as long as the matrix.
+    /// Where the elements of `v` are, if they lie at even distances in one value that is not a view: that value, the
+    /// first element, and the distance between neighbours along each dimension of `v`. A transposed matrix then
+    /// needs no list as long as the matrix.
     fn even(&self, v: ValueId) -> Option<(ValueId, usize, Vec<isize>)> {
         let value = &self.g.values[v];
         match &value.kind {
-            Kind::Const { .. } => Some((v, 0, strides_of(&value.dims).into_iter().map(|s| s as isize).collect())),
-            Kind::View(Elements::Even(x)) => x.steps_over(&value.dims).map(|steps| (x.root, x.first, steps)),
-            _ => None,
+            Kind::View(Elements::Even(root, x)) => x.steps_over(&value.dims).map(|steps| (*root, x.first, steps)),
+            Kind::View(Elements::List(_)) => None,
+            _ => Some((v, 0, strides_along(&value.dims))),
         }
     }
 
-    /// A view of stored numbers at even distances ([`Builder::even`]).
+    /// A view of elements at even distances ([`Builder::even`]).
     fn even_view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, first: usize, steps: &[isize], root: ValueId) -> ValueId {
         let int = self.g.values[like].int;
-        let elements = Elements::Even(Even::new(root, first, &dims, steps));
+        let elements = Elements::Even(root, Even::new(first, &dims, steps));
         self.push(name, dims, int, Kind::View(elements))
     }
 
@@ -1148,13 +1168,13 @@ impl Builder {
     fn reshaped(&mut self, name: &str, v: ValueId, dims: Vec<usize>) -> ValueId {
         let n = self.g.values[v].len();
         let same = match &self.g.values[v].kind {
-            Kind::Const { .. } => Some(Even::new(v, 0, &[n], &[1])),
-            Kind::View(Elements::Even(x)) => Some(x.clone()),
-            _ => None,
+            Kind::View(Elements::Even(root, x)) => Some((*root, x.clone())),
+            Kind::View(Elements::List(_)) => None,
+            _ => Some((v, Even::new(0, &[n], &[1]))),
         };
-        if let Some(x) = same {
+        if let Some((root, x)) = same {
             let int = self.g.values[v].int;
-            return self.push(name, dims, int, Kind::View(Elements::Even(x)));
+            return self.push(name, dims, int, Kind::View(Elements::Even(root, x)));
         }
         self.view(v, name, dims, (0..n).map(|e| (v, e)).collect())
     }
@@ -1204,25 +1224,30 @@ impl Builder {
     /// The output elements of an element-by-element operator that read stored numbers only have no point to belong
     /// to. If there are any: the widest floating-point operand, and which of its elements they read.
     fn without_point(&self, op: &Op, len: usize) -> Option<(ValueId, Vec<bool>)> {
-        let same: Vec<u32> = match op {
-            Op::Unary { .. } | Op::BatchNorm { .. } => (0..len as u32).collect(),
-            _ => Vec::new(),
-        };
-        let reads: Vec<(ValueId, &[u32])> = match op {
+        let same = Even::new(0, &[len], &[1]);
+        let reads: Vec<(ValueId, &Even)> = match op {
             Op::Unary { x, .. } | Op::BatchNorm { x, .. } => vec![(*x, &same)],
             Op::Binary { a, b, ia, ib, .. } => vec![(*a, ia), (*b, ib)],
             Op::Where { c, a, b, ic, ia, ib } => vec![(*a, ia), (*b, ib), (*c, ic)],
             _ => return None,
         };
-        let stored = |v: ValueId, e: u32| matches!(self.g.values[self.g.root(v, e as usize).0].kind, Kind::Const { .. });
-        let alone: Vec<usize> = (0..len).filter(|&i| reads.iter().all(|r| stored(r.0, r.1[i]))).collect();
+        // an operand without a stored number leaves none alone
+        let some_stored = |v: ValueId| match &self.g.values[v].kind {
+            Kind::View(map) => map.roots().any(|r| matches!(self.g.values[r].kind, Kind::Const { .. })),
+            kind => matches!(kind, Kind::Const { .. }),
+        };
+        if !reads.iter().all(|r| some_stored(r.0)) {
+            return None;
+        }
+        let stored = |v: ValueId, e: usize| matches!(self.g.values[self.g.root(v, e).0].kind, Kind::Const { .. });
+        let alone: Vec<usize> = (0..len).filter(|&i| reads.iter().all(|r| stored(r.0, r.1.at(i)))).collect();
         if alone.is_empty() {
             return None;
         }
         let &(x, _) = reads.iter().filter(|r| !self.g.values[r.0].int).max_by_key(|r| self.g.values[r.0].len())?;
         let mut needed = vec![false; self.g.values[x].len()];
         for r in reads.iter().filter(|r| r.0 == x) {
-            alone.iter().for_each(|&i| needed[r.1[i] as usize] = true);
+            alone.iter().for_each(|&i| needed[r.1.at(i)] = true);
         }
         Some((x, needed))
     }
@@ -1303,7 +1328,7 @@ impl Builder {
         }
         let (a, b) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
         let dims = broadcast(&n.at(), self.dims(a), self.dims(b))?;
-        let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        let (ia, ib) = (broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
         self.compute(n, Op::Binary { a, b, f, ia, ib }, dims)?;
         Ok(())
     }
@@ -1316,7 +1341,7 @@ impl Builder {
         const EXACT: i64 = 1 << 53;
         let at = n.at();
         let dims = broadcast(&at, self.dims(a), self.dims(b))?;
-        let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        let (ia, ib) = (broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
         let (Some(x), Some(y)) = (self.g.stored(a), self.g.stored(b)) else {
             if f == Binary::Div {
                 return Err(SplitError::unsupported_dtype("INT64", at));
@@ -1326,8 +1351,8 @@ impl Builder {
         };
         let exact = |v: Option<i64>| v.filter(|v| (-EXACT..=EXACT).contains(v));
         let mut data = Vec::with_capacity(ia.len());
-        for (&i, &j) in ia.iter().zip(&ib) {
-            let (x, y) = (x[i as usize] as i64, y[j as usize] as i64);
+        for i in 0..ia.len() {
+            let (x, y) = (x[ia.at(i)] as i64, y[ib.at(i)] as i64);
             let r = exact(Some(x)).and(exact(Some(y))).and(match f {
                 Binary::Add => x.checked_add(y),
                 Binary::Sub => x.checked_sub(y),
@@ -1343,7 +1368,7 @@ impl Builder {
     /// An element-by-element node of two operands inside a decomposed operator; `name` names its result.
     fn binary_as(&mut self, n: &Node, name: &str, f: Binary, a: ValueId, b: ValueId) -> SplitResult<ValueId> {
         let dims = broadcast(&n.at(), self.dims(a), self.dims(b))?;
-        let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        let (ia, ib) = (broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
         self.compute_as(n, name, Op::Binary { a, b, f, ia, ib }, dims)
     }
 
@@ -1538,7 +1563,7 @@ impl Builder {
                     return Err(bad(&at, "Equal of whole numbers with floating-point numbers"));
                 }
                 let dims = broadcast(&at, self.dims(a), self.dims(b))?;
-                let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+                let (ia, ib) = (broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
                 let out = self.compute(n, Op::Binary { a, b, f: Binary::Equal, ia, ib }, dims)?;
                 self.g.values[out].int = true;
                 Ok(())
@@ -1556,6 +1581,11 @@ impl Builder {
                 let v = self.arg(n, 0)?;
                 let shape = sizes(&at, "size", self.ints(self.arg(n, 1)?)?, 0)?;
                 let dims = broadcast(&at, self.dims(v), &shape)?;
+                if let Some((root, first, steps)) = self.even(v) {
+                    let steps = broadcast_steps(self.dims(v), &dims, &steps);
+                    self.even_view(v, &out_name, dims, first, &steps, root);
+                    return Ok(());
+                }
                 let index = broadcast_index(self.dims(v), &dims);
                 self.view(v, &out_name, dims, index.into_iter().map(|e| (v, e as usize)).collect());
                 Ok(())
@@ -1570,11 +1600,11 @@ impl Builder {
                     return Err(bad(&at, "Where between whole numbers and floating-point numbers"));
                 }
                 let dims = broadcast(&at, &broadcast(&at, self.dims(a), self.dims(b))?, self.dims(c))?;
-                let (ic, ia, ib) = (broadcast_index(self.dims(c), &dims), broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+                let (ic, ia, ib) = (broadcast_even(self.dims(c), &dims), broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
                 let out = match self.g.stored(c) {
                     // a stored condition only chooses elements: no node
                     Some(cond) => {
-                        let src = (0..ic.len()).map(|i| if cond[ic[i] as usize] != 0.0 { (a, ia[i] as usize) } else { (b, ib[i] as usize) }).collect();
+                        let src = (0..ic.len()).map(|i| if cond[ic.at(i)] != 0.0 { (a, ia.at(i)) } else { (b, ib.at(i)) }).collect();
                         self.view(a, &out_name, dims, src)
                     }
                     None => self.compute(n, Op::Where { c, a, b, ic, ia, ib }, dims)?,
@@ -2265,8 +2295,9 @@ impl Builder {
                 } else {
                     (axis_of(&at, n.int("axis", 1)?, d.len())?..d.len()).collect()
                 };
-                let (offs, base) = rows_over(&d, &axes);
-                self.compute(n, Op::Softmax { x, base, offs }, d)?;
+                let (offs, _) = rows_over(&d, &axes);
+                let steps: Vec<isize> = strides_along(&d).into_iter().enumerate().map(|(k, s)| if axes.contains(&k) { 0 } else { s }).collect();
+                self.compute(n, Op::Softmax { x, base: Even::new(0, &d, &steps), offs }, d)?;
                 Ok(())
             }
             // taken apart as ONNX defines it: the mean of every row, the differences, the mean of their squares,

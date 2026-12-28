@@ -846,16 +846,10 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
 /// [`write_output_of`] with files of any content.
 pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, Vec<u8>)], graph: &CouplingGraph) -> Result<(), SplitError> {
     let staged = StagedDir::begin(dir)?;
-    for (name, bytes) in more.iter().chain(&part.modules) {
+    for (name, bytes) in more {
         staged.write(name, bytes)?;
     }
-    staged.write("plan.json", part.plan.to_json().as_bytes())?;
-    if !matches!(input, Input::Graph { .. }) {
-        for (name, text) in &part.artifacts {
-            staged.write(name, text.as_bytes())?;
-        }
-    }
-    staged.write("resource.yaml", part.resource_yaml.as_bytes())?;
+    part.write_into(&staged)?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(graph).as_bytes())?;
     match input {

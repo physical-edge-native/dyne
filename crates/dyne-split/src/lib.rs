@@ -93,6 +93,8 @@ pub mod plan;
 #[cfg(feature = "std")]
 pub mod traffic;
 pub mod placement;
+#[cfg(feature = "std")]
+mod products;
 pub mod problem_file;
 pub mod rational;
 pub mod realtime_run;

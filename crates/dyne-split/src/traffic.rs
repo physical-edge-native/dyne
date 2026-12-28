@@ -18,6 +18,7 @@
 //! Written by an AI assistant from the rule above.
 
 use alloc::format;
+use alloc::string::{String, ToString};
 
 use crate::error::SplitError;
 use crate::exec::Measured;
@@ -91,6 +92,38 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
         if !plan.traffic.total.summary.is_zero() {
             for ((_, row), (_, planned)) in out.networks.iter_mut().zip(&plan.traffic.networks) {
                 row.summary = total.checked_mul(planned.summary).and_then(|x| x.checked_div(plan.traffic.total.summary)).ok_or_else(wide)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`measured_traffic_at`] for the run of a graph given directly ([`crate::realtime_run::GraphRun`]), with what the
+/// parts exchanged with the plan's global component as `summary`: every message's bytes, on every network of the
+/// path between the part's device and the component's (`supply`: the devices and paths the plan was made for). A part
+/// on the component's own device sends nothing over a network.
+pub fn graph_traffic(plan: &PartitionPlan, run: &crate::realtime_run::GraphRun, supply: &crate::matching::Supply, steps_per_second: Ratio) -> Result<Traffic, SplitError> {
+    let mut out = measured_traffic_at(plan, &RunCounts { steps: run.steps, measured: &run.measured, summaries: 0, corrections: 0 }, steps_per_second)?;
+    let Some(g) = &plan.global else { return Ok(out) };
+    let wide = || SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions");
+    let device = |id: &str, place: String| {
+        supply.devices.iter().position(|d| d.id == id).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", place, format!("`{id}` is not a device of the supply")))
+    };
+    let there = device(&g.device, "global.device".to_string())?;
+    for s in &run.summaries {
+        let place = format!("parts[{}].device", s.part);
+        let from = device(&plan.parts[s.part].device, place.clone())?;
+        if from == there {
+            continue;
+        }
+        let path = supply.paths[from][there].as_ref().ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", place, "there is no path to the global component's device"))?;
+        let bytes = s.summary_bytes as u128 * s.summaries as u128 + s.correction_bytes as u128 * s.corrections as u128;
+        let per_second = ratio(bytes, run.steps as u128).checked_mul(steps_per_second).ok_or_else(wide)?;
+        out.total.summary = out.total.summary.checked_add(per_second).ok_or_else(wide)?;
+        for &n in &path.networks {
+            let id = &supply.networks[n].id;
+            if let Some((_, row)) = out.networks.iter_mut().find(|(x, _)| x == id) {
+                row.summary = row.summary.checked_add(per_second).ok_or_else(wide)?;
             }
         }
     }
