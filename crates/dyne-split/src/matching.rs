@@ -2727,6 +2727,179 @@ fn device_without_group(ctx: &Ctx) -> Option<usize> {
     None
 }
 
+/// The candidates built from orders of the groups of units: consecutive runs along each, and halvings along them,
+/// for parts sized to the devices' speeds, by units, and to what the communication leaves of the step. Only the
+/// orders from `first` on are used alone; the halving that picks the best order at every level looks at all.
+fn build_by_orders(ctx: &Ctx, orders: &[(String, Vec<usize>)], first: usize, chain: &[usize], cands: &mut Vec<Candidate>) {
+    let nb = ctx.blocks.len();
+    let pinned_ok = |a: &[usize]| (0..nb).all(|b| ctx.allowed(b, a[b]));
+    let add = |label: String, assign: Vec<usize>, objective: Objective, cands: &mut Vec<Candidate>| {
+        if !cands.iter().any(|c| c.assign == assign) {
+            cands.push(Candidate { label, assign, objective });
+        }
+    };
+    let mut dev_orders: Vec<(&str, Vec<usize>)> = vec![("devices along the networks", chain.to_vec())];
+    if ctx.used != *chain {
+        dev_orders.push(("devices in map order", ctx.used.clone()));
+    }
+    let nd = ctx.supply.devices.len();
+    // every candidate built with the given shares of the compute per device
+    // position of every block in every order
+    let pos: Vec<Vec<usize>> = orders
+        .iter()
+        .map(|(_, o)| {
+            let mut p = vec![0; nb];
+            for (i, &b) in o.iter().enumerate() {
+                p[b] = i;
+            }
+            p
+        })
+        .collect();
+    let built: core::cell::RefCell<Vec<(Vec<u128>, bool)>> = core::cell::RefCell::new(Vec::new());
+    let build = |weight: &[u128], sized: &str, cands: &mut Vec<Candidate>| {
+        // the same shares again would give the same candidates again
+        let shares = (weight.to_vec(), ctx.by_count.get());
+        if built.borrow().contains(&shares) {
+            return;
+        }
+        built.borrow_mut().push(shares);
+        for (oname, order) in &orders[first..] {
+            let mut rev = order.clone();
+            rev.reverse();
+            for (way, o) in [("", order), (", backwards", &rev)] {
+                for (dname, devs) in &dev_orders {
+                    if let Some((a, obj)) = best_runs(ctx, o, devs, weight) {
+                        if pinned_ok(&a) {
+                            add(format!("consecutive runs by {oname}{way}, {dname}, {sized}"), a, obj, cands);
+                        }
+                    }
+                }
+            }
+        }
+        for (dname, devs) in &dev_orders {
+            // halving along the order with the fewest bytes across at each level, and along each order alone
+            for only in core::iter::once(None).chain((first..orders.len()).map(Some)) {
+                let mut tied = false;
+                for later in [false, true] {
+                    if later && !tied {
+                        // there were no equal places to choose between: the same halving again
+                        continue;
+                    }
+                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later, &mut tied) {
+                        ctx.repair(&mut a);
+                        if pinned_ok(&a) {
+                            if let Some(o) = ctx.key_once(&a) {
+                                let along = only.map_or("the order with the fewest bytes across".to_string(), |k| orders[k].0.clone());
+                                let side = if later { ", device chain cut at the later of equal places" } else { "" };
+                                add(format!("recursive halving by {along}{side}, {dname}, {sized}"), a, o, cands);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut weight = vec![1u128; nd];
+    for &d in &ctx.used {
+        weight[d] = ctx.supply.devices[d].flops.max(1) as u128;
+    }
+    build(&weight, "sized to the devices' speeds", cands);
+    // the same with parts sized by their number of units: units of unequal compute (fewer inputs at a
+    // border) otherwise bend an otherwise straight cut
+    ctx.by_count.set(true);
+    build(&weight, "units counted, sized to the devices' speeds", cands);
+    ctx.by_count.set(false);
+    // then sized to what each device has left of the step after its communication: from the best candidate so
+    // far, the time T* at which the devices' remaining times, times their speeds, add up to the whole compute
+    let total: u128 = ctx.block_compute.iter().map(|&c| c as u128).sum();
+    for round in 1..=3 {
+        let best = cands.iter().min_by(|x, y| x.objective.cmp(&y.objective).then_with(|| x.assign.cmp(&y.assign)));
+        let Some(best) = best else { break };
+        let Some(ev) = ctx.eval(&best.assign) else { break };
+        // communication time of each device in nanoseconds
+        let comm: Vec<u128> = (0..nd).map(|d| (ev.transfer_as[d] + ev.latency_as[d]) / AS_PER_NS).collect();
+        let flops = |d: usize| ctx.supply.devices[d].flops.max(1) as u128;
+        // compute done by time t (ns): sum of flops * (t - comm) / 1e9
+        let done = |t: u128| -> u128 { ctx.used.iter().map(|&d| flops(d) * t.saturating_sub(comm[d]) / 1_000_000_000).sum() };
+        let (mut lo, mut hi) = (0u128, 1u128);
+        while done(hi) < total && hi < u128::MAX >> 70 {
+            hi *= 2;
+        }
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if done(mid) >= total {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        // both sets of shares on one scale (parts per 2^40 of the whole compute), then four steps from the
+        // shares in use towards the shares by time left: a device whose communication alone fills the step
+        // would otherwise get nothing at once, and a part too thin to separate its neighbours sends their
+        // traffic through it
+        const WHOLE: u128 = 1 << 40;
+        let scaled = |v: &[u128]| -> Vec<u128> {
+            let sum: u128 = ctx.used.iter().map(|&d| v[d]).sum::<u128>().max(1);
+            (0..nd).map(|d| if ctx.used.contains(&d) { (v[d] * WHOLE / sum).max(1) } else { 1 }).collect()
+        };
+        let mut left = vec![0u128; nd];
+        for &d in &ctx.used {
+            left[d] = flops(d) * lo.saturating_sub(comm[d]) / 1_000_000;
+        }
+        let (from, to) = (scaled(&weight), scaled(&left));
+        if from == to {
+            break;
+        }
+        for step in 1..=4u128 {
+            let mixed: Vec<u128> = (0..nd).map(|d| ((from[d] * (4 - step) + to[d] * step) / 4).max(1)).collect();
+            build(&mixed, &format!("sized {step}/4 of the way to the time left after communication (round {round})"), cands);
+        }
+        weight = to;
+    }
+}
+
+/// The axes of a regular grid, as orders of the groups of units, when the couplings show one: units numbered line
+/// by line, whose couplings join numbers that differ by 1 along a line, by the line's length across lines, by the
+/// plane's size across planes. Empty when the numbers show less than two axes.
+fn grid_axes(ctx: &Ctx) -> Vec<Vec<usize>> {
+    let nb = ctx.blocks.len();
+    // the differences of the numbers of coupled groups
+    let mut steps: alloc::collections::BTreeSet<usize> = Default::default();
+    for (b, near) in ctx.block_nb.iter().enumerate() {
+        for &o in near.iter().filter(|&&o| o > b) {
+            steps.insert(o - b);
+            if steps.len() > 64 {
+                // no stencil on a grid
+                return Vec::new();
+            }
+        }
+    }
+    let mut strides = vec![1usize];
+    for &d in &steps {
+        let last = *strides.last().unwrap();
+        // the next axis: whole lines of the axis before, and no coupling along the axes found leaves its line (a
+        // diagonal one may)
+        let inside = |b: usize, o: usize| o <= b || !strides.contains(&(o - b)) || o / d == b / d;
+        if d > last && d % last == 0 && nb % d == 0 && nb > d && ctx.block_nb.iter().enumerate().all(|(b, near)| near.iter().all(|&o| inside(b, o))) {
+            strides.push(d);
+        }
+    }
+    if strides.len() < 2 {
+        return Vec::new();
+    }
+    let ends: Vec<usize> = strides.iter().skip(1).copied().chain([nb]).collect();
+    strides
+        .iter()
+        .zip(ends)
+        .map(|(&stride, end)| {
+            let mut o: Vec<usize> = (0..nb).collect();
+            // (stable: equal places stay in the order of their numbers)
+            o.sort_by_key(|&b| b % end / stride);
+            o
+        })
+        .collect()
+}
+
 /// All candidates for the used devices of `ctx`, best first.
 fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> {
     let nb = ctx.blocks.len();
@@ -2806,130 +2979,35 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             }
         }
     }
-    let mut dev_orders: Vec<(&str, Vec<usize>)> = vec![("devices along the networks", chain.clone())];
-    if ctx.used != chain {
-        dev_orders.push(("devices in map order", ctx.used.clone()));
-    }
-    let nd = ctx.supply.devices.len();
-    // every candidate built with the given shares of the compute per device
-    // position of every block in every order
-    let pos: Vec<Vec<usize>> = orders
-        .iter()
-        .map(|(_, o)| {
-            let mut p = vec![0; nb];
-            for (i, &b) in o.iter().enumerate() {
-                p[b] = i;
-            }
-            p
-        })
-        .collect();
-    let built: core::cell::RefCell<Vec<(Vec<u128>, bool)>> = core::cell::RefCell::new(Vec::new());
-    let build = |weight: &[u128], sized: &str, cands: &mut Vec<Candidate>| {
-        // the same shares again would give the same candidates again
-        let shares = (weight.to_vec(), ctx.by_count.get());
-        if built.borrow().contains(&shares) {
-            return;
-        }
-        built.borrow_mut().push(shares);
-        for (oname, order) in &orders {
-            let mut rev = order.clone();
-            rev.reverse();
-            for (way, o) in [("", order), (", backwards", &rev)] {
-                for (dname, devs) in &dev_orders {
-                    if let Some((a, obj)) = best_runs(ctx, o, devs, weight) {
-                        if pinned_ok(&a) {
-                            add(format!("consecutive runs by {oname}{way}, {dname}, {sized}"), a, obj, cands);
-                        }
-                    }
-                }
-            }
-        }
-        for (dname, devs) in &dev_orders {
-            // halving along the order with the fewest bytes across at each level, and along each order alone
-            for only in core::iter::once(None).chain((0..orders.len()).map(Some)) {
-                let mut tied = false;
-                for later in [false, true] {
-                    if later && !tied {
-                        // there were no equal places to choose between: the same halving again
-                        continue;
-                    }
-                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later, &mut tied) {
-                        ctx.repair(&mut a);
-                        if pinned_ok(&a) {
-                            if let Some(o) = ctx.key_once(&a) {
-                                let along = only.map_or("the order with the fewest bytes across".to_string(), |k| orders[k].0.clone());
-                                let side = if later { ", device chain cut at the later of equal places" } else { "" };
-                                add(format!("recursive halving by {along}{side}, {dname}, {sized}"), a, o, cands);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
     if !exhaustive_done && ctx.used.len() <= nb {
-        let mut weight = vec![1u128; nd];
-        for &d in &ctx.used {
-            weight[d] = ctx.supply.devices[d].flops.max(1) as u128;
-        }
-        build(&weight, "sized to the devices' speeds", &mut cands);
-        // the same with parts sized by their number of units: units of unequal compute (fewer inputs at a
-        // border) otherwise bend an otherwise straight cut
-        ctx.by_count.set(true);
-        build(&weight, "units counted, sized to the devices' speeds", &mut cands);
-        ctx.by_count.set(false);
-        // then sized to what each device has left of the step after its communication: from the best candidate so
-        // far, the time T* at which the devices' remaining times, times their speeds, add up to the whole compute
-        let total: u128 = ctx.block_compute.iter().map(|&c| c as u128).sum();
-        for round in 1..=3 {
-            let best = cands.iter().min_by(|x, y| x.objective.cmp(&y.objective).then_with(|| x.assign.cmp(&y.assign)));
-            let Some(best) = best else { break };
-            let Some(ev) = ctx.eval(&best.assign) else { break };
-            // communication time of each device in nanoseconds
-            let comm: Vec<u128> = (0..nd).map(|d| (ev.transfer_as[d] + ev.latency_as[d]) / AS_PER_NS).collect();
-            let flops = |d: usize| ctx.supply.devices[d].flops.max(1) as u128;
-            // compute done by time t (ns): sum of flops * (t - comm) / 1e9
-            let done = |t: u128| -> u128 { ctx.used.iter().map(|&d| flops(d) * t.saturating_sub(comm[d]) / 1_000_000_000).sum() };
-            let (mut lo, mut hi) = (0u128, 1u128);
-            while done(hi) < total && hi < u128::MAX >> 70 {
-                hi *= 2;
-            }
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if done(mid) >= total {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            // both sets of shares on one scale (parts per 2^40 of the whole compute), then four steps from the
-            // shares in use towards the shares by time left: a device whose communication alone fills the step
-            // would otherwise get nothing at once, and a part too thin to separate its neighbours sends their
-            // traffic through it
-            const WHOLE: u128 = 1 << 40;
-            let scaled = |v: &[u128]| -> Vec<u128> {
-                let sum: u128 = ctx.used.iter().map(|&d| v[d]).sum::<u128>().max(1);
-                (0..nd).map(|d| if ctx.used.contains(&d) { (v[d] * WHOLE / sum).max(1) } else { 1 }).collect()
-            };
-            let mut left = vec![0u128; nd];
-            for &d in &ctx.used {
-                left[d] = flops(d) * lo.saturating_sub(comm[d]) / 1_000_000;
-            }
-            let (from, to) = (scaled(&weight), scaled(&left));
-            if from == to {
-                break;
-            }
-            for step in 1..=4u128 {
-                let mixed: Vec<u128> = (0..nd).map(|d| ((from[d] * (4 - step) + to[d] * step) / 4).max(1)).collect();
-                build(&mixed, &format!("sized {step}/4 of the way to the time left after communication (round {round})"), &mut cands);
-            }
-            weight = to;
-        }
+        build_by_orders(ctx, &orders, 0, &chain, &mut cands);
     }
     if exhaustive_done {
         sort_candidates(ctx, &mut cands);
     } else {
         improve(ctx, settings, &mut cands);
+        // A regular grid whose units have no positions: its axes, read from the numbers of the units that are
+        // coupled, are orders of their own. Their candidates are built and improved apart, so that the result is
+        // the better of the two.
+        let mut more = orders.clone();
+        for (axis, o) in grid_axes(ctx).into_iter().enumerate() {
+            let mut rev = o.clone();
+            rev.reverse();
+            if !more.iter().any(|(_, x)| *x == o || *x == rev) {
+                more.push((format!("axis {axis} of the grid that the couplings show"), o));
+            }
+        }
+        if more.len() > orders.len() && ctx.used.len() <= nb {
+            let mut along: Vec<Candidate> = Vec::new();
+            build_by_orders(ctx, &more, orders.len(), &chain, &mut along);
+            improve(ctx, settings, &mut along);
+            for c in along {
+                if !cands.iter().any(|x| x.assign == c.assign) {
+                    cands.push(c);
+                }
+            }
+            sort_candidates(ctx, &mut cands);
+        }
     }
     if cands.is_empty() {
         // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
@@ -2946,7 +3024,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         }
         for most_room in [true, false] {
             let mut room: Vec<u64> = ctx.mem_limit.clone();
-            let mut has: Vec<Vec<bool>> = vec![vec![false; ctx.shared.len()]; nd];
+            let mut has: Vec<Vec<bool>> = vec![vec![false; ctx.shared.len()]; ctx.supply.devices.len()];
             let mut a = vec![ctx.used[0]; nb];
             for &b in &by_memory {
                 // what the group needs on a device: its own memory and the shared weights not there yet

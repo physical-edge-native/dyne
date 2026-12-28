@@ -858,3 +858,30 @@ fn values_held_for_a_time_count_only_while_they_are_alive() {
     let e = evaluate_assignment(&d, &s(888), &Settings::default(), &cut).unwrap_err().to_json();
     assert!(e.contains(r#""required_bytes":800"#), "{e}");
 }
+
+/// A regular grid given without positions: its axes are read from the couplings, and the split is at least as good as
+/// the even boxes along them (before, it was worse).
+#[test]
+fn a_grid_without_positions_is_split_along_its_axes() {
+    let (nx, ny, nz) = (16i64, 8i64, 4i64);
+    let mut d = Demand { units: vec![DemandUnit { compute: 400_000, rate_hz: ratio(1, 1), ..unit(0) }; (nx * ny * nz) as usize], fields: vec![field("u")], ..Demand::default() };
+    for k in 0..nx * ny * nz {
+        let at = [k % nx, k / nx % ny, k / (nx * ny)];
+        // the 18 neighbours across a face or an edge
+        for (dx, dy, dz) in (0..27i64).map(|m| (m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1)) {
+            let far = dx.abs() + dy.abs() + dz.abs();
+            let (x, y, z) = (at[0] + dx, at[1] + dy, at[2] + dz);
+            if (1..=2).contains(&far) && (0..nx).contains(&x) && (0..ny).contains(&y) && (0..nz).contains(&z) {
+                let to = (x + nx * (y + ny * z)) as usize;
+                d.edges.push(DemandEdge { bytes: if far == 1 { 10_240 } else { 128 }, ..edge(k as usize, to, Kind::Info, (1, 18)) });
+            }
+        }
+    }
+    d.edges.sort();
+    // 32 equal devices on one network, and boxes of 4 by 2 by 2
+    let s = Supply::uniform(32, 100_000_000, 1 << 30, 100_000_000, 100_000);
+    let boxes: Vec<usize> = (0..nx * ny * nz).map(|k| (k % nx / 4 + 4 * (k / nx % ny / 2) + 16 * (k / (nx * ny) / 2)) as usize).collect();
+    let even = evaluate_assignment(&d, &s, &Settings::default(), &boxes).unwrap();
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert!(m.objective <= even, "step {} as against {} as for the even boxes; {}", m.objective.t_as, even.t_as, m.label);
+}
