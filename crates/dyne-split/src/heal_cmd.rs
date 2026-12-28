@@ -4,7 +4,7 @@
 //! | Command | What it does |
 //! |---|---|
 //! | `dyne partition … --recovery rollback\|reconstruct\|none`, `--checkpoint-interval N`, `--replicas N`, `--global-replica`, `--allow-no-fallback` | Any of these makes the split prepare for the loss of every device ([`crate::heal::partition_with_fallbacks`]): the fallback plans are written under `fallback/`, and `healing.yaml` keeps the settings for `dyne run` |
-//! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` written beside it, and that it uses no device that is not alive there |
+//! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` that `device.yaml` gives without the device, and that it uses no device that is not alive there |
 //! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` (`--runtime` or `--record` selects this run) | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
 //! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
 //! | `dyne replace out/ --part N --artifact FILE` | Puts another description in place of part N's, if it exchanges in the same form; only that part's hash changes |
@@ -306,19 +306,15 @@ pub fn verify_plan(dir: &Path, relative: &str) -> Result<String, SplitError> {
     let plan = PartitionPlan::from_json(&read(&dir.join(relative))?)?;
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     plan.verify(&Demand::from_graph(&graph))?;
-    let stem = relative.strip_suffix(".json").unwrap_or(relative);
-    let resource_text = read(&dir.join(std::format!("{stem}.resource.yaml")))?;
-    if crate::sha256::sha256_hex(resource_text.as_bytes()) != plan.input.devices_sha256 {
-        return Err(invalid("input.devices_sha256", "it is not the hash of the resource.yaml written beside the fallback plan".to_string()));
-    }
-    let resource = crate::resource::Resource::parse(&resource_text)?;
-    if resource.devices.iter().any(|d| &d.id == device && d.observed.alive) {
-        return Err(invalid("fallbacks", std::format!("device {device} is alive in the fallback plan's resource.yaml")));
-    }
+    // (`resource.yaml` itself changes while the plan runs; `device.yaml` is the user's)
+    let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
+    let Some(resource) = crate::heal::resource_without(&devices, device, &plan.input.devices_sha256)? else {
+        return Err(invalid("input.devices_sha256", std::format!("it is not the hash of the resource.yaml that device.yaml gives with {device} not alive")));
+    };
     for p in &plan.parts {
         match resource.devices.iter().find(|d| d.id == p.device) {
             Some(d) if d.observed.alive => {}
-            _ => return Err(invalid(&std::format!("parts[{}].device", p.id), std::format!("device {} is not alive in the fallback plan's resource.yaml", p.device))),
+            _ => return Err(invalid(&std::format!("parts[{}].device", p.id), std::format!("device {} is lost or not in device.yaml", p.device))),
         }
     }
     Ok(std::format!("{relative}: the plan without {device} is valid: {} parts, {} interfaces\n", plan.parts.len(), plan.interfaces.len()))
@@ -603,9 +599,30 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     Ok(rt)
 }
 
-/// Whether an output directory's self-healing makes lost state up from the neighbours' values.
+/// The settings of [`healing_of`] as the split used them, which depend on the task ([`HealSettings::for_split`]) and on
+/// whether there is state at all ([`HealSettings::for_input`]).
+fn healing_used(dir: &Path, plan: &PartitionPlan) -> Result<HealSettings, SplitError> {
+    let (heal, settings, _) = healing_of(dir, plan)?;
+    let mut heal = heal.for_split(&PartitionSettings { task: plan.task.clone(), ..settings })?;
+    if plan.task != "train" && (dir.join("model.dynm").exists() || crate::commands::onnx_of(dir)?.is_some()) {
+        heal.recovery = Some(Recovery::None);
+    }
+    Ok(heal)
+}
+
+/// Whether the state of a lost part is made up from its neighbours' in a directory with `healing.yaml`.
 pub(crate) fn reconstructs(dir: &Path, plan: &PartitionPlan) -> Result<bool, SplitError> {
-    Ok(healing_of(dir, plan)?.0.recovery_in(&plan.mode) == Recovery::Reconstruct)
+    Ok(healing_used(dir, plan)?.recovery_in(&plan.mode) == Recovery::Reconstruct)
+}
+
+/// How a directory made for the loss of a device saves the parts' state; `None` for any other directory.
+pub(crate) fn saves_of(dir: &Path, plan: &PartitionPlan) -> Result<Option<crate::verify_rules::Saves>, SplitError> {
+    if !dir.join("healing.yaml").exists() {
+        return Ok(None);
+    }
+    let settings = healing_used(dir, plan)?;
+    let recovery = settings.recovery_in(&plan.mode);
+    Ok(Some(crate::verify_rules::Saves { settings, rollback: recovery == Recovery::Rollback, none: recovery == Recovery::None }))
 }
 
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
