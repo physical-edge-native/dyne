@@ -228,6 +228,7 @@ fn plan_networks_and_run_count_the_same_traffic_with_the_global_model_in_it() {
     let r = stats(&dir.join("trained"));
     common::assert_traffic_as_planned(&c.plan, &r);
     let g = c.plan.global.as_ref().unwrap();
+    common::decisions_as_interfaces(&c.plan);
     // three parts send a summary and get a correction over a network, once a second
     assert_eq!(c.plan.traffic.total.summary, dyne_split::rational::Rational::from_int(3 * 4 * (g.summary_dimension + 1)));
     // coefficients of a heat problem on devices in a row, several steps: a summary passes every network of its path
@@ -240,6 +241,7 @@ fn plan_networks_and_run_count_the_same_traffic_with_the_global_model_in_it() {
     c.write(dir.join("direct")).unwrap();
     let r = run_dir(&dir.join("direct"), &RunSettings { steps: Some(5), ..settings() }).unwrap().unwrap();
     common::assert_traffic_as_planned(&c.plan, &r);
+    common::decisions_as_interfaces(&c.plan);
     let t = &c.plan.traffic;
     let over_all = t.networks.iter().fold(dyne_split::rational::Rational::ZERO, |a, (_, r)| a.checked_add(r.summary).unwrap());
     assert!(!t.total.summary.is_zero() && over_all > t.total.summary, "{t:?}");

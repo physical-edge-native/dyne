@@ -241,7 +241,7 @@ fn failures_are_structured_and_leave_nothing() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     // the library returns the same errors as values
     assert_eq!(commands::main(&["partition".to_string(), s(&heat).to_string(), "-o".to_string(), s(&out).to_string()]).unwrap_err().code, ErrorCode::NoDeviceMap);
-    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), format!("{}\n", commands::USAGE));
+    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), commands::help_text());
     // the resource command is the library's converter
     let (map, res) = (dir.join("device.yaml"), dir.join("resource.yaml"));
     std::fs::write(&map, MAP).unwrap();
@@ -636,7 +636,7 @@ fn the_split_says_what_its_plan_does_not_have() {
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
     let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
     std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
-    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&tree), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
@@ -648,6 +648,16 @@ fn the_split_says_what_its_plan_does_not_have() {
     }
     let printed = ok(&["partition", MODEL, "--devices", s(&boards), "-o", s(&dir.join("boards"))]);
     assert!(printed.contains("note: the parts on microcontrollers (a) are written as descriptions"), "{printed}");
+    // a joint tree and a graph given directly have nothing to compute
+    let graph = dir.join("tree.dcg");
+    ok(&["analyze", s(&tree), "-o", s(&graph)]);
+    for (input, said) in [(&tree, "note: `dyne run` cannot run this plan: a joint tree"), (&graph, "note: `dyne run` cannot compute this plan: a coupling graph")] {
+        let out = dir.join("nothing");
+        let printed = ok(&["partition", s(input), "--devices", "2", "-o", s(&out)]);
+        assert!(printed.contains(said), "{printed}");
+        fails(&["run", s(&out)], "E_MODE_UNSUPPORTED");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -835,6 +845,78 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     assert_eq!((plan.kind.as_str(), plan.guarantees.equivalence.as_str(), plan.guarantees.equivalence_reference.as_deref()), ("distributed", "bit_exact", Some("same_solvers_single_device")));
     ok(&["verify", s(&out)]);
     assert!(text.contains("stability verified"), "{text}");
+    {
+        use dyne_split::sn::replace::{claims_from_files, solver_path};
+        let plan_of = |d: &std::path::Path| dyne_split::plan::PartitionPlan::from_json(&read(&d.join("plan.json"))).unwrap();
+        assert_eq!(claims_from_files(&out, &plan_of(&out)).unwrap(), plan_of(&out));
+        // another network under the name of the one that was checked, and none at all
+        let file = out.join(solver_path(2));
+        let good = std::fs::read(&file).unwrap();
+        let mut steep = good.clone();
+        let n = steep.len();
+        steep[n - 24..n - 8].copy_from_slice(&[5f64.to_le_bytes(), (-5f64).to_le_bytes()].concat());
+        for missing in [false, true] {
+            if missing { std::fs::remove_file(&file).unwrap() } else { std::fs::write(&file, &steep).unwrap() }
+            fails(&["verify", s(&out)], "E_PLAN_INVALID");
+            fails(&["run", s(&out), "--skip-verify"], "E_PLAN_INVALID");
+        }
+        std::fs::write(&file, &good).unwrap();
+        // two parts: the record is about both, and a part replaced again has one network
+        let bad = dir.join("steep.dynm");
+        std::fs::write(&bad, &steep).unwrap();
+        fails(&["replace", s(&out), "--part", "1", "--solver", s(&bad)], "E_STABILITY_UNVERIFIED");
+        let two = dir.join("two");
+        ok(&["partition", s(&heat), "--devices", "4", "-o", s(&two)]);
+        let untouched = (read(&two.join("plan.json")), read(&two.join("parts/part-0001.json")));
+        ok(&["replace", s(&two), "--part", "1", "--solver", s(&bad), "--allow-unverified"]);
+        ok(&["replace", s(&two), "--part", "2", "--solver", s(&solver), "--allow-unverified"]);
+        let stability = plan_of(&two).guarantees.stability;
+        assert!(stability.status == "unverified" && stability.evidence.iter().any(|(k, v)| k == "part 1: k" && v == "5/1"), "{stability:?}");
+        ok(&["replace", s(&two), "--part", "1", "--solver", s(&solver)]);
+        assert_eq!(plan_of(&two).guarantees.stability.status, "verified");
+        assert_eq!(read(&two.join("parts/part-0001.json")).matches("\"network").count(), 2);
+        ok(&["verify", s(&two)]);
+        // both first descriptions put back with the command: the plan is that of the split again, after either order
+        let undo = dir.join("undo");
+        ok(&["partition", s(&heat), "--devices", "4", "-o", s(&undo)]);
+        let first_plan = read(&undo.join("plan.json"));
+        let firsts = [1, 2].map(|p| {
+            let kept = dir.join(format!("first-{p}.json"));
+            std::fs::copy(undo.join(format!("parts/part-000{p}.json")), &kept).unwrap();
+            kept
+        });
+        for p in ["1", "2"] {
+            ok(&["replace", s(&undo), "--part", p, "--solver", s(&solver)]);
+        }
+        ok(&["replace", s(&undo), "--part", "1", "--artifact", s(&firsts[0])]);
+        assert_eq!(plan_of(&undo).parts.iter().map(|p| p.solver.as_str()).collect::<Vec<_>>(), ["classical", "classical", "neural", "classical"]);
+        ok(&["verify", s(&undo)]);
+        ok(&["replace", s(&undo), "--part", "2", "--artifact", s(&firsts[1])]);
+        assert_eq!(read(&undo.join("plan.json")), first_plan);
+        ok(&["run", s(&undo), "--verify-single"]);
+        // the first description put back: the claims made again are those of the split
+        std::fs::write(two.join("parts/part-0001.json"), &untouched.1).unwrap();
+        let mut plan = plan_of(&two);
+        plan.parts[1].artifact_sha256 = Some(dyne_split::sha256::sha256_hex(untouched.1.as_bytes()));
+        std::fs::write(two.join("plan.json"), plan.to_json()).unwrap();
+        fails(&["verify", s(&two)], "E_PLAN_INVALID");
+        // the plan and the description name different solvers: nothing is replaced in such a directory
+        let by_hand = read(&two.join("plan.json"));
+        assert!(fails(&["replace", s(&two), "--part", "0", "--artifact", s(&two.join("parts/part-0000.json"))], "E_PLAN_INVALID").contains("nothing was replaced"));
+        assert_eq!(read(&two.join("plan.json")), by_hand);
+        plan = claims_from_files(&two, &plan).unwrap();
+        assert_eq!((plan.parts[1].solver.as_str(), plan.kind.as_str()), ("classical", "distributed"));
+        let first = dyne_split::plan::PartitionPlan::from_json(&untouched.0).unwrap();
+        std::fs::remove_file(two.join(solver_path(1))).unwrap();
+        ok(&["partition", s(&heat), "--devices", "4", "-o", s(&dir.join("whole"))]);
+        assert_eq!(claims_from_files(&dir.join("whole"), &first).unwrap(), first);
+        // the run with a network is an exact one
+        let late = dir.join("late");
+        let slow = dir.join("slow.toml");
+        std::fs::write(&slow, read(&heat).replace("spacing = 0.05", "spacing = 1.0").replace("alpha = 0.5", "alpha = 0.001")).unwrap();
+        ok(&["partition", s(&slow), "--devices", "4", "--mode", "realtime", "-o", s(&late)]);
+        fails(&["replace", s(&late), "--part", "1", "--solver", s(&solver)], "E_MODE_UNSUPPORTED");
+    }
     let plan = read(&out.join("plan.json"));
     assert_eq!(plan.matches("\"solver\":\"neural\"").count(), 1, "{plan}");
     ok(&["verify", s(&out)]);
@@ -1029,6 +1111,8 @@ fn a_run_that_does_not_stay_finite_never_passes_the_comparison() {
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
     let e = fails(&["run", s(&out), "--steps", "3", "--verify-single", "--stats", s(&stats)], "E_MODE_UNSUPPORTED");
     assert!(e.contains("the run did not stay finite"), "{e}");
+    // the reason is the value, and not a difference to one device
+    assert!(e.contains("the run gave a value that is not finite") && !e.contains("does not agree with one device"), "{e}");
     assert!(read(&stats).starts_with("{\"equal_to_single\":false"));
     let e = fails(&["run", s(&out), "--steps", "3", "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"], "E_MODE_UNSUPPORTED");
     assert!(e.contains("the run did not stay finite") && e.contains("bit for bit: NO"), "{e}");
@@ -1290,5 +1374,63 @@ fn a_network_runs_in_real_time() {
     let whole = ok(&["run", s(&slow), "--verify-single"]);
     assert!(whole.trim_end().ends_with(": yes") && !whole.contains(" 0 late, "), "{whole}");
     assert_eq!(sha(&whole), sha(&fast));
+    // a network whose output is tiny against its input (1-1-1, weights 1 and 1e-6): an output that is not there yet is
+    // not hidden by the units that are right
+    let words = |x: &[u32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let weights: Vec<u8> = [1.0f64, 0.0, 1e-6, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tiny = dir.join("tiny.dynm");
+    std::fs::write(&tiny, [b"DYNM".to_vec(), vec![1, 0, 0, 0], words(&[1, 2, 4, 0, 1, 1, 1, 0, 1, 1, 1, 0]), weights].concat()).unwrap();
+    let split_tiny = |name: &str, latency: &str| {
+        let (devices, out) = (dir.join(format!("{name}.yaml")), dir.join(name));
+        std::fs::write(&devices, format!("networks:\n  - {{id: lan, kind: wired, latency_s: {latency}, devices: [a, b]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n")).unwrap();
+        ok(&["partition", s(&tiny), "--devices", s(&devices), "--mode", "realtime", "-o", s(&out)]);
+        out
+    };
+    let late = split_tiny("tiny", "1.5");
+    for steps in ["1", "2"] {
+        let said = ok(&["run", s(&late), "--steps", steps]);
+        assert!(said.trim_end().ends_with(": NO") && said.contains("note: messages arrive up to 1 steps late"), "{said}");
+        fails(&["run", s(&late), "--steps", steps, "--verify-single"], "E_MODE_UNSUPPORTED");
+    }
+    let said = ok(&["run", s(&late), "--verify-single"]);
+    assert!(said.contains("network: 2 layers, 4 steps") && said.trim_end().ends_with(": yes") && !said.contains("note:"), "{said}");
+    // a run nobody would wait for is not started without being asked for
+    assert!(fails(&["run", s(&split_tiny("far", "10000000"))], "E_BAD_INPUT").contains("steps late, so the output needs"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a user gets wrong most often is answered with what to do, in a line or two.
+#[test]
+fn likely_mistakes_are_answered_shortly() {
+    let dir = scratch("mistakes");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("map.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, "devices:\n  - {id: a, class: cpu, memory_bytes: 8GB}\n").unwrap();
+    for (args, said) in [
+        (&["partition", s(&heat), "--device", "2", "-o", s(&out)][..], "(did you mean --devices?)"),
+        (&["partion", s(&heat)][..], "(did you mean partition?)"),
+        (&["colour"][..], "unknown command \\\"colour\\\"; `dyne --help`"),
+        (&["run", s(&dir)][..], "it has no plan.json"),
+        (&["verify", s(&heat)][..], "it has no plan.json"),
+        (&["run"][..], "takes one output directory, and 0 were given"),
+        (&[][..], "a command is missing: analyze, partition"),
+        (&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)][..], "a whole number of bytes, without a unit"),
+    ] {
+        let error = fails(args, "E_BAD_INPUT");
+        assert!(error.contains(said) && error.len() < 700, "{args:?}: {error}");
+    }
+    // the help names every command on a line of its own and loses no word of the usage
+    let help = commands::help_text();
+    for command in ["analyze", "partition", "train", "resource", "run", "verify", "onnx-coverage", "replay", "replace"] {
+        assert!(help.lines().any(|l| l.starts_with(&format!("dyne {command} "))), "{command}: {help}");
+    }
+    let words = |t: &str| -> Vec<String> { t.split_whitespace().filter(|w| !["dyne", "|"].contains(w)).map(str::to_string).collect() };
+    let (own, conversion) = help.split_once("\nWith --ai-mode structure-native").unwrap();
+    assert_eq!(words(own), words(commands::USAGE));
+    assert!(conversion.contains("--representatives"), "{conversion}");
+    // devices without a part are named, with the plan's reason
+    std::fs::write(&map, "devices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let said = ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    assert!(said.contains("note: Devices b get no part: no network joins them"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

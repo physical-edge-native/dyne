@@ -98,6 +98,11 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     let v = ok(&["verify", s(&out), "--plan", "fallback/without-b.json"]);
     assert!(v.contains("the plan without b is valid: 2 parts"), "{v}");
     fails(&["verify", s(&out), "--plan", "fallback/without-z.json"], "E_PLAN_INVALID");
+    // a fallback plan for another device map is noticed
+    let map = read(&out.join("device.yaml"));
+    std::fs::write(out.join("device.yaml"), map.replace("id: c, class: cpu", "id: c, class: cpu, flops: 5")).unwrap();
+    assert!(fails(&["verify", s(&out), "--plan", "fallback/without-b.json"], "E_PLAN_INVALID").contains("devices_sha256"));
+    std::fs::write(out.join("device.yaml"), map).unwrap();
     // the run without events equals one device
     let plain = ok(&["run", s(&out), "--record", s(&dir.join("plain")), "--stats", s(&dir.join("plain.json")), "--verify-single"]);
     assert!(plain.contains("equal to one device bit for bit: yes"), "{plain}");
@@ -185,9 +190,14 @@ fn replacing_one_parts_description_changes_one_hash_or_nothing() {
     let before = read(&out.join("plan.json"));
     let part1 = read(&out.join("parts/part-0001.json"));
     let part0 = read(&out.join("parts/part-0000.json"));
-    // the same form with another solver inside
-    let new = part1.replace("\"solver\":\"classical\"", "\"solver\":\"neural\"");
-    assert_ne!(new, part1);
+    // a network that is not named computes nothing: refused, and nothing changes
+    let nameless = part1.replace("\"solver\":\"classical\"", "\"solver\":\"neural\"");
+    assert_ne!(nameless, part1);
+    std::fs::write(dir.join("nameless.json"), &nameless).unwrap();
+    fails(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("nameless.json"))], "E_PLAN_INVALID");
+    assert_eq!((read(&out.join("plan.json")), read(&out.join("parts/part-0001.json"))), (before.clone(), part1.clone()));
+    // the same form in another version
+    let new = part1.replacen('{', "{\"note\":\"second version\",", 1);
     std::fs::write(dir.join("new.json"), &new).unwrap();
     let said = ok(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("new.json"))]);
     assert!(said.starts_with("part 1: parts/part-0001.json replaced"), "{said}");
@@ -208,6 +218,23 @@ fn replacing_one_parts_description_changes_one_hash_or_nothing() {
     assert!(e.contains("\"expected\":") && e.contains("\"actual\":"), "{e}");
     assert_eq!(read(&out.join("plan.json")), after);
     assert_eq!(read(&out.join("parts/part-0001.json")), new);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn healing_yaml_of_another_version_is_refused() {
+    let (dir, out) = prepared("version", &["--recovery", "rollback"]);
+    std::fs::write(dir.join("calm.yaml"), "version: 1\n").unwrap();
+    // settings of a later version are not read as if they were of this one
+    let healing = read(&out.join("healing.yaml"));
+    for other in ["version: 2", "vers: 1"] {
+        std::fs::write(out.join("healing.yaml"), healing.replace("version: 1", other)).unwrap();
+        for command in [&["verify", s(&out)][..], &["run", s(&out), "--runtime", s(&dir.join("calm.yaml"))]] {
+            assert!(fails(command, "E_BAD_INPUT").contains("version"), "{other} {command:?}");
+        }
+    }
+    std::fs::write(out.join("healing.yaml"), healing).unwrap();
+    ok(&["verify", s(&out)]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -428,6 +455,14 @@ fn a_runtime_setting_without_effect_is_refused_by_name() {
     ] {
         refused(&out, yaml, named, &[], "E_BAD_INPUT");
     }
+    // another device map that is not read again before the end is said, too; read sooner, it has its effect
+    std::fs::write(dir.join("other.yaml"), MAP.replace("id: c, class: cpu", "id: c, class: cpu, flops: 5000000000")).unwrap();
+    for (poll, unread) in [("", 1), ("poll_interval_s: 0.1\n", 0)] {
+        std::fs::write(&file, format!("clock: mock\nstep_s: 0.01\n{poll}events:\n  - {{step: 3, device_yaml: other.yaml}}\n")).unwrap();
+        let t = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&dir.join("unread.json"))]);
+        assert_eq!(t.matches("device.yaml is read again").count(), unread, "{poll:?}: {t}");
+        assert_eq!(read(&dir.join("unread.json")).contains("\"without_effect\":[]"), unread == 0, "{poll:?}");
+    }
     // an event after the end is no error, but it is said
     std::fs::write(&file, "events:\n  - {step: 90000, stop_device: b}\n  - {step: 90001, flip_bit: 1, unit: 0}\n").unwrap();
     let o = dyne(&["run", s(&out), "--runtime", s(&file)]);
@@ -498,6 +533,84 @@ fn a_solve_by_iteration_goes_on_when_a_device_is_lost() {
     let (with_clock, clock_stats, _) = solve("step_s: 0.01\nevents:\n  - {after_iteration: 3, stop_global_actor: true}\n");
     assert_eq!((hash(&stopped), count(&stats)), (hash(&with_clock), count(&clock_stats)));
     assert!(clock_stats.contains("\"global_lost_after\":3") && clock_stats.contains("\"reason\":\"no_global\""));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What the saves take is in the plan and in the run's statistics; a plan whose figures disagree does not pass, and
+/// neither does one that puts more on a device without a part than it has room for.
+#[test]
+fn the_figures_of_the_saves_are_checked_and_counted() {
+    let dir = scratch("saves");
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    // `aside` is next to every device by a fast way and too slow for a part: it keeps every copy
+    let map = "networks:\n  - {id: near, kind: wired, latency_s: 0.00001, devices: [aside, b, c]}\n  - {id: far, kind: wired, latency_s: 0.0001, devices: [b, c]}\ndevices:\n  - {id: aside, class: cpu, flops: 10}\n  - {id: b, class: cpu, flops: 1000000}\n  - {id: c, class: cpu, flops: 1000000}\n";
+    std::fs::write(dir.join("device.yaml"), map).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=auto", "--recovery", "rollback", "--checkpoint-interval", "8", "--allow-no-fallback", "-o", s(&out)]);
+    ok(&["verify", s(&out)]);
+    let text_of_plan = read(&out.join("plan.json"));
+    let plan = dyne_split::plan::PartitionPlan::from_json(&text_of_plan).unwrap();
+    assert_eq!(plan.parts.iter().map(|p| p.device.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+    let c = plan.checkpoint.clone().unwrap();
+    assert_eq!((c.bytes_per_checkpoint, &c.held[0]), (18 * 12 * 8, &("aside".to_string(), 18 * 12 * 8)));
+    // the statistics: what each save sent
+    let (file, stats) = (dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&file, "step_s: 0.001\n").unwrap();
+    ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats)]);
+    let j = read(&stats);
+    assert!(j.contains("\"checkpoints\":[8,16,24,32],\"checkpoint_bytes\":[1728,1728,1728,1728]"), "{j}");
+    // plans that say something else
+    let mut wrong = plan.clone();
+    wrong.parts[0].saved_states_bytes += 8;
+    wrong.parts[0].memory_bytes += 8;
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("saved_states_bytes"));
+    let mut wrong = plan.clone();
+    wrong.checkpoint.as_mut().unwrap().held[0].1 = u64::MAX;
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("checkpoint.held[0]"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With a copy of the global component on a second device, the loss of the component's device changes no bit of the
+/// solve: the copy has the same summaries and gives the same correction from the next step on.
+#[test]
+fn a_copy_of_the_global_component_takes_over_without_a_gap() {
+    let dir = scratch("replica");
+    // the slow hub is in the middle: it gets the component and no part
+    let map = "networks:\n  - {id: left, kind: wired, latency_s: 0.00001, devices: [a, hub]}\n  - {id: right, kind: wired, latency_s: 0.00001, devices: [b, hub]}\n  - {id: side, kind: wired, latency_s: 0.0001, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu, flops: 100000}\n  - {id: b, class: cpu, flops: 100000}\n  - {id: hub, class: cpu, flops: 1000}\n";
+    std::fs::write(dir.join("device.yaml"), map).unwrap();
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    let split = |out: &Path, more: &[&str]| {
+        ok(&[&["partition", s(&dir.join("poisson.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=auto", "--recovery", "rollback", "-o", s(out)][..], more].concat());
+        ok(&["verify", s(out)]);
+        dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap()
+    };
+    let plain = split(&dir.join("plain"), &[]);
+    let plan = split(&out, &["--global-replica"]);
+    let global = plan.global.clone().unwrap();
+    let replica = global.replica.expect("a copy");
+    assert!(plain.global.unwrap().replica.is_none() && replica.device != global.device);
+    assert!(plan.parts.iter().all(|p| p.device != global.device));
+    let run = |out: &Path, yaml: &str| {
+        std::fs::write(&file, yaml).unwrap();
+        let o = dyne(&["run", s(out), "--runtime", s(&file), "--stats", s(&stats)]);
+        assert!(o.status.success(), "{yaml}: {}", text(&o.stderr));
+        (text(&o.stdout), read(&stats), text(&o.stderr))
+    };
+    let field = |t: &str, key: &str| t.split(&format!("\"{key}\":")).nth(1).unwrap().split(']').next().unwrap().to_string();
+    let lose = format!("step_s: 0.05\nevents:\n  - {{step: 12, stop_device: {}}}\n", global.device);
+    let (_, calm, _) = run(&out, "step_s: 0.05\n");
+    let (_, lost, warnings) = run(&out, &lose);
+    assert!(!warnings.contains("W_DEGRADED") && field(&lost, "degraded") == "[", "{warnings}");
+    assert!(lost.contains("\"cause\":\"device_lost\"") && lost.contains("\"rollbacks\":[]"));
+    for key in ["residual_norm", "values"] {
+        assert_eq!(field(&lost, key), field(&calm, key), "{key}");
+    }
+    // without the copy the same loss is a stretch without the correction
+    let (_, _, warnings) = run(&dir.join("plain"), &lose);
+    assert!(warnings.contains("W_DEGRADED"), "{warnings}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -723,6 +836,66 @@ fn a_new_device_joins_by_its_own_declaration() {
     let (_, lost) = run(&format!("{join}  - {{step: 12, device_yaml: again.yaml}}\n  - {{step: 20, stop_device: d}}\n"));
     assert_eq!(lost.matches("\"cause\":\"device_lost\",\"subject\":\"d\"").count(), 1, "{lost}");
     assert_eq!(read(&dir.join("device.yaml")), map);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a run may go back to, and what a device that joined by its own word may change.
+#[test]
+fn a_joined_device_neither_replaces_a_lost_save_nor_takes_a_plan_away() {
+    let dir = scratch("joined-saves");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("m.toml"), "[problem]\nkind = \"heat\"\ngrid = [8]\nspacing = 0.05\ndt = 0.001\nsteps = 40\n\n[coefficients]\nalpha = 0.5\n").unwrap();
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    ok(&["partition", s(&dir.join("m.toml")), "--devices", s(&dir.join("device.yaml")), "--recovery", "rollback", "--checkpoint-interval", "2", "-o", s(&out)]);
+    let events = |events: &str| {
+        std::fs::write(&file, format!("clock: mock\nstep_s: 0.05\nevents:\n{events}")).unwrap();
+        ["run", s(&out), "--runtime", s(&file), "--verify-single", "--stats", s(&stats)].map(str::to_string)
+    };
+    let run = |list: &str| {
+        let args = events(list);
+        ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let stops = |list: &str| {
+        let args = events(list);
+        fails(&args.iter().map(String::as_str).collect::<Vec<_>>(), "E_NO_FALLBACK")
+    };
+    // a's part was saved on a and b alone; a new plan in between, with other places for the saves, changes nothing
+    let both = "  - {step: 2, stop_device: a}\n  - {step: 2, stop_device: b}\n";
+    assert!(stops(both).contains("save of step 2"));
+    let e = stops(&format!("  - {{step: 2, heartbeat: \"0d\", declares: {{class: cpu}}, networks: [cable]}}\n{both}"));
+    assert!(e.contains("save of step"), "{e}");
+    // once the new plan has made a save of its own, that one counts: nothing it needs is on a and c alone
+    let t = run("  - {step: 2, heartbeat: d, declares: {class: cpu}, networks: [cable]}\n  - {step: 20, stop_device: c}\n  - {step: 20, stop_device: d}\n");
+    assert!(t.contains("bit for bit"), "{t}");
+
+    // a device of no use, or one that computes in another format, does not make the next loss fatal
+    for (word, why) in [("memory_bytes: 1", "the plan for the loss of"), ("numeric: f32", "the plan is made without d")] {
+        let args = events(&format!("  - {{step: 0, heartbeat: d, declares: {{class: cpu, {word}}}, networks: [cable]}}\n  - {{step: 1, stop_device: b}}\n  - {{step: 20, stop_device: c}}\n"));
+        let o = dyne(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let e = text(&o.stderr);
+        assert!(o.status.success() && text(&o.stdout).contains("1 parts ran 40 steps"), "{word}: {e} {}", text(&o.stdout));
+        assert!(e.contains("joined by its own word") && e.contains(why), "{word}: {e}");
+        assert!(read(&stats).contains("\"to\":\"fallback\""), "{word}");
+    }
+
+    // device.yaml takes the device out again once it has listed it
+    let with_d = MAP.replace("[a, b, c]", "[a, b, c, d]") + "  - {id: d, class: cpu}\n";
+    std::fs::write(dir.join("with.yaml"), with_d).unwrap();
+    std::fs::write(dir.join("again.yaml"), format!("{MAP}# without d\n")).unwrap();
+    run("  - {step: 4, heartbeat: d, declares: {class: cpu}, networks: [cable]}\n  - {step: 10, device_yaml: with.yaml}\n  - {step: 25, device_yaml: again.yaml}\n");
+    let plans = || {
+        let mut names: Vec<String> = std::fs::read_dir(out.join("replans")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    let last = plans().pop().unwrap();
+    let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("replans").join(&last))).unwrap();
+    assert!(plan.parts.iter().all(|p| p.device != "d"), "{last}");
+
+    // replans/ holds the plans of the last run, and what somebody else put there
+    std::fs::write(out.join("replans/notes.json"), "{}").unwrap();
+    run("  - {step: 1000, stop_device: a}\n");
+    assert_eq!(plans(), ["notes.json"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

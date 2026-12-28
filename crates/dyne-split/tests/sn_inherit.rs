@@ -18,6 +18,7 @@ use dyne_split::onnx_run::Tensor;
 use dyne_split::rational::Rational;
 use dyne_split::sn::inherit::{self, convert, worst_difference, Settings, TOLERANCE};
 use dyne_split::sn::rows::{self, Block, Division, Options, Program, Rows};
+use dyne_split::sn::expected::expected_plan;
 use dyne_split::sn::{Conditions, GlobalSetting, PlanKind};
 
 const WIDTH: usize = 10;
@@ -243,8 +244,10 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert_eq!(global.representative.map(|r| (r.vertices, r.edges)), Some((18, 120)));
     assert_eq!((c.plan.guarantees.equivalence.as_str(), c.plan.guarantees.conversion.as_deref()), ("tolerance", Some("inherit")));
     assert_eq!(c.plan.guarantees.sums.as_deref(), Some("f64"));
+    assert_eq!((c.plan.guarantees.stability.status.as_str(), c.plan.guarantees.stability.method.as_str()), ("not_applicable", "single_pass"));
     let (got, sent) = c.run(&[block(&x)], Options::default()).unwrap();
     assert!(worst_difference(&got, &want) <= TOLERANCE, "{}", worst_difference(&got, &want));
+    common::decisions_as_interfaces(&c.plan);
     // what was sent is what the plan says, and only between its interfaces
     assert_eq!(sent, c.planned);
     assert!(sent.between.keys().all(|&(a, b)| c.plan.interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b)))));
@@ -396,6 +399,7 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     for d in [&out, &in_row] {
         let two = dyne_split::commands::RunSettings { inputs: Some(dir.join("sets")), ..Default::default() };
         let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
+        common::decisions_as_interfaces(&plan);
         common::assert_traffic_as_planned(&plan, &dyne_split::commands::run(d, &two).unwrap());
         assert!(!plan.traffic.total.summary.is_zero());
     }
@@ -412,14 +416,50 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         std::fs::read_to_string(stats).unwrap()
     };
     assert_ne!(values("2"), values("3"));
-    // a changed division stops the run; training instead of inheriting asks for data
-    std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
-    assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
     // without a global model, when that is asked for: a distributed model, and its directory passes the check
     let alone = dir.join("alone");
     main(&["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--global", "forbid", "--places-file", &s(&places), "-o", &s(&alone)]).unwrap();
     main(&["verify", &s(&alone)]).unwrap();
     assert_eq!(inherit::read_dir(&alone).unwrap().0.kind, "distributed");
+    // the plan made again from the files is the plan, with all devices joined, in a row and without a global model
+    for d in [&out, &in_row, &alone] {
+        let plan = inherit::read_dir(d).unwrap().0;
+        assert_eq!(expected_plan(d, &plan).unwrap(), plan, "{}", d.display());
+        let mut other = plan.clone();
+        other.parts[0].memory_bytes -= 1;
+        assert_ne!(expected_plan(d, &other).unwrap(), other);
+        // a file of a part, which no run reads
+        let file = d.join("parts/part-0002.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("f32", "f16")).unwrap();
+        assert_eq!(expected_plan(d, &plan).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+        std::fs::write(&file, text).unwrap();
+    }
+    // another model in the place of the one that was converted
+    let model = std::fs::read(out.join("model.onnx")).unwrap();
+    std::fs::write(&path, on_the_mesh(2, true)).unwrap();
+    std::fs::copy(&path, out.join("model.onnx")).unwrap();
+    assert!(inherit::read_dir(&out).is_err());
+    let mut touched = model.clone();
+    let at = touched.windows(4).rposition(|w| w == 0.5f32.to_le_bytes() || w[3] == 0x3e).unwrap();
+    touched[at] ^= 1;
+    std::fs::write(out.join("model.onnx"), &touched).unwrap();
+    let e = inherit::read_dir(&out).unwrap_err();
+    assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("model.onnx"), "{}", e.message);
+    std::fs::write(out.join("model.onnx"), model).unwrap();
+    // a global model that would read a vertex that is not a representative one, with a fresh hash in the plan
+    let (text, json) = (std::fs::read_to_string(out.join(inherit::FILE)).unwrap(), std::fs::read_to_string(out.join("plan.json")).unwrap());
+    let fewer = text.replacen("\"representatives\":[[410,427]]", "\"representatives\":[[411,427]]", 1);
+    assert_ne!(fewer, text);
+    let sha = |t: &str| dyne_split::sha256::sha256_hex(t.as_bytes());
+    std::fs::write(out.join(inherit::FILE), &fewer).unwrap();
+    std::fs::write(out.join("plan.json"), json.replace(&sha(&text), &sha(&fewer))).unwrap();
+    assert!(inherit::read_dir(&out).unwrap_err().message.contains("not a representative"));
+    std::fs::write(out.join(inherit::FILE), &text).unwrap();
+    std::fs::write(out.join("plan.json"), json).unwrap();
+    // a changed division stops the run; training instead of inheriting asks for data
+    std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
+    assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
     // what a conversion that keeps the weights does not read is refused by its name, and so is what the other one
     // does not read
     for more in [&["--target", "kind=wave,c=1,dt=1,spacing=1"][..], &["--data", "pairs.txt"], &["--recurrent"], &["--allow-unverified"], &["--max-steps", "3"], &["--recovery", "none"], &["--replicas", "2"], &["--fallback", "auto"]] {

@@ -95,6 +95,8 @@ pub struct ResourceKeeper<C: Clock> {
     out: Option<PathBuf>,
     /// When `device.yaml` is read next.
     next_poll_ns: u64,
+    /// When `device.yaml` was last read.
+    last_read_ns: Option<u64>,
     /// The hash of the last text read that was not a valid device map (reported once).
     last_bad: Option<String>,
     /// When each device was last heard (at the start: when the keeper was made).
@@ -143,7 +145,7 @@ impl<C: Clock> ResourceKeeper<C> {
         let heard_ns = resource.devices.iter().map(|d| (d.id.clone(), now)).collect();
         let next_poll_ns = now + settings.poll_interval_ns;
         let devices = DeviceMapInput { observed: None, ..devices };
-        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new(), joined: Vec::new() })
+        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_read_ns: None, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new(), joined: Vec::new() })
     }
 
     /// Reads `device.yaml` from `source` once per polling interval.
@@ -178,6 +180,21 @@ impl<C: Clock> ResourceKeeper<C> {
     /// The device map to split for now: the last valid `device.yaml` with the observed state.
     pub fn devices(&self) -> DeviceMapInput {
         self.devices.with_observed(self.resource.clone())
+    }
+
+    /// The devices that joined by their own word and that `device.yaml` does not list, in the order they came.
+    pub fn joined(&self) -> Vec<String> {
+        self.joined.iter().map(|j| j.device.id.clone()).collect()
+    }
+
+    /// [`Self::devices`] without the devices `ids`.
+    pub fn devices_without(&self, ids: &[String]) -> Result<DeviceMapInput, SplitError> {
+        let mut input = self.devices.clone();
+        input.map.devices.retain(|d| !ids.contains(&d.id));
+        input.map.networks.iter_mut().for_each(|n| n.devices.retain(|d| !ids.contains(d)));
+        let mut resource = self.resource.clone();
+        resource.refresh(&input.map)?;
+        Ok(input.with_observed(resource))
     }
 
     /// Every change so far, oldest first.
@@ -344,6 +361,11 @@ impl<C: Clock> ResourceKeeper<C> {
         self.read(Cause::DeviceMapChanged)
     }
 
+    /// When `device.yaml` was last read again, on the keeper's clock.
+    pub fn last_read_ns(&self) -> Option<u64> {
+        self.last_read_ns
+    }
+
     /// Heartbeats that came from devices the device map does not list, per sender.
     pub fn strangers(&self) -> &BTreeMap<String, u64> {
         &self.strangers
@@ -374,6 +396,7 @@ impl<C: Clock> ResourceKeeper<C> {
     fn read(&mut self, cause: Cause) -> Result<Option<Rewrite>, SplitError> {
         let Some(source) = self.source.as_mut() else { return Ok(None) };
         let now = self.clock.now_ns();
+        self.last_read_ns = Some(now);
         let text = source();
         let key = match &text {
             Ok(t) => sha256_hex(t.as_bytes()),
@@ -387,13 +410,14 @@ impl<C: Clock> ResourceKeeper<C> {
         // (Resource::refresh); a file whose text changed but declares the same changes nothing
         let read = text.and_then(|t| {
             let input = DeviceMapInput::from_yaml(&t)?;
-            // a device that joined by its own word stays until the file lists it
-            let input = DeviceMapInput { map: with_joined(&input.map, &self.joined), ..input };
+            // a device that joined by its own word stays until the file lists it; from then on the file decides
+            let joined: Vec<Declaration> = self.joined.iter().filter(|j| !input.map.devices.iter().any(|d| d.id == j.device.id)).cloned().collect();
+            let input = DeviceMapInput { map: with_joined(&input.map, &joined), ..input };
             let mut resource = self.resource.clone();
             let changed = resource.refresh(&input.map)?;
-            Ok((input, resource, changed))
+            Ok((input, resource, changed, joined))
         });
-        let (input, resource, changed) = match read {
+        let (input, resource, changed, joined) = match read {
             Ok(x) => x,
             Err(e) => {
                 // the run goes on with the last valid content; the same bad content is reported once
@@ -412,6 +436,7 @@ impl<C: Clock> ResourceKeeper<C> {
         self.heard_ns.retain(|id, _| resource.devices.iter().any(|d| &d.id == id));
         self.resource = resource;
         self.devices = input;
+        self.joined = joined;
         if !changed {
             return Ok(None);
         }

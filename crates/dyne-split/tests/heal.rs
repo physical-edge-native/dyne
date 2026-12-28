@@ -6,7 +6,7 @@
 use dyne_split::commands::{partition, Input, PartitionSettings};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::error::ErrorCode;
-use dyne_split::heal::{fallback_path, partition_with_fallbacks, HealSettings, Recovery};
+use dyne_split::heal::{fallback_path, partition_with_fallbacks, resource_without, HealSettings, Recovery};
 
 const HEAT: &str = "\
 [problem]
@@ -58,14 +58,13 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
     let allow = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
     // the plan itself is the ordinary one, with where its states are saved and the fallback plans named
     let plain = partition(&heat(), &devices(THREE), &settings).unwrap();
-    let mut parts = prepared.partitioned.plan.parts.clone();
-    assert!(parts.iter().all(|p| p.checkpoint_on.len() == 1));
-    parts.iter_mut().for_each(|p| p.checkpoint_on.clear());
+    assert!(prepared.partitioned.plan.parts.iter().all(|p| p.checkpoint_on.len() == 1));
+    let parts: Vec<_> = prepared.partitioned.plan.parts.iter().map(|p| p.without_saves()).collect();
     assert_eq!(parts, plain.plan.parts);
     assert_eq!(prepared.partitioned.plan.interfaces, plain.plan.interfaces);
     // a plan without self-healing has none of its keys
     let text = plain.plan.to_json();
-    assert!(!text.contains("checkpoint_on") && !text.contains("suspended") && !text.contains("recovery") && text.contains("\"fallbacks\":[]"));
+    assert!(!text.contains("checkpoint") && !text.contains("saved_states") && !text.contains("suspended") && !text.contains("recovery") && text.contains("\"fallbacks\":[]"));
     let named: Vec<(String, String)> = ["a", "b", "c"].iter().map(|d| (d.to_string(), format!("fallback/without-{d}.json"))).collect();
     assert_eq!(prepared.partitioned.plan.fallbacks, named);
     assert!(prepared.single_points.is_empty());
@@ -78,7 +77,8 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
         assert!(f.unreachable.is_empty());
         plan.verify(&f.partitioned.demand).unwrap();
         // the lost device stays in resource.yaml, as not alive
-        assert!(f.partitioned.resource_yaml.contains("alive: false"));
+        let resource = resource_without(&devices(THREE), &f.failed_device, &plan.input.devices_sha256).unwrap().expect("the plan's resource.yaml");
+        assert_eq!(resource.to_yaml().matches("alive: false").count(), 1);
         // the same parts and interfaces as a split of a device map that never had the device
         let rest: Vec<&str> = ["a", "b", "c"].into_iter().filter(|d| *d != f.failed_device).collect();
         let yaml = format!(
@@ -95,6 +95,38 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
     let again = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &HealSettings::default()).unwrap();
     assert_eq!(prepared.fallback_files(), again.fallback_files());
     assert_eq!(prepared.partitioned.plan.to_json(), again.partitioned.plan.to_json());
+}
+
+/// The saved states a device holds, its own last one and those of others, are part of its part's memory (REQ-SP-5),
+/// and the plan says what one save sends.
+#[test]
+fn the_plan_counts_the_saved_states() {
+    let settings = PartitionSettings::default();
+    let heal = HealSettings { checkpoint_interval: 7, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &heal).unwrap();
+    let plain = partition(&heat(), &devices(THREE), &settings).unwrap().plan;
+    let plan = &prepared.partitioned.plan;
+    // a place's state is one number of 8 bytes; a keeps the copies of b and c, and b the one of a
+    let state: Vec<u64> = plan.parts.iter().map(|p| p.units.iter().map(|&(a, b)| (b - a + 1) * 8).sum()).collect();
+    let held = [state[0] + state[1] + state[2], state[1] + state[0], state[2]];
+    let c = plan.checkpoint.as_ref().expect("figures of the saves");
+    assert_eq!((c.interval_steps, c.bytes_per_checkpoint), (7, state.iter().sum::<u64>()));
+    assert_eq!(c.held, ["a", "b", "c"].iter().map(|d| d.to_string()).zip(held).collect::<Vec<_>>());
+    for ((p, q), h) in plan.parts.iter().zip(&plain.parts).zip(held) {
+        assert_eq!((p.saved_states_bytes, p.memory_bytes), (h, q.memory_bytes + h), "{}", p.device);
+    }
+    // written and read back; the traffic's classes are what they were
+    assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
+    assert_eq!(plan.traffic, plain.traffic);
+    // the plan for the time after a loss has the figures of its own places
+    for f in &prepared.fallbacks {
+        let c = f.partitioned.plan.checkpoint.as_ref().unwrap();
+        assert!(c.held.iter().all(|h| h.0 != f.failed_device) && c.bytes_per_checkpoint == 18 * 12 * 8, "{c:?}");
+    }
+    // saves that make up what is lost from the neighbours keep no state
+    let made_up = HealSettings { recovery: Some(Recovery::Reconstruct), ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &made_up).unwrap();
+    assert!(prepared.partitioned.plan.checkpoint.is_none() && prepared.partitioned.plan.parts.iter().all(|p| p.saved_states_bytes == 0));
 }
 
 #[test]
@@ -147,7 +179,8 @@ fn when_the_rest_falls_apart_the_fastest_group_goes_on() {
     let d = f.partitioned.plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1").unwrap();
     assert!(d.evidence.contains(&("unused_devices".to_string(), "right1,right2".to_string())));
     // the devices left out are alive in the fallback plan's resource.yaml: only the lost one is not
-    assert_eq!(f.partitioned.resource_yaml.matches("alive: false").count(), 1);
+    let resource = resource_without(&devices(BRIDGE), "mid", &f.partitioned.plan.input.devices_sha256).unwrap().unwrap();
+    assert_eq!(resource.to_yaml().matches("alive: false").count(), 1);
     // losing an end leaves one group: nothing is left out
     let f = prepared.fallbacks.iter().find(|f| f.failed_device == "left").unwrap();
     assert!(f.unreachable.is_empty());
@@ -184,8 +217,11 @@ fn the_fallback_plans_are_written_with_the_plan() {
         let text = std::fs::read_to_string(out.join(&f.path)).unwrap();
         let read = dyne_split::plan::PartitionPlan::from_json(&text).unwrap();
         assert_eq!(read, f.partitioned.plan);
-        let resource = std::fs::read_to_string(out.join(f.path.replace(".json", ".resource.yaml"))).unwrap();
-        assert_eq!(dyne_split::sha256::sha256_hex(resource.as_bytes()), read.input.devices_sha256);
+        // no copy of resource.yaml: device.yaml and the plan's hash give it again, and another map does not
+        assert!(!out.join(f.path.replace(".json", ".resource.yaml")).exists());
+        let hash = &read.input.devices_sha256;
+        assert!(resource_without(&devices(THREE), &f.failed_device, hash).unwrap().is_some());
+        assert!(resource_without(&devices(BRIDGE), "mid", hash).unwrap().is_none());
     }
     assert_eq!(fallback_path("room a/1"), "fallback/without-room%20a%2f1.json");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -270,10 +306,54 @@ fn fallback_plans_made_side_by_side_are_the_ones_made_in_turn() {
     }
 }
 
-/// A setting that is not implemented is refused, not passed over.
+/// A copy of the global component needs a component, and a second device that can hold it.
 #[test]
-fn a_replica_of_the_global_component_is_refused_until_it_exists() {
+fn a_replica_needs_a_global_component() {
     let heal = HealSettings { global_replica: true, ..HealSettings::default() };
     let e = partition_with_fallbacks(&heat(), &devices(THREE), &PartitionSettings::default(), &heal).unwrap_err();
-    assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("global_replica"), "{}", e.to_json());
+    assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("global_replica"), "{}", e.to_json());
+}
+
+/// Where the parts of a converted model go after a loss: to a device without a part that has the memory and a way to
+/// the neighbours; every part that can have one gets one, and the others wait.
+#[test]
+fn a_part_that_moves_as_it_is_goes_to_a_free_device_that_can_take_it() {
+    use dyne_split::heal::moves_of_parts;
+    // three strips on a, b and c; two free devices: `small` has little memory, `big` a slower way
+    let map = |more: &str| {
+        // (`apart`: no way between the two free devices but over a, b and c)
+        let (room, link) = more.strip_suffix(" apart").map_or((more, "  - {id: link, kind: wired, bandwidth_bps: 1000, devices: [big, small]}\n"), |room| (room, ""));
+        devices(&format!(
+            "networks:\n{link}  - {{id: cable, kind: wired, bandwidth_bps: 1000000000, devices: [a, b, c, small]}}\n  - {{id: slow, kind: wired, bandwidth_bps: 1000000, devices: [a, b, c, big]}}\n  - {{id: island, kind: wired, devices: [far]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n  - {{id: c, class: cpu}}\n  - {{id: big, class: cpu}}\n  - {{id: far, class: cpu}}\n  - {{id: single, class: cpu, numeric: f32}}\n  - {{id: small, class: cpu, memory_bytes: {room}}}\n"
+        ))
+    };
+    let mut plan = partition(&heat(), &devices(THREE), &PartitionSettings::default()).unwrap().plan;
+    // (memory set by hand, so that parts 0 and 2 fit `small` and part 1 does not)
+    for (p, m) in plan.parts.iter_mut().zip([500, 5000, 500]) {
+        p.memory_bytes = m;
+    }
+    let home: Vec<Option<String>> = plan.parts.iter().map(|p| Some(p.device.clone())).collect();
+    let after = |room: &str, lost: &[&str], placed: &[Option<String>]| {
+        let mut r = map(room).resource().unwrap();
+        for d in lost {
+            r.set_alive(d, false).unwrap();
+        }
+        moves_of_parts(&plan, placed, &r, (9, 10)).into_iter().map(|(p, d)| (p, d.unwrap_or("waits".to_string()))).collect::<Vec<_>>()
+    };
+    let expect = |list: &[(usize, &str)]| list.iter().map(|&(p, d)| (p, d.to_string())).collect::<Vec<_>>();
+    assert_eq!(after("1000", &[], &home), []);
+    // the fast way first; what does not fit goes over the slow one
+    assert_eq!(after("1000", &["a"], &home), expect(&[(0, "small")]));
+    assert_eq!(after("1000", &["b"], &home), expect(&[(1, "big")]));
+    assert_eq!(after("1000", &["a", "b"], &home), expect(&[(0, "small"), (1, "big")]));
+    // 90 % of 555 bytes are less than 500
+    assert_eq!(after("555", &["a"], &home), expect(&[(0, "big")]));
+    // three parts and two devices: the last waits; and part 0 leaves `big` to part 1, which fits nowhere else
+    assert_eq!(after("1000", &["a", "b", "c"], &home), expect(&[(0, "small"), (1, "big"), (2, "waits")]));
+    // without a way between them, the two cannot hold parts that exchange values
+    assert_eq!(after("1000 apart", &["a", "b", "c"], &home), expect(&[(0, "big"), (1, "waits"), (2, "waits")]));
+    assert_eq!(after("1000", &["a", "b", "small"], &home), expect(&[(0, "big"), (1, "waits")]));
+    // a waiting part takes a device that came back
+    let waiting = [Some("small".to_string()), None, Some("c".to_string())];
+    assert_eq!(after("1000", &["big", "a"], &waiting), expect(&[(1, "b")]));
 }

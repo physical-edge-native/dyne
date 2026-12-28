@@ -231,3 +231,37 @@ fn a_training_graph_states_the_bytes_of_the_step() {
         }
     }
 }
+
+/// Which rows of a table are looked up is known only in the run: the graph states the most a training step can send for the
+/// table, which is what is sent when every row is looked up once more by the parts that follow.
+#[test]
+fn a_trained_table_that_is_looked_up_is_counted_with_the_most_it_can_send() {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()), false);
+    let nodes = [node("Gather", &["table", "ids"], "e", &[]), node("MatMul", &["e", "w"], "h", &[]), node("Gather", &["table", "more"], "f", &[]), node("Add", &["h", "f"], "y", &[])];
+    let bytes = model_typed(&nodes, &[w("table", &[7, 4], 1), w("w", &[4, 4], 2)], &[("ids", 7, &[1, 6]), ("more", 7, &[1, 6])], &["y"], false, 17);
+    let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+    let ids = |v: [i64; 6]| dyne_split::onnx_run::Tensor::new(dyne_split::onnx_run::Dtype::I64, vec![1, 6], v.map(|x| x as f64).to_vec()).unwrap();
+    let target = [input(&[1, 6, 4], 95, false)];
+    let (mut as_many, mut cases) = (0, 0);
+    for grain in [Grain::Element, Grain::Along { axis: 1 }] {
+        let c = training_coupling(&g, &options(grain), Optimizer::Sgd).unwrap();
+        for devices in [2usize, 3] {
+            for of_unit in assignments(c.graph.len(), devices) {
+                let sent = |of: &[dyne_split::opcoupling::UnitSends], a: usize, b: usize| of.iter().filter(|s| of_unit[s.src as usize] == a && s.readers.iter().any(|&r| of_unit[r as usize] == b)).map(|s| s.bytes).sum::<u64>();
+                for (first, second) in [([0, 1, 2, 3, 4, 5], [6, 6, 6, 6, 6, 6]), ([3, 3, 3, 3, 3, 3], [3, 3, 3, 3, 3, 3]), ([5, 0, 5, 1, 0, 2], [0, 5, 2, 2, 1, 6])] {
+                    let step = sgd_step_split(&g, &c.device_of_point(&of_unit).unwrap(), &[ids(first), ids(second)], &target, 0.1).unwrap();
+                    for a in 0..step.devices {
+                        for b in (0..step.devices).filter(|&b| b != a) {
+                            let (all, updates) = (sent(&c.training, a, b), sent(&c.updates, a, b));
+                            let (back, after) = (step.backward_bytes[a * step.devices + b], step.update_bytes[a * step.devices + b]);
+                            assert!(back <= all - updates && after <= updates, "{grain:?}, {devices} devices, from {a} to {b}: {back} back of {}, {after} after the update of {updates}", all - updates);
+                            as_many += u32::from(back > 0 && back == all - updates);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(as_many > 0, "the bound is reached in none of {cases} cases");
+}

@@ -2,12 +2,14 @@
 //! the checksum each board must report (issue #340).
 //!
 //! ```text
-//! dyne-split-plan --out DIR [--grid 41x41] [--split rect:2x2 | greedy:4 | greedy:3,1,1,2 | multilevel:9] [--steps 200]
+//! dyne-split-plan --out DIR --split rect:2x2 | greedy:4 | greedy:3,1,1,2 | multilevel:9 [--grid 41x41] [--steps 200]
 //!                 [--r 0.2] [--hot 15,26,12,20] [--temps 100,20] [--peers ip:port,ip:port,...] [--gen G]
-//! dyne-split-plan --model wave --out DIR [--grid 41x41] [--split ...] [--steps 200] [--nu2 0.25] [--h 0.025]
+//! dyne-split-plan --model wave --out DIR --split ... [--grid 41x41] [--steps 200] [--nu2 0.25] [--h 0.025]
 //!                 [--gauss 0.3,0.6,0.08,1.0]
-//! dyne-split-plan --model mlp --out DIR [--dynm FILE] [--input-seed 1] [--split rows:4 | greedy:3] [--peers ...]
+//! dyne-split-plan --model mlp --out DIR --split rows:4 | greedy:3 [--dynm FILE] [--input-seed 1] [--peers ...]
 //! ```
+//!
+//! Without `--split` the devices must be given (`--devices device.yaml|N`, see "The device map" below).
 //!
 //! With `--model wave` (issue #411) the boards run `split-actor`'s 2D wave equation: `--nu2` is `(c·dt/h)²`, `--h` the
 //! grid spacing and `--gauss` the initial bump (centre, width, amplitude); the defaults are those of `split-actor`'s

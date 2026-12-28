@@ -16,7 +16,7 @@ pub(super) struct Memory {
     fixed: Vec<u64>,
     /// `change[d][p]`: what is added (or given back) at position `p`; empty until the device holds such a value
     change: Vec<Vec<i128>>,
-    /// the largest message of bytes that only pass through
+    /// the largest piece of a message of bytes that only pass through
     passing: Vec<u64>,
     /// one more than the last position; 0 when nothing is held for a time
     positions: usize,
@@ -32,9 +32,9 @@ impl Memory {
         self.fixed[d] = self.fixed[d].saturating_add(bytes);
     }
 
-    /// A message of bytes that the device adds to what it holds, or replaces it with, on arrival.
+    /// A message of bytes that the device adds to what it holds, or replaces it with, piece by piece on arrival.
     pub(super) fn pass(&mut self, d: usize, bytes: u64) {
-        self.passing[d] = self.passing[d].max(bytes);
+        self.passing[d] = self.passing[d].max(bytes.min(super::PASSING_PIECE));
     }
 
     /// Bytes that are there from position `first` to position `last`.

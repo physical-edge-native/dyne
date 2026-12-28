@@ -148,7 +148,7 @@ impl Load {
                             sum += x.bytes - x.passing;
                             let all = if s.passing[from].0 == t { s.passing[from].1 } else { 0 } + x.passing;
                             s.passing[from] = (t, all);
-                            self.passing = self.passing.max(all);
+                            self.passing = self.passing.max(all.min(PASSING_PIECE));
                         }
                     }
                     sum
@@ -376,7 +376,7 @@ fn reason(ctx: &Ctx, b: usize) -> &'static str {
 pub(super) fn proof(ctx: &Ctx) -> Option<MatchError> {
     let mut worst: Option<(u64, u64, usize)> = None;
     for b in 0..ctx.blocks.len() {
-        let Some(most) = ctx.used.iter().filter(|&&d| ctx.allowed(b, d)).map(|&d| ctx.mem_limit[d]).max() else { continue };
+        let Some(most) = ctx.used.iter().filter(|&&d| ctx.may_hold(b, d)).map(|&d| ctx.mem_limit[d]).max() else { continue };
         if ctx.block_alone[b] > most && worst.is_none_or(|(need, _, _)| ctx.block_alone[b] > need) {
             worst = Some((ctx.block_alone[b], most, b));
         }

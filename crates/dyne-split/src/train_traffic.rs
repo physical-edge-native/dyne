@@ -16,12 +16,14 @@
 //! value, and between a stored number's home and its other readers. A unit then sends different things to
 //! different units, so the graph also says what each unit sends ([`crate::coupling::Sends`]): a value or an
 //! updated number once to every part that reads it, a term to the one unit it is for. Counted that way, the bytes
-//! between any two parts are the ones the split step sends, for every assignment, with two exceptions:
+//! between any two parts are the ones the split step sends, for every assignment, with two exceptions, where it is not less unless said otherwise:
 //!
 //! - an operator that passes its gradient to one of several elements, chosen by their values (`MaxPool`,
 //!   `ReduceMax`, `ReduceMin`, `Where`): each part that holds a candidate is counted as getting the term;
-//! - a look-up by indices known only when the model runs (`Gather` with computed indices): which row of the
-//!   table it reads is not known when the graph is made. Nothing is counted for the table.
+//! - a look-up by indices known only when the model runs (`Gather` with computed indices): which row of the trained
+//!   table it reads is not known when the graph is made. The most there can be is counted: a gradient term to every part
+//!   that looks up no later, and every row looked up sent after the update to every part that looks up later. If other
+//!   operators read the same table (a tied output layer), what they send to the rows looked up is not counted.
 //!
 //! A new coupling's strength is that of the coupling the other way round (as in [`crate::train::training_graph`]);
 //! between units that only share stored numbers it is 0.
@@ -102,6 +104,7 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), (_, passing))| entries_of[src] > 1 || *passing > 0).map(|((src, readers), (b, passing))| Sends::of_units(src, b, readers).with_passing(passing)).collect();
     c.graph = CouplingGraph::new(c.graph.fields().to_vec(), c.graph.units().to_vec(), couplings)
         .and_then(|x| x.with_shared(c.graph.shared().to_vec()))
+        .and_then(|x| x.with_held(c.graph.held().to_vec()))
         .and_then(|x| x.with_sends(sends))
         .and_then(|x| x.with_weights(c.graph.weights().to_vec()))
         .map_err(|e| SplitError::bad_input(e.place, e.reason))?;

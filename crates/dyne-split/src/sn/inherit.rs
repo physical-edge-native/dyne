@@ -83,6 +83,8 @@ pub struct Inherited {
     pub part_of_place: Vec<usize>,
     /// The vertices the global model reads or corrects, as places, in increasing order.
     pub representatives: Vec<usize>,
+    /// How many vertices were declared coarse.
+    pub coarse: usize,
     pub decided: Decided,
     /// What one inference sends, in numbers of 32 bits.
     pub planned: Sent,
@@ -163,14 +165,15 @@ fn edges_of<'a>(p: &'a Program, first: &'a BTreeMap<usize, usize>) -> impl Itera
     })
 }
 
-/// The partitioner's division with fewer edges between devices that do not talk ([`Shift`]), in the plan.
-#[allow(clippy::too_many_arguments)]
-fn settle(plan: &mut PartitionPlan, part_of_unit: &mut [usize], supply: &Supply, resource: &Resource, adj: &[BTreeMap<usize, u64>], compute: &[u64], memory: &[u64], settings: &Settings) -> SplitResult<()> {
+/// The partitioner's division with fewer edges between devices that do not talk ([`Shift`]). How many vertices of the
+/// mesh are elsewhere than in `plan`.
+fn settle(plan: &PartitionPlan, part_of_unit: &mut [usize], supply: &Supply, resource: &Resource, ground: &Ground, settings: &Settings) -> usize {
+    let (adj, compute, memory) = (&ground.mesh_adj, &ground.compute, &ground.memory);
     let graph = resource.graph();
     let at: Vec<Option<usize>> = plan.parts.iter().map(|p| graph.device(&p.device)).collect();
     let talk: Vec<Vec<bool>> = at.iter().map(|a| at.iter().map(|b| matches!((a, b), (Some(a), Some(b)) if a == b || graph.direct(*a, *b).is_some())).collect()).collect();
     if talk.iter().flatten().all(|&t| t) {
-        return Ok(());
+        return 0;
     }
     let mut held = vec![0u64; plan.parts.len()];
     part_of_unit.iter().zip(memory).for_each(|(&p, &m)| held[p] += m);
@@ -204,21 +207,7 @@ fn settle(plan: &mut PartitionPlan, part_of_unit: &mut [usize], supply: &Supply,
             part_of_unit.copy_from_slice(&other);
         }
     }
-    let moved = part_of_unit.iter().zip(&start).filter(|(a, b)| a != b).count();
-    if moved == 0 {
-        return Ok(());
-    }
-    let mut now = vec![(0u64, 0u64); plan.parts.len()];
-    for (k, &p) in part_of_unit.iter().enumerate() {
-        now[p].0 += compute[k];
-        now[p].1 += memory[k];
-    }
-    for p in &mut plan.parts {
-        p.memory_bytes = p.memory_bytes - held[p.id] + now[p.id].1;
-        p.compute = now[p.id].0;
-    }
-    plan.analysis.notes.push(format!("{moved} vertices of the mesh moved between parts after the matching, so that fewer edges join devices that do not talk to each other directly; every part stays within the balance tolerance of its work"));
-    Ok(())
+    part_of_unit.iter().zip(&start).filter(|(a, b)| a != b).count()
 }
 
 /// How many times [`Shift::wander`] is tried.
@@ -232,143 +221,199 @@ const SEARCHES: u64 = 8;
 /// would be computed by it; with a global model forbidden, `E_BAD_INPUT` when some edge needs one; the
 /// partitioner's errors.
 pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Inherited> {
-    let p = &program;
-    let first = first_places(p);
-    let n: usize = p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).sum();
-    // the sets with edges inside are the ones to divide
-    let meshes: Vec<usize> = p
-        .vertex_spaces()
-        .into_iter()
-        .filter(|s| p.edge_spaces().iter().any(|&e| matches!(&p.spaces[e].kind, Rows::Edges { into, reads, .. } if into == s && reads.iter().any(|(r, l)| r == s && !same_list(p, e, l)))))
-        .collect();
-    if meshes.is_empty() {
-        return Err(SplitError::mode_unsupported("inherit", "no set of vertices has edges inside it, so nothing says which vertices are neighbours"));
+    let ground = Ground::of(&program, positions, settings.representatives, settings.rate_hz)?;
+    let n = ground.units.len();
+    let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
+    if share > settings.representative_limit {
+        return Err(SplitError::bad_input("representative_limit", format!("{} of {n} vertices are coarse, more than the limit {}", settings.representatives, settings.representative_limit.text())));
     }
-    if !(positions.is_empty() && meshes.len() == p.vertex_spaces().len() || positions.len() == n) {
-        return Err(SplitError::bad_input("--places-file", format!("{} positions; the model has {n} vertices in the sets {:?}, and every one needs its position to find the nearest vertex of the mesh", positions.len(), p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>())));
+    let coupling = ground.graph(&program, &ground.between)?;
+    let part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &options())?;
+    let of_place = part.plan.part_of_units(n)?;
+    let mut part_of_unit: Vec<usize> = ground.of_mesh.iter().map(|&i| of_place[i]).collect();
+    let resource = devices.resource()?;
+    let moved = settle(&part.plan, &mut part_of_unit, &part.supply, &resource, &ground, settings);
+    let part_of_place: Vec<usize> = ground.with.iter().map(|&k| part_of_unit[k]).collect();
+    let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
+    let mut out = finish(program, &ground, &part_of_place, &device_of_part, devices, settings)?;
+    out.plan.analysis.notes.extend(part.plan.analysis.notes.iter().filter(|n| !out.plan.analysis.notes.contains(n)).cloned().collect::<Vec<_>>());
+    if moved > 0 {
+        out.plan.analysis.notes.push(format!("{moved} vertices of the mesh moved between parts after the matching, so that fewer edges join devices that do not talk to each other directly; every part stays within the balance tolerance of its work"));
+    } else if out.coupling == coupling {
+        // the division is the matcher's own: so are its reasons and what it compared
+        out.plan.decisions = crate::plan::follow_interfaces(&part.plan.decisions, &part.plan.interfaces, &out.plan.interfaces, 4);
     }
-    let position = |i: usize| positions.get(i).copied().unwrap_or([0.0; 3]);
-    let of_mesh: Vec<usize> = meshes.iter().flat_map(|s| first[s]..first[s] + p.spaces[*s].rows).collect();
-    let mut mesh_number = vec![usize::MAX; n];
-    of_mesh.iter().enumerate().for_each(|(k, &i)| mesh_number[i] = k);
-    // where a vertex of another set goes: with the nearest vertex of a mesh
-    let others: Vec<usize> = (0..n).filter(|&i| mesh_number[i] == usize::MAX).collect();
-    let near = nearest(&others.iter().map(|&i| position(i)).collect::<Vec<_>>(), &of_mesh.iter().map(|&i| position(i)).collect::<Vec<_>>());
-    let mut with = mesh_number.clone();
-    others.iter().zip(&near).for_each(|(&i, &k)| with[i] = k);
+    Ok(out)
+}
 
-    // the long edges
-    let coarse = first[&meshes[0]];
-    if settings.representatives > p.spaces[meshes[0]].rows {
-        return Err(SplitError::bad_input("--representatives", format!("{}; the mesh has {} vertices", settings.representatives, p.spaces[meshes[0]].rows)));
-    }
-    let is_coarse = |i: usize| (coarse..coarse + settings.representatives).contains(&i);
+fn options() -> PlanOptions {
+    PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() }
+}
 
-    // the partitioner's graph: one unit per place, with the edges into it; a vertex of another set is in one
-    // constraint group with the vertex of the mesh it goes with
-    let (work, held) = (p.work_per_row(), p.held_per_row());
-    let mut unit_compute = vec![0u64; n];
-    let mut unit_memory = vec![0u64; n];
-    for (&s, &f) in &first {
-        for i in f..f + p.spaces[s].rows {
-            unit_compute[i] = work[s];
-            unit_memory[i] = 4 * held[s];
+/// What the model says of its vertices before anything is divided.
+struct Ground {
+    first: BTreeMap<usize, usize>,
+    /// The vertices of the sets with edges inside, as places, and for every place the one of them it goes with.
+    of_mesh: Vec<usize>,
+    with: Vec<usize>,
+    /// The places from `coarse.0` to before `coarse.1` are coarse.
+    coarse: (usize, usize),
+    units: Vec<Unit>,
+    /// The bytes an edge that is not a long one brings, per pair (from, to), and the neighbours of every place.
+    between: BTreeMap<(usize, usize), u64>,
+    place_adj: Vec<Vec<usize>>,
+    /// Per vertex of the mesh, with all that goes with it: the edges to others, the work and the memory.
+    mesh_adj: Vec<BTreeMap<usize, u64>>,
+    compute: Vec<u64>,
+    memory: Vec<u64>,
+}
+
+impl Ground {
+    fn of(p: &Program, positions: &[[f64; 3]], representatives: usize, rate_hz: Rational) -> SplitResult<Ground> {
+        let first = first_places(p);
+        let n: usize = p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).sum();
+        // the sets with edges inside are the ones to divide
+        let meshes: Vec<usize> = p
+            .vertex_spaces()
+            .into_iter()
+            .filter(|s| p.edge_spaces().iter().any(|&e| matches!(&p.spaces[e].kind, Rows::Edges { into, reads, .. } if into == s && reads.iter().any(|(r, l)| r == s && !same_list(p, e, l)))))
+            .collect();
+        if meshes.is_empty() {
+            return Err(SplitError::mode_unsupported("inherit", "no set of vertices has edges inside it, so nothing says which vertices are neighbours"));
         }
-    }
-    let read_bytes: BTreeMap<usize, u64> = p.edge_spaces().into_iter().map(|e| (e, 4 * p.read_width(e))).collect();
-    let mut between: BTreeMap<(usize, usize), u64> = BTreeMap::new();
-    let mut mesh_adj: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); of_mesh.len()];
-    let mut place_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (s, _, to, from) in edges_of(p, &first) {
-        if !from.is_empty() && is_coarse(to) && from.iter().all(|&f| is_coarse(f)) {
-            continue;
+        if !(positions.is_empty() && meshes.len() == p.vertex_spaces().len() || positions.len() == n) {
+            return Err(SplitError::bad_input("--places-file", format!("{} positions; the model has {n} vertices in the sets {:?}, and every one needs its position to find the nearest vertex of the mesh", positions.len(), p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>())));
         }
-        unit_compute[to] += work[s];
-        unit_memory[to] += 4 * held[s];
-        for f in from {
-            *between.entry((f, to)).or_default() += read_bytes[&s];
-            place_adj[to].push(f);
-            place_adj[f].push(to);
-            if with[f] != with[to] {
-                *mesh_adj[with[f]].entry(with[to]).or_default() += 1;
-                *mesh_adj[with[to]].entry(with[f]).or_default() += 1;
+        let position = |i: usize| positions.get(i).copied().unwrap_or([0.0; 3]);
+        let of_mesh: Vec<usize> = meshes.iter().flat_map(|s| first[s]..first[s] + p.spaces[*s].rows).collect();
+        let mut mesh_number = vec![usize::MAX; n];
+        of_mesh.iter().enumerate().for_each(|(k, &i)| mesh_number[i] = k);
+        // where a vertex of another set goes: with the nearest vertex of a mesh
+        let others: Vec<usize> = (0..n).filter(|&i| mesh_number[i] == usize::MAX).collect();
+        let near = nearest(&others.iter().map(|&i| position(i)).collect::<Vec<_>>(), &of_mesh.iter().map(|&i| position(i)).collect::<Vec<_>>());
+        let mut with = mesh_number;
+        others.iter().zip(&near).for_each(|(&i, &k)| with[i] = k);
+        if representatives > p.spaces[meshes[0]].rows {
+            return Err(SplitError::bad_input("--representatives", format!("{representatives}; the mesh has {} vertices", p.spaces[meshes[0]].rows)));
+        }
+        let coarse = (first[&meshes[0]], first[&meshes[0]] + representatives);
+
+        // the partitioner's graph: one unit per place, with the edges into it; a vertex of another set is in one
+        // constraint group with the vertex of the mesh it goes with
+        let (work, held) = (p.work_per_row(), p.held_per_row());
+        let mut unit_compute = vec![0u64; n];
+        let mut unit_memory = vec![0u64; n];
+        for (&s, &f) in &first {
+            for i in f..f + p.spaces[s].rows {
+                unit_compute[i] = work[s];
+                unit_memory[i] = 4 * held[s];
             }
         }
+        let read_bytes: BTreeMap<usize, u64> = p.edge_spaces().into_iter().map(|e| (e, 4 * p.read_width(e))).collect();
+        let mut between: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        let mut mesh_adj: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); of_mesh.len()];
+        let mut place_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (s, _, to, from) in edges_of(p, &first) {
+            if is_long(coarse, to, &from) {
+                continue;
+            }
+            unit_compute[to] += work[s];
+            unit_memory[to] += 4 * held[s];
+            for f in from {
+                *between.entry((f, to)).or_default() += read_bytes[&s];
+                place_adj[to].push(f);
+                place_adj[f].push(to);
+                if with[f] != with[to] {
+                    *mesh_adj[with[f]].entry(with[to]).or_default() += 1;
+                    *mesh_adj[with[to]].entry(with[f]).or_default() += 1;
+                }
+            }
+        }
+        for l in place_adj.iter_mut() {
+            l.sort_unstable();
+            l.dedup();
+        }
+        let mut compute = vec![0u64; of_mesh.len()];
+        let mut memory = vec![0u64; of_mesh.len()];
+        let mut members = vec![0usize; of_mesh.len()];
+        for i in 0..n {
+            compute[with[i]] += unit_compute[i];
+            memory[with[i]] += unit_memory[i];
+            members[with[i]] += 1;
+        }
+        let units = (0..n)
+            .map(|i| {
+                let mut u = Unit::new(i as u64, 0, unit_compute[i], unit_memory[i], rate_hz);
+                u.pos = (!positions.is_empty()).then(|| position(i));
+                u.group = (members[with[i]] > 1).then_some(with[i] as u64);
+                u
+            })
+            .collect();
+        Ok(Ground { first, of_mesh, with, coarse, units, between, place_adj, mesh_adj, compute, memory })
     }
-    for l in place_adj.iter_mut() {
-        l.sort_unstable();
-        l.dedup();
-    }
-    let mut compute = vec![0u64; of_mesh.len()];
-    let mut memory = vec![0u64; of_mesh.len()];
-    let mut members = vec![0usize; of_mesh.len()];
-    for i in 0..n {
-        compute[with[i]] += unit_compute[i];
-        memory[with[i]] += unit_memory[i];
-        members[with[i]] += 1;
-    }
-    let resource = devices.resource()?;
-    let units: Vec<Unit> = (0..n)
-        .map(|i| {
-            let mut u = Unit::new(i as u64, 0, unit_compute[i], unit_memory[i], settings.rate_hz);
-            u.pos = (!positions.is_empty()).then(|| position(i));
-            u.group = (members[with[i]] > 1).then_some(with[i] as u64);
-            u
-        })
-        .collect();
-    let graph_of = |between: &BTreeMap<(usize, usize), u64>| -> SplitResult<CouplingGraph> {
+
+    /// The coupling graph with the edges of `between`.
+    fn graph(&self, p: &Program, between: &BTreeMap<(usize, usize), u64>) -> SplitResult<CouplingGraph> {
         let mut field = Field::new(0, Reach::Finite { hops: 1 });
         field.label = "vertices".to_string();
         let couplings = between.iter().map(|(&(from, to), &bytes)| Coupling::new(from as u64, to as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)).collect();
-        Ok(CouplingGraph::new(vec![field], units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, n as u64 - 1)] }])?)
-    };
-    let mut coupling = graph_of(&between)?;
-    let notes = vec![
+        Ok(CouplingGraph::new(vec![field], self.units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, self.units.len() as u64 - 1)] }])?)
+    }
+}
+
+/// Whether an edge joins coarse vertices only.
+fn is_long(coarse: (usize, usize), to: usize, from: &[usize]) -> bool {
+    let is_coarse = |i: usize| (coarse.0..coarse.1).contains(&i);
+    !from.is_empty() && is_coarse(to) && from.iter().all(|&f| is_coarse(f))
+}
+
+/// The conversion for a division that is settled: `part_of_place` over the devices `device_of_part`. Everything in the
+/// plan and the files follows from this, the model and the device map, so the check of an output directory makes it
+/// again and compares ([`expected`]).
+fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_part: &[String], devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Inherited> {
+    let p = &program;
+    let resource = devices.resource()?;
+    let decided = neighbors::decide(&PlaceGraph { adj: ground.place_adj.clone() }, part_of_place, device_of_part, &resource)?;
+    // the graph of the plan holds what the small models compute: an edge between devices that do not talk is the
+    // global model's
+    let apart: BTreeSet<(usize, usize)> = decided.dropped.iter().copied().collect();
+    let mut between = ground.between.clone();
+    between.retain(|&(f, t), _| !apart.contains(&(f.min(t), f.max(t))));
+    let coupling = ground.graph(p, &between)?;
+    let mut notes = vec![
         "structure conversion that keeps the original's weights: one unit per vertex with the edges into it; a vertex outside the mesh is grouped with the nearest vertex of the mesh".to_string(),
         "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
+        format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", settings.rate_hz.text()),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
-    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
-    let mut part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
-    let of_place = part.plan.part_of_units(n)?;
-    let mut part_of_unit: Vec<usize> = of_mesh.iter().map(|&i| of_place[i]).collect();
-    let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
-    settle(&mut part.plan, &mut part_of_unit, &part.supply, &resource, &mesh_adj, &compute, &memory, settings)?;
-    let part_of_place: Vec<usize> = with.iter().map(|&k| part_of_unit[k]).collect();
-    let parts = device_of_part.len();
-    let decided = neighbors::decide(&PlaceGraph { adj: place_adj }, &part_of_place, &device_of_part, &resource)?;
-
-    // who computes which edge
-    let apart: BTreeSet<(usize, usize)> = decided.dropped.iter().copied().collect();
     if !apart.is_empty() {
-        // the graph of the plan holds what the small models compute: these edges are the global model's
-        between.retain(|&(f, t), _| !apart.contains(&(f.min(t), f.max(t))));
-        coupling = graph_of(&between)?;
-        part.plan.input.graph_sha256 = crate::dcg::sha256_hex(&coupling);
-        part.plan.analysis.notes.push(format!("{} pairs of vertices are joined by an edge and on devices that do not talk to each other directly: the global model computes these edges, and graph.dcg leaves them out", apart.len()));
+        notes.push(format!("{} pairs of vertices are joined by an edge and on devices that do not talk to each other directly: the global model computes these edges, and graph.dcg leaves them out", apart.len()));
     }
+    let numbers: Option<Vec<usize>> = device_of_part.iter().map(|id| resource.devices.iter().position(|d| &d.id == id)).collect();
+    let numbers = numbers.ok_or_else(|| SplitError::bad_input("parts", "a part's device is not in the device map"))?;
+    let device_of_unit: Vec<usize> = part_of_place.iter().map(|&q| numbers[q]).collect();
+    let part = crate::plan::plan_division(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options(), &device_of_unit)?;
+    if part.plan.parts.iter().map(|p| &p.device).ne(device_of_part) {
+        return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", "the parts are not in the order of the split"));
+    }
+    let parts = device_of_part.len();
     let empty = || Share { rows: vec![Vec::new(); p.spaces.len()] };
     let mut division = Division { parts: vec![empty(); parts], global: None };
     let mut global = empty();
-    for (&s, &f) in &first {
+    for (&s, &f) in &ground.first {
         for r in 0..p.spaces[s].rows {
             division.parts[part_of_place[f + r]].rows[s].push(r as u32);
         }
     }
     let mut representatives = BTreeSet::new();
-    for (s, e, to, from) in edges_of(p, &first) {
-        let long = !from.is_empty() && is_coarse(to) && from.iter().all(|&f| is_coarse(f));
-        if long || from.iter().any(|&f| apart.contains(&(f.min(to), f.max(to)))) {
+    for (s, e, to, from) in edges_of(p, &ground.first) {
+        if is_long(ground.coarse, to, &from) || from.iter().any(|&f| apart.contains(&(f.min(to), f.max(to)))) {
             global.rows[s].push(e);
             representatives.insert(to);
             representatives.extend(from);
         } else {
             division.parts[part_of_place[to]].rows[s].push(e);
         }
-    }
-    let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
-    if share > settings.representative_limit {
-        return Err(SplitError::bad_input("representative_limit", format!("{} of {n} vertices are coarse, more than the limit {}", settings.representatives, settings.representative_limit.text())));
     }
     let global_edges = distinct_edges(p, &global);
     match (settings.global, global_edges) {
@@ -384,8 +429,9 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         plan: part.plan,
         kind: PlanKind::Distributed,
         conditions: Conditions { device_mapping: false, matching: true, neighbor_only: false, global_model: false },
-        part_of_place,
+        part_of_place: part_of_place.to_vec(),
         representatives: representatives.into_iter().collect(),
+        coarse: ground.coarse.1 - ground.coarse.0,
         decided,
         planned,
         coupling,
@@ -394,8 +440,40 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         program,
         division,
     };
-    out.fill_plan(&resource, &part.supply, &device_of_part, global_edges, settings.rate_hz)?;
+    out.fill_plan(&resource, &part.supply, device_of_part, global_edges, settings.rate_hz)?;
     Ok(out)
+}
+
+/// The plan the files of an output directory lead to, with the division of `plan`: made again from the model, the
+/// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
+/// besides the plan is not the one that belongs to it.
+pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
+    let program = Program::from_onnx(&dir.join("model.onnx"))?;
+    let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
+    let n = coupling.len();
+    let positions: Vec<[f64; 3]> = coupling.units().iter().filter_map(|u| u.pos).collect();
+    let rate_hz = coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE);
+    let text = std::fs::read_to_string(dir.join(FILE)).map_err(|e| SplitError::io(&dir.join(FILE), &e))?;
+    let v = crate::json::parse(&text).map_err(|e| SplitError::bad_input(FILE, format!("{e:?}")))?;
+    let coarse = v.get("coarse").and_then(Value::as_u64).ok_or_else(|| SplitError::bad_input(FILE, "\"coarse\" is missing"))?;
+    let settings = Settings {
+        representatives: usize::try_from(coarse).unwrap_or(usize::MAX),
+        representative_limit: Rational::ONE,
+        rate_hz,
+        global: if plan.global.is_some() { GlobalSetting::Required } else { GlobalSetting::Forbid },
+        matcher,
+    };
+    let ground = Ground::of(&program, &positions, settings.representatives, rate_hz)?;
+    if ground.units.len() != n {
+        return Err(SplitError::plan_invalid("REQ-PLAN-1", "graph.dcg", format!("{n} units; the model has {} vertices", ground.units.len())));
+    }
+    let device_of_part: Vec<String> = plan.parts.iter().map(|p| p.device.clone()).collect();
+    let made = finish(program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
+    super::expected::same_files(dir, &made.artifacts)?;
+    if made.coupling != coupling {
+        return Err(SplitError::plan_invalid("REQ-SN-5", "graph.dcg", "it is not the graph of the model with this division"));
+    }
+    Ok(made.plan)
 }
 
 /// The global model's edges, each counted once however many rounds have rows of their own for it.
@@ -638,14 +716,7 @@ impl Inherited {
             interfaces.push(i);
         }
         // the reasons recorded per interface follow the interfaces to their new numbers
-        let old: Vec<(usize, usize)> = plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
-        plan.decisions.retain_mut(|d| match d.interface {
-            None => true,
-            Some(k) => {
-                d.interface = old.get(k).and_then(|pair| interfaces.iter().position(|i| (i.a, i.b) == *pair));
-                d.interface.is_some()
-            }
-        });
+        plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &interfaces, 4);
         let covered = self.planned.between.keys().all(|&(a, b)| interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b))));
         plan.interfaces = interfaces;
         plan.part_order.clear();
@@ -690,6 +761,7 @@ impl Inherited {
                 artifact_sha256: None,
                 form: None,
                 representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
+                replica: None,
             });
         }
         plan.networks = supply
@@ -704,7 +776,7 @@ impl Inherited {
         let between = 4 * self.planned.between.values().sum::<u64>();
         (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
         plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
-        // the parts: units are places from here on
+        // the parts, by their places
         for part in &mut plan.parts {
             let own: Vec<u64> = self.part_of_place.iter().enumerate().filter(|(_, &q)| q == part.id).map(|(i, _)| i as u64).collect();
             part.units.clear();
@@ -726,7 +798,9 @@ impl Inherited {
         let mut text = J::Obj(vec![
             ("vertices", J::Arr(self.program.vertex_spaces().iter().map(|&s| J::Num(self.program.spaces[s].rows as u128)).collect())),
             ("edges", J::Arr(self.program.edge_spaces().iter().map(|&s| J::Num(self.program.spaces[s].rows as u128)).collect())),
+            ("coarse", J::Num(self.coarse as u128)),
             ("representatives", ranges(&self.representatives)),
+            ("model_sha256", J::Arr(self.program.files.iter().map(|(name, sha)| J::Arr(vec![J::Str(name.clone()), J::Str(sha.clone())])).collect())),
             ("global_edges", self.division.global.as_ref().map_or(J::Null, &edges)),
         ])
         .text();
@@ -816,6 +890,7 @@ pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMap
     staged.write("resource.yaml", c.resource_yaml.as_bytes())?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(&c.coupling).as_bytes())?;
+    super::command::write_settings(&staged, &settings.matcher)?;
     let copy = |from: &Path, name: &Path| -> SplitResult<()> {
         let to = staged.path().join(name);
         if let Some(dir) = to.parent() {
@@ -908,6 +983,17 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
             }
         }
     }
+    let recorded = v.get("model_sha256").and_then(Value::as_arr).ok_or_else(|| SplitError::bad_input(FILE, "\"model_sha256\" is missing"))?;
+    let has = |name: &str, sha: &str| recorded.iter().filter_map(|r| r.as_arr()).any(|r| r.iter().map(Value::as_str).eq([Some(name), Some(sha)]));
+    if let Some((name, _)) = p.files.iter().find(|(name, sha)| !has(name, sha)) {
+        return Err(SplitError::plan_invalid("REQ-SN-5", name, "the model's file is not the one that was converted (its SHA-256 differs)"));
+    }
+    let named = v.get("representatives").and_then(Value::as_arr).ok_or_else(bad)?;
+    let representatives: Vec<usize> = named.iter().filter_map(|r| r.as_arr()).filter_map(|r| Some(r.first()?.as_u64()? as usize..=r.get(1)?.as_u64()? as usize)).flatten().collect();
+    let pairs: Vec<(usize, usize)> = plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
+    if let Some(what) = wiring(&p, &division, &part_of_place, &pairs, &representatives) {
+        return Err(SplitError::plan_invalid("REQ-SN-1", FILE, what));
+    }
     Ok((plan, p, division))
 }
 
@@ -971,7 +1057,9 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
         text += &format!("part {from} to part {to}: {} bytes per inference\n", 4 * numbers);
     }
     if let Some(g) = &plan.global {
-        text += &format!("global model on {}: {} bytes of summaries, {} bytes of corrections per inference\n", g.device, 4 * sent.summaries.values().sum::<u64>(), 4 * sent.corrections.values().sum::<u64>());
+        // what goes over a network, as the plan and the statistics count it
+        let away = |m: &BTreeMap<usize, u64>| 4 * m.iter().filter(|(&p, _)| plan.parts[p].device != g.device).map(|(_, v)| v).sum::<u64>();
+        text += &format!("global model on {}: {} bytes of summaries, {} bytes of corrections per inference from and to other devices\n", g.device, away(&sent.summaries), away(&sent.corrections));
     }
     let mut equal = None;
     if settings.verify_single {

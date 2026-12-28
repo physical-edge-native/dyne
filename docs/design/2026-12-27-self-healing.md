@@ -49,7 +49,10 @@ Choices marked *provisional* wait for the maintainer.
    `device.yaml` at once when an unknown device is heard. If the file does not list it, a heartbeat that says what
    the device is, in the words of `device.yaml`, and which networks it is on, lets it join; one that does not is
    counted and changes nothing. The user's file is never written, and what it says of a device goes before what
-   the device says of itself. *Not taken:* guessing a class for a device that says nothing.
+   the device says of itself; from the first `device.yaml` that lists the device on, only the file decides about it.
+   Such a device must not take a plan away from the others: where none is possible with it (now, or for the next
+   loss), the plan is made without it, and that is reported. *Not taken:* guessing a class for a device that says
+   nothing.
 10. **Fallback plans are made only when a self-healing option is given** (`--recovery`, `--checkpoint-interval`,
     `--replicas`, `--allow-no-fallback`). *Provisional:* made at every split, a split for one device would stop
     with `E_NO_FALLBACK`.
@@ -134,3 +137,48 @@ For a network or an ONNX model a step is one inference of an input of its own. A
 ones before it, so nothing is saved, and after a loss the unfinished inference is computed under the fallback plan.
 Every answer has the bits of one device. A directory with a model that has no such run (a joint tree, a converted
 model) is refused; before, it could be taken for a graph given directly, whose units only count their steps.
+
+## A copy of the global component (2026-12-28)
+
+With `--global-replica` a second device gets every part's summary as well. It is the device that carries the component
+in the fallback plan for the loss of the component's device, so the switch that follows moves nothing. Both compute
+the same correction from the same sums; only the first sends it, and after its loss the copy's is used from the next
+step on, without `W_DEGRADED`. If the lost device held a part too, that part's summary is missing, and the run goes on
+without the correction until the switch, as without a copy. The summaries are sent twice, and the plan counts that.
+While running, too few devices for a copy is no error: the run goes on without one.
+*Not taken:* a device chosen anew by the shortest way, which could differ from the one the fallback plan uses.
+
+## What the saves take, in the plan (2026-12-28)
+
+REQ-SP-5 counts what is kept for recovery as a part's memory. With `rollback`, `parts[].memory_bytes` therefore
+includes the saves the part's device holds (its own last one and the copies for others), and
+`parts[].saved_states_bytes` says how much of it that is. `checkpoint` states the interval, the bytes sent for one save
+and what every device holds, because a device can hold saves and no part. The bytes sent are in none of the four
+classes of `traffic`, whose figures stay as they were. A plan without saves has none of these keys. The statistics
+list the bytes sent for every save (`checkpoint_bytes`).
+
+## Converted models (2026-12-28, provisional)
+
+A part of a converted model has trained weights of its own. A split from the start for the remaining devices would give
+other small models and need training, which a running system cannot do. **This departs from REQ-HEAL-5** (a new plan
+equals a split from the start): the part moves with its weights unchanged to a device without a part that has the
+memory, the part's number format and a way to the neighbours (`heal::moves_of_parts`). If there is none it waits, its
+neighbours use its last values, and `W_DEGRADED` is reported. *Not taken:* two parts on one device (a plan has one part
+per device), and one conversion per device that can be lost (the training time times the number of devices, and other
+answers after a loss). The run that uses this is not there yet: `dyne run --runtime` refuses a converted directory.
+
+## What a run can go back to (corrected 2026-12-28)
+
+Whether a rollback is possible was read from the running plan. A plan made between a save and a loss names other
+devices for the saves, so a run could go back to a save that no device left held, and call the result right (the
+simulator has every value). The holders are now kept with the save, and a lost device is struck off them. When a part
+of the last save is held by no device that is left, the run stops with `E_NO_FALLBACK`.
+
+## No copy of `resource.yaml` per fallback plan (2026-12-28)
+
+Every fallback plan came with the `resource.yaml` it was made for. That file lists the ways between all pairs of
+devices, so the copies grew with the cube of the number of devices. The text follows from `device.yaml` and the name
+of the lost device, and the plan has its hash, so `dyne verify --plan` works it out again (from `device.yaml`, since a
+run rewrites `resource.yaml`). In memory a fallback plan no longer keeps the text or the matcher's table of ways.
+Heat on 100 x 100 places, 200 devices, one release build each: 849 MB of files and 3164 MB of memory before, 354 MB
+and 1398 MB after. What remains are the plans (301 MB) and the parts' descriptions; they grow with the square.

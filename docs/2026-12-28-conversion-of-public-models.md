@@ -46,7 +46,10 @@ the networks:
 | four devices that all talk to each other | 37.9 MB | 3.9 MB | 3.9 MB |
 | four devices in a line | 49.8 MB | 4.1 MB | 4.1 MB |
 
-The small model on the global model's own device exchanges with it without a network, which is not counted. A cut of
+The small model on the global model's own device exchanges with it without a network, which is not counted. Earlier
+versions of this page said 5.3 MB each way to and from the global model: that was counted wrongly, with the exchange on
+that device in it. The plans of the conversions by training below, and the statistics of all runs, said 0 bytes for
+the global model until the same correction; no figure of theirs is quoted here. A cut of
 the vertices by their numbers would send 534 MB between the small models. An inference took about 4 minutes on four
 cores; making the plan took 5 s.
 
@@ -60,8 +63,10 @@ dyne run out/ --inputs exported/graphcast --verify-single
 What this does not show: the devices were threads of one computer, each holding only its own rows and exchanging
 messages; no separate machines were used. The result agrees within a tolerance and not bit for bit, because the edges
 into a vertex are added up in another order. The lists of edges come from the ONNX file; the positions of the vertices
-and the number of coarse ones are declared. A model with attention between all its tokens is not of this form. The
-weights are published for non-commercial use: neither they nor the converted directory are passed on.
+and the number of coarse ones are declared. A model with attention between all its tokens is not of this form.
+A model converted in this way cannot change its neighbours while it runs: when a device or a link is lost, its edges
+would have to be divided again between the small models and the global one, which is not built; `dyne run --runtime`
+refuses it. (Conversions by training can: `dyne_split::sn::live`.) The weights are published for non-commercial use: neither they nor the converted directory are passed on.
 
 # Conversions by training
 

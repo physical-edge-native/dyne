@@ -141,6 +141,9 @@ pub struct OpCoupling {
     /// gradient terms and updated parameters. [`crate::train_traffic`] defines them and puts them into the graph.
     /// Empty for inference and with blocks.
     pub training: Vec<UnitSends>,
+    /// With [`Options::train`]: the error terms each unit holds and over which positions of a training step
+    /// ([`crate::optrain::error_spans`]). They are in no unit's memory here; [`crate::optrain`] puts them into the graph.
+    pub errors: Vec<Held>,
     /// The part of `training` that is updated parameters, sent forward after the update; the rest is gradient terms.
     pub updates: Vec<UnitSends>,
 }
@@ -273,6 +276,9 @@ struct Terms<'g> {
     chosen: BTreeMap<(UnitId, Vec<UnitId>), u64>,
     /// Per parameter: the numbers each unit reads.
     param_reads: BTreeMap<ValueId, BTreeMap<UnitId, Runs>>,
+    /// Per trained table that is looked up by indices known only in the run, and per position across its rows: the units
+    /// that look one number up there, in the order of the run.
+    looked_up: BTreeMap<(ValueId, usize), Vec<UnitId>>,
 }
 
 impl Terms<'_> {
@@ -351,6 +357,29 @@ impl Terms<'_> {
                     from = to;
                 }
             });
+        }
+        // which rows are looked up is not known, so neither is who adds the gradient of a row: some unit that looks up no
+        // later than the reader itself. The most there can be: a term to every part with such a unit, and every row looked
+        // up sent once to every part that looks up later
+        let mut alike: BTreeMap<&Vec<UnitId>, u64> = BTreeMap::new();
+        self.looked_up.values().for_each(|units| *alike.entry(units).or_insert(0) += 1);
+        for (units, columns) in alike {
+            let mut order: Vec<(UnitId, u64)> = Vec::new();
+            for &u in units {
+                match order.iter_mut().find(|x| x.0 == u) {
+                    Some(x) => x.1 += 1,
+                    None => order.push((u, 1)),
+                }
+            }
+            let sorted = |of: &[(UnitId, u64)]| of.iter().map(|x| x.0).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            for (k, &(u, n)) in order.iter().enumerate() {
+                if k > 0 {
+                    *sent.entry((u, sorted(&order[..k]))).or_insert(0) += n * columns * bytes;
+                }
+                if k + 1 < order.len() {
+                    *updates.entry((u, sorted(&order[k + 1..]))).or_insert(0) += n * columns * bytes;
+                }
+            }
         }
         for (key, b) in &updates {
             *sent.entry(key.clone()).or_insert(0) += b;
@@ -534,6 +563,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     // the positions over which a run of inference holds a value made at `first`; training holds every value to the end
     // of its step and counts that by itself
+    let error_spans = if options.train { crate::optrain::error_spans(g) } else { vec![None; g.nodes.len()] };
     let mut kept_to_end = vec![false; g.values.len()];
     g.outputs.iter().copied().flat_map(roots_of).for_each(|v| kept_to_end[v] = true);
     let span = |v: ValueId, first: usize| -> Option<(u32, u32)> {
@@ -547,7 +577,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     };
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
-    let mut terms = Terms { g, on: options.train && !as_blocks, added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new() };
+    let mut terms = Terms { g, on: options.train && !as_blocks, added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new(), looked_up: BTreeMap::new() };
     let mut readers: Vec<BTreeSet<UnitId>> = vec![BTreeSet::new(); g.values.len()];
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
@@ -577,8 +607,13 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         held: Vec<Held>,
         held_from: usize,
         held_most: usize,
+        // in training: the bytes of error terms, by unit and positions ([`OpCoupling::errors`])
+        errors: BTreeMap<(UnitId, u32, u32), u64>,
         // the row being added to: elements next to each other mostly belong to one
         row: ((UnitId, u32, u32), u64),
+        error_row: ((UnitId, u32, u32), u64),
+        /// Over which positions the error terms of the value being counted are held, if it has any.
+        error_span: Option<(u32, u32)>,
     }
     impl Units {
         fn assign(&mut self, g: &OpGraph, ranges: &[crate::opgraph::PointRange], r: usize, p: usize, label: u32, along: bool) -> UnitId {
@@ -623,6 +658,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     self.merge_held();
                     self.held_most = (2 * (self.held.len() - self.held_from)).max(MERGED_AT);
                 }
+            }
+            if self.error_row.1 > 0 {
+                *self.errors.entry(self.error_row.0).or_insert(0) += std::mem::take(&mut self.error_row.1);
             }
         }
 
@@ -675,12 +713,22 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     }
                     self.row.1 += bytes;
                 }
-                None => self.memory[u] += bytes,
+                None => {
+                    self.memory[u] += bytes;
+                    // (an error term is a number of the model's format, as its value)
+                    if let Some((first, last)) = self.error_span {
+                        if self.error_row.0 != (unit, first, last) {
+                            self.close_row();
+                            self.error_row.0 = (unit, first, last);
+                        }
+                        self.error_row.1 += bytes;
+                    }
+                }
             }
             self.values[u] += if int { 0 } else { n };
         }
     }
-    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), last: None, range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: Vec::new(), held_from: 0, held_most: MERGED_AT, row: ((0, 0, 0), 0) };
+    let mut units = Units { of_point: RunList::new(), field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), last: None, range: usize::MAX, compute: Vec::new(), memory: Vec::new(), values: Vec::new(), held: Vec::new(), held_from: 0, held_most: MERGED_AT, errors: BTreeMap::new(), row: ((0, 0, 0), 0), error_row: ((0, 0, 0), 0), error_span: None };
     for (r, range) in ranges.iter().enumerate() {
         if range.node.is_none() {
             for p in 0..range.len {
@@ -700,6 +748,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         let elementwise = node.op.is_elementwise();
         // a block run elsewhere has its own figure for memory, its outputs included
         let out_span = if matches!(node.op, Op::Fallback { .. }) { None } else { span(out, k + 1) };
+        units.error_span = error_spans[k];
         // the node's range of points, if it has one of its own
         let own_range = if elementwise { None } else { range_of_value.get(&out).copied() };
         // the tables of an element-by-element operator, and the other two of any, are filled element by element below
@@ -1323,7 +1372,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     readers[r.0].insert(unit);
                 }
             }
-            // a look-up by indices known only in the run: which row it reads is not known here, nothing is counted
+            // (a look-up by indices known only in the run is counted below)
             if terms.on && !g.values[out].int && !matches!(node.op, Op::Lookup { .. }) {
                 raw.iter().for_each(|&(v, e)| terms.read(v, e, unit));
                 let home_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&u| u != NONE).map(|u| u64::from(u));
@@ -1381,11 +1430,18 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
         }
         // a table looked up by indices given at run time: any row may be asked for, so whoever looks up keeps it whole
-        if let Op::Lookup { table, .. } = &node.op {
+        if let Op::Lookup { table, post, .. } = &node.op {
             let looking: BTreeSet<UnitId> = owner[out].iter().filter(|&u| u != NONE).map(|u| u64::from(u)).collect();
             for v in roots_of(*table).into_iter().filter(|&v| matches!(g.values[v].kind, Kind::Const { .. })) {
                 read[v] = ReadBy::All(MANY);
                 readers[v].extend(looking.iter().copied());
+                if terms.trained(v) {
+                    let rows = g.values[operands[1]].len();
+                    for (i, u) in owner[out].iter().enumerate().filter(|&(_, u)| u != NONE) {
+                        // position across the rows: (what is before the looked-up axis, what is after it)
+                        terms.looked_up.entry((v, i / (rows * post) * post + i % post)).or_default().push(u64::from(u));
+                    }
+                }
             }
         }
         units.close_node();
@@ -1398,7 +1454,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
         }
     }
-    let Units { of_point: unit_of_point, field: unit_field, label: unit_label, of_block: block_unit, mut compute, mut memory, values: unit_values, held, .. } = units;
+    let Units { of_point: unit_of_point, field: unit_field, label: unit_label, of_block: block_unit, mut compute, mut memory, values: unit_values, held, errors, .. } = units;
     let n_units = unit_field.len();
     let mut unit_params = vec![0u64; n_units];
     // a block's unit has the block's own figures: its weights and every value it computes; its estimate of work
@@ -1489,8 +1545,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
+    let errors = errors.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect();
     let (training, updates) = terms.finish();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates })
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates, errors })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the

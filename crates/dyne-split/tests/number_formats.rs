@@ -379,7 +379,8 @@ fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
             let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
             assert_eq!(plan.matches("\"numeric\":").count(), 2);
             assert!(plan.contains(&format!("\"form\":\"{form}\"")), "{mode} {format}: {plan}");
-            assert_eq!(plan.contains("shared_flux"), form == "flux", "{mode} {format}: {plan}");
+            // (in realtime mode the two sides can use a flux in different steps: nothing is claimed to be conserved)
+            assert_eq!(plan.contains("shared_flux"), form == "flux" && mode == "exact", "{mode} {format}: {plan}");
             // (it compares what was sent with the plan, byte for byte)
             runs(&["run", s(&out), "--steps", "5"]);
             runs(&["verify", s(&out)]);
@@ -444,28 +445,29 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
 }
 
 /// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
-/// mode a plan with a part in fixed point exchanges values, says so, and does not claim conservation. The cut has
+/// mode a plan with a part in fixed point exchanges values and says so, and no plan claims conservation. The cut has
 /// corners, where values and fluxes are different numbers of bytes.
 #[test]
 fn a_plan_with_fixed_point_states_what_its_run_sends() {
     for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
         for mode in ["exact", "realtime"] {
-            let conserved = name == "float" || mode == "exact";
-            let form = if conserved { "flux" } else { "values" };
+            let form = if name == "float" || mode == "exact" { "flux" } else { "values" };
             let dir = scratch(&format!("form-{name}-{mode}"));
             let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
             let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");
             let out = split(&dir, "heat", &map, &["--mode", mode]);
             let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
             assert!(!plan.interfaces.is_empty() && plan.interfaces.iter().all(|i| i.exchange.form.name() == form), "{form} {mode}");
-            assert_eq!(!plan.guarantees.conservation.is_empty(), conserved, "{form} {mode}");
+            // in realtime mode the two sides use a flux at different steps, so nothing is kept to the last unit
+            assert_eq!(!plan.guarantees.conservation.is_empty(), mode == "exact", "{form} {mode}");
             let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
             assert_eq!(report.equal_to_single, Some(true), "{}", report.text);
             for (interface, from, _, bytes, _) in &report.measured {
                 let i = plan.interfaces.iter().find(|i| i.id == *interface).unwrap();
                 assert_eq!(*bytes, if *from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, "{form} {mode}");
             }
-            assert!(dyne(&["verify", s(&out)]).status.success(), "{form} {mode}");
+            let checked = dyne(&["verify", s(&out)]);
+            assert!(checked.status.success(), "{name} {mode}: {}", String::from_utf8_lossy(&checked.stderr));
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
