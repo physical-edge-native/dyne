@@ -343,7 +343,6 @@ impl<'a> From<&'a RunList<usize>> for Devices<'a> {
 /// What the devices of a split hold and have sent.
 struct Split<'g> {
     nd: usize,
-    words: usize,
     /// the device of every point, and per value the first of its points
     device_of_point: Devices<'g>,
     points: Vec<Option<usize>>,
@@ -352,7 +351,8 @@ struct Split<'g> {
     /// per value given or computed: the device of each element (empty before it is computed and after its last
     /// reader, then counted in `kept`)
     owner: Vec<Vec<u32>>,
-    /// per value given or computed: for each element, one bit per device that holds a copy without owning it
+    /// per value given or computed: for each element, one bit per device that holds a copy without owning it (bit
+    /// `element * nd + device`; empty until there is a copy)
     held: Vec<Vec<u64>>,
     /// per stored value: the elements every device has read
     marks: Vec<Marks>,
@@ -399,7 +399,7 @@ impl Split<'_> {
             }
             None => vec![FREE; len],
         };
-        self.held[v] = vec![0; len * self.words];
+        self.held[v] = Vec::new();
     }
 
     /// The error terms of value `v` are there from now on: each on the device that computed the element.
@@ -434,7 +434,7 @@ impl Split<'_> {
         for (w, &word) in self.held[v].iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
-                let d = (w % self.words) * 64 + bits.trailing_zeros() as usize;
+                let d = (w * 64 + bits.trailing_zeros() as usize) % self.nd;
                 out[d] += self.bytes[v];
                 bits &= bits - 1;
             }
@@ -467,15 +467,19 @@ impl Split<'_> {
             }
             return;
         }
-        let (word, bit) = (re * self.words + d as usize / 64, 1u64 << (d % 64));
         let owner = self.owner[rv].get(re).copied().unwrap_or(FREE);
         if owner == d {
             return;
         }
-        if self.held[rv][word] & bit != 0 {
+        let at = re * self.nd + d as usize;
+        if self.held[rv].is_empty() {
+            self.held[rv] = vec![0; (self.owner[rv].len() * self.nd).div_ceil(64)];
+        }
+        let (word, bit) = (&mut self.held[rv][at / 64], 1u64 << (at % 64));
+        if *word & bit != 0 {
             return;
         }
-        self.held[rv][word] |= bit;
+        *word |= bit;
         if owner != FREE {
             self.forward[owner as usize * self.nd + d as usize] += self.bytes[rv];
         }
@@ -1898,7 +1902,6 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             if nd > u32::MAX as usize / 2 {
                 return Err(bad("device_of_point", "a device number is too large"));
             }
-            let words = nd.div_ceil(64);
             let mut points = vec![None; g.values.len()];
             for r in &ranges {
                 points[r.value] = Some(r.first);
@@ -1907,7 +1910,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
-            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
+            let mut split = Split { nd, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
             g.inputs.iter().for_each(|&v| split.open(v, g.values[v].len()));
             Some(split)
         }
