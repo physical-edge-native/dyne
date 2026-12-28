@@ -382,8 +382,6 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "sharing=wired=pair,wireless=shared"],
         &["--allow-unverified"],
         &["--allow-suspended"],
-        &["--fallback", "auto"],
-        &["--fallback", "forbid"],
     ]
     .iter()
     .enumerate()
@@ -1121,7 +1119,7 @@ fn settings_without_effect_are_refused() {
     let heat = dir.join("heat.toml");
     std::fs::write(&heat, HEAT).unwrap();
     let (out, none) = (dir.join("out"), dir.join("none"));
-    for extra in [["--batch", "7"], ["--optimizer", "adam"]] {
+    for extra in [["--batch", "7"], ["--optimizer", "adam"], ["--fallback", "auto"], ["--fallback", "forbid"]] {
         let e = fails(&["partition", s(&heat), "--devices", "2", extra[0], extra[1], "-o", s(&none)], "E_BAD_INPUT");
         assert!(e.contains(extra[0]) && !none.exists(), "{e}");
     }
