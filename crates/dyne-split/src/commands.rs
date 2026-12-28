@@ -6,7 +6,7 @@
 //! dyne partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
 //!                [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam]
 //!                [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]...
-//!                [--grain auto|element|axis:K] [--recurrent]
+//!                [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm]
 //!                [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/
 //! dyne train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam]
 //!            [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/
@@ -45,7 +45,7 @@
 //! bare `N,N,...` for the model's first input); `run` does one inference of inputs drawn from `--input-seed` on
 //! the plan's split ([`crate::oprun::infer_split`]) and, with `--verify-single`, compares every output with
 //! [`crate::oprun::infer`] bit for bit. With `--task train` the graph that is split counts a training step
-//! ([`crate::optrain::training_coupling`]); running training steps of such a model is not in the command yet.
+//! ([`crate::optrain::training_coupling`]); `dyne train` runs the steps ([`crate::operator_train`]).
 //! The model's own inputs: `dyne run out/ --inputs FOLDER` reads `input_<i>.pb` (ONNX tensor files, in the order
 //! of the model's inputs) instead of drawing inputs from the seed; a folder of such folders is run one after the
 //! other in the one process, in the order of their names; `--outputs FOLDER` writes each output as
@@ -115,6 +115,11 @@
 //! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
 //! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
 //! out units no device can take; `--input-shape` fixes the free dimensions of an ONNX model's input;
+//! `--actor FILE` names the built solver for microcontrollers (`crates/split-actor`, built for
+//! `wasm32-unknown-unknown`): every part of a problem on a device of the class `mcu`, or with a fixed-point
+//! format, then has its own WebAssembly module `parts/part-NNNN.wasm` as its artifact; without the option such a
+//! part has no artifact and the command says so. When every part has a module, `dyne run --verify-single` also
+//! runs the modules on simulated boards and compares their values with the run's, bit for bit;
 //! `--recurrent` says that a network's output is its next input: the plan's stability is then the certified
 //! bound of the network's gain, and the split stops with `E_STABILITY_UNVERIFIED` when that bound is not below 1;
 //! `--fallback auto|forbid` (`auto` by default) says whether an ONNX operator without an implementation of
@@ -183,7 +188,7 @@ use crate::solvers::GridSolver;
 use crate::template::Boundary;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input> --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: see sn::command::USAGE)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--train-guarantee bit_exact|deterministic] [--input-seed S] [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -279,10 +284,9 @@ impl Input {
     /// [`Input::read_onnx`] for a model with parts that another runtime runs: `blocks` are those parts
     /// ([`crate::fallback::find_file`] of the same file).
     pub fn read_onnx_with(path: &Path, shapes: &[(String, Vec<usize>)], blocks: &[crate::fallback::FallbackBlock]) -> Result<Input, SplitError> {
-        let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
         let read = |shapes: &[(String, Vec<usize>)]| {
             let borrowed: Vec<(&str, &[usize])> = shapes.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
-            crate::opgraph::OpGraph::from_onnx_with_fallback(&bytes, path.parent(), &borrowed, blocks)
+            crate::opgraph::OpGraph::from_onnx_file_with_fallback(path, &borrowed, blocks)
         };
         let mut shapes = shapes.to_vec();
         let graph = loop {
@@ -328,6 +332,20 @@ impl Input {
         let Input::Operators { graph, grain, made, .. } = self else { return Ok(None) };
         let grain = crate::opgrain::grain_of(graph, *grain)?;
         Ok(Some((grain, made.coupling(graph, grain, optimizer)?)))
+    }
+
+    /// The part of every point of a model of operators under `plan`, a plan of this input.
+    pub(crate) fn part_of_points(&self, plan: &PartitionPlan) -> Result<Vec<usize>, SplitError> {
+        let Input::Operators { graph, .. } = self else {
+            return Err(SplitError::bad_input("input", "only a model read as a graph of operators has points"));
+        };
+        match self.unit_of_point()? {
+            None => plan.part_of_units(graph.points()),
+            Some(units) => {
+                let part = plan.part_of_units(units.iter().max().map_or(0, |&m| m as usize + 1))?;
+                Ok(units.iter().map(|&u| part[u as usize]).collect())
+            }
+        }
     }
 
     /// The unit of every point of a model of operators whose units are groups of points; `None` when unit `p` is
@@ -595,6 +613,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
         // these two are not the matcher's, so its hash of the settings does not contain them
         part.plan.input.config_sha256 = sha256_hex(format!("{}\n{text}", part.plan.input.config_sha256).as_bytes());
     }
+    if let Input::Problem { file, .. } = input {
+        // a part on a microcontroller has no artifact until the output is written with the built solver
+        // ([`write_output_built`]): the plan here is the one the command writes without `--actor`
+        part = crate::part_module::write_modules(part, file, None, Path::new(""))?.0;
+    }
     Ok(part)
 }
 
@@ -668,15 +691,16 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         let coupling = &made.graph;
         let notes = vec![crate::opgrain::note(graph, grain, &made)];
         let plan_options = PlanOptions { model_dtype: Some(dtype_of(graph)), ..options("neural") };
-        if !made.fallback.is_empty() {
-            // parts of the model run by another runtime: each is one unit at every grain, placed where that runtime
-            // is, and the plan names them (W_FALLBACK)
+        if !graph.fallback.is_empty() {
+            // parts of the model run by another runtime: each is one unit, placed where that runtime is, and the
+            // plan names them (W_FALLBACK)
             let (part, _) = crate::fallback::partition(coupling, &made.fallback, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &plan_options)?;
             return Ok(part);
         }
         let mut part = partition_graph(coupling, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &plan_options)?;
         if train {
             part.plan.task = "train".to_string();
+            part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
         }
         return Ok(part);
     }
@@ -771,9 +795,27 @@ pub fn graph_for(input: &Input, settings: &PartitionSettings) -> Result<Coupling
     }
 }
 
-/// [`write_output_with`] with the graph the plan was made from given ([`graph_for`]).
+/// [`write_output_with`] with the graph the plan was made from given ([`graph_for`]). The files are those of
+/// `dyne partition` without `--actor`: a part on a microcontroller has no artifact in the written plan.
 pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)], graph: &CouplingGraph) -> Result<(), SplitError> {
+    write_output_built(dir, input, devices, part, more, graph, None).map(|_| ())
+}
+
+/// [`write_output_of`] as `dyne partition` writes it: the parts of a problem that are on microcontrollers or on
+/// fixed-point devices get a WebAssembly module as their artifact ([`crate::part_module::write_modules`]), made
+/// from the built solver `actor` (`--actor FILE`); without it they have no artifact. Returns the split as the
+/// written plan states it, and the lines to print about those parts.
+pub fn write_output_built(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)], graph: &CouplingGraph, actor: Option<&[u8]>) -> Result<(Partitioned, String), SplitError> {
     let staged = StagedDir::begin(dir)?;
+    let (part, text) = match input {
+        Input::Problem { file, .. } => crate::part_module::write_modules(part.clone(), file, actor, staged.path())?,
+        _ => (part.clone(), String::new()),
+    };
+    write_staged(staged, input, devices, &part, more, graph)?;
+    Ok((part, text))
+}
+
+fn write_staged(staged: StagedDir, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)], graph: &CouplingGraph) -> Result<(), SplitError> {
     for (name, text) in more {
         staged.write(name, text.as_bytes())?;
     }
@@ -812,9 +854,8 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
                     if let Some(units) = input.unit_of_point()? {
                         staged.write(crate::opgrain::UNITS_FILE, crate::opgrain::units_text(&units).as_bytes())?;
                     }
-                    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
                     let beside = path.parent().unwrap_or(Path::new("."));
-                    (path, crate::opgraph::OpGraph::external_files(&bytes)?.into_iter().map(|rel| (beside.join(&rel), PathBuf::from(rel))).collect())
+                    (path, crate::opgraph::OpGraph::external_files_of(path)?.into_iter().map(|rel| (beside.join(&rel), PathBuf::from(rel))).collect())
                 }
                 _ => unreachable!("matched above"),
             };
@@ -946,7 +987,7 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
     if dir.join(crate::opgrain::UNITS_FILE).exists() {
         // the units of a model of operators are groups of its points: the file must name the graph's units
         let model = onnx_of(dir)?.ok_or_else(|| SplitError::bad_input(crate::opgrain::UNITS_FILE, "there is no model it could belong to"))?;
-        let graph = operators_of(dir, &out.plan, &model)?;
+        let graph = operators_of(&model, &read_text(&dir.join("model.shapes"))?, &out.plan)?;
         let units = units_of(dir, &out.plan, &graph)?.map_or(0, |u| u.iter().max().map_or(0, |&m| m as usize + 1));
         if units != out.graph.len() {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", crate::opgrain::UNITS_FILE, format!("it names {units} units, and graph.dcg has {}", out.graph.len())));
@@ -1181,9 +1222,9 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
         }
-        let graph = operators_of(dir, &plan, &model)?;
+        let graph = operators_of(&model, &read_text(&shapes_path)?, &plan)?;
         let units = units_of(dir, &plan, &graph)?;
-        return run_operators(&plan, &graph, &model, units.as_deref(), settings);
+        return run_operators(&plan, &graph, units.as_deref(), &model, settings);
     }
     if settings.inputs.is_some() || settings.outputs.is_some() {
         return Err(SplitError::mode_unsupported("exact", "--inputs and --outputs are for an ONNX model read as a graph of operators; this output directory holds another kind of input"));
@@ -1199,15 +1240,29 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     };
     let resource_path = dir.join("resource.yaml");
     let resource = if resource_path.exists() { Some(read_text(&resource_path)?) } else { None };
-    run_plan(&out.plan, &out.graph, &model, resource.as_deref(), settings)
+    let mut report = run_plan(&out.plan, &out.graph, &model, resource.as_deref(), settings)?;
+    if settings.verify_single && out.plan.mode == "exact" {
+        // the parts' own modules, on simulated boards, must give the run's values
+        if let Some(values) = crate::part_module::run_modules_of(dir, &out.plan, report.steps)? {
+            let same = same_bits(&values, &report.values);
+            let line = format!("the parts' modules on simulated boards give the same values bit for bit: {}\n", yes(same));
+            // the comparison with one device stays the last line
+            let last = report.text.trim_end().rfind('\n').map_or(0, |i| i + 1);
+            report.text.insert_str(last, &line);
+            report.equal_to_single = Some(report.equal_to_single == Some(true) && same);
+        }
+    }
+    Ok(report)
 }
 
-/// The graph of operators of an output directory: its model with the shapes fixed in `model.shapes`, and with
-/// the parts another runtime runs when the plan has any.
-fn operators_of(dir: &Path, plan: &PartitionPlan, model: &Path) -> Result<std::boxed::Box<crate::opgraph::OpGraph>, SplitError> {
+/// The operator graph of an output directory's model: with the shapes that were fixed, and with the parts another
+/// runtime runs as the plan has them.
+fn operators_of(model: &Path, shapes: &str, plan: &PartitionPlan) -> Result<std::boxed::Box<crate::opgraph::OpGraph>, SplitError> {
     let blocks = if plan.fallback_blocks.is_empty() { Vec::new() } else { crate::fallback::find_file(model)? };
-    let Input::Operators { graph, .. } = Input::read_onnx_with(model, &shapes_of(&read_text(&dir.join("model.shapes"))?)?, &blocks)? else { unreachable!("read_onnx_with gives an operator graph") };
-    Ok(graph)
+    match Input::read_onnx_with(model, &shapes_of(shapes)?, &blocks)? {
+        Input::Operators { graph, .. } => Ok(graph),
+        _ => unreachable!("read_onnx_with gives an operator graph"),
+    }
 }
 
 /// The unit of every point as an output directory records it; `None` when unit `p` is point `p`. The file must be
@@ -1230,8 +1285,8 @@ fn units_of(dir: &Path, plan: &PartitionPlan, g: &crate::opgraph::OpGraph) -> Re
 enum Model {
     Problem(ProblemFile),
     Network(Vec<u8>),
-    /// A graph of operators, its model file, and the unit of every point when units are groups of points.
-    Operators(std::boxed::Box<crate::opgraph::OpGraph>, PathBuf, Option<Vec<u64>>),
+    /// A graph of operators, the unit of every point when units are not points, and the model's file.
+    Operators(std::boxed::Box<crate::opgraph::OpGraph>, Option<Vec<u64>>, PathBuf),
     None,
 }
 
@@ -1266,10 +1321,9 @@ impl Drop for BlockRunner {
 
 /// One inference of an operator graph on the split a plan states ([`crate::oprun::infer_split`]): each point on
 /// the device of its part; the inputs are numbers between −1 and 1 drawn from the seed (whole-number inputs are
-/// zeros), in the order of the model's inputs. `unit_of_point`: the plan's unit of every
-/// point (`None`: point `p` is unit `p`). `model` is the file the graph was read from, for the parts another
-/// runtime runs.
-fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, model: &Path, unit_of_point: Option<&[u64]>, settings: &RunSettings) -> Result<RunReport, SplitError> {
+/// zeros), in the order of the model's inputs. `unit_of_point`: the plan's unit of every point (`None`: point
+/// `p` is unit `p`); `model` is the model's file, which a runner of fallback blocks reads.
+fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_point: Option<&[u64]>, model: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
     use crate::onnx_run::{Dtype, Tensor};
     if plan.task == "train" {
         return Err(SplitError::mode_unsupported("task train", "this command runs one inference; a plan counted for training is run by training steps"));
@@ -1277,9 +1331,9 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, model: &Path
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
     }
-    let blocks = BlockRunner::new(model);
     let units = unit_of_point.map_or(g.points(), |u| u.iter().max().map_or(0, |&m| m as usize + 1));
     let mut part_of_unit = vec![usize::MAX; units];
+    let blocks = BlockRunner::new(model);
     for part in &plan.parts {
         for &(a, b) in &part.units {
             for unit in a..=b {
@@ -1411,7 +1465,7 @@ pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings
         Input::Problem { file, .. } => Model::Problem(file.clone()),
         Input::Network { bytes } => Model::Network(bytes.clone()),
         Input::Body { .. } | Input::Graph { .. } | Input::Onnx { .. } => Model::None,
-        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), path.clone(), input.unit_of_point()?),
+        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), input.unit_of_point()?, path.clone()),
     };
     run_plan(&part.plan, &input.graph()?, &model, Some(&part.resource_yaml), settings)
 }
@@ -1454,6 +1508,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let table = plan.exchange_table(&out.demand)?;
     // per flow of the table: the delay of the path between the two parts' devices, in steps
     let mut delay = Vec::with_capacity(table.flows.len());
+    let mut compute = Vec::with_capacity(table.flows.len());
     for flow in &table.flows {
         let device = |part: usize| {
             let id = &plan.parts[part].device;
@@ -1462,8 +1517,12 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         let (a, b) = (device(flow.from)?, device(flow.to)?);
         let latency = devices.latency_s(a, b).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", format!("interfaces[{}]", flow.interface), "there is no path between the two parts' devices"))?;
         delay.push(latency.checked_div(pf.instance.dt).ok_or_else(|| SplitError::bad_input("problem.dt", "latency / dt does not fit an exact 128-bit fraction"))?);
+        // the sender's computation of one step, in steps: a slow device's values leave late
+        let work = Rational::from_int(plan.parts[flow.from].compute);
+        let time = work.checked_div(devices.devices[a].flops).and_then(|t| t.checked_div(pf.instance.dt));
+        compute.push(time.ok_or_else(|| SplitError::bad_input("problem.dt", "a part's computation time / dt does not fit an exact 128-bit fraction"))?);
     }
-    let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_after(delay[exchange], s));
+    let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
     let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
@@ -1471,12 +1530,12 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
     let mut text = format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
-    text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its path's latency\n";
+    text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
-    for (d, steps_late) in run.deliveries.iter().zip(&delay) {
+    for ((d, steps_late), work) in run.deliveries.iter().zip(&delay).zip(&compute) {
         text += &format!(
-            "interface {}, part {} to part {}: {} sent, {} late, {} lost, {} steps on an older value (delay {} steps)\n",
-            d.interface, d.from, d.to, d.sent, d.late, d.lost, d.stale_steps, crate::device_map::decimal(*steps_late)
+            "interface {}, part {} to part {}: {} sent, {} late, {} lost, {} steps on an older value (delay {} steps, computation {:.3e} steps)\n",
+            d.interface, d.from, d.to, d.sent, d.late, d.lost, d.stale_steps, crate::device_map::decimal(*steps_late), work.to_f64()
         );
     }
     text += &format!(
@@ -1500,11 +1559,11 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let fixed = &resource_yaml.map(fixed_devices).transpose()?.unwrap_or_default()[..];
-    if let Model::Operators(g, path, units) = model {
+    if let Model::Operators(g, units, path) = model {
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
         }
-        return run_operators(plan, g, path, units.as_deref(), settings);
+        return run_operators(plan, g, units.as_deref(), path, settings);
     }
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
     let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
@@ -1932,6 +1991,9 @@ fn parameters_digest(net: &crate::dense::Network) -> String {
 pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, run: &TrainSettings) -> Result<TrainReport, SplitError> {
     use crate::train::{train_step, train_step_on_plan, Hyper, OptimizerState, TrainGuarantee};
     let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
+    if let Input::Operators { .. } = input {
+        return crate::operator_train::train(input, devices, &settings, run);
+    }
     let Input::Network { bytes } = input else {
         return Err(SplitError::mode_unsupported("task train", "training is run for a network (a .dynm file); this input has no training step"));
     };
@@ -2106,7 +2168,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
@@ -2155,7 +2217,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
         }
         "partition" => {
-            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--fallback", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--grain", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--allow-no-fallback"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
+            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--fallback", "--task", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--grain", "--actor", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--allow-no-fallback"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
             allowed(&own)?;
             // the device map first: without one nothing is read or split
             let devices = devices_of(option("--devices"), option("--nodes"))?;
@@ -2167,12 +2229,15 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 return Ok(text);
             }
             // with a self-healing option the split also prepares for the loss of every device (heal_cmd)
-            let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
-                Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
+            let actor = option("--actor").map(|f| std::fs::read(f).map_err(|e| SplitError::io(Path::new(f), &e))).transpose()?;
+            if actor.is_some() && !matches!(input, Input::Problem { .. }) {
+                return Err(SplitError::bad_input("--actor", "the solver for microcontrollers computes a problem's equations; this input is not a problem file"));
+            }
+            let (part, modules) = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
+                Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set, actor.as_deref())?,
                 None => {
                     let part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
-                    write_output_of(&out, &input, &devices, &part, &[], &graph_for(&input, &settings)?)?;
-                    part
+                    write_output_built(&out, &input, &devices, &part, &[], &graph_for(&input, &settings)?, actor.as_deref())?
                 }
             };
             // warnings are in the plan's decisions and, as chapter 16 of the instructions says, on standard error
@@ -2182,10 +2247,10 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
             }
-            Ok(text)
+            Ok(text + &modules)
         }
         "train" => {
-            allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--verify-single", "--allow-unverified"])?;
+            allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--input-shape", "--grain", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--verify-single", "--allow-unverified"])?;
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             let (path, out) = (one("input")?, output()?);
             let settings = PartitionSettings { task: "train".to_string(), ..partition_settings(&options, &set)? };
@@ -2291,6 +2356,16 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // a network in place of a part's solver (sn::replace), or a new description of the part (heal_cmd)
             match (option("--solver"), option("--artifact")) {
                 (Some(_), Some(_)) => return Err(SplitError::bad_input("command line", "--solver and --artifact: give one of the two")),
+                // on a converted model: a step of a heat problem in place of a part's small model (sn::kept)
+                (Some(solver), None) if solver.ends_with(".toml") => {
+                    if set.contains(&"--allow-unverified") {
+                        return Err(SplitError::bad_input("--allow-unverified", "for a converted model the conversion's own option applies"));
+                    }
+                    return crate::sn::kept::replace(&one("output directory")?, part, Path::new(solver));
+                }
+                (Some(_), None) if one("output directory")?.join(crate::sn::kept::FILE).exists() => {
+                    return Err(SplitError::mode_unsupported("replace", "in a converted model a part's solver is replaced by a heat problem (.toml), not by a network"));
+                }
                 (Some(solver), None) => return crate::sn::replace::replace(&one("output directory")?, part, Path::new(solver), set.contains(&"--allow-unverified")),
                 _ => {}
             }

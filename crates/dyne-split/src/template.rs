@@ -1267,7 +1267,6 @@ pub struct StabilityCheck {
 /// For a run that takes whole steps everywhere: `E_MODE_UNSUPPORTED` when places of the instance need small steps
 /// of their own ([`substeps`]); with whole steps such a run would not be stable. Those problems run with
 /// [`crate::multirate_run`].
-#[cfg(feature = "std")]
 pub fn whole_steps_only(template: &Template, instance: &ProblemInstance) -> Result<(), crate::error::SplitError> {
     if !instance.local_time_steps {
         return Ok(());

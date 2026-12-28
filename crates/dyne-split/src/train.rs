@@ -616,7 +616,8 @@ pub fn partition_for_training(
 ) -> SplitResult<crate::plan::Partitioned> {
     use crate::error::{ErrorCode, Json};
     let graph = training_graph(net, rate_hz, batch, optimizer)?;
-    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions::default()) {
+    let options = crate::plan::PlanOptions { task: "train".to_string(), ..crate::plan::PlanOptions::default() };
+    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &options) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
             let m = training_memory(net, batch, optimizer);
             if let Json::Object(map) = &mut e.details {

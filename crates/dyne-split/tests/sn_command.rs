@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use dyne_split::commands::main;
+use dyne_split::sn::command;
 
 #[allow(dead_code)]
 mod common;
@@ -136,6 +137,21 @@ fn recorded(samples: usize) -> String {
 
 const IMAGE: &str = "input image 1 4 4 2   # 2 by 2 patches\noutput image 1 4 4 2\noutput none 1\n";
 
+/// An ONNX file of one node with an unknown operator, one 32-bit input `x` and one output `y` of these shapes.
+fn declaring(x: &[u8], y: Option<&[u8]>) -> Vec<u8> {
+    fn field(number: u8, content: &[u8]) -> Vec<u8> {
+        assert!(content.len() < 128);
+        [&[number << 3 | 2, content.len() as u8], content].concat()
+    }
+    let value = |name: &str, shape: Option<&[u8]>| {
+        let dims: Vec<u8> = shape.unwrap_or(&[]).iter().flat_map(|&d| field(1, &[8, d])).collect();
+        let shape = if shape.is_some() { field(2, &dims) } else { Vec::new() };
+        [field(1, name.as_bytes()), field(2, &field(1, &[&[8, 1][..], &shape].concat()))].concat()
+    };
+    let node = common::node("NoSuchOperator", &["x"], "y", &[]);
+    field(7, &[field(1, &node), field(11, &value("x", Some(x))), field(12, &value("y", y))].concat())
+}
+
 #[test]
 fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
     let dir = scratch("onnx");
@@ -151,6 +167,29 @@ fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
     let text = with(&["--places", "2x2", "--elements-file", s(&elements), "--data", s(&data)]).unwrap();
     assert!(text.contains("kind structure_native") && text.contains("threshold none), 60 training steps"), "{text}");
     assert!(std::fs::read_to_string(out.join("plan.json")).unwrap().contains("\"kind\":\"structure_native\""));
+    // the same from the declarations of the inputs and outputs alone: an operator nobody knows is no hindrance,
+    // and every part gets the same bytes
+    let strange = dir.join("strange.onnx");
+    std::fs::write(&strange, declaring(&[1, 16], Some(&[17]))).unwrap();
+    let settings = dyne_split::commands::PartitionSettings { ai_mode: "structure-native".to_string(), ..Default::default() };
+    let devices = dyne_split::device_map::DeviceMapInput::from_nodes(2).unwrap();
+    let options = [("--places", "2x2"), ("--elements-file", s(&elements)), ("--data", s(&data)), ("--metric-threshold", "none"), ("--max-steps", "60")];
+    let other = dir.join("other");
+    let convert = |path: &Path, options: &[(&str, &str)], settings: &dyne_split::commands::PartitionSettings| command::from_onnx_file(path, options, &[], &devices, settings, &other);
+    assert!(convert(&strange, &options, &settings).unwrap().unwrap().contains("kind structure_native"));
+    for file in ["parts/part-0001.weights.json", "global.json", "layout.json"] {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), std::fs::read(other.join(file)).unwrap(), "{file}");
+    }
+    assert!(std::fs::read_to_string(other.join("original.json")).unwrap().contains("\"outputs\":17"));
+    // not asked for: another way to split, another kind of file, no recorded pairs
+    assert_eq!(convert(&strange, &options, &Default::default()).unwrap(), None);
+    assert_eq!(convert(&elements, &options, &settings).unwrap(), None);
+    assert_eq!(convert(&strange, &options[..2], &settings).unwrap(), None);
+    // a file that does not say how many outputs it has, or whose numbers are not the pairs'
+    std::fs::write(&strange, declaring(&[1, 16], None)).unwrap();
+    assert_eq!(convert(&strange, &options, &settings).unwrap_err().code.as_str(), "E_DYNAMIC_SHAPE");
+    std::fs::write(&strange, declaring(&[1, 15], Some(&[17]))).unwrap();
+    assert_eq!(convert(&strange, &options, &settings).unwrap_err().code.as_str(), "E_BAD_INPUT");
     // without its places, or without the recorded outputs, it is refused
     for (more, place) in [
         (vec!["--elements-file", s(&elements), "--data", s(&data)], "--places"),
@@ -168,7 +207,7 @@ fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
 fn a_recorded_model_needs_no_file_and_its_outputs_may_differ_in_size() {
     use dyne_split::device_map::DeviceMapInput;
     use dyne_split::num::Format;
-    use dyne_split::sn::{command, data::one_minus_relative_l2, train::OutputScale};
+    use dyne_split::sn::{data::one_minus_relative_l2, train::OutputScale};
     let dir = scratch("recorded");
     let (elements, data) = (dir.join("elements.txt"), dir.join("pairs.txt"));
     std::fs::write(&elements, IMAGE).unwrap();
@@ -228,4 +267,66 @@ fn the_places_of_elements_are_read_from_text() {
         let e = Elements::from_text(&format!("input none 1\n{wrong}\n")).unwrap_err();
         assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains("line 2"), "{wrong}: {}", e.to_json());
     }
+}
+
+/// The output of a conversion holds what it was made from, so `dyne replace` can make it again and put a step of
+/// the heat solver in place of a part's small model; replacements add up, and files named by options are kept.
+#[test]
+fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
+    let dir = scratch("replace-converted");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let out = dir.join("out");
+    let options = ["--devices", "2", "--ai-mode", "structure-native", "--data-gen", "seed=3,count=16", "--direct-conversion", "forbid", "--max-steps", "3", "--metric-threshold", "none"];
+    let mut args = vec!["partition", s(&heat), "-o", s(&out)];
+    args.extend(options);
+    run(&args).unwrap();
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap();
+    let (plan, other) = (read("plan.json"), read("parts/part-0001.weights.json"));
+    // the input's own file need not be there any more
+    let solver = dir.join("solver.toml");
+    std::fs::rename(&heat, &solver).unwrap();
+    let text = run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap();
+    assert!(text.starts_with("part 0: the small model replaced"), "{text}");
+    assert_ne!(read("plan.json"), plan);
+    assert!(read("parts/part-0000.weights.json").contains("\"solver\":\"classical\""));
+    assert_eq!(read("parts/part-0001.weights.json"), other);
+    run(&["verify", s(&out)]).unwrap();
+    // the second replacement builds on the first
+    run(&["replace", s(&out), "--part", "1", "--solver", s(&solver)]).unwrap();
+    run(&["verify", s(&out)]).unwrap();
+    assert!(read("parts/part-0000.weights.json").contains("\"solver\":\"classical\"") && read("parts/part-0001.weights.json").contains("\"solver\":\"classical\""));
+    assert!(read("conversion.json").contains("\"replaced\":[[0,\"conversion/solver-0000.toml\"],[1,\"conversion/solver-0001.toml\"]]"), "{}", read("conversion.json"));
+    // refused, with nothing changed: another grid, a network, no such part, a plan the options do not give
+    let (now, small, net) = (read("plan.json"), dir.join("small.toml"), dir.join("nn.dynm"));
+    std::fs::write(&small, "[problem]\nkind = \"heat\"\ngrid = [3]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n[coefficients]\nalpha = 0.5\n").unwrap();
+    std::fs::write(&net, b"DYNM").unwrap();
+    for (solver, part, code) in [(&small, "0", "E_INTERFACE_MISMATCH"), (&net, "0", "E_MODE_UNSUPPORTED"), (&solver, "2", "E_BAD_INPUT")] {
+        assert_eq!(run(&["replace", s(&out), "--part", part, "--solver", s(solver)]).unwrap_err().code.as_str(), code);
+        assert_eq!(read("plan.json"), now);
+    }
+    std::fs::write(out.join("conversion.json"), read("conversion.json").replace("seed=3", "seed=4")).unwrap();
+    assert_eq!(run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    // the files the options name, the data and the device map, are kept: the originals may be gone
+    let (map, data) = (dir.join("map.yaml"), dir.join("inputs.txt"));
+    let rows: Vec<String> = common::numbers_in(7, 16 * 24, -1.0, 1.0).chunks(24).map(|x| x.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ")).collect();
+    std::fs::write(&data, rows.join("\n")).unwrap();
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let from_file = dir.join("from-file");
+    let mut args = vec!["partition", s(&solver), "--devices", s(&map), "-o", s(&from_file)];
+    args.extend(options[2..].iter().map(|&o| match o {
+        "--data-gen" => "--data",
+        "seed=3,count=16" => s(&data),
+        o => o,
+    }));
+    run(&args).unwrap();
+    std::fs::remove_file(&map).unwrap();
+    std::fs::remove_file(&data).unwrap();
+    run(&["replace", s(&from_file), "--part", "1", "--solver", s(&solver)]).unwrap();
+    run(&["verify", s(&from_file)]).unwrap();
+    // the output of an exact split is not a converted model
+    let exact = dir.join("exact");
+    run(&["partition", s(&solver), "--devices", "2", "-o", s(&exact)]).unwrap();
+    assert_eq!(run(&["replace", s(&exact), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    let _ = std::fs::remove_dir_all(&dir);
 }

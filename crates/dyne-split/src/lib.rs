@@ -138,6 +138,7 @@ pub mod fallback;
 pub mod fallback_ort;
 #[cfg(feature = "std")]
 pub mod opgrain;
+#[cfg(feature = "std")]
 pub mod operator_train;
 #[cfg(feature = "std")]
 pub mod opgraph;

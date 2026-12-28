@@ -155,9 +155,9 @@ pub fn find(bytes: &[u8]) -> SplitResult<Vec<FallbackBlock>> {
 }
 
 fn read(path: &std::path::Path) -> SplitResult<Model> {
-    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
-    // weights the model keeps in separate files are found next to it
-    Model::parse_in(&bytes, path.parent())
+    // large weights are not read: only their shapes and types count here
+    let limit = crate::opgraph::LEAVE_BYTES;
+    Model::parse_leaving(&crate::numbers::leave_weights(path, limit)?, path.parent(), Some(limit))
 }
 
 /// [`find`] for a model file; weights the model keeps in separate files (ONNX's external data) are read from
@@ -313,12 +313,12 @@ pub(crate) fn find_in(model: &Model) -> SplitResult<Vec<FallbackBlock>> {
         for &k in &nodes {
             let n = &model.nodes[k];
             for i in n.inputs.iter().filter(|i| !i.is_empty()) {
-                if let Some(t) = model.constants.get(i) {
-                    let elements = t.dims.iter().product::<usize>() as u64;
+                if let Some((dtype, dims)) = model.stored(i) {
+                    let elements = dims.iter().product::<usize>() as u64;
                     block.compute += 2 * elements;
                     if !block.weights.contains(i) {
                         block.weights.push(i.clone());
-                        block.weight_bytes += elements * stored_element_bytes(t);
+                        block.weight_bytes += elements * stored_element_bytes(dtype);
                     }
                 } else if !producer.get(i.as_str()).is_some_and(|p| inside.contains(p)) && !block.inputs.contains(i) {
                     block.inputs.push(i.clone());
@@ -395,20 +395,20 @@ fn output_shape(n: &crate::onnx_run::Node, output: usize, inputs: &[Option<&Type
 pub(crate) fn size(model: &Model, block: &mut FallbackBlock, known: &BTreeMap<String, Typed>) -> SplitResult<Vec<Typed>> {
     let mut values: BTreeMap<&str, Typed> = known.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     for name in &block.weights {
-        let t = &model.constants[name];
-        let elem = match t.dtype {
+        let (dtype, dims) = model.stored(name).ok_or_else(|| SplitError::bad_input("fallback", format!("a block names the weight {name} and the model does not store it")))?;
+        let elem = match dtype {
             crate::onnx_run::Dtype::F32 => 1,
             crate::onnx_run::Dtype::F64 => 11,
             crate::onnx_run::Dtype::I64 => 7,
         };
-        values.insert(name.as_str(), (t.dims.clone(), elem));
+        values.insert(name.as_str(), (dims.to_vec(), elem));
     }
     (block.activation_bytes, block.compute) = (0, 0);
     for &k in &block.nodes {
         let n = &model.nodes[k];
         for i in n.inputs.iter() {
-            if let Some(t) = model.constants.get(i) {
-                block.compute += 2 * t.dims.iter().product::<usize>() as u64;
+            if let Some((_, dims)) = model.stored(i) {
+                block.compute += 2 * dims.iter().product::<usize>() as u64;
             }
         }
         for (j, o) in n.outputs.iter().enumerate().filter(|(_, o)| !o.is_empty()) {
@@ -433,8 +433,8 @@ pub(crate) fn size(model: &Model, block: &mut FallbackBlock, known: &BTreeMap<St
     block.outputs.iter().map(|o| values.get(o.as_str()).cloned().ok_or_else(|| SplitError::dynamic_shape(o.clone()))).collect()
 }
 
-fn stored_element_bytes(t: &Tensor) -> u64 {
-    match t.dtype {
+fn stored_element_bytes(dtype: crate::onnx_run::Dtype) -> u64 {
+    match dtype {
         crate::onnx_run::Dtype::F32 => 4,
         crate::onnx_run::Dtype::F64 | crate::onnx_run::Dtype::I64 => 8,
     }

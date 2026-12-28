@@ -104,7 +104,8 @@ fn a_split_that_holds_inference_can_be_too_small_for_training() {
     assert!(d.contains("\"required_bytes\":") && d.contains("\"available_bytes\":"), "{d}");
     // a larger batch needs more: the amount of kept values grows with it
     assert!(training_memory(&net, 64, Optimizer::Sgd).activations == 4 * training_memory(&net, 16, Optimizer::Sgd).activations);
-    assert!(partition_for_training(&net, &two_devices(2 * with_training), &settings, rate, 16, Optimizer::Sgd).is_ok());
+    let plan = partition_for_training(&net, &two_devices(2 * with_training), &settings, rate, 16, Optimizer::Sgd).unwrap().plan;
+    assert_eq!((plan.task.as_str(), plan.guarantees.training.as_deref()), ("train", Some("bit_exact")));
 
     // with enough memory: every part's memory includes what its units keep for the backward pass
     let roomy = two_devices(2 * with_training);

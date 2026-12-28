@@ -124,3 +124,25 @@ fn a_block_whose_output_has_no_declared_shape_is_refused() {
     let bare = model_with(&nodes, &[], &inputs, &["y"], true, 17);
     assert_eq!(OpGraph::from_onnx_with_fallback(&bare, None, &[], &blocks).unwrap_err().code, ErrorCode::DynamicShape);
 }
+
+#[test]
+fn a_blocks_large_weight_stays_in_the_file_and_the_block_is_the_same() {
+    // the slope takes 1 MiB, the size from which a weight is left in the file
+    let n = 1usize << 18;
+    let nodes = [node("PRelu", &["x", "slope"], "p", &[]), node("Relu", &["p"], "y", &[])];
+    let dims = [Some(1), Some(n)];
+    let bytes = model_declaring(&nodes, &[tensor("slope", &[1, n], &numbers(1, n), false)], &[Input { name: "x", int: false, dims: &dims }], &["y"], &[("p", &[1, n])], false, 17);
+    let path = std::env::temp_dir().join(format!("dyne-fallback-left-{}.onnx", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let blocks = fallback::find(&bytes).unwrap();
+    assert_eq!(blocks[0].weight_bytes, 4 * n as u64);
+    assert_eq!(fallback::find_file(&path).unwrap(), blocks);
+    let held = OpGraph::from_onnx_with_fallback(&bytes, None, &[], &blocks).unwrap();
+    let left = OpGraph::from_onnx_file_with_fallback(&path, &[], &blocks).unwrap();
+    assert!(left.leaves_weights() && !held.leaves_weights());
+    assert_eq!(left.fallback, held.fallback);
+    assert_eq!(left.points(), held.points());
+    // the file itself is not one of the separate files of its weights
+    assert!(OpGraph::external_files_of(&path).unwrap().is_empty());
+    std::fs::remove_file(&path).unwrap();
+}
