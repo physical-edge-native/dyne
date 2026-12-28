@@ -351,7 +351,7 @@ pub fn check_gradients(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], h: f6
     let loss_with = |v: usize, e: usize, delta: f64| {
         let mut bumped = g.clone();
         if let Kind::Const { data, .. } = &mut bumped.values[v].kind {
-            data[e] += delta;
+            data.held_mut().unwrap()[e] += delta;
         }
         sgd_step(&bumped, inputs, targets, 0.0).unwrap().loss
     };

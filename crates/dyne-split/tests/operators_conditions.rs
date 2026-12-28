@@ -159,14 +159,14 @@ fn whole_numbers_stored_in_the_model_are_computed_with_when_it_is_read() {
     let x = input(&[2, 1, 3], 1, true);
     let y = &infer(&g, &[x.clone()]).unwrap()[0];
     assert_eq!((y.dims.as_slice(), &y.data), (&[1usize, 6][..], &x.data));
-    // refused: a division by zero, a result beyond 53 bits, whole numbers known only at run time
+    // refused: a division by zero, a result beyond 53 bits, a division of whole numbers known only at run time
     let refused = |op: &str, a: i64, b: i64| {
         let nodes = [node(op, &["a", "b"], "s", &[]), node("Reshape", &["x", "s"], "y", &[])];
         OpGraph::from_onnx(&model(&nodes, &[one("a", a), one("b", b)], &[2, 1, 3], true), &[]).unwrap_err().code
     };
     assert_eq!(refused("Div", 6, 0), ErrorCode::BadInput);
     assert_eq!(refused("Mul", 1 << 40, 1 << 40), ErrorCode::BadInput);
-    let given = model_typed(&[node("Add", &["n", "two"], "m", &[]), node("Cast", &["m"], "y", &[int_attr("to", 11)])], &[one("two", 2)], &[("n", 7, &[3])], &["y"], true, 13);
+    let given = model_typed(&[node("Div", &["n", "two"], "m", &[]), node("Cast", &["m"], "y", &[int_attr("to", 11)])], &[one("two", 2)], &[("n", 7, &[3])], &["y"], true, 13);
     assert_eq!(OpGraph::from_onnx(&given, &[]).unwrap_err().code, ErrorCode::UnsupportedDtype);
 }
 
@@ -185,4 +185,83 @@ fn a_where_between_whole_numbers_chosen_at_run_time() {
 /// The numbers of the model's one parameter.
 fn tensor_rows(g: &OpGraph) -> Vec<f64> {
     g.stored(g.params[0]).unwrap()
+}
+
+#[test]
+fn the_axis_of_a_running_sum_given_at_run_time() {
+    // as 32-bit and as 64-bit whole numbers; the node evaluator takes any tensor, a split graph one with one axis
+    let of = |elem_type: u64, dims: &[usize]| model_typed(&[node("CumSum", &["x", "axis"], "y", &[])], &[], &[("x", 11, dims), ("axis", elem_type, &[])], &["y"], true, 14);
+    let x = Tensor::new(Dtype::F64, vec![4], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let rows = Tensor::new(Dtype::F64, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    for elem_type in [6, 7] {
+        let evaluator = |dims: &[usize]| dyne_split::onnx_run::Model::from_bytes(&of(elem_type, dims)).unwrap();
+        assert_eq!(evaluator(&[4]).run(&[x.clone(), ints(&[], &[0.0])]).unwrap()[0].data, [1.0, 3.0, 6.0, 10.0]);
+        assert_eq!(evaluator(&[2, 2]).run(&[rows.clone(), ints(&[], &[0.0])]).unwrap()[0].data, [1.0, 2.0, 4.0, 6.0]);
+        assert_eq!(evaluator(&[2, 2]).run(&[rows.clone(), ints(&[], &[1.0])]).unwrap()[0].data, [1.0, 3.0, 3.0, 7.0]);
+        let g = OpGraph::from_onnx(&of(elem_type, &[4]), &[]).unwrap();
+        assert_eq!(infer(&g, &[x.clone(), ints(&[], &[0.0])]).unwrap()[0].data, [1.0, 3.0, 6.0, 10.0]);
+        assert_eq!(OpGraph::from_onnx(&of(elem_type, &[2, 2]), &[]).unwrap_err().code, ErrorCode::DynamicShape);
+    }
+}
+
+/// Positions counted from a mask, as exported language models compute them: the running sum of the mask minus 1,
+/// used to look numbers up. In a 32-bit model the whole numbers stay exact beyond 2^24.
+#[test]
+fn whole_numbers_known_at_run_time_are_exact_and_have_no_gradient() {
+    let nodes = [
+        node("Cast", &["mask"], "m", &[int_attr("to", 7)]),
+        node("CumSum", &["m", "axis"], "count", &[]),
+        node("Sub", &["count", "one"], "position", &[]),
+        node("Gather", &["table", "position"], "looked", &[]),
+        node("ReduceSum", &["m", "axes"], "real", &[int_attr("keepdims", 1)]),
+        node("ReduceMin", &["position"], "least", &[ints_attr("axes", &[1])]),
+        node("Add", &["real", "large"], "sum", &[]),
+        node("Mul", &["sum", "three"], "product", &[]),
+        node("Sub", &["product", "least"], "whole", &[]),
+        node("Cast", &["position"], "p", &[int_attr("to", 1)]),
+        node("Unsqueeze", &["p", "last"], "pu", &[]),
+        node("Mul", &["looked", "pu"], "y", &[]),
+    ];
+    let one = |name: &str, v: i64| int_tensor(name, &[1], &[v]);
+    let constants = [int_tensor("axis", &[], &[1]), int_tensor("one", &[], &[1]), one("axes", 1), one("large", 1 << 25), one("three", 3), one("last", -1), tensor("table", &[5, 2], &numbers(1, 10), false)];
+    let g = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("mask", 9, &[1, 4])], &["y"], false, 13), &[]).unwrap();
+    let mask = ints(&[1, 4], &[1.0, 1.0, 0.0, 1.0]);
+    let t = input(&[1, 4, 2], 2, false);
+    let y = check_split(&g, &[mask.clone()], &[t.clone()]);
+    // positions 0, 1, 1, 2
+    let table = tensor_rows(&g);
+    let want: Vec<f64> = [0usize, 1, 1, 2].iter().flat_map(|&p| [table[2 * p] * p as f64, table[2 * p + 1] * p as f64]).map(|v| f64::from(v as f32)).collect();
+    assert_eq!(y[0].data, want);
+    // the row read with position 0 gets a gradient of 0, rows 3 and 4 are not read
+    let step = sgd_step(&g, &[mask.clone()], &[t], 0.1).unwrap();
+    assert_eq!(step.gradients[0].data.iter().map(|&v| v != 0.0).collect::<Vec<_>>(), [false, false, true, true, true, true, false, false, false, false]);
+
+    // (3 + 2^25) * 3 - 0 is odd: 32-bit numbers do not hold it
+    let g = OpGraph::from_onnx(&model_typed(&nodes[..9], &constants, &[("mask", 9, &[1, 4])], &["whole"], false, 13), &[]).unwrap();
+    let whole = infer(&g, &[mask.clone()]).unwrap().remove(0);
+    assert_eq!((whole.dtype, whole.data), (Dtype::I64, vec![100663305.0]));
+    // the node evaluator gives the same
+    let m = dyne_split::onnx_run::Model::from_bytes(&model_typed(&nodes[..9], &constants, &[("mask", 9, &[1, 4])], &["whole"], false, 13)).unwrap();
+    assert_eq!(m.run(&[mask]).unwrap()[0].data, [100663305.0]);
+}
+
+/// A 32-bit model with a part in 64 bits (a time embedding): the whole model is computed in the format of its inputs
+/// and weights, and the nodes that ask for the other format are named.
+#[test]
+fn a_part_in_the_other_format_is_computed_in_the_models_and_named() {
+    let nodes = [
+        node("Constant", &[], "k", &[tensor_attr("value", &tensor("", &[1], &[0.1], true))]),
+        node("Cast", &["x"], "wide", &[int_attr("to", 11)]),
+        node("Mul", &["wide", "k"], "p", &[]),
+        node("Cast", &["p"], "back", &[int_attr("to", 1)]),
+        node("Add", &["back", "w"], "y", &[]),
+    ];
+    let g = OpGraph::from_onnx(&model(&nodes, &[tensor("w", &[3], &[1.0, 2.0, 3.0], false)], &[3], false), &[]).unwrap();
+    assert_eq!((g.format, g.other_format.len()), (dyne_split::num::Format::F32, 2));
+    let x = input(&[3], 1, false);
+    let want: Vec<f64> = x.data.iter().zip([1.0f32, 2.0, 3.0]).map(|(&v, w)| f64::from(v as f32 * 0.1f32 + w)).collect();
+    assert_eq!(infer(&g, &[x]).unwrap()[0].data, want);
+    // a model without such nodes names none
+    let plain = OpGraph::from_onnx(&model(&[node("Add", &["x", "w"], "y", &[])], &[tensor("w", &[3], &[1.0, 2.0, 3.0], false)], &[3], false), &[]).unwrap();
+    assert!(plain.other_format.is_empty());
 }

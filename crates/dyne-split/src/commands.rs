@@ -284,10 +284,9 @@ impl Input {
     /// [`Input::read_onnx`] for a model with parts that another runtime runs: `blocks` are those parts
     /// ([`crate::fallback::find_file`] of the same file).
     pub fn read_onnx_with(path: &Path, shapes: &[(String, Vec<usize>)], blocks: &[crate::fallback::FallbackBlock]) -> Result<Input, SplitError> {
-        let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
         let read = |shapes: &[(String, Vec<usize>)]| {
             let borrowed: Vec<(&str, &[usize])> = shapes.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
-            crate::opgraph::OpGraph::from_onnx_with_fallback(&bytes, path.parent(), &borrowed, blocks)
+            crate::opgraph::OpGraph::from_onnx_file_with_fallback(path, &borrowed, blocks)
         };
         let mut shapes = shapes.to_vec();
         let graph = loop {
@@ -855,9 +854,8 @@ fn write_staged(staged: StagedDir, input: &Input, devices: &DeviceMapInput, part
                     if let Some(units) = input.unit_of_point()? {
                         staged.write(crate::opgrain::UNITS_FILE, crate::opgrain::units_text(&units).as_bytes())?;
                     }
-                    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
                     let beside = path.parent().unwrap_or(Path::new("."));
-                    (path, crate::opgraph::OpGraph::external_files(&bytes)?.into_iter().map(|rel| (beside.join(&rel), PathBuf::from(rel))).collect())
+                    (path, crate::opgraph::OpGraph::external_files_of(path)?.into_iter().map(|rel| (beside.join(&rel), PathBuf::from(rel))).collect())
                 }
                 _ => unreachable!("matched above"),
             };

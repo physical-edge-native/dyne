@@ -369,18 +369,19 @@ impl Model {
 
     /// Every part's summary of the values `u`: it reads the part's own places only.
     pub fn summaries(&self, u: &[f64]) -> Vec<Vec<f64>> {
+        (0..self.parts).map(|p| self.summary_of(p, u)).collect()
+    }
+
+    /// The summary of part `p`, from the values of its own places in `u`.
+    pub fn summary_of(&self, p: usize, u: &[f64]) -> Vec<f64> {
         let n = self.format;
-        (0..self.parts)
-            .map(|p| {
-                let own = self.places_of(p);
-                let count = n.round(own.len().max(1) as f64);
-                let ci = self.values_in;
-                (0..self.summary.dim)
-                    .map(|k| {
-                        let row = &self.summary.projection[k * ci..(k + 1) * ci];
-                        n.div(n.sum(own.iter().flat_map(|&i| row.iter().zip(&u[i * ci..(i + 1) * ci]).map(move |(&w, &v)| n.mul(w, v)))), count)
-                    })
-                    .collect()
+        let own = self.places_of(p);
+        let count = n.round(own.len().max(1) as f64);
+        let ci = self.values_in;
+        (0..self.summary.dim)
+            .map(|k| {
+                let row = &self.summary.projection[k * ci..(k + 1) * ci];
+                n.div(n.sum(own.iter().flat_map(|&i| row.iter().zip(&u[i * ci..(i + 1) * ci]).map(move |(&w, &v)| n.mul(w, v)))), count)
             })
             .collect()
     }

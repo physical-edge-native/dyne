@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use dyne_split::commands::main;
+use dyne_split::sn::command;
 
 #[allow(dead_code)]
 mod common;
@@ -136,6 +137,21 @@ fn recorded(samples: usize) -> String {
 
 const IMAGE: &str = "input image 1 4 4 2   # 2 by 2 patches\noutput image 1 4 4 2\noutput none 1\n";
 
+/// An ONNX file of one node with an unknown operator, one 32-bit input `x` and one output `y` of these shapes.
+fn declaring(x: &[u8], y: Option<&[u8]>) -> Vec<u8> {
+    fn field(number: u8, content: &[u8]) -> Vec<u8> {
+        assert!(content.len() < 128);
+        [&[number << 3 | 2, content.len() as u8], content].concat()
+    }
+    let value = |name: &str, shape: Option<&[u8]>| {
+        let dims: Vec<u8> = shape.unwrap_or(&[]).iter().flat_map(|&d| field(1, &[8, d])).collect();
+        let shape = if shape.is_some() { field(2, &dims) } else { Vec::new() };
+        [field(1, name.as_bytes()), field(2, &field(1, &[&[8, 1][..], &shape].concat()))].concat()
+    };
+    let node = common::node("NoSuchOperator", &["x"], "y", &[]);
+    field(7, &[field(1, &node), field(11, &value("x", Some(x))), field(12, &value("y", y))].concat())
+}
+
 #[test]
 fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
     let dir = scratch("onnx");
@@ -151,6 +167,29 @@ fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
     let text = with(&["--places", "2x2", "--elements-file", s(&elements), "--data", s(&data)]).unwrap();
     assert!(text.contains("kind structure_native") && text.contains("threshold none), 60 training steps"), "{text}");
     assert!(std::fs::read_to_string(out.join("plan.json")).unwrap().contains("\"kind\":\"structure_native\""));
+    // the same from the declarations of the inputs and outputs alone: an operator nobody knows is no hindrance,
+    // and every part gets the same bytes
+    let strange = dir.join("strange.onnx");
+    std::fs::write(&strange, declaring(&[1, 16], Some(&[17]))).unwrap();
+    let settings = dyne_split::commands::PartitionSettings { ai_mode: "structure-native".to_string(), ..Default::default() };
+    let devices = dyne_split::device_map::DeviceMapInput::from_nodes(2).unwrap();
+    let options = [("--places", "2x2"), ("--elements-file", s(&elements)), ("--data", s(&data)), ("--metric-threshold", "none"), ("--max-steps", "60")];
+    let other = dir.join("other");
+    let convert = |path: &Path, options: &[(&str, &str)], settings: &dyne_split::commands::PartitionSettings| command::from_onnx_file(path, options, &[], &devices, settings, &other);
+    assert!(convert(&strange, &options, &settings).unwrap().unwrap().contains("kind structure_native"));
+    for file in ["parts/part-0001.weights.json", "global.json", "layout.json"] {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), std::fs::read(other.join(file)).unwrap(), "{file}");
+    }
+    assert!(std::fs::read_to_string(other.join("original.json")).unwrap().contains("\"outputs\":17"));
+    // not asked for: another way to split, another kind of file, no recorded pairs
+    assert_eq!(convert(&strange, &options, &Default::default()).unwrap(), None);
+    assert_eq!(convert(&elements, &options, &settings).unwrap(), None);
+    assert_eq!(convert(&strange, &options[..2], &settings).unwrap(), None);
+    // a file that does not say how many outputs it has, or whose numbers are not the pairs'
+    std::fs::write(&strange, declaring(&[1, 16], None)).unwrap();
+    assert_eq!(convert(&strange, &options, &settings).unwrap_err().code.as_str(), "E_DYNAMIC_SHAPE");
+    std::fs::write(&strange, declaring(&[1, 15], Some(&[17]))).unwrap();
+    assert_eq!(convert(&strange, &options, &settings).unwrap_err().code.as_str(), "E_BAD_INPUT");
     // without its places, or without the recorded outputs, it is refused
     for (more, place) in [
         (vec!["--elements-file", s(&elements), "--data", s(&data)], "--places"),
@@ -168,7 +207,7 @@ fn an_onnx_model_is_converted_by_the_command_from_recorded_pairs() {
 fn a_recorded_model_needs_no_file_and_its_outputs_may_differ_in_size() {
     use dyne_split::device_map::DeviceMapInput;
     use dyne_split::num::Format;
-    use dyne_split::sn::{command, data::one_minus_relative_l2, train::OutputScale};
+    use dyne_split::sn::{data::one_minus_relative_l2, train::OutputScale};
     let dir = scratch("recorded");
     let (elements, data) = (dir.join("elements.txt"), dir.join("pairs.txt"));
     std::fs::write(&elements, IMAGE).unwrap();

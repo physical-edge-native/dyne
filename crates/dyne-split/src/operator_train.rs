@@ -53,27 +53,27 @@ fn float_of(g: &OpGraph) -> Dtype {
 }
 
 /// The parameters of a model, in the order of [`OpGraph::params`].
-pub fn parameters(g: &OpGraph) -> Vec<Tensor> {
-    let of = |v: ValueId| {
+pub fn parameters(g: &OpGraph) -> SplitResult<Vec<Tensor>> {
+    let of = |v: ValueId| -> SplitResult<Tensor> {
         let data = match &g.values[v].kind {
-            Kind::Const { data, .. } => data.clone(),
+            Kind::Const { data, .. } => data.to_vec()?,
             _ => Vec::new(),
         };
-        Tensor { name: g.values[v].name.clone(), dtype: float_of(g), dims: g.values[v].dims.clone(), data }
+        Ok(Tensor { name: g.values[v].name.clone(), dtype: float_of(g), dims: g.values[v].dims.clone(), data })
     };
     g.params.iter().map(|&v| of(v)).collect()
 }
 
 /// The optimizer's state before the first step: zeros.
-pub fn optimizer_state(g: &OpGraph, optimizer: Optimizer) -> OptimizerState {
-    OptimizerState::new(optimizer, &as_network(g.format, &parameters(g)))
+pub fn optimizer_state(g: &OpGraph, optimizer: Optimizer) -> SplitResult<OptimizerState> {
+    Ok(OptimizerState::new(optimizer, &as_network(g.format, &parameters(g)?)))
 }
 
 /// The parameters after one step of the optimizer of `state` from `gradients`, and the state after it
 /// ([`crate::train::apply_update`]). Every number is updated from its own gradient and state alone, so on a split
 /// model each device does it for the parameters it keeps.
 pub fn apply_update(g: &OpGraph, gradients: &[Tensor], rate: f64, hyper: &Hyper, state: &OptimizerState) -> SplitResult<(Vec<Tensor>, OptimizerState)> {
-    let before = parameters(g);
+    let before = parameters(g)?;
     let (after, next) = crate::train::apply_update(&as_network(g.format, &before), &as_network(g.format, gradients), rate, hyper, state)?;
     let updated = before.into_iter().zip(after.layers).map(|(t, layer)| Tensor { data: layer.w, ..t }).collect();
     Ok((updated, next))
@@ -187,7 +187,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     );
     // the split run and, to compare, one device and (deterministic) the split run again, each from its own result
     let start = (**graph).clone();
-    let (mut model, mut state) = (start.clone(), optimizer_state(&start, optimizer));
+    let (mut model, mut state) = (start.clone(), optimizer_state(&start, optimizer)?);
     let (mut single_model, mut single_state) = (start.clone(), state.clone());
     let (mut again_model, mut again_state) = (start, state.clone());
     let mut losses = Vec::new();
@@ -246,7 +246,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     partitioned.plan.task = "train".to_string();
     partitioned.plan.guarantees.training = Some(guarantee.name().to_string());
 
-    let parameters_sha256 = digest(&parameters(&model));
+    let parameters_sha256 = digest(&parameters(&model)?);
     for (k, loss) in losses.iter().enumerate() {
         text += &format!("step {}: loss before the step {loss:e}\n", k + 1);
     }
