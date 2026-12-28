@@ -605,6 +605,16 @@ pub(crate) fn reconstructs(dir: &Path, plan: &PartitionPlan) -> Result<bool, Spl
     Ok(healing_of(dir, plan)?.0.recovery_in(&plan.mode) == Recovery::Reconstruct)
 }
 
+/// How a directory made for the loss of a device saves the parts' state; `None` for any other directory.
+pub(crate) fn saves_of(dir: &Path, plan: &PartitionPlan) -> Result<Option<crate::verify_rules::Saves>, SplitError> {
+    if !dir.join("healing.yaml").exists() {
+        return Ok(None);
+    }
+    let settings = healing_of(dir, plan)?.0;
+    let recovery = settings.recovery_in(&plan.mode);
+    Ok(Some(crate::verify_rules::Saves { settings, rollback: recovery == Recovery::Rollback, none: recovery == Recovery::None }))
+}
+
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
 /// a device without a fallback plan, and the settings its `plan` was split with.
 fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {

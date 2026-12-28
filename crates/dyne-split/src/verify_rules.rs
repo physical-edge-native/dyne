@@ -8,10 +8,10 @@
 //! ([`crate::matching::describe_assignment`]), on the graph and the device map in the output directory, so nothing
 //! the plan claims about itself is taken as given.
 //!
-//! Then the plan is built a second time, by [`crate::plan::build_plan`], from that evaluation and from the problem or
-//! model in the directory ([`Source`]), and what the given plan says is compared with it (`claims`): every part's
-//! memory and compute, every interface's exchange, and the guarantees. A guarantee that was made weaker is refused
-//! like one that was made stronger.
+//! Then the plan is made a second time, by [`crate::plan::partition_graph`] with the plan's own division given to it
+//! ([`Settings::given`]) and from the problem or model in the directory ([`Source`]), and the two are compared field by
+//! field, the words apart (`compare`). A guarantee that was made weaker is refused like one that was made stronger.
+//! What cannot be worked out again, the report names.
 //!
 //! The evaluation needs the settings of the split (a deadline, a memory share, a power budget). A plan holds only
 //! their hash. A split with other settings than its mode's defaults therefore writes them next to the plan
@@ -28,8 +28,8 @@ use std::vec::Vec;
 use crate::commands::PartitionSettings;
 use crate::coupling::CouplingGraph;
 use crate::error::{ErrorCode, SplitError};
-use crate::matching::{describe_assignment, Demand, Matching, Mode, Settings, Supply};
-use crate::plan::{PartitionPlan, PlanOptions, Stability};
+use crate::matching::{Mode, Settings, Supply};
+use crate::plan::{PartitionPlan, PlanOptions, Provenance, Stability, J};
 use crate::problem_file::ProblemFile;
 use crate::resource::Resource;
 use crate::sha256::sha256_hex;
@@ -143,7 +143,25 @@ pub struct Given<'a> {
     pub reconstructs: bool,
     /// The guarantee of the training steps the directory keeps, for the task `train`.
     pub training: Option<&'a str>,
+    /// `device.yaml`; `resource` is its state the plan was made for.
+    pub devices: &'a crate::device_map::DeviceMapInput,
+    /// For a plan prepared for the loss of a device: how state is saved.
+    pub saves: Option<&'a Saves>,
+    /// For the task `train`: what a step sends between the parts, from the part of every unit and the number of parts;
+    /// `None` when only a run can count it.
+    pub training_traffic: Option<&'a TrainingTraffic<'a>>,
 }
+
+/// How the parts' state is saved (`healing.yaml`).
+pub struct Saves {
+    pub settings: crate::heal::HealSettings,
+    /// In the plan's mode: going back to a save, or no saves at all.
+    pub rollback: bool,
+    pub none: bool,
+}
+
+/// See [`Given::training_traffic`]; the figures are those [`PartitionPlan::set_training`] takes.
+pub type TrainingTraffic<'a> = dyn Fn(&[usize], usize) -> Result<Option<Vec<(usize, usize, u64, u64)>>, SplitError> + 'a;
 
 /// Checks the plan against the mandatory rules; the result says what was checked. `E_PLAN_INVALID` with the rule
 /// and the place otherwise.
@@ -193,72 +211,149 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
         return Ok(format!("every part is on a device of its own, within its memory, and the guarantees are those the inputs give; the graph is too large to evaluate the other rules{unknown}"));
     };
 
-    // the units that are in no part (a global component, suspended units) are left out, as the split left them out
-    let mut out: Vec<crate::heal::Suspended> = Vec::new();
-    let left = plan.suspended.iter().map(|s| s.0).chain(plan.global.iter().flat_map(|g| g.units.iter().flat_map(|&(a, b)| a..=b)));
-    out.extend(left.map(|unit| crate::heal::Suspended { unit, reason: String::new(), text: String::new() }));
+    // the split again, by the code that made it, with the plan's own division given to it: everything the plan says
+    // is then compared with what its inputs give (REQ-IN-1)
+    let suspended: Vec<crate::heal::Suspended> = plan.suspended.iter().map(|(unit, reason, text)| crate::heal::Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
     let (rest, old);
-    let (graph, number): (&CouplingGraph, Vec<u64>) = if out.is_empty() {
+    let (split_graph, number): (&CouplingGraph, Vec<u64>) = if suspended.is_empty() {
         (graph, (0..graph.len() as u64).collect())
     } else {
-        (rest, old) = crate::suspend::without(graph, &out)?;
+        (rest, old) = crate::suspend::without(graph, &suspended)?;
         (&rest, old)
     };
-    let mut demand = Demand::from_graph(graph);
-    demand.received_in_units = given.received_in_units;
-    if matches!(given.source, Source::Direct) {
-        // distances are counted on the graph: every edge is one step
-        demand.edges.edit(|e| e.span = 1);
-    }
-    let device_graph = given.resource.graph_with(&settings.sharing);
-    let supply = Supply::from_device_graph(&device_graph);
+    let supply = Supply::from_device_graph(&given.resource.graph_with(&settings.sharing));
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
-    let numeric = |d: usize| crate::device_graph::target_numeric(supply.devices[d].numeric, if let Source::Model { dtype, .. } = given.source { *dtype } else { None });
-    if plan.mode == "realtime" && matches!(given.source, Source::Problem { .. }) && device_of.iter().any(|&d| matches!(numeric(d), crate::device_map::Numeric::Fixed { .. })) {
-        crate::plan::exchange_values(&mut demand);
-    }
+    let global_fields = split_graph.global_fields();
     let mut assignment = Vec::with_capacity(number.len());
-    for &u in &number {
+    for (x, &u) in split_graph.units().iter().zip(&number) {
+        // (the units of a field that is the global component are in no part)
+        if global_fields.contains(&x.field) {
+            continue;
+        }
         match device_of.get(part_of[u as usize]) {
             Some(&d) => assignment.push(d),
             None => return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part"))),
         }
     }
-    let evaluate = |supply: &Supply| -> Result<Matching, SplitError> {
-        describe_assignment(&demand, supply, &settings, &assignment).map_err(|e| {
-            if e.code == ErrorCode::PlanInvalid {
-                return e;
-            }
-            SplitError::plan_invalid(rule_of(e.code), "parts", format!("the split breaks a mandatory rule: {} ({})", e.message, e.code.as_str()))
-        })
-    };
-    // the plan again, from the evaluation; its units get the numbers of the whole graph
-    let again = |supply: &Supply| -> Result<(), SplitError> {
-        let matching = evaluate(supply)?;
-        if matches!(given.source, Source::Rebuilt) {
-            return rebuilt_claims(plan);
-        }
-        // (without the settings the evaluation leaves the realtime limits out, but the plan is one of its mode)
-        let built_with = Settings { mode: defaults_of(&plan.mode).mode, ..settings.clone() };
-        let mut expected = crate::plan::build_plan(&demand, supply, &built_with, &matching, &options_for(plan, given, known.as_ref(), graph)?)?.plan;
-        if !out.is_empty() {
-            crate::suspend::lift_plan(&mut expected, &number, &[], graph);
-        }
-        claims(plan, &expected, given, known.is_some())
-    };
-    // with a power budget the split was made over the fastest paths or those of least power
-    let mut result = again(&supply);
-    if result.is_err() && (settings.power_budget_w.is_some() || !settings.energy_weight.is_zero()) && again(&Supply::from_device_graph_least_power(&device_graph)).is_ok() {
-        result = Ok(());
+    // (without the settings the evaluation leaves the realtime limits out, but the plan is one of its mode)
+    let matcher = Settings { mode: defaults_of(&plan.mode).mode, given: Some(std::sync::Arc::new(assignment)), ..settings.clone() };
+    let mut provenance = Provenance { given_directly: matches!(given.source, Source::Direct), ..Provenance::default() };
+    if let Source::Problem { file, .. } = given.source {
+        provenance.template_sha256 = Some(file.template().sha256_hex());
+        provenance.instance_sha256 = Some(file.instance.sha256_hex());
     }
-    result?;
+    let mut devices = given.devices.with_observed(given.resource.clone());
+    devices.generated_from_nodes = plan.input.generated_device_yaml.as_ref().map(|_| given.resource.devices.len());
+    let made = crate::plan::partition_graph(split_graph, &devices, &matcher, &provenance, &options_for(plan, given, known.as_ref(), split_graph)?).map_err(|e| {
+        if e.code == ErrorCode::PlanInvalid {
+            return e;
+        }
+        SplitError::plan_invalid(rule_of(e.code), "parts", format!("the split breaks a mandatory rule: {} ({})", e.message, e.code.as_str()))
+    })?;
+    if matches!(given.source, Source::Rebuilt) {
+        rebuilt_claims(plan)?;
+        return Ok(format!("the split keeps the mandatory rules; the measure a converted model is judged by needs its data and was not worked out again{unknown}"));
+    }
+    let left_out = compare(plan, made, given, &number, &suspended, known.is_some())?;
     let guarantees = match given.source {
-        Source::Rebuilt => "; the measure a converted model is judged by needs its data and was not worked out again",
         Source::Problem { replaced: true, .. } => "; its figures and guarantees are those the inputs give, but for the replaced solver's stability",
         _ => "; its figures and guarantees are those the inputs give",
     };
-    Ok(format!("the split keeps the mandatory rules{guarantees}{unknown}"))
+    Ok(format!("the split keeps the mandatory rules{guarantees}{left_out}{unknown}"))
+}
+
+/// Compares the whole plan with `made`, the split its inputs give for its own division. The result says what could
+/// not be compared, beside the words (the decisions and the notes).
+fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'_>, number: &[u64], suspended: &[crate::heal::Suspended], known: bool) -> Result<String, SplitError> {
+    let mut made = made;
+    let graph = given.graph.expect("only called with a graph");
+    let mut not_compared: Vec<&str> = Vec::new();
+    // what is recorded after the split: the units left out, a training step's traffic, the saves
+    if let Some(saves) = &given.saves {
+        let share = settings_of(plan, given.settings)?.map_or((1, 1), |s| s.matcher.memory_share);
+        let on = if saves.none { std::vec![Vec::new(); made.plan.parts.len()] } else { crate::heal::checkpoint_devices(&made, given.resource, &saves.settings, share, saves.rollback)? };
+        for (p, on) in made.plan.parts.iter_mut().zip(on) {
+            p.checkpoint_on = on;
+        }
+    }
+    if !suspended.is_empty() {
+        crate::suspend::lift_plan(&mut made.plan, number, suspended, graph);
+    }
+    let mut want = made.plan;
+    want.input.graph_sha256 = plan.input.graph_sha256.clone();
+    if let Some(traffic) = given.training_traffic {
+        match traffic(&made.matching.part, plan.parts.len())? {
+            Some(t) => want.set_training(&t)?,
+            None => {
+                not_compared.push("the bytes of a training step, which `dyne train` measured");
+                for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
+                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed);
+                    w.exchange.direction = i.exchange.direction;
+                }
+            }
+        }
+    }
+    want.task = plan.task.clone();
+    want.guarantees.recovery = given.reconstructs.then(|| "approximate".to_string());
+    // parts another runtime runs: the graph's units say so, and then no bit is promised
+    if graph.units().iter().any(|u| u.requires.is_some()) {
+        want.guarantees.equivalence = "tolerance".to_string();
+        want.guarantees.equivalence_reference = None;
+        want.guarantees.equivalence_tolerance = crate::rational::Rational::new(crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1);
+        if !plan.fallback_blocks.is_empty() {
+            want.fallback_blocks = plan.fallback_blocks.clone();
+            not_compared.push("the nodes of the parts ONNX Runtime runs");
+        }
+    }
+    if matches!(given.source, Source::Problem { replaced: true, .. }) {
+        for (w, p) in want.parts.iter_mut().zip(&plan.parts) {
+            w.solver = p.solver.clone();
+        }
+        want.guarantees.stability = plan.guarantees.stability.clone();
+        want.guarantees.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
+        want.kind = want.structure_native.kind(want.keeps_the_original()).to_string();
+    }
+    // the files a part is in are compared by their hashes, and the fallback plans are checked one by one
+    for (w, p) in want.parts.iter_mut().zip(&plan.parts) {
+        (w.artifact, w.artifact_sha256) = (p.artifact.clone(), p.artifact_sha256.clone());
+    }
+    (want.fallbacks, want.single_points) = (plan.fallbacks.clone(), plan.single_points.clone());
+    // the settings' hash was compared with their file
+    want.input.config_sha256 = plan.input.config_sha256.clone();
+    if !known {
+        want.guarantees.equivalence_tolerance = plan.guarantees.equivalence_tolerance;
+        want.networks = plan.networks.clone();
+        for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
+            (w.exchange.per_step, w.transfer_s) = (i.exchange.per_step, i.transfer_s);
+        }
+        not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
+    }
+    // the words
+    (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
+    claims(plan, &want)?;
+    if let Some((place, said, is)) = first_difference(&plan.json(), &want.json(), String::new()) {
+        return Err(SplitError::plan_invalid("REQ-PLAN-1", place, format!("the plan says {said}, its inputs give {is}")));
+    }
+    Ok(if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) })
+}
+
+/// The first place where two JSON values differ, with what stands there in each.
+fn first_difference(a: &J, b: &J, place: String) -> Option<(String, String, String)> {
+    let shown = |j: &J| {
+        let text = j.text();
+        if text.chars().count() > 200 { text.chars().take(200).chain("...".chars()).collect() } else { text }
+    };
+    match (a, b) {
+        (J::Obj(x), J::Obj(y)) if x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.0 == q.0) => {
+            x.iter().zip(y).find_map(|(p, q)| first_difference(&p.1, &q.1, if place.is_empty() { p.0.to_string() } else { format!("{place}.{}", p.0) }))
+        }
+        (J::Arr(x), J::Arr(y)) if x.len() == y.len() => x.iter().zip(y).enumerate().find_map(|(i, (p, q))| first_difference(p, q, format!("{place}[{i}]"))),
+        _ => {
+            let (said, is) = (shown(a), shown(b));
+            (a != b).then_some((place, said, is))
+        }
+    }
 }
 
 /// What the plan is built with, from the directory's inputs alone.
@@ -310,11 +405,9 @@ fn rebuilt_claims(plan: &PartitionPlan) -> Result<(), SplitError> {
     differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().map(|_| "f64"))
 }
 
-/// What `plan` says against `expected`, the plan its own inputs give. Left out: what a run or another command adds
-/// (the bytes of a training step, a replaced solver), and with unknown settings the tolerances they set.
-fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, known: bool) -> Result<(), SplitError> {
-    let replaced = matches!(given.source, Source::Problem { replaced: true, .. });
-    let training = plan.task == "train";
+/// What `plan` says against `expected`, the plan its own inputs give: the claims that belong to a rule, which the error
+/// names. [`compare`] looks at all the rest.
+fn claims(plan: &PartitionPlan, expected: &PartitionPlan) -> Result<(), SplitError> {
     differs("REQ-PLAN-1", "parts".to_string(), &plan.parts.len(), &expected.parts.len())?;
     for (p, e) in plan.parts.iter().zip(&expected.parts) {
         let at = |what: &str| format!("parts[{}].{what}", p.id);
@@ -324,9 +417,7 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
         differs("REQ-PLAN-1", at("compute"), &p.compute, &e.compute)?;
         differs("REQ-ST-5", at("substeps"), &p.substeps, &e.substeps)?;
         differs("REQ-MAP-3", at("target"), &p.target, &e.target)?;
-        if !replaced {
-            differs("REQ-HY-1", at("solver"), &p.solver, &e.solver)?;
-        }
+        differs("REQ-HY-1", at("solver"), &p.solver, &e.solver)?;
     }
     differs("REQ-EXC-1", "interfaces".to_string(), &plan.interfaces.len(), &expected.interfaces.len())?;
     for (i, e) in plan.interfaces.iter().zip(&expected.interfaces) {
@@ -341,46 +432,28 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan, given: &Given<'_>, kno
         differs("REQ-EXC-1", at("exchange.halo_width"), &i.exchange.halo_width, &e.exchange.halo_width)?;
         differs("REQ-EXC-1", at("exchange.period_steps"), &i.exchange.period_steps, &e.exchange.period_steps)?;
         differs("REQ-SP-3", at("exchange.form"), &i.exchange.form, &e.exchange.form)?;
-        if known {
-            differs("REQ-EXC-1", at("exchange.per_step"), &i.exchange.per_step, &e.exchange.per_step)?;
-        }
-        if !training {
-            differs("REQ-EXC-1", at("exchange.direction"), &i.exchange.direction, &e.exchange.direction)?;
-            differs("REQ-EXC-1", at("exchange.bytes_a_to_b"), &i.exchange.bytes_a_to_b, &e.exchange.bytes_a_to_b)?;
-            differs("REQ-EXC-1", at("exchange.bytes_b_to_a"), &i.exchange.bytes_b_to_a, &e.exchange.bytes_b_to_a)?;
-            differs("REQ-EXC-1", at("bytes"), &i.bytes, &e.bytes)?;
-            differs("REQ-MAP-6", at("power_w"), &i.power_w, &e.power_w)?;
-        }
+        differs("REQ-EXC-1", at("exchange.per_step"), &i.exchange.per_step, &e.exchange.per_step)?;
+        differs("REQ-EXC-1", at("exchange.direction"), &i.exchange.direction, &e.exchange.direction)?;
+        differs("REQ-EXC-1", at("exchange.bytes_a_to_b"), &i.exchange.bytes_a_to_b, &e.exchange.bytes_a_to_b)?;
+        differs("REQ-EXC-1", at("exchange.bytes_b_to_a"), &i.exchange.bytes_b_to_a, &e.exchange.bytes_b_to_a)?;
+        differs("REQ-EXC-1", at("bytes"), &i.bytes, &e.bytes)?;
+        differs("REQ-MAP-6", at("power_w"), &i.power_w, &e.power_w)?;
     }
     // (whether there is a global component is checked with the component itself)
     let of_parts = |s: &crate::plan::StructureNative| (s.device_mapping, s.matching, s.neighbor_only);
     differs("REQ-SN-1", "structure_native (device_mapping, matching, neighbor_only)".to_string(), &of_parts(&plan.structure_native), &of_parts(&expected.structure_native))?;
-    let (g, mut want) = (&plan.guarantees, expected.guarantees.clone());
-    // parts another runtime runs: the graph's units say so, and then no bit is promised
-    let handed_over = given.graph.is_some_and(|graph| graph.units().iter().any(|u| u.requires.is_some()));
-    if handed_over {
-        want.equivalence = "tolerance".to_string();
-        want.equivalence_reference = None;
-        want.equivalence_tolerance = crate::rational::Rational::new(crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1);
-    }
-    if replaced {
-        want.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
-    }
-    differs("REQ-OPC-3", "fallback_blocks".to_string(), &!plan.fallback_blocks.is_empty(), &handed_over)?;
+    let (g, want) = (&plan.guarantees, &expected.guarantees);
+    differs("REQ-OPC-3", "fallback_blocks".to_string(), &!plan.fallback_blocks.is_empty(), &!expected.fallback_blocks.is_empty())?;
     differs("REQ-EX-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &want.equivalence)?;
     differs("REQ-EX-1", "guarantees.equivalence.reference".to_string(), &g.equivalence_reference, &want.equivalence_reference)?;
-    if known {
-        differs("REQ-EX-2", "guarantees.equivalence.tolerance".to_string(), &g.equivalence_tolerance, &want.equivalence_tolerance)?;
-    }
+    differs("REQ-EX-2", "guarantees.equivalence.tolerance".to_string(), &g.equivalence_tolerance, &want.equivalence_tolerance)?;
     differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion, &g.sums), &(&None, &None, &None))?;
     differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation, &want.conservation)?;
     if plan.mode == "realtime" && !plan.interfaces.is_empty() && g.stability.status == "verified" {
         return Err(SplitError::plan_invalid("REQ-ST-1", "guarantees.stability", format!("a realtime split is not verified: {}", crate::plan::LATE_VALUES)));
     }
-    if !replaced {
-        differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &want.stability)?;
-    }
-    differs("REQ-HEAL-3", "guarantees.recovery".to_string(), &g.recovery, &given.reconstructs.then(|| "approximate".to_string()))?;
+    differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &want.stability)?;
+    differs("REQ-HEAL-3", "guarantees.recovery".to_string(), &g.recovery, &want.recovery)?;
     differs("REQ-TASK-3", "guarantees.training".to_string(), &g.training, &want.training)?;
     differs("REQ-MAP-3", "guarantees.fixed_point".to_string(), &g.fixed_point, &want.fixed_point)?;
     differs("REQ-SP-7", "rounds".to_string(), &plan.rounds, &expected.rounds)?;

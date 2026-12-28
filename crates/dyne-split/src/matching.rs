@@ -522,11 +522,16 @@ pub struct Settings {
     /// With `parts = all`: how far a device's compute may be from its share by speed, as a fraction of that share
     /// (`(numerator, denominator)`; one tenth by default).
     pub balance_tolerance: (u64, u64),
+    /// Not a setting of a search: the split itself, as the device (its number in the supply) of every unit. The
+    /// matcher then only works out what it would record about that split, or the rule it breaks
+    /// ([`describe_assignment`]). For making a finished plan again (`dyne verify`); [`Settings::canonical`] leaves it
+    /// out.
+    pub given: Option<alloc::sync::Arc<Vec<usize>>>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, sharing: crate::device_graph::Sharing { wired: crate::device_graph::Share::PerPair, wireless: crate::device_graph::Share::Shared }, power_budget_w: None, energy_weight: Ratio::ZERO, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10) }
+        Settings { parts: Parts::All, mode: Mode::Exact, latency_factor: 10, deadline_s: None, sharing: crate::device_graph::Sharing { wired: crate::device_graph::Share::PerPair, wireless: crate::device_graph::Share::Shared }, power_budget_w: None, energy_weight: Ratio::ZERO, memory_share: (9, 10), exhaustive_limit: 20_000, refine_limit: 60_000, explain: true, balance_tolerance: (1, 10), given: None }
     }
 }
 
@@ -3538,6 +3543,9 @@ fn search_by_memory(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, Ma
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
+    if let Some(device) = &settings.given {
+        return describe_assignment(demand, supply, &Settings { given: None, explain: false, ..settings.clone() }, device);
+    }
     let e = match match_groups(demand, supply, settings, false) {
         Err(e) if e.code == crate::error::ErrorCode::InfeasibleMemory => e,
         other => return other,
@@ -3570,6 +3578,13 @@ pub(crate) fn formats_go_together(a: crate::device_map::Numeric, b: crate::devic
 /// Errors: `E_MODE_UNSUPPORTED` when only a split over devices of different formats keeps the rules; the error of
 /// [`match_split`] when none does.
 pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
+    if let Some(device) = &settings.given {
+        let mixed = settings.mode != Mode::Realtime && device.iter().any(|&d| d < supply.devices.len() && !formats_go_together(supply.devices[device[0]].numeric, supply.devices[d].numeric));
+        if mixed {
+            return Err(SplitError::plan_invalid("REQ-DET-2", "parts", "an exact split over devices whose number formats do not give the same bits"));
+        }
+        return match_split(demand, supply, settings);
+    }
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (d, x) in supply.devices.iter().enumerate().filter(|(_, x)| x.alive) {
         match groups.iter_mut().find(|g| formats_go_together(supply.devices[g[0]].numeric, x.numeric)) {
