@@ -331,7 +331,13 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         let e = main(&["replace", &s(&out), "--part", "0", option[0], option[1]]).unwrap_err();
         assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("inherit"), "{}", e.message);
     }
-    assert_ne!(main(&["run", &s(&out), "--input-seed", "2"]).unwrap(), main(&["run", &s(&out)]).unwrap());
+    // drawn inputs, by the seed (their statistics hold the values)
+    let values = |seed: &str| {
+        let stats = dir.join("stats.json");
+        main(&["run", &s(&out), "--input-seed", seed, "--stats", &s(&stats)]).unwrap();
+        std::fs::read_to_string(stats).unwrap()
+    };
+    assert_ne!(values("2"), values("3"));
     // a changed division stops the run; training instead of inheriting asks for data
     std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
     assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
