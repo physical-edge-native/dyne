@@ -51,6 +51,11 @@ fn both_guarantees(optimizer: &str) {
         // what went forward and back is on the interfaces, and the plan survives its file
         assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0)), "{}", three.text);
         assert_eq!(three.text.matches("bytes of gradient terms backward").count(), plan.interfaces.iter().filter(|i| i.training.is_some()).count());
+        // the split alone says the same as the steps
+        let mut wanted = settings(optimizer, guarantee);
+        wanted.task = "train".to_string();
+        assert_eq!(dyne_split::commands::partition(&source, &DeviceMapInput::from_nodes(3).unwrap(), &wanted).unwrap().plan.interfaces, plan.interfaces);
+        assert_eq!(three.difference, three.largest_difference);
         assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
         assert_eq!(one.parameters_sha256, three.parameters_sha256);
         assert_eq!(one.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(), three.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>());

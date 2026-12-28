@@ -313,6 +313,16 @@ impl Board {
         Ok(out)
     }
 
+    /// Whether the module takes messages and steps, in the form a run calls.
+    fn has_step(&mut self) -> Result<(), BoardsError> {
+        self.outbox()?;
+        let (store, inst) = (&self.store, &self.inst);
+        inst.get_typed_func::<(u32, u32), i32>(store, "dyne_inbox_write")
+            .and_then(|_| inst.get_typed_func::<(), i32>(store, "dyne_step"))
+            .map(|_| ())
+            .map_err(|e| BoardsError::Module(format!("{e}")))
+    }
+
     fn fuel(&self) -> u64 {
         self.store.get_fuel().unwrap_or(0)
     }
@@ -392,6 +402,23 @@ pub fn run_boards(wasm: &[u8], configs: &[BoardConfig], steps: u64, net: &NetOpt
     run_boards_schedule(wasm, configs, steps, net, &Schedule::default())
 }
 
+/// [`run_boards`] where every board has a module of its own (`wasms[b]` for board `b`), for parts whose solvers are
+/// different builds (a part's module that was replaced, REQ-OPS-2).
+pub fn run_boards_each(wasms: &[&[u8]], configs: &[BoardConfig], steps: u64, net: &NetOptions) -> Result<BoardsRun, BoardsError> {
+    if wasms.len() != configs.len() {
+        return Err(BoardsError::Module(format!("{} modules for {} boards", wasms.len(), configs.len())));
+    }
+    run_boards_of(wasms, configs, steps, net, &Schedule::default(), None, None)
+}
+
+/// Starts one board with its configuration, as a run does, and ends there: an error is why `wasm` cannot run it.
+pub fn start_board(wasm: &[u8], config: &BoardConfig) -> Result<(), BoardsError> {
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?;
+    let mut board = make_board(&engine, &module, config, config.idx, false)?;
+    board.has_step()
+}
+
 /// [`run_boards`] with boards leaving and rejoining by `schedule` (issue #417), the rule of
 /// [`crate::exec::run_schedule`]: a board that leaves at step L computes no step from L on and sends nothing tagged
 /// L or later, and its neighbours step without its messages for exactly those steps (`split-actor` then uses the
@@ -445,6 +472,19 @@ pub fn run_boards_on_radio(
     timing: Option<Timing>,
     radio: Option<Radio>,
 ) -> Result<BoardsRun, BoardsError> {
+    run_boards_of(&std::vec![wasm; configs.len()], configs, steps, net, schedule, timing, radio)
+}
+
+/// The run behind all of the above: board `b` is an instance of `wasms[b]`.
+fn run_boards_of(
+    wasms: &[&[u8]],
+    configs: &[BoardConfig],
+    steps: u64,
+    net: &NetOptions,
+    schedule: &Schedule,
+    timing: Option<Timing>,
+    radio: Option<Radio>,
+) -> Result<BoardsRun, BoardsError> {
     let radio = if timing.is_some() { radio } else { None };
     let channel = match &radio {
         Some(Radio::Shared(ch)) => Some(*ch),
@@ -483,7 +523,18 @@ pub fn run_boards_on_radio(
     } else {
         wasmi::Engine::default()
     };
-    let module = wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?;
+    // every different module once, and which one each board runs
+    let mut kinds: Vec<(&[u8], wasmi::Module)> = Vec::new();
+    let mut kind = Vec::with_capacity(wasms.len());
+    for &wasm in wasms {
+        kind.push(match kinds.iter().position(|(w, _)| *w == wasm) {
+            Some(k) => k,
+            None => {
+                kinds.push((wasm, wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?));
+                kinds.len() - 1
+            }
+        });
+    }
     let nb = configs.len();
     let mut boards = Vec::with_capacity(nb);
     // link id -> the boards at its two ends
@@ -492,7 +543,7 @@ pub fn run_boards_on_radio(
         for &(id, _) in &c.links {
             ends.entry(id).or_default().push(b);
         }
-        boards.push(make_board(&engine, &module, c, b, fuel)?);
+        boards.push(make_board(&engine, &kinds[kind[b]].1, c, b, fuel)?);
     }
     // the steps at which a board needs a link's message: when the board at its other end is present too
     let need = |b: usize, s: u64| configs[b].links.iter().filter(|&&(_, e)| schedule.present(e, s)).count();
@@ -521,7 +572,7 @@ pub fn run_boards_on_radio(
                     // away from step s: come back at the rejoin step as a new device, or stay away
                     let back = schedule.absent.iter().filter(|&&(d, l, _)| d == b && l <= s).filter_map(|&(_, _, r)| r).find(|&r| r > s);
                     let Some(r) = back else { break };
-                    let mut fresh = make_board(&engine, &module, &configs[b], b, fuel)?;
+                    let mut fresh = make_board(&engine, &kinds[kind[b]].1, &configs[b], b, fuel)?;
                     let code: i32 = fresh.call("dyne_set_step", r)?;
                     if code != 0 {
                         return Err(BoardsError::Init { board: b, code });

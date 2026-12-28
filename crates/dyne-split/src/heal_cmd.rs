@@ -1104,7 +1104,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
         text += &std::format!("equal to one device bit for bit: {}\n", if v { "yes" } else { "NO" });
     }
     if let Some(path) = &args.stats {
-        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: None, text: String::new() };
+        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: None, largest_difference: None, text: String::new() };
         // the statistics of any run under self-healing, with those of the training in front; it has no unit values
         let rest = stats_json(&stats, &record, &[], &plans);
         let rest = rest.replacen(&std::format!("\"values_sha256\":\"{}\"", crate::sha256::sha256_hex(&[])), &std::format!("\"values_sha256\":\"{sha}\""), 1);
@@ -1424,28 +1424,36 @@ fn form_of(description: &crate::json::Value) -> Option<Json> {
 /// description must exchange in the same form (the same `interfaces` and `global` as the one in place):
 /// `E_INTERFACE_MISMATCH` with the expected and the actual form otherwise, and nothing is changed. The plan's
 /// hash of that part is updated; no other file and no other hash changes.
+///
+/// A part on a microcontroller has a WebAssembly module instead; it is replaced by another module of that part
+/// ([`crate::part_module::check_replacement`]).
 pub fn replace(dir: &Path, part: usize, artifact: &Path) -> Result<String, SplitError> {
     let plan_path = dir.join("plan.json");
     let mut plan = PartitionPlan::from_json(&read(&plan_path)?)?;
     let Some(p) = plan.parts.get(part) else { return Err(bad("--part", std::format!("the plan has {} parts", plan.parts.len()))) };
     let Some(relative) = p.artifact.clone() else { return Err(bad("--part", "the plan has no descriptions of parts (a graph given directly)")) };
     let parse = |text: &str, place: &str| crate::json::parse(text).map_err(|_| bad(place, "not JSON")).and_then(|v| form_of(&v).ok_or_else(|| bad(place, "a part's description has `interfaces` and `global`")));
-    if relative.ends_with(".wasm") {
-        return Err(SplitError::mode_unsupported("replace", std::format!("part {part}'s artifact is a module for a microcontroller ({relative}), not a description; split again to change it")));
-    }
-    let old_text = read(&dir.join(&relative))?;
-    let new_text = read(artifact)?;
-    let expected = parse(&old_text, &relative)?;
-    let actual = parse(&new_text, &artifact.display().to_string())?;
-    if expected != actual {
-        return Err(SplitError::interface_mismatch(expected, actual));
-    }
+    let new = if relative.ends_with(".wasm") {
+        let bytes = |path: &Path| std::fs::read(path).map_err(|e| SplitError::io(path, &e));
+        let new = bytes(artifact)?;
+        crate::part_module::check_replacement(&bytes(&dir.join(&relative))?, &new)?;
+        new
+    } else {
+        let old_text = read(&dir.join(&relative))?;
+        let new_text = read(artifact)?;
+        let expected = parse(&old_text, &relative)?;
+        let actual = parse(&new_text, &artifact.display().to_string())?;
+        if expected != actual {
+            return Err(SplitError::interface_mismatch(expected, actual));
+        }
+        new_text.into_bytes()
+    };
     let before = p.artifact_sha256.clone().unwrap_or_default();
-    let after = crate::sha256::sha256_hex(new_text.as_bytes());
+    let after = crate::sha256::sha256_hex(&new);
     plan.parts[part].artifact_sha256 = Some(after.clone());
     // the description first: if the plan cannot be written, the old hash names a file that is gone, which
     // `dyne verify` reports
-    crate::error::write_file_atomic(dir.join(&relative), new_text.as_bytes())?;
+    crate::error::write_file_atomic(dir.join(&relative), &new)?;
     crate::error::write_file_atomic(&plan_path, plan.to_json().as_bytes())?;
     Ok(std::format!("part {part}: {relative} replaced; sha256 {before} -> {after}\n"))
 }
