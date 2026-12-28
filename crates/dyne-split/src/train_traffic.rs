@@ -103,6 +103,7 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     c.graph = CouplingGraph::new(c.graph.fields().to_vec(), c.graph.units().to_vec(), couplings)
         .and_then(|x| x.with_shared(c.graph.shared().to_vec()))
         .and_then(|x| x.with_sends(sends))
+        .and_then(|x| x.with_weights(c.graph.weights().to_vec()))
         .map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     Ok(c)
 }

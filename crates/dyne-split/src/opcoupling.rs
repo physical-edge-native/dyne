@@ -1175,6 +1175,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     // stored numbers: a tensor whose every element is read by one point only (a dense layer's rows), or that one
     // unit alone reads, is in the memory of the units that read it; any other is a shared block
     let mut shared = Vec::new();
+    let is_read: Vec<bool> = readers.iter().map(|r| !r.is_empty()).collect();
     for (v, value) in g.values.iter().enumerate() {
         let units = std::mem::take(&mut readers[v]);
         let bytes = bytes_of(v);
@@ -1238,6 +1239,19 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         .and_then(|g| g.with_sends(sends.iter().map(|s| crate::coupling::Sends::of_units(s.src, s.bytes, s.readers.iter().copied())).collect()))
         .map_err(graph_error)?;
     let graph = graph.with_held(held.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect()).map_err(graph_error)?;
+    // the stored numbers the units read, also inside a part another runtime runs; a block names its own
+    let in_blocks: BTreeSet<ValueId> = block_kernels.iter().map(|k| k.1).collect();
+    let elsewhere: BTreeSet<&str> = g.fallback.iter().flat_map(|b| b.weights.iter().map(|w| w.as_str())).collect();
+    let mut weights = Vec::new();
+    for (v, value) in g.values.iter().enumerate() {
+        if let Kind::Const { data, .. } = &value.kind {
+            let read = is_read[v] || elsewhere.contains(value.name.as_str());
+            if read && !value.int && !value.is_empty() && !in_blocks.contains(&v) {
+                weights.push(crate::coupling::StoredNumbers { count: value.len() as u64, dtype: g.format, sha256: data.sha256(g.format)? });
+            }
+        }
+    }
+    let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
     let unit_of_point = unit_of_point.into_iter().collect();
     Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training: terms.finish() })
