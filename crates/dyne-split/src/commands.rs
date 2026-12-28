@@ -268,9 +268,16 @@ impl Input {
     /// is still open; the other errors are [`crate::opgraph::OpGraph::from_onnx_file`]'s. Weights the model keeps
     /// in separate files are read from the model's directory.
     pub fn read_onnx(path: &Path, shapes: &[(String, Vec<usize>)]) -> Result<Input, SplitError> {
+        Input::read_onnx_with(path, shapes, &[])
+    }
+
+    /// [`Input::read_onnx`] for a model with parts that another runtime runs: `blocks` are those parts
+    /// ([`crate::fallback::find_file`] of the same file).
+    pub fn read_onnx_with(path: &Path, shapes: &[(String, Vec<usize>)], blocks: &[crate::fallback::FallbackBlock]) -> Result<Input, SplitError> {
+        let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
         let read = |shapes: &[(String, Vec<usize>)]| {
             let borrowed: Vec<(&str, &[usize])> = shapes.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
-            crate::opgraph::OpGraph::from_onnx_file(path, &borrowed)
+            crate::opgraph::OpGraph::from_onnx_with_fallback(&bytes, path.parent(), &borrowed, blocks)
         };
         let mut shapes = shapes.to_vec();
         let graph = loop {
@@ -322,7 +329,7 @@ impl Input {
     /// point `p`, and for another input.
     fn unit_of_point(&self) -> Result<Option<Vec<u64>>, SplitError> {
         Ok(match self {
-            Input::Operators { graph, grain, .. } if crate::opgrain::grain_of(graph, *grain)? != Grain::Element => self.coupling(None)?.map(|(_, c)| c.unit_of_point.clone()),
+            Input::Operators { graph, grain, .. } if !graph.fallback.is_empty() || crate::opgrain::grain_of(graph, *grain)? != Grain::Element => self.coupling(None)?.map(|(_, c)| c.unit_of_point.clone()),
             _ => None,
         })
     }
@@ -470,15 +477,14 @@ impl PartitionSettings {
         }
         match Input::read_onnx(path, &shapes) {
             // An operator Dyne has no implementation of. With `forbid`, and for training, that is the answer: every
-            // such operator is listed. With `auto` the operators may be handed to another runtime as blocks
-            // (fallback::require says whether they can, and stops with its own reason if not); a model with such
-            // blocks cannot be placed by this reading yet, so the list of operators is still what is reported.
+            // such operator is listed. With `auto` the operators are handed to another runtime as blocks, each one
+            // unit of the graph (fallback::require says whether they can, and stops with its own reason if not).
             Err(e) if e.code == crate::error::ErrorCode::UnsupportedOp && self.fallback == "auto" && self.task != "train" => {
-                match devices {
+                let blocks = match devices {
                     Some(d) => crate::fallback::require_file_on(path, policy, false, &d.resource()?.graph())?,
                     None => crate::fallback::require_file(path, policy, false)?,
                 };
-                Err(e)
+                Input::read_onnx_with(path, &shapes, &blocks)
             }
             other => other,
         }
@@ -621,6 +627,12 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         let coupling = &made.graph;
         let notes = vec![crate::opgrain::note(graph, grain, &made)];
         let plan_options = PlanOptions { model_dtype: Some(dtype_of(graph)), ..options("neural") };
+        if !made.fallback.is_empty() {
+            // parts of the model run by another runtime: each is one unit at every grain, placed where that runtime
+            // is, and the plan names them (W_FALLBACK)
+            let (part, _) = crate::fallback::partition(coupling, &made.fallback, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &plan_options)?;
+            return Ok(part);
+        }
         let mut part = partition_graph(coupling, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &plan_options)?;
         if train {
             part.plan.task = "train".to_string();
@@ -881,7 +893,7 @@ pub fn verify(dir: &Path) -> Result<String, SplitError> {
     if dir.join(crate::opgrain::UNITS_FILE).exists() {
         // the units of a model of operators are groups of its points: the file must name the graph's units
         let model = onnx_of(dir)?.ok_or_else(|| SplitError::bad_input(crate::opgrain::UNITS_FILE, "there is no model it could belong to"))?;
-        let Input::Operators { graph, .. } = Input::read_onnx(&model, &shapes_of(&read_text(&dir.join("model.shapes"))?)?)? else { unreachable!("read_onnx gives an operator graph") };
+        let graph = operators_of(dir, &out.plan, &model)?;
         let units = units_of(dir, &out.plan, &graph)?.map_or(0, |u| u.iter().max().map_or(0, |&m| m as usize + 1));
         if units != out.graph.len() {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", crate::opgrain::UNITS_FILE, format!("it names {units} units, and graph.dcg has {}", out.graph.len())));
@@ -1049,9 +1061,9 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
         }
-        let Input::Operators { graph, .. } = Input::read_onnx(&model, &shapes_of(&read_text(&shapes_path)?)?)? else { unreachable!("read_onnx gives an operator graph") };
+        let graph = operators_of(dir, &plan, &model)?;
         let units = units_of(dir, &plan, &graph)?;
-        return run_operators(&plan, &graph, units.as_deref(), settings);
+        return run_operators(&plan, &graph, &model, units.as_deref(), settings);
     }
     if settings.inputs.is_some() || settings.outputs.is_some() {
         return Err(SplitError::mode_unsupported("exact", "--inputs and --outputs are for an ONNX model read as a graph of operators; this output directory holds another kind of input"));
@@ -1068,6 +1080,14 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     let resource_path = dir.join("resource.yaml");
     let resource = if resource_path.exists() { Some(read_text(&resource_path)?) } else { None };
     run_plan(&out.plan, &out.graph, &model, resource.as_deref(), settings)
+}
+
+/// The graph of operators of an output directory: its model with the shapes fixed in `model.shapes`, and with
+/// the parts another runtime runs when the plan has any.
+fn operators_of(dir: &Path, plan: &PartitionPlan, model: &Path) -> Result<std::boxed::Box<crate::opgraph::OpGraph>, SplitError> {
+    let blocks = if plan.fallback_blocks.is_empty() { Vec::new() } else { crate::fallback::find_file(model)? };
+    let Input::Operators { graph, .. } = Input::read_onnx_with(model, &shapes_of(&read_text(&dir.join("model.shapes"))?)?, &blocks)? else { unreachable!("read_onnx_with gives an operator graph") };
+    Ok(graph)
 }
 
 /// The unit of every point as an output directory records it; `None` when unit `p` is point `p`. The file must be
@@ -1090,16 +1110,46 @@ fn units_of(dir: &Path, plan: &PartitionPlan, g: &crate::opgraph::OpGraph) -> Re
 enum Model {
     Problem(ProblemFile),
     Network(Vec<u8>),
-    /// A graph of operators, and the unit of every point when units are groups of points.
-    Operators(std::boxed::Box<crate::opgraph::OpGraph>, Option<Vec<u64>>),
+    /// A graph of operators, its model file, and the unit of every point when units are groups of points.
+    Operators(std::boxed::Box<crate::opgraph::OpGraph>, PathBuf, Option<Vec<u64>>),
     None,
+}
+
+/// The runner of a model's fallback blocks, and the directory it works in, removed when this is dropped. A build
+/// without the feature `onnxruntime` has none and says so when a block is to be run.
+struct BlockRunner {
+    runner: std::boxed::Box<dyn crate::fallback::Runner>,
+    work: Option<PathBuf>,
+}
+
+impl BlockRunner {
+    #[cfg(feature = "onnxruntime")]
+    fn new(model: &Path) -> BlockRunner {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!("dyne-run-{}-{n}", std::process::id()));
+        BlockRunner { runner: std::boxed::Box::new(crate::fallback_ort::OrtRunner::new(model, &work)), work: Some(work) }
+    }
+    #[cfg(not(feature = "onnxruntime"))]
+    fn new(_model: &Path) -> BlockRunner {
+        BlockRunner { runner: std::boxed::Box::new(crate::fallback::NoRunner), work: None }
+    }
+}
+
+impl Drop for BlockRunner {
+    fn drop(&mut self) {
+        if let Some(work) = &self.work {
+            let _ = std::fs::remove_dir_all(work);
+        }
+    }
 }
 
 /// One inference of an operator graph on the split a plan states ([`crate::oprun::infer_split`]): each point on
 /// the device of its part; the inputs are numbers between −1 and 1 drawn from the seed (whole-number inputs are
-/// zeros), in the order of the model's inputs. `unit_of_point`: the plan's unit of every point (`None`: point
-/// `p` is unit `p`).
-fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_point: Option<&[u64]>, settings: &RunSettings) -> Result<RunReport, SplitError> {
+/// zeros), in the order of the model's inputs. `unit_of_point`: the plan's unit of every
+/// point (`None`: point `p` is unit `p`). `model` is the file the graph was read from, for the parts another
+/// runtime runs.
+fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, model: &Path, unit_of_point: Option<&[u64]>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     use crate::onnx_run::{Dtype, Tensor};
     if plan.task == "train" {
         return Err(SplitError::mode_unsupported("task train", "this command runs one inference; a plan counted for training is run by training steps"));
@@ -1107,6 +1157,7 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
     }
+    let blocks = BlockRunner::new(model);
     let units = unit_of_point.map_or(g.points(), |u| u.iter().max().map_or(0, |&m| m as usize + 1));
     let mut part_of_unit = vec![usize::MAX; units];
     for part in &plan.parts {
@@ -1178,15 +1229,21 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
     let mut bytes = vec![0u64; devices * devices];
     let mut equal = settings.verify_single.then_some(true);
     for (name, inputs) in &sets {
-        let split = crate::oprun::infer_split(g, &part_of_point, inputs)?;
+        let split = crate::oprun::infer_split_with(g, &part_of_point, inputs, &*blocks.runner)?;
         for a in 0..split.devices.min(devices) {
             for b in 0..split.devices.min(devices) {
                 bytes[a * devices + b] += split.bytes[a * split.devices + b];
             }
         }
         if settings.verify_single {
-            let single = crate::oprun::infer(g, inputs)?;
-            let same = single.len() == split.outputs.len() && single.iter().zip(&split.outputs).all(|(x, y)| x.dims == y.dims && same_bits(&x.data, &y.data));
+            let single = crate::oprun::infer_with(g, inputs, &*blocks.runner)?;
+            // bit for bit; with a part another runtime runs, within the plan's tolerance
+            let near = |x: &[f64], y: &[f64]| {
+                let t = crate::fallback::TOLERANCE.0 as f64 / crate::fallback::TOLERANCE.1 as f64;
+                x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits() || (a - b).abs() <= t * (1.0 + a.abs()))
+            };
+            let equal_data = |x: &[f64], y: &[f64]| if g.fallback.is_empty() { same_bits(x, y) } else { near(x, y) };
+            let same = single.len() == split.outputs.len() && single.iter().zip(&split.outputs).all(|(x, y)| x.dims == y.dims && equal_data(&x.data, &y.data));
             equal = Some(equal == Some(true) && same);
         }
         if let Some(folder) = &settings.outputs {
@@ -1214,7 +1271,11 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
         }
     }
     if let Some(same) = equal {
-        text += &format!("equal to one device bit for bit: {}\n", yes(same));
+        text += &if g.fallback.is_empty() {
+            format!("equal to one device bit for bit: {}\n", yes(same))
+        } else {
+            format!("equal to one device within {}/{} x (1 + |x|): {}\n", crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1, yes(same))
+        };
     }
     Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text })
 }
@@ -1230,7 +1291,7 @@ pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings
         Input::Problem { file, .. } => Model::Problem(file.clone()),
         Input::Network { bytes } => Model::Network(bytes.clone()),
         Input::Body { .. } | Input::Graph { .. } | Input::Onnx { .. } => Model::None,
-        Input::Operators { graph, .. } => Model::Operators(graph.clone(), input.unit_of_point()?),
+        Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), path.clone(), input.unit_of_point()?),
     };
     run_plan(&part.plan, &input.graph()?, &model, Some(&part.resource_yaml), settings)
 }
@@ -1310,11 +1371,11 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
     let fixed = &resource_yaml.map(fixed_devices).transpose()?.unwrap_or_default()[..];
-    if let Model::Operators(g, units) = model {
+    if let Model::Operators(g, path, units) = model {
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
         }
-        return run_operators(plan, g, units.as_deref(), settings);
+        return run_operators(plan, g, path, units.as_deref(), settings);
     }
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
     let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
@@ -1778,7 +1839,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
 /// commands print on the standard error output: `{"code":"W_…","message":…,"details":{…}}`.
 pub fn plan_warnings(plan: &PartitionPlan) -> Vec<Warning> {
-    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance];
+    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance, WarningCode::Fallback];
     plan.decisions
         .iter()
         .filter_map(|d| {
