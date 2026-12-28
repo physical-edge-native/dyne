@@ -546,9 +546,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
             // what a run on fixed-point devices will do, for the bound the plan records (it is written only when a
             // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
             // itself, and the largest magnitude of an initial value
-            let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
-            let n = g(0) * g(1) * g(2);
-            let largest = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]).abs()).fold(0.0, f64::max);
+            let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
             let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
             partition_instance(&file.template(), &file.instance, devices, &matcher, &PlanOptions { fixed_point_run, ..with("classical") })
         }
@@ -621,7 +619,18 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(graph).as_bytes())?;
     match input {
-        Input::Problem { text, .. } => staged.write("problem.toml", text.as_bytes())?,
+        Input::Problem { text, file } => {
+            staged.write("problem.toml", text.as_bytes())?;
+            // a file of initial values goes with the problem, under the name the problem gives it, so that `run`
+            // reads the same start (its SHA-256 is checked again there)
+            if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
+                let relative = Path::new(&named.file);
+                if relative.is_absolute() || relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                    return Err(SplitError::bad_input("[initial] file", format!("{:?}: a file of initial values is named by a path below the problem file's directory", named.file)));
+                }
+                staged.write(&named.file, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+        }
         Input::Network { bytes } => staged.write("model.dynm", bytes)?,
         Input::Body { xml } => staged.write("body.xml", xml.as_bytes())?,
         Input::Graph { .. } => {}
@@ -854,6 +863,14 @@ fn same_bits(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+/// How a problem's initial values are named in the output: `pattern "name"`, or `values from the file "name"`.
+fn initial_name(pf: &ProblemFile) -> String {
+    match &pf.initial_file {
+        Some(f) => format!("values from the file {:?}", f.file),
+        None => format!("pattern {:?}", pf.initial.name()),
+    }
+}
+
 fn yes(b: bool) -> &'static str {
     if b {
         "yes"
@@ -901,7 +918,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
     let out = read_output(dir)?;
     let (problem_path, model_path) = (dir.join("problem.toml"), dir.join("model.dynm"));
     let model = if problem_path.exists() {
-        Model::Problem(crate::problem_file::parse(&read_text(&problem_path)?).map_err(SplitError::from)?)
+        Model::Problem(crate::problem_file::read_file(&problem_path).map_err(SplitError::from)?)
     } else if model_path.exists() {
         Model::Network(std::fs::read(&model_path).map_err(|e| SplitError::io(&model_path, &e))?)
     } else if dir.join("model.onnx").exists() {
@@ -1027,8 +1044,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     if out.graph.len() != n {
         return Err(unsupported("solid cells have no arithmetic in this command"));
     }
-    let g = |a: usize| pf.instance.grid.get(a).copied().unwrap_or(1) as usize;
-    let pattern: Vec<f64> = (0..n).map(|p| pf.initial.value(&pf.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
+    let pattern: Vec<f64> = pf.initial_state()?;
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
@@ -1051,7 +1067,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let run = crate::realtime_run::run_builtin_realtime(&pf.kind, &pf.instance, &initial, &table, steps, &options)?;
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
-    let mut text = format!("problem: {}, {} steps, initial pattern \"{}\"\n", pf.kind, steps, pf.initial.name());
+    let mut text = format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     for (d, steps_late) in run.deliveries.iter().zip(&delay) {
@@ -1092,13 +1108,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let mut fixed_check: Option<bool> = None;
     if let Model::Problem(pf) = model {
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
-        let dims = |p: usize| {
-            let g = |a: usize| pf.instance.grid.get(a).copied().unwrap_or(1) as usize;
-            [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]
-        };
-        let pattern: Vec<f64> = (0..n).map(|p| pf.initial.value(&pf.instance.grid, dims(p))).collect();
+        let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
-        text += &format!("problem: {}, {} steps, initial pattern \"{}\"\n", pf.kind, steps, pf.initial.name());
+        text += &format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
         // the number format of every unit's device; a problem has no data type of its own, so the device's counts
         let mut formats: Vec<Option<Q>> = vec![None; out.graph.len()];
         for part in &out.plan.parts {
@@ -1284,7 +1296,7 @@ pub struct TiledReport {
 /// arithmetic and the digest are those of the built-in `lbm`; the initial density is `1 + 0.01 × pattern`, at rest,
 /// as in [`run`]. `E_BAD_INPUT` if the problem is not `lbm` on a three-dimensional grid.
 pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, verify_single: bool) -> Result<TiledReport, SplitError> {
-    let pf = crate::problem_file::parse(&read_text(problem)?).map_err(SplitError::from)?;
+    let pf = crate::problem_file::read_file(problem).map_err(SplitError::from)?;
     if pf.kind != "lbm" || pf.instance.grid.len() != 3 {
         return Err(SplitError::bad_input(problem.display().to_string(), "`dyne run <problem> --parts` runs an lbm problem on a three-dimensional grid; plan other problems with `dyne partition`"));
     }
@@ -1296,17 +1308,25 @@ pub fn run_tiled_lbm(problem: &Path, parts: [usize; 3], steps: Option<u64>, veri
     let devices = DeviceMapInput::from_nodes(regions)?;
     let boxes = crate::lbm_digest::Box3::tiling(grid, parts);
     let steps = steps.unwrap_or(pf.steps);
-    let density = |cell: usize| 1.0 + 0.01 * pf.initial.value(&pf.instance.grid, [cell % grid[0], cell / grid[0] % grid[1], cell / (grid[0] * grid[1])]);
+    // a file of initial values is read whole; a pattern is computed cell by cell, so that a room of millions of
+    // cells needs no list of them
+    let from_file = if pf.initial_file.is_some() { Some(pf.initial_state()?) } else { None };
+    let density = |cell: usize| {
+        1.0 + 0.01 * match &from_file {
+            Some(values) => values[cell],
+            None => pf.initial.value(&pf.instance.grid, [cell % grid[0], cell / grid[0] % grid[1], cell / (grid[0] * grid[1])]),
+        }
+    };
     let split = crate::lbm_digest::run_lbm_digest(&pf.instance, &density, &boxes, steps, 0)?;
     let equal = if verify_single { Some(crate::lbm_digest::run_lbm_digest_single(&pf.instance, &density, steps, 0)?.sha256 == split.sha256) } else { None };
     let per_step: u64 = split.traffic.iter().map(|t| t.2).sum();
     let mut text = format!(
-        "problem: lbm, grid {}x{}x{} = {} cells, {steps} steps, initial pattern \"{}\"\n",
+        "problem: lbm, grid {}x{}x{} = {} cells, {steps} steps, initial {}\n",
         grid[0],
         grid[1],
         grid[2],
         grid[0] * grid[1] * grid[2],
-        pf.initial.name()
+        initial_name(&pf)
     );
     text += &format!(
         "split: the tiling {}x{}x{} = {regions} regions, one per device of the generated device map (node0 to node{} on one wired network)\n",

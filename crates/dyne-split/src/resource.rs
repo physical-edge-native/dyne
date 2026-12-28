@@ -148,6 +148,22 @@ pub struct ResourceDevice {
     pub observed: Observed,
 }
 
+/// The runtime a device of the classes `cpu` and `gpu` has when its device map names none.
+pub const DEFAULT_RUNTIME: &str = "onnxruntime";
+
+impl ResourceDevice {
+    /// The runtimes besides Dyne's own that the device has: the list the device map gave, and where it gave none,
+    /// the default of the class: a `cpu` and a `gpu` have [`DEFAULT_RUNTIME`], a microcontroller has none. The
+    /// default is filled in here, where the device map is read, and is not written to `resource.yaml`.
+    pub fn runtimes_in_force(&self) -> Vec<String> {
+        match &self.runtimes {
+            Some(named) => named.clone(),
+            None if matches!(self.class, DeviceClass::Cpu | DeviceClass::Gpu) => alloc::vec![DEFAULT_RUNTIME.into()],
+            None => Vec::new(),
+        }
+    }
+}
+
 /// The content of `resource.yaml`. The derived facts are not stored: [`Resource::graph`] computes them and
 /// [`Resource::to_yaml`] writes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
