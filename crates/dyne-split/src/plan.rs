@@ -2069,7 +2069,13 @@ fn partition_with_global_units(
     for (d, dev) in supply.devices.iter().enumerate() {
         let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
         let held: u64 = out.matching.parts.iter().filter(|p| p.device == d).map(|p| p.memory_bytes).sum();
-        if !dev.alive || held.saturating_add(needed) > limit {
+        // the rules of the global units themselves: a device they are fixed to, a sensor, a runtime
+        let allowed = global_units.iter().map(|&u| graph.unit(u)).all(|u| {
+            u.pin.as_ref().is_none_or(|p| *p == dev.id)
+                && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
+                && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
+        });
+        if !dev.alive || !allowed || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;
