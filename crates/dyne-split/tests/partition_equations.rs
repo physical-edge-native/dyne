@@ -604,7 +604,7 @@ fn the_plan_claims_a_shared_flux_only_where_one_is_used() {
         partition_instance(t, inst, &map, settings, &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json())).plan
     };
     let text_of = |p: &dyne_split::plan::PartitionPlan, rule: &str| p.decisions.iter().find(|d| d.rule == rule && d.interface == Some(0)).unwrap().text.clone();
-    let mut heat = ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1000));
+    let mut heat = ProblemInstance::new(&[8, 6], r(1, 1), r(1, 1000));
     heat.coefficients.insert("alpha".to_string(), dyne_split::template::Coefficient { reference: r(1, 10), values: None });
     let t = dyne_split::entries::builtin_template("heat").unwrap();
     let exact = made(&t, &heat, &Settings::default());
@@ -619,12 +619,12 @@ fn the_plan_claims_a_shared_flux_only_where_one_is_used() {
     assert!(!late.interfaces.is_empty() && text_of(&late, "REQ-SP-3").contains("conservation is not claimed"));
     // values are sent: no shared flux
     let lbm = made(&dyne_split::entries::builtin_template("lbm").unwrap(), &{
-        let mut x = ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1));
+        let mut x = ProblemInstance::new(&[8, 6], r(1, 1), r(1, 1));
         x.coefficients.insert("tau".to_string(), dyne_split::template::Coefficient { reference: r(1, 1), values: None });
         x
     }, &Settings::default());
     assert!(lbm.guarantees.conservation.is_empty() && !text_of(&lbm, "REQ-SP-7").contains("fluxes"));
-    let poisson = made(&equations::poisson(), &ProblemInstance::new(&[16, 12], r(1, 1), r(1, 1000)), &Settings::default());
+    let poisson = made(&equations::poisson(), &ProblemInstance::new(&[8, 6], r(1, 1), r(1, 1000)), &Settings::default());
     assert!(text_of(&poisson, "REQ-SP-3").contains("values are sent, not fluxes"));
     assert!(poisson.analysis.notes.iter().any(|n| n.contains("one iteration per step")));
 }
