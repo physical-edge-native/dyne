@@ -14,7 +14,8 @@
 //!
 //! A plan whose parts all compute in `f64`, or all in `f32`, has [`flux_part_modules`] instead: the built-in heat,
 //! wave and vibration solvers ([`crate::builtin_run`]) in their own order of operations and in that format, so the
-//! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). A plan that mixes
+//! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). Transport by a
+//! constant flow has them too, with the bits of [`crate::solvers::GridSolver`]. A plan that mixes
 //! `f32` with another format has no modules. In a plan with a part in fixed point
 //! every part computes the flux of a cut face in the coarser of the two sides' formats, so both sides get the same
 //! one ([`crate::fixed_run::face_format`]); each module is told its neighbours' formats.
@@ -157,6 +158,9 @@ pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &Problem
 }
 
 fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    if file.kind == "advection_upwind" {
+        return upwind_modules(actor, arithmetic, file, split);
+    }
     use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX, MODEL_FLUX_SINGLE};
     let solver = match arithmetic {
         Arithmetic::F64 => MODEL_FLUX,
@@ -164,7 +168,7 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
     };
     let inst = &file.instance;
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
-        return Err(no(format!("the solver \"{}\" is not one of heat, wave and vibration", file.kind)));
+        return Err(no(format!("the solver \"{}\" is not one of heat, wave, vibration and advection_upwind", file.kind)));
     }
     if inst.solid.is_some() {
         return Err(no("solid cells".to_string()));
@@ -177,6 +181,30 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
         let mut values = grid.actor_values(own);
         values[0] = (CFG_MODEL, Val::Int(solver as u64));
         values.insert(1, (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))));
+        values
+    }, &|_| None)
+}
+
+/// The modules of transport by a constant flow: the bits of [`crate::solvers::GridSolver`]. What a part reads comes
+/// from upstream only, so on most links values go one way.
+fn upwind_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_COURANT, CFG_FLOW_NEGATIVE, CFG_MODEL, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
+    // (it refuses what it does not compute: a flow that changes, solid cells, a speed per place)
+    let solver = crate::solvers::GridSolver::new(file)?;
+    let (courant, negative) = solver.upwind().ok_or_else(|| no("the solver is not that of a flow".to_string()))?;
+    let model = match arithmetic {
+        Arithmetic::F64 => MODEL_UPWIND,
+        Arithmetic::F32 => MODEL_UPWIND_SINGLE,
+    };
+    let grid = crate::fixed_run::grid_only(&file.instance, file.initial_state()?, 0.0);
+    let problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
+    modules(actor, &problem, split, &|own| {
+        let mut values = grid.actor_values(own);
+        values[0] = (CFG_MODEL, Val::Int(model as u64));
+        for a in 0..3 {
+            values.insert(1, (CFG_FLOW_NEGATIVE + a as u32, Val::Int(u64::from(negative[a]))));
+            values.insert(1, (CFG_COURANT + a as u32, Val::Float(courant[a])));
+        }
         values
     }, &|_| None)
 }
@@ -468,7 +496,8 @@ fn counted_code(solver: u64) -> u64 {
 /// when this library was built without the solver.
 pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
     let inst = &file.instance;
-    let computed = ["heat", "wave", "vibration"].contains(&file.kind.as_str()) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
+    let computed = (steady_flow || ["heat", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
     if !computed {
         return Ok(None);
     }
@@ -617,7 +646,12 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
                 part.artifact_sha256 = None;
             }
             let list: Vec<String> = chosen.iter().map(|i| i.to_string()).collect();
-            made.plan.analysis.notes.push(format!("no artifact for part(s) {} on microcontrollers or fixed-point devices: {}", list.join(", "), e.message));
+            // (the reason alone: the message names a mode, and it is the modules that are not there, in any mode)
+            let reason = match &e.details {
+                Json::Object(details) => details.get("reason").and_then(|r| if let Json::Str(s) = r { Some(s.as_str()) } else { None }),
+                _ => None,
+            };
+            made.plan.analysis.notes.push(format!("no artifact for part(s) {} on microcontrollers or fixed-point devices: {}", list.join(", "), reason.unwrap_or(&e.message)));
         }
         Err(e) => return Err(e),
     }
@@ -656,6 +690,32 @@ fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]
     }
 }
 
+/// For `dyne verify`: whether the modules among `files` (what the plan's parts have, in order) are those of their parts
+/// ([`check_replacement`] against the module the split gives; `E_PLAN_INVALID`). `false`: this build has no solver to
+/// make them with, and only the part and its units were compared.
+pub fn are_the_parts(plan: &PartitionPlan, units: usize, file: &ProblemFile, files: &[Option<Vec<u8>>]) -> Result<bool, SplitError> {
+    let modules: Vec<(usize, &[u8])> = plan.parts.iter().zip(files).enumerate().filter(|(_, (p, _))| p.artifact.as_ref().is_some_and(|a| a.ends_with(".wasm"))).filter_map(|(i, (_, f))| Some((i, f.as_deref()?))).collect();
+    if modules.is_empty() {
+        return Ok(true);
+    }
+    let invalid = |i: usize, why: String| SplitError::plan_invalid("REQ-OPS-2", format!("parts[{i}].artifact"), why);
+    for &(i, bytes) in &modules {
+        let c = read_part_module(bytes).map_err(|e| invalid(i, e.message))?;
+        let own: Vec<usize> = plan.parts[i].units.iter().flat_map(|&(a, b)| a as usize..=b as usize).collect();
+        if (c.idx, &c.own) != (i, &own) {
+            return Err(invalid(i, format!("the module is of part {} with {} units, and not of this part with its {}", c.idx, c.own.len(), own.len())));
+        }
+    }
+    if solver(None).is_err() {
+        return Ok(false);
+    }
+    let made = modules_of(plan, units, file, Solver::Own)?;
+    for &(i, bytes) in &modules {
+        check_replacement(&made[i].bytes, bytes).map_err(|e| invalid(i, format!("the module is not one of this part: {}", e.message)))?;
+    }
+    Ok(true)
+}
+
 /// The module of every part of `plan`, a plan of the problem `file` with `units` units.
 fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: Solver<'_>) -> Result<Vec<PartModule>, SplitError> {
     let mut device = std::vec![0usize; units];
@@ -675,7 +735,8 @@ fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: Sol
     }
     let split = Split { device };
     if single > 0 && single < plan.parts.len() {
-        return Err(no("some parts compute in f32 and others do not; the two sides of a cut would not compute the same flux".to_string()));
+        // (in exact mode the two sides of a cut would not compute the same flux; in realtime they need not)
+        return Err(no("some parts compute in f32 and others do not, and there are no modules for such a mix".to_string()));
     }
     if formats.iter().all(Option::is_none) {
         flux_modules(actor, if single > 0 { Arithmetic::F32 } else { Arithmetic::F64 }, file, &split)

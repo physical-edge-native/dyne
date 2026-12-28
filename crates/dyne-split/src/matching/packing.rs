@@ -153,7 +153,7 @@ impl Load {
                             sum += x.bytes - x.passing;
                             let all = if s.passing[from].0 == t { s.passing[from].1 } else { 0 } + x.passing;
                             s.passing[from] = (t, all);
-                            self.passing = self.passing.max(all);
+                            self.passing = self.passing.max(all.min(PASSING_PIECE));
                         }
                     }
                     sum

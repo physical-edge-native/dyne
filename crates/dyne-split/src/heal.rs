@@ -184,8 +184,9 @@ pub struct Fallback {
     pub failed_device: String,
     /// Where the plan is written, relative to the output directory: `fallback/without-<device>.json`.
     pub path: String,
-    /// The ordinary result of splitting over the remaining devices. Its `resource_yaml` lists the lost device with
-    /// `alive: false`.
+    /// The ordinary result of splitting over the remaining devices. Its `resource_yaml` and `supply` are
+    /// empty: they are those of the device map with the lost device not alive ([`resource_without`]), and a copy per
+    /// device would take room that grows with the cube of their number.
     pub partitioned: Partitioned,
     /// Remaining devices the plan does not use because they cannot reach the group of devices it runs on.
     pub unreachable: Vec<String>,
@@ -372,6 +373,8 @@ pub struct RunStats {
     pub warnings: Vec<Report>,
     /// Heartbeats that came from devices the device map does not list, per sender. They change nothing.
     pub strangers: Vec<(String, u64)>,
+    /// Events of the runtime file that changed nothing, because the run ended before they could.
+    pub without_effect: Vec<String>,
     /// What the parts sent in bytes per second, in the plan's classes ([`crate::traffic`]), over all plans that
     /// ran, each weighted by its steps; a step that was computed again counts again. Heartbeats, saved states and
     /// messages sent again (counted in `interfaces`) are not in it. `None` for a run of no steps.
@@ -1049,6 +1052,10 @@ fn prepare(
             if recovery == Recovery::Reconstruct {
                 part.plan.guarantees.recovery = Some("approximate".to_string());
             }
+            // one copy per device of what grows with the square of their number is too much, and nothing needs it
+            // ([`resource_without`] gives the text again)
+            part.resource_yaml = String::new();
+            part.supply = Default::default();
             Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
         };
         let made = if let Some(part) = same_without(&partitioned, &without, &lost.id) {
@@ -1164,6 +1171,16 @@ pub fn partition_with_fallbacks(
     Ok(prepared)
 }
 
+/// The `resource.yaml` a fallback plan was made for: that of `devices`, with `device` observed as not alive.
+/// `sha256` is the plan's `input.devices_sha256`; `None` if the text does not have it (the plan was made for another
+/// device map).
+pub fn resource_without(devices: &DeviceMapInput, device: &str, sha256: &str) -> Result<Option<Resource>, SplitError> {
+    let mut resource = devices.resource()?;
+    resource.set_alive(device, false)?;
+    // (with a power budget the text also has the paths of least power)
+    Ok([false, true].map(|power| resource.clone().with_power_paths(power)).into_iter().find(|r| r.sha256() == sha256))
+}
+
 impl Prepared {
     /// Takes from `other`, prepared for the same graph over fewer devices, the plans for losses that this one has no
     /// plan for, if `accept` says so. The devices whose loss has a plan now.
@@ -1182,16 +1199,14 @@ impl Prepared {
         taken
     }
 
-    /// The files of the fallback plans, `(relative path, content)`: each plan at its [`Fallback::path`], the
-    /// `resource.yaml` it was made for beside it (`….resource.yaml` in place of `….json`), and its parts'
-    /// descriptions under the directory of the same name (`fallback/without-<device>/`), to which the paths inside
+    /// The files of the fallback plans, `(relative path, content)`: each plan at its [`Fallback::path`], and its
+    /// parts' descriptions under the directory of the same name (`fallback/without-<device>/`), to which the paths inside
     /// a fallback plan are relative.
     pub fn fallback_files(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for f in &self.fallbacks {
             let stem = f.path.strip_suffix(".json").unwrap_or(&f.path);
             out.push((f.path.clone(), f.partitioned.plan.to_json()));
-            out.push((alloc::format!("{stem}.resource.yaml"), f.partitioned.resource_yaml.clone()));
             for (name, text) in &f.partitioned.artifacts {
                 out.push((alloc::format!("{stem}/{name}"), text.clone()));
             }

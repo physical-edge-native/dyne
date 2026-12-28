@@ -496,6 +496,49 @@ pub struct Decision {
     pub text: String,
 }
 
+/// The decisions of a plan whose interfaces were `old` and are `new` now (a conversion settles them after the split):
+/// each with its interface's new number, and the bytes, the way and the text of an interface's reasons as the interface
+/// has them, in numbers of `number_bytes`. Those of an interface that is gone are left out; one that came to be later
+/// gets a reason of its own.
+pub(crate) fn follow_interfaces(decisions: &[Decision], old: &[PlanInterface], new: &[PlanInterface], number_bytes: u64) -> Vec<Decision> {
+    const MEET: &str = " meet here: ";
+    let mut out = Vec::with_capacity(decisions.len());
+    for d in decisions {
+        let mut d = d.clone();
+        if let Some(k) = d.interface {
+            let Some(i) = old.get(k).and_then(|o| new.iter().find(|i| (i.a, i.b) == (o.a, o.b))) else { continue };
+            d.interface = Some(i.id);
+            for (name, value) in &mut d.evidence {
+                match name.as_str() {
+                    "bytes_a_to_b" => *value = i.exchange.bytes_a_to_b.to_string(),
+                    "bytes_b_to_a" => *value = i.exchange.bytes_b_to_a.to_string(),
+                    "path" => *value = i.link.join(" > "),
+                    _ => {}
+                }
+            }
+            // "Parts a and b meet here: ... (mean of all edges x); V values go from ... over NETWORK. Its ..."
+            if let Some(end) = d.text.contains(MEET).then(|| d.text.find("); ")).flatten() {
+                let note = d.text.find(" Its coefficient factor").map_or("", |at| &d.text[at..]);
+                let numbers = |bytes: u64| bytes / number_bytes.max(1);
+                let way = if i.networks.is_empty() { "on one device".to_string() } else { format!("over {}", i.networks.join(" > ")) };
+                d.text = format!("{}); {} values go from part {} to part {} and {} back, {way}.{note}", &d.text[..end], numbers(i.exchange.bytes_a_to_b), i.a, i.b, numbers(i.exchange.bytes_b_to_a));
+            }
+        }
+        out.push(d);
+    }
+    for i in new.iter().filter(|i| !old.iter().any(|o| (o.a, o.b) == (i.a, i.b))) {
+        out.push(Decision {
+            interface: Some(i.id),
+            rule: "REQ-SN-2".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("bytes_a_to_b".to_string(), i.exchange.bytes_a_to_b.to_string()), ("bytes_b_to_a".to_string(), i.exchange.bytes_b_to_a.to_string()), ("path".to_string(), i.link.join(" > "))],
+            alternatives: Vec::new(),
+            text: format!("Parts {} and {} are neighbours: places of theirs are connected, and their devices talk to each other directly.", i.a, i.b),
+        });
+    }
+    out
+}
+
 /// The partition plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionPlan {
@@ -1092,6 +1135,12 @@ pub fn build_plan_with_means(
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    if demand.sends.chunk_by(|x, y| x.src == y.src).any(|of| of.iter().map(|x| x.passing).sum::<u64>() > crate::matching::PASSING_PIECE) {
+        analysis.notes.push(format!(
+            "memory_bytes counts gradient terms and updated numbers from other parts as they arrive, at most {} bytes at one time: a transport must hand them over in pieces of that size or smaller",
+            crate::matching::PASSING_PIECE
+        ));
+    }
     let parts_in_order = part_order(&interfaces, m.parts.len());
     // the four conditions of a structure-native model: the parts are on one device each and come from the matcher;
     // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk

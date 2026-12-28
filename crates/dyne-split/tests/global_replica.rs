@@ -151,6 +151,11 @@ fn the_replica_of_a_coarse_component_is_stated_in_the_plan_and_the_parts_and_ver
     good.global = p.plan.global.clone();
     good.traffic = p.plan.traffic.clone();
     good.networks = p.plan.networks.clone();
+    // (the parts' descriptions name the replica too)
+    good.parts = p.plan.parts.clone();
+    for (path, text) in &p.artifacts {
+        std::fs::write(out.join(path), text).unwrap();
+    }
     write(&good);
     verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
     let rule = |change: &dyn Fn(&mut PartitionPlan)| {

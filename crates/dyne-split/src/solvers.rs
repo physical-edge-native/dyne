@@ -174,6 +174,11 @@ impl GridSolver {
         self
     }
 
+    /// Transport by a flow: the coefficients `C_a` per axis and whether the flow runs towards lower indices.
+    pub(crate) fn upwind(&self) -> Option<([f64; 3], [bool; 3])> {
+        (self.step == Step::Upwind).then_some((self.k, self.flow_negative))
+    }
+
     /// Grid points of one field.
     fn points(&self) -> usize {
         self.dims[0] * self.dims[1] * self.dims[2]

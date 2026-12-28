@@ -231,7 +231,7 @@ impl TrainStepper {
                 }
                 let ok = finite(split.step.loss, std::boxed::Box::new(split.step.gradients.iter().chain(&split.step.updated).flat_map(|x| &x.data)));
                 let loss = split.step.loss;
-                Ok((Trained::Operators(crate::operator_train::advanced(g.clone(), split.step.updated), next), loss, sent, ok))
+                Ok((Trained::Operators(crate::operator_train::advanced(g.clone(), split.step.updated.into_iter().map(|t| t.data.into()).collect()), next), loss, sent, ok))
             }
             _ => unreachable!("the batch was made for the model"),
         }
