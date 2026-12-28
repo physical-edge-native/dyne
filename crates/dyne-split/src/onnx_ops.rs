@@ -283,7 +283,8 @@ impl Coverage {
             }
         }
         for (name, t) in &self.constants {
-            if ![TYPE_F32, TYPE_F64, TYPE_I64].contains(t) {
+            // stored whole numbers of the other kinds (INT32, BOOL) are read as 64-bit whole numbers
+            if ![TYPE_F32, TYPE_F64, TYPE_I64, 6, 9].contains(t) {
                 return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(*t), std::format!("constant {name}")));
             }
         }
