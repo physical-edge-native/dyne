@@ -128,3 +128,34 @@ fn iterations_for_two_four_and_eight_parts() {
         println!("{n} parts: {} iterations with the global component, {} without", two.iterations, plain.iterations);
     }
 }
+
+/// The component needs room on its device next to the part there: with four parts its matrix, right-hand side and
+/// summaries are 28 numbers, 224 bytes. A device whose part leaves less does not get it, and with no device left the
+/// split stops and says how much is missing.
+#[test]
+fn the_global_component_needs_room_next_to_the_part_of_its_device() {
+    let inst = ProblemInstance::new(&[8, 8], Rational::new(1, 20).unwrap(), Rational::new(1, 100).unwrap());
+    let split = |memory: [u64; 4]| {
+        let mut y = "version: 1\nnetworks:\n  - {id: n, kind: wired, latency_s: 0.001, devices: [d0, d1, d2, d3]}\ndevices:\n".to_string();
+        for (i, m) in memory.iter().enumerate() {
+            y += &format!("  - {{id: d{i}, class: cpu, flops: 1000000, memory_bytes: {m}}}\n");
+        }
+        let settings = Settings { parts: dyne_split::matching::Parts::All, memory_share: (1, 1), ..Settings::default() };
+        partition_instance(&equations::poisson(), &inst, &DeviceMapInput::from_yaml(&y).unwrap(), &settings, &PlanOptions::default())
+    };
+    let plenty = split([1_000_000; 4]).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(plenty.plan.global.as_ref().unwrap().device, "d0");
+    let part = |device: &str| plenty.plan.parts.iter().find(|p| p.device == device).unwrap().memory_bytes;
+    // exactly enough on the first device, then one byte less
+    let tight = |first: u64| split([first, 1_000_000, 1_000_000, 1_000_000]).unwrap_or_else(|e| panic!("{}", e.to_json())).plan;
+    assert_eq!(tight(part("d0") + 224).global.unwrap().device, "d0");
+    let moved = tight(part("d0") + 223);
+    assert_eq!(moved.global.unwrap().device, "d1");
+    // the parts stay where they are (their descriptions name the component's device)
+    let places = |p: &[dyne_split::plan::PlanPart]| p.iter().map(|x| (x.device.clone(), x.units.clone(), x.memory_bytes)).collect::<Vec<_>>();
+    assert_eq!(places(&moved.parts), places(&plenty.plan.parts));
+    // no device has the room
+    let most = plenty.plan.parts.iter().map(|p| p.memory_bytes).max().unwrap();
+    let e = split([most + 100; 4]).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_MEMORY", "{}", e.to_json());
+}
