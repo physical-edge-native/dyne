@@ -76,8 +76,7 @@ impl GridSolver {
     pub fn new(file: &ProblemFile) -> Result<GridSolver, SplitError> {
         let inst = &file.instance;
         // an unstable problem is not run (REQ-ST-2)
-        crate::template::check_stability(&file.template(), inst, false)?;
-        crate::template::whole_steps_only(&file.template(), inst)?;
+        crate::template::check_stability_of_whole_steps(&file.template(), inst)?;
         if inst.solid.is_some() {
             return Err(unsupported("solid cells"));
         }

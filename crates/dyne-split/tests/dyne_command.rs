@@ -693,7 +693,7 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     let (text, out) = plan_of("sgd", &["--steps", "3", "--batch", "4", "--verify-single"]);
     assert!(text.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes\n"), "{text}");
     let json = read(&out.join("training.json"));
-    assert!(json.starts_with("{\"batch\":4,\"guarantee\":\"bit_exact\",\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
+    assert!(json.starts_with("{\"batch\":4,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"guarantee\":\"bit_exact\",\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
     // gradient descent on one fixed batch with a small rate: the loss goes down from step to step
     let l = losses(&json);
     assert!(l.len() == 3 && l[0] > l[1] && l[1] > l[2] && l[2] > 0.0, "{l:?}");
@@ -930,12 +930,43 @@ fn places_that_need_small_steps_get_them_in_the_run() {
     let values: Vec<f64> = between(&json, "\"values\":[", "]").split(',').map(|x| x.parse().unwrap()).collect();
     assert!((values.iter().sum::<f64>() - 8.0).abs() < 1e-12, "{values:?}");
     assert!(values.iter().all(|v| (0.0..=1.0).contains(v)), "{values:?}");
-    // the runs that take whole steps only refuse the problem instead of running it unstably
+    // the self-healing run takes the same small steps
     std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
-    fails(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED");
+    let healed = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"]);
+    let sha = |t: &str| t.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    assert_eq!(sha(&healed), sha(&printed));
     // without the permission the problem is not split at all
     let plain = dir.join("plain.toml");
     std::fs::write(&plain, text.replace("local_time_steps = true\n", "")).unwrap();
     fails(&["partition", s(&plain), "--devices", "3", "-o", s(&dir.join("none"))], "E_UNSTABLE");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Two runs that leave the range of the numbers in the same way have the same bits. That is not agreement.
+#[test]
+fn a_run_that_does_not_stay_finite_never_passes_the_comparison() {
+    let dir = scratch("finite");
+    let heat = dir.join("heat.toml");
+    let write = |size: f64| {
+        let bytes: Vec<u8> = (0..18 * 12).flat_map(|p| (if p % 2 == 0 { size } else { -size }).to_le_bytes()).collect();
+        std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+        std::fs::write(&heat, format!("{HEAT}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&bytes))).unwrap();
+    };
+    let (out, stats) = (dir.join("out"), dir.join("stats.json"));
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+    // the difference of two neighbours is beyond the largest number
+    write(1.5e308);
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+    let e = fails(&["run", s(&out), "--steps", "3", "--verify-single", "--stats", s(&stats)], "E_MODE_UNSUPPORTED");
+    assert!(e.contains("the run did not stay finite"), "{e}");
+    assert!(read(&stats).starts_with("{\"equal_to_single\":false"));
+    let e = fails(&["run", s(&out), "--steps", "3", "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"], "E_MODE_UNSUPPORTED");
+    assert!(e.contains("the run did not stay finite") && e.contains("bit for bit: NO"), "{e}");
+    // an ordinary run states its largest value before the comparison
+    write(2.0);
+    let fine = dir.join("fine");
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&fine)]);
+    let ran = ok(&["run", s(&fine), "--steps", "0", "--verify-single"]);
+    assert!(ran.ends_with("largest absolute value: 2.0\nequal to one device bit for bit: yes\n"), "{ran}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

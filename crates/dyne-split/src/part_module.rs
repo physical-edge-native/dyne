@@ -142,7 +142,7 @@ pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Res
     if inst.solid.is_some() {
         return Err(no("solid cells".to_string()));
     }
-    crate::template::whole_steps_only(&file.template(), inst)?;
+    crate::template::check_stability_of_whole_steps(&file.template(), inst)?;
     let r = crate::builtin_run::coefficient(&file.kind, inst)?;
     let grid = crate::fixed_run::grid_only(inst, file.initial_state()?, r);
     modules(actor, &grid.problem(), split, &|own| {
