@@ -16,7 +16,13 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dyne_split::commands::main(&args) {
-        Ok(text) => print!("{text}"),
+        Ok(text) => {
+            print!("{text}");
+            // a replay that found a difference: the result is printed, and the status says it
+            if args.first().is_some_and(|a| a == "replay") && dyne_split::heal_cmd::differs(&text) {
+                std::process::exit(1);
+            }
+        }
         Err(e) => e.exit(),
     }
 }

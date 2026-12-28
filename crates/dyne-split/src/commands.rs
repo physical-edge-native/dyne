@@ -650,7 +650,7 @@ impl PartitionSettings {
         // itself, and the largest magnitude of an initial value
         let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
         let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-        let mut plan_options = PlanOptions { fixed_point_run, ..self.plan_options("classical") };
+        let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: true, ..self.plan_options("classical") };
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
         }
@@ -855,10 +855,10 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         // is counted in it; `run` checks the plan's form before it runs
         Input::Problem { file, .. } => {
             let plan_options = settings.problem_options(file)?;
-            let part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
+            let mut part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
             if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
-                // the plan states them on its interfaces, and the run takes them from there
-                return Err(SplitError::mode_unsupported("exact", "solve_tolerance and solve_max_exchanges are recorded on a plan's interfaces, and this split has one part and none"));
+                // a plan states them on its interfaces; one part has none
+                crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);
             }
             Ok(part)
         }
@@ -1639,17 +1639,6 @@ fn run_read(dir: &Path, out: &Output, settings: &RunSettings) -> Result<RunRepor
         if report.solve.is_some() {
             let one: Vec<_> = report.measured.iter().map(|&(i, from, to, bytes, n)| (i, from, to, bytes, n.min(1))).collect();
             crate::verify_rules::exchanged_as_planned(&out.plan, &one, &expected(1)?)?;
-        } else if out.plan.parts.iter().any(|p| p.target.1.starts_with('q')) {
-            // a run with parts in fixed point exchanges values both ways (`fixed_run`) where the plan counts one flux
-            // per face: an interface may carry less than the plan states, never more
-            let planned: Vec<_> = expected(report.steps)?;
-            let sum = |list: &[(usize, usize, usize, u64, u64)], i: usize, from: usize| list.iter().filter(|m| (m.0, m.1) == (i, from)).map(|m| m.3 as u128 * m.4 as u128).sum::<u128>();
-            for &(i, from, ..) in &report.measured {
-                let (sent, stated) = (sum(&report.measured, i, from), sum(&planned, i, from));
-                if sent > stated {
-                    return Err(SplitError::plan_invalid("REQ-EXC-2", format!("interfaces[{i}]"), format!("the run sent {sent} bytes from part {from}, more than the {stated} the plan's settings give")));
-                }
-            }
         } else {
             crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
         }
@@ -2102,8 +2091,11 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let pattern: Vec<f64> = pf.initial_state()?;
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
-    crate::builtin_run::check_form(&pf.kind, plan)?;
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
+    // (in fixed point the run sends values, whatever the form)
+    if formats != crate::formats::Formats::WithFixed {
+        crate::builtin_run::check_form(&pf.kind, plan)?;
+    }
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
@@ -2267,16 +2259,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     solved.sweeps,
                     yes(solved.converged)
                 );
-                // the settings the solve ended by: the plan's, on its interfaces; the defaults without one
-                let (tolerance, max_exchanges) = out
-                    .plan
-                    .interfaces
-                    .iter()
-                    .find_map(|i| match i.exchange.per_step {
-                        crate::plan::PerStep::UntilConverged { tolerance, max_exchanges } => Some((tolerance.to_f64(), max_exchanges)),
-                        crate::plan::PerStep::Times(_) => None,
-                    })
-                    .unwrap_or((PlanOptions::default().tolerance.to_f64(), PlanOptions::default().max_exchanges));
+                // the settings the solve ended by: the plan's
+                let (tolerance, max_exchanges) = crate::global::convergence_of(&out.plan);
                 let mut stats = SolveStats {
                     converged: solved.converged,
                     tolerance,

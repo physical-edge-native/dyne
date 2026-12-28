@@ -941,7 +941,11 @@ fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iteratio
     let heat = dir.join("heat.toml");
     std::fs::write(&heat, HEAT).unwrap();
     fails(&["partition", s(&heat), "--devices", "2", "--set", "solve_tolerance=1e-8", "-o", s(&none)], "E_BAD_INPUT");
-    fails(&["partition", s(&poisson), "--devices", "1", "--set", "solve_tolerance=1e-8", "-o", s(&none)], "E_MODE_UNSUPPORTED");
+    let one = dir.join("one");
+    ok(&["partition", s(&poisson), "--devices", "1", "--set", "solve_tolerance=1e-8", "-o", s(&one)]);
+    let stats = dir.join("one.json");
+    ok(&["run", s(&one), "--stats", s(&stats)]);
+    assert!(read(&stats).contains("\"tolerance\":1e-8"), "{}", read(&stats));
     // a heat run in the exact mode sends what its plan states, class by class
     let out = dir.join("heat");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);

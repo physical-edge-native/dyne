@@ -127,13 +127,18 @@ fn a_split_with_fallback_plans_a_lost_device_and_the_replay() {
     let dir2 = out2.parent().unwrap().to_path_buf();
     std::fs::write(dir2.join("runtime.yaml"), "events:\n  - {step: 13, flip_bit: 0, part: 1}\n").unwrap();
     ok(&["run", s(&out2), "--runtime", s(&dir2.join("runtime.yaml")), "--record", s(&dir2.join("rec"))]);
-    // (an error: the replay did not give what the record holds)
-    let found = fails(&["replay", s(&dir2.join("rec/record.txt"))], "E_MODE_UNSUPPORTED");
-    assert!(found.contains("step 13, part 1") && found.contains("\"first_difference\":{\"part\":1,\"step\":13}") && found.contains("\"steps\":40"), "{found}");
+    // (a result, not an error: on standard output without a code, and the exit status 1)
+    let differs = |args: &[&str]| {
+        let o = dyne(args);
+        assert_eq!((o.status.code(), text(&o.stderr).as_str()), (Some(1), ""), "{args:?}");
+        text(&o.stdout)
+    };
+    let found = differs(&["replay", s(&dir2.join("rec/record.txt"))]);
+    assert!(found.contains("step 13, part 1") && found.contains("\"first_difference\":{\"step\":13,\"part\":1,\"recorded_sha256\":\"") && found.contains("\"steps\":40"), "{found}");
     // against a clean record of the same run
     ok(&["run", s(&out2), "--record", s(&dir2.join("clean"))]);
-    let compared = fails(&["replay", s(&dir2.join("clean")), "--compare", s(&dir2.join("rec"))], "E_MODE_UNSUPPORTED");
-    assert!(compared.contains("\"first_difference\":{\"part\":1,\"step\":13}"), "{compared}");
+    let compared = differs(&["replay", s(&dir2.join("clean")), "--compare", s(&dir2.join("rec"))]);
+    assert!(compared.contains("\"first_difference\":{\"step\":13,\"part\":1,"), "{compared}");
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&dir2).unwrap();
 }
@@ -642,5 +647,36 @@ fn a_loss_on_devices_that_compute_in_32_bits() {
     let o = dyne(&["run", s(&out), "--runtime", s(&dir.join("swap.yaml"))]);
     assert!(o.status.success() && text(&o.stderr).contains("is not taken") && text(&o.stderr).contains("`c`"), "{}", text(&o.stderr));
     assert_eq!(hash(&text(&o.stdout)), calm);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The settings of a solve hold for a plan of one part as well, so two devices can stand in for each other: the
+/// fallback plan is one part, and it ends the solve by the same settings.
+#[test]
+fn a_solve_with_settings_of_its_own_on_two_devices_survives_the_loss_of_one() {
+    let dir = scratch("one-part");
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [10, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    std::fs::write(dir.join("device.yaml"), "networks:\n  - {id: cable, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    std::fs::write(dir.join("loss.yaml"), "step_s: 0.1\nevents:\n  - {step: 9, stop_device: b}\n").unwrap();
+    let out = dir.join("out");
+    let count = |t: &str| t.split(" iterations").next().unwrap().rsplit([' ', ':']).next().unwrap().parse::<u64>().unwrap();
+    let mut ended = Vec::new();
+    for tolerance in ["1/100", "1/100000"] {
+        let set = format!("solve_tolerance={tolerance}");
+        ok(&["partition", s(&dir.join("poisson.toml")), "--devices", s(&dir.join("device.yaml")), "--set", &set, "--set", "solve_max_exchanges=4000", "--checkpoint-interval", "2", "-o", s(&out)]);
+        ok(&["verify", s(&out)]);
+        let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("loss.yaml"))]);
+        assert!(ran.contains("tolerance: yes") && ran.contains("1 parts ran"), "{ran}");
+        // a first split with one part, too: the plain run and the run under events end by the same settings
+        let one = dir.join("one");
+        ok(&["partition", s(&dir.join("poisson.toml")), "--devices", "1", "--set", &set, "-o", s(&one)]);
+        let plain = ok(&["run", s(&one), "--verify-single"]);
+        std::fs::write(dir.join("clock.yaml"), "step_s: 0.01\n").unwrap();
+        assert_eq!(count(&ok(&["run", s(&one), "--runtime", s(&dir.join("clock.yaml"))])), count(&plain));
+        ended.push(count(&plain));
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::remove_dir_all(&one).unwrap();
+    }
+    assert!(ended[0] < ended[1], "{ended:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
