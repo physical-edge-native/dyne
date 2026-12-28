@@ -1189,9 +1189,22 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     let mut resource = crate::resource::Resource::parse(&resource_text)?;
     if out.plan.input.devices_sha256 != sha256_hex(resource_text.as_bytes()) {
         // the state before anything was observed, from device.yaml
-        let first = if to_run && resource.revision > 1 { DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?.resource().ok() } else { None };
+        let first = if resource.revision > 1 { DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?.resource().ok() } else { None };
         let first = first.and_then(|f| [false, true].map(|power| f.clone().with_power_paths(power)).into_iter().find(|f| f.sha256() == out.plan.input.devices_sha256));
-        resource = first.ok_or_else(|| differs("devices_sha256", "resource.yaml"))?;
+        resource = match first {
+            Some(f) if to_run => f,
+            Some(_) => {
+                return Err(SplitError::plan_invalid(
+                    "REQ-PLAN-1",
+                    "input.devices_sha256",
+                    format!(
+                        "resource.yaml was changed by observation since the split (revision {}); the plan fits the state in device.yaml it was made for. `dyne run` starts from that state; for a plan that fits what was observed, split again with a device.yaml that says so",
+                        resource.revision
+                    ),
+                ))
+            }
+            None => return Err(differs("devices_sha256", "resource.yaml")),
+        };
     }
     if let Some(h) = &out.plan.input.device_yaml_sha256 {
         if *h != sha256_hex(read_text(&dir.join("device.yaml"))?.as_bytes()) {

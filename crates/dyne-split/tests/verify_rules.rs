@@ -189,7 +189,10 @@ fn a_directory_can_be_run_again_after_a_run_that_lost_a_device() {
     dyne(&["run", dir, "--runtime", events.to_str().unwrap()]).unwrap();
     assert_ne!(std::fs::read_to_string(out.join("resource.yaml")).unwrap(), before);
     dyne(&["run", dir, "--verify-single"]).unwrap();
+    // verify is strict, and says which of the two it is
+    assert!(verify(&out).unwrap_err().to_json().contains("changed by observation since the split"));
     std::fs::write(out.join("resource.yaml"), before.replacen("1000000", "9000000", 1)).unwrap();
     assert!(dyne(&["run", dir]).unwrap_err().contains("resource.yaml"));
+    assert!(verify(&out).unwrap_err().to_json().contains("it is not the hash of resource.yaml"));
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
