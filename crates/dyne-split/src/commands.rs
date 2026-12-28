@@ -1965,6 +1965,22 @@ fn formats_text(plan: &PartitionPlan) -> String {
     format!("number formats: {}\n", names.join("; "))
 }
 
+/// The bound of the fixed-point conversion after `steps` steps, with what it assumes (24.1 item 13).
+fn bound_text(model: &crate::fixed_run::MixedDiffusion, steps: u64) -> Result<String, SplitError> {
+    Ok(format!(
+        "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
+        model.error_bound(steps)?,
+        model.magnitude(),
+        model.recorded_bound(steps)
+    ))
+}
+
+/// Why that bound proves nothing, when it is not smaller than the values it is about.
+fn useless_bound(model: &crate::fixed_run::MixedDiffusion, steps: u64) -> Result<Option<String>, SplitError> {
+    let (bound, size) = (model.error_bound(steps)?, model.magnitude());
+    Ok((bound >= size).then(|| format!("the bound {bound:e} is not smaller than the assumed magnitude of the values {size:e}, so it says nothing about how good the result is; a format with more bits after the point has a smaller one")))
+}
+
 /// Per flow of `table`: [`Ways::message`] between the two parts' devices.
 fn lateness(plan: &PartitionPlan, table: &crate::exec::ExchangeTable, ways: &Ways, dt: Rational) -> Result<(Vec<Rational>, Vec<Rational>), SplitError> {
     let times = table.flows.iter().map(|f| ways.message(&plan.parts[f.from].device, &plan.parts[f.to].device, plan.parts[f.from].compute, dt));
@@ -2064,33 +2080,30 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
-    let fixed = fixed_devices(resource_yaml)?;
-    let what = format!("the realtime run of \"{}\"", pf.kind);
-    let in_fixed_point = pf.kind == "heat" && !fixed.is_empty() && plan.parts.iter().any(|p| fixed.iter().any(|(id, _)| *id == p.device));
-    let arithmetic = if in_fixed_point {
-        crate::formats::check_f64_or_fixed(plan, &what)?;
-        Vec::new()
-    } else {
-        crate::formats::floats(plan, &what)?
-    };
+    let formats = crate::formats::problem_run(plan, &pf.kind)?;
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
     let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
-    let run = if in_fixed_point {
-        let model = crate::fixed_run::MixedDiffusion::new(pf, unit_formats(plan, n, &fixed))?;
-        crate::realtime_run::run_heat_realtime_fixed(&model, &pf.instance, &initial, &table, steps, &options)?
-    } else {
-        crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?
+    let mut conversion = String::new();
+    let run = match formats {
+        crate::formats::Formats::WithFixed => {
+            let model = crate::fixed_run::MixedDiffusion::new(pf, unit_formats(plan, n, &fixed_devices(resource_yaml)?))?;
+            conversion = formats_text(plan) + &bound_text(&model, steps)?;
+            if let Some(why) = useless_bound(&model, steps)? {
+                conversion += &format!("{why}\n");
+            }
+            conversion += "the bound is of the conversion alone: against the same run, with the same messages, in 64-bit floating point\n";
+            crate::realtime_run::run_heat_realtime_fixed(&model, &pf.instance, &initial, &table, steps, &options)?
+        }
+        crate::formats::Formats::Floats(arithmetic) => crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?,
     };
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
     let mut text = format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
-    if in_fixed_point {
-        text += &formats_text(plan);
-    }
+    text += &conversion;
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
@@ -2138,13 +2151,10 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
-        let what = format!("the run of \"{}\"", pf.kind);
-        let mut arithmetic = crate::builtin_run::Arithmetic::F64;
-        match pf.kind.as_str() {
-            "heat" if !fixed.is_empty() => crate::formats::check_f64_or_fixed(plan, &what)?,
-            "heat" | "wave" | "vibration" | "lbm" => arithmetic = crate::formats::one_float(plan, &what)?,
-            _ => crate::formats::check_f64(plan, &what)?,
-        }
+        let arithmetic = match crate::formats::problem_run(plan, &pf.kind)? {
+            crate::formats::Formats::Floats(all) => all.first().copied().unwrap_or_default(),
+            crate::formats::Formats::WithFixed => crate::builtin_run::Arithmetic::F64,
+        };
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
@@ -2158,17 +2168,11 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
                 let bound = model.error_bound(steps)?;
                 text += &formats_text(&out.plan);
-                text += &format!(
-                    "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {bound:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
-                    model.magnitude(),
-                    model.recorded_bound(steps)
-                );
+                text += &bound_text(&model, steps)?;
                 if !bound.is_finite() {
                     return Err(SplitError::mode_unsupported("exact", format!("the fixed-point format is too coarse for {steps} steps: the difference from floating point has no finite bound")));
                 }
-                if bound >= model.magnitude() {
-                    no_bound = Some(format!("the bound {bound:e} is not smaller than the assumed magnitude of the values {:e}, so it says nothing about how good the result is; a format with more bits after the point has a smaller one", model.magnitude()));
-                }
+                no_bound = useless_bound(&model, steps)?;
                 fixed_check = if settings.verify_single {
                     let floating = crate::exec::run_table_single(&problem, &table, &model.floating(), steps).map_err(exec_error)?;
                     let again = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
@@ -2910,6 +2914,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             for p in &part.plan.parts {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
+            }
+            if let Input::Problem { file, .. } = &input {
+                text += &crate::formats::note(&part.plan, &file.kind);
             }
             Ok(text + &crate::part_module::modules_text(&part))
         }

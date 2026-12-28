@@ -10,6 +10,13 @@ code's, so the command line, a Rust caller and this package give the same bytes 
     print(dyne.run("out", verify_single=True))
     dyne.verify("out")
 
+    # an ONNX model: a training step on given inputs; a message-passing model divided with its weights unchanged
+    dyne.train("model.onnx", 4, "trained", inputs="batch", verify_single=True)
+    dyne.partition("mesh.onnx", 4, "converted", ai_mode="structure-native", convert_mode="inherit", representatives=12)
+
+Options have the command's names with `_` for `-` (`dyne --help`); `--global` is `global_model`. What the command
+refuses, such as an option the input does not use, is refused here in the same words.
+
 A failure of the command is a `DyneError` with the command's `code` (for example "E_NO_DEVICE_MAP"), `message`
 and `details`.
 
@@ -24,7 +31,8 @@ import os
 import shutil
 import subprocess
 
-__all__ = ["DyneError", "Partitioned", "binary", "analyze", "partition", "resource", "run", "verify", "onnx_coverage"]
+__all__ = ["DyneError", "Partitioned", "binary", "analyze", "partition", "train", "resource", "run", "verify", "onnx_coverage",
+           "onnx_coverage_by_task", "CONVERSION"]
 
 
 class DyneError(Exception):
@@ -103,40 +111,74 @@ def analyze(input, output):
 
 
 def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
-              allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False):
+              allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False,
+              fallback=None, batch=None, optimizer=None, actor=None, tolerance=None, recovery=None,
+              checkpoint_interval=None, replicas=None, allow_no_fallback=False, **conversion):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
-    command refuses with E_NO_DEVICE_MAP. `settings` is a dict of the command's `--set KEY=VALUE` settings (for
-    example `{"parts": "auto", "balance_tolerance": "0.2"}`), `input_shape` a sequence of whole numbers; the other
-    arguments are the command's options of the same name. Returns the output directory as a `Partitioned`."""
+    command refuses with E_NO_DEVICE_MAP. Returns the output directory as a `Partitioned`.
+
+    - `settings`: a dict of the command's `--set KEY=VALUE` settings, for example
+      `{"parts": "auto", "balance_tolerance": "0.2"}`; `tolerance` is short for the setting of that name (mode
+      realtime: the relative L2 difference from one device that still counts as inside).
+    - `input_shape`: a sequence of whole numbers for the model's first input, or a dict `{name: sequence}`.
+    - `fallback`: "auto" or "forbid", whether another runtime may run operators Dyne does not have.
+    - `recovery`, `checkpoint_interval`, `replicas`, `allow_no_fallback`: the split also prepares for the loss of
+      every device.
+    - `conversion`: with `ai_mode="structure-native"`, the options of the conversion (`CONVERSION`), for example
+      `convert_mode="inherit"`, `places_file="places.txt"`, `representatives=16`; `uneven_places=True` is a flag.
+    - the other arguments are the command's options of the same name."""
     args = ["partition", input, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
-    if mode is not None:
-        args += ["--mode", mode]
-    if ai_mode is not None:
-        args += ["--ai-mode", ai_mode]
-    if task is not None:
-        args += ["--task", task]
-    if train_guarantee is not None:
-        args += ["--train-guarantee", train_guarantee]
-    if input_shape is not None:
-        args += ["--input-shape", ",".join(str(d) for d in input_shape)]
-    if grain is not None:
-        args += ["--grain", grain]
-    if recurrent:
-        args += ["--recurrent"]
-    if allow_unverified:
-        args += ["--allow-unverified"]
-    if allow_suspended:
-        args += ["--allow-suspended"]
-    for key, value in (settings or {}).items():
+    if isinstance(input_shape, dict):
+        shapes = ["{}={}".format(name, ",".join(str(d) for d in dims)) for name, dims in input_shape.items()]
+    else:
+        shapes = [] if input_shape is None else [",".join(str(d) for d in input_shape)]
+    args += _options([("mode", mode), ("ai_mode", ai_mode), ("task", task), ("train_guarantee", train_guarantee)])
+    args += _options([("input_shape", shape) for shape in shapes])
+    args += _options([("grain", grain), ("recurrent", recurrent), ("allow_unverified", allow_unverified),
+                      ("allow_suspended", allow_suspended), ("fallback", fallback), ("batch", batch),
+                      ("optimizer", optimizer), ("actor", actor), ("recovery", recovery),
+                      ("checkpoint_interval", checkpoint_interval), ("replicas", replicas),
+                      ("allow_no_fallback", allow_no_fallback)])
+    for name in conversion:
+        if name not in CONVERSION:
+            raise TypeError("partition() got an unexpected keyword argument {!r}".format(name))
+    # these two take the words true and false; the others that are true or false are flags
+    words = {"share_weights"}
+    args += _options([(n, str(v).lower() if n in words and isinstance(v, bool) else v) for n, v in conversion.items()])
+    settings = dict(settings or {})
+    if tolerance is not None:
+        if "tolerance" in settings:
+            raise TypeError("the tolerance is given twice, as an argument and in settings")
+        settings["tolerance"] = tolerance
+    for key, value in settings.items():
         args += ["--set", "{}={}".format(key, value)]
     return Partitioned(output, _call(*args))
 
 
+#: The options of the conversion (`ai_mode="structure-native"`) that `partition` takes by keyword.
+CONVERSION = ("convert_mode", "representatives", "representative_limit", "rate_hz", "places_file", "elements_file",
+              "places", "neighbors", "halo", "rounds", "data", "data_gen", "metric_threshold", "max_steps", "summary_dim",
+              "seed", "global_model", "direct_conversion", "share_weights", "target", "uneven_places")
+
+
+def _options(pairs):
+    """The command line of options by their Python names: `None` and `False` are left out, `True` is a flag."""
+    args = []
+    for name, value in pairs:
+        # `global` is a word of the language
+        option = "--global" if name == "global_model" else "--" + name.replace("_", "-")
+        if value is True:
+            args += [option]
+        elif value is not None and value is not False:
+            args += [option, str(value)]
+    return args
+
+
 def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=None, train_guarantee=None,
-          input_seed=None, target_seed=None, verify_single=False, settings=None, inputs=None, input_ranges=None):
+          input_seed=None, target_seed=None, verify_single=False, settings=None, inputs=None, input_ranges=None, grain=None):
     """`dyne train <model.dynm> --devices <devices> -o <output>`: splits the network for training and runs
     training steps on the split (the mean of the squared errors on one batch drawn from the two seeds). Returns the
     output directory as a `Partitioned`; its `training.json` holds the losses and the hash of the parameters. With
@@ -150,7 +192,7 @@ def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=N
                         ("--train-guarantee", train_guarantee), ("--input-seed", input_seed), ("--target-seed", target_seed)):
         if value is not None:
             args += [name, str(value)]
-    args += _batch(inputs, input_ranges)
+    args += _batch(inputs, input_ranges) + _options([("grain", grain)])
     if verify_single:
         args += ["--verify-single"]
     for key, value in (settings or {}).items():
@@ -172,11 +214,14 @@ def resource(device_yaml, output):
         return f.read()
 
 
-def run(directory, steps=None, verify_single=False, input_seed=None, stats=None, inputs=None, input_ranges=None):
+def run(directory, steps=None, verify_single=False, input_seed=None, stats=None, inputs=None, input_ranges=None,
+        outputs=None, target_seed=None, rate=None, runtime=None, record=None):
     """`dyne run <directory>`: runs the plan of an output directory. Returns what the command printed; with
     `verify_single`, a run that does not equal one device is a DyneError. `stats` is the path of a JSON file the
     command writes: the final value of every unit and what every interface exchanged. `inputs` and `input_ranges`
-    are for an ONNX model, as in `train`."""
+    are for an ONNX model, as in `train`; `outputs` is a folder for the outputs of an ONNX model's inference. `rate` and
+    `target_seed` are for a plan of the task train, `runtime` (a runtime.yaml) and `record` (a folder) for a run
+    under self-healing."""
     args = ["run", directory]
     if steps is not None:
         args += ["--steps", str(steps)]
@@ -185,6 +230,7 @@ def run(directory, steps=None, verify_single=False, input_seed=None, stats=None,
     if input_seed is not None:
         args += ["--input-seed", str(input_seed)]
     args += _batch(inputs, input_ranges)
+    args += _options([("outputs", outputs), ("target_seed", target_seed), ("rate", rate), ("runtime", runtime), ("record", record)])
     if stats is not None:
         args += ["--stats", stats]
     return _call(*args)
