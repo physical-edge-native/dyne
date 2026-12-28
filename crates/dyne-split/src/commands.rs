@@ -235,10 +235,18 @@ const COMMANDS: [&str; 9] = ["analyze", "partition", "train", "resource", "run",
 /// Where the errors of the command line point.
 const HELP: &str = "`dyne --help` lists the commands and their options";
 
+/// What a split is, unless a conversion is asked for (30.1 of the instructions), as `dyne --help` says it.
+const EXACT: &str = "
+Without --ai-mode, or with --ai-mode exact, dyne partition is model parallelism: one model is split without
+changing its content and run on several devices; Dyne guarantees that the result equals the run on one device.
+Training with --train-guarantee deterministic does not give that guarantee, nor does --mode realtime; operators
+run by ONNX Runtime agree within a tolerance. The plan states what holds.
+";
+
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
 /// allow, and the options of the conversion after them.
 pub fn help_text() -> String {
-    folded(USAGE) + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
+    folded(USAGE) + EXACT + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
 }
 
 fn folded(usage: &str) -> String {
