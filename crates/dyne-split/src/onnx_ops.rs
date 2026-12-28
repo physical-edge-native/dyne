@@ -37,10 +37,10 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 pub const SUPPORTED_OPS: &[&str] = &[
     "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape", "Conv",
     "ConvTranspose", "Cos", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten", "Gather", "Gelu",
-    "Gemm", "GlobalAveragePool", "Identity", "LayerNormalization", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Neg",
-    "Pow", "Range", "Reciprocal", "ReduceMean", "ReduceSum", "Relu", "Reshape", "Resize", "ScatterND", "Shape",
-    "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh", "Transpose",
-    "Unsqueeze", "Where",
+    "Gemm", "GlobalAveragePool", "Greater", "Identity", "LayerNormalization", "LeakyRelu", "MatMul", "Max",
+    "MaxPool", "Min", "Mul", "Neg", "Pow", "Range", "Reciprocal", "ReduceMean", "ReduceSum", "ReduceSumSquare",
+    "Relu", "Reshape", "Resize", "ScatterND", "Shape", "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt",
+    "Squeeze", "Sub", "Tan", "Tanh", "Transpose", "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -96,11 +96,14 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Gelu", true, true),
     ("Gemm", true, true),
     ("GlobalAveragePool", true, true),
+    ("Greater", true, true),
     ("Identity", true, true),
     ("LayerNormalization", true, true),
     ("LeakyRelu", true, true),
     ("MatMul", true, true),
+    ("Max", true, true),
     ("MaxPool", true, true),
+    ("Min", true, true),
     ("Mul", true, true),
     ("Neg", true, true),
     ("Pow", true, true),
@@ -108,6 +111,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Reciprocal", true, true),
     ("ReduceMean", true, true),
     ("ReduceSum", true, true),
+    ("ReduceSumSquare", true, true),
     ("Relu", true, true),
     ("Reshape", true, true),
     ("Resize", true, true),
@@ -147,8 +151,9 @@ pub fn is_supported(domain: &str, op: &str) -> bool {
 }
 
 /// The operators that are taken apart into operators of [`OPERATORS`] when a model is read, sorted. The
-/// single-device reference of a model that uses one is the graph after that.
-pub const DECOMPOSED: &[&str] = &[];
+/// single-device reference of a model that uses one is the graph after that. They are also in [`OPERATORS`]:
+/// a model that uses one runs and trains ([`crate::opgraph`] takes them apart as ONNX defines them).
+pub const DECOMPOSED: &[&str] = &["Gelu", "LayerNormalization", "ReduceSumSquare"];
 
 /// Operators of the default domain that cannot be handed to ONNX Runtime as a unit of a split: they hold
 /// sub-graphs or values that are not tensors.
@@ -202,9 +207,9 @@ impl Status {
 pub fn status(domain: &str, op: &str) -> Status {
     let default_domain = domain.is_empty() || domain == "ai.onnx";
     match entry(domain, op) {
+        _ if default_domain && DECOMPOSED.contains(&op) => Status::Decomposed,
         Some(e) if e.1 && e.2 => Status::OwnTraining,
         Some(e) if e.1 => Status::OwnInference,
-        _ if default_domain && DECOMPOSED.contains(&op) => Status::Decomposed,
         _ if default_domain && !NOT_A_TENSOR_OPERATOR.contains(&op) && !op.starts_with("Sequence") && !op.starts_with("Optional") => Status::Fallback,
         _ => Status::Impossible,
     }

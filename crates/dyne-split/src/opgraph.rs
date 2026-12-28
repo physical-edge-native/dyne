@@ -9,7 +9,7 @@
 //!
 //! **Points.** The elements that a split assigns to devices are the *points*: every element of a model input and
 //! every output element of a node that reads several elements (a sum, a window, a row): `Conv`, `MatMul`/`Gemm`,
-//! the pooling operators, `ReduceMean`/`ReduceSum`, `Softmax`, `LayerNormalization`, `ScatterND` with addition.
+//! the pooling operators, `ReduceMean`/`ReduceSum`, `Softmax`, `Einsum`, `ScatterND` with addition.
 //! [`OpGraph::point_ranges`] lists them in order. The output elements of element-by-element operators (`Relu`,
 //! `Add`, `Mul`, ...) are not points: each is computed on the device of the element it is computed from (the first
 //! operand that is not a constant).
@@ -22,6 +22,10 @@
 //! whose weights nothing else uses, it is folded into that layer when the model is read: with
 //! `a = scale / sqrt(var + epsilon)` per channel, the weights become `W * a` and the bias `(b - mean) * a + B`,
 //! computed in the model's number format in this order. Otherwise it stays an element-by-element node.
+//!
+//! **Operators taken apart.** `Gelu`, `LayerNormalization` and `ReduceSumSquare` are replaced, when the model is
+//! read, by the basic operators ONNX defines them with (`Erf` or `Tanh` with `Mul`, `Add`, `Div`; `ReduceMean`,
+//! `Sub`, `Mul`, `Sqrt`, `Div`; `Mul` and `ReduceSum`). The reference for one device is that graph.
 //!
 //! **Numbers.** One [`Format`] ([`crate::num`]) for the whole model: every single operation is done in it. A model
 //! that mixes 32-bit and 64-bit floating point stops with `E_MODE_UNSUPPORTED`.
@@ -116,11 +120,14 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Gelu"),
     both("Gemm"),
     both("GlobalAveragePool"),
+    both("Greater"),
     both("Identity"),
     both("LayerNormalization"),
     both("LeakyRelu"),
     both("MatMul"),
+    both("Max"),
     both("MaxPool"),
+    both("Min"),
     both("Mul"),
     both("Neg"),
     both("Pow"),
@@ -128,6 +135,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Reciprocal"),
     both("ReduceMean"),
     both("ReduceSum"),
+    both("ReduceSumSquare"),
     both("Relu"),
     both("Reshape"),
     both("Resize"),
@@ -283,8 +291,6 @@ pub enum Unary {
     Elu(f64),
     LeakyRelu(f64),
     Erf,
-    /// `Gelu`; `tanh`: its approximation with `tanh`.
-    Gelu { tanh: bool },
     Sqrt,
     Clip(f64, f64),
     /// A whole number as a number of the model's format (`Cast` of computed whole numbers).
@@ -307,6 +313,11 @@ pub enum Binary {
     Pow,
     /// 1 where the two are equal, else 0 (a whole number: a condition).
     Equal,
+    /// 1 where the first is greater, else 0 (a condition).
+    Greater,
+    /// The larger, the smaller (the first of two equal ones).
+    Max,
+    Min,
 }
 
 /// What a node computes. The definitions, element by element, are in [`crate::oprun`].
@@ -325,8 +336,6 @@ pub enum Op {
     Reduce { x: ValueId, base: Vec<u32>, offs: Vec<u32>, mean: bool },
     /// Element `i` is in the row `base[i] + offs[..]` of `x`.
     Softmax { x: ValueId, base: Vec<u32>, offs: Vec<u32> },
-    /// As `Softmax` for the rows; element `i` uses `scale[ps[i]]` and `bias[ps[i]]`.
-    LayerNorm { x: ValueId, scale: ValueId, bias: Option<ValueId>, base: Vec<u32>, offs: Vec<u32>, ps: Vec<u32>, eps: f64 },
     /// `ScatterND` with `reduction = "add"`: output element `i` is `data[i]` plus the elements
     /// `list[start[i]..start[i + 1]]` of `updates`, in this (increasing) order.
     ScatterAdd { data: ValueId, updates: ValueId, start: Vec<u32>, list: Vec<u32> },
@@ -370,7 +379,6 @@ impl Op {
             Op::Conv { x, w, b, .. } => [Some(*x), Some(*w), *b].into_iter().flatten().collect(),
             Op::MatMul { a, b, c, .. } => [Some(*a), Some(*b), c.as_ref().map(|c| c.0)].into_iter().flatten().collect(),
             Op::Pool { x, .. } | Op::Reduce { x, .. } | Op::Softmax { x, .. } | Op::Unary { x, .. } => vec![*x],
-            Op::LayerNorm { x, scale, bias, .. } => [Some(*x), Some(*scale), *bias].into_iter().flatten().collect(),
             Op::ScatterAdd { data, updates, .. } => vec![*data, *updates],
             Op::Lookup { table, indices, .. } => vec![*table, *indices],
             Op::Binary { a, b, .. } => vec![*a, *b],
@@ -1007,6 +1015,94 @@ impl Builder {
         Ok(())
     }
 
+    /// An element-by-element node of two operands inside a decomposed operator; `name` names its result.
+    fn binary_as(&mut self, n: &Node, name: &str, f: Binary, a: ValueId, b: ValueId) -> SplitResult<ValueId> {
+        let dims = broadcast(&n.at(), self.dims(a), self.dims(b))?;
+        let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        self.compute_as(n, name, Op::Binary { a, b, f, ia, ib }, dims)
+    }
+
+    fn unary_as(&mut self, n: &Node, name: &str, f: Unary, x: ValueId) -> SplitResult<ValueId> {
+        let dims = self.dims(x).to_vec();
+        self.compute_as(n, name, Op::Unary { x, f }, dims)
+    }
+
+    /// A stored number of the model's format (a constant of a decomposed operator's formula).
+    fn number(&mut self, v: f64) -> ValueId {
+        let v = self.g.format.r(v);
+        self.push("", vec![], false, Kind::Const { data: vec![v], param: false })
+    }
+
+    /// `Gelu`, taken apart as ONNX defines it: `x * (0.5 * (1 + erf(x / sqrt(2))))`, or with `tanh`:
+    /// `(0.5 * x) * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * ((x * x) * x))))`.
+    fn gelu(&mut self, n: &Node, tanh: bool) -> SplitResult<()> {
+        let x = self.float_arg(n, 0)?;
+        let out = n.outputs[0].clone();
+        let step = |s: &str| format!("{out}.{s}");
+        let (half, one) = (self.number(0.5), self.number(1.0));
+        if tanh {
+            let (k, cubic) = (self.number(libm::sqrt(2.0 / core::f64::consts::PI)), self.number(0.044715));
+            let x2 = self.binary_as(n, &step("square"), Binary::Mul, x, x)?;
+            let x3 = self.binary_as(n, &step("cube"), Binary::Mul, x2, x)?;
+            let a = self.binary_as(n, &step("cubic"), Binary::Mul, cubic, x3)?;
+            let b = self.binary_as(n, &step("inner"), Binary::Add, x, a)?;
+            let c = self.binary_as(n, &step("scaled"), Binary::Mul, k, b)?;
+            let t = self.unary_as(n, &step("tanh"), Unary::Tanh, c)?;
+            let p = self.binary_as(n, &step("one_plus"), Binary::Add, one, t)?;
+            let hx = self.binary_as(n, &step("half"), Binary::Mul, half, x)?;
+            self.binary_as(n, &out, Binary::Mul, hx, p)?;
+        } else {
+            let root = self.g.format.sqrt(2.0);
+            let root = self.number(root);
+            let t = self.binary_as(n, &step("scaled"), Binary::Div, x, root)?;
+            let e = self.unary_as(n, &step("erf"), Unary::Erf, t)?;
+            let p = self.binary_as(n, &step("one_plus"), Binary::Add, one, e)?;
+            let hp = self.binary_as(n, &step("half"), Binary::Mul, half, p)?;
+            self.binary_as(n, &out, Binary::Mul, x, hp)?;
+        }
+        Ok(())
+    }
+
+    /// `ReduceSum`, `ReduceMean` of `x` (also the sum inside `ReduceSumSquare`).
+    fn reduce(&mut self, n: &Node, x: ValueId, mean: bool) -> SplitResult<()> {
+        let at = n.at();
+        let out_name = n.outputs[0].clone();
+        let d = self.dims(x).to_vec();
+        let axes = match ints_attr(n, "axes")? {
+            Some(a) => Some(a),
+            None => match self.opt(n, 1)? {
+                Some(a) => Some(self.ints(a)?),
+                None => None,
+            },
+        };
+        let mut axes: Vec<usize> = match axes {
+            Some(a) if !a.is_empty() => a.iter().map(|&v| axis_of(&at, v, d.len())).collect::<SplitResult<_>>()?,
+            _ if n.int("noop_with_empty_axes", 0)? != 0 => {
+                self.names.insert(out_name, x);
+                return Ok(());
+            }
+            _ => (0..d.len()).collect(),
+        };
+        axes.sort_unstable();
+        axes.dedup();
+        let keep = n.int("keepdims", 1)? != 0;
+        let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
+        if d.iter().product::<usize>() == 0 {
+            // a tensor without elements: a sum over nothing is 0; a mean over nothing has no value
+            if mean && dims.iter().product::<usize>() > 0 {
+                return Err(bad(&at, format!("the mean over no element (input of shape {d:?})")));
+            }
+            let count = dims.iter().product();
+            self.push(&out_name, dims, false, Kind::Const { data: vec![0.0; count], param: false });
+            return Ok(());
+        }
+        let (offs, all_base) = rows_over(&d, &axes);
+        // the output elements in row-major order are the rows in increasing order of their first element
+        let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
+        self.compute(n, Op::Reduce { x, base, offs, mean }, dims)?;
+        Ok(())
+    }
+
     fn unary(&mut self, n: &Node, f: Unary) -> SplitResult<()> {
         let x = self.float_arg(n, 0)?;
         let dims = self.dims(x).to_vec();
@@ -1286,8 +1382,8 @@ impl Builder {
             "Elu" => self.unary(n, Unary::Elu(n.float("alpha", 1.0)?)),
             "LeakyRelu" => self.unary(n, Unary::LeakyRelu(n.float("alpha", f64::from(0.01f32))?)),
             "Gelu" => match str_attr(n, "approximate", "none")? {
-                "none" => self.unary(n, Unary::Gelu { tanh: false }),
-                "tanh" => self.unary(n, Unary::Gelu { tanh: true }),
+                "none" => self.gelu(n, false),
+                "tanh" => self.gelu(n, true),
                 other => Err(bad(&at, format!("approximate = {other}"))),
             },
             "Clip" => {
@@ -1704,39 +1800,35 @@ impl Builder {
             }
             "ReduceMean" | "ReduceSum" => {
                 let x = self.float_arg(n, 0)?;
-                let d = self.dims(x).to_vec();
-                let axes = match ints_attr(n, "axes")? {
-                    Some(a) => Some(a),
-                    None => match self.opt(n, 1)? {
-                        Some(a) => Some(self.ints(a)?),
-                        None => None,
-                    },
-                };
-                let mut axes: Vec<usize> = match axes {
-                    Some(a) if !a.is_empty() => a.iter().map(|&v| axis_of(&at, v, d.len())).collect::<SplitResult<_>>()?,
-                    _ if n.int("noop_with_empty_axes", 0)? != 0 => {
-                        self.name_out(n, x);
-                        return Ok(());
-                    }
-                    _ => (0..d.len()).collect(),
-                };
-                axes.sort_unstable();
-                axes.dedup();
-                let keep = n.int("keepdims", 1)? != 0;
-                let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
-                if d.iter().product::<usize>() == 0 {
-                    // a tensor without elements: a sum over nothing is 0; a mean over nothing has no value
-                    if n.op == "ReduceMean" && dims.iter().product::<usize>() > 0 {
-                        return Err(bad(&at, format!("the mean over no element (input of shape {d:?})")));
-                    }
-                    let count = dims.iter().product();
-                    self.push(&out_name, dims, false, Kind::Const { data: vec![0.0; count], param: false });
-                    return Ok(());
+                self.reduce(n, x, n.op == "ReduceMean")
+            }
+            // taken apart as ONNX defines it: the sum of x * x
+            "ReduceSumSquare" => {
+                let x = self.float_arg(n, 0)?;
+                let square = self.binary_as(n, &format!("{out_name}.square"), Binary::Mul, x, x)?;
+                self.reduce(n, square, false)
+            }
+            "Greater" => {
+                let (a, b) = (self.arg(n, 0)?, self.arg(n, 1)?);
+                if self.g.values[a].int != self.g.values[b].int {
+                    return Err(bad(&at, "Greater of whole numbers with floating-point numbers"));
                 }
-                let (offs, all_base) = rows_over(&d, &axes);
-                // the output elements in row-major order are the rows in increasing order of their first element
-                let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
-                self.compute(n, Op::Reduce { x, base, offs, mean: n.op == "ReduceMean" }, dims)?;
+                let out = self.binary_as(n, &out_name, Binary::Greater, a, b)?;
+                self.g.values[out].int = true;
+                Ok(())
+            }
+            "Max" | "Min" => {
+                // of several operands: from the left, two at a time
+                let f = if n.op == "Max" { Binary::Max } else { Binary::Min };
+                let mut acc = self.float_arg(n, 0)?;
+                if n.inputs.len() == 1 {
+                    self.name_out(n, acc);
+                }
+                for k in 1..n.inputs.len() {
+                    let next = self.float_arg(n, k)?;
+                    let name = if k + 1 == n.inputs.len() { out_name.clone() } else { format!("{out_name}.{k}") };
+                    acc = self.binary_as(n, &name, f, acc, next)?;
+                }
                 Ok(())
             }
             "Softmax" => {
@@ -1752,6 +1844,8 @@ impl Builder {
                 self.compute(n, Op::Softmax { x, base, offs }, d)?;
                 Ok(())
             }
+            // taken apart as ONNX defines it: the mean of every row, the differences, the mean of their squares,
+            // (x - mean) / sqrt(variance + epsilon) * scale + bias
             "LayerNormalization" => {
                 let (x, scale) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
                 let bias = match self.opt(n, 2)? {
@@ -1761,7 +1855,6 @@ impl Builder {
                 let d = self.dims(x).to_vec();
                 let axis = axis_of(&at, n.int("axis", -1)?, d.len())?;
                 let axes: Vec<usize> = (axis..d.len()).collect();
-                let (offs, base) = rows_over(&d, &axes);
                 if broadcast(&at, self.dims(scale), &d)? != d {
                     return Err(bad(&at, format!("a scale of shape {:?} for an input of shape {d:?}", self.dims(scale))));
                 }
@@ -1770,31 +1863,32 @@ impl Builder {
                         return Err(bad(&at, "the bias must have the shape of the scale"));
                     }
                 }
-                let ps = broadcast_index(self.dims(scale), &d);
-                let eps = self.g.format.r(n.float("epsilon", f64::from(1e-5f32))?);
-                // the optional outputs: the mean of every row, and 1 / sqrt(variance + epsilon), with the
-                // normalised axes kept as 1; computed by nodes of their own, from the same sums
+                let eps = n.float("epsilon", f64::from(1e-5f32))?;
+                let (offs, all_base) = rows_over(&d, &axes);
+                let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
+                let kept: Vec<usize> = (0..d.len()).map(|k| if k >= axis { 1 } else { d[k] }).collect();
                 let extra = |k: usize| n.outputs.get(k).filter(|s| !s.is_empty()).cloned();
-                if extra(1).is_some() || extra(2).is_some() {
-                    let row_base: Vec<u32> = (0..base.len() as u32).filter(|&e| base[e as usize] == e).collect();
-                    let kept: Vec<usize> = (0..d.len()).map(|k| if k >= axis { 1 } else { d[k] }).collect();
-                    let step = |s: &str| format!("{}.{s}", n.outputs[0]);
-                    let mean = self.compute_as(n, &extra(1).unwrap_or_else(|| step("mean")), Op::Reduce { x, base: row_base.clone(), offs: offs.clone(), mean: true }, kept.clone())?;
-                    if let Some(name) = extra(2) {
-                        let (ia, ib) = (broadcast_index(&d, &d), broadcast_index(&kept, &d));
-                        let diff = self.compute_as(n, &step("difference"), Op::Binary { a: x, b: mean, f: Binary::Sub, ia: ia.clone(), ib }, d.clone())?;
-                        let square = self.compute_as(n, &step("square"), Op::Binary { a: diff, b: diff, f: Binary::Mul, ia: ia.clone(), ib: ia }, d.clone())?;
-                        let var = self.compute_as(n, &step("variance"), Op::Reduce { x: square, base: row_base, offs: offs.clone(), mean: true }, kept.clone())?;
-                        let one_to_one: Vec<u32> = (0..kept.iter().product::<usize>() as u32).collect();
-                        let zeros = vec![0u32; one_to_one.len()];
-                        let eps_v = self.push("", vec![], false, Kind::Const { data: vec![eps], param: false });
-                        let one = self.push("", vec![], false, Kind::Const { data: vec![1.0], param: false });
-                        let shifted = self.compute_as(n, &step("shifted"), Op::Binary { a: var, b: eps_v, f: Binary::Add, ia: one_to_one.clone(), ib: zeros.clone() }, kept.clone())?;
-                        let sd = self.compute_as(n, &step("deviation"), Op::Unary { x: shifted, f: Unary::Sqrt }, kept.clone())?;
-                        self.compute_as(n, &name, Op::Binary { a: one, b: sd, f: Binary::Div, ia: zeros, ib: one_to_one }, kept)?;
+                let step = |s: &str| format!("{out_name}.{s}");
+                let mean = self.compute_as(n, &extra(1).unwrap_or_else(|| step("mean")), Op::Reduce { x, base: base.clone(), offs: offs.clone(), mean: true }, kept.clone())?;
+                let diff = self.binary_as(n, &step("difference"), Binary::Sub, x, mean)?;
+                let square = self.binary_as(n, &step("square"), Binary::Mul, diff, diff)?;
+                let var = self.compute_as(n, &step("variance"), Op::Reduce { x: square, base, offs, mean: true }, kept)?;
+                let eps = self.number(eps);
+                let shifted = self.binary_as(n, &step("shifted"), Binary::Add, var, eps)?;
+                let sd = self.unary_as(n, &step("deviation"), Unary::Sqrt, shifted)?;
+                if let Some(name) = extra(2) {
+                    self.unary_as(n, &name, Unary::Reciprocal, sd)?;
+                }
+                let normal = self.binary_as(n, &step("normal"), Binary::Div, diff, sd)?;
+                match bias {
+                    Some(b) => {
+                        let scaled = self.binary_as(n, &step("scaled"), Binary::Mul, normal, scale)?;
+                        self.binary_as(n, &out_name, Binary::Add, scaled, b)?;
+                    }
+                    None => {
+                        self.binary_as(n, &out_name, Binary::Mul, normal, scale)?;
                     }
                 }
-                self.compute(n, Op::LayerNorm { x, scale, bias, base, offs, ps, eps }, d)?;
                 Ok(())
             }
             "BatchNormalization" => self.batch_norm(n),

@@ -13,8 +13,9 @@
 //! - `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `ReduceSum`: over the window or the reduced axes in
 //!   row-major order, then one division (an average by the elements inside the input, or, if it counts the
 //!   padding, by the size of the kernel). `MaxPool`: the first largest element of the window.
-//! - `Softmax`: `exp(x - max)` divided by the sum of these over the row. `LayerNormalization`: the mean, then the
-//!   mean of the squared differences, then `(x - mean) / sqrt(var + epsilon) * scale + bias`.
+//! - `Softmax`: `exp(x - max)` divided by the sum of these over the row.
+//! - `Gelu`, `LayerNormalization` and `ReduceSumSquare` are taken apart into the operators above when a model is
+//!   read ([`crate::opgraph`]): what is computed is that graph, in these orders.
 //! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.
 //!
 //! No sum is reordered and no product is fused with an addition. `exp`, `tanh`, `erf` and `sigmoid` are Dyne's
@@ -53,14 +54,8 @@ use crate::fallback::Runner;
 use crate::ops::{Operator, Values};
 
 const FREE: u32 = u32::MAX;
-const SQRT_2: f64 = core::f64::consts::SQRT_2;
 /// 2 / sqrt(pi)
 const TWO_OVER_SQRT_PI: f64 = core::f64::consts::FRAC_2_SQRT_PI;
-/// 1 / sqrt(2 pi)
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-/// sqrt(2 / pi)
-const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
-const GELU_CUBIC: f64 = 0.044715;
 
 fn bad(at: &str, reason: impl Into<std::string::String>) -> SplitError {
     SplitError::bad_input(at, reason)
@@ -92,11 +87,6 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
             }
         }
         Unary::Erf => f.erf(x),
-        Unary::Gelu { tanh: false } => f.m(f.m(0.5, x), f.a(1.0, f.erf(f.d(x, f.r(SQRT_2))))),
-        Unary::Gelu { tanh: true } => {
-            let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
-            f.m(f.m(0.5, x), f.a(1.0, f.tanh(u)))
-        }
         Unary::Sqrt => f.sqrt(x),
         Unary::Number => f.r(x),
         Unary::Neg => f.r(-x),
@@ -148,17 +138,6 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
             }
         }
         Unary::Erf => f.m(g, f.m(f.r(TWO_OVER_SQRT_PI), f.exp(f.r(-f.m(x, x))))),
-        Unary::Gelu { tanh: false } => {
-            let cdf = f.m(0.5, f.a(1.0, f.erf(f.d(x, f.r(SQRT_2)))));
-            let pdf = f.m(f.r(INV_SQRT_2PI), f.exp(f.m(-0.5, f.m(x, x))));
-            f.m(g, f.a(cdf, f.m(x, pdf)))
-        }
-        Unary::Gelu { tanh: true } => {
-            let u = f.m(f.r(SQRT_2_OVER_PI), f.a(x, f.m(f.r(GELU_CUBIC), f.m(x, f.m(x, x)))));
-            let t = f.tanh(u);
-            let du = f.m(f.r(SQRT_2_OVER_PI), f.a(1.0, f.m(f.m(3.0, f.r(GELU_CUBIC)), f.m(x, x))));
-            f.m(g, f.a(f.m(0.5, f.a(1.0, t)), f.m(f.m(f.m(0.5, x), f.s(1.0, f.m(t, t))), du)))
-        }
         Unary::Sqrt => f.d(g, f.m(2.0, y)),
         // a whole number has no gradient
         Unary::Number => 0.0,
@@ -190,6 +169,27 @@ fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
                 1.0
             } else {
                 0.0
+            }
+        }
+        Binary::Greater => {
+            if a > b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Binary::Max => {
+            if b > a {
+                b
+            } else {
+                a
+            }
+        }
+        Binary::Min => {
+            if b < a {
+                b
+            } else {
+                a
             }
         }
     }
@@ -318,30 +318,6 @@ impl<'g> State<'g> {
         }
     }
 
-    /// The mean and the deviation of the row of `x` that starts at `b`, for `LayerNormalization`.
-    fn norm_row(&mut self, k: usize, d: u32, x: usize, b: usize, offs: &[u32], eps: f64) -> (f64, f64) {
-        if let Some((key, numbers)) = self.row {
-            if key == (k, b, d) {
-                return numbers;
-            }
-        }
-        let f = self.f;
-        let n = offs.len() as f64;
-        let mut sum = 0.0;
-        for &o in offs {
-            sum = f.a(sum, self.rd(d, x, b + o as usize));
-        }
-        let mean = f.d(sum, n);
-        let mut squares = 0.0;
-        for &o in offs {
-            let dv = f.s(self.rd(d, x, b + o as usize), mean);
-            squares = f.a(squares, f.m(dv, dv));
-        }
-        let sd = f.sqrt(f.a(f.d(squares, n), eps));
-        self.row = Some(((k, b, d), (mean, sd)));
-        (mean, sd)
-    }
-
     /// The largest element of a row and the sum of `exp(x - largest)` over it, for `Softmax`.
     fn soft_row(&mut self, k: usize, d: u32, x: usize, b: usize, offs: &[u32]) -> (f64, f64) {
         if let Some((key, numbers)) = self.row {
@@ -463,14 +439,6 @@ impl<'g> State<'g> {
             Op::Softmax { x, base, offs } => {
                 let (largest, sum) = self.soft_row(k, d, *x, base[i] as usize, offs);
                 f.d(f.exp(f.s(self.rd(d, *x, i), largest)), sum)
-            }
-            Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
-                let (mean, sd) = self.norm_row(k, d, *x, base[i] as usize, offs, *eps);
-                let mut y = f.m(f.d(f.s(self.rd(d, *x, i), mean), sd), self.rd(d, *scale, ps[i] as usize));
-                if let Some(bias) = bias {
-                    y = f.a(y, self.rd(d, *bias, ps[i] as usize));
-                }
-                y
             }
             Op::ScatterAdd { data, updates, start, list } => {
                 let mut acc = self.rd(d, *data, i);
@@ -642,28 +610,6 @@ impl<'g> State<'g> {
                     self.put(d, *x, j, t);
                 }
             }
-            Op::LayerNorm { x, scale, bias, base, offs, ps, eps } => {
-                let b = base[i] as usize;
-                let (mean, sd) = self.norm_row(k, d, *x, b, offs, *eps);
-                let di = f.s(self.pk(*x, i), mean);
-                let sv = self.pk(*scale, ps[i] as usize);
-                self.put(d, *scale, ps[i] as usize, f.m(gi, f.d(di, sd)));
-                if let Some(bias) = bias {
-                    self.put(d, *bias, ps[i] as usize, gi);
-                }
-                // the slope of (x[i] - mean) / sd by x[j] is ((i == j) - 1/n) / sd - d[i] * d[j] / (n * sd^3)
-                let gs = f.m(gi, sv);
-                let n = offs.len() as f64;
-                let inv_n = f.d(1.0, n);
-                let n_sd3 = f.m(n, f.m(sd, f.m(sd, sd)));
-                for &o in offs {
-                    let j = b + o as usize;
-                    let dj = f.s(self.pk(*x, j), mean);
-                    let same = if j == i { 1.0 } else { 0.0 };
-                    let slope = f.s(f.d(f.s(same, inv_n), sd), f.d(f.m(di, dj), n_sd3));
-                    self.put(d, *x, j, f.m(gs, slope));
-                }
-            }
             Op::ScatterAdd { data, updates, start, list } => {
                 self.put(d, *data, i, gi);
                 for &e in &list[start[i] as usize..start[i + 1] as usize] {
@@ -689,7 +635,22 @@ impl<'g> State<'g> {
                     Binary::Div => (f.d(gi, bv), f.r(-f.d(f.m(gi, y), bv))),
                     Binary::Pow => (f.m(gi, f.m(bv, f.r(libm::pow(av, f.s(bv, 1.0))))), f.m(gi, f.m(y, f.r(libm::log(av))))),
                     // a condition has no gradient
-                    Binary::Equal => return,
+                    Binary::Equal | Binary::Greater => return,
+                    // the gradient goes to the one that was taken (the first of two equal ones)
+                    Binary::Max => {
+                        if bv > av {
+                            (0.0, gi)
+                        } else {
+                            (gi, 0.0)
+                        }
+                    }
+                    Binary::Min => {
+                        if bv < av {
+                            (0.0, gi)
+                        } else {
+                            (gi, 0.0)
+                        }
+                    }
                 };
                 self.put(d, *a, ae, ta);
                 self.put(d, *b, be, tb);
@@ -1299,10 +1260,6 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             let n = offs.len() as u64;
             (n + 22 * n + 22, n * (22 + 4))
         }
-        Op::LayerNorm { offs, bias, .. } => {
-            let n = offs.len() as u64;
-            (n + 1 + 3 * n + 3 + 3 + u64::from(bias.is_some()), 4 * n + 6 + 7 * n)
-        }
         Op::ScatterAdd { start, .. } => {
             let n = u64::from(start[i + 1] - start[i]);
             (n, n + 1)
@@ -1317,15 +1274,14 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Unary::Tanh | Unary::Sigmoid => (20, 4),
             Unary::Elu(_) => (22, 3),
             Unary::Erf => (20, 25),
-            Unary::Gelu { tanh: false } => (24, 50),
-            Unary::Gelu { tanh: true } => (28, 36),
         },
         Op::Binary { f, .. } => match f {
             Binary::Add | Binary::Sub => (1, 2),
             Binary::Mul => (1, 4),
             Binary::Div => (1, 5),
             Binary::Pow => (20, 46),
-            Binary::Equal => (1, 0),
+            Binary::Equal | Binary::Greater => (1, 0),
+            Binary::Max | Binary::Min => (1, 2),
         },
         Op::Where { .. } => (1, 1),
         // counted for the block as a whole (`crate::opcoupling`)
