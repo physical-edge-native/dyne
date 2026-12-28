@@ -992,8 +992,13 @@ pub fn partition_with_fallbacks(
     let split = |d: &DeviceMapInput| crate::commands::partition(input, d, settings);
     let side_by_side = |states: &[Resource]| -> Vec<Observed> {
         std::thread::scope(|scope| {
-            let running: Vec<_> = states.iter().map(|state| scope.spawn(|| partition_observed(devices, state, &split, None))).collect();
-            running.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+            let one = |state: &Resource| partition_observed(devices, state, &split, None);
+            // the first on this thread, which can use the memory again that the split before it gave back
+            let (Some(first), rest) = (states.first(), states.get(1..).unwrap_or(&[])) else { return Vec::new() };
+            let running: Vec<_> = rest.iter().map(|state| scope.spawn(move || one(state))).collect();
+            let mut out = Vec::from([one(first)]);
+            out.extend(running.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
+            out
         })
     };
     // (a split that may leave units out goes through `suspend`, one after the other)
