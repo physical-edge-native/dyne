@@ -2147,6 +2147,54 @@ fn partition_with_global_units(
     let global_per_second = per_second(&mut global_units.iter().copied());
     let global_compute: u128 = global_units.iter().map(|&u| graph.unit(u).compute as u128).sum();
     let realtime = settings.mode == crate::matching::Mode::Realtime;
+    let step = out.matching.step_rate_hz;
+    // one period for the whole exchange with the global units, the longest that suits every coupling with them: a
+    // coupling between units of different rates is exchanged at the slower one's
+    let mut period = 0u64;
+    for c in graph.couplings().iter().filter(|c| is_global(c.src) != is_global(c.dst)) {
+        let (a, b) = (graph.unit(c.src).rate_hz, graph.unit(c.dst).rate_hz);
+        let slower = if a < b { a } else { b };
+        let (num, den) = (step.num() * slower.den(), step.den() * slower.num());
+        // a rate that the step rate is no multiple of (a global unit faster than every part's): the step's
+        period = gcd(period, if den != 0 && num % den == 0 { (num / den) as u64 } else { 1 });
+    }
+    let period = period.max(1);
+    let exchanges = ratio(step.num(), step.den() * period as u128);
+    // what the exchange of part `k` with a global component on device `d` adds to a network, in bits per second
+    let bits_of = |k: usize| ratio((up[k].values().sum::<u64>() + down[k].values().sum::<u64>()) as u128 * 8 * exchanges.num(), exchanges.den());
+    // realtime mode: a network that would carry more than it can (REQ-MAP-7), counted as the matcher counts: on a
+    // wireless network everything, on a wired one what two devices exchange
+    let overloaded = |d: usize| -> Option<SplitError> {
+        let sum = |x: Ratio, y: Ratio| x.checked_add(y).unwrap_or(x);
+        for (n, net) in supply.networks.iter().enumerate() {
+            let through = |k: &usize| part_device[*k] != d && supply.paths[part_device[*k]][d].as_ref().is_some_and(|p| p.networks.contains(&n));
+            let parts: Vec<usize> = (0..nparts).filter(through).collect();
+            let loads: Vec<Ratio> = if net.wireless {
+                let more = parts.iter().fold(Ratio::ZERO, |x, &k| sum(x, bits_of(k)));
+                if more.is_zero() { Vec::new() } else { vec![sum(out.matching.networks[n].load_bps, more)] }
+            } else {
+                parts
+                    .iter()
+                    .map(|&k| {
+                        let between = out.matching.interfaces.iter().filter(|i| i.networks.contains(&n) && [(i.a, i.b), (i.b, i.a)].iter().any(|&(x, y)| x == k && part_device[y] == d));
+                        between.fold(bits_of(k), |x, i| sum(x, i.bytes_per_second.checked_mul(Ratio::from_int(8)).unwrap_or(Ratio::ZERO)))
+                    })
+                    .collect()
+            };
+            if let Some(load) = loads.into_iter().find(|l| *l > Ratio::from_int(net.capacity_bps)) {
+                let needed = load.num().div_ceil(load.den()).min(u64::MAX as u128) as u64;
+                let mut e = SplitError::infeasible_bandwidth(0, net.id.clone(), needed, net.capacity_bps);
+                // no interface of two parts: the parts' exchange with the global component
+                e.message = format!("with the global component on device {} network {} carries {needed} bit/s and offers {}", supply.devices[d].id, net.id, net.capacity_bps);
+                if let crate::error::Json::Object(details) = &mut e.details {
+                    details.remove("interface");
+                    details.insert("global_device".to_string(), crate::error::Json::Str(supply.devices[d].id.clone()));
+                }
+                return Some(e);
+            }
+        }
+        None
+    };
     let mut too_slow: Option<SplitError> = None;
     let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
     for (d, dev) in supply.devices.iter().enumerate() {
@@ -2187,6 +2235,13 @@ fn partition_with_global_units(
                 too_slow.get_or_insert(SplitError::infeasible_compute(dev.id.clone(), seconds.text(), deadline.text()));
                 continue;
             }
+            if let Some(e) = overloaded(d).filter(|_| reached) {
+                // the later rule is the one to name: this device keeps the ones before it
+                if too_slow.as_ref().is_none_or(|x| x.code == crate::error::ErrorCode::InfeasibleCompute) {
+                    too_slow = Some(e);
+                }
+                continue;
+            }
         }
         // the time of one round: the global units' compute there and the longest way to a part
         let worst = worst.saturating_add(global_compute.saturating_mul(1_000_000_000) / dev.flops.max(1) as u128);
@@ -2201,19 +2256,6 @@ fn partition_with_global_units(
         }
         return Err(SplitError::global_without_coarse(global_ids.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")));
     };
-    let step = out.matching.step_rate_hz;
-    // one period for the whole exchange with the global units, the longest that suits every coupling with them: a
-    // coupling between units of different rates is exchanged at the slower one's
-    let mut period = 0u64;
-    for c in graph.couplings().iter().filter(|c| is_global(c.src) != is_global(c.dst)) {
-        let (a, b) = (graph.unit(c.src).rate_hz, graph.unit(c.dst).rate_hz);
-        let slower = if a < b { a } else { b };
-        let (num, den) = (step.num() * slower.den(), step.den() * slower.num());
-        // a rate that the step rate is no multiple of (a global unit faster than every part's): the step's
-        period = gcd(period, if den != 0 && num % den == 0 { (num / den) as u64 } else { 1 });
-    }
-    let period = period.max(1);
-    let exchanges = ratio(step.num(), step.den() * period as u128);
     let mut links = Vec::new();
     let mut bytes_per_part = 0u64;
     for k in 0..nparts {
