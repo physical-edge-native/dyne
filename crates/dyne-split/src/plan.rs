@@ -842,7 +842,10 @@ pub fn build_plan_with_means(
         // one device that reaches every part: the smallest worst path (time for one summary plus latency), then the
         // fastest, then the lowest number
         let bytes = options.summary_value_bytes;
+        let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
         let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
+        // the least that is needed on a device that reaches every part and has no room, with what it may use
+        let mut no_room: Option<(u64, u64)> = None;
         for (d, dev) in supply.devices.iter().enumerate() {
             if !dev.alive {
                 continue;
@@ -868,7 +871,14 @@ pub fn build_plan_with_means(
                     }
                 }
             }
-            if ok {
+            // the component's memory next to the part the device has (REQ-SP-5)
+            let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+            let needed = m.parts.iter().filter(|p| p.device == d).fold(memory, |x, p| x.saturating_add(p.memory_bytes));
+            if ok && needed > limit {
+                if no_room.is_none_or(|(n, l)| needed.saturating_sub(limit) < n.saturating_sub(l)) {
+                    no_room = Some((needed, limit));
+                }
+            } else if ok {
                 let key = (worst, core::cmp::Reverse(dev.flops), d);
                 if best.is_none_or(|b| key < b) {
                     best = Some(key);
@@ -876,7 +886,10 @@ pub fn build_plan_with_means(
             }
         }
         let Some((_, _, d)) = best else {
-            return Err(SplitError::global_without_coarse(name(m.global_fields[0])));
+            return Err(match no_room {
+                Some((needed, limit)) => SplitError::infeasible_memory(needed, limit),
+                None => SplitError::global_without_coarse(name(m.global_fields[0])),
+            });
         };
         let mut links = Vec::new();
         for p in &m.parts {
@@ -1076,6 +1089,12 @@ pub fn build_plan_with_means(
     }
     state_iteration_basis(&mut plan);
     Ok(PlanFiles { plan, artifacts })
+}
+
+/// The bytes a coarse component of `parts` parts holds: the coarse problem's matrix and right-hand side, and the
+/// summaries it is made of, `summary` numbers from every part.
+pub(crate) fn coarse_memory(parts: u64, summary: u64, value_bytes: u64) -> u64 {
+    value_bytes * (parts * parts + parts + summary * parts)
 }
 
 /// The name of the basis of the figures of a plan whose field is solved by iteration ([`state_iteration_basis`]).
