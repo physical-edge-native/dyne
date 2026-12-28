@@ -114,6 +114,7 @@
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
 //! | `solve_tolerance` | above 0, below 1 | `1/1000000` | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
 //! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
+//! | `prune_zero_weights` | `true` or `false` | `false` | a dense network: a weight of exactly zero gives no coupling, and the run (split and on one device) does not read the value it would multiply |
 //!
 //! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
 //! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
@@ -453,6 +454,9 @@ pub struct PartitionSettings {
     /// (`--set solve_max_exchanges`, 10000 by default). The plan's interfaces record both and the run reads them.
     pub solve_tolerance: Option<Rational>,
     pub solve_max_exchanges: Option<u64>,
+    /// For a dense network (`--set prune_zero_weights=true`): a weight of exactly zero gives no coupling, and no run
+    /// reads the value it would multiply. The plan says so ([`crate::entries::PRUNED_NOTE`]) and the run goes by it.
+    pub prune_zero_weights: bool,
     /// The built solver for microcontrollers (the bytes of `--actor FILE`); `None`: the one in this library
     /// ([`crate::part_module::solver`]).
     pub actor: Option<Vec<u8>>,
@@ -480,6 +484,7 @@ impl Default for PartitionSettings {
             recurrent: false,
             solve_tolerance: None,
             solve_max_exchanges: None,
+            prune_zero_weights: false,
             actor: None,
             given: Vec::new(),
         }
@@ -561,6 +566,13 @@ impl PartitionSettings {
                 let n = value.parse::<u64>().ok().filter(|&n| n > 0);
                 self.solve_max_exchanges = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
             }
+            "prune_zero_weights" => {
+                self.prune_zero_weights = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(SplitError::bad_input(place, format!("true or false, not {value:?}"))),
+                }
+            }
             // every other setting is the matcher's
             _ => self.matcher.set(key, value)?,
         }
@@ -568,7 +580,15 @@ impl PartitionSettings {
         Ok(())
     }
 
-    /// The settings of an iterative solve that were given, as canonical text; `None` when none was.
+    /// The settings that are not the matcher's and were given (of an iterative solve, `prune_zero_weights`), as
+    /// canonical text; `None` when none was.
+    fn own_text(&self) -> Option<String> {
+        let prune = if self.prune_zero_weights { "prune_zero_weights=true\n" } else { "" };
+        let text = self.solve_text().unwrap_or_default() + prune;
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The settings of an iterative solve that were given.
     fn solve_text(&self) -> Option<String> {
         let mut text = String::new();
         if let Some(t) = self.solve_tolerance {
@@ -634,8 +654,8 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     if let Some(s) = stability {
         part.plan.guarantees.stability = s;
     }
-    if let Some(text) = settings.solve_text() {
-        // these two are not the matcher's, so its hash of the settings does not contain them
+    if let Some(text) = settings.own_text() {
+        // these are not the matcher's, so its hash of the settings does not contain them
         part.plan.input.config_sha256 = sha256_hex(format!("{}\n{text}", part.plan.input.config_sha256).as_bytes());
     }
     if let Input::Problem { file, .. } = input {
@@ -695,6 +715,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
     settings.refuse_unimplemented(realtime)?;
     if settings.solve_text().is_some() && !matches!(input, Input::Problem { file, .. } if file.kind == "poisson") {
         return Err(SplitError::bad_input("--set", "solve_tolerance and solve_max_exchanges are for a problem solved by iteration (poisson)"));
+    }
+    if settings.prune_zero_weights && (settings.task != "infer" || realtime || !matches!(input, Input::Network { .. } | Input::Onnx { .. })) {
+        return Err(SplitError::mode_unsupported("--set prune_zero_weights", "zero weights are left out of a dense network (a .dynm file, or an ONNX model that is a chain of dense layers), for exact inference"));
     }
     let options = |solver: &str| PlanOptions {
         solver: solver.to_string(),
@@ -787,22 +810,26 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             Ok(part)
         }
         Input::Network { bytes } => {
-            let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
+            let mut notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
+            notes.extend(settings.prune_zero_weights.then(|| crate::entries::PRUNED_NOTE.to_string()));
             let net = dense_of(bytes, "model")?;
             let weight = |block: usize, row: u64, col: u64| net.weight(block, row as usize, col as usize);
             // a network has a data type of its own: it wins over a device's number format in parts[].target
             let model_dtype = Some(if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 });
-            crate::plan::partition_graph_with_weights(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") }, &weight)
+            let graph = crate::blocks::dense_graph_with(&net, Rational::ONE, settings.prune_zero_weights)?;
+            crate::plan::partition_graph_with_weights(&graph, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") }, &weight)
         }
         Input::Body { .. } => {
             let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
             partition_graph(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
         }
         Input::Onnx { net, .. } => {
-            let notes = vec!["dense network from an ONNX file, its weights read in a stream: an edge's strength is the absolute value of its weight".to_string()];
+            let mut notes = vec!["dense network from an ONNX file, its weights read in a stream: an edge's strength is the absolute value of its weight".to_string()];
             if realtime {
                 return Err(SplitError::mode_unsupported("realtime", "a dense network read in a stream is split in the exact mode"));
             }
+            notes.extend(settings.prune_zero_weights.then(|| crate::entries::PRUNED_NOTE.to_string()));
+            let net = &crate::dense_stream::DenseStream { prune_zero_weights: settings.prune_zero_weights, ..net.clone() };
             let analysed = net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?;
             crate::dense_stream::partition(net, &analysed, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("neural"))
         }
@@ -833,8 +860,19 @@ pub fn graph_of(input: &Input, settings: &PartitionSettings, part: &Partitioned)
             let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
             crate::train::training_graph(&net, Rational::ONE, settings.batch, settings.optimizer()?)
         }
+        // a plan with pruned weights says so itself: the graph is made again without them
+        (None, _, Input::Network { bytes }) if is_pruned(&part.plan) => crate::blocks::dense_graph_with(&dense_of(bytes, "model")?, Rational::ONE, true),
+        (None, _, Input::Onnx { net, .. }) if is_pruned(&part.plan) => {
+            let net = crate::dense_stream::DenseStream { prune_zero_weights: true, ..net.clone() };
+            Ok(net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?.graph)
+        }
         _ => input.graph(),
     }
+}
+
+/// Whether a plan was made with `prune_zero_weights`.
+fn is_pruned(plan: &PartitionPlan) -> bool {
+    plan.analysis.notes.iter().any(|n| n == crate::entries::PRUNED_NOTE)
 }
 
 /// [`write_output_with`] with the graph the plan was made from given ([`graph_of`]).
@@ -1040,7 +1078,7 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     if let (false, Some(onnx)) = (graph.blocks().is_empty(), onnx_of(dir)?) {
         let net = crate::dense_stream::DenseStream::from_onnx_file(&onnx)?;
-        if net.edges() > crate::dense_stream::DEFAULT_EDGE_LIMIT as u128 {
+        if graph.blocks().iter().map(|b| b.edges()).sum::<u128>() > crate::dense_stream::DEFAULT_EDGE_LIMIT as u128 {
             let demand = Demand::from_graph(&graph);
             return Ok(Output { plan, graph, demand, blocks_only: true });
         }
@@ -1350,7 +1388,9 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
         let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
         let shapes_path = dir.join("model.shapes");
         if !shapes_path.exists() {
-            return run_onnx(&plan, &crate::dense_stream::DenseStream::from_onnx_file(&model)?, settings);
+            let mut net = crate::dense_stream::DenseStream::from_onnx_file(&model)?;
+            net.prune_zero_weights = is_pruned(&plan);
+            return run_onnx(&plan, &net, settings);
         }
         if plan.mode != "exact" {
             return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
@@ -1976,7 +2016,10 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     } else if let Model::Network(bytes) = model {
         let m = load_network(bytes, "model.dynm")?;
         let x = network_input(m.n_in(), settings.input_seed);
+        // the plan's graph says whether the terms of weight zero are left out
+        let pruned = graph.blocks().iter().any(|b| b.nonzero.is_some());
         let model = crate::mlp_model::MlpVertices::new(&m, x.clone());
+        let model = if pruned { model.pruned() } else { model };
         steps = model.steps();
         if settings.steps.is_some_and(|s| s != steps) {
             return Err(SplitError::bad_input("--steps", format!("a network of {steps} layers runs {steps} steps (one inference)")));
@@ -1986,9 +2029,10 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
         equal = if settings.verify_single {
             let single = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
+            // mlp-core reads every weight: its result is a reference only for a model that does too
             let mut reference = vec![0.0; m.n_out()];
             let evaluated = load_network(bytes, "model.dynm")?.eval_point(&x, &mut reference) == m.n_out() as i32;
-            Some(evaluated && same_bits(&single.values, &split.run.values) && same_bits(model.output(&split.run.values), &reference))
+            Some(evaluated && same_bits(&single.values, &split.run.values) && (pruned || same_bits(model.output(&split.run.values), &reference)))
         } else {
             None
         };

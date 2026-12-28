@@ -49,6 +49,85 @@ pub struct WeightRef {
     pub sha256: String,
 }
 
+/// Which weights of a dense block are not exactly zero, one bit each (`prune_zero_weights`): a pair of units whose
+/// weight is zero has no coupling then, and a run does not read the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightMarks {
+    columns: u64,
+    /// 64-bit words of one row; bit `c % 64` of word `c / 64` is column `c`.
+    row_words: usize,
+    words: Vec<u64>,
+}
+
+impl WeightMarks {
+    /// The memory the table of a matrix takes.
+    pub fn bytes_of(rows: u64, columns: u64) -> u64 {
+        rows.saturating_mul(columns.div_ceil(64)).saturating_mul(8)
+    }
+
+    /// A table without a mark and without a row; rows are added with [`WeightMarks::push_row`].
+    pub fn new(columns: u64) -> WeightMarks {
+        WeightMarks { columns, row_words: columns.div_ceil(64) as usize, words: Vec::new() }
+    }
+
+    /// Marks the weights of the next row that are not zero (a zero of either sign is one).
+    pub fn push_row(&mut self, weights: impl IntoIterator<Item = f64>) {
+        let first = self.words.len();
+        self.words.resize(first + self.row_words, 0);
+        for (c, w) in weights.into_iter().take(self.columns as usize).enumerate() {
+            if w != 0.0 {
+                self.words[first + c / 64] |= 1 << (c % 64);
+            }
+        }
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.words.len().checked_div(self.row_words).unwrap_or(0) as u64
+    }
+
+    /// Whether the weight of receiving unit `row` for sending unit `column` is not zero.
+    #[inline]
+    pub fn has(&self, row: u64, column: u64) -> bool {
+        self.words[row as usize * self.row_words + column as usize / 64] >> (column % 64) & 1 == 1
+    }
+
+    /// The number of weights that are not zero.
+    pub fn count(&self) -> u64 {
+        self.words.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+
+    /// For the rows `rows` together: the columns at least one of them reads.
+    pub fn columns_read(&self, rows: impl IntoIterator<Item = u64>) -> Vec<bool> {
+        let mut any = alloc::vec![0u64; self.row_words];
+        for r in rows {
+            let at = r as usize * self.row_words;
+            any.iter_mut().zip(&self.words[at..at + self.row_words]).for_each(|(a, w)| *a |= w);
+        }
+        (0..self.columns as usize).map(|c| any[c / 64] >> (c % 64) & 1 == 1).collect()
+    }
+
+    /// The table as text: 16 hexadecimal digits a word.
+    pub fn text(&self) -> String {
+        self.words.iter().map(|w| format!("{w:016x}")).collect()
+    }
+
+    /// Reads [`WeightMarks::text`]; `None` if it is not the table of a matrix of this shape.
+    pub fn parse(rows: u64, columns: u64, text: &str) -> Option<WeightMarks> {
+        let row_words = columns.div_ceil(64) as usize;
+        if !text.is_ascii() || text.len() as u128 != rows as u128 * row_words as u128 * 16 {
+            return None;
+        }
+        let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)).then(|| u64::from_str_radix(t, 16).ok()).flatten();
+        let words = (0..text.len() / 16).map(|k| digits(&text[16 * k..16 * k + 16])).collect::<Option<Vec<u64>>>()?;
+        // no mark beyond the last column
+        let last = columns % 64;
+        if last != 0 && words.chunks(row_words).any(|row| row[row_words - 1] >> last != 0) {
+            return None;
+        }
+        Some(WeightMarks { columns, row_words, words })
+    }
+}
+
 /// The form of a convolution's couplings: which sending units a receiving unit reads.
 ///
 /// The sending range is one sample of the input, `in_channels` channels of `in_spatial` positions each, channel
@@ -196,6 +275,8 @@ pub struct Block {
     pub row_abs_sum: Vec<Rational>,
     /// The window of a convolution; `None` for a block in which every receiving unit reads every sending unit.
     pub conv: Option<ConvWindow>,
+    /// With `prune_zero_weights`, for a dense block: the pairs that are couplings; `None`: every pair is.
+    pub nonzero: Option<WeightMarks>,
 }
 
 /// The SHA-256 of a matrix of weights: `rows` receiving units by `cols` sending units, `weight(row, col)` read row
@@ -269,6 +350,7 @@ impl Block {
             weights: WeightRef { file: String::new(), offset: 0, shape: [dst_count, src_count], dtype, sha256 },
             row_abs_sum,
             conv: None,
+            nonzero: None,
         })
     }
 
@@ -295,11 +377,25 @@ impl Block {
             row_abs_sum.push(sum);
         }
         let sha256 = weights_sha256(rows, cols, dtype, weight);
-        Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes, timescale_s, weights: WeightRef { file: String::new(), offset: 0, shape: [rows, cols], dtype, sha256 }, row_abs_sum, conv: Some(window) })
+        Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes, timescale_s, weights: WeightRef { file: String::new(), offset: 0, shape: [rows, cols], dtype, sha256 }, row_abs_sum, conv: Some(window), nonzero: None })
+    }
+
+    /// The block without the couplings whose weight is exactly zero (`prune_zero_weights`); a convolution is left as
+    /// it is. `weight` must be the weights the block was made from.
+    pub fn pruned(mut self, weight: &dyn Fn(u64, u64) -> f64) -> Block {
+        if self.conv.is_none() {
+            let mut marks = WeightMarks::new(self.src_count);
+            (0..self.dst_count).for_each(|r| marks.push_row((0..self.src_count).map(|c| weight(r, c))));
+            self.nonzero = Some(marks);
+        }
+        self
     }
 
     /// Whether the block's sums, its weights' shape and its ranges fit together; the reason if they do not.
     pub fn check_shape(&self) -> Result<(), &'static str> {
+        if self.nonzero.as_ref().is_some_and(|m| self.conv.is_some() || m.columns != self.src_count || m.rows() != self.dst_count) {
+            return Err("the table of weights that are not zero is for a dense block and has its shape");
+        }
         match &self.conv {
             None => {
                 if self.row_abs_sum.len() as u64 != self.dst_count || self.weights.shape != [self.dst_count, self.src_count] {
@@ -324,7 +420,7 @@ impl Block {
     pub fn edges(&self) -> u128 {
         match &self.conv {
             Some(w) => w.edges(),
-            None => self.src_count as u128 * self.dst_count as u128,
+            None => self.nonzero.as_ref().map_or(self.src_count as u128 * self.dst_count as u128, |m| u128::from(m.count())),
         }
     }
 
@@ -345,8 +441,11 @@ impl Block {
         }
         // the window is written only for a convolution: a dense block has the text and the hash it always had
         let conv = self.conv.as_ref().map(|w| format!(",\"conv\":{}", w.text())).unwrap_or_default();
+        // so is the table of weights that are not zero: their number says that zeros are left out, and the table
+        // follows from the weights, whose hash is in the text
+        let nonzero = self.nonzero.as_ref().map(|m| format!(",\"nonzero\":{{\"count\":{}{}}}", m.count(), if location { format!(",\"marks\":\"{}\"", m.text()) } else { String::new() })).unwrap_or_default();
         format!(
-            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{{}\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]{}}}",
+            "{{\"src\":[{},{}],\"dst\":[{},{}],\"kind\":\"{}\",\"bytes\":{},\"timescale_s\":\"{}\",\"weights\":{{{}\"shape\":[{},{}],\"dtype\":\"{}\",\"sha256\":\"{}\"}},\"row_abs_sum\":[{}]{}{}}}",
             self.src_first,
             self.src_count,
             self.dst_first,
@@ -360,7 +459,8 @@ impl Block {
             self.weights.dtype.name(),
             self.weights.sha256,
             sums.join(","),
-            conv
+            conv,
+            nonzero
         )
     }
 
@@ -368,7 +468,7 @@ impl Block {
     pub fn covers(&self, src: UnitId, dst: UnitId) -> bool {
         let in_ranges = (self.src_first..self.src_first + self.src_count).contains(&src) && (self.dst_first..self.dst_first + self.dst_count).contains(&dst);
         let Some(w) = &self.conv else {
-            return in_ranges;
+            return in_ranges && self.nonzero.as_ref().is_none_or(|m| m.has(dst - self.dst_first, src - self.src_first));
         };
         if !in_ranges {
             return false;
@@ -392,7 +492,7 @@ impl Block {
     }
 
     /// The block as single couplings, sorted by `(src, dst)`: one for every pair, with the strength `|weight|`
-    /// (zero weights included, as the block includes them). `weight(row, col)` must be the weights the block was
+    /// (zero weights included, as the block includes them, unless it was [`Block::pruned`]). `weight(row, col)` must be the weights the block was
     /// made from: their hash is checked first (`E_BAD_INPUT` if it differs).
     pub fn couplings(&self, weight: &dyn Fn(u64, u64) -> f64) -> SplitResult<Vec<Coupling>> {
         if weights_sha256(self.weights.shape[0], self.weights.shape[1], self.weights.dtype, weight) != self.weights.sha256 {
@@ -415,6 +515,14 @@ impl Block {
         let mut out = Vec::with_capacity(self.edges() as usize);
         for c in 0..self.src_count {
             for r in 0..self.dst_count {
+                if let Some(m) = &self.nonzero {
+                    if m.has(r, c) != (weight(r, c) != 0.0) {
+                        return Err(SplitError::bad_input(format!("block weight[{r}][{c}]"), "the table of weights that are not zero is not that of the weights"));
+                    }
+                    if !m.has(r, c) {
+                        continue;
+                    }
+                }
                 let s = Rational::from_f64_abs(weight(r, c)).ok_or_else(|| SplitError::bad_input(format!("block weight[{r}][{c}]"), "the weight is not an exact rational of 128 bits"))?;
                 out.push(Coupling::new(self.src_first + c, self.dst_first + r, s, self.timescale_s.clone(), self.kind, self.bytes));
             }
@@ -447,6 +555,21 @@ impl Block {
                 }
             }
             return out;
+        }
+        if let Some(marks) = &self.nonzero {
+            // per receiving part the columns its rows read, then those per sending part
+            let mut rows: alloc::collections::BTreeMap<usize, Vec<u64>> = alloc::collections::BTreeMap::new();
+            (0..self.dst_count).for_each(|r| rows.entry(part(self.dst_first + r)).or_default().push(r));
+            let mut out: alloc::collections::BTreeMap<(usize, usize), u64> = alloc::collections::BTreeMap::new();
+            for (to, rows) in rows {
+                for (c, _) in marks.columns_read(rows).into_iter().enumerate().filter(|x| x.1) {
+                    let from = part(self.src_first + c as u64);
+                    if from != to {
+                        *out.entry((from, to)).or_insert(0) += 1;
+                    }
+                }
+            }
+            return out.into_iter().collect();
         }
         let mut senders: alloc::collections::BTreeMap<usize, u64> = alloc::collections::BTreeMap::new();
         for u in self.src_first..self.src_first + self.src_count {
@@ -500,7 +623,16 @@ pub fn dense_blocks(net: &Network) -> SplitResult<Vec<Block>> {
 /// written edge by edge.
 #[cfg(feature = "std")]
 pub fn dense_graph(net: &Network, rate_hz: Rational) -> SplitResult<crate::coupling::CouplingGraph> {
-    let blocks = dense_blocks(net)?;
+    dense_graph_with(net, rate_hz, false)
+}
+
+/// [`dense_graph`]; with `prune_zero_weights` a weight of exactly zero gives no coupling ([`Block::pruned`]).
+#[cfg(feature = "std")]
+pub fn dense_graph_with(net: &Network, rate_hz: Rational, prune_zero_weights: bool) -> SplitResult<crate::coupling::CouplingGraph> {
+    let mut blocks = dense_blocks(net)?;
+    if prune_zero_weights {
+        blocks = blocks.into_iter().zip(&net.layers).map(|(b, ly)| b.pruned(&|r, c| ly.w[r as usize * ly.n_in + c as usize])).collect();
+    }
     // the entry's fields and units, without its couplings
     let mut options = crate::entries::DenseOptions::new(rate_hz);
     options.weight_bytes = net.bytes_per_weight();

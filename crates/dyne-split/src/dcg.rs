@@ -377,7 +377,7 @@ fn coupling_of(v: &Value, i: usize) -> Result<Coupling, GraphError> {
 fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
     use crate::blocks::{Block, WeightRef};
     let place = format!("blocks[{i}]");
-    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum", "conv"])?;
+    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum", "conv", "nonzero"])?;
     let pair = |key: &str| -> Result<(u64, u64), GraphError> {
         match need(v, &place, key)?.as_arr() {
             Some([a, b]) => match (a.as_u64(), b.as_u64()) {
@@ -443,7 +443,20 @@ fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
             })
         }
     };
-    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv })
+    // which weights are not zero, when the others have no coupling
+    let nonzero = match v.get("nonzero") {
+        None => None,
+        Some(m) => {
+            let mplace = format!("{place}.nonzero");
+            members(m, &mplace, &["count", "marks"])?;
+            let marks = need(m, &mplace, "marks")?.as_str().and_then(|t| crate::blocks::WeightMarks::parse(shape[0], shape[1], t));
+            match marks {
+                Some(marks) if marks.count() == int(m, &mplace, "count")? => Some(marks),
+                _ => return bad(&mplace, "\"marks\" must be 16 hexadecimal digits per 64 columns, row by row, for the weights' shape, with \"count\" bits set"),
+            }
+        }
+    };
+    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv, nonzero })
 }
 
 fn ranges_in(v: &Value, place: &str, key: &str) -> Result<Vec<(u64, u64)>, GraphError> {
