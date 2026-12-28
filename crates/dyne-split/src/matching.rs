@@ -3310,6 +3310,9 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         }
     };
     let mut m = describe(&ctx, &cands)?;
+    // for a large model these are most of the memory in use, and a second matching may follow
+    let used = ctx.used.clone();
+    drop((ctx, cands));
     left_empty.sort_unstable();
     m.ruled_out_devices = left_empty;
     m.refused = refused
@@ -3329,7 +3332,6 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         let mut plain = settings.clone();
         plain.explain = false;
         // the same number of devices, all as fast as the slowest... no: as device 0, on one wired network
-        let used = &ctx.used;
         if used.len() > 1 {
             let d0 = &supply.devices[used[0]];
             let n0 = supply.networks.first();

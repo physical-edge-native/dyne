@@ -4,7 +4,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use dyne_split::device_map::DeviceMapInput;
-use dyne_split::global::{solve_plan, solve_single, solve_two_level_single};
+use dyne_split::global::{GlobalRun, solve_plan, solve_single, solve_two_level_single};
 use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_instance, Partitioned, PlanOptions};
 use dyne_split::rational::Rational;
@@ -44,7 +44,7 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     // without the correction the split iteration is the single-device Jacobi iteration, bit for bit
     let plain = solve_plan(&p.demand, &p.plan, &c, false).unwrap();
     assert!(plain.converged);
-    assert_eq!((plain.sweeps, plain.iterations), (sweeps, sweeps));
+    assert_eq!((plain.sweeps, plain.iterations), (sweeps, sweeps + 1));
     assert!(plain.values.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
     assert_eq!((plain.summaries, plain.corrections), (0, 0));
 
@@ -56,15 +56,17 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     let worst = two.values.iter().zip(&reference).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
     assert!(worst <= 1e-3 * scale, "largest difference {worst} against values up to {scale}");
 
-    // an iteration is a sweep, then the correction: the first residual is the plain iteration's, after one sweep
-    assert_eq!(two.residual_history[0].to_bits(), plain.residual_history[0].to_bits());
-    assert_ne!(two.residual_history[1].to_bits(), plain.residual_history[1].to_bits());
+    // a sweep comes first, then the correction: the first two residuals are the plain iteration's, at the start and
+    // after one sweep
+    let bits = |r: &GlobalRun, k: usize| r.residual_history[k].to_bits();
+    assert_eq!((bits(&two, 0), bits(&two, 1)), (bits(&plain, 0), bits(&plain, 1)));
+    assert_ne!(bits(&two, 2), bits(&plain, 2));
 
     // what was exchanged is what the plan says: every interface once per residual check, both ways, the halo of
-    // the plan; every part one summary of two numbers per check, and the coarse correction after every one but the
+    // the plan; every part one summary of two numbers per check and the coarse correction after every sweep but the
     // last, which ends the iteration
     let checks = two.iterations;
-    assert_eq!(two.sweeps, checks);
+    assert_eq!(two.sweeps + 1, checks);
     let table = p.plan.exchange_table(&p.demand).unwrap();
     assert_eq!(two.measured.len(), table.flows.len());
     for (m, f) in two.measured.iter().zip(&table.flows) {
@@ -74,8 +76,8 @@ fn the_split_poisson_solve_uses_the_global_component_and_reaches_the_single_devi
     }
     assert_eq!(two.summaries, checks * 4);
     assert_eq!(two.summary_bytes, checks * 4 * g.summary_per_part * g.bytes_per_part);
-    assert_eq!(two.corrections, (checks - 1) * 4);
-    assert_eq!(two.correction_bytes, (checks - 1) * 4 * g.correction_per_part * g.bytes_per_part);
+    assert_eq!(two.corrections, (two.sweeps - 1) * 4);
+    assert_eq!(two.correction_bytes, (two.sweeps - 1) * 4 * g.correction_per_part * g.bytes_per_part);
 
     // the same two-level iteration on one device: the split run equals it bit for bit, iteration for iteration
     let (one, rounds, ok) = solve_two_level_single(&p.demand, &p.plan, &c).unwrap();
