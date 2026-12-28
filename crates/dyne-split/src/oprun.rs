@@ -523,7 +523,12 @@ impl Split<'_> {
 
     /// Adds to `out` the bytes of the elements of `v` that every device holds without owning them.
     fn count_copies(&self, v: usize, out: &mut [u64]) {
-        for (w, &word) in self.held[v].iter().enumerate() {
+        self.count_marks(self.held[v].iter().copied(), v, out);
+    }
+
+    /// [`Split::count_copies`] with the marks given (as [`Split::held`] has them).
+    fn count_marks(&self, marks: impl Iterator<Item = u64>, v: usize, out: &mut [u64]) {
+        for (w, word) in marks.enumerate() {
             let mut bits = word;
             while bits != 0 {
                 let d = (w * 64 + bits.trailing_zeros() as usize) % self.nd;
@@ -2112,12 +2117,14 @@ pub struct SplitRun {
     pub most_held_bytes: Vec<u64>,
 }
 
-fn memory(g: &OpGraph, s: &mut Split<'_>) -> Vec<u64> {
+fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
     let mut out = s.kept.clone();
     for v in 0..g.values.len() {
-        s.unpack(v);
         s.count(v, &mut out);
-        s.pack(v);
+        // (or packed: a value is one or the other)
+        let (owner, held) = &s.packed[v];
+        owner.runs().filter(|r| *r.0 != FREE).for_each(|(&o, n)| out[o as usize] += n as u64 * s.bytes[v]);
+        s.count_marks(held.iter().copied(), v, &mut out);
     }
     out
 }
@@ -2149,8 +2156,8 @@ pub fn infer_split_with<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>
     }
     st.run_forward()?;
     let outputs = st.outputs();
-    let mut s = st.split.expect("a split");
-    let memory_bytes = memory(g, &mut s);
+    let s = st.split.expect("a split");
+    let memory_bytes = memory(g, &s);
     Ok(SplitRun { outputs, devices: s.nd, bytes: s.forward, memory_bytes, most_held_bytes: s.most })
 }
 
@@ -2496,7 +2503,7 @@ fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: 
     set(&mut st);
     let loss = run_backward(&mut st, targets, rate)?;
     let result = finish(&mut st, rate, loss);
-    let mut s = st.split.expect("a split");
+    let s = st.split.expect("a split");
     let mut update_bytes = vec![0u64; s.nd * s.nd];
     for &v in &g.params {
         for (e, &h) in s.home[v].iter().enumerate() {
@@ -2508,7 +2515,7 @@ fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: 
             }
         }
     }
-    let memory_bytes = memory(g, &mut s);
+    let memory_bytes = memory(g, &s);
     let mut stored_bytes = vec![0; s.nd];
     (0..g.values.len()).filter(|&v| s.marks[v].len > 0).for_each(|v| s.count(v, &mut stored_bytes));
     let none = Step { gradients: Vec::new(), updated: Vec::new(), loss };
