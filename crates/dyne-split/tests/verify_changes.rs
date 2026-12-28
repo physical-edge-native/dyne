@@ -250,6 +250,45 @@ fn a_model_of_operators() {
     check("operators-train", "m.onnx", &bytes, &["--task", "train", "--optimizer", "momentum"]);
 }
 
+/// The settings of a training step are part of what the plan was made from: with others in `task.json` it is refused.
+#[test]
+fn a_training_plan_with_other_settings_of_its_step_is_refused() {
+    use common::*;
+    let dir = scratch("task");
+    // four layers: with 4 segments other values are computed again than with 2
+    let names: Vec<String> = (0..8).map(|k| if k == 0 { "x".to_string() } else { format!("v{k}") }).collect();
+    let mut nodes: Vec<_> = (0..7).map(|k| if k % 2 == 0 { node("MatMul", &[&names[k], "w"], &names[k + 1], &[]) } else { node("Tanh", &[&names[k]], &names[k + 1], &[]) }).collect();
+    nodes.push(node("MatMul", &[&names[7], "v"], "y", &[]));
+    let constants = [tensor("w", &[4, 4], &numbers(1, 16), false), tensor("v", &[4, 2], &numbers(2, 8), false)];
+    let devices = dir.join("device.yaml");
+    std::fs::write(&devices, DEVICES).unwrap();
+    let cases = [
+        ("m.onnx", model(&nodes, &constants, &[1, 4], false), ["--optimizer", "adam", "--recompute", "4"], ("--recompute", "4", "2")),
+        ("n.onnx", model(&nodes, &constants, &[1, 4], false), ["--optimizer", "adam", "--recompute", "4"], ("--optimizer", "adam", "momentum")),
+        ("m.dynm", network(), ["--optimizer", "adam", "--batch", "2"], ("--batch", "2", "3")),
+    ];
+    for (name, bytes, options, (option, was, is)) in cases {
+        let (input, out) = (dir.join(name), dir.join(format!("out-{name}")));
+        std::fs::write(&input, bytes).unwrap();
+        let args = [&["partition", input.to_str().unwrap(), "--devices", devices.to_str().unwrap(), "-o", out.to_str().unwrap(), "--task", "train"][..], &options].concat();
+        dyne(&args);
+        let said = verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        assert!(!said.contains("not made again"), "{said}");
+        let file = out.join("task.json");
+        let task = std::fs::read_to_string(&file).unwrap();
+        let at = task.find(option).unwrap_or_else(|| panic!("{task}"));
+        std::fs::write(&file, format!("{}{}", &task[..at], task[at..].replacen(&format!("\"{was}\""), &format!("\"{is}\""), 1))).unwrap();
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), task);
+        let e = verify(&out).expect_err(option).to_json();
+        assert!(e.contains("E_PLAN_INVALID") && e.contains("task.json"), "{e}");
+    }
+    // for inference the graph of an ONNX model is not made again, and the answer says so
+    let out = dir.join("infer");
+    dyne(&["partition", dir.join("m.onnx").to_str().unwrap(), "--devices", devices.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(verify(&out).unwrap().contains("graph.dcg was not made again from the ONNX model"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A conversion whose weights are cut out of the problem, and one that is trained.
 #[test]
 fn a_converted_model() {

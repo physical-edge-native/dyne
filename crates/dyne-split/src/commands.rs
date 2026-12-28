@@ -1392,7 +1392,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
     let problem = if dir.join("problem.toml").exists() { Some(crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?) } else { None };
     let source = source_of(dir, out, problem.as_ref())?;
-    graph_is_the_inputs(dir, out, &source)?;
+    let graph_compared = if graph_is_the_inputs(dir, out, &source)? { "" } else { "; graph.dcg was not made again from the ONNX model" };
     let reconstructs = dir.join("healing.yaml").exists() && crate::heal_cmd::reconstructs(dir, &out.plan)?;
     let training = if out.plan.task == "train" && dir.join(TASK_FILE).exists() {
         let (options, _) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
@@ -1402,7 +1402,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     };
     let devices = DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?;
     let saves = crate::heal_cmd::saves_of(dir, &out.plan)?;
-    let traffic = if out.plan.task == "train" && dir.join(TASK_FILE).exists() { Some(training_traffic_of(dir, out.graph.len())?) } else { None };
+    let traffic = if out.plan.task == "train" && dir.join(TASK_FILE).exists() { Some(training_traffic_of(dir, &out.plan.input.graph_sha256)?) } else { None };
     let from_files = match &source {
         crate::verify_rules::Source::Rebuilt => Some(crate::sn::expected::expected_plan(dir, &out.plan)?),
         crate::verify_rules::Source::Problem { replaced: true, .. } => Some(crate::sn::replace::claims_from_files(dir, &out.plan)?),
@@ -1435,7 +1435,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         crate::verify_rules::check(&plan, &crate::verify_rules::Given { resource: &without, source: own.as_ref().unwrap_or(&source), files: &files, ..given }).map_err(named)?;
     }
     Ok(format!(
-        "plan in {}: {} parts, {} interfaces; {rules}; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
+        "plan in {}: {} parts, {} interfaces; {rules}{graph_compared}; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
         dir.display(),
         out.plan.parts.len(),
         out.plan.interfaces.len()
@@ -1443,8 +1443,8 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
 }
 
 /// `graph.dcg` is the graph of the problem or the model beside it, for what is read quickly: a problem, a body and a
-/// network in a `.dynm` file. (The graph of an ONNX model is not made again.)
-fn graph_is_the_inputs(dir: &Path, out: &Output, source: &crate::verify_rules::Source<'_>) -> Result<(), SplitError> {
+/// network in a `.dynm` file. `false`: it was not compared, as the graph of an ONNX model for inference.
+fn graph_is_the_inputs(dir: &Path, out: &Output, source: &crate::verify_rules::Source<'_>) -> Result<bool, SplitError> {
     use crate::verify_rules::Source;
     let (file, graph) = match source {
         Source::Problem { file, .. } => ("problem.toml", file.graph().map_err(SplitError::from)?.graph),
@@ -1453,12 +1453,14 @@ fn graph_is_the_inputs(dir: &Path, out: &Output, source: &crate::verify_rules::S
             let Input::Network { bytes } = Input::read(&dir.join("model.dynm"))? else { unreachable!("a .dynm file is a network") };
             ("model.dynm", crate::blocks::dense_graph_with(&dense_of(&bytes, "model")?, Rational::ONE, is_pruned(&out.plan))?)
         }
-        _ => return Ok(()),
+        // (a training graph is compared where its traffic is counted: `training_traffic_of`)
+        Source::Model { .. } => return Ok(out.plan.task == "train"),
+        _ => return Ok(true),
     };
     if crate::dcg::sha256_hex(&graph) != out.plan.input.graph_sha256 {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "input.graph_sha256", format!("graph.dcg is not the graph of {file}")));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Every part's description is the file the plan names, by its hash; a plan that names none has none beside it. Returns
@@ -1507,27 +1509,34 @@ fn prepared_for_every_loss(dir: &Path, plan: &PartitionPlan, resource: &crate::r
 
 /// For [`verify`] on a directory for training: what a step sends for a given division ([`PartitionPlan::set_training`]).
 #[allow(clippy::type_complexity)]
-fn training_traffic_of(dir: &Path, units: usize) -> Result<std::boxed::Box<crate::verify_rules::TrainingTraffic<'static>>, SplitError> {
+fn training_traffic_of(dir: &Path, graph_sha256: &str) -> Result<std::boxed::Box<crate::verify_rules::TrainingTraffic<'static>>, SplitError> {
     let (_, input, _, split) = training_of(dir)?;
     let guarantee = split.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact);
+    // graph.dcg is the training graph of the model with the settings in the task's file
+    let other = || SplitError::plan_invalid("REQ-PLAN-1", "input.graph_sha256", format!("graph.dcg is not the graph of a training step of the model with the settings in {TASK_FILE}"));
     match input {
         Input::Network { bytes } => {
             let net = crate::dense::Network::from_mlp(&*load_network(&bytes, "model")?)?;
+            if crate::dcg::sha256_hex(&crate::train::training_graph(&net, Rational::ONE, split.batch, split.optimizer()?)?) != graph_sha256 {
+                return Err(other());
+            }
             Ok(std::boxed::Box::new(move |part: &[usize], _| Ok(Some(crate::train::step_traffic(&net, part, split.batch, guarantee)))))
         }
-        // `dyne train` wrote what its steps sent, which for a model of operators is not always what a split can count
-        Input::Operators { .. } if dir.join("training.json").exists() => Ok(std::boxed::Box::new(|_: &[usize], _| Ok(None))),
         Input::Operators { graph, grain, made, .. } => {
             let training = split.training()?;
             let mut found = None;
             for g in crate::opgrain::candidates(&graph, grain)? {
                 let c = made.coupling(&graph, g, training)?;
-                if c.graph.len() == units {
+                if crate::dcg::sha256_hex(&c.graph) == graph_sha256 {
                     found = Some(c);
                     break;
                 }
             }
-            let units = found.ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "graph.dcg", "no grain of the model has its number of units"))?;
+            let units = found.ok_or_else(other)?;
+            // `dyne train` wrote what its steps sent, which for a model of operators is not always what a split can count
+            if dir.join("training.json").exists() {
+                return Ok(std::boxed::Box::new(|_: &[usize], _| Ok(None)));
+            }
             Ok(std::boxed::Box::new(move |part: &[usize], parts| Ok(Some(crate::train_traffic::both_directions(&units, part, parts)))))
         }
         _ => Ok(std::boxed::Box::new(|_: &[usize], _| Ok(None))),

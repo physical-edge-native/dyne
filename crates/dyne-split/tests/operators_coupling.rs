@@ -295,7 +295,7 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
     for (k, g) in graphs.iter().enumerate() {
         for grain in (0..4).map(|axis| Grain::Along { axis }).chain([Grain::Element]) {
             use dyne_split::train::TrainGuarantee::{BitExact, Deterministic};
-            for (train, recompute, guarantee) in [(false, 0, BitExact), (true, 0, BitExact), (true, 3, BitExact), (true, 0, Deterministic)] {
+            for (train, recompute, guarantee) in [(false, 0, BitExact), (true, 0, BitExact), (true, 3, BitExact), (true, 0, Deterministic), (true, 3, Deterministic)] {
                 let options = Options { rate_hz: hz(), grain, train, recompute, guarantee };
                 let (rows, walked) = (coupling_graph(g, &options).unwrap(), coupling_graph_walked(g, &options).unwrap());
                 assert!(!rows.graph.units().is_empty());
