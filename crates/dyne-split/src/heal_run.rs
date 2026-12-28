@@ -309,6 +309,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     suspend: Option<(crate::coupling::CouplingGraph, GraphSplitFn<'a>)>,
     /// The last step used the exchange the plan prepared for a reversed flow.
     other_way: bool,
+    /// The units of fields with the role global.
+    global_units: Vec<u64>,
 }
 
 /// A wrong computation, for trying out the record.
@@ -389,6 +391,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             installed: Vec::new(),
             suspend: None,
             other_way: false,
+            global_units: Vec::new(),
             prepared,
         };
         run.sums = run.part_sums();
@@ -408,6 +411,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// was made from; `split` splits the graph of the units that stay.
     pub fn with_suspension(mut self, graph: crate::coupling::CouplingGraph, split: GraphSplitFn<'a>) -> Self {
         self.suspend = Some((graph, split));
+        self
+    }
+
+    /// The units of fields with the role global ([`crate::heal::global_units_of`]): a device that holds nothing
+    /// else can be lost without stopping the run.
+    pub fn with_global_units(mut self, units: Vec<u64>) -> Self {
+        self.global_units = units;
         self
     }
 
@@ -572,7 +582,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // while running, a unit nobody can take is suspended, never an error
         let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), ..self.heal.clone() };
         let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, split: &**split });
-        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref())
+        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref(), &self.global_units)
     }
 
     /// Puts `next` in place of the running plan at the current step.
@@ -595,7 +605,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.other_way = false;
         self.sums = self.part_sums();
         self.note_suspended();
-        if self.plan().global.is_some() {
+        if self.plan().global.as_ref().is_some_and(|g| self.up.get(&g.device).copied().unwrap_or(false)) {
             let at = self.step;
             self.close_degraded("no_global", at);
         }
@@ -685,6 +695,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if plan.global.as_ref().is_some_and(|g| g.device == device) {
             self.open_degraded("no_global", Vec::new());
         }
+        if plan.parts.iter().all(|p| p.device != device) && self.prepared.fallbacks.iter().any(|f| f.failed_device == device && f.partitioned.plan.parts == plan.parts) {
+            // it held the global component only, and the prepared plan is the same parts without its answers:
+            // nothing moves; the run is degraded until the device is back
+            let devices = plan.parts.iter().map(|p| p.device.clone()).collect();
+            self.stats.switches.push(Switch { step: self.step, at_ns, cause: Cause::DeviceLost(device.to_string()), to: SwitchTo::Fallback, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices });
+            return Ok(());
+        }
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
             // it carried no part: the plan is made again like after any other change
             return self.rebuild(Cause::DeviceLost(device.to_string()), at_ns);
@@ -754,6 +771,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     fn handle(&mut self, r: &Rewrite) -> Result<(), SplitError> {
         self.stats.rewrites.push(r.clone());
+        if let Cause::DeviceReturned(d) = &r.cause {
+            if self.plan().global.as_ref().is_some_and(|g| &g.device == d) {
+                let at = self.step;
+                self.close_degraded("no_global", at);
+            }
+        }
         match &r.cause {
             Cause::DeviceLost(d) => {
                 let d = d.clone();
