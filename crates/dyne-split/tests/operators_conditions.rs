@@ -1,6 +1,6 @@
 //! Conditions and whole numbers of 32 bits as inputs and stored tensors, a mask that puts minus infinity in
-//! front of a Softmax, and the operators And, GreaterOrEqual, LessOrEqual, IsNaN, ReduceMin and CumSum
-//! (issue #561).
+//! front of a Softmax, and the operators And, GreaterOrEqual, LessOrEqual, IsNaN, ReduceMin and CumSum;
+//! the arithmetic of shapes and indices that exporters leave in a model (issue #561).
 //!
 //! The models are built in the tests; values are computed by hand in the stated order.
 //!
@@ -131,4 +131,58 @@ fn comparisons_the_smallest_and_running_sums_by_hand() {
     check_gradients(&g, &[x.clone()], &[t.clone()], 1e-6, 1e-7);
     let step = sgd_step(&g, &[x], &[t], 0.0).unwrap();
     assert_eq!(step.gradients[0].data.iter().map(|&v| v != 0.0).collect::<Vec<_>>(), [false, true, false, false, false, true]);
+}
+
+#[test]
+fn whole_numbers_stored_in_the_model_are_computed_with_when_it_is_read() {
+    // the shape an exporter writes for an Expand: where the wanted size is -1 (a ConstantOfShape times -1) take 1,
+    // else the size itself; then a slice without elements joined to a shape
+    let ones = node("ConstantOfShape", &["rank"], "ones", &[tensor_attr("value", &int_tensor("", &[1], &[1]))]);
+    let nodes = [
+        ones,
+        node("Mul", &["ones", "minus_one"], "unknown", &[]),
+        node("Equal", &["wanted", "unknown"], "is_unknown", &[]),
+        node("Where", &["is_unknown", "ones", "wanted"], "shape", &[]),
+        node("Expand", &["x", "shape"], "wide", &[]),
+        node("Slice", &["wanted", "three", "end"], "none", &[]),
+        node("Sub", &["six", "two"], "four", &[]),
+        node("Div", &["minus_seven", "two"], "minus_three", &[]),
+        node("Add", &["four", "minus_three"], "one", &[]),
+        node("Concat", &["one", "minus_one", "none"], "joined", &[int_attr("axis", 0)]),
+        node("Reshape", &["wide", "joined"], "y", &[]),
+    ];
+    let one = |name: &str, v: i64| int_tensor(name, &[1], &[v]);
+    let constants = [one("rank", 3), one("minus_one", -1), int_tensor("wanted", &[3], &[2, -1, 3]), one("three", 3), one("end", i64::MAX), one("six", 6), one("two", 2), one("minus_seven", -7)];
+    let g = OpGraph::from_onnx(&model(&nodes, &constants, &[2, 1, 3], true), &[]).unwrap();
+    assert!(g.nodes.is_empty(), "nothing is left to compute");
+    // -7 / 2 is -3 (toward zero), so the first dimension is 6 - 2 - 3 = 1
+    let x = input(&[2, 1, 3], 1, true);
+    let y = &infer(&g, &[x.clone()]).unwrap()[0];
+    assert_eq!((y.dims.as_slice(), &y.data), (&[1usize, 6][..], &x.data));
+    // refused: a division by zero, a result beyond 53 bits, whole numbers known only at run time
+    let refused = |op: &str, a: i64, b: i64| {
+        let nodes = [node(op, &["a", "b"], "s", &[]), node("Reshape", &["x", "s"], "y", &[])];
+        OpGraph::from_onnx(&model(&nodes, &[one("a", a), one("b", b)], &[2, 1, 3], true), &[]).unwrap_err().code
+    };
+    assert_eq!(refused("Div", 6, 0), ErrorCode::BadInput);
+    assert_eq!(refused("Mul", 1 << 40, 1 << 40), ErrorCode::BadInput);
+    let given = model_typed(&[node("Add", &["n", "two"], "m", &[]), node("Cast", &["m"], "y", &[int_attr("to", 11)])], &[one("two", 2)], &[("n", 7, &[3])], &["y"], true, 13);
+    assert_eq!(OpGraph::from_onnx(&given, &[]).unwrap_err().code, ErrorCode::UnsupportedDtype);
+}
+
+#[test]
+fn a_where_between_whole_numbers_chosen_at_run_time() {
+    // masked tokens are replaced by token 0 before the table is read
+    let nodes = [node("Equal", &["mask", "zero"], "off", &[]), node("Where", &["off", "zero", "tokens"], "kept", &[]), node("Gather", &["table", "kept"], "y", &[])];
+    let constants = [int_tensor("zero", &[], &[0]), tensor("table", &[5, 2], &numbers(1, 10), false)];
+    let g = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("tokens", 7, &[3]), ("mask", 7, &[3])], &["y"], false, 13), &[]).unwrap();
+    let given = [ints(&[3], &[4.0, 2.0, 3.0]), ints(&[3], &[1.0, 0.0, 1.0])];
+    let y = check_split(&g, &given, &[input(&[3, 2], 2, false)]);
+    let table = tensor_rows(&g);
+    assert_eq!(y[0].data, [&table[8..10], &table[0..2], &table[6..8]].concat());
+}
+
+/// The numbers of the model's one parameter.
+fn tensor_rows(g: &OpGraph) -> Vec<f64> {
+    g.stored(g.params[0]).unwrap()
 }

@@ -155,6 +155,29 @@ Sorted by the number of models that use the operator, then by occurrences.
 - **Batched `MatMul`.** In DistilBERT and Depth Anything 3 small, `MatMul` multiplies tensors of three and four
   dimensions (attention), not only matrices.
 
+## The models run by Dyne on one device
+
+Measured on 2026-12-28. Each exported file was read as Dyne's graph of operators and run on one device
+(`dyne_split::oprun`, one thread), on the input the export was checked with. Expected values: the published ONNX
+file in ONNX Runtime 1.29.0 (optimisations off, one thread) for the first two, PyTorch 2.8.0 for the third.
+
+| model | computing nodes | points | largest `|got - expected| / (1 + |expected|)` | time |
+|---|---:|---:|---:|---:|
+| ResNet-18 | 48 | 2,836,456 | 3.3e-6 | 18 s |
+| DistilBERT SST-2, 16 tokens | 272 | 775,362 | 4.4e-7 | 6 s |
+| Depth Anything 3 small, 1 view, 224 x 224 | 949 | 30,625,685 | 5.2e-7 (worst of four outputs) | 73 s |
+
+The rule for a whole model is 1e-4. One input per model was compared. The times are those of a reference that
+computes element by element in a fixed order; it is not made to be fast.
+
+    target/release/dyne-onnx-run exported/resnet18/model.onnx --graph --input exported/resnet18/input_0.pb \
+        --expect exported/resnet18/expected_output_0.pb --rtol 1e-4 --atol 1e-4
+
+ResNet-18 and DistilBERT ran as they were. Depth Anything 3 small needed: arithmetic (`Add`, `Sub`, `Mul`, `Div`)
+and `Where` on whole numbers stored in the model; `Resize` with `mode = cubic`, which it applies to its position
+embedding, that is, to weights alone; and, for a training step, `Clip`. None of the exported models uses an
+`Einsum` with `...` or a `ConvTranspose` with `auto_pad`, and these stay refused.
+
 ## Reproducing
 
 ```
