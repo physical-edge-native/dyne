@@ -1247,11 +1247,17 @@ fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitErro
     }
 }
 
+/// Whether the text of [`replay`] reports a difference. That is a result of the comparison and no error (it has no
+/// code), but the command ends with the exit status 1, so that a script notices.
+pub fn differs(replay_text: &str) -> bool {
+    replay_text.lines().last().is_some_and(|l| l.starts_with("{\"first_difference\":{"))
+}
+
 /// `dyne replay <record> [--compare <record>] [--stats stats.json]`: computes the recorded run again on one
 /// computer and compares its states with the record's own, or with those of the record given to compare with.
 /// The last line printed is JSON: `{"first_difference":null,"steps":N}` or
-/// `{"first_difference":{"step":S,"part":P},"steps":N}`: the smallest step, and at it the smallest part, whose
-/// hash differs. A record is a file, or a folder that holds `record.txt`.
+/// `{"first_difference":{"step":S,"part":P,"recorded_sha256":H,"replayed_sha256":H},"steps":N}`: the smallest step,
+/// and at it the smallest part, whose hash differs, with both hashes; the exit status is then 1 ([`differs`]). A record is a file, or a folder that holds `record.txt`.
 pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Result<String, SplitError> {
     let field = record_of(record)?;
     let stepper = stepper_of(&field)?;
@@ -1273,13 +1279,12 @@ pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Re
             text += &std::format!("{{\"first_difference\":null,\"steps\":{}}}\n", replayed.steps.len());
         }
         Some(d) => {
-            // the replay did not give what the record holds: that is a failure of the command, with the place
-            let mut e = SplitError::mode_unsupported("exact", std::format!("the replay does not equal {against}: the first difference is at step {}, part {}", d.step, d.part));
-            if let Json::Object(details) = &mut e.details {
-                details.insert("first_difference".to_string(), Json::object([("step", Json::UInt(d.step)), ("part", Json::UInt(d.part as u64))]));
-                details.insert("steps".to_string(), Json::UInt(replayed.steps.len() as u64));
-            }
-            return Err(e);
+            text += &std::format!("the first difference from {against}: step {}, part {}\n", d.step, d.part);
+            // (a record holds the hashes of the states, not their values)
+            text += &std::format!(
+                "{{\"first_difference\":{{\"step\":{},\"part\":{},\"recorded_sha256\":\"{}\",\"replayed_sha256\":\"{}\"}},\"steps\":{}}}\n",
+                d.step, d.part, d.first, d.second, replayed.steps.len()
+            );
         }
     }
     Ok(text)

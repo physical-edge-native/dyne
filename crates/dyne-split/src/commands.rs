@@ -836,10 +836,10 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         // is counted in it; `run` checks the plan's form before it runs
         Input::Problem { file, .. } => {
             let plan_options = settings.problem_options(file)?;
-            let part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
+            let mut part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
             if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
-                // the plan states them on its interfaces, and the run takes them from there
-                return Err(SplitError::mode_unsupported("exact", "solve_tolerance and solve_max_exchanges are recorded on a plan's interfaces, and this split has one part and none"));
+                // a plan states them on its interfaces; one part has none
+                crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);
             }
             Ok(part)
         }
@@ -2214,16 +2214,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     solved.sweeps,
                     yes(solved.converged)
                 );
-                // the settings the solve ended by: the plan's, on its interfaces; the defaults without one
-                let (tolerance, max_exchanges) = out
-                    .plan
-                    .interfaces
-                    .iter()
-                    .find_map(|i| match i.exchange.per_step {
-                        crate::plan::PerStep::UntilConverged { tolerance, max_exchanges } => Some((tolerance.to_f64(), max_exchanges)),
-                        crate::plan::PerStep::Times(_) => None,
-                    })
-                    .unwrap_or((PlanOptions::default().tolerance.to_f64(), PlanOptions::default().max_exchanges));
+                // the settings the solve ended by: the plan's
+                let (tolerance, max_exchanges) = crate::global::convergence_of(&out.plan);
                 let mut stats = SolveStats {
                     converged: solved.converged,
                     tolerance,
