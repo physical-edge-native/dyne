@@ -977,8 +977,9 @@ fn a_run_that_does_not_stay_finite_never_passes_the_comparison() {
     write(2.0);
     let fine = dir.join("fine");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&fine)]);
-    let ran = ok(&["run", s(&fine), "--steps", "0", "--verify-single"]);
-    assert!(ran.ends_with("largest absolute value: 2.0\nequal to one device bit for bit: yes\n"), "{ran}");
+    let ran = ok(&["run", s(&fine), "--steps", "1", "--verify-single"]);
+    let last: Vec<&str> = ran.lines().rev().take(2).collect();
+    assert!(last[0] == "equal to one device bit for bit: yes" && last[1].strip_prefix("largest absolute value: ").is_some_and(|v| v.parse::<f64>().unwrap() > 0.0), "{ran}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1084,5 +1085,50 @@ fn the_realtime_tolerance_is_a_setting_that_the_plan_records() {
         fails(&["partition", s(&heat), "--devices", s(&map), "--mode", "realtime", "--set", value, "-o", s(&none)], "E_BAD_INPUT");
     }
     fails(&["partition", s(&heat), "--devices", s(&map), "--set", "tolerance=0.1", "-o", s(&none)], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nothing computed is nothing compared, in every way of running; and an agreement of zeros says what it is.
+#[test]
+fn a_run_without_steps_or_of_zeros_alone_does_not_claim_an_agreement() {
+    let dir = scratch("nothing");
+    let (heat, zero, stats) = (dir.join("heat.toml"), dir.join("zero.toml"), dir.join("stats.json"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&zero, format!("{HEAT}\n[initial]\npattern = \"zero\"\n")).unwrap();
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+    for mode in ["exact", "realtime"] {
+        let out = dir.join(mode);
+        ok(&["partition", s(&heat), "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
+        let ran = ok(&["run", s(&out), "--steps", "0", "--verify-single", "--stats", s(&stats)]);
+        assert!(ran.ends_with("no step was computed: there is nothing to compare\n") && !ran.contains("yes"), "{ran}");
+        assert!(read(&stats).starts_with("{\"equal_to_single\":null"), "{}", read(&stats));
+        if mode == "exact" {
+            let ran = ok(&["run", s(&out), "--steps", "0", "--verify-single", "--runtime", s(&dir.join("runtime.yaml"))]);
+            assert!(ran.ends_with("no step was computed: there is nothing to compare\n") && !ran.contains("yes"), "{ran}");
+        }
+        let out = dir.join(format!("{mode}-zero"));
+        ok(&["partition", s(&zero), "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
+        let ran = ok(&["run", s(&out), "--steps", "2", "--verify-single"]);
+        assert!(ran.contains("every value is 0, so that the runs agree proves nothing"), "{ran}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A setting that has no effect on this input is an error that names it.
+#[test]
+fn settings_without_effect_are_refused() {
+    let dir = scratch("no-effect");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let (out, none) = (dir.join("out"), dir.join("none"));
+    for extra in [["--batch", "7"], ["--optimizer", "adam"]] {
+        let e = fails(&["partition", s(&heat), "--devices", "2", extra[0], extra[1], "-o", s(&none)], "E_BAD_INPUT");
+        assert!(e.contains(extra[0]) && !none.exists(), "{e}");
+    }
+    ok(&["partition", s(&heat), "--devices", "2", "-o", s(&out)]);
+    for extra in [["--input-seed", "5"], ["--target-seed", "5"], ["--rate", "1/7"]] {
+        let e = fails(&["run", s(&out), extra[0], extra[1]], "E_BAD_INPUT");
+        assert!(e.contains(extra[0]), "{e}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

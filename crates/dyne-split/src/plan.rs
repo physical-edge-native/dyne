@@ -1774,7 +1774,7 @@ impl PartitionPlan {
     }
 
     /// The part of every unit, `usize::MAX` for a unit that is in none.
-    fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
+    pub(crate) fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
         let mut part = vec![usize::MAX; units];
         for p in &self.parts {
             for &(a, b) in &p.units {
