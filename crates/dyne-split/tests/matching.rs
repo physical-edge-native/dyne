@@ -693,3 +693,31 @@ fn different_values_of_one_unit_are_each_sent_once() {
     let m = match_split(&d, &wired(2), &Settings::default()).unwrap();
     assert_eq!((m.interfaces.len(), m.interfaces[0].a_to_b.bytes, m.interfaces[0].b_to_a.bytes, m.objective.bytes), (1, 8, 0, 8));
 }
+
+/// Every device must get a unit it may hold: when units with sensors leave some devices nothing they may hold,
+/// that is seen before searching, and the slowest such device is left out.
+#[test]
+fn devices_that_cannot_all_get_a_unit_are_seen_before_the_search() {
+    // three devices without the sensor compete for the two units that need none
+    let mut s = wired(5);
+    for (i, d) in s.devices.iter_mut().enumerate() {
+        d.flops -= 1000 * i as u64;
+        if i >= 3 {
+            d.sensors = vec!["thermo".to_string()];
+        }
+    }
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..6).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    for u in d.units.iter_mut().skip(2) {
+        u.sensor = Some("thermo".to_string());
+    }
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!((m.parts.len(), m.unused_devices.clone()), (4, vec![2]));
+    // one that can only be served by handing groups on: the first device may take unit 0 or 1, the second only 0
+    let mut d = Demand { shared: vec![], sends: vec![], units: (0..2).map(|_| unit(0)).collect(), edges: vec![], fields: vec![field("u")] };
+    d.units[1].sensor = Some("thermo".to_string());
+    let mut s = wired(2);
+    s.devices[0].flops += 1;
+    s.devices[0].sensors = vec!["thermo".to_string()];
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!((m.device.clone(), m.unused_devices.len()), (vec![1, 0], 0));
+}
