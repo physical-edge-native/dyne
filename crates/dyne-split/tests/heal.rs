@@ -58,14 +58,13 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
     let allow = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
     // the plan itself is the ordinary one, with where its states are saved and the fallback plans named
     let plain = partition(&heat(), &devices(THREE), &settings).unwrap();
-    let mut parts = prepared.partitioned.plan.parts.clone();
-    assert!(parts.iter().all(|p| p.checkpoint_on.len() == 1));
-    parts.iter_mut().for_each(|p| p.checkpoint_on.clear());
+    assert!(prepared.partitioned.plan.parts.iter().all(|p| p.checkpoint_on.len() == 1));
+    let parts: Vec<_> = prepared.partitioned.plan.parts.iter().map(|p| p.without_saves()).collect();
     assert_eq!(parts, plain.plan.parts);
     assert_eq!(prepared.partitioned.plan.interfaces, plain.plan.interfaces);
     // a plan without self-healing has none of its keys
     let text = plain.plan.to_json();
-    assert!(!text.contains("checkpoint_on") && !text.contains("suspended") && !text.contains("recovery") && text.contains("\"fallbacks\":[]"));
+    assert!(!text.contains("checkpoint") && !text.contains("saved_states") && !text.contains("suspended") && !text.contains("recovery") && text.contains("\"fallbacks\":[]"));
     let named: Vec<(String, String)> = ["a", "b", "c"].iter().map(|d| (d.to_string(), format!("fallback/without-{d}.json"))).collect();
     assert_eq!(prepared.partitioned.plan.fallbacks, named);
     assert!(prepared.single_points.is_empty());
@@ -95,6 +94,38 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
     let again = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &HealSettings::default()).unwrap();
     assert_eq!(prepared.fallback_files(), again.fallback_files());
     assert_eq!(prepared.partitioned.plan.to_json(), again.partitioned.plan.to_json());
+}
+
+/// The saved states a device holds, its own last one and those of others, are part of its part's memory (REQ-SP-5),
+/// and the plan says what one save sends.
+#[test]
+fn the_plan_counts_the_saved_states() {
+    let settings = PartitionSettings::default();
+    let heal = HealSettings { checkpoint_interval: 7, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &heal).unwrap();
+    let plain = partition(&heat(), &devices(THREE), &settings).unwrap().plan;
+    let plan = &prepared.partitioned.plan;
+    // a place's state is one number of 8 bytes; a keeps the copies of b and c, and b the one of a
+    let state: Vec<u64> = plan.parts.iter().map(|p| p.units.iter().map(|&(a, b)| (b - a + 1) * 8).sum()).collect();
+    let held = [state[0] + state[1] + state[2], state[1] + state[0], state[2]];
+    let c = plan.checkpoint.as_ref().expect("figures of the saves");
+    assert_eq!((c.interval_steps, c.bytes_per_checkpoint), (7, state.iter().sum::<u64>()));
+    assert_eq!(c.held, ["a", "b", "c"].iter().map(|d| d.to_string()).zip(held).collect::<Vec<_>>());
+    for ((p, q), h) in plan.parts.iter().zip(&plain.parts).zip(held) {
+        assert_eq!((p.saved_states_bytes, p.memory_bytes), (h, q.memory_bytes + h), "{}", p.device);
+    }
+    // written and read back; the traffic's classes are what they were
+    assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
+    assert_eq!(plan.traffic, plain.traffic);
+    // the plan for the time after a loss has the figures of its own places
+    for f in &prepared.fallbacks {
+        let c = f.partitioned.plan.checkpoint.as_ref().unwrap();
+        assert!(c.held.iter().all(|h| h.0 != f.failed_device) && c.bytes_per_checkpoint == 18 * 12 * 8, "{c:?}");
+    }
+    // saves that make up what is lost from the neighbours keep no state
+    let made_up = HealSettings { recovery: Some(Recovery::Reconstruct), ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&heat(), &devices(THREE), &settings, &made_up).unwrap();
+    assert!(prepared.partitioned.plan.checkpoint.is_none() && prepared.partitioned.plan.parts.iter().all(|p| p.saved_states_bytes == 0));
 }
 
 #[test]

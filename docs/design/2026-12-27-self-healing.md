@@ -144,3 +144,12 @@ step on, without `W_DEGRADED`. If the lost device held a part too, that part's s
 without the correction until the switch, as without a copy. The summaries are sent twice, and the plan counts that.
 While running, too few devices for a copy is no error: the run goes on without one.
 *Not taken:* a device chosen anew by the shortest way, which could differ from the one the fallback plan uses.
+
+## What the saves take, in the plan (2026-12-28)
+
+REQ-SP-5 counts what is kept for recovery as a part's memory. With `rollback`, `parts[].memory_bytes` therefore
+includes the saves the part's device holds (its own last one and the copies for others), and
+`parts[].saved_states_bytes` says how much of it that is. `checkpoint` states the interval, the bytes sent for one save
+and what every device holds, because a device can hold saves and no part. The bytes sent are in none of the four
+classes of `traffic`, whose figures stay as they were. A plan without saves has none of these keys. The statistics
+list the bytes sent for every save (`checkpoint_bytes`).

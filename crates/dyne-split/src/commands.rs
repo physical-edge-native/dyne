@@ -1689,7 +1689,7 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     // the hashes of the graph, the devices and the settings determine a plan; its interfaces are not compared,
     // because `dyne train` writes on them what a step sent
     // (where a part's state is saved is not the split's: a plan prepared for the loss of a device names it)
-    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| crate::plan::PlanPart { checkpoint_on: Vec::new(), ..x.clone() }).collect::<Vec<_>>();
+    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
     if split_only(&report.partitioned.plan) != split_only(&plan) || report.partitioned.plan.input != plan.input {
         return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("splitting the directory's model again with the options of {TASK_FILE} does not give it")));
     }

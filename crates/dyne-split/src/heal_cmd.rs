@@ -659,7 +659,7 @@ fn number_json(x: f64) -> String {
 /// state after it), `step_max` (one per step: the largest value after it), `switches[] = {step, at_s, cause, device, to, revision, changed, moved_units, devices, plan}` (`device`: the device the cause names; `devices`: the devices that run the plan from `step` on, each of which switched at that step; `plan`:
 /// the file of the plan that was put in place, relative to the output directory; null when nothing changed),
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
-/// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`,
+/// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`, `checkpoint_bytes`,
 /// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
@@ -700,6 +700,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     });
     out += &std::format!("\"degraded\":{},", list(degraded.collect()));
     out += &std::format!("\"checkpoints\":{},", list(stats.checkpoints.iter().map(|c| c.to_string()).collect()));
+    out += &std::format!("\"checkpoint_bytes\":{},", list(stats.checkpoint_bytes.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"interfaces\":{},", list(stats.interfaces.iter().map(|i| std::format!("{{\"id\":{},\"resent\":{},\"missed\":{}}}", i.0, i.1, i.2)).collect()));
     out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
     out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
@@ -1099,7 +1100,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     }
     let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
-    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| crate::plan::PlanPart { checkpoint_on: Vec::new(), ..x.clone() }).collect::<Vec<_>>();
+    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
     let made = &prepared.partitioned.plan;
     if split_only(made) != split_only(&plan) || made.input != plan.input || (prepared_with_healing && made.fallbacks != plan.fallbacks) {
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's model again does not give its plan; make the directory with `dyne partition` and its self-healing options"));

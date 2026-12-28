@@ -501,6 +501,42 @@ fn a_solve_by_iteration_goes_on_when_a_device_is_lost() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What the saves take is in the plan and in the run's statistics; a plan whose figures disagree does not pass, and
+/// neither does one that puts more on a device without a part than it has room for.
+#[test]
+fn the_figures_of_the_saves_are_checked_and_counted() {
+    let dir = scratch("saves");
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    // `aside` is next to every device by a fast way and too slow for a part: it keeps every copy
+    let map = "networks:\n  - {id: near, kind: wired, latency_s: 0.00001, devices: [aside, b, c]}\n  - {id: far, kind: wired, latency_s: 0.0001, devices: [b, c]}\ndevices:\n  - {id: aside, class: cpu, flops: 10}\n  - {id: b, class: cpu, flops: 1000000}\n  - {id: c, class: cpu, flops: 1000000}\n";
+    std::fs::write(dir.join("device.yaml"), map).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=auto", "--recovery", "rollback", "--checkpoint-interval", "8", "--allow-no-fallback", "-o", s(&out)]);
+    ok(&["verify", s(&out)]);
+    let text_of_plan = read(&out.join("plan.json"));
+    let plan = dyne_split::plan::PartitionPlan::from_json(&text_of_plan).unwrap();
+    assert_eq!(plan.parts.iter().map(|p| p.device.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+    let c = plan.checkpoint.clone().unwrap();
+    assert_eq!((c.bytes_per_checkpoint, &c.held[0]), (18 * 12 * 8, &("aside".to_string(), 18 * 12 * 8)));
+    // the statistics: what each save sent
+    let (file, stats) = (dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&file, "step_s: 0.001\n").unwrap();
+    ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats)]);
+    let j = read(&stats);
+    assert!(j.contains("\"checkpoints\":[8,16,24,32],\"checkpoint_bytes\":[1728,1728,1728,1728]"), "{j}");
+    // plans that say something else
+    let mut wrong = plan.clone();
+    wrong.parts[0].saved_states_bytes += 8;
+    wrong.parts[0].memory_bytes += 8;
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("saved_states_bytes"));
+    let mut wrong = plan.clone();
+    wrong.checkpoint.as_mut().unwrap().held[0].1 = u64::MAX;
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("checkpoint.held[0]"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// With a copy of the global component on a second device, the loss of the component's device changes no bit of the
 /// solve: the copy has the same summaries and gives the same correction from the next step on.
 #[test]

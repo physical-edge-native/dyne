@@ -127,7 +127,11 @@ pub struct PlanPart {
     pub device: String,
     /// Inclusive ranges of consecutive unit numbers.
     pub units: Vec<(u64, u64)>,
+    /// What the part needs of its device's memory, the saved states it holds included (REQ-SP-5).
     pub memory_bytes: u64,
+    /// Of `memory_bytes`: the saved states on the part's device, its own last one and those of other parts
+    /// ([`PlanCheckpoint`]). Written only when there are any.
+    pub saved_states_bytes: u64,
     pub compute: u64,
     /// `classical`, `neural` or `hybrid`.
     pub solver: String,
@@ -144,6 +148,25 @@ pub struct PlanPart {
     /// The devices that keep copies of this part's state for going back after a loss, nearest first
     /// ([`crate::heal`]). Written only when there are any.
     pub checkpoint_on: Vec<String>,
+}
+
+impl PlanPart {
+    /// The part as the split alone gives it: without the saved states and where they are kept.
+    pub fn without_saves(&self) -> PlanPart {
+        PlanPart { memory_bytes: self.memory_bytes.saturating_sub(self.saved_states_bytes), saved_states_bytes: 0, checkpoint_on: Vec::new(), ..self.clone() }
+    }
+}
+
+/// The saved states a recovery goes back to (REQ-HEAL-3, `rollback`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanCheckpoint {
+    /// Steps between two saves.
+    pub interval_steps: u64,
+    /// Bytes sent between devices for one save of all parts: every part's state, once per device that keeps a copy.
+    /// It is in none of the classes of [`Traffic`].
+    pub bytes_per_checkpoint: u64,
+    /// What every device holds of saves, in the order of the device map. A device can hold saves and no part.
+    pub held: Vec<(String, u64)>,
 }
 
 /// Which way values go on an interface.
@@ -480,6 +503,8 @@ pub struct PartitionPlan {
     /// Units no alive, reachable device can take: the unit, the reason in a word and in a sentence. They are in
     /// no part. Written only when there are any.
     pub suspended: Vec<(u64, String, String)>,
+    /// The saved states of the recovery `rollback`. `None` without saves; written only when present.
+    pub checkpoint: Option<PlanCheckpoint>,
     /// The parts of the model that ONNX Runtime runs ([`crate::fallback`]). Written only when there are any; the
     /// guarantee of equivalence is then a tolerance.
     pub fallback_blocks: Vec<FallbackRecord>,
@@ -931,6 +956,7 @@ pub fn build_plan_with_means(
             device: dev_id(p.device),
             units: p.units.iter().map(|&(a, b)| (a as u64, b as u64)).collect(),
             memory_bytes: p.memory_bytes,
+            saved_states_bytes: 0,
             compute: p.compute,
             solver: options.solver.clone(),
             target: {
@@ -1033,6 +1059,7 @@ pub fn build_plan_with_means(
         fallbacks: Vec::new(),
         single_points: Vec::new(),
         suspended: Vec::new(),
+        checkpoint: None,
         fallback_blocks: Vec::new(),
         decisions,
         seed: None,
@@ -1607,6 +1634,9 @@ impl PartitionPlan {
                 if p.substeps > 1 {
                     keys.push(("substeps", J::Num(p.substeps as u128)));
                 }
+                if p.saved_states_bytes > 0 {
+                    keys.push(("saved_states_bytes", J::Num(p.saved_states_bytes as u128)));
+                }
                 if !p.checkpoint_on.is_empty() {
                     keys.push(("checkpoint_on", J::Arr(p.checkpoint_on.iter().map(|d| J::s(d.clone())).collect())));
                 }
@@ -1831,6 +1861,11 @@ impl PartitionPlan {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
             let list = self.suspended.iter().map(|(u, r, t)| J::Obj(vec![("unit", J::Num(*u as u128)), ("reason", J::s(r.clone())), ("text", J::s(t.clone()))])).collect();
             keys.insert(at, ("suspended", J::Arr(list)));
+        }
+        if let Some(c) = &self.checkpoint {
+            let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
+            let held = c.held.iter().map(|(d, b)| J::Obj(vec![("device", J::s(d.clone())), ("bytes", J::Num(*b as u128))])).collect();
+            keys.insert(at, ("checkpoint", J::Obj(vec![("interval_steps", J::Num(c.interval_steps as u128)), ("bytes_per_checkpoint", J::Num(c.bytes_per_checkpoint as u128)), ("held", J::Arr(held))])));
         }
         if !self.fallback_blocks.is_empty() {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
@@ -2732,6 +2767,7 @@ impl PartitionPlan {
                 device: text_of(p, "parts[]", "device")?,
                 units,
                 memory_bytes: num(p, "parts[]", "memory_bytes")?,
+                saved_states_bytes: if p.get("saved_states_bytes").is_some() { num(p, "parts[]", "saved_states_bytes")? } else { 0 },
                 compute: num(p, "parts[]", "compute")?,
                 solver: text_of(p, "parts[]", "solver")?,
                 target: {
@@ -2965,6 +3001,14 @@ impl PartitionPlan {
                 suspended.push((num(x, "suspended[]", "unit")?, text_of(x, "suspended[]", "reason")?, text_of(x, "suspended[]", "text")?));
             }
         }
+        let checkpoint = match root.get("checkpoint") {
+            None => None,
+            Some(c) => Some(PlanCheckpoint {
+                interval_steps: num(c, "checkpoint", "interval_steps")?,
+                bytes_per_checkpoint: num(c, "checkpoint", "bytes_per_checkpoint")?,
+                held: list(c, "checkpoint", "held")?.iter().map(|x| Ok((text_of(x, "checkpoint.held[]", "device")?, num(x, "checkpoint.held[]", "bytes")?))).collect::<Result<Vec<_>, SplitError>>()?,
+            }),
+        };
         let mut fallback_blocks = Vec::new();
         if root.get("fallback_blocks").is_some() {
             for x in list(&root, "", "fallback_blocks")? {
@@ -3042,6 +3086,7 @@ impl PartitionPlan {
             fallbacks,
             single_points,
             suspended,
+            checkpoint,
             fallback_blocks,
             decisions,
             seed: if seed.is_null() { None } else { Some(seed.as_u64().ok_or_else(|| bad("seed", "a whole number or null"))?) },
