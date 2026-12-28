@@ -1177,8 +1177,18 @@ pub(crate) fn verify_to_run(dir: &Path) -> Result<String, SplitError> {
 
 /// [`verify`] on an output directory whose plan and graph are read already; `to_run`: see [`verify_to_run`].
 fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitError> {
+    // a model of message passing divided with its weights may have more places than the graph it was split on has
+    // units (points that follow their nearest vertex): its plan counts places
+    let places = if crate::sn::inherit::is_inherited(dir) {
+        let (_, program, _) = crate::sn::inherit::read_dir(dir)?;
+        Some(program.vertex_spaces().iter().map(|&s| program.spaces[s].rows).sum::<usize>()).filter(|&n| n != out.graph.len())
+    } else {
+        None
+    };
     if out.blocks_only {
         crate::dense_stream::verify_plan(&out.graph, &out.plan)?;
+    } else if let Some(n) = places {
+        out.plan.part_of_units(n)?;
     } else {
         out.plan.verify(&out.demand)?;
     }
@@ -1231,7 +1241,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         }
     }
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
-    let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
+    let expanded_graph = if out.blocks_only || places.is_some() { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
     let settings = if settings_path.exists() { Some(read_text(&settings_path)?) } else { None };
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
@@ -2742,6 +2752,11 @@ pub fn partition_settings(options: &[(&str, &str)], set: &[&str]) -> Result<Part
     Ok(settings)
 }
 
+/// The error of a solve that used up its iterations: what it has is not the solution the plan promises.
+fn not_converged(text: &str) -> SplitError {
+    SplitError::mode_unsupported("exact", format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
+}
+
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.
 pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
@@ -2924,6 +2939,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 verify_to_run(&dir)?;
             }
             let text = crate::heal_cmd::run(&dir, &args)?;
+            if text.contains("residual within the plan's tolerance: NO") {
+                return Err(not_converged(&text));
+            }
             if text.contains("bit for bit: NO") {
                 return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
             }
@@ -2957,6 +2975,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // the statistics are written whatever the comparison says: they are what was run
             if let Some(stats) = option("--stats") {
                 crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
+            }
+            if report.solve.as_ref().is_some_and(|s| !s.converged) {
+                return Err(not_converged(&report.text));
             }
             if report.equal_to_single == Some(false) {
                 let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };

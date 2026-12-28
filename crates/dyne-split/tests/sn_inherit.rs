@@ -328,13 +328,22 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     let graph = dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap();
     assert_eq!(graph.units().len(), 668);
     let checked = dyne_split::commands::main(&["verify", &s(&out)].map(str::to_string)).unwrap();
-    assert!(checked.contains("4 parts"), "{checked}");
+    assert!(checked.contains("4 parts") && checked.contains("the split keeps the mandatory rules") && !checked.contains("not evaluated"), "{checked}");
     // so does one whose devices do not all talk to each other: the edges the global model takes are not in its graph
     let (map, in_row) = (dir.join("row.yaml"), dir.join("in-row"));
     std::fs::write(&map, row()).unwrap();
     let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
     main(&["partition", &s(&path), "--devices", &s(&map), "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "-o", &s(&in_row)]).unwrap();
     main(&["verify", &s(&in_row)]).unwrap();
+    // a place in no part and a device twice are found
+    let good = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    for change in [|p: &mut dyne_split::plan::PartitionPlan| p.parts[0].units[0].0 += 1, |p: &mut dyne_split::plan::PartitionPlan| p.parts[1].device = p.parts[0].device.clone()] {
+        let mut wrong = plan.clone();
+        change(&mut wrong);
+        std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+        assert!(dyne_split::commands::verify(&out).is_err());
+    }
+    std::fs::write(out.join("plan.json"), good).unwrap();
     // every edge is computed once
     for e in program.edge_spaces() {
         let mut all: Vec<u32> = division.parts.iter().chain(&division.global).flat_map(|w| w.rows[e].iter().copied()).collect();
