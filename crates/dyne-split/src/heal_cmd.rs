@@ -869,7 +869,8 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     while run.next_step() < steps {
         let now = clock.now_ns();
         let finished = run.next_step();
-        fire(&mut run, &mut events, finished, now, &source)?;
+        let fired = fire(&mut run, &mut events, finished, now, &source);
+        or_say(&run, fired)?;
         // a flow: once per step, look at the mean direction; when it has stayed turned, split again for it
         if let (Some((f, file)), Some(turn)) = (&flow, turn.as_mut()) {
             if watched != Some(finished) {
@@ -879,11 +880,13 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
                     let mut file = file.clone();
                     file.instance = v.applied(&file.instance);
                     *current.borrow_mut() = Input::Problem { file, text: String::new() };
-                    run.replan(crate::heal::Cause::FlowTurned)?;
+                    let made = run.replan(crate::heal::Cause::FlowTurned);
+                    or_say(&run, made)?;
                 }
             }
         }
-        match run.step()? {
+        let done = run.step();
+        match or_say(&run, done)? {
             Progress::Computed(_) => idle = 0,
             _ => idle += 1,
         }
@@ -900,14 +903,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mut unreached: Vec<String> = events.iter().filter(|e| !e.done).map(|e| e.place.clone()).collect();
     unreached.extend(rt.faults.iter().filter(|f| f.0 >= steps).map(|f| f.4.clone()));
     // the plans made while running, readable after the run
-    let mut plans: Vec<(usize, String)> = Vec::new();
-    for (k, p) in run.installed() {
-        let name = std::format!("replans/{:04}-step-{}.json", plans.len() + 1, run.stats().switches[*k].step);
-        let path = dir.join(&name);
-        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
-        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
-        plans.push((*k, name));
-    }
+    let plans = write_replans(dir, &run, "step")?;
     let parts = run.plan().parts.len();
     let (stats, mut record, state) = run.finish();
     record.model = model;
@@ -958,6 +954,48 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     Ok(text)
 }
 
+/// Writes the plans that were put in place while running into `replans/`, and takes away those an earlier run left
+/// there. `unit`: what the run counts, for the names. The names with the numbers of their switches.
+fn write_replans<S: Stepper>(dir: &Path, run: &HealRun<AnyClock, S>, unit: &str) -> Result<Vec<(usize, String)>, SplitError> {
+    let folder = dir.join("replans");
+    if let Ok(old) = std::fs::read_dir(&folder) {
+        for path in old.flatten().map(|f| f.path()) {
+            // (only what a run writes: 0001-step-12.json)
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let number = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
+            let ours = name.strip_suffix(".json").map(|n| n.split('-').collect::<Vec<_>>()).is_some_and(|n| matches!(n[..], [k, "step" | "iteration", at] if number(k) && number(at)));
+            if ours {
+                std::fs::remove_file(&path).map_err(|e| SplitError::io(&path, &e))?;
+            }
+        }
+    }
+    let mut plans: Vec<(usize, String)> = Vec::new();
+    for (k, p) in run.installed() {
+        let name = std::format!("replans/{:04}-{unit}-{}.json", plans.len() + 1, run.stats().switches[*k].step);
+        std::fs::create_dir_all(&folder).map_err(|e| SplitError::io(&folder, &e))?;
+        crate::error::write_file_atomic(dir.join(&name), p.to_json().as_bytes())?;
+        plans.push((*k, name));
+    }
+    Ok(plans)
+}
+
+/// `result`, which `run` gave. If it is an error, what was reported until then is printed first: it often says why.
+fn or_say<S: Stepper, T>(run: &HealRun<AnyClock, S>, result: Result<T, SplitError>) -> Result<T, SplitError> {
+    if result.is_err() {
+        for w in &run.stats().warnings {
+            std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+        }
+    }
+    result
+}
+
+/// One round of a run with an event file.
+fn round<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], now: u64, source: &Rc<RefCell<PathBuf>>) -> Result<Progress, SplitError> {
+    let finished = run.next_step();
+    let done = fire(run, events, finished, now, source).and_then(|()| run.step());
+    or_say(run, done)
+}
+
 /// Runs `steps` steps of `run` with the events of the file, and writes the plans that were put in place. Returns
 /// their names with the numbers of their switches, and the events the run ended before.
 #[allow(clippy::type_complexity)]
@@ -973,9 +1011,7 @@ fn drive<S: Stepper>(dir: &Path, run: &mut HealRun<AnyClock, S>, rt: Runtime, cl
     let mut events = rt.events;
     let mut idle = 0u64;
     while run.next_step() < steps {
-        let (finished, now) = (run.next_step(), clock.now_ns());
-        fire(run, &mut events, finished, now, &source)?;
-        idle = if matches!(run.step()?, Progress::Computed(_)) { 0 } else { idle + 1 };
+        idle = if matches!(round(run, &mut events, clock.now_ns(), &source)?, Progress::Computed(_)) { 0 } else { idle + 1 };
         if idle > 1_000_000 {
             return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
         }
@@ -985,14 +1021,7 @@ fn drive<S: Stepper>(dir: &Path, run: &mut HealRun<AnyClock, S>, rt: Runtime, cl
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    let mut plans: Vec<(usize, String)> = Vec::new();
-    for (k, p) in run.installed() {
-        let name = std::format!("replans/{:04}-step-{}.json", plans.len() + 1, run.stats().switches[*k].step);
-        let path = dir.join(&name);
-        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
-        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
-        plans.push((*k, name));
-    }
+    let plans = write_replans(dir, run, "step")?;
     Ok((plans, events.iter().filter(|e| !e.done).map(|e| e.place.clone()).collect()))
 }
 
@@ -1317,10 +1346,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
                 break finished;
             }
         }
-        let now = clock.now_ns();
-        let finished = run.next_step();
-        fire(&mut run, &mut events, finished, now, &source)?;
-        check = matches!(run.step()?, Progress::Computed(_));
+        check = matches!(round(&mut run, &mut events, clock.now_ns(), &source)?, Progress::Computed(_));
         idle = if check { 0 } else { idle + 1 };
         if idle > 1_000_000 {
             return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
@@ -1336,14 +1362,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
         unreached.push("stop_global_actor".to_string());
     }
     let last = run.plan().clone();
-    let mut plans: Vec<(usize, String)> = Vec::new();
-    for (k, p) in run.installed() {
-        let name = std::format!("replans/{:04}-iteration-{}.json", plans.len() + 1, run.stats().switches[*k].step);
-        let path = dir.join(&name);
-        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
-        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
-        plans.push((*k, name));
-    }
+    let plans = write_replans(dir, &run, "iteration")?;
     let (mut stats, record, state) = run.finish();
     if let Some(k) = lost {
         stats.degraded.push(crate::heal::Degraded { from_step: k, until_step: None, reason: "no_global".to_string(), units: Vec::new() });

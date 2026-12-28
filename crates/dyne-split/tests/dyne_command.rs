@@ -241,7 +241,7 @@ fn failures_are_structured_and_leave_nothing() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     // the library returns the same errors as values
     assert_eq!(commands::main(&["partition".to_string(), s(&heat).to_string(), "-o".to_string(), s(&out).to_string()]).unwrap_err().code, ErrorCode::NoDeviceMap);
-    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), format!("{}\n", commands::USAGE));
+    assert_eq!(commands::main(&["--help".to_string()]).unwrap(), commands::help_text());
     // the resource command is the library's converter
     let (map, res) = (dir.join("device.yaml"), dir.join("resource.yaml"));
     std::fs::write(&map, MAP).unwrap();
@@ -636,7 +636,7 @@ fn the_split_says_what_its_plan_does_not_have() {
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
     let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
     std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
-    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&tree), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
@@ -648,6 +648,16 @@ fn the_split_says_what_its_plan_does_not_have() {
     }
     let printed = ok(&["partition", MODEL, "--devices", s(&boards), "-o", s(&dir.join("boards"))]);
     assert!(printed.contains("note: the parts on microcontrollers (a) are written as descriptions"), "{printed}");
+    // a joint tree and a graph given directly have nothing to compute
+    let graph = dir.join("tree.dcg");
+    ok(&["analyze", s(&tree), "-o", s(&graph)]);
+    for (input, said) in [(&tree, "note: `dyne run` cannot run this plan: a joint tree"), (&graph, "note: `dyne run` cannot compute this plan: a coupling graph")] {
+        let out = dir.join("nothing");
+        let printed = ok(&["partition", s(input), "--devices", "2", "-o", s(&out)]);
+        assert!(printed.contains(said), "{printed}");
+        fails(&["run", s(&out)], "E_MODE_UNSUPPORTED");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1340,5 +1350,63 @@ fn a_network_runs_in_real_time() {
     let whole = ok(&["run", s(&slow), "--verify-single"]);
     assert!(whole.trim_end().ends_with(": yes") && !whole.contains(" 0 late, "), "{whole}");
     assert_eq!(sha(&whole), sha(&fast));
+    // a network whose output is tiny against its input (1-1-1, weights 1 and 1e-6): an output that is not there yet is
+    // not hidden by the units that are right
+    let words = |x: &[u32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let weights: Vec<u8> = [1.0f64, 0.0, 1e-6, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tiny = dir.join("tiny.dynm");
+    std::fs::write(&tiny, [b"DYNM".to_vec(), vec![1, 0, 0, 0], words(&[1, 2, 4, 0, 1, 1, 1, 0, 1, 1, 1, 0]), weights].concat()).unwrap();
+    let split_tiny = |name: &str, latency: &str| {
+        let (devices, out) = (dir.join(format!("{name}.yaml")), dir.join(name));
+        std::fs::write(&devices, format!("networks:\n  - {{id: lan, kind: wired, latency_s: {latency}, devices: [a, b]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n")).unwrap();
+        ok(&["partition", s(&tiny), "--devices", s(&devices), "--mode", "realtime", "-o", s(&out)]);
+        out
+    };
+    let late = split_tiny("tiny", "1.5");
+    for steps in ["1", "2"] {
+        let said = ok(&["run", s(&late), "--steps", steps]);
+        assert!(said.trim_end().ends_with(": NO") && said.contains("note: messages arrive up to 1 steps late"), "{said}");
+        fails(&["run", s(&late), "--steps", steps, "--verify-single"], "E_MODE_UNSUPPORTED");
+    }
+    let said = ok(&["run", s(&late), "--verify-single"]);
+    assert!(said.contains("network: 2 layers, 4 steps") && said.trim_end().ends_with(": yes") && !said.contains("note:"), "{said}");
+    // a run nobody would wait for is not started without being asked for
+    assert!(fails(&["run", s(&split_tiny("far", "10000000"))], "E_BAD_INPUT").contains("steps late, so the output needs"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a user gets wrong most often is answered with what to do, in a line or two.
+#[test]
+fn likely_mistakes_are_answered_shortly() {
+    let dir = scratch("mistakes");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("map.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, "devices:\n  - {id: a, class: cpu, memory_bytes: 8GB}\n").unwrap();
+    for (args, said) in [
+        (&["partition", s(&heat), "--device", "2", "-o", s(&out)][..], "(did you mean --devices?)"),
+        (&["partion", s(&heat)][..], "(did you mean partition?)"),
+        (&["colour"][..], "unknown command \\\"colour\\\"; `dyne --help`"),
+        (&["run", s(&dir)][..], "it has no plan.json"),
+        (&["verify", s(&heat)][..], "it has no plan.json"),
+        (&["run"][..], "takes one output directory, and 0 were given"),
+        (&[][..], "a command is missing: analyze, partition"),
+        (&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)][..], "a whole number of bytes, without a unit"),
+    ] {
+        let error = fails(args, "E_BAD_INPUT");
+        assert!(error.contains(said) && error.len() < 700, "{args:?}: {error}");
+    }
+    // the help names every command on a line of its own and loses no word of the usage
+    let help = commands::help_text();
+    for command in ["analyze", "partition", "train", "resource", "run", "verify", "onnx-coverage", "replay", "replace"] {
+        assert!(help.lines().any(|l| l.starts_with(&format!("dyne {command} "))), "{command}: {help}");
+    }
+    let words = |t: &str| -> Vec<String> { t.split_whitespace().filter(|w| !["dyne", "|"].contains(w)).map(str::to_string).collect() };
+    let (own, conversion) = help.split_once("\nWith --ai-mode structure-native").unwrap();
+    assert_eq!(words(own), words(commands::USAGE));
+    assert!(conversion.contains("--representatives"), "{conversion}");
+    // devices without a part are named, with the plan's reason
+    std::fs::write(&map, "devices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let said = ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    assert!(said.contains("note: Devices b get no part: no network joins them"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -1010,3 +1010,157 @@ fn equal_step_times_are_told_apart_by_the_exact_strengths() {
         assert_eq!(m.device, expected, "weak edge {weak:?}");
     }
 }
+
+fn with_memory(memory: &[u64], flops: &[u64]) -> Supply {
+    let mut s = Supply::uniform(memory.len(), 1_000_000_000, 1, 100_000_000, 1_000_000);
+    for (d, (&m, &f)) in s.devices.iter_mut().zip(memory.iter().zip(flops)) {
+        (d.memory_bytes, d.flops) = (m, f);
+    }
+    s
+}
+
+fn units_of(memory: &[u64]) -> Demand {
+    Demand { units: memory.iter().map(|&m| DemandUnit { memory: m, rate_hz: ratio(1, 1), ..unit(0) }).collect(), fields: vec![field("u")], ..Default::default() }
+}
+
+/// A unit that its device is too small for has no place, however much room the others have (REQ-SP-6): the split
+/// stops and says what is missing, for a fixed device and for a sensor.
+#[test]
+fn a_unit_too_large_for_the_only_device_it_may_be_on_stops_the_split() {
+    let settings = Settings { memory_share: (1, 1), ..Settings::default() };
+    let s = with_memory(&[1000, 100], &[1_000_000_000; 2]);
+    for parts in [Parts::All, Parts::Auto] {
+        let settings = Settings { parts, ..settings.clone() };
+        let stops = |d: &Demand, s: &Supply| {
+            let e = match_split(d, s, &settings).unwrap_err();
+            let json = e.to_json();
+            assert_eq!(e.code.as_str(), "E_INFEASIBLE_MEMORY", "{json}");
+            assert!(json.contains("500") && json.contains("100") && json.contains("\"proved\":true"), "{json}");
+        };
+        let mut d = units_of(&[8, 500, 8]);
+        d.units[1].pin = Some("node1".to_string());
+        stops(&d, &s);
+        // with a second unit that does fit there, the device stays in use
+        d.units[0].pin = Some("node1".to_string());
+        stops(&d, &s);
+        // the same by a sensor that only the small device has
+        let mut d = units_of(&[8, 500, 8]);
+        d.units[1].sensor = Some("camera".to_string());
+        let mut with_camera = s.clone();
+        with_camera.devices[1].sensors.push("camera".to_string());
+        stops(&d, &with_camera);
+        // a sensor that is there, but in another zone, is said to be there
+        d.units[1].zone = Some("hall".to_string());
+        with_camera.devices[1].zone = Some("attic".to_string());
+        let e = match_split(&d, &with_camera, &settings).unwrap_err();
+        assert!(e.code.as_str() == "E_NO_SENSOR_DEVICE" && e.message.contains("in other zones"), "{}", e.to_json());
+    }
+}
+
+/// The devices are chosen by speed, but a group that only a slow device can hold brings that device in.
+#[test]
+fn a_group_that_only_a_slow_device_can_hold_is_placed_there() {
+    let mut d = units_of(&[500, 500, 8]);
+    (d.units[0].group, d.units[1].group) = (Some(1), Some(1));
+    let s = with_memory(&[100, 100, 100_000], &[2_000_000_000, 2_000_000_000, 1_000_000_000]);
+    for parts in [Parts::All, Parts::Auto] {
+        let m = match_split(&d, &s, &Settings { parts, ..Settings::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        assert_eq!((m.device[0], m.device[1]), (2, 2));
+    }
+    // two such groups that need two such devices
+    let mut d = units_of(&[500, 500, 500, 500]);
+    for (u, x) in d.units.iter_mut().enumerate() {
+        x.group = Some(u as u64 / 2);
+    }
+    let s = with_memory(&[100, 100, 1200, 1200], &[2_000_000_000, 2_000_000_000, 1_000_000_000, 1_000_000_000]);
+    for parts in [Parts::All, Parts::Auto] {
+        let m = match_split(&d, &s, &Settings { parts, ..Settings::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        assert!(m.device[0] == m.device[1] && m.device[2] == m.device[3] && m.device[0] != m.device[2] && m.device[0] >= 2 && m.device[2] >= 2);
+    }
+}
+
+/// Small random problems against every assignment there is: a split is found exactly when one exists, it keeps the
+/// mandatory rules, and an error that claims a proof is right.
+#[test]
+fn random_small_problems_are_split_when_any_assignment_keeps_the_rules() {
+    let mut state = 20_261_228u64;
+    let mut next = |n: u64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let (mut found, mut none) = (0, 0);
+    for case in 0..400 {
+        let n = 2 + next(4) as usize;
+        let mut d = units_of(&(0..n).map(|_| [8, 40, 200, 500][next(4) as usize]).collect::<Vec<_>>());
+        for u in d.units.iter_mut() {
+            u.group = (next(3) == 0).then(|| next(2));
+            u.pin = (next(5) == 0).then(|| format!("node{}", next(3)));
+        }
+        for a in 0..n {
+            for b in 0..n {
+                if a != b && next(4) == 0 {
+                    d.edges.push(edge(a, b, Kind::Info, (1, 1 + next(9) as u128)));
+                }
+            }
+        }
+        d.edges.sort();
+        let s = with_memory(&[0; 3].map(|_: u64| [100, 300, 700, 1200][next(4) as usize]), &[0; 3].map(|_: u64| 1_000_000_000 * (1 + next(2))));
+        for parts in [Parts::Auto, Parts::All] {
+            let settings = Settings { parts, memory_share: (1, 1), explain: false, ..Settings::default() };
+            // (whether some assignment keeps the rules does not depend on how many devices it uses)
+            let mut any = false;
+            for code in 0..3usize.pow(n as u32) {
+                let a: Vec<usize> = (0..n).map(|u| code / 3usize.pow(u as u32) % 3).collect();
+                let kept = d.units.iter().zip(&a).all(|(u, &x)| u.pin.as_ref().is_none_or(|p| *p == s.devices[x].id))
+                    && (0..n).all(|u| (0..n).all(|v| d.units[u].group.is_none() || d.units[u].group != d.units[v].group || a[u] == a[v]));
+                any |= kept && evaluate_assignment(&d, &s, &Settings { parts: Parts::Auto, ..settings.clone() }, &a).is_ok();
+            }
+            match match_split(&d, &s, &settings) {
+                Ok(m) => {
+                    assert!(any, "case {case}: a split where none keeps the rules");
+                    assert!(d.units.iter().zip(&m.device).all(|(u, &x)| u.pin.as_ref().is_none_or(|p| *p == s.devices[x].id)), "case {case}: {:?}", m.device);
+                    evaluate_assignment(&d, &s, &Settings { parts: Parts::Auto, ..settings.clone() }, &m.device).unwrap();
+                    found += 1;
+                }
+                Err(e) => {
+                    assert!(!any, "case {case}, {parts:?}: a split exists, and: {}\n{d:?}\n{:?}", e.to_json(), s.devices.iter().map(|x| (x.memory_bytes, x.flops)).collect::<Vec<_>>());
+                    none += 1;
+                }
+            }
+        }
+    }
+    assert!(found > 200 && none > 100, "{found} {none}");
+}
+
+/// The first tie rule holds to the last digit: over all assignments of equal step time the cut with the least sum of
+/// strengths is taken, however small the strengths are and however many splits are equal in time.
+#[test]
+fn the_weakest_cut_is_found_among_many_of_equal_time() {
+    let mut d = units_of(&[8; 5]);
+    let tiny = |k: u32| (1, 10u128.pow(k));
+    for (u, k) in [20, 21, 20, 21, 20].into_iter().enumerate() {
+        for (a, b) in [(u, (u + 1) % 5), ((u + 1) % 5, u)] {
+            d.edges.push(DemandEdge { bytes: 8, ..edge(a, b, Kind::Info, tiny(k)) });
+        }
+    }
+    d.edges.sort();
+    let s = with_memory(&[1 << 20; 2], &[2_000_000_000, 3_000_000_000]);
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    // the two weak couplings, 1-2 and 3-4, are the ones to cut
+    assert!(m.device[1] != m.device[2] && m.device[3] != m.device[4] && m.device[2] == m.device[3], "{:?}", m.device);
+    // strengths whose product with the bytes leaves 128 bits
+    let huge = u128::MAX / 5;
+    for (i, big) in [(0usize, true), (1, false)] {
+        let mut d = units_of(&[8; 3]);
+        for (a, b, k) in [(0, 1, big), (1, 2, !big)] {
+            let strength = if k { (huge - 1, huge) } else { (huge - 2, huge) };
+            for (x, y) in [(a, b), (b, a)] {
+                d.edges.push(DemandEdge { bytes: 8, ..edge(x, y, Kind::Info, strength) });
+            }
+        }
+        d.edges.sort();
+        let m = match_split(&d, &with_memory(&[1 << 20; 2], &[1_000_000_000; 2]), &Settings { parts: Parts::All, ..Settings::default() }).unwrap();
+        // the weaker coupling is cut
+        assert!(if big { m.device[0] == m.device[1] } else { m.device[1] == m.device[2] }, "{i}: {:?}", m.device);
+    }
+}
