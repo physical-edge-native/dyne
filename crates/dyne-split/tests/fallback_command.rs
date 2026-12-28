@@ -68,6 +68,15 @@ fn the_command_splits_a_model_with_a_part_for_onnx_runtime() {
     assert_eq!(plan.guarantees.equivalence, "tolerance");
     let warnings: Vec<String> = commands::plan_warnings(&plan).iter().map(|w| w.to_json()).collect();
     assert_eq!(warnings.iter().filter(|w| w.contains("W_FALLBACK")).count(), 1, "{warnings:?}");
+    // a plan that does not say so, or says it of another number of nodes, is refused
+    let file = out.join("plan.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    for bad in [good.replace("\"W_FALLBACK\"", "\"REQ-OPC-3\""), good.replace("{\"name\":\"nodes\",\"value\":\"1\"}", "{\"name\":\"nodes\",\"value\":\"2\"}")] {
+        assert_ne!(good, bad);
+        std::fs::write(&file, bad).unwrap();
+        assert!(commands::verify(&out).unwrap_err().message.contains("W_FALLBACK"));
+    }
+    std::fs::write(&file, good).unwrap();
     // the block's unit: 220 weights, used in each of the 4 steps, and the output of 4 steps, 1 direction, 1 sample, 5
     // numbers, in 4 bytes each
     let graph = dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap();
