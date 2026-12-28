@@ -53,6 +53,8 @@ pub struct Live {
     state: Option<Vec<f64>>,
     /// The input of the last use: the last values of a part that is stopped now.
     last: Option<Vec<f64>>,
+    /// Devices of waiting parts that are no longer listed, as they were known.
+    absent: Vec<crate::resource::ResourceDevice>,
 }
 
 impl Live {
@@ -63,7 +65,7 @@ impl Live {
         }
         let loaded = Loaded::from_dir(dir)?;
         let converted = Converted::from_loaded(dir, &loaded)?;
-        Ok(Live { converted, loaded, state: None, last: None })
+        Ok(Live { converted, loaded, state: None, last: None, absent: Vec::new() })
     }
 
     pub fn plan(&self) -> &PartitionPlan {
@@ -183,8 +185,8 @@ impl Live {
         Ok(out)
     }
 
-    /// Goes over to `resource`, with the parts of `moves` on other devices, or stopped (`None`). A stopped part goes on
-    /// by itself when the device it was on is back. `Ok(None)`, and nothing changes, when its
+    /// Goes over to `resource`, with the parts of `moves` on other devices, or stopped (`None`). A device that is
+    /// no longer listed counts as lost. A stopped part goes on by itself when the device it was on is back. `Ok(None)`, and nothing changes, when its
     /// revision is the one the model runs for (neighbours are not decided again within a revision).
     ///
     /// Errors, each leaving the model as it was: `E_BAD_INPUT` for a move of a part that is not there or to a device
@@ -198,6 +200,23 @@ impl Live {
             }
             return Ok(None);
         }
+        // a device that is not listed any more is one that is gone: the parts that were on it may wait for it
+        let given = resource;
+        let mut resource = given.clone();
+        let known = Resource::parse(&self.converted.resource_yaml)?;
+        let mut absent = Vec::new();
+        for id in &self.converted.device_of_part {
+            if resource.devices.iter().chain(&absent).any(|d| &d.id == id) {
+                continue;
+            }
+            if let Some(d) = known.devices.iter().chain(&self.absent).find(|d| &d.id == id) {
+                let mut d = d.clone();
+                d.observed.alive = false;
+                absent.push(d);
+            }
+        }
+        resource.devices.extend(absent.iter().cloned());
+        let resource = &resource;
         let mut next = self.converted.clone();
         let mut moved = Vec::new();
         // a part that was stopped may stay so without being named again
@@ -243,6 +262,9 @@ impl Live {
         let pairs = |c: &Converted| -> Vec<(usize, usize)> { c.decided.parts.iter().map(|p| (p.a, p.b)).collect() };
         let before = pairs(&self.converted);
         next.redecide(resource)?;
+        // the plan is for the devices as they were given
+        next.resource_yaml = given.to_yaml();
+        next.plan.input.devices_sha256 = given.sha256();
         let after = pairs(&next);
         let mut loaded = self.loaded.clone();
         loaded.plan = next.plan.clone();
@@ -275,7 +297,7 @@ impl Live {
             stopped: names,
             warnings,
         };
-        (self.converted, self.loaded) = (next, loaded);
+        (self.converted, self.loaded, self.absent) = (next, loaded, absent);
         Ok(Some(revised))
     }
 }
