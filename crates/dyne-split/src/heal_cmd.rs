@@ -97,8 +97,8 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn goes_on_without_all(&self) -> bool {
         (**self).goes_on_without_all()
     }
-    fn corrects(&self) -> bool {
-        (**self).corrects()
+    fn corrects(&self, step: u64) -> bool {
+        (**self).corrects(step)
     }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
         (**self).step_realtime(step, state, flight, table, arrivals)

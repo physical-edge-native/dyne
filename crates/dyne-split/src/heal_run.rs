@@ -101,8 +101,8 @@ pub trait Stepper {
     fn goes_on_without_all(&self) -> bool {
         false
     }
-    /// Whether the plan's global component takes part in the steps.
-    fn corrects(&self) -> bool {
+    /// Whether the plan's global component takes part in step `_step`.
+    fn corrects(&self, _step: u64) -> bool {
         true
     }
     /// The time one step stands for, in seconds: a message's latency divided by it is its delay in steps. `None`:
@@ -131,8 +131,9 @@ fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> 
     Ok(())
 }
 
-/// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one iteration, the correction of the
-/// global component and one sweep ([`crate::global::Iteration`]). It goes on while a device is missing.
+/// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one round, the correction of the global
+/// component that ends the iteration before and one sweep ([`crate::global::Iteration`]). The first round has no
+/// sweep before it and so no correction, as in [`crate::global::solve_plan`]. It goes on while a device is missing.
 pub struct IterationStepper {
     pub iteration: crate::global::Iteration,
     /// The grid's dimensions with more than one point, for the values fixed outside the grid.
@@ -151,8 +152,8 @@ impl Stepper for IterationStepper {
     fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.iteration.round(state, table, false)
     }
-    fn step_plan(&self, _step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        Ok((self.iteration.round(state, table, plan.global.is_some() && !self.actor_stopped.get())?, false))
+    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
+        Ok((self.iteration.round(state, table, plan.global.is_some() && self.corrects(step))?, false))
     }
     fn fixed_boundary(&self, unit: usize) -> Vec<f64> {
         vec![0.0; (2 * self.axes).saturating_sub(self.iteration.inputs(unit))]
@@ -160,8 +161,8 @@ impl Stepper for IterationStepper {
     fn goes_on_without_all(&self) -> bool {
         true
     }
-    fn corrects(&self) -> bool {
-        !self.actor_stopped.get()
+    fn corrects(&self, step: u64) -> bool {
+        step > 0 && !self.actor_stopped.get()
     }
 }
 
@@ -1195,7 +1196,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
         self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
         self.state = after;
-        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects();
+        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects(s);
         if goes_on {
             // an iteration: what its check exchanged is counted by `count_check`
             self.sent_under.last_mut().expect("there is always one").corrections += u64::from(corrected);
@@ -1229,7 +1230,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Counts what one check of an iterative solve exchanges: the interfaces' values and, if every part and the
     /// global component are there, the sums.
     pub fn count_check(&mut self) {
-        let with_global = self.plan().global.is_some() && self.complete() && self.stepper.corrects();
+        // the first check sends its sums as well (they hold the residual), though no correction follows it
+        let with_global = self.plan().global.is_some() && self.complete() && self.stepper.corrects(self.step.max(1));
         self.count_exchanges(self.step, with_global);
     }
 
