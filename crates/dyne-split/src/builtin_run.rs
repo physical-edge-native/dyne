@@ -217,7 +217,18 @@ pub(crate) fn face_coefficients(kind: &str, inst: &ProblemInstance, grid: &Grid<
 /// initial values or a missing coefficient; `E_MODE_UNSUPPORTED` for
 /// another solver, a coefficient per place (except `heat`'s `alpha`), `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
 /// with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver.
+///
+/// Heat on an instance with local time steps goes to [`crate::multirate_run`] when places need small steps (then
+/// [`BuiltinRun::flux`] is empty); so does [`run_builtin_single`]. The other equations refuse such an instance, and
+/// so does [`run_builtin_from`]: a run in pieces with small steps has not been checked with saves and changes of plan.
 pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
+    if kind == "heat" && instance.local_time_steps {
+        // places that need small steps of their own: the run that takes them
+        if crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?.max_substeps > 1 {
+            let run = crate::multirate_run::run_heat_multirate(instance, initial, table, steps)?;
+            return Ok(BuiltinRun { states: run.states, flux: Vec::new(), measured: run.measured });
+        }
+    }
     run_started(kind, instance, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
 }
 
@@ -379,7 +390,10 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
     }
     let made = crate::entries::builtin(kind, instance)?;
     // an unstable problem is not run (REQ-ST-2)
-    crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
+    let check = crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
+    if kind == "heat" && check.max_substeps > 1 {
+        return crate::multirate_run::run_heat_multirate_single(instance, initial, steps);
+    }
     crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
     let n = made.graph.len();
     if initial.len() != n {

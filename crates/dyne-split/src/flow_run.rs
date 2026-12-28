@@ -150,9 +150,11 @@ fn setup(instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], s
     // every velocity of the run must be stable (REQ-ST-2)
     let template = crate::template::equations::advection_upwind();
     crate::template::check_stability(&template, &start.applied(instance), false)?;
+    crate::template::whole_steps_only(&template, &start.applied(instance))?;
     for (s, v) in &schedule.entries {
         if *s < steps {
             crate::template::check_stability(&template, &v.applied(instance), false)?;
+            crate::template::whole_steps_only(&template, &v.applied(instance))?;
         }
     }
     let dt_over_dx = instance.dt.checked_div(instance.spacing).ok_or_else(|| SplitError::bad_input("spacing, dt", "dt / dx does not fit an exact 128-bit fraction"))?;
