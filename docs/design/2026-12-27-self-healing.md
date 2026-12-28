@@ -45,9 +45,11 @@ Choices marked *provisional* wait for the maintainer.
    the values it received, so a part that computed wrongly in the field is the first whose hash differs.
 8. **Ten lost messages in a row halve a network's observed strength.** *Provisional:* the instructions say the
    strength is lowered, not by how much.
-9. **A new device is noticed by its heartbeat, but enters through `device.yaml`.** A heartbeat does not say what
-   a device is or which networks it is on; the keeper reads `device.yaml` at once when an unknown device is
-   heard, and counts the heartbeat if the file does not list it.
+9. **A new device enters through `device.yaml` or by its own declaration** (2026-12-28). The keeper reads
+   `device.yaml` at once when an unknown device is heard. If the file does not list it, a heartbeat that says what
+   the device is, in the words of `device.yaml`, and which networks it is on, lets it join; one that does not is
+   counted and changes nothing. The user's file is never written, and what it says of a device goes before what
+   the device says of itself. *Not taken:* guessing a class for a device that says nothing.
 10. **Fallback plans are made only when a self-healing option is given** (`--recovery`, `--checkpoint-interval`,
     `--replicas`, `--allow-no-fallback`). *Provisional:* made at every split, a split for one device would stop
     with `E_NO_FALLBACK`.
@@ -119,7 +121,8 @@ follow it.
 A run of training steps is a run under self-healing like any other: a step is one training step, and what is saved is
 the parameters and the optimizer's numbers. The bit-exact step does not depend on the split, so going back to a save
 and running on with another plan ends at the bits of an undisturbed run; tests check that for the three optimizers.
-Under the guarantee `deterministic` the sums depend on the split, so no such comparison is offered. `reconstruct` is
+Under the guarantee `deterministic` the sums depend on the split, so equality is not asked for; every step is also
+taken on one device, and the difference after the last step and the largest of all steps are reported. `reconstruct` is
 refused: parameters cannot be made up from the values at a part's interfaces.
 
 The memory for saves is an upper bound: of everything a unit holds, the share `(1 + s) / (2 + s)` is counted (`s`
