@@ -231,14 +231,14 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     for _ in 0..run.steps {
         // the state before the step is kept only if another run is to start from it
         let before = measured.then(|| state.clone());
-        let (step, sent) = advance(&model, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut state)?;
+        let (step, sent) = advance(&model, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute)?;
         let next = &state;
         losses.push(step.loss);
         let not_finite = |ok: bool| if ok { None } else { Some(&f64::NAN) }.into_iter();
         finite.look(losses.len(), step.loss, not_finite(step.gradients_finite), not_finite(step.updated_finite));
         if let Some(before) = &before {
             let (m, mut single_next) = single_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next)?;
+            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next, settings.recompute)?;
             now = difference(&single, &step);
             worst = worst.or(&now);
             let equal = single.same_bits(&step) && single_next == *next;
@@ -252,7 +252,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (m, mut second_next) = again_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-                    let (second, _) = advance(m, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut second_next)?;
+                    let (second, _) = advance(m, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute)?;
                     let same = second.same_bits(&step) && second_next == *next;
                     again_run = match again_run.take() {
                         None if same => None,

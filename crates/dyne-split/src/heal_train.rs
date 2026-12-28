@@ -111,6 +111,9 @@ impl TrainStepper {
     /// For `input` split as `part` says, with the settings of the split and of the training. Returns also the text
     /// that says what is trained. `compare`: every step is also taken on one device ([`TrainStepper::differences`]).
     pub fn new(input: &Input, part: &Partitioned, settings: &PartitionSettings, run: &TrainSettings, interval: u64, compare: bool) -> Result<(TrainStepper, String), SplitError> {
+        if settings.recompute != 0 {
+            return Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: split without --recompute"));
+        }
         let optimizer = match settings.optimizer.as_str() {
             "sgd" => Optimizer::Sgd,
             "momentum" => Optimizer::Momentum,

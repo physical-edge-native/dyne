@@ -67,10 +67,13 @@ fn a_value_is_held_from_its_node_to_its_last_reader() {
     assert_eq!(c.part_memory(&vec![0; c.graph.units().len()], 1), [3 * 48 + 3 * 64]);
     let run = infer_split(&g, &vec![0; g.points()], &[input(&[3, 4], 1, false)]).unwrap();
     assert_eq!(run.most_held_bytes, [3 * 48]);
-    // a training step keeps every value: they are in the units' memory, and nothing is held for a time
+    // a training step holds a value until its last use in the backward pass, where node k of 5 is computed at 10 - k: a
+    // product reads its left side (its right one is a weight), a Relu its operand, a sum nothing, and the loss, at 6, the
+    // output. The error terms: from the last reader's backward computation to the value's own
     let t = coupling_graph(&g, &Options { train: true, ..options(Grain::Along { axis: 0 }) }).unwrap();
-    assert!(t.graph.held().is_empty());
-    assert_eq!(t.graph.units().iter().map(|u| u.memory).sum::<u64>(), c.graph.held().iter().map(|h| h.bytes).sum());
+    let of = |u: u64| t.graph.held().iter().filter(|h| h.unit == u).map(|h| (h.first, h.last)).collect::<Vec<_>>();
+    assert_eq!((of(0), of(3), of(6), of(9)), (vec![(0, 10)], vec![(1, 9), (2, 8), (8, 9), (9, 10)], vec![(3, 7), (7, 8)], vec![(4, 5), (5, 6), (6, 6), (6, 7)]));
+    assert!(t.graph.held().iter().all(|h| h.bytes == 16) && t.graph.units().iter().all(|u| u.memory == 0));
 }
 
 #[test]
