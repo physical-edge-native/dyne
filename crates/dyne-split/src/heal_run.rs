@@ -1310,21 +1310,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             out = Some(match out {
                 None => t,
-                Some(mut sum) => {
-                    let add = |a: &mut crate::plan::TrafficRow, b: &crate::plan::TrafficRow| -> Option<()> {
-                        a.interface = a.interface.checked_add(b.interface)?;
-                        a.summary = a.summary.checked_add(b.summary)?;
-                        Some(())
-                    };
-                    add(&mut sum.total, &t.total)?;
-                    for (id, row) in &t.networks {
-                        match sum.networks.iter_mut().find(|x| &x.0 == id) {
-                            Some((_, r)) => add(r, row)?,
-                            None => sum.networks.push((id.clone(), row.clone())),
-                        }
-                    }
-                    sum
-                }
+                Some(sum) => sum.plus(&t)?,
             });
         }
         out
