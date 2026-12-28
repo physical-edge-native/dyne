@@ -41,6 +41,10 @@
 //! Last, only when there are any, the values that a run holds only for a time ([`crate::coupling::Held`]):
 //! `"held":[{"unit":U,"bytes":B,"first":P,"last":Q}]`, from position P to position Q of the run, both included. They
 //! are not in the units' `memory` either.
+//! After it, for an ONNX model read as a graph of operators, the numbers stored in the model that its units read, in
+//! the model's order ([`crate::coupling::StoredNumbers`]):
+//! `"weights":[{"count":N,"dtype":"f32","sha256":"…"}]`. So models with different weights have different hashes also
+//! where a unit is a token and a coupling holds only the sum of the weights' magnitudes.
 //!
 //! `reach` is `{"kind":"finite","hops":N}`, `{"kind":"decaying","length":"n/d"}` or `{"kind":"global"}`;
 //! `timescale_s` is `"n/d"` or `"inf"`; `kind` is `flux`, `constraint` or `info`.
@@ -200,6 +204,14 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
         for (i, h) in g.held().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
             let _ = write!(o, "{{\"unit\":{},\"bytes\":{},\"first\":{},\"last\":{}}}", h.unit, h.bytes, h.first, h.last);
+        }
+    }
+    // and which numbers the model stores
+    if !g.weights().is_empty() {
+        o.push_str("\n],\n\"weights\":[");
+        for (i, w) in g.weights().iter().enumerate() {
+            o.push_str(if i == 0 { "\n" } else { ",\n" });
+            let _ = write!(o, "{{\"count\":{},\"dtype\":\"{}\",\"sha256\":\"{}\"}}", w.count, w.dtype.name(), w.sha256);
         }
     }
     o.push_str("\n]}\n");
@@ -536,13 +548,24 @@ fn held_of(v: &Value, i: usize) -> Result<crate::coupling::Held, GraphError> {
     Ok(crate::coupling::Held { unit: int(v, &place, "unit")?, bytes: int(v, &place, "bytes")?, first: position("first")?, last: position("last")? })
 }
 
+fn weights_of(v: &Value, i: usize) -> Result<crate::coupling::StoredNumbers, GraphError> {
+    let place = format!("weights[{i}]");
+    members(v, &place, &["count", "dtype", "sha256"])?;
+    let dtype = match need(v, &place, "dtype")?.as_str() {
+        Some("f32") => crate::num::Format::F32,
+        Some("f64") => crate::num::Format::F64,
+        _ => return bad(&place, "\"dtype\" must be \"f32\" or \"f64\""),
+    };
+    Ok(crate::coupling::StoredNumbers { count: int(v, &place, "count")?, dtype, sha256: opt_str(v, &place, "sha256")?.unwrap_or_default() })
+}
+
 /// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
 pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     let v = match json::parse(text) {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held", "weights"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -569,6 +592,9 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     }
     if v.get("held").is_some() {
         g = g.with_held(list("held")?.iter().enumerate().map(|(i, x)| held_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
+    }
+    if v.get("weights").is_some() {
+        g = g.with_weights(list("weights")?.iter().enumerate().map(|(i, x)| weights_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
     }
     Ok(g)
 }
@@ -787,6 +813,23 @@ mod tests {
         assert_ne!(sha256_hex(&g), sha256_hex(&plain));
         for wrong in [vec![row(3, 8, 0, 1)], vec![row(0, 0, 0, 1)], vec![row(0, 8, 2, 1)], vec![row(0, 8, 0, 1), row(0, 4, 0, 1)]] {
             assert!(plain.clone().with_held(wrong.clone()).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn stored_numbers_are_written_last_and_change_the_hash() {
+        use crate::coupling::StoredNumbers;
+        let units: Vec<crate::coupling::Unit> = (0..2).map(|u| crate::coupling::Unit::new(u, 0, 1, 0, crate::rational::Rational::ONE)).collect();
+        let plain = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, vec![]).unwrap();
+        let of = |count, digit: &str| StoredNumbers { count, dtype: crate::num::Format::F32, sha256: digit.repeat(64) };
+        let g = plain.clone().with_weights(vec![of(6, "b"), of(2, "0")]).unwrap();
+        assert!(to_text(&g).ends_with(&format!("\n],\n\"weights\":[\n{{\"count\":6,\"dtype\":\"f32\",\"sha256\":\"{}\"}},\n{{\"count\":2,\"dtype\":\"f32\",\"sha256\":\"{}\"}}\n]}}\n", "b".repeat(64), "0".repeat(64))));
+        assert_eq!(from_text(&to_text(&g)).unwrap(), g);
+        assert_eq!(g.stripped().weights(), g.weights());
+        let hashes = [&plain, &g, &plain.clone().with_weights(vec![of(6, "b"), of(2, "1")]).unwrap()].map(sha256_hex);
+        assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2]);
+        for wrong in [of(0, "a"), of(1, "A"), StoredNumbers { sha256: "a".into(), ..of(1, "a") }] {
+            assert!(plain.clone().with_weights(vec![wrong]).is_err());
         }
     }
 

@@ -244,3 +244,33 @@ fn largest_and_smallest_of_stored_whole_numbers() {
     let mixed = OpGraph::from_onnx(&model(&[node("Max", &["i", "x"], "y", &[])], &constants, &[4], true), &[]);
     assert_eq!(mixed.unwrap_err().code, dyne_split::error::ErrorCode::BadInput);
 }
+
+/// With one unit per token a coupling holds only the sum of the weights' magnitudes. The graph names the stored numbers
+/// its units read by their hash, so that a model with the signs of its weights turned, whose units and couplings are
+/// the same, has another hash.
+#[test]
+fn a_graph_of_token_units_names_the_weights_its_units_read() {
+    let build = |sign: f64| {
+        let nodes = [node("MatMul", &["x", "w"], "h", &[]), node("Relu", &["h"], "r", &[]), node("MatMul", &["r", "v"], "y", &[])];
+        let constants = [tensor("w", &[4, 6], &numbers(5, 24).iter().map(|x| sign * x).collect::<Vec<_>>(), false), tensor("unread", &[3], &numbers(1, 3), false), tensor("v", &[6, 2], &numbers(7, 12), false)];
+        model(&nodes, &constants, &[1, 5, 4], false)
+    };
+    let along = Options { grain: Grain::Along { axis: 1 }, ..Options::new(Rational::ONE) };
+    let graph = |bytes: &[u8]| coupling_graph(&OpGraph::from_onnx(bytes, &[]).unwrap(), &along).unwrap().graph;
+    let hash = |seed, n| dyne_split::sha256::sha256_hex(&numbers(seed, n).iter().flat_map(|&x| (x as f32).to_le_bytes()).collect::<Vec<u8>>());
+    let (a, b) = (graph(&build(1.0)), graph(&build(-1.0)));
+    assert_eq!(a.weights().iter().map(|w| (w.count, w.sha256.clone())).collect::<Vec<_>>(), [(24, hash(5, 24)), (12, hash(7, 12))]);
+    let of = dyne_split::dcg::sha256_hex;
+    assert_ne!(of(&a), of(&b));
+    assert_eq!(of(&a.clone().with_weights(Vec::new()).unwrap()), of(&b.clone().with_weights(Vec::new()).unwrap()));
+    // left in the file or in memory: the same names
+    let path = scratch("named.onnx", &build(1.0));
+    let left = OpGraph::from_onnx_file_leaving(&path, &[], Some(1)).unwrap();
+    assert!(left.leaves_weights());
+    assert_eq!(of(&coupling_graph(&left, &along).unwrap().graph), of(&a));
+    // a training step's graph names them too, and so does the graph read back from its file
+    let (plain, bytes) = (OpGraph::from_onnx(&build(1.0), &[]).unwrap(), dyne_split::dcg::to_text(&a));
+    let training = dyne_split::optrain::training_coupling(&plain, &along, dyne_split::train::Optimizer::Sgd).unwrap().graph;
+    assert_eq!(training.weights(), a.weights());
+    assert_eq!(dyne_split::dcg::from_text(&bytes).unwrap().weights(), a.weights());
+}
