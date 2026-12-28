@@ -95,6 +95,8 @@ pub struct ResourceKeeper<C: Clock> {
     out: Option<PathBuf>,
     /// When `device.yaml` is read next.
     next_poll_ns: u64,
+    /// When `device.yaml` was last read.
+    last_read_ns: Option<u64>,
     /// The hash of the last text read that was not a valid device map (reported once).
     last_bad: Option<String>,
     /// When each device was last heard (at the start: when the keeper was made).
@@ -143,7 +145,7 @@ impl<C: Clock> ResourceKeeper<C> {
         let heard_ns = resource.devices.iter().map(|d| (d.id.clone(), now)).collect();
         let next_poll_ns = now + settings.poll_interval_ns;
         let devices = DeviceMapInput { observed: None, ..devices };
-        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new(), joined: Vec::new() })
+        Ok(ResourceKeeper { clock, settings, devices, resource, source: None, out: None, next_poll_ns, last_read_ns: None, last_bad: None, heard_ns, missed: BTreeMap::new(), arrived: BTreeMap::new(), rewrites: Vec::new(), reports: Vec::new(), bad_device_maps: 0, strangers: BTreeMap::new(), joined: Vec::new() })
     }
 
     /// Reads `device.yaml` from `source` once per polling interval.
@@ -359,6 +361,11 @@ impl<C: Clock> ResourceKeeper<C> {
         self.read(Cause::DeviceMapChanged)
     }
 
+    /// When `device.yaml` was last read again, on the keeper's clock.
+    pub fn last_read_ns(&self) -> Option<u64> {
+        self.last_read_ns
+    }
+
     /// Heartbeats that came from devices the device map does not list, per sender.
     pub fn strangers(&self) -> &BTreeMap<String, u64> {
         &self.strangers
@@ -389,6 +396,7 @@ impl<C: Clock> ResourceKeeper<C> {
     fn read(&mut self, cause: Cause) -> Result<Option<Rewrite>, SplitError> {
         let Some(source) = self.source.as_mut() else { return Ok(None) };
         let now = self.clock.now_ns();
+        self.last_read_ns = Some(now);
         let text = source();
         let key = match &text {
             Ok(t) => sha256_hex(t.as_bytes()),

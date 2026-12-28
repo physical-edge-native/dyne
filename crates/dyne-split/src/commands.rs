@@ -2080,9 +2080,6 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
             }
         }
     }
-    if let Some(versions) = blocks.runner.versions() {
-        text += &format!("parts of the model run by {versions}\n");
-    }
     if let Some(same) = equal {
         text += &if g.fallback.is_empty() {
             format!("equal to one device bit for bit: {}\n", yes(same))

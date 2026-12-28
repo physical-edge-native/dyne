@@ -276,6 +276,9 @@ struct Terms<'g> {
     chosen: BTreeMap<(UnitId, Vec<UnitId>), u64>,
     /// Per parameter: the numbers each unit reads.
     param_reads: BTreeMap<ValueId, BTreeMap<UnitId, Runs>>,
+    /// Per trained table that is looked up by indices known only in the run, and per position across its rows: the units
+    /// that look one number up there, in the order of the run.
+    looked_up: BTreeMap<(ValueId, usize), Vec<UnitId>>,
 }
 
 impl Terms<'_> {
@@ -354,6 +357,29 @@ impl Terms<'_> {
                     from = to;
                 }
             });
+        }
+        // which rows are looked up is not known, so neither is who adds the gradient of a row: some unit that looks up no
+        // later than the reader itself. The most there can be: a term to every part with such a unit, and every row looked
+        // up sent once to every part that looks up later
+        let mut alike: BTreeMap<&Vec<UnitId>, u64> = BTreeMap::new();
+        self.looked_up.values().for_each(|units| *alike.entry(units).or_insert(0) += 1);
+        for (units, columns) in alike {
+            let mut order: Vec<(UnitId, u64)> = Vec::new();
+            for &u in units {
+                match order.iter_mut().find(|x| x.0 == u) {
+                    Some(x) => x.1 += 1,
+                    None => order.push((u, 1)),
+                }
+            }
+            let sorted = |of: &[(UnitId, u64)]| of.iter().map(|x| x.0).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            for (k, &(u, n)) in order.iter().enumerate() {
+                if k > 0 {
+                    *sent.entry((u, sorted(&order[..k]))).or_insert(0) += n * columns * bytes;
+                }
+                if k + 1 < order.len() {
+                    *updates.entry((u, sorted(&order[k + 1..]))).or_insert(0) += n * columns * bytes;
+                }
+            }
         }
         for (key, b) in &updates {
             *sent.entry(key.clone()).or_insert(0) += b;
@@ -539,7 +565,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     };
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
-    let mut terms = Terms { g, on: options.train && !as_blocks, added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new() };
+    let mut terms = Terms { g, on: options.train && !as_blocks, added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new(), looked_up: BTreeMap::new() };
     let mut readers: Vec<BTreeSet<UnitId>> = vec![BTreeSet::new(); g.values.len()];
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
@@ -1235,7 +1261,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     readers[r.0].insert(unit);
                 }
             }
-            // a look-up by indices known only in the run: which row it reads is not known here, nothing is counted
+            // (a look-up by indices known only in the run is counted below)
             if terms.on && !g.values[out].int && !matches!(node.op, Op::Lookup { .. }) {
                 raw.iter().for_each(|&(v, e)| terms.read(v, e, unit));
                 let home_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&&u| u != NONE).map(|&u| u64::from(u));
@@ -1291,11 +1317,18 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
         }
         // a table looked up by indices given at run time: any row may be asked for, so whoever looks up keeps it whole
-        if let Op::Lookup { table, .. } = &node.op {
+        if let Op::Lookup { table, post, .. } = &node.op {
             let looking: BTreeSet<UnitId> = owner[out].iter().filter(|&&u| u != NONE).map(|&u| u64::from(u)).collect();
             for v in roots_of(*table).into_iter().filter(|&v| matches!(g.values[v].kind, Kind::Const { .. })) {
                 read[v] = ReadBy::All(MANY);
                 readers[v].extend(looking.iter().copied());
+                if terms.trained(v) {
+                    let rows = g.values[operands[1]].len();
+                    for (i, &u) in owner[out].iter().enumerate().filter(|(_, &u)| u != NONE) {
+                        // position across the rows: (what is before the looked-up axis, what is after it)
+                        terms.looked_up.entry((v, i / (rows * post) * post + i % post)).or_default().push(u64::from(u));
+                    }
+                }
             }
         }
         // what no later node reads
