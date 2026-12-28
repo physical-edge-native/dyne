@@ -395,6 +395,7 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
         Ok(mut modules) => {
             modules.retain(|m| chosen.contains(&m.part));
             record_modules(&mut made.plan, &mut made.artifacts, &modules)?;
+            state_what_modules_send(made, &chosen);
             made.modules = modules.into_iter().map(|m| (m.path, m.bytes)).collect();
         }
         Err(e) if e.code == crate::error::ErrorCode::ModeUnsupported => {
@@ -411,6 +412,38 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
         Err(e) => return Err(e),
     }
     Ok(())
+}
+
+/// For every interface counted in fluxes with a module at one end: a decision that says what the module sends there,
+/// which is values both ways (see "What is sent" in the module's description).
+fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]) {
+    for (i, info) in made.plan.interfaces.iter().zip(&made.matching.interfaces) {
+        let ends: Vec<String> = [i.a, i.b].iter().filter(|p| chosen.contains(p)).map(|p| p.to_string()).collect();
+        if i.exchange.form != crate::plan::Form::Flux || ends.is_empty() {
+            continue;
+        }
+        let bytes = |values: usize| (8 * values as u64).to_string();
+        made.plan.decisions.push(crate::plan::Decision {
+            interface: Some(i.id),
+            rule: "REQ-EXC-2".to_string(),
+            source: std::vec!["device".to_string()],
+            evidence: std::vec![
+                ("module_parts".to_string(), ends.join(",")),
+                ("module_form".to_string(), "values".to_string()),
+                ("module_bytes_a_to_b".to_string(), bytes(info.a_to_b.units.len())),
+                ("module_bytes_b_to_a".to_string(), bytes(info.b_to_a.units.len())),
+            ],
+            alternatives: Vec::new(),
+            text: format!(
+                "Part(s) {} have a WebAssembly module, and modules send values both ways: {} from part {} and {} from part {} per exchange. Each side then works out the flux of a cut face from the same two values. The interface's form and bytes are those of `dyne run`, where the owner sends the flux.",
+                ends.join(", "),
+                info.a_to_b.units.len(),
+                i.a,
+                info.b_to_a.units.len(),
+                i.b
+            ),
+        });
+    }
 }
 
 /// The module of every part of `plan`, a plan of the problem `file` with `units` units.

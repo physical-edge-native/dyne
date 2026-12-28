@@ -379,7 +379,8 @@ fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
             let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
             assert_eq!(plan.matches("\"numeric\":").count(), 2);
             assert!(plan.contains(&format!("\"form\":\"{form}\"")), "{mode} {format}: {plan}");
-            assert_eq!(plan.contains("shared_flux"), form == "flux", "{mode} {format}: {plan}");
+            // (in realtime mode the two sides can use a flux in different steps: nothing is claimed to be conserved)
+            assert_eq!(plan.contains("shared_flux"), form == "flux" && mode == "exact", "{mode} {format}: {plan}");
             // (it compares what was sent with the plan, byte for byte)
             runs(&["run", s(&out), "--steps", "5"]);
             runs(&["verify", s(&out)]);
