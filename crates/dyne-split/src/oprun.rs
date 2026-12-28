@@ -66,6 +66,18 @@ fn bad(at: &str, reason: impl Into<std::string::String>) -> SplitError {
     SplitError::bad_input(at, reason)
 }
 
+/// Whether node `k` computes whole numbers that may not fit into the 32 bits, or the 53, they are held in. An operator
+/// that only chooses among its operands' numbers does not.
+fn has_whole_arithmetic(g: &OpGraph, k: usize) -> bool {
+    let node = &g.nodes[k];
+    g.values[node.out].int && matches!(node.op, Op::Binary { f: Binary::Add | Binary::Sub | Binary::Mul, .. } | Op::Unary { f: Unary::Whole, .. } | Op::Reduce { .. } | Op::Sums { .. })
+}
+
+fn too_large(g: &OpGraph, k: usize) -> SplitError {
+    let bits = if g.values[g.nodes[k].out].small { "32 bits" } else { "53 bits, up to which every whole number is held exactly" };
+    bad(&format!("node {}", g.nodes[k].name), format!("{} gives a whole number beyond {bits}", g.nodes[k].onnx_op))
+}
+
 fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
     match kind {
         Unary::Relu => {
@@ -101,6 +113,9 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
                 0.0
             }
         }
+        Unary::NotZero => f64::from(u8::from(x != 0.0)),
+        Unary::Whole => x.trunc(),
+        Unary::Low32 => f64::from(x as i64 as i32),
         Unary::Neg => f.r(-x),
         Unary::Reciprocal => f.d(1.0, x),
         Unary::Exp => f.exp(x),
@@ -153,7 +168,7 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
         Unary::Sqrt => f.d(g, f.m(2.0, y)),
         // a whole number has no gradient
         Unary::Number => 0.0,
-        Unary::IsNaN => 0.0,
+        Unary::IsNaN | Unary::NotZero | Unary::Whole | Unary::Low32 => 0.0,
         Unary::Neg => f.r(-g),
         Unary::Reciprocal => f.r(-f.m(g, f.m(y, y))),
         Unary::Exp => f.m(g, y),
@@ -196,14 +211,14 @@ fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
         Binary::LessOrEqual => f64::from(u8::from(a <= b)),
         Binary::And => f64::from(u8::from(a != 0.0 && b != 0.0)),
         Binary::Max => {
-            if b > a {
+            if b > a || b.is_nan() {
                 b
             } else {
                 a
             }
         }
         Binary::Min => {
-            if b < a {
+            if b < a || b.is_nan() {
                 b
             } else {
                 a
@@ -350,6 +365,9 @@ struct Split<'g> {
     now: Vec<Vec<u64>>,
     held_now: Vec<u64>,
     most: Vec<u64>,
+    /// per device: the bytes of error terms held now, and the most there were
+    errors_now: Vec<u64>,
+    most_errors: Vec<u64>,
 }
 
 impl Split<'_> {
@@ -381,6 +399,23 @@ impl Split<'_> {
             None => vec![FREE; len],
         };
         self.held[v] = vec![0; len * self.words];
+    }
+
+    /// The error terms of value `v` are there from now on: each on the device that computed the element.
+    fn open_errors(&mut self, v: usize) {
+        for &o in self.owner[v].iter().filter(|o| **o != FREE) {
+            self.errors_now[o as usize] += self.bytes[v];
+        }
+        for (most, now) in self.most_errors.iter_mut().zip(&self.errors_now) {
+            *most = (*most).max(*now);
+        }
+    }
+
+    /// The error terms of value `v` have been used.
+    fn close_errors(&mut self, v: usize) {
+        for &o in self.owner[v].iter().filter(|o| **o != FREE) {
+            self.errors_now[o as usize] -= self.bytes[v];
+        }
     }
 
     /// Adds to `out` the bytes every device keeps of value `v`.
@@ -458,10 +493,10 @@ struct Outside<'g> {
 struct State<'g> {
     g: &'g OpGraph,
     f: Format,
-    val: Vec<Cow<'g, [f64]>>,
+    val: Vec<Held<'g>>,
     /// per value: how to read its numbers if they were left in their file (`val` is empty then)
     stored: Vec<Option<RefCell<Reader<'g>>>>,
-    grad: Vec<Vec<f64>>,
+    grad: Vec<Held<'g>>,
     split: Option<Split<'g>>,
     /// a training step: every value is kept for the backward computation
     train: bool,
@@ -481,13 +516,71 @@ pub(crate) const KEPT_BYTES: usize = 256 << 20;
 /// How much of the right side of a matrix product is copied at one time.
 const PIECE_BYTES: usize = if cfg!(test) { 64 } else { 64 << 20 };
 
+/// The numbers of one value in a run: those of a 32-bit model in 32 bits, as a device holds them; whole numbers and stored
+/// tensors in 64 bits.
+#[derive(Clone)]
+enum Held<'g> {
+    Wide(Cow<'g, [f64]>),
+    Narrow(Vec<f32>),
+}
+
+impl<'g> Held<'g> {
+    const NONE: Held<'static> = Held::Wide(Cow::Borrowed(&[]));
+
+    /// Whether the numbers of `value`, given or computed in a model of format `f`, are held in 32 bits.
+    fn narrow(f: Format, value: &crate::opgraph::Value) -> bool {
+        f == Format::F32 && !value.int && matches!(value.kind, Kind::Node(_) | Kind::Input)
+    }
+
+    /// `x` as the numbers of `value`, rounded to the format.
+    fn of(f: Format, value: &crate::opgraph::Value, x: &[f64]) -> Held<'g> {
+        if Held::narrow(f, value) {
+            Held::Narrow(x.iter().map(|&x| x as f32).collect())
+        } else {
+            Held::Wide(Cow::Owned(if value.int { x.to_vec() } else { x.iter().map(|&x| f.r(x)).collect() }))
+        }
+    }
+
+    fn zeros(f: Format, value: &crate::opgraph::Value) -> Held<'g> {
+        if Held::narrow(f, value) {
+            Held::Narrow(vec![0.0; value.len()])
+        } else {
+            Held::Wide(Cow::Owned(vec![0.0; value.len()]))
+        }
+    }
+
+    #[inline]
+    fn get(&self, e: usize) -> f64 {
+        match self {
+            Held::Wide(x) => x[e],
+            Held::Narrow(x) => f64::from(x[e]),
+        }
+    }
+
+    /// `x` is a number of the format.
+    #[inline]
+    fn set(&mut self, e: usize, x: f64) {
+        match self {
+            Held::Wide(all) => all.to_mut()[e] = x,
+            Held::Narrow(all) => all[e] = x as f32,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Held::Wide(x) => x.len(),
+            Held::Narrow(x) => x.len(),
+        }
+    }
+}
+
 impl<'g> State<'g> {
     /// Element `re` of value `rv`, which is not a view.
     #[inline]
     fn number(&self, rv: usize, re: usize) -> f64 {
         match self.stored.get(rv) {
             Some(Some(r)) => r.borrow_mut().get(re),
-            _ => self.val[rv][re],
+            _ => self.val[rv].get(re),
         }
     }
 
@@ -534,6 +627,25 @@ impl<'g> State<'g> {
         self.number(rv, re)
     }
 
+    /// Makes room for the error terms of the computed values that `v` is or shows, where there is none yet. A value
+    /// nothing gives a term to before its own node has zeros.
+    fn open_errors(&mut self, v: usize) {
+        let g = self.g;
+        let mut open = |r: usize| {
+            let value = &g.values[r];
+            if !value.int && matches!(value.kind, Kind::Node(_)) && self.grad[r].len() != value.len() {
+                self.grad[r] = Held::zeros(self.f, value);
+                if let Some(s) = &mut self.split {
+                    s.open_errors(r);
+                }
+            }
+        };
+        match &g.values[v].kind {
+            Kind::View(map) => map.roots().for_each(open),
+            _ => open(v),
+        }
+    }
+
     /// Gives term `t`, computed on device `d`, to element `e` of value `v`.
     #[inline]
     fn put(&mut self, d: u32, v: usize, e: usize, t: f64) {
@@ -545,8 +657,11 @@ impl<'g> State<'g> {
             return;
         }
         let (rv, re) = self.g.root(v, e);
-        let Some(slot) = self.grad[rv].get_mut(re) else { return };
-        *slot = self.f.a(*slot, t);
+        if self.grad[rv].len() == 0 {
+            return;
+        }
+        let sum = self.f.a(self.grad[rv].get(re), t);
+        self.grad[rv].set(re, sum);
         if let Some(s) = &mut self.split {
             let to = match s.owner[rv].get(re) {
                 Some(&o) => o,
@@ -658,7 +773,7 @@ impl<'g> State<'g> {
                     let (mut best, mut first) = (f64::NAN, true);
                     win.taps(sp, |_, at| {
                         let v = self.rd(d, *x, xb + at);
-                        if first || v > best {
+                        if first || v > best || v.is_nan() {
                             best = v;
                             first = false;
                         }
@@ -732,11 +847,9 @@ impl<'g> State<'g> {
                 }
                 acc
             }
-            Op::Interpolate { x, start, taps } => {
+            Op::Interpolate { x, taps } => {
                 let mut acc = 0.0;
-                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
-                    acc = f.a(acc, f.m(weight, self.rd(d, *x, e as usize)));
-                }
+                taps.each(i, &mut |e, weight| acc = f.a(acc, f.m(weight, self.rd(d, *x, e))));
                 acc
             }
             // a block is run as a whole (`run_forward`); here it only says what an output element reads:
@@ -761,7 +874,7 @@ impl<'g> State<'g> {
                 let (mut best, mut first) = (f64::NAN, true);
                 for &o in offs {
                     let v = self.rd(d, *x, b + o as usize);
-                    if first || (*max && v > best) || (!*max && v < best) {
+                    if first || (*max && v > best) || (!*max && v < best) || v.is_nan() {
                         best = v;
                         first = false;
                     }
@@ -844,7 +957,7 @@ impl<'g> State<'g> {
                     let (mut best, mut at_best) = (f64::NAN, None);
                     win.taps(sp, |_, at| {
                         let v = self.pk(*x, xb + at);
-                        if at_best.is_none() || v > best {
+                        if at_best.is_none() || v > best || v.is_nan() {
                             best = v;
                             at_best = Some(at);
                         }
@@ -908,14 +1021,14 @@ impl<'g> State<'g> {
                     Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And => return,
                     // the gradient goes to the one that was taken (the first of two equal ones)
                     Binary::Max => {
-                        if bv > av {
+                        if bv > av || bv.is_nan() {
                             (0.0, gi)
                         } else {
                             (gi, 0.0)
                         }
                     }
                     Binary::Min => {
-                        if bv < av {
+                        if bv < av || bv.is_nan() {
                             (0.0, gi)
                         } else {
                             (gi, 0.0)
@@ -945,11 +1058,7 @@ impl<'g> State<'g> {
                     self.put(d, *b, o, gi);
                 }
             }
-            Op::Interpolate { x, start, taps } => {
-                for &(e, weight) in &taps[start[i] as usize..start[i + 1] as usize] {
-                    self.put(d, *x, e as usize, f.m(weight, gi));
-                }
-            }
+            Op::Interpolate { x, taps } => taps.each(i, &mut |e, weight| self.put(d, *x, e, f.m(weight, gi))),
             // a training step with a block is refused before it starts
             Op::Fallback { .. } => {}
             Op::Sums { x, start, list } => {
@@ -963,7 +1072,7 @@ impl<'g> State<'g> {
                 let (mut best, mut at_best) = (f64::NAN, None);
                 for &o in offs {
                     let v = self.pk(*x, b + o as usize);
-                    if at_best.is_none() || (*max && v > best) || (!*max && v < best) {
+                    if at_best.is_none() || (*max && v > best) || (!*max && v < best) || v.is_nan() {
                         best = v;
                         at_best = Some(b + o as usize);
                     }
@@ -1056,7 +1165,8 @@ impl<'g> State<'g> {
                 self.give_back(&done[k]);
                 continue;
             }
-            self.val[out] = Cow::Owned(vec![0.0; g.values[out].len()]);
+            self.val[out] = Held::zeros(self.f, &g.values[out]);
+            let checked = has_whole_arithmetic(g, k);
             for i in 0..g.values[out].len() {
                 let d = match &self.split {
                     None => 0,
@@ -1068,7 +1178,10 @@ impl<'g> State<'g> {
                     Some(s) => s.owner[out][i],
                 };
                 let y = self.forward(k, i, d);
-                self.val[out].to_mut()[i] = y;
+                if checked && !g.values[out].holds(y) {
+                    return Err(too_large(g, k));
+                }
+                self.val[out].set(i, y);
             }
             if let Some(e) = self.err.take() {
                 return Err(e);
@@ -1100,7 +1213,7 @@ impl<'g> State<'g> {
     /// Gives back the memory of values that nothing reads any more.
     fn give_back(&mut self, values: &[usize]) {
         for &v in values {
-            self.val[v] = Cow::Owned(Vec::new());
+            self.val[v] = Held::NONE;
             if let Some(s) = &mut self.split {
                 s.close(v);
             }
@@ -1118,8 +1231,8 @@ impl<'g> State<'g> {
             return false;
         }
         let Some(mut out) = (match self.f {
-            Format::F32 => self.products_in::<f32>(k),
-            Format::F64 => self.products_in::<f64>(k),
+            Format::F32 => self.products_in::<f32>(k).map(Held::Narrow),
+            Format::F64 => self.products_in::<f64>(k).map(|x| Held::Wide(Cow::Owned(x))),
         }) else {
             return false;
         };
@@ -1154,7 +1267,7 @@ impl<'g> State<'g> {
         }
         if *alpha != 1.0 || c.is_some() {
             for i in 0..out.len() {
-                let mut acc = out[i];
+                let mut acc = out.get(i);
                 if *alpha != 1.0 {
                     acc = f.m(acc, *alpha);
                 }
@@ -1163,15 +1276,15 @@ impl<'g> State<'g> {
                     let cv = self.rd(d, *c, ci[i % ci.len()] as usize);
                     acc = f.a(acc, if *beta == 1.0 { cv } else { f.m(*beta, cv) });
                 }
-                out[i] = acc;
+                out.set(i, acc);
             }
         }
-        self.val[node.out] = Cow::Owned(out);
+        self.val[node.out] = out;
         true
     }
 
     /// The sums of [`State::products`], before `alpha` and `c`; `None` if a number is not one of the format `T`.
-    fn products_in<T: Real>(&self, k: usize) -> Option<Vec<f64>> {
+    fn products_in<T: Real>(&self, k: usize) -> Option<Vec<T>> {
         let g = self.g;
         let Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } = &g.nodes[k].op else { return None };
         let (rows, inner, cols) = (*rows, *inner, *cols);
@@ -1211,7 +1324,7 @@ impl<'g> State<'g> {
                 let (first, first_col) = if turned { (0, l0) } else { (l0, 0) };
                 add_products(&left, inner, first, &piece, width, &mut sum, cols, first_col);
             }
-            out.extend(sum.into_iter().map(T::wide));
+            out.extend(sum);
         }
         Some(out)
     }
@@ -1240,7 +1353,7 @@ impl<'g> State<'g> {
             if t.dims != value.dims || (t.dtype == Dtype::I64) != value.int {
                 return Err(bad("fallback", format!("output {} of a block has shape {:?} ({:?}) and the model declares {:?}", value.name, t.dims, t.dtype, value.dims)));
             }
-            self.val[node.out] = Cow::Owned(if value.int { t.data.clone() } else { t.data.iter().map(|&x| self.f.r(x)).collect() });
+            self.val[node.out] = Held::of(self.f, value, &t.data);
         }
         if self.ran.len() <= block {
             self.ran.resize(block + 1, false);
@@ -1307,7 +1420,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         return Err(bad("inputs", format!("the model has {} inputs and {} were given", g.inputs.len(), inputs.len())));
     }
     let f = g.format;
-    let mut val: Vec<Cow<'g, [f64]>> = Vec::with_capacity(g.values.len());
+    let mut val: Vec<Held<'g>> = Vec::with_capacity(g.values.len());
     let mut stored: Vec<Option<RefCell<Reader<'g>>>> = Vec::with_capacity(g.values.len());
     for value in &g.values {
         // training changes and compares every number: they are in memory then
@@ -1316,10 +1429,10 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             _ => None,
         });
         val.push(match &value.kind {
-            Kind::Const { .. } if stored.last().is_some_and(Option::is_some) => Cow::Owned(Vec::new()),
-            Kind::Const { data, .. } => data.slice()?,
+            Kind::Const { .. } if stored.last().is_some_and(Option::is_some) => Held::NONE,
+            Kind::Const { data, .. } => Held::Wide(data.slice()?),
             // a computed value takes memory from its node to its last reader
-            Kind::Node(_) | Kind::Input | Kind::View(_) => Cow::Owned(Vec::new()),
+            Kind::Node(_) | Kind::Input | Kind::View(_) => Held::NONE,
         });
     }
     for (&v, t) in g.inputs.iter().zip(inputs) {
@@ -1327,13 +1440,17 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         if t.dims != value.dims || (t.dtype == Dtype::I64) != value.int {
             return Err(bad(&format!("input {}", value.name), format!("a tensor of shape {:?} ({:?}) where shape {:?} of {} is needed", t.dims, t.dtype, value.dims, if value.int { "whole numbers" } else { "floating point" })));
         }
-        val[v] = Cow::Owned(if value.int { t.data.clone() } else { t.data.iter().map(|&x| f.r(x)).collect() });
+        if value.int && t.data.iter().any(|x| x.abs() >= 9007199254740992.0) {
+            return Err(bad(&format!("input {}", value.name), "a whole number beyond 53 bits, up to which every whole number is held exactly"));
+        }
+        val[v] = Held::of(f, value, &t.data);
     }
-    let mut grad: Vec<Vec<f64>> = vec![Vec::new(); g.values.len()];
+    let mut grad: Vec<Held<'g>> = vec![Held::NONE; g.values.len()];
     if train {
         for (v, value) in g.values.iter().enumerate() {
-            if !value.int && matches!(value.kind, Kind::Node(_) | Kind::Const { param: true, .. }) {
-                grad[v] = vec![0.0; value.len()];
+            // (those of computed values are there only while they are used: [`State::open_errors`])
+            if !value.int && matches!(value.kind, Kind::Const { param: true, .. }) {
+                grad[v] = Held::zeros(f, value);
             }
         }
     }
@@ -1359,7 +1476,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
-            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd] };
+            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
             g.inputs.iter().for_each(|&v| split.open(v, g.values[v].len()));
             Some(split)
         }
@@ -1369,14 +1486,14 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
 pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
-    let mut val: Vec<Cow<'_, [f64]>> = vec![Cow::Owned(Vec::new()); g.values.len()];
+    let mut val: Vec<Held<'_>> = vec![Held::NONE; g.values.len()];
     let out = g.nodes[k].out;
     for v in g.nodes[k].op.operands() {
         for e in 0..g.values[v].len() {
             let (rv, _) = g.root(v, e);
             if let Kind::Const { data, .. } = &g.values[rv].kind {
-                if val[rv].is_empty() {
-                    val[rv] = data.slice()?;
+                if val[rv].len() == 0 {
+                    val[rv] = Held::Wide(data.slice()?);
                 }
             }
         }
@@ -1385,6 +1502,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
+        None if has_whole_arithmetic(g, k) && !data.iter().all(|&y| g.values[out].holds(y)) => Err(too_large(g, k)),
         None => Ok(data),
     }
 }
@@ -1509,6 +1627,7 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     }
     st.run_forward()?;
     let mut loss = 0.0;
+    g.outputs.iter().for_each(|&v| st.open_errors(v));
     for (&v, t) in g.outputs.iter().zip(targets) {
         for e in 0..g.values[v].len() {
             let diff = f.s(st.pk(v, e), f.r(t.data[e]));
@@ -1521,13 +1640,23 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     for (k, node) in g.nodes.iter().enumerate().rev() {
         let out = node.out;
         // whole numbers and conditions have no gradient
-        for i in 0..if g.values[out].int { 0 } else { g.values[out].len() } {
-            let (y, gi) = (st.val[out][i], st.grad[out][i]);
+        if g.values[out].int {
+            continue;
+        }
+        st.open_errors(out);
+        node.op.operands().into_iter().for_each(|v| st.open_errors(v));
+        for i in 0..g.values[out].len() {
+            let (y, gi) = (st.val[out].get(i), st.grad[out].get(i));
             let d = match &st.split {
                 None => 0,
                 Some(s) => s.owner[out][i],
             };
             st.backward(k, i, d, y, gi);
+        }
+        // nothing reads them again
+        st.grad[out] = Held::NONE;
+        if let Some(s) = &mut st.split {
+            s.close_errors(out);
         }
     }
     let dtype = if f == Format::F32 { Dtype::F32 } else { Dtype::F64 };
@@ -1535,11 +1664,11 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     for &v in &g.params {
         let value = &g.values[v];
         // the last use of both: the gradient moves out, and the old numbers go as soon as the new ones are there
-        let grads = std::mem::take(&mut st.grad[v]);
-        let new: Vec<f64> = st.val[v].iter().zip(&grads).map(|(&p, &gp)| f.s(p, f.m(f.r(rate), gp))).collect();
+        let (Held::Wide(grads), Held::Wide(old)) = (std::mem::replace(&mut st.grad[v], Held::NONE), std::mem::replace(&mut st.val[v], Held::NONE)) else { unreachable!("a stored tensor is held in 64 bits") };
+        let grads = grads.into_owned();
+        let new: Vec<f64> = old.iter().zip(&grads).map(|(&p, &gp)| f.s(p, f.m(f.r(rate), gp))).collect();
         gradients.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: grads });
         updated.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: new });
-        st.val[v] = Cow::Owned(Vec::new());
     }
     Ok(Step { gradients, updated, loss: f.d(loss, count as f64) })
 }
@@ -1569,6 +1698,9 @@ pub struct SplitStep {
     pub update_bytes: Vec<u64>,
     /// As [`SplitRun::memory_bytes`]: what each device keeps of values and parameters (not counting gradients).
     pub memory_bytes: Vec<u64>,
+    /// `most_error_bytes[d]`: the most bytes of error terms (gradients of the loss by computed values) device `d` held
+    /// at one time. The terms of a value are dropped once its own node has used them.
+    pub most_error_bytes: Vec<u64>,
 }
 
 /// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
@@ -1589,7 +1721,7 @@ pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, 
         }
     }
     let memory_bytes = memory(g, &s);
-    Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes })
+    Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes, most_error_bytes: s.most_errors })
 }
 
 pub(crate) struct Zeros;
@@ -1728,7 +1860,7 @@ fn cost_of_numbers(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
         Op::Lookup { .. } => (0, 1),
         Op::Unary { f, .. } => match f {
             Unary::Relu | Unary::Clip(..) | Unary::LeakyRelu(_) | Unary::Sqrt => (1, 2),
-            Unary::Number | Unary::IsNaN => (1, 0),
+            Unary::Number | Unary::IsNaN | Unary::NotZero | Unary::Whole | Unary::Low32 => (1, 0),
             Unary::Neg | Unary::Reciprocal => (1, 3),
             Unary::Exp => (20, 1),
             Unary::Sin | Unary::Cos | Unary::Tan => (20, 22),
@@ -1759,8 +1891,8 @@ fn cost_of_numbers(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             let bias = u64::from(b.is_some());
             (2 * terms + bias, 4 * terms + bias)
         }
-        Op::Interpolate { start, .. } => {
-            let n = u64::from(start[i + 1] - start[i]);
+        Op::Interpolate { taps, .. } => {
+            let n = taps.count(i) as u64;
             (2 * n, 2 * n)
         }
         Op::Einsum { operands, sum_part, .. } => {
@@ -1798,7 +1930,7 @@ mod tests {
     fn a_product_by_rows_has_the_bits_and_the_readings_of_its_elements() {
         for f in [Format::F32, Format::F64] {
             for (turned, rows, inner, cols) in [(false, 5, 11, 7), (true, 5, 11, 7), (false, 1, 70, 3), (true, 3, 1, 530), (false, 4, 9, 1)] {
-                let value = |dims: Vec<usize>, kind: Kind| Value { name: String::new(), dims, int: false, kind };
+                let value = |dims: Vec<usize>, kind: Kind| Value { name: String::new(), dims, int: false, small: false, kind };
                 let b_view = if turned { Even::new(0, &[2, inner, cols], &[(inner * cols) as isize, 1, inner as isize]) } else { Even::new(0, &[2 * inner * cols], &[1]) };
                 let (ba, bb) = (vec![0, 1, 2, 0], vec![1, 1, 0, 0]);
                 let ci: Vec<u32> = (0..cols as u32).collect();
@@ -1831,7 +1963,7 @@ mod tests {
                     }
                     let want: Vec<f64> = (0..len).map(|i| { let d = by_element.split.as_ref().map_or(0, |s| s.owner[4][i]); by_element.forward(0, i, d) }).collect();
                     assert!(by_rows.products(0));
-                    assert!(by_rows.val[4].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
+                    assert!((0..len).map(|e| by_rows.val[4].get(e)).zip(&want).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
                     if let (Some(a), Some(b)) = (&by_element.split, &by_rows.split) {
                         assert_eq!((&a.forward, memory(&g, a)), (&b.forward, memory(&g, b)));
                         assert!(a.forward.iter().any(|&n| n > 0));

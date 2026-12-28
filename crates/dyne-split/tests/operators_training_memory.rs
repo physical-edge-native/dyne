@@ -8,8 +8,10 @@ mod common;
 
 use common::*;
 use dyne_split::coupling::Rational;
-use dyne_split::opcoupling::{coupling_graph, Options};
+use dyne_split::matching::Demand;
+use dyne_split::opcoupling::{coupling_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
+use dyne_split::oprun::{sgd_step, sgd_step_split};
 use dyne_split::optrain::{training_coupling, training_memory};
 use dyne_split::train::Optimizer;
 
@@ -45,8 +47,8 @@ fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state()
     assert_eq!([memory(&inference, 0), memory(&inference, 64), memory(&inference, 320), memory(&inference, 576)], [4, 8, 8, 1032]);
     for (optimizer, state) in [(Optimizer::Sgd, 0u64), (Optimizer::Momentum, 1), (Optimizer::Adam, 2)] {
         let t = training_coupling(&g, &Options::new(hz()), optimizer).unwrap();
-        // training: one error term per kept value; a row's weights with their gradients and the optimizer's state
-        assert_eq!([memory(&t, 0), memory(&t, 64), memory(&t, 320)], [4 + 4, 8 + 8, 8 + 8], "{optimizer:?}");
+        // training: one error term per computed value; a row's weights with their gradients and the optimizer's state
+        assert_eq!([memory(&t, 0), memory(&t, 64), memory(&t, 320)], [4, 8 + 8, 8 + 8], "{optimizer:?}");
         assert_eq!(memory(&t, 576), 4 + 4 + 4 * 257 * (2 + state), "{optimizer:?}");
         // the kernels and the convolutions' biases are shared blocks: kept once per part, with gradient and state
         let shared: Vec<(&str, u64)> = t.shared.iter().map(|s| (s.name.as_str(), s.bytes)).collect();
@@ -63,15 +65,18 @@ fn a_units_training_memory_is_values_error_terms_gradients_and_optimizer_state()
             assert_eq!((same.strength(), same.kind, same.timescale_s), (c.strength(), c.kind, c.timescale_s));
         }
         assert!(t.graph.couplings().len() > work.graph.couplings().len());
-        assert!(t.graph.units().iter().zip(work.graph.units()).all(|(a, b)| a.compute == b.compute && a.memory > b.memory));
+        assert!(t.graph.units().iter().zip(work.graph.units()).all(|(a, b)| a.compute == b.compute));
+        assert!((0..work.graph.units().len()).all(|u| memory(&t, u) >= memory(&work, u)));
         // the whole model, by kind: 959 weights; 64 inputs, 4 x 256 results of the convolutions and their Relu, 3 outputs
         let m = training_memory(&g, optimizer);
         assert_eq!((m.weights, m.gradients, m.optimizer_state), (4 * 959, 4 * 959, 4 * 959 * state));
-        assert_eq!((m.activations, m.backward_pass), (4 * 1091, 4 * 1091));
+        // the most error terms at one time are those of two neighbouring results of 256
+        assert_eq!((m.activations, m.backward_pass), (4 * 1091, 4 * 512));
         // on one part, the units and every shared block once are exactly that
         let one_part = vec![0usize; t.graph.units().len()];
         assert_eq!(t.part_memory(&one_part, 1), [m.total()]);
-        // on two parts that both read a kernel, each keeps the kernel, its gradient and its state
+        // on two parts that both read a kernel, each keeps the kernel, its gradient and its state (and, all the units of
+        // one layer being spread evenly, half of the error terms at the same time)
         let halves: Vec<usize> = (0..t.graph.units().len()).map(|u| u % 2).collect();
         let two = t.part_memory(&halves, 2);
         assert_eq!(two[0] + two[1], m.total() + 4 * (36 + 4 + 144 + 4) * k);
@@ -84,10 +89,13 @@ fn a_shared_kernel_is_kept_with_gradient_and_state_by_every_part_that_reads_it()
     let bytes = model(&[node("Conv", &["x", "w"], "y", &[])], &[tensor("w", &[1, 1, 1, 2], &[0.5, -0.25], true)], &[1, 1, 1, 4], true);
     let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
     let t = training_coupling(&g, &Options::new(hz()), Optimizer::Adam).unwrap();
-    assert!(t.graph.units().iter().all(|u| u.memory == 16));
+    // (8 bytes of value each, held to the end of the step at position 2, and an output's error term in the backward pass)
+    assert!(t.graph.units().iter().all(|u| u.memory == 0));
+    let rows = |u: u64| t.graph.held().iter().filter(|h| h.unit == u).map(|h| (h.bytes, h.first, h.last)).collect::<Vec<_>>();
+    assert_eq!((rows(0), rows(4)), (vec![(8, 0, 2)], vec![(8, 0, 2), (8, 2, 2)]));
     assert_eq!((t.shared[0].bytes, t.shared[0].trainable), (16 * 4, true));
-    assert_eq!(training_memory(&g, Optimizer::Adam).total(), 16 * 4 + 7 * 16);
-    assert_eq!(t.part_memory(&[0, 0, 1, 1, 0, 1, 1], 2), [3 * 16 + 64, 4 * 16 + 64]);
+    assert_eq!(training_memory(&g, Optimizer::Adam).total(), 16 * 4 + 7 * 8 + 3 * 8);
+    assert_eq!(t.part_memory(&[0, 0, 1, 1, 0, 1, 1], 2), [2 * 8 + 16 + 64, 2 * 8 + 2 * 16 + 64]);
 }
 
 #[test]
@@ -109,4 +117,44 @@ fn the_graph_carries_the_shared_kernels_for_inference_and_for_training() {
     assert_eq!(p, c.graph);
     assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&p)).unwrap(), p);
     assert_ne!(dyne_split::dcg::sha256_hex(&p), dyne_split::dcg::sha256_hex(&p.clone().with_shared(Vec::new()).unwrap()));
+}
+
+#[test]
+fn a_split_step_holds_no_more_than_the_graph_says() {
+    let mut fewer = 0;
+    for (name, bytes) in [("encoder", encoder(4, false, true)), ("graph network", graph_network(true))] {
+        let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
+        let double = g.format.bytes() == 8;
+        let some = |v: usize, seed: u64| input(&g.values[v].dims, seed, double);
+        let inputs: Vec<_> = g.inputs.iter().enumerate().map(|(k, &v)| some(v, 90 + k as u64)).collect();
+        let targets: Vec<_> = g.outputs.iter().enumerate().map(|(k, &v)| some(v, 70 + k as u64)).collect();
+        let whole = sgd_step(&g, &inputs, &targets, 0.1).unwrap();
+        let memory = training_memory(&g, Optimizer::Sgd);
+        let one = sgd_step_split(&g, &vec![0; g.points()], &inputs, &targets, 0.1).unwrap();
+        assert_eq!(one.most_error_bytes, [memory.backward_pass], "{name}");
+        let every: u64 = g.nodes.iter().filter(|n| !g.values[n.out].int).map(|n| g.values[n.out].len() as u64 * g.format.bytes()).sum();
+        assert!(memory.backward_pass < every, "{name}: {} of {every}", memory.backward_pass);
+        for grain in [Grain::Element, Grain::Along { axis: 0 }, Grain::Along { axis: 1 }] {
+            let t = training_coupling(&g, &Options { grain, ..Options::new(hz()) }, Optimizer::Sgd).unwrap();
+            let (n, demand) = (t.graph.units().len(), Demand::from_graph(&t.graph));
+            for parts in [1usize, 2, 3, 5] {
+                let of_unit: Vec<usize> = (0..n).map(|u| if parts == 5 { u * 7 % 5 } else { u * parts / n }).collect();
+                let run = sgd_step_split(&g, &t.device_of_point(&of_unit).unwrap(), &inputs, &targets, 0.1).unwrap();
+                assert!(run.step.same_bits(&whole), "{name}, {grain:?}, {parts} parts");
+                // the plan's figure of a part, with what other parts send it
+                let planned = demand.part_memory(&of_unit, parts);
+                if parts == 1 {
+                    // exactly: the values, the error terms, the weights and the constants the units read, the gradients
+                    assert_eq!(run.memory_bytes[0] + run.most_error_bytes[0] + memory.gradients, planned[0], "{name}, {grain:?}");
+                }
+                for d in 0..run.devices {
+                    // (the gradients of the weights a device reads come on top)
+                    let held = run.memory_bytes[d] + run.most_error_bytes[d];
+                    assert!(held <= planned[d], "{name}, {grain:?}, part {d} of {parts}: {held} held, {} said", planned[d]);
+                    fewer += u32::from(held < planned[d]);
+                }
+            }
+        }
+    }
+    assert!(fewer > 0);
 }

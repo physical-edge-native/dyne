@@ -326,6 +326,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     let notes = vec![
         "structure conversion that keeps the original's weights: one unit per vertex with the edges into it; a vertex outside the mesh is grouped with the nearest vertex of the mesh".to_string(),
         "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
+        format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", settings.rate_hz.text()),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
     let options = PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
@@ -690,6 +691,7 @@ impl Inherited {
                 artifact_sha256: None,
                 form: None,
                 representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
+                replica: None,
             });
         }
         plan.networks = supply

@@ -1240,15 +1240,16 @@ pub fn stability(template: &Template, instance: &ProblemInstance) -> Result<Vec<
 pub fn check_stability(template: &Template, instance: &ProblemInstance, allow_unverified: bool) -> Result<StabilityCheck, crate::error::SplitError> {
     use crate::error::SplitError;
     let mut evidence = stability(template, instance)?;
-    let mut method = "explicit-step-limit";
+    let mut method = "explicit_step_limit";
     let mut max_substeps = 1u32;
     if instance.local_time_steps {
         // a condition that the whole step breaks holds for the small steps of the places that take them
         let per_point = substeps(template, instance)?;
-        for e in evidence.iter_mut().filter(|e| !e.holds && !e.above) {
-            let m = per_point[e.field as usize].iter().copied().max().unwrap_or(1);
-            if m > 1 {
-                if let Some(v) = e.value.checked_div(Rational::from_int(m as u64)) {
+        if per_point.iter().flatten().any(|&m| m > 1) {
+            let small = with_substeps(template, instance, &per_point)?;
+            for (e, v) in evidence.iter_mut().zip(small).filter(|(e, _)| !e.holds && !e.above) {
+                let m = per_point[e.field as usize].iter().copied().max().unwrap_or(1);
+                if let (true, Some(v)) = (m > 1, v) {
                     e.value = v;
                     e.holds = e.value <= e.limit;
                     method = "multirate-local-cfl";
@@ -1280,7 +1281,7 @@ pub struct StabilityCheck {
     /// Every field has conditions that hold, or needs none. `false` only when `allow_unverified` let a field
     /// without conditions through.
     pub verified: bool,
-    /// `explicit-step-limit`, or `multirate-local-cfl` when places take small steps of their own.
+    /// `explicit_step_limit`, or `multirate-local-cfl` when places take small steps of their own.
     pub method: &'static str,
     /// The most small steps a place takes within one step (1 without local time steps).
     pub max_substeps: u32,
@@ -1301,9 +1302,10 @@ pub fn whole_steps_only(template: &Template, instance: &ProblemInstance) -> Resu
 
 /// How many small steps each grid point of each field takes within one step when the instance allows local time
 /// steps: `substeps[field][grid point]`. A place where a stability condition `value <= limit` does not hold with
-/// the whole time step is a fast place; every fast place of a field takes the same number `m` of steps of
-/// `dt / m`, the smallest whole number with which the condition holds at the strictest place; all other places
-/// take 1. Defined for conditions whose value is proportional to the time step (explicit diffusion); a condition
+/// the whole time step is a fast place. Fast places that touch (one reads the other) take their small steps together
+/// and are one region: each takes the same number `m` of steps of `dt / m`, the smallest whole number with which the
+/// condition holds at the region's strictest place. Regions that do not touch have numbers of their own; all other
+/// places take 1. Defined for conditions whose value is proportional to the time step (explicit diffusion); a condition
 /// of another form that does not hold is an error.
 pub fn substeps(template: &Template, instance: &ProblemInstance) -> Result<Vec<Vec<u32>>, GraphError> {
     check_instance(template, instance)?;
@@ -1311,8 +1313,8 @@ pub fn substeps(template: &Template, instance: &ProblemInstance) -> Result<Vec<V
     let n = instance.points();
     let mut out = vec![vec![1u32; n]; template.fields.len()];
     for (i, f) in template.fields.iter().enumerate() {
-        let mut m_field = 1u64;
-        let mut fast = vec![false; n];
+        // the small steps each place needs for itself
+        let mut needs = vec![1u32; n];
         for (k, s) in f.stability.iter().enumerate() {
             if s.above || s.axis.is_some_and(|a| a as usize >= instance.grid.len()) {
                 continue;
@@ -1338,14 +1340,53 @@ pub fn substeps(template: &Template, instance: &ProblemInstance) -> Result<Vec<V
                 if m > u32::MAX as u128 {
                     return bad(place, "too many small steps");
                 }
-                fast[p] = true;
-                m_field = m_field.max(m as u64);
+                needs[p] = needs[p].max(m as u32);
             }
         }
-        for p in 0..n {
-            if fast[p] {
-                out[i][p] = m_field as u32;
+        // region by region: every fast place reached from this one over the field's stencil, either way
+        let offsets: Vec<[i32; 3]> = f.stencil.iter().filter_map(|e| offset_of(e, instance)).collect();
+        for first in 0..n {
+            if needs[first] == 1 || out[i][first] > 1 {
+                continue;
             }
+            out[i][first] = needs[first];
+            let mut region = vec![first];
+            let (mut at, mut m) = (0, needs[first]);
+            while at < region.len() {
+                let p = region[at];
+                at += 1;
+                let c = [p % ctx.dims[0], p / ctx.dims[0] % ctx.dims[1], p / (ctx.dims[0] * ctx.dims[1])];
+                for q in offsets.iter().flat_map(|&off| [1, -1].map(|way| ctx.shifted(c, off, way))).flatten().map(|c| ctx.index(c)) {
+                    if needs[q] > 1 && out[i][q] == 1 {
+                        out[i][q] = needs[q];
+                        m = m.max(needs[q]);
+                        region.push(q);
+                    }
+                }
+            }
+            for p in region {
+                out[i][p] = m;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The largest value of every stability condition with the small steps of `per_point`, in the order of
+/// [`stability`]'s evidence: at every place the value of the whole step over the number of small steps there.
+fn with_substeps(template: &Template, instance: &ProblemInstance, per_point: &[Vec<u32>]) -> Result<Vec<Option<Rational>>, GraphError> {
+    let ctx = Ctx { inst: instance, dims: instance.dims(), ndim: Rational::from_int(instance.grid.len() as u64) };
+    let mut out = Vec::new();
+    for (i, f) in template.fields.iter().enumerate() {
+        for (k, s) in f.stability.iter().enumerate().filter(|(_, s)| s.axis.is_none_or(|a| (a as usize) < instance.grid.len())) {
+            let mut worst: Option<Rational> = None;
+            for p in (0..instance.points()).filter(|&p| !(f.in_solid == InSolid::Absent && ctx.solid(p))) {
+                let place = || format!("fields[{i}].stability[{k}]");
+                let v = s.value.eval(&|v| ctx.var(v, Some((p, p)))).map_err(|r| GraphError::new(place(), r))?;
+                let v = v.checked_div(Rational::from_int(per_point[i][p] as u64)).ok_or_else(|| GraphError::new(place(), "the value of a small step leaves exact 128-bit rationals"))?;
+                worst = Some(worst.map_or(v, |w| w.max(v)));
+            }
+            out.push(worst);
         }
     }
     Ok(out)

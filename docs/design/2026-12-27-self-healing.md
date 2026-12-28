@@ -134,3 +134,32 @@ For a network or an ONNX model a step is one inference of an input of its own. A
 ones before it, so nothing is saved, and after a loss the unfinished inference is computed under the fallback plan.
 Every answer has the bits of one device. A directory with a model that has no such run (a joint tree, a converted
 model) is refused; before, it could be taken for a graph given directly, whose units only count their steps.
+
+## A copy of the global component (2026-12-28)
+
+With `--global-replica` a second device gets every part's summary as well. It is the device that carries the component
+in the fallback plan for the loss of the component's device, so the switch that follows moves nothing. Both compute
+the same correction from the same sums; only the first sends it, and after its loss the copy's is used from the next
+step on, without `W_DEGRADED`. If the lost device held a part too, that part's summary is missing, and the run goes on
+without the correction until the switch, as without a copy. The summaries are sent twice, and the plan counts that.
+While running, too few devices for a copy is no error: the run goes on without one.
+*Not taken:* a device chosen anew by the shortest way, which could differ from the one the fallback plan uses.
+
+## What the saves take, in the plan (2026-12-28)
+
+REQ-SP-5 counts what is kept for recovery as a part's memory. With `rollback`, `parts[].memory_bytes` therefore
+includes the saves the part's device holds (its own last one and the copies for others), and
+`parts[].saved_states_bytes` says how much of it that is. `checkpoint` states the interval, the bytes sent for one save
+and what every device holds, because a device can hold saves and no part. The bytes sent are in none of the four
+classes of `traffic`, whose figures stay as they were. A plan without saves has none of these keys. The statistics
+list the bytes sent for every save (`checkpoint_bytes`).
+
+## Converted models (2026-12-28, provisional)
+
+A part of a converted model has trained weights of its own. A split from the start for the remaining devices would give
+other small models and need training, which a running system cannot do. **This departs from REQ-HEAL-5** (a new plan
+equals a split from the start): the part moves with its weights unchanged to a device without a part that has the
+memory, the part's number format and a way to the neighbours (`heal::moves_of_parts`). If there is none it waits, its
+neighbours use its last values, and `W_DEGRADED` is reported. *Not taken:* two parts on one device (a plan has one part
+per device), and one conversion per device that can be lost (the training time times the number of devices, and other
+answers after a loss). The run that uses this is not there yet: `dyne run --runtime` refuses a converted directory.

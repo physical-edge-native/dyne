@@ -14,7 +14,6 @@ use core::ops::{Add, Mul};
 pub(crate) trait Real: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
     /// The number, if the format holds it (or it is not a number).
     fn of(x: f64) -> Option<Self>;
-    fn wide(self) -> f64;
 }
 
 impl Real for f32 {
@@ -23,20 +22,12 @@ impl Real for f32 {
         let y = x as f32;
         (f64::from(y) == x || x.is_nan()).then_some(y)
     }
-    #[inline]
-    fn wide(self) -> f64 {
-        f64::from(self)
-    }
 }
 
 impl Real for f64 {
     #[inline]
     fn of(x: f64) -> Option<f64> {
         Some(x)
-    }
-    #[inline]
-    fn wide(self) -> f64 {
-        self
     }
 }
 
