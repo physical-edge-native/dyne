@@ -144,6 +144,130 @@ impl Original {
     }
 }
 
+/// Which place every element of the model's input and output belongs to, in the model's own order, for a model
+/// whose elements are not laid out place by place (an image is stored colour by colour, not patch by patch) or
+/// that has elements without a place (`None`: the words of an instruction, one answer for the whole domain).
+/// Inputs without a place go to the global model and to nothing else; outputs without a place come from it.
+/// Every place must hold the same number of input elements and the same number of output elements; within a
+/// place they keep the order they have in the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Elements {
+    pub inputs: Vec<Option<usize>>,
+    pub outputs: Vec<Option<usize>>,
+}
+
+impl Elements {
+    /// The places of an image stored as `channels × height × width` (rows of pixels, colour by colour), cut into
+    /// square patches of `patch` pixels: the patch of a pixel, patches numbered row by row. `E_BAD_INPUT` if the
+    /// patches do not tile the image.
+    pub fn image(channels: usize, height: usize, width: usize, patch: usize) -> SplitResult<Vec<Option<usize>>> {
+        if patch == 0 || height % patch != 0 || width % patch != 0 || channels == 0 {
+            return Err(SplitError::bad_input("elements", format!("patches of {patch} pixels do not tile an image of {height} by {width}")));
+        }
+        let across = width / patch;
+        let mut out = Vec::with_capacity(channels * height * width);
+        for _ in 0..channels {
+            for y in 0..height {
+                for x in 0..width {
+                    out.push(Some((y / patch) * across + x / patch));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// How the model's elements are laid out for the converted model: the values of the places, place by place,
+/// then the elements without a place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrangement {
+    /// `inputs[k]`: the model's input element at position `k` of the converted model's input; likewise outputs.
+    pub inputs: Vec<usize>,
+    pub outputs: Vec<usize>,
+    /// The values a place reads and gives, and the numbers of inputs and outputs without a place.
+    pub values_in: usize,
+    pub values_out: usize,
+    pub free_in: usize,
+    pub free_out: usize,
+}
+
+impl Arrangement {
+    fn side(place_of: &[Option<usize>], places: usize, what: &str) -> SplitResult<(Vec<usize>, usize, usize)> {
+        let mut by_place: Vec<Vec<usize>> = vec![Vec::new(); places];
+        let mut free = Vec::new();
+        for (k, p) in place_of.iter().enumerate() {
+            match p {
+                Some(p) if *p < places => by_place[*p].push(k),
+                Some(p) => return Err(SplitError::bad_input(format!("elements.{what}[{k}]"), format!("place {p}, and there are {places} places"))),
+                None => free.push(k),
+            }
+        }
+        let per = by_place[0].len();
+        if per == 0 || by_place.iter().any(|l| l.len() != per) {
+            return Err(SplitError::bad_input(format!("elements.{what}"), "every place needs the same number of elements, at least one"));
+        }
+        let free_count = free.len();
+        let mut order: Vec<usize> = by_place.into_iter().flatten().collect();
+        order.extend(free);
+        Ok((order, per, free_count))
+    }
+
+    /// The arrangement of a model of `inputs` and `outputs` elements over `places` places: by `elements` if
+    /// given, else place by place as the elements stand.
+    pub fn new(elements: Option<&Elements>, places: usize, inputs: usize, outputs: usize) -> SplitResult<Arrangement> {
+        match elements {
+            None => {
+                if places == 0 || inputs % places != 0 || outputs % places != 0 {
+                    return Err(SplitError::bad_input("places", format!("{places} places for a model of {inputs} inputs and {outputs} outputs: every place needs the same number of values")));
+                }
+                Ok(Arrangement { inputs: (0..inputs).collect(), outputs: (0..outputs).collect(), values_in: inputs / places, values_out: outputs / places, free_in: 0, free_out: 0 })
+            }
+            Some(e) => {
+                if e.inputs.len() != inputs || e.outputs.len() != outputs {
+                    return Err(SplitError::bad_input("elements", format!("{} input and {} output elements declared for a model of {inputs} inputs and {outputs} outputs", e.inputs.len(), e.outputs.len())));
+                }
+                if places == 0 {
+                    return Err(SplitError::bad_input("places", "a model needs at least one place"));
+                }
+                let (i, values_in, free_in) = Arrangement::side(&e.inputs, places, "inputs")?;
+                let (o, values_out, free_out) = Arrangement::side(&e.outputs, places, "outputs")?;
+                Ok(Arrangement { inputs: i, outputs: o, values_in, values_out, free_in, free_out })
+            }
+        }
+    }
+
+    /// Whether the model's own order is already the converted model's and nothing is without a place.
+    pub fn is_plain(&self) -> bool {
+        self.free_in == 0 && self.free_out == 0 && self.inputs.iter().enumerate().all(|(k, &e)| k == e) && self.outputs.iter().enumerate().all(|(k, &e)| k == e)
+    }
+
+    /// A model input laid out for the converted model, and a model output likewise.
+    pub fn input(&self, x: &[f64]) -> Vec<f64> {
+        self.inputs.iter().map(|&e| x[e]).collect()
+    }
+
+    pub fn output(&self, y: &[f64]) -> Vec<f64> {
+        self.outputs.iter().map(|&e| y[e]).collect()
+    }
+
+    /// The converted model's output put back in the model's own order.
+    pub fn output_back(&self, arranged: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0; arranged.len()];
+        for (k, &e) in self.outputs.iter().enumerate() {
+            y[e] = arranged[k];
+        }
+        y
+    }
+
+    fn input_back(&self, arranged: &[f64]) -> Vec<f64> {
+        let mut x = vec![0.0; arranged.len()];
+        for (k, &e) in self.inputs.iter().enumerate() {
+            x[e] = arranged[k];
+        }
+        x
+    }
+}
+
 /// The phenomenon a predicting model is for: something that travels at speed `c`, with the model's step `dt` and
 /// the places `spacing` apart. Used only for the check of how far the model reads; no solver's stability
 /// condition is applied to this description.
@@ -222,6 +346,9 @@ pub struct Settings {
     pub solver: String,
     /// The partitioner's settings.
     pub matcher: crate::matching::Settings,
+    /// Which place every element belongs to, when the model's elements are not laid out place by place or some
+    /// have no place ([`Elements`]). `None`: place by place, every element with a place.
+    pub elements: Option<Elements>,
     /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
     /// the order of its identifiers, gets part `k`). The result then does not meet the matching condition and is
     /// not a structure-native model.
@@ -250,6 +377,7 @@ impl Default for Settings {
             rate_hz: Rational::ONE,
             solver: "neural".to_string(),
             matcher: crate::matching::Settings::default(),
+            elements: None,
             assignment: None,
         }
     }
@@ -387,6 +515,8 @@ pub struct Converted {
     pub warnings: Vec<Warning>,
     /// The settings the conversion was made with.
     pub settings: Settings,
+    /// How the model's elements are laid out for the converted model.
+    pub arrangement: Arrangement,
     /// `Some(n)` when the weights were trained or cut out on a domain of `n` places and then laid over this one
     /// ([`Converted::deploy`]); the measure in [`Converted::equivalence`] is then the one reached on that domain.
     pub deployed_from_places: Option<usize>,
@@ -463,6 +593,11 @@ impl Model {
             ("mean", nums(&g.mean)),
             ("bias", nums(&g.bias)),
             ("out", nums(&g.out)),
+            ("inputs_without_place", J::Num(g.free_in as u128)),
+            ("outputs_without_place", J::Num(g.free_out as u128)),
+            ("extra", nums(&g.extra)),
+            ("free_w", nums(&g.free_w)),
+            ("free_b", nums(&g.free_b)),
         ])
         .text();
         s.push('\n');
@@ -541,20 +676,34 @@ fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes
 }
 
 /// The initial weights of the global model: small values from the seed, and an output layer of zeros.
-fn initial_global(format: Format, dim: usize, hidden: usize, seed: u64) -> GlobalModel {
+fn initial_global(format: Format, dim: usize, hidden: usize, seed: u64, free_in: usize, free_out: usize) -> GlobalModel {
     let mut rng = data::Rng(seed ^ 0x676C_6F62_616C);
     let scale = 1.0 / (dim.max(1) as f64);
     let mut draw = |many: usize| -> Vec<f64> { (0..many).map(|_| format.round(rng.symmetric() * scale)).collect() };
     let own = draw(hidden * dim);
     let mean = draw(hidden * dim);
-    GlobalModel { dim, hidden, own, mean, bias: vec![0.0; hidden], out: vec![0.0; hidden] }
+    let extra_scale = 1.0 / (free_in.max(1) as f64);
+    let extra: Vec<f64> = (0..hidden * free_in).map(|_| format.round(rng.symmetric() * extra_scale)).collect();
+    GlobalModel { dim, hidden, own, mean, bias: vec![0.0; hidden], out: vec![0.0; hidden], free_in, free_out, extra, free_w: vec![0.0; free_out * hidden], free_b: vec![0.0; free_out] }
 }
 
-/// The outputs of the original and of the converted model on the data set aside, and the measure.
-fn measure(original: &Original, model: &Model, samples: &data::Samples) -> SplitResult<(String, f64)> {
+/// The original's output for an input laid out for the converted model, laid out likewise.
+fn eval_arranged(original: &Original, arrangement: &Arrangement, x: &[f64]) -> SplitResult<Vec<f64>> {
+    if arrangement.is_plain() {
+        return original.eval(x);
+    }
+    Ok(arrangement.output(&original.eval(&arrangement.input_back(x))?))
+}
+
+/// The outputs of the original and of the converted model on the data set aside, and the measure. The samples
+/// are laid out for the converted model.
+fn measure(original: &Original, arrangement: &Arrangement, model: &Model, samples: &data::Samples) -> SplitResult<(String, f64)> {
     let mut got = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
-        got.push(model.run(x)?.outputs);
+        let run = model.run(x)?;
+        let mut y = run.outputs;
+        y.extend(run.free_outputs);
+        got.push(y);
     }
     if matches!(original, Original::Recorded { .. }) {
         // the recorded outputs are the original's outputs
@@ -563,7 +712,7 @@ fn measure(original: &Original, model: &Model, samples: &data::Samples) -> Split
     }
     let mut want = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
-        want.push(original.eval(x)?);
+        want.push(eval_arranged(original, arrangement, x)?);
     }
     Ok(match &samples.held_out_answers {
         None => ("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, &want)),
@@ -664,7 +813,13 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
 /// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
 pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Converted> {
     let n = places.len();
-    let (values_in, values_out) = original.values_per_place(n)?;
+    let (inputs, outputs) = original.elements()?;
+    let arrangement = Arrangement::new(settings.elements.as_ref(), n, inputs, outputs)?;
+    let (values_in, values_out) = (arrangement.values_in, arrangement.values_out);
+    if (arrangement.free_in > 0 || arrangement.free_out > 0) && settings.global == GlobalSetting::Forbid {
+        // elements without a place have nowhere to go but the global model
+        return Err(SplitError::global_without_coarse("places"));
+    }
     if settings.rounds > 1 && values_in != values_out {
         return Err(SplitError::bad_input("rounds", "more than one round needs as many output values per place as input values"));
     }
@@ -686,12 +841,25 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings, (values_in, values_out))?;
     let parts = device_of_part.len();
     // the data, for training and for the measure
-    let samples = data::samples(&settings.data, n * values_in, n * values_out)?;
+    let mut samples = data::samples(&settings.data, inputs, outputs)?;
+    if !arrangement.is_plain() {
+        // the data come in the model's own order
+        for list in [&mut samples.train, &mut samples.held_out] {
+            for x in list.iter_mut() {
+                *x = arrangement.input(x);
+            }
+        }
+        for list in [&mut samples.train_answers, &mut samples.held_out_answers].into_iter().flatten() {
+            for y in list.iter_mut() {
+                *y = arrangement.output(y);
+            }
+        }
+    }
     // the weights
     let linear = original.linear();
     let mut sharing = Sharing { shared: false, reason: String::new(), form: None, weights_sha256: Vec::new() };
     let mut local: Option<Local> = None;
-    if let (true, 1, Some(lin)) = (settings.direct_conversion, settings.rounds, &linear) {
+    if let (true, 1, Some(lin), true) = (settings.direct_conversion, settings.rounds, &linear, arrangement.is_plain()) {
         // the Jacobian must be zero outside the halo, and every entry must join two neighbours as decided
         let kept = PlaceGraph { adj: decided.place.clone() };
         if lin.zero_outside(&graph) && lin.zero_outside(&kept) {
@@ -721,7 +889,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
             if settings.summary_dim == 0 {
                 return Err(SplitError::global_without_coarse("places"));
             }
-            Some(initial_global(format, summary_dim, settings.hidden, settings.seed))
+            Some(initial_global(format, summary_dim, settings.hidden, settings.seed, arrangement.free_in, arrangement.free_out))
         }
     };
     let mut model = Model {
@@ -750,7 +918,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     // without a threshold nothing stops training early and nothing fails
     let threshold = settings.metric_threshold.map_or(f64::INFINITY, |t| t.to_f64());
     let (metric, value) = if direct {
-        measure(original, &model, &samples)?
+        measure(original, &arrangement, &model, &samples)?
     } else {
         if settings.rounds != 1 {
             return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
@@ -767,21 +935,21 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
             _ => {
                 let mut want = Vec::with_capacity(samples.train.len());
                 for x in &samples.train {
-                    want.push(original.eval(x)?);
+                    want.push(eval_arranged(original, &arrangement, x)?);
                 }
                 want
             }
         };
         let mut name = String::new();
         let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, &mut |m: &Model| {
-            let (metric, value) = measure(original, m, &samples)?;
+            let (metric, value) = measure(original, &arrangement, m, &samples)?;
             name = metric;
             Ok(value)
         })?;
         steps = fit.steps;
         if name.is_empty() {
             // no step was allowed: the measure of the initial weights
-            measure(original, &model, &samples)?
+            measure(original, &arrangement, &model, &samples)?
         } else {
             (name, fit.value)
         }
@@ -818,6 +986,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         degraded: Vec::new(),
         warnings: Vec::new(),
         settings: settings.clone(),
+        arrangement,
         deployed_from_places: None,
     };
     out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
@@ -1090,6 +1259,9 @@ impl Converted {
         if !self.model.local.is_shared() {
             return Err(SplitError::bad_input("weights", "weights kept per place cannot be laid over another domain; convert with shared weights"));
         }
+        if !self.arrangement.is_plain() {
+            return Err(SplitError::mode_unsupported("structure-native", "a model with its own layout of elements, or with elements without a place, is not laid over another domain"));
+        }
         let mut settings = self.settings.clone();
         settings.assignment = None;
         let format = self.model.format;
@@ -1130,6 +1302,7 @@ impl Converted {
             degraded: Vec::new(),
             warnings: Vec::new(),
             settings: settings.clone(),
+            arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1)?,
             deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
         };
         out.plan.guarantees.stability = self.plan.guarantees.stability.clone();
@@ -1143,20 +1316,36 @@ impl Converted {
         if self.degraded.is_empty() {
             return self.model.run(x);
         }
-        if x.len() != self.model.len() * self.model.values_in {
-            return Err(SplitError::bad_input("input", format!("{} values for {} places of {} values each", x.len(), self.model.len(), self.model.values_in)));
+        let placed = self.model.len() * self.model.values_in;
+        if x.len() != placed + self.model.free().0 {
+            return Err(SplitError::bad_input("input", format!("{} values for {} places of {} values each and {} inputs without a place", x.len(), self.model.len(), self.model.values_in, self.model.free().0)));
         }
         let u: Vec<f64> = x.iter().map(|&v| self.model.format.round(v)).collect();
-        let summaries = self.model.summaries(&u);
+        let summaries = self.model.summaries(&u[..placed]);
         let reached: Vec<usize> = (0..self.model.parts).filter(|p| !self.degraded.contains(p)).collect();
         let mut corrections = vec![0.0; self.model.parts];
         if let Some(g) = &self.model.global {
             let read: Vec<Vec<f64>> = reached.iter().map(|&p| summaries[p].clone()).collect();
-            for (&p, c) in reached.iter().zip(g.corrections(self.model.format, &read)) {
+            for (&p, c) in reached.iter().zip(g.corrections(self.model.format, &read, &u[placed..])) {
                 corrections[p] = c;
             }
+            let mut run = self.model.run_with(x, &corrections)?;
+            run.free_outputs = g.free_outputs(self.model.format, &read, &u[placed..]);
+            return Ok(run);
         }
         self.model.run_with(x, &corrections)
+    }
+
+    /// Runs the model on an input in the original model's own order and gives the output in that order
+    /// (elements with a place and without).
+    pub fn run_original(&self, x: &[f64]) -> SplitResult<Vec<f64>> {
+        if x.len() != self.arrangement.inputs.len() {
+            return Err(SplitError::bad_input("input", format!("{} values for a model of {} inputs", x.len(), self.arrangement.inputs.len())));
+        }
+        let run = self.run(&self.arrangement.input(x))?;
+        let mut y = run.outputs;
+        y.extend(run.free_outputs);
+        Ok(self.arrangement.output_back(&y))
     }
 
     /// The plan as canonical JSON: [`PartitionPlan::json`] (which holds `kind`, `structure_native` with the four

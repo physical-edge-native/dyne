@@ -257,3 +257,37 @@ fn the_global_components_actor_stops_and_the_parts_go_on_without_it() {
     fails(&["run", s(&alone), "--runtime", s(&dir.join("stop.yaml"))], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_flow_that_reverses_switches_direction_and_one_that_stays_turned_is_split_again() {
+    let dir = scratch("flow");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    // a pipe whose flow reverses half way (any cut crosses the flow): the interfaces exchange the other way from
+    // that step; no new split
+    std::fs::write(dir.join("back.toml"), "[problem]\nkind = \"advection_upwind\"\ngrid = [24]\nspacing = 0.05\ndt = 0.001\nsteps = 30\n\n[flow]\nvelocity = [10]\nvelocity_schedule = [[15, -10]]\n\n[boundary]\nkind = \"periodic\"\n").unwrap();
+    let back = dir.join("back");
+    ok(&["partition", s(&dir.join("back.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&back), "--recovery", "none"]);
+    let ran = ok(&["run", s(&back), "--record", s(&dir.join("rec")), "--stats", s(&dir.join("back.json")), "--verify-single"]);
+    assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
+    let stats = read(&dir.join("back.json"));
+    assert!(stats.contains("\"direction_switches\":[15]") && stats.contains("\"flow_resplits\":0"), "{stats}");
+    assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"));
+    // the flow turns by about 67 degrees and stays: after 10 turned steps (set in the runtime file) the split is
+    // made again for the new direction, once
+    std::fs::write(dir.join("turn.toml"), "[problem]\nkind = \"advection_upwind\"\ngrid = [8, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 40\n\n[flow]\nvelocity = [10, 2]\nvelocity_schedule = [[10, 2, 10]]\n\n[boundary]\nkind = \"periodic\"\n").unwrap();
+    let turn = dir.join("turn");
+    ok(&["partition", s(&dir.join("turn.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&turn), "--recovery", "none"]);
+    std::fs::write(dir.join("quick.yaml"), "flow_turn_steps: 10\n").unwrap();
+    let ran = ok(&["run", s(&turn), "--runtime", s(&dir.join("quick.yaml")), "--stats", s(&dir.join("turn.json")), "--verify-single"]);
+    assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
+    let stats = read(&dir.join("turn.json"));
+    assert!(stats.contains("\"flow_resplits\":1") && stats.contains("\"cause\":\"flow_turned\""), "{stats}");
+    assert!(stats.contains("\"direction_switches\":[]"), "{stats}");
+    let at = stats.split("\"switches\":[{\"step\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap();
+    assert_eq!(at, 19, "{stats}");
+    // with the default 100 steps nothing is split again in a run of 40
+    std::fs::write(dir.join("slow.yaml"), "version: 1\n").unwrap();
+    ok(&["run", s(&turn), "--runtime", s(&dir.join("slow.yaml")), "--stats", s(&dir.join("slow.json"))]);
+    assert!(read(&dir.join("slow.json")).contains("\"flow_resplits\":0"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

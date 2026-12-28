@@ -84,6 +84,8 @@ struct Params {
     has_global: bool,
     ci: usize,
     co: usize,
+    fi: usize,
+    fo: usize,
 }
 
 struct Layout {
@@ -98,6 +100,9 @@ struct Layout {
     mean: usize,
     bias: usize,
     out: usize,
+    extra: usize,
+    free_w: usize,
+    free_b: usize,
     len: usize,
 }
 
@@ -116,8 +121,11 @@ impl Params {
         let mean = own + h * d;
         let bias = mean + h * d;
         let out = bias + h;
-        let len = if self.has_global { out + h } else { proj };
-        Layout { w1, b1, w2, b2, w3, b3, proj, own, mean, bias, out, len }
+        let extra = out + h;
+        let free_w = extra + h * self.fi;
+        let free_b = free_w + self.fo * h;
+        let len = if self.has_global { free_b + self.fo } else { proj };
+        Layout { w1, b1, w2, b2, w3, b3, proj, own, mean, bias, out, extra, free_w, free_b, len }
     }
 
     fn of(model: &Model, weights: &NetWeights) -> Params {
@@ -136,8 +144,12 @@ impl Params {
             v.extend_from_slice(&g.mean);
             v.extend_from_slice(&g.bias);
             v.extend_from_slice(&g.out);
+            v.extend_from_slice(&g.extra);
+            v.extend_from_slice(&g.free_w);
+            v.extend_from_slice(&g.free_b);
         }
-        Params { v, hidden, dim, has_global: model.global.is_some(), ci: model.values_in, co: model.values_out }
+        let (fi, fo) = model.free();
+        Params { v, hidden, dim, has_global: model.global.is_some(), ci: model.values_in, co: model.values_out, fi, fo }
     }
 
     fn write(&self, model: &mut Model, rel_scale: f64) {
@@ -163,7 +175,12 @@ impl Params {
                 own: self.v[l.own..l.mean].to_vec(),
                 mean: self.v[l.mean..l.bias].to_vec(),
                 bias: self.v[l.bias..l.out].to_vec(),
-                out: self.v[l.out..l.len].to_vec(),
+                out: self.v[l.out..l.extra].to_vec(),
+                free_in: self.fi,
+                free_out: self.fo,
+                extra: self.v[l.extra..l.free_w].to_vec(),
+                free_w: self.v[l.free_w..l.free_b].to_vec(),
+                free_b: self.v[l.free_b..l.len].to_vec(),
             });
         }
     }
@@ -174,13 +191,16 @@ impl Params {
 fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], want: &[f64], scale: f64, grad: &mut [f64]) -> f64 {
     let n = model.format;
     let l = p.layout();
-    let (h, d, ci, co) = (p.hidden, p.dim, p.ci, p.co);
+    let (h, d, ci, co, fi, fo) = (p.hidden, p.dim, p.ci, p.co, p.fi, p.fo);
     let pin = phi_inputs(ci);
     let q_len = h + psi_extra_inputs(ci, co);
     let places = model.len();
     let parts = model.parts;
     let v = &p.v;
-    let u: Vec<f64> = x.iter().map(|&a| n.round(a)).collect();
+    let all: Vec<f64> = x.iter().map(|&a| n.round(a)).collect();
+    // the values of the places, then the inputs without a place; the outputs likewise
+    let (u, e) = all.split_at(places * ci);
+    let (want, want_free) = want.split_at(places * co);
     // the summaries, their mean and the corrections
     let mut own_places: Vec<Vec<usize>> = vec![Vec::new(); parts];
     for i in 0..places {
@@ -215,6 +235,9 @@ fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], 
                 }
                 for k in 0..d {
                     z = n.add(z, n.mul(v[l.mean + j * d + k], m[k]));
+                }
+                for f in 0..fi {
+                    z = n.add(z, n.mul(v[l.extra + j * fi + f], e[f]));
                 }
                 z = n.add(z, v[l.bias + j]);
                 t[part * h + j] = n.tanh(z);
@@ -308,12 +331,60 @@ fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], 
     if p.has_global {
         let mut ds = vec![0.0f64; parts * d];
         let mut dm = vec![0.0f64; d];
+        if fo > 0 {
+            // the outputs without a place: the same hidden layer at the mean of the summaries
+            let mut t0 = vec![0.0f64; h];
+            for j in 0..h {
+                let mut z = 0.0f64;
+                for k in 0..d {
+                    z = n.add(z, n.mul(v[l.own + j * d + k], m[k]));
+                }
+                for k in 0..d {
+                    z = n.add(z, n.mul(v[l.mean + j * d + k], m[k]));
+                }
+                for f in 0..fi {
+                    z = n.add(z, n.mul(v[l.extra + j * fi + f], e[f]));
+                }
+                t0[j] = n.tanh(n.add(z, v[l.bias + j]));
+            }
+            let mut dt0 = vec![0.0f64; h];
+            for o in 0..fo {
+                let mut y = 0.0f64;
+                for j in 0..h {
+                    y = n.add(y, n.mul(v[l.free_w + o * h + j], t0[j]));
+                }
+                y = n.add(y, v[l.free_b + o]);
+                let diff = n.sub(y, n.round(want_free[o]));
+                loss = n.add(loss, n.mul(diff, diff));
+                let dy = n.mul(n.mul(2.0, diff), scale);
+                grad[l.free_b + o] = n.add(grad[l.free_b + o], dy);
+                for j in 0..h {
+                    grad[l.free_w + o * h + j] = n.add(grad[l.free_w + o * h + j], n.mul(dy, t0[j]));
+                    dt0[j] = n.add(dt0[j], n.mul(dy, v[l.free_w + o * h + j]));
+                }
+            }
+            for j in 0..h {
+                let dz = n.mul(dt0[j], n.sub(1.0, n.mul(t0[j], t0[j])));
+                grad[l.bias + j] = n.add(grad[l.bias + j], dz);
+                for k in 0..d {
+                    grad[l.own + j * d + k] = n.add(grad[l.own + j * d + k], n.mul(dz, m[k]));
+                    grad[l.mean + j * d + k] = n.add(grad[l.mean + j * d + k], n.mul(dz, m[k]));
+                    dm[k] = n.add(dm[k], n.mul(dz, n.add(v[l.own + j * d + k], v[l.mean + j * d + k])));
+                }
+                for f in 0..fi {
+                    grad[l.extra + j * fi + f] = n.add(grad[l.extra + j * fi + f], n.mul(dz, e[f]));
+                }
+            }
+        }
         for part in 0..parts {
             for j in 0..h {
                 let th = t[part * h + j];
                 grad[l.out + j] = n.add(grad[l.out + j], n.mul(dg[part], th));
                 let dz = n.mul(n.mul(dg[part], v[l.out + j]), n.sub(1.0, n.mul(th, th)));
                 grad[l.bias + j] = n.add(grad[l.bias + j], dz);
+                for f in 0..fi {
+                    grad[l.extra + j * fi + f] = n.add(grad[l.extra + j * fi + f], n.mul(dz, e[f]));
+                }
                 for k in 0..d {
                     grad[l.own + j * d + k] = n.add(grad[l.own + j * d + k], n.mul(dz, s[part * d + k]));
                     grad[l.mean + j * d + k] = n.add(grad[l.mean + j * d + k], n.mul(dz, m[k]));
@@ -375,7 +446,7 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
     let mut m2 = vec![0.0f64; len];
     let (mut pow1, mut pow2) = (1.0f64, 1.0f64);
     let batch = batch.min(train.len()).max(1);
-    let scale = n.round(1.0 / (batch * model.len() * model.values_out) as f64);
+    let scale = n.round(1.0 / (batch * (model.len() * model.values_out + model.free().1)) as f64);
     let mut at = 0usize;
     let mut fit = Fit { steps: 0, value: f64::NAN, reached: false, last_loss: f64::NAN };
     for step in 1..=max_steps {
@@ -420,8 +491,20 @@ mod tests {
         let format = Format::F64;
         let mut rng = Rng(3);
         let hidden = 3;
-        let mut g = GlobalModel { dim: 2, hidden, own: vec![0.0; hidden * 2], mean: vec![0.0; hidden * 2], bias: vec![0.0; hidden], out: vec![0.0; hidden] };
-        for w in g.own.iter_mut().chain(g.mean.iter_mut()).chain(g.bias.iter_mut()).chain(g.out.iter_mut()) {
+        let mut g = GlobalModel {
+            dim: 2,
+            hidden,
+            own: vec![0.0; hidden * 2],
+            mean: vec![0.0; hidden * 2],
+            bias: vec![0.0; hidden],
+            out: vec![0.0; hidden],
+            free_in: 2,
+            free_out: 2,
+            extra: vec![0.0; hidden * 2],
+            free_w: vec![0.0; 2 * hidden],
+            free_b: vec![0.0; 2],
+        };
+        for w in g.own.iter_mut().chain(g.mean.iter_mut()).chain(g.bias.iter_mut()).chain(g.out.iter_mut()).chain(g.extra.iter_mut()).chain(g.free_w.iter_mut()).chain(g.free_b.iter_mut()) {
             *w = rng.symmetric();
         }
         Model {
@@ -442,15 +525,16 @@ mod tests {
 
     /// The loss of one sample as the model itself computes it.
     fn loss_of(model: &Model, x: &[f64], want: &[f64]) -> f64 {
-        model.run(x).unwrap().outputs.iter().zip(want).map(|(y, w)| (y - w) * (y - w)).sum()
+        let run = model.run(x).unwrap();
+        run.outputs.iter().chain(&run.free_outputs).zip(want).map(|(y, w)| (y - w) * (y - w)).sum()
     }
 
     #[test]
     fn the_gradient_agrees_with_differences_of_the_model_s_own_outputs() {
         let mut model = small();
-        // two values in and three out per place
-        let x: Vec<f64> = (0..12).map(|k| ((k * 5 % 7) as f64 - 3.0) * 0.3).collect();
-        let want: Vec<f64> = (0..18).map(|k| ((k * 3 % 5) as f64 - 2.0) * 0.2).collect();
+        // two values in and three out per place, and two inputs and two outputs without a place
+        let x: Vec<f64> = (0..14).map(|k| ((k * 5 % 7) as f64 - 3.0) * 0.3).collect();
+        let want: Vec<f64> = (0..20).map(|k| ((k * 3 % 5) as f64 - 2.0) * 0.2).collect();
         let Local::Shared(Weights::Net(w)) = model.local.clone() else { unreachable!() };
         let p = Params::of(&model, &w);
         let len = p.layout().len;
