@@ -516,8 +516,23 @@ fn an_interpolated_weight_is_split_and_trained() {
             check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
         }
     }
-    // an element-by-element operator on weights alone has no point to belong to
-    let nodes = [node("Neg", &["w"], "minus", &[]), node("MatMul", &["x", "minus"], "y", &[])];
-    let e = OpGraph::from_onnx(&model(&nodes, &[tensor("w", &[2, 3], &numbers(2, 6), true)], &[9, 2], true), &[]).unwrap_err();
-    assert_eq!(e.code, ErrorCode::BadInput);
+    // element by element on weights alone: the stored numbers become points, and training reaches both weights
+    for wide in [true, false] {
+        let nodes = [node("Mul", &["w", "s"], "scaled", &[]), node("Neg", &["scaled"], "minus", &[]), node("MatMul", &["x", "minus"], "y", &[])];
+        let g = OpGraph::from_onnx(&model(&nodes, &[tensor("w", &[2, 3], &numbers(2, 6), wide), tensor("s", &[1], &[1.5], wide)], &[9, 2], wide), &[]).unwrap();
+        assert_eq!(g.points(), 9 * 2 + 6 + 9 * 3);
+        let (x, t) = (input(&[9, 2], 3, wide), input(&[9, 3], 4, wide));
+        check_split(&g, &[x.clone()], &[t.clone()]);
+        if wide {
+            check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
+        }
+    }
+    // only a part of the result reads weights alone (a class token joined to the input's rows): those elements get points
+    let nodes = [node("Concat", &["token", "x"], "all", &[int_attr("axis", 0)]), node("Add", &["all", "p"], "h", &[]), node("MatMul", &["h", "w"], "y", &[])];
+    let constants = [tensor("token", &[1, 2], &numbers(1, 2), true), tensor("p", &[4, 2], &numbers(2, 8), true), tensor("w", &[2, 3], &numbers(3, 6), true)];
+    let g = OpGraph::from_onnx(&model(&nodes, &constants, &[3, 2], true), &[]).unwrap();
+    assert_eq!(g.points(), 3 * 2 + 2 + 4 * 3);
+    let (x, t) = (input(&[3, 2], 3, true), input(&[4, 3], 4, true));
+    check_split(&g, &[x.clone()], &[t.clone()]);
+    check_gradients(&g, &[x], &[t], 1e-6, 1e-7);
 }

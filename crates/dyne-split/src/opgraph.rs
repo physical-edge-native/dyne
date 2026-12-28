@@ -12,7 +12,8 @@
 //! the pooling operators, `ReduceMean`/`ReduceSum`, `Softmax`, `Einsum`, `ScatterND` with addition.
 //! [`OpGraph::point_ranges`] lists them in order. The output elements of element-by-element operators (`Relu`,
 //! `Add`, `Mul`, ...) are not points: each is computed on the device of the element it is computed from (the first
-//! operand that is not a constant).
+//! operand that is not a constant). Where such a result reads stored numbers only (the fixed geometry of a mesh times a
+//! weight), its stored operand is first taken over by points of its own, which hold the numbers unchanged.
 //!
 //! **Parameters.** The model's floating-point initializers are its parameters: the tensors a training step
 //! updates ([`OpGraph::params`]). Tensors of `Constant` nodes are constants. The mean and variance of a
@@ -390,6 +391,20 @@ impl Op {
     /// elements are not points.
     pub fn is_elementwise(&self) -> bool {
         matches!(self, Op::Unary { .. } | Op::Binary { .. } | Op::BatchNorm { .. } | Op::Lookup { .. } | Op::Where { .. })
+    }
+
+    /// Makes an element-by-element operator read `to` where it reads `from`.
+    fn replace_operand(&mut self, from: ValueId, to: ValueId) {
+        let slots: Vec<&mut ValueId> = match self {
+            Op::Unary { x, .. } | Op::BatchNorm { x, .. } => vec![x],
+            Op::Binary { a, b, .. } | Op::Where { a, b, .. } => vec![a, b],
+            _ => Vec::new(),
+        };
+        for v in slots {
+            if *v == from {
+                *v = to;
+            }
+        }
     }
 
     /// The values the node reads.
@@ -946,8 +961,7 @@ impl Builder {
 
     /// Adds a computing node; if all it reads is stored in the model and none of it is a parameter, its result
     /// is computed now and stored as a constant. A node that reads parameters only (an interpolated position
-    /// embedding) stays a node, so that a training step reaches the parameters; its elements must be points,
-    /// since an element-by-element result belongs to the point of its operand and here there is none.
+    /// embedding, the fixed geometry of a mesh) stays a node, so that a training step reaches the parameters.
     fn compute(&mut self, n: &Node, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
         self.compute_as(n, &n.outputs[0], op, dims)
     }
@@ -958,27 +972,71 @@ impl Builder {
     }
 
     /// [`Builder::compute_as`]; `int`: the result is whole numbers.
-    fn compute_typed(&mut self, n: &Node, name: &str, op: Op, dims: Vec<usize>, int: bool) -> SplitResult<ValueId> {
-        let operands = op.operands();
-        let variable = operands.iter().any(|&v| self.g.is_variable(v));
+    fn compute_typed(&mut self, n: &Node, name: &str, mut op: Op, dims: Vec<usize>, int: bool) -> SplitResult<ValueId> {
+        let mut operands = op.operands();
+        let mut variable = operands.iter().any(|&v| self.g.is_variable(v));
+        let param_in = |g: &OpGraph, v: ValueId| (0..g.values[v].len()).any(|e| matches!(g.values[g.root(v, e).0].kind, Kind::Const { param: true, .. }));
+        if variable || operands.iter().any(|&v| param_in(&self.g, v)) {
+            if let Some((x, needed)) = self.without_point(&op, dims.iter().product()) {
+                let owned = self.owned(n, x, &needed);
+                op.replace_operand(x, owned);
+                operands = op.operands();
+                variable = true;
+            }
+        }
         let out = self.push(name, dims, int, Kind::Node(self.g.nodes.len()));
         self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out });
         if !variable {
-            let uses_param = operands.iter().any(|&v| {
-                let len = self.g.values[v].len();
-                (0..len).any(|e| matches!(self.g.values[self.g.root(v, e).0].kind, Kind::Const { param: true, .. }))
-            });
-            if uses_param && self.g.nodes.last().is_some_and(|n| !n.op.is_elementwise()) {
+            if operands.iter().any(|&v| param_in(&self.g, v)) {
                 return Ok(out);
-            }
-            if uses_param {
-                return Err(bad(&n.at(), "an element-by-element operator that reads parameters only is not read here"));
             }
             let data = crate::oprun::fold(&self.g, self.g.nodes.len() - 1)?;
             self.g.nodes.pop();
             self.g.values[out].kind = Kind::Const { data, param: false };
         }
         Ok(out)
+    }
+
+    /// The output elements of an element-by-element operator that read stored numbers only have no point to belong
+    /// to. If there are any: the widest floating-point operand, and which of its elements they read.
+    fn without_point(&self, op: &Op, len: usize) -> Option<(ValueId, Vec<bool>)> {
+        let same: Vec<u32> = match op {
+            Op::Unary { .. } | Op::BatchNorm { .. } => (0..len as u32).collect(),
+            _ => Vec::new(),
+        };
+        let reads: Vec<(ValueId, &[u32])> = match op {
+            Op::Unary { x, .. } | Op::BatchNorm { x, .. } => vec![(*x, &same)],
+            Op::Binary { a, b, ia, ib, .. } => vec![(*a, ia), (*b, ib)],
+            Op::Where { c, a, b, ic, ia, ib } => vec![(*a, ia), (*b, ib), (*c, ic)],
+            _ => return None,
+        };
+        let stored = |v: ValueId, e: u32| matches!(self.g.values[self.g.root(v, e as usize).0].kind, Kind::Const { .. });
+        let alone: Vec<usize> = (0..len).filter(|&i| reads.iter().all(|r| stored(r.0, r.1[i]))).collect();
+        if alone.is_empty() {
+            return None;
+        }
+        let &(x, _) = reads.iter().filter(|r| !self.g.values[r.0].int).max_by_key(|r| self.g.values[r.0].len())?;
+        let mut needed = vec![false; self.g.values[x].len()];
+        for r in reads.iter().filter(|r| r.0 == x) {
+            alone.iter().for_each(|&i| needed[r.1[i] as usize] = true);
+        }
+        Some((x, needed))
+    }
+
+    /// The value `x` with its `needed` elements, stored numbers, taken over by points: a node gives each of them
+    /// unchanged (the smallest of one element), so that what is computed from them has a device, and a training
+    /// step reaches them.
+    fn owned(&mut self, n: &Node, x: ValueId, needed: &[bool]) -> ValueId {
+        let taken_from: Vec<(ValueId, usize)> = (0..needed.len()).filter(|&e| needed[e]).map(|e| (x, e)).collect();
+        let count = taken_from.len();
+        let from = self.view(x, "", vec![count], taken_from);
+        let taken = self.push("", vec![count], false, Kind::Node(self.g.nodes.len()));
+        let op = Op::Extreme { x: from, base: (0..count as u32).collect(), offs: vec![0], max: false };
+        self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out: taken });
+        let mut next = 0..count;
+        let src = needed.iter().enumerate().map(|(e, &t)| if t { (taken, next.next().expect("counted")) } else { (x, e) }).collect();
+        let dims = self.dims(x).to_vec();
+        self.view(x, "", dims, src)
     }
 
     fn window(&self, n: &Node, in_spatial: &[usize], kernel: Vec<usize>, pooling: bool) -> SplitResult<Window> {
