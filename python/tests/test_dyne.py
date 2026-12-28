@@ -202,6 +202,20 @@ class DyneFromPython(unittest.TestCase):
         dyne.run(out, steps=4, record=record)
         again = dyne.replay(record)
         self.assertEqual((again["first_difference"], again["steps"]), (None, 4))
+        # another problem's record: the difference is the result, not an error
+        other, other_record = os.path.join(self.dir, "other.toml"), os.path.join(self.dir, "other-record")
+        with open(self.heat, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("alpha = 0.5", text)
+        with open(other, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text.replace("alpha = 0.5", "alpha = 0.25"))
+        dyne.partition(other, self.map, os.path.join(self.dir, "other"), recovery="rollback")
+        dyne.run(os.path.join(self.dir, "other"), steps=4, record=other_record)
+        found = dyne.replay(record, compare=other_record)["first_difference"]
+        self.assertEqual(found["step"], 0)
+        self.assertNotEqual(found["recorded_sha256"], found["replayed_sha256"])
+        with self.assertRaises(dyne.DyneError):
+            dyne.replay(os.path.join(self.dir, "no-record"))
         with self.assertRaises(dyne.DyneError) as e:
             dyne.replace(out, 0)
         self.assertEqual(e.exception.code, "E_BAD_INPUT")

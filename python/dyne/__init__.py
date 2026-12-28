@@ -91,11 +91,12 @@ def binary():
     raise DyneError("E_BAD_INPUT", "the dyne binary was not found: build it (cargo build --release -p dyne-split --bin dyne) or set DYNE_BIN")
 
 
-def _call(*args):
-    """Runs `dyne` with the arguments and returns its standard output; a failure becomes a DyneError."""
+def _call(*args, results=(0,)):
+    """Runs `dyne` with the arguments and returns its standard output; a failure becomes a DyneError. An exit status
+    in `results` other than 0 is a result when the command printed no error."""
     done = subprocess.run([binary()] + [os.fspath(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out = done.stdout.decode("utf-8").replace("\r\n", "\n")
-    if done.returncode == 0:
+    if done.returncode == 0 or (done.returncode in results and out and not done.stderr.strip()):
         return out
     err = done.stderr.decode("utf-8", "replace").strip()
     try:
@@ -250,8 +251,10 @@ def verify(directory, plan=None):
 def replay(record, compare=None, stats=None):
     """`dyne replay <record>`: computes a recorded run again on this computer and compares its states with the
     record's own, or with those of the record `compare`. Returns the result as a dict: `steps`, and
-    `first_difference`, `None` or `{"step": S, "part": P}`."""
-    return json.loads(_call("replay", record, *_options([("compare", compare), ("stats", stats)])).splitlines()[-1])
+    `first_difference`, `None` or a dict with the `step`, the `part` and both hashes. A difference is a result, not
+    a DyneError."""
+    args = ["replay", record] + _options([("compare", compare), ("stats", stats)])
+    return json.loads(_call(*args, results=(0, 1)).splitlines()[-1])
 
 
 def replace(directory, part, artifact=None, solver=None, allow_unverified=False):
