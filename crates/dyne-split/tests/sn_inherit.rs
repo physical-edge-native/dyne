@@ -312,6 +312,17 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         let near = (300..462).min_by(|&a, &b| d2(&positions[k], &positions[a]).total_cmp(&d2(&positions[k], &positions[b]))).unwrap();
         assert_eq!(part[k], part[near], "point {k}");
     }
+    // the plan counts the 462 places, the graph has the 162 vertices the split was made on; a place in no part and
+    // a device twice are found all the same
+    assert!(dyne_split::commands::verify(&out).unwrap().contains("the other rules were not evaluated"));
+    let good = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    for change in [|p: &mut dyne_split::plan::PartitionPlan| p.parts[0].units[0].0 += 1, |p: &mut dyne_split::plan::PartitionPlan| p.parts[1].device = p.parts[0].device.clone()] {
+        let mut wrong = plan.clone();
+        change(&mut wrong);
+        std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+        assert!(dyne_split::commands::verify(&out).is_err());
+    }
+    std::fs::write(out.join("plan.json"), good).unwrap();
     // every edge is computed once
     for e in program.edge_spaces() {
         let mut all: Vec<u32> = division.parts.iter().chain(&division.global).flat_map(|w| w.rows[e].iter().copied()).collect();

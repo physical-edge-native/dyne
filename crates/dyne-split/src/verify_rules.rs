@@ -88,13 +88,11 @@ fn settings_of(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<Partit
 /// has the plan's hash. What the plan itself shows is taken from it: whether units were left out, and whether a
 /// stability that is not verified was accepted. `E_PLAN_INVALID` for a file that is not the plan's.
 pub fn split_settings(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<PartitionSettings>, SplitError> {
-    let Some(matcher) = settings_of(plan, file)? else { return Ok(None) };
-    let mut settings = PartitionSettings { mode: plan.mode.clone(), matcher, allow_suspended: !plan.suspended.is_empty(), allow_unverified: plan.guarantees.stability.status == "unverified", ..PartitionSettings::default() };
-    for line in file.unwrap_or("").lines().skip(1).filter(|l| !l.is_empty()) {
-        let (key, value) = line.split_once('=').ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", SETTINGS_FILE, format!("{line:?} is not KEY=VALUE")))?;
-        settings.set(key, value)?;
-    }
-    Ok(Some(settings))
+    Ok(settings_of(plan, file)?.map(|settings| PartitionSettings {
+        allow_suspended: !plan.suspended.is_empty(),
+        allow_unverified: plan.guarantees.stability.status == "unverified",
+        ..settings
+    }))
 }
 
 /// The rule an evaluation's error is about.
@@ -177,6 +175,10 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
+        if matches!(given.source, Source::Rebuilt) {
+            rebuilt_claims(plan)?;
+            return Ok(format!("every part is on a device of its own, within its memory; the plan counts places, and the graph holds only those the split was made on: the other rules were not evaluated{unknown}"));
+        }
         // only a dense network in the exact mode comes here: its guarantees can be stated without the graph
         let g = &plan.guarantees;
         differs("REQ-PLAN-1", "mode".to_string(), &plan.mode.as_str(), &"exact")?;
