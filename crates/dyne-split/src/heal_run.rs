@@ -307,8 +307,8 @@ struct Pending {
     cause: Cause,
     to: SwitchTo,
     next: Prepared,
-    /// The lost device whose part is made up at the switch, with the units it held.
-    lost: Option<(String, Vec<usize>, usize)>,
+    /// The parts of the running plan that were lost and are made up at the switch, with the units they held.
+    lost: Vec<(Vec<usize>, usize)>,
     decided_ns: u64,
 }
 
@@ -783,7 +783,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
                 let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new() };
                 if self.mode == "realtime" {
-                    self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: None, decided_ns: at_ns });
+                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: Vec::new(), decided_ns: at_ns });
                     return Ok(());
                 }
                 return self.install(next, cause, SwitchTo::Fallback, at_ns);
@@ -817,7 +817,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             Recovery::Reconstruct => {
                 if self.mode == "realtime" {
-                    self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause: cause.clone(), to: SwitchTo::Fallback, next, lost: Some((device.to_string(), units, part)), decided_ns: at_ns });
+                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause: cause.clone(), to: SwitchTo::Fallback, next, lost: vec![(units, part)], decided_ns: at_ns });
                     return Ok(());
                 }
                 self.reconstruct(&units, part);
@@ -847,35 +847,103 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             return Ok(());
         }
         if self.mode == "realtime" {
-            self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: None, decided_ns: at_ns });
+            self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: at_ns });
             return Ok(());
         }
         self.install(next, cause, SwitchTo::Rebuilt, at_ns)
     }
 
-    fn handle(&mut self, r: &Rewrite) -> Result<(), SplitError> {
-        self.stats.rewrites.push(r.clone());
-
-        match &r.cause {
-            Cause::DeviceLost(d) => {
-                let d = d.clone();
-                self.heal_loss(&d, r.cause.clone(), r.at_ns)
-            }
-            other => {
-                // a network lost its strength, or the map changed, and the cloud is out of reach: for the devices
-                // on site that is the loss of what runs there
-                self.cut_off = crate::heal::cloud_out_of_reach(self.plan(), self.keeper.resource());
-                let Some(gone) = self.cut_off.first().cloned() else {
-                    return self.rebuild(other.clone(), r.at_ns);
-                };
-                for (u, o) in self.owner.iter().enumerate() {
-                    if self.cut_off.contains(o) {
-                        self.frozen[u] = true;
-                    }
+    /// Announces a switch. It replaces one announced before; the parts lost since the running plan was put in
+    /// place are still made up.
+    fn announce(&mut self, mut next: Pending) {
+        if let Some(before) = self.pending.take() {
+            for (units, part) in before.lost {
+                if !next.lost.iter().any(|x| x.1 == part) {
+                    next.lost.push((units, part));
                 }
-                self.heal_loss(&gone, other.clone(), r.at_ns)
+            }
+            next.lost.sort_by_key(|x| x.1);
+        }
+        self.pending = Some(next);
+    }
+
+    /// Several devices were lost at once, or one more before the switch for an earlier loss: no plan was prepared
+    /// for that, so one is made now for all of them together.
+    fn heal_losses(&mut self, lost: &[String], cause: Cause, at_ns: u64) -> Result<(), SplitError> {
+        let plan = self.plan().clone();
+        if plan.global.as_ref().is_some_and(|g| lost.contains(&g.device)) {
+            self.open_degraded("no_global", Vec::new());
+        }
+        let next = self.prepare_now().map_err(|e| SplitError::no_fallback(lost.join(", "), alloc_format(&e)))?;
+        let gone: Vec<(Vec<usize>, usize)> = plan
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| lost.contains(&p.device))
+            .map(|(k, p)| ((0..self.owner.len()).filter(|&u| self.owner[u] == p.device).collect(), k))
+            .collect();
+        match self.prepared.recovery {
+            Recovery::Reconstruct => {
+                if self.mode == "realtime" {
+                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: gone, decided_ns: at_ns });
+                    return Ok(());
+                }
+                for (units, part) in &gone {
+                    self.reconstruct(units, *part);
+                }
+                self.install(next, cause, SwitchTo::Rebuilt, at_ns)
+            }
+            // nothing is lost with a device that held no part: the others go on from where they are
+            _ if gone.is_empty() => self.install(next, cause, SwitchTo::Rebuilt, at_ns),
+            recovery => {
+                let (c, state) = if recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
+                self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: c });
+                self.state = state;
+                self.step = c;
+                self.record.go_back(c);
+                self.pending = None;
+                self.install(next, cause, SwitchTo::Rebuilt, at_ns)?;
+                self.saved = (c, self.state.clone());
+                Ok(())
             }
         }
+    }
+
+    /// Whether every save the running plan names for the parts of the devices `lost` was on one of them.
+    fn saves_lost(&self, lost: &[String]) -> bool {
+        self.plan().parts.iter().filter(|p| lost.contains(&p.device)).any(|p| p.checkpoint_on.iter().all(|c| lost.contains(c)))
+    }
+
+    /// Handles what changed in one round. However much it was, one new plan is made for all of it.
+    fn handle(&mut self, rewrites: &[Rewrite]) -> Result<(), SplitError> {
+        let Some(first) = rewrites.first() else { return Ok(()) };
+        self.stats.rewrites.extend(rewrites.iter().cloned());
+        // the devices that are gone for the running plan: lost, or in the cloud and out of reach (a network lost
+        // its strength, or the map changed): for the devices on site that is the loss of what runs there
+        self.cut_off = crate::heal::cloud_out_of_reach(self.plan(), self.keeper.resource());
+        for (u, o) in self.owner.iter().enumerate() {
+            if self.cut_off.contains(o) {
+                self.frozen[u] = true;
+            }
+        }
+        let mut lost: Vec<String> = rewrites.iter().filter_map(|r| if let Cause::DeviceLost(d) = &r.cause { Some(d.clone()) } else { None }).collect();
+        lost.extend(self.cut_off.iter().filter(|d| !lost.contains(d)).cloned().collect::<Vec<_>>());
+        let plan = self.plan();
+        let used = |d: &String| plan.parts.iter().any(|p| &p.device == d) || plan.global.as_ref().is_some_and(|g| &g.device == d);
+        let Some(at) = lost.iter().position(used) else {
+            return self.rebuild(first.cause.clone(), first.at_ns);
+        };
+        // what is reported: the loss of a device the plan uses, or else the first change
+        let of = rewrites.iter().find(|r| matches!(&r.cause, Cause::DeviceLost(d) if used(d))).unwrap_or(first);
+        let (cause, at_ns) = (of.cause.clone(), of.at_ns);
+        let waiting = self.pending.as_ref().is_some_and(|p| !p.lost.is_empty());
+        if lost.len() == 1 && !waiting {
+            return self.heal_loss(&lost[at], cause, at_ns);
+        }
+        if self.prepared.recovery == Recovery::Rollback && self.saves_lost(&lost) {
+            return Err(SplitError::no_fallback(lost.join(", "), "the devices that held the saves of the lost parts are lost as well"));
+        }
+        self.heal_losses(&lost, cause, at_ns)
     }
 
     /// Puts a plan made elsewhere in place of the running one, by the same procedure as any other switch: for
@@ -897,7 +965,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let checkpoint_on = partitioned.plan.parts.iter().map(|p| p.checkpoint_on.clone()).collect();
         let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new() };
         if self.mode == "realtime" {
-            self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: None, decided_ns: now });
+            self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: now });
         } else {
             self.install(next, cause, SwitchTo::Rebuilt, now)?;
         }
@@ -929,9 +997,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         rewrites.extend(self.keeper.tick()?);
-        for r in &rewrites {
-            self.handle(r)?;
-        }
+        self.handle(&rewrites)?;
         self.stats.bad_device_maps = self.keeper.bad_device_maps();
         while self.handled < self.keeper.reports().len() {
             let mut r = self.keeper.reports()[self.handled].clone();
@@ -942,7 +1008,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // an announced switch whose step has come
         if self.pending.as_ref().is_some_and(|p| p.step <= self.step) {
             let p = self.pending.take().expect("checked");
-            if let Some((_, units, part)) = &p.lost {
+            for (units, part) in &p.lost {
                 self.reconstruct(units, *part);
             }
             let fallback = p.to == SwitchTo::Fallback;
