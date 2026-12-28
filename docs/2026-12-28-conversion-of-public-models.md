@@ -1,7 +1,7 @@
 # Public models converted into small models that talk only to their neighbours
 
-Status: 2026-12-28. Depth Anything 3 small, one denoising step of SmolVLA and the mesh processor of GraphCast (not
-the whole of GraphCast) are converted.
+Status: 2026-12-28. Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
+GraphCast (not the whole of GraphCast) are converted.
 Written by an AI assistant (Claude Code) for issue #561.
 
 The conversion (`dyne_split::sn`) replaces a model by small models, one per device, that read the values of
@@ -143,13 +143,39 @@ cargo run --release -p dyne-split --example convert_recorded -- --devices 8 --pl
 The words are read as plain numbers (their position in the vocabulary), scaled by their deviation. A number says
 nothing about a word's meaning, so the converted model cannot follow an instruction.
 
+## pi0
+
+One denoising step of `lerobot/pi0_base` (revision `6e245399`, about 3.3 billion parameters), with places by the same
+rule: 768 patches of 14 x 14 pixels in three images and 6 joints. Of the 32 state and action values the first six
+were taken as joints, in a row; **the base model does not say what they are**. The same synthetic inputs as above.
+
+The pairs are PyTorch's: 24 of them in under 6 minutes on a machine of 15 GB, with the weights mapped from the file.
+The ONNX export of pi0 was not used and has not been checked against PyTorch, because ONNX Runtime needs more memory
+for it. 21 pairs train, 3 are set aside; 8 devices, 50 steps of 4 pairs, 34 seconds.
+
+| answer | the joints' velocities | the padding's | all outputs |
+|---|---:|---:|---:|
+| converted model | 0.219 | -0.212 | -0.155 |
+| constant | -0.025 | -0.039 | -0.037 |
+| 1.57 times the noisy action (one number fitted on the training pairs) | 0.472 | | |
+
+Kind `structure_native`, all four conditions true. The reading is SmolVLA's: the procedure runs to the end, one
+fitted number does far better, and three pairs are too few for more than that.
+
+```text
+python -m dyne_export.smolvla_pairs --pi0-checkpoint pi0_base-dir --out pi0p --images A --held-out-images B \
+    --joints 6 --body 0-1,1-2,2-3,3-4,4-5 --samples 24
+```
+
+The weights come under the terms of their base model (licence tag `gemma`); neither they nor the pairs are passed on.
+
 ## Limits
 
 - One round of exchange, weights shared by all places, a trained part of one hidden layer of 32: the defaults.
-- `sn::run::run_dir` runs a converted directory split, one thread per small model with its own files. The
-  first two models above, converted from their ONNX files (`sn::command::from_onnx_file`), ran so on one input of the real
-  model, with the bits of the same converted model on one device, and with the same kind and conditions as from the
-  pairs alone. `dyne run` does not call it yet.
+- `dyne run` runs a converted directory split, one thread per small model with its own files (`sn::run`). All four
+  models above ran so, with the bits of the same converted model on one device: GraphCast's processor, Depth Anything
+  3 and SmolVLA on one input of the real model (SmolVLA also after a shorter conversion by `dyne partition` from its ONNX file), pi0 on
+  random numbers. One device means the same converted model, not the original.
 - Dyne does not read the exported GraphCast processor as a graph of operators (a `Mul` of stored values only); the
   conversion does not need that.
 - Few, related samples in every case. No statement about quality on other inputs follows.

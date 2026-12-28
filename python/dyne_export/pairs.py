@@ -106,7 +106,6 @@ def main():
 
     import numpy as np
     import onnx
-    import onnxruntime as ort
 
     from . import common
 
@@ -119,11 +118,7 @@ def main():
         feeds = ({name: x} for x in image_samples(shape, a.images, a.held_out_images, a.samples, a.seed))
     else:
         feeds = (common.seeded_feeds(model, a.seed + k) for k in range(a.seeded))
-    options = ort.SessionOptions()
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    options.intra_op_num_threads = 1
-    options.inter_op_num_threads = 1
-    session = ort.InferenceSession(a.model, sess_options=options, providers=['CPUExecutionProvider'])
+    session = common.open_session(a.model)
 
     def rows():
         for feed in feeds:
