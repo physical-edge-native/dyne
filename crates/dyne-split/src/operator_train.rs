@@ -217,16 +217,20 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
     let mut finite = crate::commands::Finite::default();
+    // the difference from one device is part of the weaker guarantee's report (REQ-TASK-3)
+    let measured = run.verify_single || guarantee == TrainGuarantee::Deterministic;
     let mut worst = Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
+    let mut now = worst;
     let mut last: Option<SplitStep> = None;
     for _ in 0..run.steps {
         let (mut split, next) = train_step_split(&model, &part, &inputs, &targets, rate, &hyper, &state)?;
         losses.push(split.step.loss);
         finite.look(losses.len(), split.step.loss, split.step.gradients.iter().flat_map(|t| &t.data), split.step.updated.iter().flat_map(|t| &t.data));
-        if run.verify_single {
+        if measured {
             let (m, s) = single_run.as_ref().map_or((&model, &state), |r| (&r.0, &r.1));
             let (single, single_next) = train_step(m, &inputs, &targets, rate, &hyper, s)?;
-            worst = worst.or(&difference(&single, &split.step));
+            now = difference(&single, &split.step);
+            worst = worst.or(&now);
             let equal = single.same_bits(&split.step) && single_next == next;
             // its gradients, and its parameters unless they are to be kept, go before the next step starts
             let Step { updated, gradients, .. } = single;
@@ -237,6 +241,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
             };
             let same = match guarantee {
                 TrainGuarantee::BitExact => equal,
+                TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (m, s) = again_run.as_ref().map_or((&model, &state), |r| (&r.0, &r.1));
                     let (second, second_next) = train_step_split(m, &part, &inputs, &targets, rate, &hyper, s)?;
@@ -248,7 +253,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                     same
                 }
             };
-            verified = Some(verified == Some(true) && same);
+            verified = verified.map(|v| v && same);
         }
         split.step.gradients = Vec::new();
         model = advanced(model, std::mem::take(&mut split.step.updated));
@@ -284,15 +289,15 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     }
     let yes = |b: bool| if b { "yes" } else { "NO" };
     text += &finite.text();
+    if guarantee == TrainGuarantee::Deterministic {
+        text += &crate::commands::differences_text(&now, &worst);
+    }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
-            TrainGuarantee::Deterministic => {
-                text += &format!("largest difference from one device: loss {:e} relative, parameters {:e} relative L2\n", worst.loss_relative, worst.parameters_relative_l2);
-                text += &format!("a second split run gave the same bits: {}\n", yes(v));
-            }
+            TrainGuarantee::Deterministic => text += &format!("a second split run gave the same bits: {}\n", yes(v)),
         }
     }
-    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference: verified.is_some().then_some(worst), text })
+    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
 }

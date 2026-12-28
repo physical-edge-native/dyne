@@ -406,7 +406,7 @@ struct Pending {
 #[derive(Clone, Default)]
 struct SentUnder {
     /// The plan, its exchanges and its graph, once another one took its place.
-    ended: Option<(PartitionPlan, ExchangeTable, crate::matching::Demand)>,
+    ended: Option<(PartitionPlan, ExchangeTable, std::sync::Arc<crate::matching::Demand>)>,
     steps: u64,
     /// Exchanges per flow of the plan's table.
     exchanges: Vec<u64>,
