@@ -618,3 +618,15 @@ fn what_devices_and_memory_decided_is_told_with_and_without_matching_again() {
     assert_eq!((m.device_dependent, m.capacity_dependent), (Some(true), Some(true)));
     assert!(m.device.iter().filter(|&&x| x == 0).count() <= 10);
 }
+
+/// A device that the mandatory rules leave without a unit is left out and recorded, with parts = all too
+/// (24.1 item 6): here a device too small for any unit.
+#[test]
+fn a_device_that_can_hold_no_unit_is_left_out_and_recorded() {
+    let d = grid(8, 1, Some((1, 1)), None, false);
+    let mut s = wired(3);
+    s.devices[1].memory_bytes = 8;
+    let m = match_split(&d, &s, &Settings::default()).unwrap();
+    assert_eq!((m.parts.len(), m.ruled_out_devices.clone(), m.unused_devices.clone()), (2, vec![1], vec![1]));
+    assert_eq!(m.device, vec![0, 0, 0, 0, 2, 2, 2, 2]);
+}

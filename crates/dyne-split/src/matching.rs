@@ -691,7 +691,8 @@ pub struct Matching {
     pub unused_devices: Vec<usize>,
     /// Those of `unused_devices` that no network joins to the devices in use.
     pub unreachable_devices: Vec<usize>,
-    /// Those of `unused_devices` on which the mandatory rules allow no unit (the cloud rule, REQ-MAP-10).
+    /// Those of `unused_devices` that the mandatory rules leave without a unit: no unit is allowed on them (the
+    /// cloud rule, REQ-MAP-10), or every split tried that keeps the rules leaves them empty.
     pub ruled_out_devices: Vec<usize>,
     /// The fields that reach everywhere in one step and are split over two or more parts.
     pub global_fields: Vec<usize>,
@@ -892,7 +893,11 @@ impl<'a> Ctx<'a> {
         }
         if self.all_used {
             if let Some(&d) = self.used.iter().find(|&&d| count[d] == 0) {
-                return Err(bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", s.devices[d].id)));
+                let mut e = bad_input("settings.parts", format!("device {} would get no unit although every device must get a part", s.devices[d].id));
+                if let crate::error::Json::Object(details) = &mut e.details {
+                    details.insert("empty_device".to_string(), crate::error::Json::UInt(d as u64));
+                }
+                return Err(e);
             }
         }
         // values sent: each unit once to every other device that reads it
@@ -2509,14 +2514,15 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
 /// [`match_split`] with the devices `all` only.
 fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>) -> Result<Matching, MatchError> {
     // a device on which the mandatory rules allow no unit at all (a cloud device when every coupling is too fast
-    // for the way to it) is not used: recorded, not an error
+    // for the way to it, a device too small for any group of units) is not used: recorded, not an error
     {
         let probe = context(demand, supply, settings, all.clone(), false)?;
-        let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d))).collect();
+        let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_memory[b] <= probe.mem_limit[d])).collect();
         if usable.len() < all.len() && !usable.is_empty() {
             drop(probe);
             let mut m = match_within(demand, supply, settings, usable.clone())?;
-            m.ruled_out_devices = all.iter().copied().filter(|d| !usable.contains(d)).collect();
+            m.ruled_out_devices.extend(all.iter().copied().filter(|d| !usable.contains(d)));
+            m.ruled_out_devices.sort_unstable();
             return Ok(m);
         }
     }
@@ -2582,6 +2588,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         used.sort_unstable();
         used
     };
+    let mut left_empty: Vec<usize> = Vec::new();
     let (ctx, cands) = match settings.parts {
         Parts::All if groups < nd => {
             // fewer devices when the hard rules put several groups on one device
@@ -2610,7 +2617,31 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                 None => return Err(first_err.unwrap()),
             }
         }
-        Parts::All => run(all)?,
+        Parts::All => {
+            // a device that the rules leave without a unit in every split tried is left out, and recorded
+            let mut used = all.clone();
+            loop {
+                match run(used.clone()) {
+                    Ok(r) => break r,
+                    Err(e) => {
+                        let empty = match &e.details {
+                            crate::error::Json::Object(d) => match d.get("empty_device") {
+                                Some(crate::error::Json::UInt(x)) => Some(*x as usize),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        match empty {
+                            Some(d) if used.len() > 1 && used.contains(&d) => {
+                                used.retain(|&x| x != d);
+                                left_empty.push(d);
+                            }
+                            _ => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
         Parts::Auto => {
             // the devices the hard rules name and the fastest others, for several counts k; the best objective wins, fewer
             // devices on ties
@@ -2662,6 +2693,8 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         }
     };
     let mut m = describe(&ctx, &cands)?;
+    left_empty.sort_unstable();
+    m.ruled_out_devices = left_empty;
     if settings.explain {
         let mut plain = settings.clone();
         plain.explain = false;
