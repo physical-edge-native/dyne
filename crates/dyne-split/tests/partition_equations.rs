@@ -681,3 +681,21 @@ fn a_plan_nothing_runs_says_that_its_equivalence_was_not_shown() {
     assert!(note(split(&dyne_split::plan::Provenance::direct())));
     assert!(!note(split(&dyne_split::plan::Provenance::default())));
 }
+
+/// Why a device has no part: too few units for all, or no gain by it.
+#[test]
+fn the_reason_for_a_device_without_a_part_is_the_right_one() {
+    let reason = |cells: u32, flops: u64, parts: dyne_split::matching::Parts| {
+        let mut heat = ProblemInstance::new(&[cells], r(1, 1), r(1, 1000));
+        heat.coefficients.insert("alpha".to_string(), dyne_split::template::Coefficient { reference: r(1, 10), values: None });
+        let map = format!("version: 1\nnetworks:\n  - {{id: n, kind: wired, latency_s: 0.001, devices: [a, b, c]}}\ndevices:\n  - {{id: a, class: cpu, flops: {flops}}}\n  - {{id: b, class: cpu, flops: {flops}}}\n  - {{id: c, class: cpu, flops: {flops}}}\n");
+        let p = partition_instance(&dyne_split::entries::builtin_template("heat").unwrap(), &heat, &DeviceMapInput::from_yaml(&map).unwrap(), &Settings { parts, ..Settings::default() }, &PlanOptions::default()).unwrap().plan;
+        p.decisions.iter().find(|d| d.text.contains("get no part")).map(|d| d.text.clone()).unwrap_or_default()
+    };
+    use dyne_split::matching::Parts;
+    assert!(reason(2, 1_000_000, Parts::All).contains("too few units"));
+    // two cells whose work is long against the latency: both are alone on a device
+    assert!(reason(2, 100, Parts::Auto).contains("too few units"));
+    assert!(reason(64, 1_000_000_000, Parts::Auto).contains("would not shorten the step"));
+    assert_eq!(reason(3, 1_000_000, Parts::All), "");
+}

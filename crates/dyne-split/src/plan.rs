@@ -1414,7 +1414,12 @@ fn decisions(
             source: vec!["device".to_string()],
             evidence: vec![("unused_devices".to_string(), spare.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: using them would not shorten the step.", spare.join(", ")),
+            // (with `parts = all` every device gets a part as long as there are units for it)
+            text: if settings.parts == crate::matching::Parts::All || m.parts.len() == demand.units.len() {
+                format!("Devices {} get no part: there are too few units that can be on different devices (units that must share a device count as one) for more than {} parts.", spare.join(", "), m.parts.len())
+            } else {
+                format!("Devices {} get no part: using them would not shorten the step.", spare.join(", "))
+            },
         });
     }
     if !m.unreachable_devices.is_empty() {
