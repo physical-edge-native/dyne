@@ -281,6 +281,7 @@ fn an_output_directory_with_modules_for_the_microcontrollers() {
             }
         }
         let values = run_modules_of(&out, &plan, 80).unwrap();
+        let given = values.clone();
         match name {
             "f64" => assert!(same_bits(&values.unwrap(), &one)),
             "fixed" => {
@@ -293,10 +294,16 @@ fn an_output_directory_with_modules_for_the_microcontrollers() {
             std::fs::write(out.join("parts/part-0001.wasm"), b"other").unwrap();
             assert!(run_modules_of(&out, &plan, 80).is_err());
         }
-        // without the solver
-        let (without, text) = write_modules(before, &file, None, &out).unwrap();
-        assert_eq!(text.matches("has no artifact").count(), module_parts);
-        assert!(without.plan.parts.iter().all(|p| p.artifact.is_none() == (p.target.0 == "mcu") && p.artifact.is_none() == p.artifact_sha256.is_none()));
+        // without a solver of the caller's: the one built into dyne-split, whose modules give the same values
+        let own = dir.join(format!("{name}-own"));
+        std::fs::create_dir_all(&own).unwrap();
+        let (mine, text) = write_modules(before, &file, None, &own).unwrap_or_else(|e| panic!("{name}: {}", e.to_json()));
+        assert_eq!(text.lines().count(), module_parts);
+        let values = run_modules_of(&own, &mine.plan, 80).unwrap();
+        assert_eq!(values.is_some(), module_parts == 3);
+        if let (Some(a), Some(b)) = (values, given) {
+            assert!(same_bits(&a, &b), "{name}");
+        }
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

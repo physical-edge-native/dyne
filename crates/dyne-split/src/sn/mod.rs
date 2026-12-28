@@ -46,7 +46,6 @@ pub mod places;
 pub mod replace;
 pub mod run;
 pub mod stability;
-pub mod stored;
 pub mod train;
 
 pub use check::Structure;
