@@ -1348,12 +1348,13 @@ impl RunReport {
     /// The run as one line of JSON, for `dyne run --stats FILE`: the keys in alphabetical order,
     ///
     /// ```text
-    /// {"equal_to_single":true|false|null,
+    /// {"equal_to_single":true|false|null,"fallback_runtime":"...",
     ///  "interfaces":[{"bytes_per_exchange":B,"exchanges":N,"from":PART,"interface":I,"to":PART},...],
     ///  "solve":{...},"steps":N,"substeps":M,"traffic":{"networks":[...],"total":{...}}|null,
     ///  "values":[...],"values_bits":["..."],"values_sha256":"..."}
     /// ```
     ///
+    /// `fallback_runtime` is there when another runtime ran a part of the model: its name and version.
     /// `training` is there for a plan of the task `train` (what `training.json` of `dyne train` holds). `solve` is
     /// there for a problem solved by iteration ([`SolveStats`]), `substeps` for a heat problem with
     /// places that take small steps of their own (the most small steps within one step). `traffic` is what the
@@ -1375,6 +1376,7 @@ impl RunReport {
         let solve = self.solve.as_ref().map_or(String::new(), |s| format!("\"solve\":{},", s.to_json()));
         let training = self.training.as_ref().map_or(String::new(), |t| format!("\"training\":{},", t.trim_end()));
         let substeps = self.substeps.map_or(String::new(), |m| format!("\"substeps\":{m},"));
+        let runtime = self.fallback_runtime.as_ref().map_or(String::new(), |r| format!("\"fallback_runtime\":\"{r}\","));
         // a count that failed is its error, never a bare null
         let traffic = match (&self.traffic, &self.traffic_error) {
             (Some(t), _) => t.to_json(),
@@ -1382,7 +1384,7 @@ impl RunReport {
             (None, None) => "null".to_string(),
         };
         format!(
-            "{{\"equal_to_single\":{},\"interfaces\":[{}],{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
+            "{{\"equal_to_single\":{},{runtime}\"interfaces\":[{}],{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
             self.equal_to_single.map_or("null".to_string(), |e| e.to_string()),
             interfaces.join(","),
             self.steps,
@@ -1426,6 +1428,9 @@ pub struct RunReport {
     /// For a plan of the task `train`: the training steps ([`TrainReport::to_json`]). `values` is then empty, and
     /// `values_sha256` is the hash of the parameters after the last step.
     pub training: Option<String>,
+    /// What ran the parts of the model without an implementation of Dyne's own, with its version
+    /// ([`crate::fallback::Runner::versions`]).
+    pub fallback_runtime: Option<String>,
 }
 
 /// How an iterative solve went ([`crate::global::GlobalRun`]).
@@ -1881,6 +1886,10 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
     }
     let values_sha256 = digest(&values);
     text += &format!("{} parts ran 1 step; sha256 of the final values {values_sha256}\n", plan.parts.len());
+    let fallback_runtime = blocks.runner.versions();
+    if let Some(runtime) = &fallback_runtime {
+        text += &format!("operators without an implementation of Dyne's own were run by {runtime}\n");
+    }
     let mut measured = Vec::new();
     for a in 0..devices {
         for b in 0..devices {
@@ -1899,7 +1908,7 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
             format!("equal to one device within {}/{} x (1 + |x|): {}\n", crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1, yes(same))
         };
     }
-    Ok(finished(plan, None, RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, ..RunReport::default() }))
+    Ok(finished(plan, None, RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, fallback_runtime, ..RunReport::default() }))
 }
 
 /// `dyne partition` and `dyne run` in one call, without files: runs the plan `part` of `input` as [`run`] would
