@@ -42,7 +42,7 @@
 //! `"held":[{"unit":U,"bytes":B,"first":P,"last":Q}]`, from position P to position Q of the run, both included. They
 //! are not in the units' `memory` either.
 //! After it, for an ONNX model read as a graph of operators, the numbers stored in the model that its units read, in
-//! the model's order, but for those a block names ([`crate::coupling::StoredNumbers`]):
+//! the model's order ([`crate::coupling::StoredNumbers`]):
 //! `"weights":[{"count":N,"dtype":"f32","sha256":"…"}]`. So models with different weights have different hashes also
 //! where a unit is a token and a coupling holds only the sum of the weights' magnitudes.
 //!
