@@ -113,3 +113,14 @@ number of iterations are those of the ordinary run.
 
 `--record` is refused: a record does not say in which iterations the correction was missing, so a replay could not
 follow it.
+
+## Training (2026-12-28)
+
+A run of training steps is a run under self-healing like any other: a step is one training step, and what is saved is
+the parameters and the optimizer's numbers. The bit-exact step does not depend on the split, so going back to a save
+and running on with another plan ends at the bits of an undisturbed run; tests check that for the three optimizers.
+Under the guarantee `deterministic` the sums depend on the split, so no such comparison is offered. `reconstruct` is
+refused: parameters cannot be made up from the values at a part's interfaces.
+
+The memory for saves is an upper bound: of everything a unit holds, the share `(1 + s) / (2 + s)` is counted (`s`
+numbers of optimizer state per weight), since the gradient is not state.

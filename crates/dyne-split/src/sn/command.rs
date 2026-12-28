@@ -451,6 +451,9 @@ fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult
     if settings.mode != "exact" || settings.task != "infer" {
         return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
     }
+    if settings.prune_zero_weights {
+        return Err(SplitError::mode_unsupported("--set prune_zero_weights", "the conversion does not leave out single weights"));
+    }
     Ok(())
 }
 
