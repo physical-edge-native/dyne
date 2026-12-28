@@ -876,12 +876,34 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
         assert_eq!(plan_of(&two).guarantees.stability.status, "verified");
         assert_eq!(read(&two.join("parts/part-0001.json")).matches("\"network").count(), 2);
         ok(&["verify", s(&two)]);
+        // both first descriptions put back with the command: the plan is that of the split again, after either order
+        let undo = dir.join("undo");
+        ok(&["partition", s(&heat), "--devices", "4", "-o", s(&undo)]);
+        let first_plan = read(&undo.join("plan.json"));
+        let firsts = [1, 2].map(|p| {
+            let kept = dir.join(format!("first-{p}.json"));
+            std::fs::copy(undo.join(format!("parts/part-000{p}.json")), &kept).unwrap();
+            kept
+        });
+        for p in ["1", "2"] {
+            ok(&["replace", s(&undo), "--part", p, "--solver", s(&solver)]);
+        }
+        ok(&["replace", s(&undo), "--part", "1", "--artifact", s(&firsts[0])]);
+        assert_eq!(plan_of(&undo).parts.iter().map(|p| p.solver.as_str()).collect::<Vec<_>>(), ["classical", "classical", "neural", "classical"]);
+        ok(&["verify", s(&undo)]);
+        ok(&["replace", s(&undo), "--part", "2", "--artifact", s(&firsts[1])]);
+        assert_eq!(read(&undo.join("plan.json")), first_plan);
+        ok(&["run", s(&undo), "--verify-single"]);
         // the first description put back: the claims made again are those of the split
         std::fs::write(two.join("parts/part-0001.json"), &untouched.1).unwrap();
         let mut plan = plan_of(&two);
         plan.parts[1].artifact_sha256 = Some(dyne_split::sha256::sha256_hex(untouched.1.as_bytes()));
         std::fs::write(two.join("plan.json"), plan.to_json()).unwrap();
         fails(&["verify", s(&two)], "E_PLAN_INVALID");
+        // the plan and the description name different solvers: nothing is replaced in such a directory
+        let by_hand = read(&two.join("plan.json"));
+        assert!(fails(&["replace", s(&two), "--part", "0", "--artifact", s(&two.join("parts/part-0000.json"))], "E_PLAN_INVALID").contains("nothing was replaced"));
+        assert_eq!(read(&two.join("plan.json")), by_hand);
         plan = claims_from_files(&two, &plan).unwrap();
         assert_eq!((plan.parts[1].solver.as_str(), plan.kind.as_str()), ("classical", "distributed"));
         let first = dyne_split::plan::PartitionPlan::from_json(&untouched.0).unwrap();
