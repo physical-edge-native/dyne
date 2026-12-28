@@ -8,10 +8,16 @@
 //! - what it keeps for inference: every value it computes or receives as input, and the stored numbers only it
 //!   reads. A training step keeps all of these values until the backward pass has used them. The batch is the
 //!   first dimension of the model's tensors, so the values of every sample are already counted;
-//! - one error term per kept value of the model's format (the gradient of the loss by that value, held while the
-//!   backward pass goes through it; indices have none);
+//! - one error term per value the model computes in its format (the gradient of the loss by that value). It is held
+//!   from the backward computation of the value's last reader to that of the value itself, and then dropped
+//!   ([`error_spans`]); a device needs room for the most of them at one time. The model's inputs and whole numbers
+//!   have none;
 //! - for every stored number in its memory that the step updates: its gradient, and the optimizer's state (none
 //!   for stochastic gradient descent, one value for momentum, two for Adam).
+//!
+//! The values and the error terms are the graph's [`CouplingGraph::held`], over the positions of a training step
+//! ([`error_spans`]); the weights, their gradients and the optimizer's state are in the units' `memory`. A run of the
+//! step ([`crate::oprun::sgd_step_split`]) drops the error terms at the same places.
 //!
 //! A stored tensor that several units read (a convolution's kernel) stays a shared block: a part that has a unit
 //! reading it keeps it once, and in training with its gradient and the optimizer's state when the step updates it
@@ -27,12 +33,14 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
+use std::collections::BTreeMap;
+use std::vec;
 use std::vec::Vec;
 
-use crate::coupling::CouplingGraph;
+use crate::coupling::{CouplingGraph, Held, UnitId};
 use crate::error::{SplitError, SplitResult};
 use crate::opcoupling::{coupling_graph, coupling_graph_with_blocks, OpCoupling, Options};
-use crate::opgraph::OpGraph;
+use crate::opgraph::{Kind, OpGraph};
 use crate::train::{Optimizer, TrainingMemory};
 
 /// The coupling graph of one training step of `g` with `optimizer`: [`coupling_graph`] with `train`, and the
@@ -55,24 +63,57 @@ fn with_training_memory(g: &OpGraph, options: &Options, optimizer: Optimizer, bl
     let b = g.format.bytes();
     let per_param = 1 + optimizer.state_per_weight();
     let mut units = c.graph.units().to_vec();
+    // the values are kept from the forward pass to the end of the step: one row over all of it, so that a copy another
+    // device receives is counted all the time as well. The error terms have rows of their own
+    let end = 2 * g.nodes.len() as u32;
+    let mut held: BTreeMap<(UnitId, u32, u32), u64> = c.errors.iter().map(|h| ((h.unit, h.first, h.last), h.bytes)).collect();
     for u in units.iter_mut() {
-        let (values, params) = (c.unit_values[u.id as usize], c.unit_params[u.id as usize]);
-        u.memory += b * values + b * params * per_param;
+        let (values, params) = (b * c.unit_values[u.id as usize], c.unit_params[u.id as usize]);
+        u.memory = u.memory - values + b * params * per_param;
+        if values > 0 {
+            *held.entry((u.id, 0, end)).or_insert(0) += values;
+        }
     }
+    let held = held.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect();
     for s in c.shared.iter_mut() {
         if s.trainable {
             s.bytes *= 1 + per_param;
         }
     }
-    c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).and_then(|g| g.with_shared(crate::opcoupling::shared_weights(&c.shared))).and_then(|g| g.with_sends(c.graph.sends().to_vec())).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
+    c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).and_then(|g| g.with_shared(crate::opcoupling::shared_weights(&c.shared))).and_then(|g| g.with_sends(c.graph.sends().to_vec())).and_then(|g| g.with_held(held)).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     // what the step sends back and after the update, besides the forward values
     crate::train_traffic::with_training_traffic(c)
 }
 
+/// The positions of a training step over which the error terms of every node's result are held; `None` for whole numbers.
+/// The model's inputs are given at position 0, node `k` of `n` is computed at `k + 1` in the forward pass and at `2 n - k`
+/// in the backward pass, which goes from the last node to the first. The terms of a value are added from the backward
+/// computation of its last reader on (for an output of the model: from the start of the backward pass), and are used up
+/// by that of the node that computed it.
+pub fn error_spans(g: &OpGraph) -> Vec<Option<(u32, u32)>> {
+    let n = g.nodes.len();
+    let mut last_reader: Vec<Option<usize>> = vec![None; g.values.len()];
+    let roots = |v: usize| -> Vec<usize> {
+        match &g.values[v].kind {
+            Kind::View(map) => map.roots().collect(),
+            _ => vec![v],
+        }
+    };
+    for (k, node) in g.nodes.iter().enumerate() {
+        // (a node of whole numbers has no backward computation)
+        if !g.values[node.out].int {
+            node.op.operands().into_iter().flat_map(roots).for_each(|r| last_reader[r] = Some(k));
+        }
+    }
+    g.outputs.iter().copied().flat_map(roots).for_each(|r| last_reader[r] = Some(n - 1));
+    let back = |k: usize| (2 * n - k) as u32;
+    g.nodes.iter().enumerate().map(|(k, node)| (!g.values[node.out].int).then(|| (back(last_reader[node.out].unwrap_or(k)), back(k)))).collect()
+}
+
 /// What the whole model keeps in one training step, in bytes, by kind: weights (the stored numbers the step
 /// updates), their gradients, the optimizer's state, the kept values (every input and every operator's result,
-/// the batch included in their shapes), and the error terms of the backward pass (one per kept value of the
-/// model's format). Stored numbers the step does not update (indices, constants) are not in it; they are in the
+/// the batch included in their shapes), and the error terms of the backward pass (the most held at one time,
+/// [`error_spans`]). Stored numbers the step does not update (indices, constants) are not in it; they are in the
 /// units' memory of [`training_coupling`].
 pub fn training_memory(g: &OpGraph, optimizer: Optimizer) -> TrainingMemory {
     let b = g.format.bytes();
@@ -84,6 +125,25 @@ pub fn training_memory(g: &OpGraph, optimizer: Optimizer) -> TrainingMemory {
         gradients: weights,
         optimizer_state: weights * optimizer.state_per_weight(),
         activations: kept.iter().map(|&(n, int)| n * if int { 8 } else { b }).sum(),
-        backward_pass: kept.iter().filter(|k| !k.1).map(|k| k.0 * b).sum(),
+        backward_pass: most_errors(g),
     }
+}
+
+/// The most bytes of error terms held at one time.
+fn most_errors(g: &OpGraph) -> u64 {
+    // the change at every position
+    let mut change = vec![0i128; 2 * g.nodes.len() + 2];
+    for (node, span) in g.nodes.iter().zip(error_spans(g)) {
+        if let Some((first, last)) = span {
+            let bytes = (g.values[node.out].len() as u64 * g.format.bytes()) as i128;
+            change[first as usize] += bytes;
+            change[last as usize + 1] -= bytes;
+        }
+    }
+    let (mut now, mut most) = (0i128, 0i128);
+    for c in change {
+        now += c;
+        most = most.max(now);
+    }
+    most as u64
 }

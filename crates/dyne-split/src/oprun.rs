@@ -350,6 +350,9 @@ struct Split<'g> {
     now: Vec<Vec<u64>>,
     held_now: Vec<u64>,
     most: Vec<u64>,
+    /// per device: the bytes of error terms held now, and the most there were
+    errors_now: Vec<u64>,
+    most_errors: Vec<u64>,
 }
 
 impl Split<'_> {
@@ -381,6 +384,23 @@ impl Split<'_> {
             None => vec![FREE; len],
         };
         self.held[v] = vec![0; len * self.words];
+    }
+
+    /// The error terms of value `v` are there from now on: each on the device that computed the element.
+    fn open_errors(&mut self, v: usize) {
+        for &o in self.owner[v].iter().filter(|o| **o != FREE) {
+            self.errors_now[o as usize] += self.bytes[v];
+        }
+        for (most, now) in self.most_errors.iter_mut().zip(&self.errors_now) {
+            *most = (*most).max(*now);
+        }
+    }
+
+    /// The error terms of value `v` have been used.
+    fn close_errors(&mut self, v: usize) {
+        for &o in self.owner[v].iter().filter(|o| **o != FREE) {
+            self.errors_now[o as usize] -= self.bytes[v];
+        }
     }
 
     /// Adds to `out` the bytes every device keeps of value `v`.
@@ -532,6 +552,25 @@ impl<'g> State<'g> {
         }
         let (rv, re) = self.g.root(v, e);
         self.number(rv, re)
+    }
+
+    /// Makes room for the error terms of the computed values that `v` is or shows, where there is none yet. A value
+    /// nothing gives a term to before its own node has zeros.
+    fn open_errors(&mut self, v: usize) {
+        let g = self.g;
+        let mut open = |r: usize| {
+            let value = &g.values[r];
+            if !value.int && matches!(value.kind, Kind::Node(_)) && self.grad[r].len() != value.len() {
+                self.grad[r] = vec![0.0; value.len()];
+                if let Some(s) = &mut self.split {
+                    s.open_errors(r);
+                }
+            }
+        };
+        match &g.values[v].kind {
+            Kind::View(map) => map.roots().for_each(open),
+            _ => open(v),
+        }
     }
 
     /// Gives term `t`, computed on device `d`, to element `e` of value `v`.
@@ -1332,7 +1371,8 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
     let mut grad: Vec<Vec<f64>> = vec![Vec::new(); g.values.len()];
     if train {
         for (v, value) in g.values.iter().enumerate() {
-            if !value.int && matches!(value.kind, Kind::Node(_) | Kind::Const { param: true, .. }) {
+            // (those of computed values are there only while they are used: [`State::open_errors`])
+            if !value.int && matches!(value.kind, Kind::Const { param: true, .. }) {
                 grad[v] = vec![0.0; value.len()];
             }
         }
@@ -1359,7 +1399,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
-            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd] };
+            let mut split = Split { nd, words, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
             g.inputs.iter().for_each(|&v| split.open(v, g.values[v].len()));
             Some(split)
         }
@@ -1509,6 +1549,7 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     }
     st.run_forward()?;
     let mut loss = 0.0;
+    g.outputs.iter().for_each(|&v| st.open_errors(v));
     for (&v, t) in g.outputs.iter().zip(targets) {
         for e in 0..g.values[v].len() {
             let diff = f.s(st.pk(v, e), f.r(t.data[e]));
@@ -1521,13 +1562,23 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
     for (k, node) in g.nodes.iter().enumerate().rev() {
         let out = node.out;
         // whole numbers and conditions have no gradient
-        for i in 0..if g.values[out].int { 0 } else { g.values[out].len() } {
+        if g.values[out].int {
+            continue;
+        }
+        st.open_errors(out);
+        node.op.operands().into_iter().for_each(|v| st.open_errors(v));
+        for i in 0..g.values[out].len() {
             let (y, gi) = (st.val[out][i], st.grad[out][i]);
             let d = match &st.split {
                 None => 0,
                 Some(s) => s.owner[out][i],
             };
             st.backward(k, i, d, y, gi);
+        }
+        // nothing reads them again
+        st.grad[out] = Vec::new();
+        if let Some(s) = &mut st.split {
+            s.close_errors(out);
         }
     }
     let dtype = if f == Format::F32 { Dtype::F32 } else { Dtype::F64 };
@@ -1569,6 +1620,9 @@ pub struct SplitStep {
     pub update_bytes: Vec<u64>,
     /// As [`SplitRun::memory_bytes`]: what each device keeps of values and parameters (not counting gradients).
     pub memory_bytes: Vec<u64>,
+    /// `most_error_bytes[d]`: the most bytes of error terms (gradients of the loss by computed values) device `d` held
+    /// at one time. The terms of a value are dropped once its own node has used them.
+    pub most_error_bytes: Vec<u64>,
 }
 
 /// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
@@ -1589,7 +1643,7 @@ pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, 
         }
     }
     let memory_bytes = memory(g, &s);
-    Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes })
+    Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes, most_error_bytes: s.most_errors })
 }
 
 pub(crate) struct Zeros;
