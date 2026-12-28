@@ -298,7 +298,7 @@ impl Resource {
                 return Err(bad_input(&place, None, "bandwidth_bps × strength does not fit an exact 128-bit fraction"));
             }
         }
-        DeviceGraph::new(self).map(|_| ())
+        DeviceGraph::check(self)
     }
 
     /// The device graph of the current state (devices observed as not alive take no part).
@@ -313,7 +313,12 @@ impl Resource {
 
     /// The canonical text of `resource.yaml`.
     pub fn to_yaml(&self) -> String {
-        let g = self.graph();
+        self.to_yaml_with(&self.graph())
+    }
+
+    /// [`Resource::to_yaml`] with the resource's device graph given ([`Resource::graph`], or
+    /// [`Resource::graph_with`]: the sharing model is not in the text), which takes long to make for many devices.
+    pub(crate) fn to_yaml_with(&self, g: &DeviceGraph) -> String {
         let dev = |i: usize| yaml_str(&self.devices[i].id);
         let net = |k: usize| yaml_str(&self.networks[k].id);
         let route = |r: &Route| {

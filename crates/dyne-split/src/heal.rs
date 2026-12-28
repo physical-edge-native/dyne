@@ -135,6 +135,17 @@ impl Default for HealSettings {
 }
 
 impl HealSettings {
+    /// [`HealSettings::for_split`] for a given input. An inference has no state: nothing is saved and nothing can be
+    /// made up, whatever way of restoring was asked for.
+    pub fn for_input(&self, input: &crate::commands::Input, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
+        use crate::commands::Input;
+        let mut heal = self.for_split(settings)?;
+        if settings.task != "train" && matches!(input, Input::Network { .. } | Input::Onnx { .. } | Input::Operators { .. }) {
+            heal.recovery = Some(Recovery::None);
+        }
+        Ok(heal)
+    }
+
     /// These settings for a split with `settings`: what is state to save depends on the task. Training goes back to
     /// a save or starts again; parameters are not made up from their neighbours (`E_MODE_UNSUPPORTED`).
     pub fn for_split(&self, settings: &crate::commands::PartitionSettings) -> Result<HealSettings, SplitError> {
@@ -993,7 +1004,7 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
-    let heal = heal.for_split(settings)?;
+    let heal = heal.for_input(input, settings)?;
     let split = |d: &DeviceMapInput| crate::commands::partition(input, d, settings);
     let side_by_side = |states: &[Resource]| -> Vec<Observed> {
         std::thread::scope(|scope| {
