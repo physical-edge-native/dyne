@@ -82,6 +82,12 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &Demand) -> Result<(Vec<f64>, bool), SplitError> {
         (**self).step_plan(step, state, table, plan, demand)
     }
+    fn step_seconds(&self) -> Option<crate::rational::Rational> {
+        (**self).step_seconds()
+    }
+    fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
+        (**self).step_realtime(step, state, flight, table, arrivals)
+    }
 }
 
 /// The clock of a command: the mock one or the machine's.
