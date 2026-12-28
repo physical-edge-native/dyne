@@ -343,6 +343,14 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
         assert!(dyne_split::commands::verify(&out).is_err());
     }
+    // and so is a graph that does not hold the vertices the plan divides
+    let (whole, other) = (std::fs::read(out.join("graph.dcg")).unwrap(), dyne_split::entries::dense_network(&[2, 3], &|_, _, _| 1.0, Rational::ONE).unwrap());
+    std::fs::write(out.join("graph.dcg"), dyne_split::dcg::to_text(&other)).unwrap();
+    let mut wrong = plan.clone();
+    wrong.input.graph_sha256 = dyne_split::dcg::sha256_hex(&other);
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert_eq!(dyne_split::commands::verify(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    std::fs::write(out.join("graph.dcg"), whole).unwrap();
     std::fs::write(out.join("plan.json"), good).unwrap();
     // every edge is computed once
     for e in program.edge_spaces() {

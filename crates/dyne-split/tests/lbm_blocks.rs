@@ -69,6 +69,10 @@ fn the_plan_of_blocks_runs_with_the_digest_of_one_device() {
             let map = DeviceMapInput::from_nodes(devices).unwrap();
             let (blocks, made) = plan_blocks(&inst, edge, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
             assert_eq!(made.plan.parts.len(), devices);
+            // the condition on the relaxation time is necessary and not sufficient (REQ-ST-2)
+            let st = &made.plan.guarantees.stability;
+            assert_eq!(st.status, "unverified");
+            assert!(st.evidence.iter().any(|(k, v)| k == "field 0: condition" && v == "met; necessary, not sufficient"), "{st:?}");
             // (the run checks its bytes against the plan's)
             let run = run_blocks(&inst, &blocks, &made, &density, 8, 3).unwrap_or_else(|e| panic!("{grid:?}: {}", e.to_json()));
             let one = run_lbm_digest_single(&inst, &density, 8, 3).unwrap();

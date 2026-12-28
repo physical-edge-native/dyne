@@ -181,11 +181,14 @@ pub fn record(gain: &Result<Gain, String>) -> Stability {
             if !g.below_one() {
                 evidence.push(("note".to_string(), "the bound is 1 or more: not verified, which does not mean unstable".to_string()));
             }
-            Stability { status: if g.below_one() { "verified" } else { "unverified" }.to_string(), method: "small_gain".to_string(), evidence }
+            Stability { status: if g.below_one() { "verified" } else { "unverified" }.to_string(), method: METHOD.to_string(), evidence }
         }
-        Err(reason) => Stability { status: "unverified".to_string(), method: "small_gain".to_string(), evidence: vec![("not_applicable".to_string(), reason.clone())] },
+        Err(reason) => Stability { status: "unverified".to_string(), method: METHOD.to_string(), evidence: vec![("not_applicable".to_string(), reason.clone())] },
     }
 }
+
+/// The method of a record of a network applied again and again to its own output.
+pub const METHOD: &str = "small_gain";
 
 /// The name of the entry that says an unverified result was allowed when the conversion was made.
 const ALLOWED: &str = "allowed";
