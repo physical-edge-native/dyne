@@ -68,6 +68,9 @@ exactly). The 1D simulator also has `--handover N@LEAVE:REJOIN` (device N goes
 silent and a new instance takes over its state) and `--add N@T` (device N joins
 later).
 
+To split a problem or a model of your own with the `dyne` command, go on with the
+[guide](split-with-dyne.md).
+
 ## 4. Python for the PC tools (optional)
 
 The PC-side tools in `scripts/` (configuration, over-the-air updates,
