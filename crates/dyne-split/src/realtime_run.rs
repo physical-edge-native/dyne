@@ -440,16 +440,27 @@ fn realtime_started(
     Ok(RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within, deliveries })
 }
 
-/// The arrival step of a message sent for step `s` over a path with the delay `delay_steps` (the path's delay
-/// divided by the time step): a message is used from the first step that starts after it has arrived, so even a
-/// short delay makes it available one step later, `s + floor(delay_steps) + 1`. A delay of zero is the exact
-/// mode's hand-over: the step itself.
-pub fn arrival_after(delay_steps: crate::rational::Rational, s: u64) -> u64 {
-    if delay_steps.is_zero() {
-        s
-    } else {
-        s + (delay_steps.num() / delay_steps.den()) as u64 + 1
+/// The arrival step of a message with the values for step `s`, in steps: `s + floor(compute_steps + delay_steps)`.
+///
+/// The values a part needs at step `s` are those the sender computed in the step before. The sender starts that
+/// step one period before step `s` starts, has the values after its computation time (`compute_steps`, the
+/// device's computation time for a step divided by the period), and they travel for the path's delay
+/// (`delay_steps`, the delay divided by the period). A message is used from the first step that starts after it
+/// has arrived. So while computation time plus delay is below one period the message is in time (the step
+/// itself, as in the exact mode); it is one step late from one period on, two from two.
+pub fn arrival_time(delay_steps: crate::rational::Rational, compute_steps: crate::rational::Rational, s: u64) -> u64 {
+    match compute_steps.checked_add(delay_steps) {
+        Some(x) => s.saturating_add((x.num() / x.den()).min(u64::MAX as u128) as u64),
+        // too large for exact fractions: never in this run
+        None => u64::MAX,
     }
+}
+
+/// [`arrival_time`] with a computation time of zero, for where none is known: `s + floor(delay_steps)`. (Until
+/// 2026-12-28 this function counted a value as sent when the next step starts, which made any delay above zero
+/// one step late: `s + floor(delay_steps) + 1`. That is `arrival_time` with a computation time of one period.)
+pub fn arrival_after(delay_steps: crate::rational::Rational, s: u64) -> u64 {
+    arrival_time(delay_steps, crate::rational::Rational::ZERO, s)
 }
 
 /// Messages dropped on purpose, for tests: each send is lost with the probability `rate`, decided by a fixed

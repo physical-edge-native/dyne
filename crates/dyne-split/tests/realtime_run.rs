@@ -11,7 +11,7 @@ use dyne_split::exec::ExchangeTable;
 use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_instance, PlanOptions};
 use dyne_split::rational::Rational;
-use dyne_split::realtime_run::{arrival_after, missed_by_interface, resent_by_interface, run_builtin_realtime, run_builtin_resending, Drops, RealtimeOptions, StrengthObserver, TOLERANCE, TOLERANCE_FIXED_POINT};
+use dyne_split::realtime_run::{arrival_after, arrival_time, missed_by_interface, resent_by_interface, run_builtin_realtime, run_builtin_resending, Drops, RealtimeOptions, StrengthObserver, TOLERANCE, TOLERANCE_FIXED_POINT};
 use dyne_split::template::ProblemInstance;
 
 fn r(n: u128, d: u128) -> Rational {
@@ -125,8 +125,9 @@ fn drops_by_rate_and_seed_and_the_observed_strength() {
     let (kind, inst, initial) = problems().remove(0);
     let t = table(kind, &inst, 4);
     let drops = Drops { rate: r(1, 5), seed: 7 };
-    // real time: a dropped message is missed; a delay of a tenth of a step makes every message one step late
-    let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(arrival_after(r(1, 10), s)) };
+    // real time: a dropped message is missed; computing for 19/20 of a step and a delay of a tenth of a step make
+    // every message one step late
+    let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(arrival_time(r(1, 10), r(19, 20), s)) };
     let run = run_builtin_realtime(kind, &inst, &initial, &t, 200, &RealtimeOptions { tolerance: 1e-2, arrival: &arrival }).unwrap();
     assert!(run.within && run.final_error > 0.0, "final error {}", run.final_error);
     let sent: u64 = run.deliveries.iter().map(|d| d.sent).sum();
@@ -140,8 +141,13 @@ fn drops_by_rate_and_seed_and_the_observed_strength() {
     assert_eq!(again.states, run.states);
     let other = Drops { rate: r(1, 5), seed: 8 };
     assert!((0..200).any(|s| other.lost(0, s, 0) != drops.lost(0, s, 0)));
+    // computation time plus delay below one period: in time; from one period on, late by the whole periods
     assert_eq!(arrival_after(Rational::ZERO, 5), 5);
-    assert_eq!(arrival_after(r(5, 2), 5), 8);
+    assert_eq!(arrival_after(r(1, 100), 5), 5);
+    assert_eq!(arrival_after(r(5, 2), 5), 7);
+    assert_eq!(arrival_time(r(1, 100), r(1, 2), 5), 5);
+    assert_eq!(arrival_time(r(1, 100), r(99, 100), 5), 6);
+    assert_eq!(arrival_time(r(5, 2), Rational::ONE, 5), 8);
     // exact: the same drops are sent again; the bits stay
     let exact = run_builtin(kind, &inst, &initial, Some(&t), 50).unwrap();
     let (resent_run, resends) = run_builtin_resending(kind, &inst, &initial, &t, 50, &|i, s, a| drops.lost(i, s, a), 64).unwrap();
