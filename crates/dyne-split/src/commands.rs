@@ -2187,6 +2187,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
         text += &format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
+        if arithmetic != crate::builtin_run::Arithmetic::F64 {
+            text += &format!("number format of all devices, and of the one device compared with: {}\n", arithmetic.name());
+        }
         let formats = unit_formats(&out.plan, out.graph.len(), fixed);
         match pf.kind.as_str() {
             _ if formats.iter().any(Option::is_some) => {
@@ -2243,9 +2246,6 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
                 }
                 let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
-                if arithmetic != crate::builtin_run::Arithmetic::F64 {
-                    text += &format!("number format of all devices, and of the one device compared with: {}\n", arithmetic.name());
-                }
                 // a plan counted in another form than this run exchanges in stops here with E_PLAN_INVALID
                 let split = crate::builtin_run::run_builtin_plan(&pf.kind, &pf.instance, &initial, &out.plan, &out.demand, steps)?;
                 values = split.states.last().cloned().unwrap_or(initial.clone());
@@ -2272,6 +2272,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     solved.sweeps,
                     yes(solved.converged)
                 );
+                if !solved.converged && arithmetic == crate::builtin_run::Arithmetic::F32 {
+                    text += "in f32, rounding can keep the residual above a small tolerance however long the solve runs: split again with a larger one (--set solve_tolerance=1e-4), or state `numeric: f64` for the devices\n";
+                }
                 // the settings the solve ended by: the plan's, on its interfaces; the defaults without one
                 let (tolerance, max_exchanges) = out
                     .plan
@@ -2296,7 +2299,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 };
                 equal = if settings.verify_single {
                     // with a global component: the same two-level iteration on one device; without: the plain one
-                    let (single, sweeps_or_rounds, single_ok) = if global { crate::global::solve_two_level_single(&out.demand, &out.plan, &rhs)? } else { crate::global::solve_single(&out.demand, &rhs, tolerance, max_exchanges) };
+                    let (single, sweeps_or_rounds, single_ok) = if global { crate::global::solve_two_level_single(&out.demand, &out.plan, &rhs)? } else { crate::global::solve_single_in(arithmetic, &out.demand, &rhs, tolerance, max_exchanges) };
                     let same = single_ok == solved.converged && same_bits(&single, &solved.values);
                     if global {
                         let plain = crate::global::solve_plan(&out.demand, &out.plan, &rhs, false)?;
@@ -2314,12 +2317,12 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             }
             "advection_upwind" if !pf.velocity_schedule.entries.is_empty() => {
                 // a flow that changes during the run: the interfaces switch to both ways when it reverses
-                let split = crate::flow_run::run_advection(&pf.instance, &pf.velocity_schedule, &pattern, &table, steps)?;
+                let split = crate::flow_run::run_advection_tables_in(arithmetic, &pf.instance, &pf.velocity_schedule, &pattern, &table, None, steps)?;
                 for sw in &split.switches {
                     text += &format!("step {}: parts {} and {} exchange both ways from here on (the flow reversed)\n", sw.step, sw.a, sw.b);
                 }
                 equal = if settings.verify_single {
-                    let single = crate::flow_run::run_advection_single(&pf.instance, &pf.velocity_schedule, &pattern, steps)?;
+                    let single = crate::flow_run::run_advection_single_in(arithmetic, &pf.instance, &pf.velocity_schedule, &pattern, steps)?;
                     Some(single.len() == split.states.len() && single.iter().zip(&split.states).all(|(a, b)| same_bits(a, b)))
                 } else {
                     None
@@ -2328,7 +2331,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 values = split.states.last().cloned().unwrap_or(pattern);
             }
             _ => {
-                let model = GridSolver::new(pf)?;
+                let model = GridSolver::new(pf)?.in_arithmetic(arithmetic);
                 let problem = out.demand.problem();
                 let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
                 equal = if settings.verify_single {

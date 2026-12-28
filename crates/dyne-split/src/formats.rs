@@ -91,10 +91,6 @@ pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Formats, SplitErr
         check(plan, &what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?;
         return Ok(Formats::WithFixed);
     }
-    if !matches!(kind, "heat" | "wave" | "vibration" | "lbm") {
-        check_f64(plan, &what)?;
-        return floats(plan, &what).map(Formats::Floats);
-    }
     if !realtime {
         one_float(plan, &what)?;
     }
