@@ -638,14 +638,18 @@ fn the_split_says_what_its_plan_does_not_have() {
     let (advection, boards) = (dir.join("advection.toml"), dir.join("boards.yaml"));
     std::fs::write(&advection, "[problem]\nkind = \"advection_upwind\"\ngrid = [24, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 3\n\n[flow]\nvelocity = [1, 0]\n").unwrap();
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
+    let poisson = dir.join("poisson.toml");
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
     let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
     std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
-    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    for (k, (input, mode, noted)) in [(s(&poisson), "realtime", true), (s(&advection), "realtime", false), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
         if noted {
             assert!(fails(&["run", s(&out)], "E_MODE_UNSUPPORTED").contains("the realtime run is for"));
+        } else if mode == "realtime" {
+            ok(&["run", s(&out)]);
         } else {
             ok(&["run", s(&out), "--verify-single"]);
         }
@@ -1338,14 +1342,38 @@ fn a_microcontrollers_module_is_replaced_by_one_of_the_same_interface() {
     ok(&["verify", s(&out)]);
     // the two builds run together
     assert!(ok(&["run", s(&out), "--verify-single"]).contains("the parts' modules on simulated boards give the same values bit for bit: yes"));
-    // a module of another coefficient exchanges in the same form too; the run then says that its values differ
+    // a module of another coefficient is refused: both sides of a cut work out its flux, and would get different ones
     let warm = dir.join("warm");
     std::fs::write(&heat, HEAT.replace("alpha = 0.5", "alpha = 0.25")).unwrap();
     ok(&["partition", s(&heat), "--devices", s(&boards), "-o", s(&warm)]);
-    assert!(replace(&std::fs::read(warm.join("parts/part-0001.wasm")).unwrap()).status.success());
+    let o = replace(&std::fs::read(warm.join("parts/part-0001.wasm")).unwrap());
+    assert!(!o.status.success() && text(&o.stderr).contains("E_INTERFACE_MISMATCH"), "{}", text(&o.stderr));
     ok(&["verify", s(&out)]);
-    let o = dyne(&["run", s(&out), "--verify-single"]);
-    assert!(!o.status.success(), "{}", text(&o.stdout));
+    ok(&["run", s(&out), "--verify-single"]);
+    // the start values are the problem's: a module with another one is refused with the unit, also when it is put in by
+    // hand with its hash
+    let start = |name: &str, changed: Option<usize>| {
+        let units = plan(&out).parts.iter().flat_map(|p| &p.units).map(|r| r.1 as usize + 1).max().unwrap();
+        let bytes: Vec<u8> = (0..units).flat_map(|u| (if changed == Some(u) { 0.75f64 } else { 0.5 }).to_le_bytes()).collect();
+        std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+        std::fs::write(&heat, format!("{HEAT}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&bytes))).unwrap();
+        let to = dir.join(name);
+        ok(&["partition", s(&heat), "--devices", s(&boards), "-o", s(&to)]);
+        to
+    };
+    let even = start("even", None);
+    let unit = plan(&even).parts[1].units[0].0 as usize + 1;
+    let uneven = start("uneven", Some(unit));
+    let path = |out: &Path| out.join("parts/part-0001.wasm");
+    let named = format!("\"expected\":{{\"start_value\":\"0.5\",\"unit\":{unit}}}");
+    let e = fails(&["replace", s(&even), "--part", "1", "--artifact", s(&path(&uneven))], "E_INTERFACE_MISMATCH");
+    assert!(e.contains(&named) && e.contains("0.75"), "{e}");
+    let hash = |p: &Path| dyne_split::sha256::sha256_hex(&std::fs::read(p).unwrap());
+    let changed = read(&even.join("plan.json")).replace(&hash(&path(&even)), &hash(&path(&uneven)));
+    std::fs::write(even.join("plan.json"), changed).unwrap();
+    std::fs::copy(path(&uneven), path(&even)).unwrap();
+    let e = fails(&["verify", s(&even)], "E_PLAN_INVALID");
+    assert!(e.contains(&format!("\\\"unit\\\":{unit}")), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
