@@ -26,6 +26,9 @@
 //! - **Attention.** With [`Grain::Along`] over the axis of the tokens, a unit is (operator, token): the row of
 //!   the `Softmax` of token `i` is in the unit of token `i` and has a coupling from every token.
 //!
+//! With [`Grain::Along`] the products of a `MatMul` and the rows of a `Softmax` are summed by rows, once for all
+//! units that read them in the same way (`coupling_rows.rs`); the result is that of the walk over every product.
+//!
 //! This is the edge-by-edge form, for models small enough to list every edge. Reshape, Transpose and the other
 //! operators that only move elements make no unit and no coupling of their own.
 //!
@@ -39,6 +42,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use crate::coupling_rows::{of_products, of_softmax, Refused, Runs, Side};
 use crate::coupling::{Coupling, CouplingGraph, Field, Kind as CouplingKind, Reach, Timescale, Unit, UnitId};
 use crate::error::{SplitError, SplitResult};
 use crate::opgraph::{Kind, Op, OpGraph, ValueId};
@@ -180,7 +184,14 @@ fn graph_error(e: crate::coupling::GraphError) -> SplitError {
 
 /// The coupling graph of `g`. See the module documentation.
 pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
-    build(g, options, false)
+    build(g, options, false, true)
+}
+
+/// [`coupling_graph`] with every product and every row of a `Softmax` walked element by element, also where the
+/// units hold whole rows: the definition the sums by rows are checked against. For small models.
+#[doc(hidden)]
+pub fn coupling_graph_walked(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
+    build(g, options, false, false)
 }
 
 /// [`coupling_graph`] with a convolution's couplings held as one block per sample
@@ -191,7 +202,7 @@ pub fn coupling_graph(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling>
 /// operator, stays edge by edge. Units, work and memory are those of [`coupling_graph`]; the graph has another
 /// hash, and [`OpCoupling::expanded`] writes it out as the edge-by-edge graph.
 pub fn coupling_graph_with_blocks(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
-    build(g, options, true)
+    build(g, options, true, true)
 }
 
 /// [`OpCoupling::sends`]: `edges` are the couplings with the values they read (`sources`), `blocks` the couplings
@@ -252,7 +263,7 @@ pub(crate) fn shared_weights(shared: &[SharedParams]) -> Vec<crate::coupling::Sh
     shared.iter().filter(|s| s.bytes > 0 && !s.units.is_empty()).map(|s| crate::coupling::SharedWeights::of_units(s.bytes, s.units.iter().copied())).collect()
 }
 
-fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupling> {
+fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> SplitResult<OpCoupling> {
     let ranges = g.point_ranges();
     let points = ranges.last().map_or(0, |r| r.first + r.len);
     let bytes_of = |v: ValueId| if g.values[v].int { 8 } else { g.format.bytes() };
@@ -285,11 +296,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
     // values read (value, element)
     struct Edge {
         strength: Rational,
-        sources: BTreeSet<(u32, u32)>,
+        sources: Runs,
     }
     let mut edges: BTreeMap<(UnitId, UnitId), Edge> = BTreeMap::new();
-    fn add_edge(edges: &mut BTreeMap<(UnitId, UnitId), Edge>, src: UnitId, dst: UnitId, strength: Rational) -> SplitResult<&mut BTreeSet<(u32, u32)>> {
-        let edge = edges.entry((src, dst)).or_insert_with(|| Edge { strength: Rational::ZERO, sources: BTreeSet::new() });
+    fn add_edge(edges: &mut BTreeMap<(UnitId, UnitId), Edge>, src: UnitId, dst: UnitId, strength: Rational) -> SplitResult<&mut Runs> {
+        let edge = edges.entry((src, dst)).or_insert_with(|| Edge { strength: Rational::ZERO, sources: Runs::default() });
         edge.strength = edge.strength.checked_add(strength).ok_or_else(|| SplitError::bad_input(format!("coupling ({src}, {dst})"), "the sum of the weights' magnitudes does not fit an exact rational of 128 bits"))?;
         Ok(&mut edge.sources)
     }
@@ -509,7 +520,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                             if counted.insert((unit, at_input as u32)) {
                                 for c in 0..cg {
                                     let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
-                                    sources.insert((v as u32, e as u32));
+                                    sources.insert(v as u32, e as u32);
                                 }
                             }
                         }
@@ -532,6 +543,128 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                             mark(&mut read[*b][o], samples * osz, (first + o * osz) as u32);
                         }
                     }
+                }
+            }
+        }
+
+        // units that hold whole rows (tokens): the rows of a product and of a Softmax are summed once for all that
+        // read them in the same way, not walked product by product
+        let stored_part = |v: ValueId| {
+            let count = (0..g.values[v].len()).filter(|&e| matches!(g.values[g.root(v, e).0].kind, Kind::Const { .. })).count();
+            (count == 0, count == g.values[v].len())
+        };
+        let label_at = |label: &[Vec<u32>], (v, e): (usize, usize)| label[v].get(e).copied().filter(|&l| l != NONE);
+        let mut read_rows = Vec::new();
+        if let (true, true, Some(r)) = (by_rows, along.is_some(), own_range) {
+            let first = ranges[r].first;
+            // the position of every output element and what it reads: (line of the left operand, of the right one),
+            // or (first element of its row, itself)
+            let mut outputs: Vec<(UnitId, u32, u32)> = Vec::with_capacity(len);
+            match &node.op {
+                Op::MatMul { a, b, rows, inner, cols, ba, bb, c, .. } => {
+                    let (rows, inner, cols) = (*rows, *inner, *cols);
+                    let ((a_given, a_stored), (b_given, b_stored)) = (stored_part(*a), stored_part(*b));
+                    if inner > 0 && (a_given || a_stored) && (b_given || b_stored) && !(a_stored && b_stored) && c.as_ref().is_none_or(|c| stored_part(c.0).1) {
+                        walked = false;
+                        let a_at = |l: usize, q: usize| g.root(*a, l * inner + q);
+                        let b_at = |l: usize, q: usize| g.root(*b, l / cols * inner * cols + l % cols + q * cols);
+                        // where a line has its first position: that of an output element is the earlier of its two
+                        let position = |at: &dyn Fn(usize, usize) -> (usize, usize), l: usize| (0..inner).find_map(|q| label_at(&label, at(l, q)).map(|p| (q, p)));
+                        let a_position: Vec<Option<(usize, u32)>> = (0..g.values[*a].len() / inner).map(|l| position(&a_at, l)).collect();
+                        let b_position: Vec<Option<(usize, u32)>> = (0..g.values[*b].len() / inner).map(|l| position(&b_at, l)).collect();
+                        // per line: how many output elements read it, and the last of them
+                        let mut a_used = vec![(0usize, 0u32); a_position.len()];
+                        let mut b_used = vec![(0usize, 0u32); b_position.len()];
+                        for i in 0..len {
+                            let (t, row, col) = (i / (rows * cols), i / cols % rows, i % cols);
+                            let (la, lb) = (ba[t] as usize * rows + row, bb[t] as usize * cols + col);
+                            let l = match (a_position[la], b_position[lb]) {
+                                (Some(p), Some(q)) => if p.0 <= q.0 { p.1 } else { q.1 },
+                                (p, q) => p.or(q).map_or(NONE, |p| p.1),
+                            };
+                            label[out][i] = l;
+                            outputs.push((units.assign(g, &ranges, r, i, l, true), la as u32, lb as u32));
+                            let point = (first + i) as u32;
+                            a_used[la] = (a_used[la].0 + 1, point);
+                            b_used[lb] = (b_used[lb].0 + 1, point);
+                            if let Some((c, ci)) = c {
+                                let (v, e) = g.root(*c, ci[i % ci.len()] as usize);
+                                let slot = &mut read[v][e];
+                                *slot = if *slot == NONE || *slot == point { point } else { MANY };
+                                readers[v].insert(point);
+                            }
+                        }
+                        // the stored operand: which points read each number (one, or many) and each tensor
+                        let stored_at: &dyn Fn(usize, usize) -> (usize, usize) = if a_stored { &a_at } else { &b_at };
+                        if a_stored || b_stored {
+                            let used = if a_stored { &a_used } else { &b_used };
+                            let mut tensors: Vec<BTreeSet<usize>> = Vec::with_capacity(used.len());
+                            for (l, &(count, point)) in used.iter().enumerate() {
+                                tensors.push((0..inner).map(|q| stored_at(l, q).0).collect());
+                                for q in 0..if count > 0 { inner } else { 0 } {
+                                    let (v, e) = stored_at(l, q);
+                                    let slot = &mut read[v][e];
+                                    *slot = if count == 1 && (*slot == NONE || *slot == point) { point } else { MANY };
+                                }
+                            }
+                            for (i, o) in outputs.iter().enumerate() {
+                                for &v in &tensors[if a_stored { o.1 } else { o.2 } as usize] {
+                                    readers[v].insert((first + i) as u32);
+                                }
+                            }
+                        }
+                        let number = |l: usize, q: usize| {
+                            let (v, e) = stored_at(l, q);
+                            let Kind::Const { data, .. } = &g.values[v].kind else { unreachable!("a stored number") };
+                            data[e]
+                        };
+                        let left = Side { element: &a_at, stored: a_stored.then_some(&number as _) };
+                        let right = Side { element: &b_at, stored: b_stored.then_some(&number as _) };
+                        let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
+                        if !b_stored {
+                            let turned = outputs.iter().map(|&(u, la, lb)| (u, lb, la)).collect();
+                            read_rows.push(of_products(&right, &left, inner, turned, &unit_of));
+                        }
+                        if !a_stored {
+                            read_rows.push(of_products(&left, &right, inner, outputs, &unit_of));
+                        }
+                    }
+                }
+                Op::Softmax { x, base, offs } if stored_part(*x).0 => {
+                    walked = false;
+                    let mut row_position: BTreeMap<u32, u32> = BTreeMap::new();
+                    for i in 0..len {
+                        let l = *row_position.entry(base[i]).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (base[i] + o) as usize))).unwrap_or(NONE));
+                        label[out][i] = l;
+                        outputs.push((units.assign(g, &ranges, r, i, l, true), base[i], i as u32));
+                    }
+                    let unit_of = |(v, e): (usize, usize)| home[v].get(e).filter(|&&h| h != NONE).map(|&h| units.of_point[h as usize]);
+                    read_rows.push(of_softmax(offs, outputs, &|e| g.root(*x, e), &unit_of));
+                }
+                _ => {}
+            }
+            if !walked && !matches!(node.op, Op::Conv { .. }) {
+                for i in 0..len {
+                    let (forward, backward) = cost(g, k, i);
+                    point_compute[first + i] += forward + if options.train { backward } else { 0 };
+                    point_memory[first + i] += bytes_of(out);
+                    point_values[first + i] += u64::from(!g.values[out].int);
+                }
+            }
+        }
+        for reads in read_rows {
+            let reads = reads.map_err(|e| {
+                SplitError::bad_input(
+                    format!("node {}", node.name),
+                    match e {
+                        Refused::Weight => "a weight is not finite or is not an exact rational of 128 bits",
+                        Refused::Sum => "the sum of the weights' magnitudes does not fit an exact rational of 128 bits",
+                    },
+                )
+            })?;
+            for (dst, from) in reads {
+                for read in from.iter().filter(|read| read.src != dst) {
+                    add_edge(&mut edges, read.src, dst, read.strength)?.insert_all(&read.elements);
                 }
             }
         }
@@ -603,7 +736,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                 };
                 let (src, dst) = (units.of_point[from_point as usize], units.of_point[point as usize]);
                 if src != dst {
-                    add_edge(&mut edges, src, dst, strength)?.insert((v as u32, e as u32));
+                    add_edge(&mut edges, src, dst, strength)?.insert(v as u32, e as u32);
                 }
             }
             for &r in &raw {
@@ -692,7 +825,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
     let couplings: Vec<Coupling> = edges
         .into_iter()
         .map(|((src, dst), edge)| {
-            let bytes: u64 = edge.sources.iter().map(|&(v, _)| bytes_of(v as usize)).sum();
+            let bytes: u64 = edge.sources.counts().map(|(v, n)| n * bytes_of(v)).sum();
             Coupling::new(src, dst, edge.strength, Timescale::Inf, CouplingKind::Info, bytes)
         })
         .collect();

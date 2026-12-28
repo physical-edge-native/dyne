@@ -127,6 +127,8 @@ pub mod onnx_run;
 #[cfg(feature = "std")]
 pub mod opcoupling;
 #[cfg(feature = "std")]
+mod coupling_rows;
+#[cfg(feature = "std")]
 pub mod optrain;
 #[cfg(feature = "std")]
 pub mod fallback;
