@@ -149,6 +149,9 @@ impl Stepper for IterationStepper {
     fn initial(&self) -> Vec<f64> {
         vec![0.0; self.iteration.units()]
     }
+    fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        crate::formats::check_f64(plan, "the self-healing solve of \"poisson\"")
+    }
     fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.iteration.round(state, table, false)
     }
