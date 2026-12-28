@@ -968,3 +968,26 @@ fn a_run_that_does_not_stay_finite_never_passes_the_comparison() {
     assert!(ran.ends_with("largest absolute value: 2.0\nequal to one device bit for bit: yes\n"), "{ran}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A coupling graph given directly runs in the realtime mode with a provisional update: every unit counts its steps,
+/// and what the messages carry over whole periods is what the plan states.
+#[test]
+fn a_graph_given_directly_shows_its_messages_in_real_time() {
+    let dir = scratch("graph-realtime");
+    let slow = dir.join("slow.toml");
+    std::fs::write(&slow, HEAT.replace("\"heat\"", "\"anisotropic_diffusion\"").replace("alpha = 0.5", "alpha_x = 0.01\nalpha_y = 0.01")).unwrap();
+    let (graph, out, stats) = (dir.join("graph.dcg"), dir.join("out"), dir.join("stats.json"));
+    ok(&["analyze", s(&slow), "-o", s(&graph)]);
+    ok(&["partition", s(&graph), "--devices", "3", "--mode", "realtime", "-o", s(&out)]);
+    let text = ok(&["run", s(&out), "--stats", s(&stats)]);
+    assert!(text.starts_with("coupling graph given directly: 100 steps of 1/1000 s"), "{text}");
+    assert!(text.contains(": 100 sent, ") && text.contains(", 0 lost, "), "{text}");
+    let (json, plan) = (read(&stats), read(&out.join("plan.json")));
+    assert_eq!(between(&json, "\"values\":[", "]").split(',').filter(|v| *v == "100.0").count(), 18 * 12);
+    assert!(plan.contains(&format!("\"traffic\":{}", between(&json, "\"traffic\":", ",\"values\":"))), "{json}");
+    // the plan says why it names no artifacts
+    assert!(plan.contains("no artifacts: a coupling graph given directly"), "{plan}");
+    // nothing in it can be compared with one device
+    fails(&["run", s(&out), "--verify-single"], "E_MODE_UNSUPPORTED");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

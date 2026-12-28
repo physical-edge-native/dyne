@@ -62,7 +62,7 @@ fn run(args: &[String]) -> SplitResult<()> {
     println!("{} = {} on the data set aside, {} training steps, {took:.1} s", c.equivalence.metric, c.equivalence.value, c.equivalence.steps);
 
     // the split run on the data set aside, in the model's own order of elements
-    let all = data::samples(&c.settings.data, c.arrangement.inputs.len(), c.arrangement.outputs.len())?;
+    let all = data::samples(&c.settings.data, c.arrangement.elements_in, c.arrangement.elements_out)?;
     let (Some(train), Some(want)) = (&all.train_answers, &all.held_out_answers) else {
         return Err(bad("--data", "the pairs hold no outputs".to_string()));
     };
@@ -73,17 +73,24 @@ fn run(args: &[String]) -> SplitResult<()> {
     let run = c.run(&c.arrangement.input(&all.held_out[0]))?;
     println!("one split run: {} small models; values between neighbours (from, to, count): {:?}", c.plan.parts.len(), run.exchanged);
     println!("every exchange is between neighbours: {}", run.exchanged.iter().all(|&(a, b, _)| c.decided.are_neighbors(a, b)));
-    let outputs = c.arrangement.outputs.len();
+    let outputs = c.arrangement.elements_out;
     let mean: Vec<f64> = (0..outputs).map(|o| train.iter().map(|y| y[o]).sum::<f64>() / train.len() as f64).collect();
     let mut ranges = vec![("all outputs".to_string(), 0, outputs)];
     for (_, v) in options.iter().filter(|(k, _)| *k == "--report") {
         let range = v.split_once('=').and_then(|(name, r)| r.split_once("..").and_then(|(a, b)| Some((name.to_string(), a.parse().ok()?, b.parse().ok()?))));
         ranges.push(range.filter(|(_, a, b): &(String, usize, usize)| a < b && *b <= outputs).ok_or_else(|| bad("--report", format!("NAME=FIRST..END within the {outputs} outputs, not {v:?}")))?);
     }
-    for (name, a, b) in ranges {
-        let cut = |rows: &[Vec<f64>]| rows.iter().map(|y| y[a..b].to_vec()).collect::<Vec<_>>();
+    let mut groups: Vec<(String, Vec<usize>)> = ranges.into_iter().map(|(name, a, b)| (name, (a..b).collect())).collect();
+    let placed = c.arrangement.outputs.len() - c.arrangement.free_out;
+    if c.arrangement.free_out > 0 {
+        let of = |list: &[usize]| list.iter().copied().filter(|&e| e < outputs).collect::<Vec<_>>();
+        groups.push(("outputs with a place".to_string(), of(&c.arrangement.outputs[..placed])));
+        groups.push(("outputs without a place".to_string(), of(&c.arrangement.outputs[placed..])));
+    }
+    for (name, list) in groups {
+        let cut = |rows: &[Vec<f64>]| rows.iter().map(|y| list.iter().map(|&o| y[o]).collect()).collect::<Vec<Vec<f64>>>();
         let want = cut(want);
-        let constant = vec![mean[a..b].to_vec(); want.len()];
+        let constant = vec![list.iter().map(|&o| mean[o]).collect::<Vec<f64>>(); want.len()];
         println!("{name}: converted {:.4}, constant answer {:.4}", data::one_minus_relative_l2(&cut(&got), &want), data::one_minus_relative_l2(&constant, &want));
     }
     if let Some(out) = option("-o") {

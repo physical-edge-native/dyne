@@ -73,6 +73,17 @@ pub fn suspended_units(graph: &CouplingGraph, resource: &Resource, matcher: Opti
             }
         }
     }
+    let out = why.into_iter().enumerate().filter_map(|(u, w)| w.map(|(reason, text)| Suspended { unit: u as u64, reason, text })).collect();
+    with_tied(graph, out)
+}
+
+/// `suspended` with every unit joined to one of them by something that must not be cut: the same constraint group,
+/// or a coupling that carries raw sensor data.
+pub fn with_tied(graph: &CouplingGraph, suspended: Vec<Suspended>) -> Vec<Suspended> {
+    let mut why: Vec<Option<(String, String)>> = vec![None; graph.len()];
+    for s in suspended {
+        why[s.unit as usize] = Some((s.reason, s.text));
+    }
     // what must not be cut ties units together: constraint groups and raw data
     let mut ties: Vec<(usize, usize)> = Vec::new();
     for members in graph.groups().values() {
@@ -211,6 +222,7 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
         // (memory and bytes only: which units are exchanged does not depend on them)
         shared: Vec::new(),
         sends: Vec::new(),
+        received_in_units: false,
     };
     let mut reduced_plan = plan.clone();
     reduced_plan.suspended.clear();

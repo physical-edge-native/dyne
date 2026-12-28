@@ -40,6 +40,11 @@
 //!
 //! A path in it is relative to the file. A run with the mock clock is deterministic.
 //!
+//! A setting that has no effect in the run is refused with an error that names it: an unknown key, a value out of its
+//! range, a setting that needs another one, a device, network or unit that does not exist. An event the run ends
+//! before is reported. A problem solved by iteration (`poisson`) takes the event `stop_global_actor` and
+//! `--verify-single` only; everything else is `E_MODE_UNSUPPORTED` there.
+//!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use std::cell::RefCell;
@@ -149,7 +154,34 @@ fn number<T: std::str::FromStr>(node: &Node, name: &str, place: &str) -> Result<
 }
 
 fn seconds_ns(node: &Node, name: &str, place: &str) -> Result<Option<u64>, SplitError> {
-    Ok(number::<f64>(node, name, place)?.filter(|s| *s >= 0.0).map(|s| (s * NS_PER_S as f64).round() as u64))
+    match number::<f64>(node, name, place)? {
+        Some(s) if !(s >= 0.0 && s.is_finite()) => Err(bad(&std::format!("{place}: {name}"), std::format!("a time of 0 s or more, not {s}"))),
+        s => Ok(s.map(|s| (s * NS_PER_S as f64).round() as u64)),
+    }
+}
+
+/// The text of a setting; `E_BAD_INPUT` if it is a list or a mapping.
+fn word<'a>(node: &'a Node, name: &str, place: &str) -> Result<Option<&'a str>, SplitError> {
+    key(node, name).map(|v| text(v).ok_or_else(|| bad(&std::format!("{place}: {name} (line {})", v.line), "one value is expected, not a list or a mapping"))).transpose()
+}
+
+/// The items of a list; `E_BAD_INPUT` if the setting is something else.
+fn list_of<'a>(node: &'a Node, name: &str, place: &str) -> Result<&'a [Node], SplitError> {
+    match key(node, name) {
+        None => Ok(&[]),
+        Some(Node { value: Value::Seq(s), .. }) => Ok(s),
+        Some(v) => Err(bad(&std::format!("{place}: {name} (line {})", v.line), "a list is expected")),
+    }
+}
+
+/// `E_BAD_INPUT` if `node` is no mapping, or has a key that is not one of `known`: a setting without effect is
+/// refused, not passed over.
+fn only(node: &Node, known: &[&str], place: &str) -> Result<(), SplitError> {
+    let Value::Map(map) = &node.value else { return Err(bad(place, "a mapping is expected")) };
+    match map.iter().find(|(k, _)| !known.contains(&k.as_str())) {
+        Some((k, _)) => Err(bad(place, std::format!("{k:?} has no effect here; the keys are {}", known.join(", ")))),
+        None => Ok(()),
+    }
 }
 
 // ---- dyne partition ---------------------------------------------------------------------------------------------
@@ -192,13 +224,14 @@ fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -
 
 /// `dyne partition` with self-healing: splits, prepares the fallback plans and writes the output directory with
 /// them and with `healing.yaml`. `options` and `flags` are the command's own (the ones
-/// [`crate::commands::partition_settings`] reads), kept for `dyne run`; `actor` and what is returned are those of
-/// [`crate::commands::write_output_built`]. The fallback plans keep the JSON descriptions of all their parts.
-pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str], actor: Option<&[u8]>) -> Result<(Partitioned, String), SplitError> {
+/// [`crate::commands::partition_settings`] reads), kept for `dyne run`.
+pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> Result<Partitioned, SplitError> {
     let prepared = partition_with_fallbacks(input, devices, settings, heal)?;
-    let mut more = prepared.fallback_files();
-    more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags)));
-    crate::commands::write_output_built(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?, actor)
+    let mut more: Vec<(String, Vec<u8>)> = prepared.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
+    more.extend(prepared.fallback_modules());
+    more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
+    Ok(prepared.partitioned)
 }
 
 /// `dyne partition` without fallback plans: the ordinary split, except that with `--allow-suspended` a graph
@@ -245,6 +278,56 @@ pub fn verify_plan(dir: &Path, relative: &str) -> Result<String, SplitError> {
     Ok(std::format!("{relative}: the plan without {device} is valid: {} parts, {} interfaces\n", plan.parts.len(), plan.interfaces.len()))
 }
 
+/// Whether what the runtime file names is there: the units of its inputs, its networks, and its devices (in the
+/// device map of the directory or in one an event puts in its place). `flow`: whether the problem has a flow.
+fn check_names(rt: &Runtime, devices: &DeviceMapInput, units: usize, flow: bool) -> Result<(), SplitError> {
+    if rt.global_until.is_some() {
+        return Err(bad("runtime: stop_global_actor", "only a problem solved by iteration (poisson) has a global component that can stop alone"));
+    }
+    if let Some(k) = rt.given.iter().find(|k| k.starts_with("flow_turn_")).filter(|_| !flow) {
+        return Err(bad(&std::format!("runtime: {k}"), "it has no effect: the problem has no flow"));
+    }
+    if let Some((u, _)) = rt.inputs.iter().find(|x| x.0 >= units) {
+        return Err(bad("runtime: inputs", std::format!("there is no unit {u}; the units are 0 to {}", units.saturating_sub(1))));
+    }
+    let mut maps = std::vec![devices.map.clone()];
+    for e in &rt.events {
+        if let Action::DeviceYaml(p) = &e.action {
+            // (a map that cannot be read is an event of its own: the run goes on with the last one and reports it)
+            if let Ok(m) = read(p).and_then(|t| DeviceMapInput::from_yaml(&t)) {
+                maps.push(m.map);
+            } else if !p.exists() {
+                return Err(bad(&e.place, std::format!("there is no file {}", p.display())));
+            }
+        }
+    }
+    let network = |id: &str, place: &str| -> Result<(), SplitError> {
+        let known = maps.iter().any(|m| m.networks.iter().any(|n| n.id == id));
+        known.then_some(()).ok_or_else(|| bad(place, std::format!("there is no network {id:?}")))
+    };
+    let device = |id: &str, place: &str| -> Result<(), SplitError> {
+        let known = maps.iter().any(|m| m.devices.iter().any(|d| d.id == id));
+        known.then_some(()).ok_or_else(|| bad(place, std::format!("there is no device {id:?}")))
+    };
+    if let Some(n) = &rt.drops.network {
+        network(n, "runtime: drop_network")?;
+    }
+    for e in &rt.events {
+        match &e.action {
+            Action::Stop(d) | Action::Start(d) | Action::Hold(d, _) | Action::Beat(d, _) => device(d, &e.place)?,
+            Action::LoseMessages(n, _) | Action::Strength(n, _) => network(n, &e.place)?,
+            Action::DeviceYaml(_) => {}
+        }
+    }
+    for (n, d, place) in &rt.receivers {
+        device(d, place)?;
+        if !maps.iter().any(|m| m.networks.iter().any(|x| &x.id == n && x.devices.contains(d))) {
+            return Err(bad(place, std::format!("device {d:?} is not on the network {n:?}")));
+        }
+    }
+    Ok(())
+}
+
 // ---- dyne run --runtime -----------------------------------------------------------------------------------------
 
 /// What `dyne run` was given for a run under self-healing.
@@ -273,22 +356,28 @@ struct Event {
     at_ns: Option<u64>,
     action: Action,
     done: bool,
+    /// Where it stands in the file and what it is, for messages.
+    place: String,
 }
 
 struct Runtime {
+    /// The names of the settings the file gives.
+    given: Vec<String>,
     mock: bool,
     step_ns: u64,
     drops: Drops,
     inputs: Vec<(usize, f64)>,
     events: Vec<Event>,
-    /// `(step, unit or part, is part, fault)`.
-    faults: Vec<(u64, usize, bool, Fault)>,
+    /// `(step, unit or part, is part, fault, place)`.
+    faults: Vec<(u64, usize, bool, Fault, String)>,
+    /// `to_device` of the events that lose messages: `(network, device, place)`.
+    receivers: Vec<(String, String, String)>,
     /// An iterated solve: the global component's actor stops after so many iterations.
     global_until: Option<u64>,
 }
 
 fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, SplitError> {
-    let mut rt = Runtime { mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), global_until: None };
+    let mut rt = Runtime { given: Vec::new(), mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), receivers: Vec::new(), global_until: None };
     let Some(path) = path else { return Ok(rt) };
     let place = path.display().to_string();
     let root = yaml(path)?;
@@ -297,12 +386,19 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     if let Some((k, v)) = map.iter().find(|(k, _)| !KNOWN.contains(&k.as_str())) {
         return Err(bad(&std::format!("{place} line {}", v.line), std::format!("unknown setting {k:?}")));
     }
-    match key(&root, "clock").and_then(text) {
+    rt.given = map.iter().map(|(k, _)| k.clone()).collect();
+    if let Some(v) = word(&root, "version", &place)?.filter(|v| *v != "1") {
+        return Err(bad(&std::format!("{place}: version"), std::format!("this version of dyne reads version 1, not {v:?}")));
+    }
+    match word(&root, "clock", &place)? {
         None | Some("mock") => {}
         Some("system") => rt.mock = false,
         Some(other) => return Err(bad(&place, std::format!("clock: mock or system, not {other:?}"))),
     }
     if let Some(ns) = seconds_ns(&root, "step_s", &place)? {
+        if !rt.mock {
+            return Err(bad(&std::format!("{place}: step_s"), "it sets the mock clock's time per round and has no effect with clock: system"));
+        }
         rt.step_ns = ns.max(1);
     }
     if let Some(ns) = seconds_ns(&root, "heartbeat_interval_s", &place)? {
@@ -319,20 +415,59 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     heal.flow_turn_steps = number(&root, "flow_turn_steps", &place)?.unwrap_or(heal.flow_turn_steps);
     rt.drops.rate = number(&root, "drop_rate", &place)?.unwrap_or(0.0);
     rt.drops.seed = number(&root, "seed", &place)?.unwrap_or(0);
-    match key(&root, "drop_pattern").and_then(text) {
+    if !(0.0..=1.0).contains(&rt.drops.rate) {
+        return Err(bad(&std::format!("{place}: drop_rate"), std::format!("a number from 0 to 1, not {}", rt.drops.rate)));
+    }
+    match word(&root, "drop_pattern", &place)? {
         None => {}
         Some("every_nth") => rt.drops.every_nth = Some(number::<u64>(&root, "n", &place)?.filter(|n| *n > 0).ok_or_else(|| bad(&place, "drop_pattern: every_nth needs n, at least 1"))?),
         Some(other) => return Err(bad(&place, std::format!("drop_pattern: every_nth, not {other:?}"))),
     }
-    rt.drops.network = key(&root, "drop_network").and_then(text).map(str::to_string);
-    for i in key(&root, "inputs").map(items).unwrap_or(&[]) {
+    rt.drops.network = word(&root, "drop_network", &place)?.map(str::to_string);
+    // settings that only say how another one works
+    for (name, needs) in [("n", &["drop_pattern"][..]), ("seed", &["drop_rate"]), ("drop_network", &["drop_rate", "drop_pattern"])] {
+        if key(&root, name).is_some() && needs.iter().all(|k| key(&root, k).is_none()) {
+            return Err(bad(&std::format!("{place}: {name}"), std::format!("it has no effect without {}", needs.join(" or "))));
+        }
+    }
+    for i in list_of(&root, "inputs", &place)? {
+        only(i, &["unit", "add"], &std::format!("{place} line {}: inputs", i.line))?;
         let unit = number::<usize>(i, "unit", &place)?.ok_or_else(|| bad(&place, "an input needs unit"))?;
         rt.inputs.push((unit, number::<f64>(i, "add", &place)?.ok_or_else(|| bad(&place, "an input needs add"))?));
     }
-    for e in key(&root, "events").map(items).unwrap_or(&[]) {
+    // every kind of event with the keys that go with it
+    const EVENTS: [(&str, &[&str]); 9] = [
+        ("stop_device", &["step", "at_s"]),
+        ("start_device", &["step", "at_s"]),
+        ("hold_heartbeat", &["step", "at_s", "for_s"]),
+        ("flip_bit", &["step", "unit", "part"]),
+        ("device_yaml", &["step", "at_s"]),
+        ("lose_messages", &["step", "at_s", "network", "to_device"]),
+        ("heartbeat", &["step", "at_s", "pos", "zone"]),
+        ("observe_strength", &["step", "at_s", "network"]),
+        ("stop_global_actor", &["after_iteration"]),
+    ];
+    for e in list_of(&root, "events", &place)? {
         let at = std::format!("{place} line {}", e.line);
+        let kinds: Vec<&(&str, &[&str])> = EVENTS.iter().filter(|(k, _)| key(e, k).is_some()).collect();
+        let (kind, with) = match kinds.as_slice() {
+            [one] => **one,
+            [] => return Err(bad(&at, std::format!("an event is one of {}", EVENTS.map(|x| x.0).join(", ")))),
+            more => return Err(bad(&at, std::format!("one event holds one of {}; write them as events of their own", more.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")))),
+        };
+        let keys: Vec<&str> = std::iter::once(kind).chain(with.iter().copied()).collect();
+        only(e, &keys, &std::format!("{at}: {kind}"))?;
+        for k in keys.iter().filter(|k| **k != "pos") {
+            word(e, k, &at)?;
+        }
         let name = |k: &str| key(e, k).and_then(text).map(str::to_string);
-        if key(e, "stop_global_actor").and_then(text) == Some("true") {
+        if kind == "stop_global_actor" {
+            if name(kind).as_deref() != Some("true") {
+                return Err(bad(&std::format!("{at}: {kind}"), "true is the only value"));
+            }
+            if rt.global_until.is_some() {
+                return Err(bad(&std::format!("{at}: {kind}"), "the actor stops once; the file says so twice"));
+            }
             rt.global_until = Some(number::<u64>(e, "after_iteration", &at)?.ok_or_else(|| bad(&at, "stop_global_actor needs after_iteration"))?);
             continue;
         }
@@ -341,11 +476,19 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
         if step.is_none() && at_ns.is_none() {
             return Err(bad(&at, "an event needs step or at_s"));
         }
-        if let Some(bit) = number::<u32>(e, "flip_bit", &at)? {
+        if step.is_some() && at_ns.is_some() {
+            return Err(bad(&at, "an event has step or at_s, not both"));
+        }
+        let when = step.map_or_else(|| std::format!("at {} s", at_ns.unwrap_or(0) as f64 / NS_PER_S as f64), |s| std::format!("after step {s}"));
+        let what = std::format!("{at}: {kind} {when}");
+        if let Some(bit) = number::<u32>(e, "flip_bit", &at)?.filter(|_| kind == "flip_bit") {
+            if bit > 63 {
+                return Err(bad(&std::format!("{at}: flip_bit"), std::format!("a value has the bits 0 to 63, not {bit}")));
+            }
             let step = step.ok_or_else(|| bad(&at, "flip_bit needs step"))?;
             match (number::<usize>(e, "unit", &at)?, number::<usize>(e, "part", &at)?) {
-                (Some(u), None) => rt.faults.push((step, u, false, Fault::FlipBit(bit))),
-                (None, Some(p)) => rt.faults.push((step, p, true, Fault::FlipBit(bit))),
+                (Some(u), None) => rt.faults.push((step, u, false, Fault::FlipBit(bit), what)),
+                (None, Some(p)) => rt.faults.push((step, p, true, Fault::FlipBit(bit), what)),
                 _ => return Err(bad(&at, "flip_bit needs unit or part")),
             }
             continue;
@@ -374,9 +517,12 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
             let strength = crate::rational::Rational::parse(&v).filter(|r| *r <= crate::rational::Rational::ONE).ok_or_else(|| bad(&at, "observe_strength is a number from 0 to 1"))?;
             Action::Strength(name("network").ok_or_else(|| bad(&at, "observe_strength needs network"))?, strength)
         } else {
-            return Err(bad(&at, "an event is one of stop_device, start_device, hold_heartbeat, flip_bit, device_yaml, lose_messages, heartbeat, observe_strength"));
+            return Err(bad(&at, std::format!("{kind} cannot be read")));
         };
-        rt.events.push(Event { step, at_ns, action, done: false });
+        if let (Action::LoseMessages(net, _), Some(d)) = (&action, name("to_device")) {
+            rt.receivers.push((net.clone(), d, at.clone()));
+        }
+        rt.events.push(Event { step, at_ns, action, done: false, place: what });
     }
     Ok(rt)
 }
@@ -526,7 +672,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     // the plans made while running must continue the plan of the directory; an artifact is not part of the split
-    // (a part on a microcontroller has a module, or none)
+    // (a part on a microcontroller has a module, which `--actor` may have made from another solver)
     let without_artifacts = |p: &PartitionPlan| {
         let mut p = p.clone();
         for part in p.parts.iter_mut() {
@@ -541,7 +687,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let expect = stepper.initial();
-    let single = if args.verify_single && dir.join("problem.toml").exists() { Some(()) } else { None };
+    check_names(&rt, &devices, stepper.units(), matches!(&input, Input::Problem { file, .. } if file.kind == "advection_upwind"))?;
     let settings_ref = &settings;
     // the input the plan is made again from: the directory's, and for a flow the one with the velocity of the
     // moment once the flow has turned
@@ -572,7 +718,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     run.set_drops(rt.drops.clone());
     let n = expect.len();
     let first_part = run.plan().part_of_units(n / run.record().width.max(1))?;
-    for &(step, x, is_part, fault) in &rt.faults {
+    for &(step, x, is_part, fault, _) in &rt.faults {
         let unit = if is_part { first_part.iter().position(|&p| p == x).ok_or_else(|| bad("runtime: flip_bit", std::format!("there is no part {x}")))? } else { x };
         if unit >= first_part.len() {
             return Err(bad("runtime: flip_bit", std::format!("there is no unit {unit}")));
@@ -626,6 +772,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+    // what the file asked for and the run did not reach
+    let mut unreached: Vec<String> = events.iter().filter(|e| !e.done).map(|e| e.place.clone()).collect();
+    unreached.extend(rt.faults.iter().filter(|f| f.0 >= steps).map(|f| f.4.clone()));
     // the plans made while running, readable after the run
     let mut plans: Vec<(usize, String)> = Vec::new();
     for (k, p) in run.installed() {
@@ -655,9 +804,12 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     for w in &stats.warnings {
         std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
     }
-    if single.is_some() {
-        let Input::Problem { file, .. } = &input else { unreachable!("checked above") };
-        let b = problem_stepper(file)?;
+    for e in &unreached {
+        text += &std::format!("did not happen, the run ended before it: {e}\n");
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
+    }
+    if args.verify_single {
+        let b = model_of(dir)?.1;
         let (units, w) = (b.units(), b.width());
         let mut reference = b.initial();
         let alone = ExchangeTable { part: std::vec![0; units], parts: 1, flows: Vec::new(), interval: std::vec![1; units] };
@@ -691,6 +843,26 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     }
     let mut heal = HealSettings::default();
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    // what this run cannot do is refused by its name
+    let refuse = |what: &str| Err(SplitError::mode_unsupported("a problem solved by iteration under --runtime", std::format!("{what} is not possible yet; the run takes the event stop_global_actor and --verify-single")));
+    if let Some(k) = rt.given.iter().find(|k| !["version", "clock", "events"].contains(&k.as_str())) {
+        return refuse(&std::format!("the setting {k}"));
+    }
+    if !rt.mock {
+        return refuse("clock: system");
+    }
+    if let Some(place) = rt.events.first().map(|e| &e.place).or(rt.faults.first().map(|f| &f.4)) {
+        return refuse(&std::format!("the event {place}"));
+    }
+    if args.record.is_some() {
+        return refuse("--record");
+    }
+    if args.steps.is_some_and(|s| s != 1 && s != file.steps) {
+        return refuse("--steps other than 1 (one step is one solve)");
+    }
+    if args.verify_single && rt.global_until.is_some() {
+        return refuse("--verify-single together with stop_global_actor");
+    }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     let demand = Demand::from_graph(&graph);
     let rhs = crate::solvers::poisson_rhs(file);
@@ -724,17 +896,38 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     if let (Some(m), Some(k)) = (&message, lost) {
         std::eprintln!("{{\"code\":\"W_DEGRADED\",\"message\":{},\"details\":{{\"iteration\":{k}}}}}", Json::Str(m.clone()).to_json());
     }
+    if let Some(k) = rt.global_until.filter(|_| lost.is_none()) {
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":\"the solve ended before the event stop_global_actor after iteration {k}\",\"details\":{{\"iteration\":{}}}}}", solved.iterations);
+    }
     let mut text = std::format!(
-        "solved by iteration{}: {} sweeps, residual within the plan's tolerance: {}\n",
+        "solved by iteration{}: {} iterations, {} sweeps, residual within the plan's tolerance: {}\n",
         if has_global { " with the global component" } else { "" },
         solved.iterations,
+        solved.sweeps,
         if solved.converged { "yes" } else { "NO" }
     );
     if let Some(k) = lost {
         text += &std::format!("the global component's actor stopped after iteration {k}; the parts went on without its correction\n");
     }
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", plan.parts.len(), args.steps.unwrap_or(file.steps));
+    if args.verify_single {
+        // the reference: the same iteration with every value on one device
+        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single(&demand, &rhs, solved_tolerance(plan).0, solved_tolerance(plan).1).0 };
+        let (line, finite) = crate::commands::largest_line(&solved.values);
+        let equal = finite && single.iter().zip(&solved.values).all(|(a, b)| a.to_bits() == b.to_bits());
+        text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
+    }
     Ok(text)
+}
+
+/// The tolerance and the largest number of sweeps of a plan's iteration; the solver's defaults for one part.
+fn solved_tolerance(plan: &PartitionPlan) -> (f64, u64) {
+    for i in &plan.interfaces {
+        if let crate::plan::PerStep::UntilConverged { tolerance, max_exchanges } = i.exchange.per_step {
+            return (tolerance.to_f64(), max_exchanges.saturating_sub(1));
+        }
+    }
+    (1e-6, 9_999)
 }
 
 // ---- dyne replay ------------------------------------------------------------------------------------------------

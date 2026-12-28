@@ -361,3 +361,75 @@ fn initial_values_from_a_file_are_used_by_the_self_healing_run() {
     assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A setting of the runtime file either takes effect or is refused, and the error names it.
+#[test]
+fn a_runtime_setting_without_effect_is_refused_by_name() {
+    let dir = scratch("strict");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--recovery", "rollback", "-o", s(&out)]);
+    let file = dir.join("runtime.yaml");
+    let refused = |out: &Path, yaml: &str, named: &str, more: &[&str], code: &str| {
+        std::fs::write(&file, yaml).unwrap();
+        let mut args = vec!["run", s(out), "--runtime", s(&file)];
+        args.extend_from_slice(more);
+        let o = dyne(&args);
+        let e = text(&o.stderr);
+        assert!(!o.status.success() && e.contains(code) && e.contains(named), "{yaml:?} {more:?}: {e} {}", text(&o.stdout));
+    };
+    for (yaml, named) in [
+        ("version: 9\n", "version"),
+        ("clock: [mock]\n", "clock"),
+        ("clock: system\nstep_s: 0.1\n", "step_s"),
+        ("heartbeat_timeout_s: -1\n", "heartbeat_timeout_s"),
+        ("drop_rate: 1.5\n", "drop_rate"),
+        ("n: 5\n", "drop_pattern"),
+        ("seed: 5\n", "seed"),
+        ("drop_network: cable\n", "drop_network"),
+        ("drop_rate: 0.1\ndrop_network: nowhere\n", "nowhere"),
+        ("flow_turn_degrees: 10\n", "flow_turn_degrees"),
+        ("inputs: {unit: 0, add: 1}\n", "inputs"),
+        ("inputs:\n  - {unit: 9999, add: 1}\n", "9999"),
+        ("inputs:\n  - {unit: 0, add: 1, ad: 2}\n", "ad"),
+        ("events: {step: 1, stop_device: b}\n", "events"),
+        ("events:\n  - {step: 1, hold_heartbeat: b, for_s: 1, foor_s: 3}\n", "foor_s"),
+        ("events:\n  - {step: 1, stop_device: b, start_device: b}\n", "start_device"),
+        ("events:\n  - {step: 1, at_s: 1, stop_device: b}\n", "at_s"),
+        ("events:\n  - {step: 1, stop_device: nobody}\n", "nobody"),
+        ("events:\n  - {step: 1, stop_device: [b]}\n", "stop_device"),
+        ("events:\n  - {step: 1, flip_bit: 64, unit: 0}\n", "flip_bit"),
+        ("events:\n  - {step: 1, device_yaml: missing.yaml}\n", "missing.yaml"),
+        ("events:\n  - {step: 1, lose_messages: 2, network: nowhere}\n", "nowhere"),
+        ("events:\n  - {after_iteration: 3, stop_global_actor: true}\n", "stop_global_actor"),
+        ("events:\n  - {after_iteration: 3, stop_global_actor: false}\n", "stop_global_actor"),
+    ] {
+        refused(&out, yaml, named, &[], "E_BAD_INPUT");
+    }
+    // an event after the end is no error, but it is said
+    std::fs::write(&file, "events:\n  - {step: 90000, stop_device: b}\n  - {step: 90001, flip_bit: 1, unit: 0}\n").unwrap();
+    let o = dyne(&["run", s(&out), "--runtime", s(&file)]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("stop_device after step 90000") && text(&o.stdout).contains("flip_bit after step 90001"), "{}", text(&o.stdout));
+
+    // a solve by iteration refuses by name what it cannot do, and does the rest
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [10, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let solve = dir.join("solve");
+    ok(&["partition", s(&dir.join("poisson.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&solve)]);
+    for (yaml, named) in [
+        ("events:\n  - {step: 1, stop_device: b}\n", "stop_device"),
+        ("events:\n  - {step: 1, flip_bit: 0, unit: 1}\n", "flip_bit"),
+        ("inputs:\n  - {unit: 0, add: 1}\n", "inputs"),
+        ("drop_rate: 0.5\n", "drop_rate"),
+        ("clock: system\n", "clock"),
+    ] {
+        refused(&solve, yaml, named, &[], "E_MODE_UNSUPPORTED");
+    }
+    refused(&solve, "version: 1\n", "--record", &["--record", s(&dir.join("rec"))], "E_MODE_UNSUPPORTED");
+    refused(&solve, "version: 1\n", "--steps", &["--steps", "7"], "E_MODE_UNSUPPORTED");
+    std::fs::write(&file, "version: 1\n").unwrap();
+    let whole = ok(&["run", s(&solve), "--runtime", s(&file), "--verify-single"]);
+    assert!(whole.contains("equal to one device bit for bit: yes"), "{whole}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

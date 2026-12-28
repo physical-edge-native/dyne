@@ -690,6 +690,37 @@ pub struct GraphRun {
     pub measured: Vec<crate::exec::Measured>,
     /// What happened to the messages, in the same order.
     pub deliveries: Vec<Delivery>,
+    /// With a global component: what every part exchanged with it, part by part. Empty otherwise.
+    pub summaries: Vec<SummaryTraffic>,
+}
+
+/// What one part sent to the global component and got back from it ([`GraphRun::summaries`]).
+#[cfg(feature = "std")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryTraffic {
+    pub part: usize,
+    /// Bytes of one summary (each unit's value that a global unit reads, once) and of one correction (each global
+    /// unit's value that a unit of the part reads, once).
+    pub summary_bytes: u64,
+    pub correction_bytes: u64,
+    /// How many of each were sent.
+    pub summaries: u64,
+    pub corrections: u64,
+    /// Of the two together: arrived at a later step than they were sent for, and lost.
+    pub late: u64,
+    pub lost: u64,
+    /// The number of the newest answer the part holds at the end (see [`run_graph_realtime_with_global`]).
+    pub newest_answer: u64,
+}
+
+/// Which way a message between a part and the global component goes.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryWay {
+    /// The part's summary to the global component.
+    Up,
+    /// The global component's correction to the part.
+    Down,
 }
 
 /// The smallest number of steps after which every exchange of `table` has gone through whole periods. A run of a
@@ -716,13 +747,144 @@ pub fn whole_period(table: &ExchangeTable) -> Option<u64> {
 /// [`crate::traffic::measured_traffic_at`] turns `measured` into the plan's classes; over a multiple of
 /// [`whole_period`] steps the two agree when the plan counts its bytes right.
 ///
-/// `E_MODE_UNSUPPORTED` for a plan with a global component (its summaries have no provisional form) or for an
+/// `E_MODE_UNSUPPORTED` for a plan with a global component ([`run_graph_realtime_with_global`] runs it) or for an
 /// interface counted in flux form; `E_BAD_INPUT` for an arrival before the send step.
 #[cfg(feature = "std")]
 pub fn run_graph_realtime(plan: &crate::plan::PartitionPlan, demand: &crate::matching::Demand, steps: u64, arrival: &dyn Fn(usize, u64) -> Option<u64>) -> Result<GraphRun, SplitError> {
+    run_graph(plan, demand, steps, arrival, None)
+}
+
+/// [`whole_period`] of a plan: its exchanges and those with its global component.
+#[cfg(feature = "std")]
+pub fn whole_period_of(plan: &crate::plan::PartitionPlan, table: &ExchangeTable) -> Option<u64> {
+    let mut all = ExchangeTable { part: Vec::new(), parts: 0, flows: table.flows.clone(), interval: Vec::new() };
+    if let Some(g) = &plan.global {
+        all.flows.push(crate::exec::Flow { interface: 0, from: 0, to: 0, units: Vec::new(), period_steps: g.period_steps.max(1), phase_steps: 0 });
+    }
+    whole_period(&all)
+}
+
+/// [`run_graph_realtime`] for a plan whose global component is units of the graph (fields of the role `global`).
+///
+/// Every `global.period_steps` steps, as the plan says, every part sends its summary (the newest outputs of its
+/// units that a global unit reads) and the global component sends every part its correction (the newest outputs of
+/// the global units that a unit of the part reads). These messages are numbered by round, from 1.
+/// `summary_arrival(part, way, send step)` says when one arrives, as `arrival` does for the interfaces' messages; a
+/// part on the global component's own device can be given an arrival at the send step.
+///
+/// The provisional update of the parts' units is unchanged. A global unit puts out, at its own rate, **the number
+/// of the newest round of which it has every part's summary**: the smallest over the parts of the round of the
+/// newest summary that arrived, 0 before all have sent one. It is the smallest rule that depends on every summary:
+/// one part whose summaries are late or lost holds it back, and with nothing late it is the number of rounds.
+///
+/// Errors: as [`run_graph_realtime`]; `E_MODE_UNSUPPORTED` when the global component is not units of the graph (a
+/// coarse correction of a solver has no units to put out numbers).
+#[cfg(feature = "std")]
+pub fn run_graph_realtime_with_global(
+    plan: &crate::plan::PartitionPlan,
+    demand: &crate::matching::Demand,
+    steps: u64,
+    arrival: &dyn Fn(usize, u64) -> Option<u64>,
+    summary_arrival: &dyn Fn(usize, SummaryWay, u64) -> Option<u64>,
+) -> Result<GraphRun, SplitError> {
+    run_graph(plan, demand, steps, arrival, Some(summary_arrival))
+}
+
+/// The exchange with the global component during a run.
+#[cfg(feature = "std")]
+struct GlobalExchange {
+    period: u64,
+    is_global: Vec<bool>,
+    traffic: Vec<SummaryTraffic>,
+    /// Per part: the summaries on their way or arrived (the payload is not kept: only the round counts), and the
+    /// corrections with the global output they carry.
+    up: Vec<Channel>,
+    down: Vec<Channel>,
+}
+
+#[cfg(feature = "std")]
+impl GlobalExchange {
+    fn new(plan: &crate::plan::PartitionPlan, demand: &crate::matching::Demand, table: &ExchangeTable) -> Result<Option<GlobalExchange>, SplitError> {
+        let Some(g) = &plan.global else { return Ok(None) };
+        if g.units.is_empty() {
+            return Err(SplitError::mode_unsupported("realtime", "a coupling graph given directly runs with a provisional update, which has no solver's coarse correction for the plan's global component"));
+        }
+        let mut is_global = vec![false; demand.units.len()];
+        for u in g.units.iter().flat_map(|&(a, b)| a..=b) {
+            *is_global.get_mut(u as usize).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "global.units", format!("the graph has no unit {u}")))? = true;
+        }
+        // a value goes once per part and way, with the largest bytes of its couplings
+        let mut up: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        let mut down: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        for e in &demand.edges {
+            let key = match (is_global[e.src], is_global[e.dst]) {
+                (false, true) => up.entry((table.part[e.src], e.src)),
+                (true, false) => down.entry((table.part[e.dst], e.src)),
+                _ => continue,
+            };
+            let bytes = key.or_insert(0);
+            *bytes = (*bytes).max(e.bytes);
+        }
+        let sum = |m: &BTreeMap<(usize, usize), u64>, p: usize| m.range((p, 0)..(p + 1, 0)).map(|(_, b)| b).sum::<u64>();
+        let traffic = (0..plan.parts.len())
+            .map(|part| SummaryTraffic { part, summary_bytes: sum(&up, part), correction_bytes: sum(&down, part), summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 })
+            .collect();
+        let empty = || plan.parts.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+        Ok(Some(GlobalExchange { period: g.period_steps.max(1), is_global, traffic, up: empty(), down: empty() }))
+    }
+
+    /// The messages due at `step` leave, and those that have arrived by now are delivered. `output`: the global
+    /// units' newest output.
+    fn exchange(&mut self, step: u64, output: f64, summary_arrival: &dyn Fn(usize, SummaryWay, u64) -> Option<u64>) -> Result<(), SplitError> {
+        for (p, t) in self.traffic.iter_mut().enumerate() {
+            if step % self.period == 0 {
+                for way in [SummaryWay::Up, SummaryWay::Down] {
+                    let (channel, payload) = match way {
+                        SummaryWay::Up => {
+                            t.summaries += 1;
+                            (&mut self.up[p], Vec::new())
+                        }
+                        SummaryWay::Down => {
+                            t.corrections += 1;
+                            (&mut self.down[p], vec![output])
+                        }
+                    };
+                    match summary_arrival(p, way, step) {
+                        None => t.lost += 1,
+                        Some(at) if at < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {at}"))),
+                        Some(at) => {
+                            t.late += u64::from(at > step);
+                            channel.pending.push((at, step, payload));
+                        }
+                    }
+                }
+            }
+            self.up[p].deliver(step);
+            self.down[p].deliver(step);
+            if let Some((_, answer)) = &self.down[p].latest {
+                t.newest_answer = answer[0] as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest round of which every part's summary is there.
+    fn complete_round(&self) -> f64 {
+        self.up.iter().map(|c| c.latest.as_ref().map_or(0, |(sent, _)| sent / self.period + 1)).min().unwrap_or(0) as f64
+    }
+}
+
+#[cfg(feature = "std")]
+fn run_graph(
+    plan: &crate::plan::PartitionPlan,
+    demand: &crate::matching::Demand,
+    steps: u64,
+    arrival: &dyn Fn(usize, u64) -> Option<u64>,
+    summary_arrival: Option<&dyn Fn(usize, SummaryWay, u64) -> Option<u64>>,
+) -> Result<GraphRun, SplitError> {
     let no = |why: &str| SplitError::mode_unsupported("realtime", format!("a coupling graph given directly runs with a provisional update, which has no {why}"));
-    if plan.global.is_some() {
-        return Err(no("summaries for the plan's global component"));
+    if plan.global.is_some() && summary_arrival.is_none() {
+        return Err(no("summaries for the plan's global component unless their arrival is given (run_graph_realtime_with_global)"));
     }
     if plan.interfaces.iter().any(|i| i.exchange.form == crate::plan::Form::Flux) {
         return Err(no("fluxes, and the plan counts an interface in flux form"));
@@ -757,7 +919,14 @@ pub fn run_graph_realtime(plan: &crate::plan::PartitionPlan, demand: &crate::mat
     let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
     let mut stale_run = vec![0u64; table.flows.len()];
     let mut values = vec![0.0f64; demand.units.len()];
+    let mut global = GlobalExchange::new(plan, demand, &table)?;
+    let is_global: Vec<bool> = global.as_ref().map_or(vec![false; values.len()], |g| g.is_global.clone());
+    // the global units' newest output: that of the one updated last (they all follow the same rule)
+    let mut output = 0.0f64;
     for step in 0..steps {
+        if let (Some(g), Some(when)) = (global.as_mut(), summary_arrival) {
+            g.exchange(step, output, when)?;
+        }
         for (i, f) in table.flows.iter().enumerate() {
             let period = f.period_steps.max(1);
             if step % period == f.phase_steps {
@@ -786,11 +955,17 @@ pub fn run_graph_realtime(plan: &crate::plan::PartitionPlan, demand: &crate::mat
                 }
             }
         }
-        for (x, &i) in values.iter_mut().zip(&interval) {
+        let round = global.as_ref().map_or(0.0, GlobalExchange::complete_round);
+        for (u, (x, &i)) in values.iter_mut().zip(&interval).enumerate() {
             if (step + 1) % i.max(1) == 0 {
-                *x += 1.0;
+                if is_global[u] {
+                    *x = round;
+                    output = round;
+                } else {
+                    *x += 1.0;
+                }
             }
         }
     }
-    Ok(GraphRun { steps, values, measured, deliveries })
+    Ok(GraphRun { steps, values, measured, deliveries, summaries: global.map_or(Vec::new(), |g| g.traffic) })
 }

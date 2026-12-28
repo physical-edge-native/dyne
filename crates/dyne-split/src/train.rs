@@ -493,24 +493,24 @@ pub fn sgd_step_split_with(
 ///
 /// With `b` the bytes of one value of the network's format (8, or 4 for a network computed in 32 bits):
 /// - An input unit: `b * batch`, its value for every sample of the batch.
-/// - A row with `n_in` inputs, below a layer of `n_above` rows (0 for the last layer):
+/// - A row with `n_in` inputs:
 ///   - its weights and bias, `b * (n_in + 1)`;
 ///   - their gradients, `b * (n_in + 1)`;
 ///   - the optimizer's state, `b * (n_in + 1)` times [`Optimizer::state_per_weight`] (0 for stochastic gradient
 ///     descent, 1 for momentum, 2 for Adam);
 ///   - the values kept for the backward pass, its sum and its value for every sample: `2 * b * batch`;
-///   - while one sample's backward pass runs, its delta and the gradient terms it may be sent from the layer
-///     above: `b + b * n_above` (the largest case, every row above on another device).
+///   - while one sample's backward pass runs, the running sum of the gradient terms it is sent from the layer
+///     above, and its delta: `2 * b`. The terms are not kept: the rows above send theirs in increasing row
+///     order, and each is added when it arrives, which is the order one device adds them in.
 ///
 /// Values a device receives from the layer below are not in this figure: the matcher adds them from the graph's
 /// couplings, as for inference.
 pub fn training_unit_memory(net: &Network, batch: u64, optimizer: Optimizer) -> Vec<u64> {
     let b = net.arithmetic.format.bytes();
     let mut out = vec![b * batch; net.layers.first().map_or(0, |l| l.n_in)];
-    for (l, ly) in net.layers.iter().enumerate() {
-        let n_above = net.layers.get(l + 1).map_or(0, |a| a.n_out) as u64;
+    for ly in net.layers.iter() {
         let weights = b * (ly.n_in as u64 + 1);
-        let row = weights * (2 + optimizer.state_per_weight()) + 2 * b * batch + b + b * n_above;
+        let row = weights * (2 + optimizer.state_per_weight()) + 2 * b * batch + 2 * b;
         out.extend(core::iter::repeat_n(row, ly.n_out));
     }
     out
@@ -530,13 +530,18 @@ pub fn training_unit_compute(net: &Network) -> Vec<u64> {
 /// The coupling graph of the network for the task "train": the graph of [`crate::entries::dense_network`] with
 /// - every unit's memory replaced by [`training_unit_memory`],
 /// - every unit's work replaced by [`training_unit_compute`] (forward and backward),
-/// - for every coupling its reverse added, with the same strength and one value of the format: the gradient that
-///   goes back along it. A plan made from this graph has both directions on every interface and counts both.
+/// - every coupling's bytes multiplied by the batch: one update of the graph is one step over the batch,
+/// - for every coupling from a row its reverse added, with the same strength and bytes: the gradient that goes back
+///   along it (none goes to the network's inputs),
+/// - for every row that has both, the list of what it sends ([`crate::coupling::Sends`]): its value, once to every
+///   device that reads it, and one gradient term per weight, as [`TrainGuarantee::BitExact`] needs
+///   ([`TrainGuarantee::Deterministic`] sends one sum per device and receiving unit, which is less: how much less
+///   depends on the split, and the graph does not say it).
 ///
-/// Splitting this graph over a device map keeps each device within its memory for training, or stops with
-/// `E_INFEASIBLE_MEMORY`. A plan counts a direction by the distinct sending units; the step itself sends one
-/// gradient term per weight that crosses ([`sgd_step_split`]) or one per device and unit
-/// ([`TrainGuarantee::Deterministic`]); what a step really sent is put on the plan by [`sgd_step_on_plan`].
+/// A plan made from this graph therefore counts the bytes a step sends ([`sgd_step_split`]), forward and backward
+/// together, and splitting it over a device map keeps each device within its memory for training, or stops with
+/// `E_INFEASIBLE_MEMORY`. The units' memory holds the gradient terms they receive, so split it with
+/// [`crate::plan::PlanOptions::received_in_units`], as [`partition_for_training`] does.
 pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: u64, optimizer: Optimizer) -> SplitResult<crate::coupling::CouplingGraph> {
     net.check()?;
     if batch == 0 {
@@ -550,30 +555,36 @@ pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: 
         u.memory = memory[u.id as usize];
         u.compute = compute[u.id as usize];
     }
-    // backward: a row sends every unit it reads the term `w * delta` of that weight, a number of its own for each,
-    // so its values are listed by reader; the network's inputs have no error to compute and are sent none
-    let n_in = net.layers[0].n_in as u64;
-    let mut couplings = inference.couplings().to_vec();
-    let mut above: Vec<(u64, u64)> = Vec::new(); // (row, unit of the layer above that reads its value)
-    let mut sends: Vec<crate::coupling::Sends> = Vec::new();
-    for c in inference.couplings().iter().filter(|c| c.src >= n_in) {
-        let mut back = c.clone();
-        (back.src, back.dst) = (c.dst, c.src);
-        sends.push(crate::coupling::Sends::of_units(back.src, back.bytes, [back.dst]));
-        couplings.push(back);
-        above.push((c.src, c.dst));
+    let value = net.arithmetic.format.bytes();
+    let first_row = net.layers[0].n_in as u64; // units before it are the inputs
+    let bytes = value.checked_mul(batch).ok_or_else(|| SplitError::bad_input("batch", "too many bytes in a step"))?;
+    let mut couplings = Vec::with_capacity(2 * inference.couplings().len());
+    // what every row sends back, one term per unit it reads, and who reads its value
+    let mut readers: Vec<Vec<u64>> = vec![Vec::new(); inference.len()];
+    let mut terms: Vec<(u64, u64)> = Vec::new();
+    for c in inference.couplings() {
+        let forward = crate::coupling::Coupling { bytes, ..c.clone() };
+        if c.src >= first_row {
+            couplings.push(crate::coupling::Coupling { src: c.dst, dst: c.src, ..forward.clone() });
+            terms.push((c.dst, c.src));
+            readers[c.src as usize].push(c.dst);
+        }
+        couplings.push(forward);
     }
-    // a row that sends terms down and is read by the layer above lists that value too: one for all its readers
-    let value = inference.couplings().first().map_or(0, |c| c.bytes);
-    let last_hidden = net.layers.len() > 2;
-    above.sort_unstable();
-    for of_row in above.chunk_by(|a, b| a.0 == b.0) {
-        let first_layer = of_row[0].0 < n_in + net.layers[0].n_out as u64;
-        if last_hidden && !first_layer {
-            sends.push(crate::coupling::Sends::of_units(of_row[0].0, value, of_row.iter().map(|r| r.1)));
+    let mut sends = Vec::with_capacity(terms.len());
+    let mut sends_terms = vec![false; inference.len()];
+    for &(row, to) in &terms {
+        sends_terms[row as usize] = true;
+        sends.push(crate::coupling::Sends::of_units(row, bytes, [to]));
+    }
+    for (u, mut to) in readers.into_iter().enumerate() {
+        if sends_terms[u] && !to.is_empty() {
+            to.sort_unstable();
+            sends.push(crate::coupling::Sends::of_units(u as u64, bytes, to));
         }
     }
-    Ok(crate::coupling::CouplingGraph::new(inference.fields().to_vec(), units, couplings)?.with_sends(sends)?)
+    let graph = crate::coupling::CouplingGraph::new(inference.fields().to_vec(), units, couplings)?;
+    Ok(if sends.is_empty() { graph } else { graph.with_sends(sends)? })
 }
 
 /// What a whole network keeps in training, in bytes, by kind: the sum of [`training_unit_memory`] over the units,
@@ -588,7 +599,7 @@ pub struct TrainingMemory {
     pub optimizer_state: u64,
     /// The values kept for the backward pass, for the whole batch (inputs, sums and values of the rows).
     pub activations: u64,
-    /// What one sample's backward pass needs besides: deltas and the gradient terms received.
+    /// What one sample's backward pass needs besides: every row's delta and the running sum of its gradient terms.
     pub backward_pass: u64,
 }
 
@@ -604,14 +615,13 @@ pub fn training_memory(net: &Network, batch: u64, optimizer: Optimizer) -> Train
     let b = net.arithmetic.format.bytes();
     let mut m = TrainingMemory { weights: 0, gradients: 0, optimizer_state: 0, activations: 0, backward_pass: 0 };
     m.activations += b * batch * net.layers.first().map_or(0, |l| l.n_in) as u64;
-    for (l, ly) in net.layers.iter().enumerate() {
-        let n_above = net.layers.get(l + 1).map_or(0, |a| a.n_out) as u64;
+    for ly in net.layers.iter() {
         let (rows, weights) = (ly.n_out as u64, b * (ly.n_in as u64 + 1));
         m.weights += rows * weights;
         m.gradients += rows * weights;
         m.optimizer_state += rows * weights * optimizer.state_per_weight();
         m.activations += rows * 2 * b * batch;
-        m.backward_pass += rows * (b + b * n_above);
+        m.backward_pass += rows * 2 * b;
     }
     m
 }
@@ -631,7 +641,7 @@ pub fn partition_for_training(
 ) -> SplitResult<crate::plan::Partitioned> {
     use crate::error::{ErrorCode, Json};
     let graph = training_graph(net, rate_hz, batch, optimizer)?;
-    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { task: "train".to_string(), ..Default::default() }) {
+    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { task: "train".to_string(), received_in_units: true, ..Default::default() }) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
             let m = training_memory(net, batch, optimizer);
             if let Json::Object(map) = &mut e.details {

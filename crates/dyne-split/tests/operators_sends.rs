@@ -142,5 +142,8 @@ fn the_graph_carries_the_list_in_its_text_and_in_training() {
     assert_eq!(c.graph.sends().iter().map(|s| s.bytes).sum::<u64>(), c.sends.iter().map(|s| s.bytes).sum::<u64>());
     assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&c.graph)).unwrap(), c.graph);
     let t = dyne_split::optrain::training_coupling(&g, &options(Grain::Along { axis: 1 }), dyne_split::train::Optimizer::Sgd).unwrap();
-    assert_eq!(t.graph.sends(), c.graph.sends());
+    // training sends the same values forward, and more (tests/train_traffic.rs)
+    for f in c.graph.sends() {
+        assert!(t.graph.sends().iter().any(|s| s.src == f.src && s.readers == f.readers && s.bytes >= f.bytes), "{f:?}");
+    }
 }

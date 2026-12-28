@@ -1,7 +1,7 @@
 # Public models converted into small models that talk only to their neighbours
 
-Status: 2026-12-28. Depth Anything 3 small and the mesh processor of GraphCast (not the whole of GraphCast) are
-converted; SmolVLA is not yet.
+Status: 2026-12-28. Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
+GraphCast (not the whole of GraphCast) are converted.
 Written by an AI assistant (Claude Code) for issue #561.
 
 The conversion (`dyne_split::sn`) replaces a model by small models, one per device, that read the values of
@@ -100,28 +100,82 @@ joint" does, because a conversion sees only the model's inputs and outputs:
 | pixels of a camera image | the image patch (16 x 16 pixels) |
 | `lang_tokens`, `lang_mask`, `timestep` | none: inputs of the global model |
 
-What stands in the way:
+What this means:
 
 1. **The body is not in the checkpoint.** Which joint a number belongs to, and which joints are connected, must be
    declared by the user, for example from the robot's MJCF file.
 2. **Places of different kinds.** A joint has 51 inputs and 50 outputs, an image patch 768 inputs and no output.
-   The conversion asks for the same numbers at every place and stops with `E_BAD_INPUT`. It would have to
-   allow places without outputs, and tell the shared functions which kind of place they compute.
+   With `--uneven-places` the conversion fills up the shorter places and gives every place a mark of its kind. The
+   functions stay shared by both kinds. Without the option it stops with `E_BAD_INPUT`.
 3. **The picture reaches the joints through summaries only.** No joint is a neighbour of an image patch, so what
    the cameras see arrives as at most eight averages per small model. That follows from the definition of the
-   converted model, not from the code. A poor result is to be expected and would say something about the
-   definition.
+   converted model, not from the code.
 
 The other reading, places = the 50 time steps in a row, fits the tokens and needs no body, but then devices would
 divide time, not the robot, and points 2 and 3 remain for the pictures.
 
+### The conversion
+
+The whole graph of `dyne_export.smolvla` (three images of 512 x 512 pixels, 48 words, one denoising step), checked
+against PyTorch, on 8 devices: 3,072 patches and 6 joints. **The body was assumed**: six joints in a row, in the order
+of the numbers. **The inputs are not a robot's**: crops of the photographs above, random words, normal random states
+and actions (`dyne_export.smolvla_pairs`). 35 pairs train, 5 are set aside. 50 steps of 4 pairs, 6 minutes on one
+thread, while other work ran.
+
+| answer | the joints' velocities | the padding's | all outputs |
+|---|---:|---:|---:|
+| converted model | 0.129 | -0.034 | -0.013 |
+| constant | 0.017 | -0.012 | -0.008 |
+| 1.41 times the noisy action (one number fitted on the training pairs) | 0.469 | | |
+
+Kind `structure_native`, all four conditions true; the written directory runs split with the bits of one device.
+**One fitted number does far better than the converted model.** The run shows that the procedure works on this
+model, and nothing about its use for a robot.
+
+```text
+python -m dyne_export.smolvla_pairs --model exported/smolvla/model.onnx --out smolp --images A --held-out-images B \
+    --joints 6 --body 0-1,1-2,2-3,3-4,4-5 --samples 40
+cargo run --release -p dyne-split --example convert_recorded -- --devices 8 --places-file smolp/places.txt \
+    --elements-file smolp/elements.txt --uneven-places --data smolp/pairs.npy --metric-threshold none \
+    --max-steps 50 --batch 4 -o out/
+```
+
+The words are read as plain numbers (their position in the vocabulary), scaled by their deviation. A number says
+nothing about a word's meaning, so the converted model cannot follow an instruction.
+
+## pi0
+
+One denoising step of `lerobot/pi0_base` (revision `6e245399`, about 3.3 billion parameters), with places by the same
+rule: 768 patches of 14 x 14 pixels in three images and 6 joints. Of the 32 state and action values the first six
+were taken as joints, in a row; **the base model does not say what they are**. The same synthetic inputs as above.
+
+The pairs are PyTorch's: 24 of them in under 6 minutes on a machine of 15 GB, with the weights mapped from the file.
+The ONNX export of pi0 was not used and has not been checked against PyTorch, because ONNX Runtime needs more memory
+for it. 21 pairs train, 3 are set aside; 8 devices, 50 steps of 4 pairs, 34 seconds.
+
+| answer | the joints' velocities | the padding's | all outputs |
+|---|---:|---:|---:|
+| converted model | 0.219 | -0.212 | -0.155 |
+| constant | -0.025 | -0.039 | -0.037 |
+| 1.57 times the noisy action (one number fitted on the training pairs) | 0.472 | | |
+
+Kind `structure_native`, all four conditions true. The reading is SmolVLA's: the procedure runs to the end, one
+fitted number does far better, and three pairs are too few for more than that.
+
+```text
+python -m dyne_export.smolvla_pairs --pi0-checkpoint pi0_base-dir --out pi0p --images A --held-out-images B \
+    --joints 6 --body 0-1,1-2,2-3,3-4,4-5 --samples 24
+```
+
+The weights come under the terms of their base model (licence tag `gemma`); neither they nor the pairs are passed on.
+
 ## Limits
 
 - One round of exchange, weights shared by all places, a trained part of one hidden layer of 32: the defaults.
-- `sn::run::run_dir` runs a converted directory split, one thread per small model with its own files. Both
-  models above, converted from their ONNX files (`sn::command::from_onnx_file`), ran so on one input of the real
-  model, with the bits of the same converted model on one device, and with the same kind and conditions as from the
-  pairs alone. `dyne run` does not call it yet.
+- `dyne run` runs a converted directory split, one thread per small model with its own files (`sn::run`). All four
+  models above ran so, with the bits of the same converted model on one device: GraphCast's processor, Depth Anything
+  3 and SmolVLA on one input of the real model (SmolVLA also after a shorter conversion by `dyne partition` from its ONNX file), pi0 on
+  random numbers. One device means the same converted model, not the original.
 - Dyne does not read the exported GraphCast processor as a graph of operators (a `Mul` of stored values only); the
   conversion does not need that.
-- Few, related samples in both cases. No statement about quality on other weather or other images follows.
+- Few, related samples in every case. No statement about quality on other inputs follows.

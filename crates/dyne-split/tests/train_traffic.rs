@@ -1,0 +1,125 @@
+//! What a training step sends is in the training graph (issue #561): for any assignment of units to parts, the
+//! bytes the graph gives between two parts are the bytes the split step sends.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+mod common;
+
+use common::*;
+use dyne_split::onnx_run::{Dtype, Tensor};
+use dyne_split::opcoupling::{coupling_graph, Grain, Options};
+use dyne_split::opgraph::OpGraph;
+use dyne_split::oprun::sgd_step_split;
+use dyne_split::optrain::{training_coupling, training_coupling_with_blocks};
+use dyne_split::rational::Rational;
+use dyne_split::train::Optimizer;
+use dyne_split::train_traffic::bytes_between;
+
+fn graph(bytes: Vec<u8>) -> OpGraph {
+    OpGraph::from_onnx(&bytes, &[]).unwrap()
+}
+
+/// A convolution with a bias, a rectifier, a pooling and a dense layer, on a batch of two.
+fn image(pool: &str) -> Vec<u8> {
+    let constants = [tensor("w", &[3, 2, 3, 3], &numbers(1, 54), false), tensor("b", &[3], &numbers(2, 3), false), tensor("d", &[2, 12], &numbers(3, 24), false), tensor("e", &[2], &numbers(4, 2), false)];
+    let nodes = [
+        node("Conv", &["x", "w", "b"], "c", &[ints_attr("pads", &[1, 1, 1, 1])]),
+        node("Relu", &["c"], "r", &[]),
+        node(pool, &["r"], "p", &[ints_attr("kernel_shape", &[2, 2]), ints_attr("strides", &[2, 2])]),
+        node("Flatten", &["p"], "f", &[]),
+        node("Gemm", &["f", "d", "e"], "y", &[int_attr("transB", 1)]),
+    ];
+    model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[Some(2), Some(2), Some(4), Some(4)] }], &["y"], false, 20)
+}
+
+/// One attention head: three projections of the same tokens, a product, a softmax, a product, a sum with the
+/// input and a square of the result (an element read twice by one product).
+fn attention() -> Vec<u8> {
+    let w = |name: &str, seed| tensor(name, &[4, 4], &numbers(seed, 16), false);
+    let nodes = [
+        node("MatMul", &["x", "wq"], "q", &[]),
+        node("MatMul", &["x", "wk"], "k", &[]),
+        node("MatMul", &["x", "wv"], "v", &[]),
+        node("Transpose", &["k"], "kt", &[ints_attr("perm", &[0, 2, 1])]),
+        node("MatMul", &["q", "kt"], "s", &[]),
+        node("Softmax", &["s"], "a", &[int_attr("axis", -1)]),
+        node("MatMul", &["a", "v"], "h", &[]),
+        node("Add", &["h", "x"], "z", &[]),
+        node("Mul", &["z", "z"], "y", &[]),
+    ];
+    model_with(&nodes, &[w("wq", 1), w("wk", 2), w("wv", 3)], &[Input { name: "x", int: false, dims: &[Some(1), Some(3), Some(4)] }], &["y"], false, 20)
+}
+
+fn values(g: &OpGraph, of: &[usize], seed: u64) -> Vec<Tensor> {
+    of.iter()
+        .enumerate()
+        .map(|(k, &v)| Tensor { name: String::new(), dtype: Dtype::F32, dims: g.values[v].dims.clone(), data: numbers(seed + k as u64, g.values[v].len()).iter().map(|&x| x as f32 as f64).collect() })
+        .collect()
+}
+
+/// Assignments of `n` units to `parts` parts: runs, and scattered ones.
+fn assignments(n: usize, parts: usize) -> Vec<Vec<usize>> {
+    let mut out = vec![(0..n).map(|u| u * parts / n).collect::<Vec<_>>(), (0..n).map(|u| u % parts).collect()];
+    for seed in 1..4usize {
+        out.push((0..n).map(|u| (u * 7919 + seed * 104_729).wrapping_mul(2_654_435_761) / 65_536 % parts).collect());
+    }
+    out
+}
+
+fn check(g: &OpGraph, grain: Grain, exact: bool) {
+    let mut options = Options::new(Rational::ONE);
+    options.grain = grain;
+    let c = training_coupling(g, &options, Optimizer::Sgd).unwrap();
+    let (x, t) = (values(g, &g.inputs, 7), values(g, &g.outputs, 8));
+    for parts in [2, 3, 5] {
+        for part in assignments(c.graph.len(), parts) {
+            let step = sgd_step_split(g, &c.device_of_point(&part).unwrap(), &x, &t, 0.01).unwrap();
+            let counted = bytes_between(&c.graph, &part, parts);
+            for a in 0..step.devices {
+                for b in 0..step.devices {
+                    let k = a * step.devices + b;
+                    let sent = step.forward_bytes[k] + step.backward_bytes[k] + step.update_bytes[k];
+                    let said = counted[a * parts + b];
+                    assert!(if exact { said == sent } else { said >= sent }, "{grain:?}, {parts} parts, {a} to {b}: the graph says {said}, the step sent {sent}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_graph_counts_what_the_split_step_sends() {
+    let average = graph(image("AveragePool"));
+    let head = graph(attention());
+    check(&average, Grain::Element, true);
+    check(&average, Grain::Along { axis: 2 }, true);
+    check(&head, Grain::Element, true);
+    check(&head, Grain::Along { axis: 1 }, true);
+    // the largest of a window gets the whole gradient: which one is known only in the run, so every part with a
+    // candidate is counted
+    let largest = graph(image("MaxPool"));
+    check(&largest, Grain::Element, false);
+}
+
+#[test]
+fn the_forward_couplings_stay_and_shared_weights_join_units() {
+    let g = graph(image("AveragePool"));
+    let options = Options::new(Rational::ONE);
+    let (inference, training) = (coupling_graph(&g, &options).unwrap(), training_coupling(&g, &options, Optimizer::Adam).unwrap());
+    for c in inference.graph.couplings() {
+        let same = training.graph.coupling(c.src, c.dst).expect("a forward coupling");
+        assert_eq!((same.strength(), same.kind), (c.strength(), c.kind));
+        assert!(same.bytes >= c.bytes);
+        // the way back is there, unless the value is one of the model's inputs
+        let from_input = (c.src as usize) < g.values[g.inputs[0]].len();
+        assert_eq!(training.graph.coupling(c.dst, c.src).is_some(), !from_input);
+    }
+    // the convolution's points are not joined in inference; in training they are, through the kernel
+    let first = g.values[g.inputs[0]].len() as u64;
+    assert!(inference.graph.coupling(first, first + 1).is_none());
+    let joined = training.graph.coupling(first, first + 1).expect("the kernel's home and another reader");
+    assert!(joined.strength().is_zero() && joined.bytes > 0);
+    // the graph survives its file, and with blocks the forward couplings stay blocks
+    assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&training.graph)).unwrap(), training.graph);
+    assert!(!training_coupling_with_blocks(&g, &options, Optimizer::Adam).unwrap().graph.blocks().is_empty());
+}

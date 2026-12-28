@@ -549,6 +549,9 @@ pub struct PlanOptions {
     pub substeps: u64,
     /// The same per unit, for each part's `substeps`; empty without local time steps.
     pub unit_substeps: Vec<u32>,
+    /// The units' memory in the graph already holds what they receive of values the graph lists (`sends`), as in
+    /// [`crate::train::training_graph`]: see [`Demand::received_in_units`].
+    pub received_in_units: bool,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -579,6 +582,7 @@ impl Default for PlanOptions {
             realtime_tolerance: None,
             substeps: 1,
             unit_substeps: Vec::new(),
+            received_in_units: false,
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -1916,6 +1920,12 @@ pub struct Partitioned {
     pub plan: PartitionPlan,
     /// `(relative path, content)` of every part's description.
     pub artifacts: Vec<(String, String)>,
+    /// `(relative path, bytes)` of the modules that are the artifacts of parts on microcontrollers
+    /// ([`crate::part_module::add_modules`]).
+    pub modules: Vec<(String, Vec<u8>)>,
+    /// For a model of operators: the coupling graph that was split, with the unit of every point.
+    #[cfg(feature = "std")]
+    pub operators: Option<std::sync::Arc<crate::opcoupling::OpCoupling>>,
     /// The canonical `resource.yaml` the split was made against.
     pub resource_yaml: String,
     pub matching: Matching,
@@ -1970,15 +1980,14 @@ pub fn partition_graph(
     let device_graph = resource.graph_with(&settings.sharing);
     let supply = Supply::from_device_graph(&device_graph);
     let mut demand = Demand::from_graph(graph);
+    demand.received_in_units = options.received_in_units;
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
         f.flux_form = f.flux_form || options.flux_form;
     }
     let direct = provenance.given_directly;
     if direct {
-        for e in demand.edges.iter_mut() {
-            e.span = 1;
-        }
+        demand.edges.edit(|e| e.span = 1);
     }
     let mut matching = crate::matching::match_split(&demand, &supply, settings);
     let mut supply = supply;
@@ -2014,11 +2023,12 @@ pub fn partition_graph(
     options.stability = provenance.stability.clone();
     if direct {
         options.artifacts = false;
+        options.analysis.notes.push("no artifacts: a coupling graph given directly comes without the model they would be made from".to_string());
         options.stability = Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, resource_yaml, matching, demand, supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2266,17 +2276,28 @@ pub fn partition_instance(
 }
 
 impl Partitioned {
-    /// Writes `plan.json`, the parts' descriptions and `resource.yaml` under `dir`. Everything is written to a
-    /// staging directory first and moved into place at the end, so a failure leaves nothing behind (REQ-ERR-2).
+    /// Writes `plan.json`, every file the plan names (the parts' descriptions and modules) and `resource.yaml` under
+    /// `dir`. Everything is written to a staging directory first and moved into place at the end, so a failure
+    /// leaves nothing behind (REQ-ERR-2).
     #[cfg(feature = "std")]
     pub fn write(&self, dir: impl AsRef<std::path::Path>) -> Result<(), SplitError> {
         let staged = crate::error::StagedDir::begin(dir)?;
+        self.write_into(&staged)?;
+        staged.commit()
+    }
+
+    /// The files of [`Partitioned::write`], into a directory that a caller adds more to
+    /// ([`crate::commands::write_output_files`]): the one place that knows which files a plan names.
+    #[cfg(feature = "std")]
+    pub fn write_into(&self, staged: &crate::error::StagedDir) -> Result<(), SplitError> {
         staged.write("plan.json", self.plan.to_json().as_bytes())?;
         for (path, text) in &self.artifacts {
             staged.write(path, text.as_bytes())?;
         }
-        staged.write("resource.yaml", self.resource_yaml.as_bytes())?;
-        staged.commit()
+        for (path, bytes) in &self.modules {
+            staged.write(path, bytes)?;
+        }
+        staged.write("resource.yaml", self.resource_yaml.as_bytes())
     }
 }
 

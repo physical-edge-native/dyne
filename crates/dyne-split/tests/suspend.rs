@@ -498,3 +498,229 @@ fn a_second_loss_while_the_global_component_is_away_does_not_stop_the_run() {
         assert!(run.stats().degraded.iter().all(|d| d.until_step.is_some()));
     }
 }
+
+/// Two site computers and a cloud device behind a slow way. Units 0..3: a light chain; from 3 on: units with slow
+/// couplings to the chain and the given work.
+fn site_with_slow_units(work: &[u64]) -> CouplingGraph {
+    let rate = Rational::new(10, 1).unwrap();
+    let mut units: Vec<Unit> = (0..3).map(|u| Unit::new(u, 0, 1_000, 64, rate)).collect();
+    let mut couplings = Vec::new();
+    let mut both = |a: u64, b: u64, seconds: u128| {
+        for (x, y) in [(a, b), (b, a)] {
+            couplings.push(Coupling::new(x, y, Rational::new(1, 4).unwrap(), Timescale::Seconds(Rational::new(seconds, 10).unwrap()), Kind::Info, 8));
+        }
+    };
+    both(0, 1, 1);
+    both(1, 2, 1);
+    for (i, &w) in work.iter().enumerate() {
+        units.push(Unit::new(3 + i as u64, 0, w, 64, rate));
+        both(2, 3 + i as u64, 100);
+    }
+    CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, couplings).unwrap()
+}
+
+const SITE: &str = "networks:\n  - {id: lan, kind: wired, devices: [gate, box]}\n  - {id: uplink, kind: wired, latency_s: 0.05, devices: [UPLINK, far]}\ndevices:\n  - {id: gate, class: cpu}\n  - {id: box, class: cpu}\n  - {id: far, class: gpu, location: cloud}\n";
+
+fn realtime_settings() -> PartitionSettings {
+    let mut settings = PartitionSettings::default();
+    settings.set("mode", "realtime").unwrap();
+    settings.set("deadline_s", "0.1").unwrap();
+    settings
+}
+
+fn waiting(plan: &dyne_split::plan::PartitionPlan) -> Vec<(u64, &str)> {
+    plan.suspended.iter().map(|s| (s.0, s.1.as_str())).collect()
+}
+
+/// What was placed in the cloud and no device on site finishes in time waits when the cloud is lost. It is a loss,
+/// not a first split: nobody has to allow it, and it is no single point of failure.
+#[test]
+fn a_slow_heavy_unit_waits_when_the_cloud_is_lost() {
+    let input = Input::Graph { graph: site_with_slow_units(&[10_000_000_000]) };
+    let settings = realtime_settings();
+    let heal = HealSettings::default();
+    let devices = DeviceMapInput::from_yaml(&SITE.replace("UPLINK", "gate, box")).unwrap();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let plan = &prepared.partitioned.plan;
+    assert!(plan.suspended.is_empty() && prepared.single_points.is_empty());
+    assert!(plan.parts.iter().any(|p| p.device == "far" && p.units == [(3, 3)]), "{}", plan.to_json());
+    for f in &prepared.fallbacks {
+        let p = &f.partitioned.plan;
+        let lost = f.failed_device == "far";
+        assert_eq!(waiting(p), if lost { vec![(3, "deadline")] } else { vec![] }, "{}", f.failed_device);
+        assert_eq!(p.decisions.iter().any(|d| d.rule == "W_DEGRADED"), lost);
+        p.verify(&f.partitioned.demand).unwrap();
+    }
+    assert_eq!(prepared.fallbacks.len(), 3);
+    // the way to the cloud leads over the gateway alone: its loss cuts the cloud off as well
+    let behind = DeviceMapInput::from_yaml(&SITE.replace("UPLINK", "gate")).unwrap();
+    let prepared = partition_with_fallbacks(&input, &behind, &settings, &heal).unwrap();
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "gate").unwrap();
+    assert_eq!(waiting(&f.partitioned.plan), [(3, "deadline")]);
+    assert_eq!((f.partitioned.plan.parts.len(), f.unreachable.as_slice()), (1, &["far".to_string()][..]));
+    // a first split without the cloud still says what is wrong
+    let alone = "networks:\n  - {id: lan, kind: wired, devices: [gate, box]}\ndevices:\n  - {id: gate, class: cpu}\n  - {id: box, class: cpu}\n";
+    assert_eq!(partition_with_fallbacks(&input, &DeviceMapInput::from_yaml(alone).unwrap(), &settings, &heal).unwrap_err().code.as_str(), "E_INFEASIBLE_COMPUTE");
+}
+
+/// Each of the cloud's units alone would be in time on a site computer, all of them together would not: as few as
+/// possible wait, the heaviest first.
+#[test]
+fn as_few_of_the_clouds_units_as_possible_wait() {
+    // a site computer does 10^10 operations per second: 10^9 in 0.1 s
+    let input = Input::Graph { graph: site_with_slow_units(&[700_000_000, 800_000_000, 600_000_000, 900_000_000]) };
+    let devices = DeviceMapInput::from_yaml(&SITE.replace("UPLINK", "gate, box")).unwrap();
+    let mut settings = realtime_settings();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &HealSettings::default()).unwrap();
+    assert!(prepared.partitioned.plan.suspended.is_empty());
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "far").unwrap();
+    assert_eq!(waiting(&f.partitioned.plan), [(4, "deadline"), (6, "deadline")], "{}", f.partitioned.plan.to_json());
+    f.partitioned.plan.verify(&f.partitioned.demand).unwrap();
+}
+
+/// The only way to the cloud has the strength 0: the cloud is out of reach, which is its loss for the devices on
+/// site. They go on, the cloud's unit waits, and it is taken up again when the way is back.
+#[test]
+fn a_way_to_the_cloud_without_strength_is_the_loss_of_the_cloud() {
+    let graph = site_with_slow_units(&[10_000_000_000]);
+    let input = Input::Graph { graph: graph.clone() };
+    let settings = realtime_settings();
+    let devices = DeviceMapInput::from_yaml(&SITE.replace("UPLINK", "gate, box")).unwrap();
+    let heal = HealSettings::default();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let clock = MockClock::new();
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings)))
+        .unwrap()
+        .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)))
+        .with_matcher(dyne_split::heal::matcher_of(&settings));
+    let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
+        while run.next_step() < until {
+            run.step().unwrap();
+            clock.advance_ms(1);
+        }
+    };
+    go(&mut run, 10);
+    assert_eq!(run.state(), [10.0; 4]);
+    run.observe_strength("uplink", Rational::ZERO).unwrap();
+    go(&mut run, 30);
+    assert_eq!(waiting(run.plan()), [(3, "deadline")]);
+    assert_eq!(&run.state()[..3], [30.0; 3]);
+    let held = run.state()[3];
+    assert!(run.stats().warnings.iter().any(|w| w.code == "W_DEGRADED"));
+    assert!(run.stats().degraded.iter().any(|d| d.reason == "suspended" && d.units == [3] && d.until_step.is_none()), "{:?}", run.stats().degraded);
+    // the cloud device itself is up: only the way is gone
+    assert!(run.stats().rewrites.iter().all(|r| !matches!(r.cause, dyne_split::heal::Cause::DeviceLost(_))));
+    go(&mut run, 40);
+    assert_eq!(run.state()[3], held);
+    run.observe_strength("uplink", Rational::ONE).unwrap();
+    go(&mut run, 60);
+    assert!(run.plan().suspended.is_empty() && run.state()[3] > held);
+    assert!(run.stats().degraded.iter().all(|d| d.until_step.is_some()), "{:?}", run.stats().degraded);
+}
+
+/// `--mode realtime` and `--set mode=realtime` are the same request, also for how a lost state is restored.
+#[test]
+fn both_ways_to_ask_for_the_realtime_mode_prepare_the_same() {
+    let input = Input::Graph { graph: site_with_slow_units(&[10_000_000_000]) };
+    let devices = DeviceMapInput::from_yaml(&SITE.replace("UPLINK", "gate, box")).unwrap();
+    let ask = |options: &[(&str, &str)]| {
+        let settings = dyne_split::commands::partition_settings(options, &[]).unwrap();
+        partition_with_fallbacks(&input, &devices, &settings, &HealSettings::default()).unwrap()
+    };
+    let by_set = ask(&[("--set", "mode=realtime"), ("--set", "deadline_s=0.1")]);
+    let by_mode = ask(&[("--mode", "realtime"), ("--set", "deadline_s=0.1")]);
+    assert_eq!((by_set.recovery, by_mode.recovery), (Recovery::Reconstruct, Recovery::Reconstruct));
+    assert_eq!(by_set.partitioned.plan.to_json(), by_mode.partitioned.plan.to_json());
+    assert_eq!(by_set.fallback_files(), by_mode.fallback_files());
+}
+
+/// Six devices on one cable and a chain of twelve units, in the realtime mode.
+fn six_on_a_cable() -> (CouplingGraph, DeviceMapInput, PartitionSettings) {
+    let rate = Rational::new(100, 1).unwrap();
+    let units = (0..12).map(|u| Unit::new(u, 0, 1_000, 64, rate)).collect();
+    let couplings = (0..11)
+        .flat_map(|u| [(u, u + 1), (u + 1, u)])
+        .map(|(a, b)| Coupling::new(a, b, Rational::new(1, 4).unwrap(), Timescale::Seconds(Rational::ONE), Kind::Info, 8))
+        .collect();
+    let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, couplings).unwrap();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let list: String = names.iter().map(|n| format!("  - {{id: {n}, class: cpu}}\n")).collect();
+    let devices = DeviceMapInput::from_yaml(&format!("networks:\n  - {{id: cable, kind: wired, devices: [{}]}}\ndevices:\n{list}", names.join(", "))).unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.set("mode", "realtime").unwrap();
+    (graph, devices, settings)
+}
+
+/// Several devices that go in one round, or one more before the switch for the first: one new plan for all of
+/// them, and every lost part is made up.
+#[test]
+fn several_losses_make_one_new_plan_and_every_lost_part_is_made_up() {
+    let (graph, devices, settings) = six_on_a_cable();
+    let input = Input::Graph { graph: graph.clone() };
+    for apart in [false, true] {
+        let heal = HealSettings::default();
+        let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+        assert_eq!(prepared.partitioned.plan.parts.len(), 6);
+        let clock = MockClock::new();
+        let splits = std::cell::Cell::new(0);
+        let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+        let split = |d: &DeviceMapInput| {
+            splits.set(splits.get() + 1);
+            partition(&input, d, &settings)
+        };
+        let mut run = HealRun::new(prepared, devices.clone(), heal, stepper, clock.clone(), Box::new(split)).unwrap();
+        let round = |run: &mut HealRun<MockClock, CountingStepper>| {
+            run.step().unwrap();
+            clock.advance_ms(10);
+        };
+        (0..10).for_each(|_| round(&mut run));
+        run.lose("b");
+        if apart {
+            // the second goes while the switch for the first is announced
+            while run.stats().rewrites.is_empty() {
+                round(&mut run);
+            }
+            run.lose("d");
+            run.keeper().tick().unwrap();
+        } else {
+            run.lose("d");
+            run.lose("e");
+        }
+        (0..80).for_each(|_| round(&mut run));
+        let left: Vec<&str> = run.plan().parts.iter().map(|p| p.device.as_str()).collect();
+        assert_eq!(left, if apart { vec!["a", "c", "e", "f"] } else { vec!["a", "c", "f"] });
+        let made_up = run.stats().reconstructed.len();
+        assert_eq!(made_up, if apart { 2 } else { 3 }, "{:?}", run.stats().reconstructed);
+        if !apart {
+            assert_eq!(run.stats().switches.iter().filter(|s| s.changed).count(), 1, "{:?}", run.stats().switches);
+            // the plan for three devices and one for the loss of each of them
+            assert_eq!(splits.get(), 4);
+        }
+    }
+}
+
+/// A device that takes no part in the plan: nothing moves when it is lost, and nothing is searched again.
+#[test]
+fn the_loss_of_an_unused_device_keeps_the_plan() {
+    let (graph, devices, mut settings) = six_on_a_cable();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    let input = Input::Graph { graph };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &HealSettings::default()).unwrap();
+    let plan = &prepared.partitioned.plan;
+    let used: Vec<&str> = plan.parts.iter().map(|p| p.device.as_str()).collect();
+    assert!(used.len() < 6, "{used:?}");
+    assert_eq!(prepared.fallbacks.len(), 6);
+    for f in &prepared.fallbacks {
+        let p = &f.partitioned.plan;
+        p.verify(&f.partitioned.demand).unwrap();
+        assert!(p.parts.iter().all(|x| x.device != f.failed_device));
+        assert_eq!(dyne_split::sha256::sha256_hex(f.partitioned.resource_yaml.as_bytes()), p.input.devices_sha256);
+        if !used.contains(&f.failed_device.as_str()) {
+            assert_eq!(p.parts.iter().map(|x| (&x.device, &x.units)).collect::<Vec<_>>(), plan.parts.iter().map(|x| (&x.device, &x.units)).collect::<Vec<_>>());
+            assert_eq!(p.interfaces, plan.interfaces);
+            assert!(p.decisions.iter().any(|d| d.evidence.contains(&("holds".to_string(), "nothing".to_string()))));
+        }
+    }
+}

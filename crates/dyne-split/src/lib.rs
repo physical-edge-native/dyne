@@ -93,6 +93,8 @@ pub mod plan;
 #[cfg(feature = "std")]
 pub mod traffic;
 pub mod placement;
+#[cfg(feature = "std")]
+mod products;
 pub mod problem_file;
 pub mod rational;
 pub mod realtime_run;
@@ -114,6 +116,8 @@ pub mod threads;
 pub mod transport_run;
 #[cfg(feature = "std")]
 pub mod train;
+#[cfg(feature = "std")]
+pub mod train_traffic;
 #[cfg(feature = "std")]
 pub mod mlp_model;
 #[cfg(feature = "std")]
