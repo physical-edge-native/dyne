@@ -28,7 +28,7 @@ bash scripts/ci-check.sh
 This builds the simulators, the tools and the solvers, and runs the regression
 suite that CI runs on every change. **You do not need it to use Dyne**: it took
 23 minutes on a computer with four cores the first time, and the build files take
-about 5 GB. To see something run first, go to step 3 or to the
+about 4 GB. To see something run first, go to step 3 or to the
 [guide to the `dyne` command](split-with-dyne.md).
 
 The last line is `ALL CHECKS PASSED` and the exit status 0 when every check that
