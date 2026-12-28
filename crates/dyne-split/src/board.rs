@@ -145,13 +145,13 @@ pub enum Floats {
 
 /// A model value: an integer (exact as a decimal) or a float.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Val {
+pub(crate) enum Val {
     Int(u64),
     Float(f64),
 }
 
 /// The JSON pairs of `vals` in the chosen form.
-fn pairs(vals: &[(u32, Val)], floats: Floats) -> Vec<(u32, String)> {
+pub(crate) fn pairs(vals: &[(u32, Val)], floats: Floats) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let mut hi: Option<u64> = None;
     for &(k, v) in vals {
@@ -344,7 +344,7 @@ pub fn board_configs(
 ) -> Result<Vec<BoardConfig>, BoardError> {
     let p = heat.problem();
     let values = run(&p, split, heat, steps).expect("the plan runs").values;
-    configs(&p, split, steps, &values, &|_, _| pairs(&vec_cfg(heat), floats), peers, gen, MAX_OWN)
+    configs(&p, split, steps, &values, &|_, _| pairs(&vec_cfg(heat), floats), peers, gen, MAX_OWN, MAX_CONFIG_BYTES)
 }
 
 /// Each board's configuration for running `wave` split by `split` for `steps` steps (as [`board_configs`] for heat;
@@ -370,13 +370,13 @@ pub fn wave_board_configs(
         (CFG_GAUSS_SIGMA, Val::Float(wave.gauss[2])),
         (CFG_GAUSS_AMP, Val::Float(wave.gauss[3])),
     ]);
-    configs(&p, split, steps, &values, &|_, _| pairs(&vals, floats), peers, gen, MAX_OWN)
+    configs(&p, split, steps, &values, &|_, _| pairs(&vals, floats), peers, gen, MAX_OWN, MAX_CONFIG_BYTES)
 }
 
 /// The shared part: links, plan lists, faces, the JSON and the firmware's limits, for any model. `model_cfg(d, own)`
 /// gives device `d`'s model pairs (before the plan lists); `values` are every vertex's values after `steps` steps.
 #[allow(clippy::too_many_arguments)]
-fn configs(
+pub(crate) fn configs(
     p: &Problem,
     split: &Split,
     steps: u64,
@@ -385,6 +385,7 @@ fn configs(
     peers: &[String],
     gen: u64,
     max_own: usize,
+    max_json: usize,
 ) -> Result<Vec<BoardConfig>, BoardError> {
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
     if peers.len() != nd {
@@ -457,7 +458,7 @@ fn configs(
             cfg_json.join(","),
             ifaces.join(",")
         );
-        if json.len() > MAX_CONFIG_BYTES {
+        if json.len() > max_json {
             return Err(BoardError::ConfigTooLarge { device: d, bytes: json.len() });
         }
         let mine: Vec<f64> = own.iter().map(|&v| values[v]).collect();
@@ -580,7 +581,7 @@ pub fn mlp_board_configs(
         c.extend(own.iter().filter(|&&v| v < n_in).map(|&v| (CFG_INPUT + v as u32, Val::Float(net.inputs[v]))));
         pairs(&c, floats)
     };
-    configs(&p, split, steps, &values, &model_cfg, peers, gen, MAX_OWN_NETWORK)
+    configs(&p, split, steps, &values, &model_cfg, peers, gen, MAX_OWN_NETWORK, MAX_CONFIG_BYTES)
 }
 
 /// A model the boards' `split-actor` can run (issue #413): its board configurations for a split, and the number of
