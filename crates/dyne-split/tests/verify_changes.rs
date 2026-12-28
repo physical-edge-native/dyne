@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// Places a change is accepted at, and why.
 const WORDS: &[(&str, &str)] = &[
-    ("decisions", "the reasons of the split, in words and figures for the reader; no run reads them"),
+    ("decisions", "the reasons of the split: their warnings and the figures of an interface are compared (a test of their own below), their words are not"),
     ("analysis.notes", "remarks for the reader"),
     ("fallbacks[].reason", "why there is no plan without the device, in words"),
     ("suspended[].text", "why a unit waits, in words"),
@@ -331,10 +331,15 @@ fn a_plan_without_its_warnings_is_refused() {
     let file = out.join("plan.json");
     let good = std::fs::read_to_string(&file).unwrap();
     assert!(good.contains("\"W_IMBALANCE\""), "{good}");
+    // a reason that states other bytes than its interface
+    let at = good.find("{\"name\":\"bytes_a_to_b\",\"value\":\"").unwrap();
+    std::fs::write(&file, format!("{}{}", &good[..at], good[at..].replacen("\"value\":\"", "\"value\":\"9", 1))).unwrap();
+    let e = verify(&out).expect_err("a reason was changed");
+    assert!(e.to_json().contains("REQ-SP-7 at interface 0"), "{}", e.to_json());
     for bad in [good.replace("\"W_IMBALANCE\"", "\"REQ-SP-6\""), good.replacen("\"REQ-SP-7\"", "\"W_STRONG_CUT\"", 1)] {
         std::fs::write(&file, bad).unwrap();
         let e = verify(&out).expect_err("a warning was changed");
-        assert!(e.to_json().contains("decisions (warnings)"), "{}", e.to_json());
+        assert!(e.to_json().contains("the plan gives as the next reason"), "{}", e.to_json());
     }
     std::fs::write(&file, good).unwrap();
     verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));

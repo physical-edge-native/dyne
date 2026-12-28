@@ -1065,7 +1065,7 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
             }
         }
     }
-    staged.commit()
+    staged.commit_output()
 }
 
 /// `E_BAD_INPUT` unless a file of initial values is named by a path that stays below the problem's directory.
@@ -1228,7 +1228,7 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
     // a network's graph holds blocks; the demand is counted on the single couplings
     let model_path = dir.join("model.dynm");
     let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
-    let demand = Demand::from_graph(&expanded(&graph, model.as_deref())?);
+    let demand = if graph.blocks().is_empty() { Demand::from_graph(&graph) } else { Demand::from_graph(&expanded(&graph, model.as_deref())?) };
     Ok(Output { plan, graph, demand, blocks_only: false })
 }
 
@@ -1348,7 +1348,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     }
     let files = descriptions_are_the_plans(dir, &out.plan)?;
     for (part, bytes) in out.plan.parts.iter().zip(&files) {
-        if let Some(bytes) = bytes.as_ref().filter(|_| part.artifact.as_ref().is_some_and(|a| a.ends_with(".wasm"))) {
+        if let (Some(_), Some(bytes)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), bytes) {
             crate::part_module::check_memory(part, bytes)?;
         }
     }

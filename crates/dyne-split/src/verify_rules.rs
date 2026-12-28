@@ -15,7 +15,7 @@
 //! are made again from the directory's files by the code that wrote them ([`crate::sn::expected`],
 //! [`crate::sn::replace::claims_from_files`]).
 //!
-//! Of the decisions only the warnings are compared; the file of every part is compared with what the split gives it.
+//! Of the decisions the warnings and the figures given for an interface are compared; the file of every part is compared with what the split gives it.
 //!
 //! The evaluation needs the settings of the split (a deadline, a memory share, a power budget). A plan holds only
 //! their hash. A split with other settings than its mode's defaults therefore writes them next to the plan
@@ -175,6 +175,16 @@ pub type TrainingTraffic<'a> = dyn Fn(&[usize], usize) -> Result<Option<Vec<(usi
 /// Checks the plan against the mandatory rules; the result says what was checked. `E_PLAN_INVALID` with the rule
 /// and the place otherwise.
 pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitError> {
+    let said = split_is_allowed(plan, given)?;
+    // (last: a wrong figure of the plan itself is named first)
+    if !crate::fallback::is_said(plan) {
+        return Err(SplitError::plan_invalid("REQ-OPC-3", "decisions", "the warning W_FALLBACK is not the one for the plan's fallback_blocks"));
+    }
+    explained_as_planned(plan)?;
+    Ok(said)
+}
+
+fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitError> {
     let devices = &given.resource.devices;
     // every part on a device of its own that exists
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
@@ -365,15 +375,10 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         }
         not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
     }
-    // the warnings are how a plan says that something is wrong with it: none may be missing or added
     if known {
-        let warnings = |p: &PartitionPlan| -> Vec<(Option<usize>, String, Vec<(String, String)>)> {
-            let ours = ["W_IMBALANCE", "W_LATENCY_MARGIN", "W_STRONG_CUT", "W_STABILITY_UNVERIFIED"];
-            p.decisions.iter().filter(|d| ours.contains(&d.rule.as_str())).map(|d| (d.interface, d.rule.clone(), d.evidence.clone())).collect()
-        };
-        differs("REQ-IN-1", "decisions (warnings)".to_string(), &warnings(plan), &warnings(&want))?;
+        same_reasons(plan, &want)?;
     } else {
-        not_compared.push("the warnings, which depend on the settings");
+        not_compared.push("the warnings and the figures of the reasons, which depend on the settings");
     }
     // the words
     (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
@@ -421,6 +426,46 @@ fn every_field(plan: &PartitionPlan, want: &PartitionPlan) -> Result<(), SplitEr
             _ => "REQ-PLAN-1",
         };
         return Err(SplitError::plan_invalid(rule, place, format!("the plan says {said}, its inputs give {is}")));
+    }
+    Ok(())
+}
+
+/// The warnings, and the figures in the reasons of every interface, are those of `made`: they are how a plan says that
+/// something is wrong with it, and none may be missing, changed or added. The words are not compared, nor what is added
+/// after the split: that a part's module sends values (`REQ-EXC-2`), that a running plan is
+/// degraded, and that ONNX Runtime runs a part (that is compared with the plan's own list of those parts).
+pub(crate) fn same_reasons(plan: &PartitionPlan, made: &PartitionPlan) -> Result<(), SplitError> {
+    let figures = |p: &PartitionPlan| -> Vec<(String, Vec<(String, String)>)> {
+        let at = |d: &crate::plan::Decision| d.interface.map_or(d.rule.clone(), |i| format!("{} at interface {i}", d.rule));
+        p.decisions.iter().filter(|d| (d.interface.is_some() && d.rule != "REQ-EXC-2") || (d.rule.starts_with("W_") && d.rule != "W_DEGRADED" && d.rule != "W_FALLBACK")).map(|d| (at(d), d.evidence.clone())).collect()
+    };
+    let (says, gives) = (figures(plan), figures(made));
+    let k = says.iter().zip(&gives).take_while(|(a, b)| a == b).count();
+    let shown = |x: Option<&(String, Vec<(String, String)>)>| x.map_or("no more".to_string(), |(at, evidence)| format!("{at} ({})", evidence.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(", ")));
+    if says.len() == k && gives.len() == k {
+        return Ok(());
+    }
+    Err(SplitError::plan_invalid("REQ-SP-8", "decisions", format!("the plan gives as the next reason {}, and its inputs give {}", shown(says.get(k)), shown(gives.get(k)))))
+}
+
+/// The bytes and the path in the decision on an interface are those of the interface: the reasons explain this plan.
+fn explained_as_planned(plan: &PartitionPlan) -> Result<(), SplitError> {
+    for (k, d) in plan.decisions.iter().enumerate().filter(|(_, d)| d.rule == "REQ-SP-7" || d.rule == "REQ-SN-2") {
+        let Some(id) = d.interface else { continue };
+        let Some(i) = plan.interfaces.iter().find(|i| i.id == id) else {
+            return Err(SplitError::plan_invalid("REQ-SP-7", format!("decisions[{k}].interface"), format!("the plan has no interface {id}")));
+        };
+        for (name, said) in &d.evidence {
+            let is = match name.as_str() {
+                "bytes_a_to_b" => i.exchange.bytes_a_to_b.to_string(),
+                "bytes_b_to_a" => i.exchange.bytes_b_to_a.to_string(),
+                "path" => i.link.join(" > "),
+                _ => continue,
+            };
+            if *said != is {
+                return Err(SplitError::plan_invalid("REQ-SP-7", format!("decisions[{k}].evidence.{name}"), format!("it says {said}, and interface {id} has {is}")));
+            }
+        }
     }
     Ok(())
 }
@@ -481,8 +526,9 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             o.modules = crate::part_module::sizes_of_plan(plan);
             o.fixed_point_bound_worked_out = crate::fixed_run::plan_bound(file, plan)?;
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
+            let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
+            o.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
             if o.substeps > 1 {
-                let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
                 o.unit_substeps = made.substeps;
             }
             o
