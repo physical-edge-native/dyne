@@ -1510,6 +1510,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let table = plan.exchange_table(&out.demand)?;
     // per flow of the table: the delay of the path between the two parts' devices, in steps
     let mut delay = Vec::with_capacity(table.flows.len());
+    let mut compute = Vec::with_capacity(table.flows.len());
     for flow in &table.flows {
         let device = |part: usize| {
             let id = &plan.parts[part].device;
@@ -1518,8 +1519,12 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         let (a, b) = (device(flow.from)?, device(flow.to)?);
         let latency = devices.latency_s(a, b).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-2", format!("interfaces[{}]", flow.interface), "there is no path between the two parts' devices"))?;
         delay.push(latency.checked_div(pf.instance.dt).ok_or_else(|| SplitError::bad_input("problem.dt", "latency / dt does not fit an exact 128-bit fraction"))?);
+        // the sender's computation of one step, in steps: a slow device's values leave late
+        let work = Rational::from_int(plan.parts[flow.from].compute);
+        let time = work.checked_div(devices.devices[a].flops).and_then(|t| t.checked_div(pf.instance.dt));
+        compute.push(time.ok_or_else(|| SplitError::bad_input("problem.dt", "a part's computation time / dt does not fit an exact 128-bit fraction"))?);
     }
-    let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_after(delay[exchange], s));
+    let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
     let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
@@ -1527,12 +1532,12 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
     let mut text = format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
-    text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its path's latency\n";
+    text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
-    for (d, steps_late) in run.deliveries.iter().zip(&delay) {
+    for ((d, steps_late), work) in run.deliveries.iter().zip(&delay).zip(&compute) {
         text += &format!(
-            "interface {}, part {} to part {}: {} sent, {} late, {} lost, {} steps on an older value (delay {} steps)\n",
-            d.interface, d.from, d.to, d.sent, d.late, d.lost, d.stale_steps, crate::device_map::decimal(*steps_late)
+            "interface {}, part {} to part {}: {} sent, {} late, {} lost, {} steps on an older value (delay {} steps, computation {:.3e} steps)\n",
+            d.interface, d.from, d.to, d.sent, d.late, d.lost, d.stale_steps, crate::device_map::decimal(*steps_late), work.to_f64()
         );
     }
     text += &format!(
@@ -2353,6 +2358,16 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // a network in place of a part's solver (sn::replace), or a new description of the part (heal_cmd)
             match (option("--solver"), option("--artifact")) {
                 (Some(_), Some(_)) => return Err(SplitError::bad_input("command line", "--solver and --artifact: give one of the two")),
+                // on a converted model: a step of a heat problem in place of a part's small model (sn::kept)
+                (Some(solver), None) if solver.ends_with(".toml") => {
+                    if set.contains(&"--allow-unverified") {
+                        return Err(SplitError::bad_input("--allow-unverified", "for a converted model the conversion's own option applies"));
+                    }
+                    return crate::sn::kept::replace(&one("output directory")?, part, Path::new(solver));
+                }
+                (Some(_), None) if one("output directory")?.join(crate::sn::kept::FILE).exists() => {
+                    return Err(SplitError::mode_unsupported("replace", "in a converted model a part's solver is replaced by a heat problem (.toml), not by a network"));
+                }
                 (Some(solver), None) => return crate::sn::replace::replace(&one("output directory")?, part, Path::new(solver), set.contains(&"--allow-unverified")),
                 _ => {}
             }
