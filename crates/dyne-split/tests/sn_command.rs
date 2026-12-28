@@ -311,6 +311,15 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
     // the input's own file need not be there any more
     let solver = dir.join("solver.toml");
     std::fs::rename(&heat, &solver).unwrap();
+    // a run that observed the loss of a device writes it into resource.yaml: the plan is still the one for device.yaml
+    let written = std::fs::read_to_string(out.join("resource.yaml")).unwrap();
+    let calm = run(&["run", s(&out), "--steps", "1", "--verify-single"]).unwrap();
+    let mut resource = dyne_split::resource::Resource::parse(&written).unwrap();
+    resource.set_alive("node1", false).unwrap();
+    std::fs::write(out.join("resource.yaml"), resource.to_yaml()).unwrap();
+    assert_eq!(run(&["run", s(&out), "--steps", "1", "--verify-single"]).unwrap(), calm);
+    dyne_split::sn::live::Live::from_dir(&out).unwrap();
+    std::fs::write(out.join("resource.yaml"), written).unwrap();
     // a run under self-healing is refused as what it is
     for more in [["--runtime", "runtime.yaml"], ["--record", "record"]] {
         let e = run(&["run", s(&out), more[0], more[1]]).unwrap_err();
