@@ -120,32 +120,37 @@ pub fn gain(net: &Network) -> Result<Gain, String> {
 /// the method does not apply.
 pub fn model_gain(model: &Model) -> Result<Gain, String> {
     let n = model.len();
+    let (ci, co) = (model.values_in, model.values_out);
     let ulp = f64::EPSILON;
-    let mut rows = vec![0u128; n];
-    let mut cols = vec![0u128; n];
+    let mut rows = vec![0u128; n * co];
+    let mut cols = vec![0u128; n * ci];
     let too_large = || "a weight is not finite or too large for the bound".to_string();
     for i in 0..n {
         let w = match model.local.of_checked(i) {
             Some(Weights::Linear(w)) => w,
             _ => return Err("the small models are networks that sum over their neighbours: the product of spectral norms does not bound a network with branches".to_string()),
         };
-        // the coefficient of the place's own value: `own` plus every neighbour's own-term, with the rounding of
-        // that sum added to the bound
-        let mut diag = w.own;
-        let mut magnitude = w.own.abs();
+        // the coefficients of the place's own values: `own` plus every neighbour's own-term, with the rounding
+        // of that sum added to the bound
+        let mut diag = w.own.clone();
+        let mut magnitude: Vec<f64> = w.own.iter().map(|v| v.abs()).collect();
         for &j in &model.neighbors[i] {
             let rel = model.places.relative(i, j);
             if let Some(t) = w.terms.iter().find(|t| t.rel.iter().zip(&rel).all(|(a, b)| a == b)) {
-                diag += t.own;
-                magnitude += t.own.abs();
-                let c = up(t.neighbor).ok_or_else(too_large)?;
-                rows[i] += c;
-                cols[j] += c;
+                for k in 0..co * ci {
+                    diag[k] += t.own[k];
+                    magnitude[k] += t.own[k].abs();
+                    let c = up(t.neighbor[k]).ok_or_else(too_large)?;
+                    rows[i * co + k / ci] += c;
+                    cols[j * ci + k % ci] += c;
+                }
             }
         }
-        let d = up(diag.abs() + (model.neighbors[i].len() + 1) as f64 * ulp * magnitude).ok_or_else(too_large)?;
-        rows[i] += d;
-        cols[i] += d;
+        for k in 0..co * ci {
+            let d = up(diag[k].abs() + (model.neighbors[i].len() + 1) as f64 * ulp * magnitude[k]).ok_or_else(too_large)?;
+            rows[i * co + k / ci] += d;
+            cols[i * ci + k % ci] += d;
+        }
     }
     let one = norm_bound(&rows, &cols).ok_or_else(too_large)?;
     let mut product = 1u128 << GRID_BITS;

@@ -223,3 +223,37 @@ fn observations_rewrite_resource_yaml_and_an_unchanged_plan_is_not_switched() {
     fails(&["run", s(&out), "--runtime", s(&dir.join("bad.yaml"))], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_global_components_actor_stops_and_the_parts_go_on_without_it() {
+    let dir = scratch("global");
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [10, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("poisson.toml")), "--devices", "4", "-o", s(&out)]);
+    let count = |stats: &str| stats.split("\"iterations\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap();
+    // nothing happens: the plain iteration, with its history
+    std::fs::write(dir.join("none.yaml"), "version: 1\n").unwrap();
+    ok(&["run", s(&out), "--runtime", s(&dir.join("none.yaml")), "--stats", s(&dir.join("whole.json"))]);
+    let whole = read(&dir.join("whole.json"));
+    assert!(whole.contains("\"global_lost_after\":null") && whole.contains("\"status\":[]") && whole.contains("\"converged\":true"), "{whole}");
+    // the actor stops after 3 iterations: degraded is reported, the solve still converges, in more iterations
+    std::fs::write(dir.join("stop.yaml"), "events:\n  - {after_iteration: 3, stop_global_actor: true}\n").unwrap();
+    let o = dyne(&["run", s(&out), "--runtime", s(&dir.join("stop.yaml")), "--stats", s(&dir.join("lost.json"))]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("\"code\":\"W_DEGRADED\""));
+    assert!(text(&o.stdout).contains("stopped after iteration 3") && text(&o.stdout).contains("tolerance: yes"), "{}", text(&o.stdout));
+    let lost = read(&dir.join("lost.json"));
+    assert!(lost.contains("\"global_lost_after\":3") && lost.contains("\"code\":\"W_DEGRADED\",\"iteration\":3") && lost.contains("\"converged\":true"), "{lost}");
+    assert!(lost.contains("\"degraded\":[{\"from_iteration\":3,\"until_iteration\":null,\"reason\":\"no_global\"}]"), "{lost}");
+    assert!(count(&lost) > count(&whole), "{} against {}", count(&lost), count(&whole));
+    // one residual per iteration, the first three the same as with the global component; sweeps for each of the 4 parts
+    let history = |stats: &str| stats.split("\"residual_norm\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(history(&lost).len() as u64, count(&lost));
+    assert_eq!(history(&lost)[..3], history(&whole)[..3]);
+    assert_eq!(lost.matches("\"sweeps\":").count(), 5);
+    // a plan without a global component has no actor to stop
+    let alone = dir.join("alone");
+    ok(&["partition", s(&dir.join("poisson.toml")), "--devices", "1", "-o", s(&alone)]);
+    fails(&["run", s(&alone), "--runtime", s(&dir.join("stop.yaml"))], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
