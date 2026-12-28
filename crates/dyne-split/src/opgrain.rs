@@ -129,6 +129,10 @@ pub fn candidates(g: &OpGraph, setting: GrainSetting) -> SplitResult<Vec<Grain>>
     }
 }
 
+/// Above this many readings making the units along one axis takes minutes. Up to it every candidate is tried, and an
+/// error lists them; above it a split that [`weights_fit`] rules out is refused first.
+pub const SLOW_READINGS: u128 = 10_000_000_000;
+
 /// The bytes of the stored tensors that are read whole, whatever the units are: the weights of matrix products and the
 /// tables looked up in the run, each once. Every split holds each of them somewhere, so this is less than any split
 /// needs in all. Found without making a coupling graph.
