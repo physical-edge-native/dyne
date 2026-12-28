@@ -311,6 +311,18 @@ impl Demand {
         (0..parts).map(|p| m.most(p)).collect()
     }
 
+    /// The form of exchange of a run over devices of these number formats: with a fixed-point one among them every
+    /// part sends its values, in its own format, over every interface, and no flux ([`crate::fixed_run`]). Says
+    /// whether that changed something.
+    pub fn exchange_for(&mut self, formats: impl IntoIterator<Item = crate::device_map::Numeric>) -> bool {
+        let fixed = formats.into_iter().any(|n| matches!(n, crate::device_map::Numeric::Fixed { .. }));
+        let changes = fixed && self.fields.iter().any(|f| f.flux_form);
+        if changes {
+            self.fields.iter_mut().for_each(|f| f.flux_form = false);
+        }
+        changes
+    }
+
     /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
     pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
         let own = self.entries(src);

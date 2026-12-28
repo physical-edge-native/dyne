@@ -910,9 +910,11 @@ pub fn build_plan_with_means(
         }
     }
     // guarantees
+    let in_fixed_point = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
     let mut conservation: Vec<Conservation> = Vec::new();
     for i in &m.interfaces {
-        if i.kind != Kind::Flux {
+        // (a part in fixed point rounds the other side's value and works out the flux itself: nothing is shared)
+        if i.kind != Kind::Flux || in_fixed_point {
             continue;
         }
         for &f in &i.fields {
@@ -929,8 +931,7 @@ pub fn build_plan_with_means(
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime {
-            let fixed = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
-            Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
+            Some(options.realtime_tolerance.unwrap_or(if in_fixed_point { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
             global.as_ref().map(|_| options.tolerance)
         },
@@ -2086,7 +2087,22 @@ pub fn partition_graph(
             }
         }
     }
-    let matching = matching?;
+    let mut matching = matching?;
+    // a run with a fixed-point device sends values, not fluxes: the split is made again for what it sends (or, if
+    // that one has no such device, the split found is counted so)
+    let mut values = demand.clone();
+    let formats = |m: &Matching| -> Vec<crate::device_map::Numeric> { m.parts.iter().map(|p| supply.devices[p.device].numeric).collect() };
+    if options.model_dtype.is_none() && values.exchange_for(formats(&matching)) {
+        matching = match split(&values, &supply, settings) {
+            Ok(m) if demand.clone().exchange_for(formats(&m)) => m,
+            _ => {
+                let counted = crate::matching::describe_assignment(&values, &supply, settings, &matching.device)?;
+                Matching { label: matching.label, unreachable_devices: matching.unreachable_devices, ruled_out_devices: matching.ruled_out_devices, other_format_devices: matching.other_format_devices, refused: matching.refused, ..counted }
+            }
+        };
+        demand = values;
+    }
+    let matching = matching;
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),

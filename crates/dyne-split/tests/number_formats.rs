@@ -343,3 +343,23 @@ fn an_exact_split_takes_devices_of_one_format() {
     assert_eq!(std::fs::read_to_string(out.join("plan.json")).unwrap().matches("\"numeric\":").count(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With a part in fixed point the run sends values both ways: the plan counts those, claims no shared flux, and the
+/// run and `dyne verify` agree with it. Without one it counts fluxes as before.
+#[test]
+fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
+    for mode in ["exact", "realtime"] {
+        for (format, form) in [("q15.16", "values"), ("f64", "flux")] {
+            let dir = scratch(&format!("form-{mode}-{format}"));
+            let out = split(&dir, "heat", &devices("cpu", [None, Some(format)]), &["--mode", mode]);
+            let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+            assert_eq!(plan.matches("\"numeric\":").count(), 2);
+            assert!(plan.contains(&format!("\"form\":\"{form}\"")), "{mode} {format}: {plan}");
+            assert_eq!(plan.contains("shared_flux"), form == "flux", "{mode} {format}: {plan}");
+            // (it compares what was sent with the plan, byte for byte)
+            runs(&["run", s(&out), "--steps", "5"]);
+            runs(&["verify", s(&out)]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
