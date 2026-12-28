@@ -150,6 +150,8 @@ pub mod opcoupling;
 #[cfg(feature = "std")]
 mod coupling_rows;
 #[cfg(feature = "std")]
+mod stored_rows;
+#[cfg(feature = "std")]
 pub mod optrain;
 #[cfg(feature = "std")]
 pub mod fallback;

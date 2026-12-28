@@ -66,8 +66,9 @@ pub enum Grain {
     /// One unit per operator and position along an axis of the model's inputs (a token, a node of a graph): an
     /// input element's position is its index along `axis`; a point has the position of the first element it
     /// reads that has one (a sum of a `ScatterND`: its own row); the points of one operator with the same
-    /// position are one unit. Points without a position (computed from stored numbers only, or from inputs with
-    /// fewer axes) are one unit per operator.
+    /// position are one unit. A point computed from stored numbers only is in the unit of the first position that
+    /// reads it (`stored_rows.rs`): a row of the encoder of a graph's edges is with the node its message is computed at. Points
+    /// without a position (computed from inputs with fewer axes, or read by nothing with a position) are one unit per operator.
     Along { axis: usize },
 }
 
@@ -655,6 +656,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             };
         }
     }
+    // the units of what is computed from stored numbers only are those of its readers' positions; what reads it takes
+    // its own position from its other operands, so `label` has none for these values
+    let of_readers = if along.is_some() { crate::stored_rows::positions(g, &label) } else { BTreeMap::new() };
+    let placed = |v: ValueId, e: usize, label: u32| if label == NONE { of_readers.get(&v).map_or(NONE, |given| given.at(e)) } else { label };
     // what every element reads, summed between units while the nodes are walked: the strength, and the distinct
     // values read (value, element)
     struct Edge {
@@ -1026,7 +1031,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                             }
                         }
                         label[out].push(position);
-                        let unit = units.assign(g, &ranges, r, i, position, along.is_some());
+                        let unit = units.assign(g, &ranges, r, i, placed(out, i, position), along.is_some());
                         owner[out].push(unit as u32);
                         let (forward, backward) = work[sp];
                         units.count(unit, forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
@@ -1205,7 +1210,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 (p, q) => p.or(q).map_or(NONE, |p| p.1),
                             };
                             label[out].push(l);
-                            let unit = units.assign(g, &ranges, r, i, l, true);
+                            let unit = units.assign(g, &ranges, r, i, placed(out, i, l), true);
                             owner[out].push(unit as u32);
                             Outputs::push(&mut outputs, unit, la as u32, lb as u32);
                             let point = (first + i) as u32;
@@ -1347,7 +1352,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let row = base.at(i) as u32;
                         let l = *row_position.entry(row).or_insert_with(|| offs.iter().find_map(|&o| label_at(&label, g.root(*x, (row + o) as usize))).unwrap_or(NONE));
                         label[out].push(l);
-                        let unit = units.assign(g, &ranges, r, i, l, true);
+                        let unit = units.assign(g, &ranges, r, i, placed(out, i, l), true);
                         owner[out].push(unit as u32);
                         outputs.push((unit, row, i as u32));
                     }
@@ -1527,7 +1532,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let first = base[i] as usize;
                         let position = offs.iter().find_map(|&o| label_at(&label, g.root(*x, first + o as usize))).unwrap_or(NONE);
                         label[out].push(position);
-                        let unit = units.assign(g, &ranges, r, i, position, true);
+                        let unit = units.assign(g, &ranges, r, i, placed(out, i, position), true);
                         owners.push(unit as u32);
                         units.count(unit, work.0 * times + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         for &(o, n) in &rows {
@@ -1590,7 +1595,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             };
             label[out].push(position);
             if let Some(r) = own_range {
-                owner[out].push(units.assign(g, &ranges, r, i, position, along.is_some()) as u32);
+                owner[out].push(units.assign(g, &ranges, r, i, placed(out, i, position), along.is_some()) as u32);
             }
             if point == NONE {
                 continue;
