@@ -110,3 +110,42 @@ fn the_option_is_refused_where_it_has_no_meaning() {
     assert!(!dir.join("out").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The check of a directory for training makes the graph from the model and compares `graph.dcg` with it. A file that says
+/// the same in another form is the same graph; one that says something else, and a model that is another one, are refused.
+#[test]
+fn a_directory_for_training_is_checked_against_its_model() {
+    let dir = scratch("checked");
+    let model = dir.join("m.onnx");
+    write_model(&model);
+    let out = dir.join("out");
+    dyne(&["partition", text(&model), "--devices", "2", "--task", "train", "--grain", "axis:2", "-o", text(&out)]).unwrap();
+    let verify = || dyne(&["verify", text(&out)]);
+    let said = verify().unwrap();
+    let path = out.join("graph.dcg");
+    let graph = std::fs::read_to_string(&path).unwrap();
+    // other white space, and a line more at the end: not the same bytes, the same graph
+    for same in [graph.replace("\"src\":", "\"src\": "), format!("{graph}\n")] {
+        assert_ne!(same, graph);
+        std::fs::write(&path, same).unwrap();
+        assert_eq!(verify().unwrap(), said);
+    }
+    // one unit's work is another, and a file that ends early
+    let at = graph.find("\"compute\":").unwrap() + "\"compute\":".len();
+    let other = format!("{}9{}", &graph[..at], &graph[at..]);
+    for (wrong, code) in [(other, ErrorCode::PlanInvalid), (graph[..graph.len() / 2].to_string(), ErrorCode::BadInput)] {
+        std::fs::write(&path, wrong).unwrap();
+        assert_eq!(verify().unwrap_err().code, code);
+        assert_eq!(dyne(&["run", text(&out)]).unwrap_err().code, code);
+    }
+    std::fs::write(&path, &graph).unwrap();
+    // a model with one weight changed: graph.dcg is not its graph
+    let kept = out.join("model").join("m.onnx");
+    let mut bytes = std::fs::read(&kept).unwrap();
+    let weight = (numbers(3, 36)[5] * 0.4) as f32;
+    let place = bytes.windows(4).position(|w| w == weight.to_le_bytes()).expect("a weight of the model");
+    bytes[place..place + 4].copy_from_slice(&(weight * 2.0).to_le_bytes());
+    std::fs::write(&kept, bytes).unwrap();
+    assert_eq!(verify().unwrap_err().code, ErrorCode::PlanInvalid);
+    let _ = std::fs::remove_dir_all(&dir);
+}

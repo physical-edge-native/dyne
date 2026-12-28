@@ -25,7 +25,7 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use crate::commands::{Input, PartitionSettings, TrainReport, TrainSettings};
+use crate::commands::{Input, PartitionSettings, TrainReport, TrainSettings, TrainSteps};
 use crate::dense::{Arithmetic, DenseLayer, Functions, Network};
 use crate::device_map::DeviceMapInput;
 use crate::error::{SplitError, SplitResult};
@@ -34,6 +34,7 @@ use crate::onnx_run::Tensor;
 use crate::opgraph::{Format, Kind, OpGraph, ValueId};
 use crate::numbers::Numbers;
 use crate::oprun::{advance, sgd_step, sgd_step_split_in, Advance, Kept, SplitStep, Step};
+use crate::plan::PartitionPlan;
 use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee};
 
 /// Tensors as the layers of a network, so that the optimizers are the ones of [`crate::train`], operation for
@@ -182,6 +183,46 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         return Err(SplitError::mode_unsupported("task train", "this training is for an ONNX model read as a graph of operators"));
     };
     let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
+    let (guarantee, optimizer) = checked(graph, &settings, run)?;
+    let mut partitioned = crate::commands::partition(input, devices, &settings)?;
+    // the points run where the plan puts them: the numbers of the parts stand for the devices
+    let part = crate::commands::part_of_points(&partitioned)?;
+    let steps = take_steps(graph, &part, &mut partitioned.plan, &settings, guarantee, optimizer, run)?;
+    let TrainSteps { losses, parameters_sha256, verified, difference, largest_difference, text } = steps;
+    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference, largest_difference, text })
+}
+
+/// [`train`] for `dyne run` on a directory whose plan is there: `is_the_plan` looks at the plan of the split before the
+/// first step. Gives what the steps gave, the plan with what the last one sent, and the split's rate of steps. The graph of
+/// the split and the matcher's view of it are gone when the first step starts: for a graph network of millions of units
+/// they take as much memory as the step.
+pub(crate) fn train_as_planned(
+    input: Input,
+    devices: &DeviceMapInput,
+    settings: &PartitionSettings,
+    run: &TrainSettings,
+    is_the_plan: impl FnOnce(&PartitionPlan) -> Result<(), SplitError>,
+) -> Result<(TrainSteps, PartitionPlan, crate::matching::Ratio), SplitError> {
+    let Input::Operators { graph, .. } = &input else {
+        return Err(SplitError::mode_unsupported("task train", "this training is for an ONNX model read as a graph of operators"));
+    };
+    let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
+    let (guarantee, optimizer) = checked(graph, &settings, run)?;
+    let partitioned = crate::commands::partition(&input, devices, &settings)?;
+    is_the_plan(&partitioned.plan)?;
+    let part = crate::commands::part_of_points(&partitioned)?;
+    let rate = crate::traffic::step_rate(&partitioned.demand);
+    let mut plan = partitioned.plan.clone();
+    drop(partitioned);
+    // (`made` keeps the graph of the split, too)
+    let Input::Operators { graph, made, .. } = input else { unreachable!("looked at above") };
+    drop(made);
+    let steps = take_steps(&graph, &part, &mut plan, &settings, guarantee, optimizer, run)?;
+    Ok((steps, plan, rate))
+}
+
+/// What a training of `graph` needs before anything is split.
+fn checked(graph: &OpGraph, settings: &PartitionSettings, run: &TrainSettings) -> Result<(TrainGuarantee, Optimizer), SplitError> {
     if graph.params.is_empty() {
         return Err(SplitError::mode_unsupported("task train", "the model has no parameter to train"));
     }
@@ -195,9 +236,20 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         .find(|(name, _)| *name == settings.optimizer)
         .map(|x| x.1)
         .ok_or_else(|| SplitError::bad_input("--optimizer", format!("sgd, momentum or adam, not {:?}", settings.optimizer)))?;
-    let mut partitioned = crate::commands::partition(input, devices, &settings)?;
-    // the points run where the plan puts them: the numbers of the parts stand for the devices
-    let part = crate::commands::part_of_points(&partitioned)?;
+    Ok((guarantee, optimizer))
+}
+
+/// The steps of [`train`], the points divided as `part` says; `plan` gets what the last step sent.
+#[allow(clippy::too_many_arguments)]
+fn take_steps(
+    graph: &OpGraph,
+    part: &crate::run_list::RunList<usize>,
+    plan: &mut PartitionPlan,
+    settings: &PartitionSettings,
+    guarantee: TrainGuarantee,
+    optimizer: Optimizer,
+    run: &TrainSettings,
+) -> Result<TrainSteps, SplitError> {
     let (inputs, held, named) = match &run.inputs {
         Some(folder) => (given_batch(graph, folder)?, String::new(), format!("inputs in {}", folder.display())),
         None => {
@@ -218,7 +270,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     );
     // the split run and, to compare, one device and (deterministic) the split run again, each from its own result
     // (a run to compare with that is as the split run so far, bit for bit, has no copy of its own: `None`)
-    let mut model = (**graph).clone();
+    let mut model = graph.clone();
     let mut state = Kept::new(&model, optimizer);
     let mut single_run: Option<(OpGraph, Kept)> = None;
     let mut again_run: Option<(OpGraph, Kept)> = None;
@@ -233,7 +285,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     for _ in 0..run.steps {
         // the state before the step is kept only if another run is to start from it
         let before = measured.then(|| state.clone());
-        let (step, sent) = advance(&model, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee)?;
+        let (step, sent) = advance(&model, Some(part.into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee)?;
         let next = &state;
         losses.push(step.loss);
         let not_finite = |ok: bool| if ok { None } else { Some(&f64::NAN) }.into_iter();
@@ -254,7 +306,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (m, mut second_next) = again_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-                    let (second, _) = advance(m, Some((&part).into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute, guarantee)?;
+                    let (second, _) = advance(m, Some(part.into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute, guarantee)?;
                     let same = second.same_bits(&step) && second_next == *next;
                     again_run = match again_run.take() {
                         None if same => None,
@@ -272,22 +324,22 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     // what the last step sent, on the plan's interfaces
     let step = last.expect("at least one step");
     let sent = |bytes: &[u64], a: usize, b: usize| if a < step.devices && b < step.devices { bytes[a * step.devices + b] + bytes[b * step.devices + a] } else { 0 };
-    let parts = partitioned.plan.parts.len();
+    let parts = plan.parts.len();
     let pairs = || (0..parts).flat_map(move |a| (a + 1..parts).map(move |b| (a, b)));
     let traffic: Vec<(usize, usize, u64, u64)> = pairs()
         .map(|(a, b)| (a, b, sent(&step.forward_bytes, a, b) + sent(&step.update_bytes, a, b), sent(&step.backward_bytes, a, b)))
         .filter(|t| t.2 + t.3 > 0)
         .collect();
-    partitioned.plan.set_training(&traffic)?;
-    partitioned.plan.task = "train".to_string();
-    partitioned.plan.guarantees.training = Some(guarantee.name().to_string());
+    plan.set_training(&traffic)?;
+    plan.task = "train".to_string();
+    plan.guarantees.training = Some(guarantee.name().to_string());
 
     let parameters_sha256 = digest(&model)?;
     for (k, loss) in losses.iter().enumerate() {
         text += &format!("step {}: loss before the step {loss:e}\n", k + 1);
     }
     text += &format!("sha256 of the parameters after the last step {parameters_sha256}\n");
-    for i in &partitioned.plan.interfaces {
+    for i in &plan.interfaces {
         if let Some((forward, backward)) = i.training {
             text += &format!("interface {}, parts {} and {}: {forward} bytes of values and updated parameters forward and {backward} bytes of gradient terms backward in the last step\n", i.id, i.a, i.b);
         }
@@ -307,5 +359,5 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
             TrainGuarantee::Deterministic => text += &format!("a second split run gave the same bits: {}\n", yes(v)),
         }
     }
-    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
+    Ok(TrainSteps { losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
 }
