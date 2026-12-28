@@ -58,6 +58,7 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::error::SplitError;
 use crate::exec::Measured;
 use crate::matching::Demand;
@@ -106,10 +107,10 @@ pub struct GlobalOptions {
 }
 
 /// The weights of the system, per unit: `(input, w)` in increasing input order.
-fn weights(demand: &Demand) -> Vec<Vec<(usize, f64)>> {
+fn weights(f: Arithmetic, demand: &Demand) -> Vec<Vec<(usize, f64)>> {
     let mut w: Vec<Vec<(usize, f64)>> = vec![Vec::new(); demand.units.len()];
     for e in &demand.edges {
-        w[e.dst].push((e.src, e.strength.num() as f64 / e.strength.den() as f64));
+        w[e.dst].push((e.src, f.round(e.strength.num() as f64 / e.strength.den() as f64)));
     }
     for v in w.iter_mut() {
         v.sort_by_key(|x| x.0);
@@ -118,10 +119,10 @@ fn weights(demand: &Demand) -> Vec<Vec<(usize, f64)>> {
 }
 
 /// The 2-norm of the right-hand side, squared, summed in unit order (the scale a residual is measured against).
-fn scale_of(rhs: &[f64]) -> f64 {
+fn scale_of(f: Arithmetic, rhs: &[f64]) -> f64 {
     let mut s = 0.0f64;
     for c in rhs {
-        s += c * c;
+        s = f.add(s, f.mul(*c, *c));
     }
     s.max(f64::MIN_POSITIVE)
 }
@@ -138,10 +139,18 @@ fn converged(residual_squares: f64, tolerance: f64, rhs_squares: f64) -> bool {
 /// The boundary is not part of the graph: the value outside the grid is taken as 0. A caller that has the problem
 /// checks it first ([`crate::solvers::check_poisson`]) or uses [`crate::solvers::solve_poisson`].
 pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u64) -> (Vec<f64>, u64, bool) {
+    solve_single_in(Arithmetic::F64, demand, rhs, tolerance, max_sweeps)
+}
+
+/// [`solve_single`] in the given floating-point format: the right-hand side, the weights and every operation are
+/// rounded to it. In `f32` a residual can stop falling before it is within a small tolerance; the sweeps then run
+/// to `max_sweeps` and the result says that it did not converge.
+pub fn solve_single_in(f: Arithmetic, demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u64) -> (Vec<f64>, u64, bool) {
     let n = demand.units.len();
     assert_eq!(rhs.len(), n, "one right-hand side value per unit");
-    let w = weights(demand);
-    let scale = scale_of(rhs);
+    let rhs = &f.all(rhs)[..];
+    let w = weights(f, demand);
+    let scale = scale_of(f, rhs);
     let mut u = vec![0.0f64; n];
     let mut sweeps = 0;
     loop {
@@ -150,9 +159,10 @@ pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u6
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
-                x += wij * u[j];
+                x = f.add(x, f.mul(wij, u[j]));
             }
-            squares += (x - u[i]) * (x - u[i]);
+            let r = f.sub(x, u[i]);
+            squares = f.add(squares, f.mul(r, r));
             next[i] = x;
         }
         if converged(squares, tolerance, scale) {
@@ -180,6 +190,17 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
     solve_plan_with(demand, plan, rhs, &GlobalOptions { use_global, global_until: None })
 }
 
+/// The floating-point format of the plan's parts, which must be one; the global component computes in it too.
+fn arithmetic_of(plan: &PartitionPlan) -> Result<Arithmetic, SplitError> {
+    #[cfg(feature = "std")]
+    return crate::formats::one_float(plan, "the solve by iteration");
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = plan;
+        Ok(Arithmetic::F64)
+    }
+}
+
 /// [`solve_plan`] with settings: the global component may stop answering after some iterations. The parts then
 /// continue from the values they have; the iteration still converges (it is the one without a global component
 /// from there on), only more slowly. With `global_until: None` this is [`solve_plan`], bit for bit.
@@ -192,8 +213,8 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
     if demand.fields.len() != 1 {
         return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
-    #[cfg(feature = "std")]
-    crate::formats::check_f64(plan, "the solve by iteration")?;
+    let ar = arithmetic_of(plan)?;
+    let rhs = &ar.all(rhs)[..];
     let table = plan.exchange_table(demand)?;
     let part = &table.part;
     let np = table.parts;
@@ -207,8 +228,8 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         return Err(SplitError::plan_invalid("REQ-EXC-1", format!("interfaces[{}].exchange.per_step", i.id), "a field solved by iteration exchanges until converged"));
     }
     let (tolerance, max_exchanges) = convergence_of(plan);
-    let w = weights(demand);
-    let scale = scale_of(rhs);
+    let w = weights(ar, demand);
+    let scale = scale_of(ar, rhs);
     let mut mine: Vec<Vec<usize>> = vec![Vec::new(); np];
     for (u, &p) in part.iter().enumerate() {
         mine[p].push(u);
@@ -216,9 +237,9 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
     // the coarse matrix: a_c[p][q] = sum over i in p, j in q of A_ij, with A = I - W
     let mut coarse = vec![vec![0.0f64; np]; np];
     for i in 0..n {
-        coarse[part[i]][part[i]] += 1.0;
+        coarse[part[i]][part[i]] = ar.add(coarse[part[i]][part[i]], 1.0);
         for &(j, wij) in &w[i] {
-            coarse[part[i]][part[j]] -= wij;
+            coarse[part[i]][part[j]] = ar.sub(coarse[part[i]][part[j]], wij);
         }
     }
     let value_bytes: u64 = 8;
@@ -296,11 +317,11 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
                             }
                         },
                     };
-                    x += wij * uj;
+                    x = ar.add(x, ar.mul(wij, uj));
                 }
-                let ri = x - own[p][&i];
-                sums[p] += ri;
-                squares[p] += ri * ri;
+                let ri = ar.sub(x, own[p][&i]);
+                sums[p] = ar.add(sums[p], ri);
+                squares[p] = ar.add(squares[p], ar.mul(ri, ri));
                 local_max = local_max.max(ri.abs());
             }
             rmax = rmax.max(local_max);
@@ -322,7 +343,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         //    of squares added in part order), or solve the coarse problem
         let mut total = 0.0f64;
         for sq in &squares {
-            total += sq;
+            total = ar.add(total, *sq);
         }
         if converged(total, tolerance, scale) {
             run.converged = true;
@@ -336,7 +357,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         let correction = match global {
             None => vec![0.0f64; np],
             Some(_) => {
-                let e = solve_dense(&coarse, &sums).ok_or_else(|| {
+                let e = solve_dense(ar, &coarse, &sums).ok_or_else(|| {
                     SplitError::global_without_coarse(plan.global.as_ref().map_or("?".to_string(), |g| g.fields.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")))
                 })?;
                 run.corrections += np as u64;
@@ -348,10 +369,10 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         for p in 0..np {
             if global.is_some() {
                 for (_, x) in own[p].iter_mut() {
-                    *x += correction[p];
+                    *x = ar.add(*x, correction[p]);
                 }
                 for (&j, x) in halo[p].iter_mut() {
-                    *x += correction[part[j]];
+                    *x = ar.add(*x, correction[part[j]]);
                 }
             }
             // the sweep, computed as on one device: c + sum w u, inputs in increasing order
@@ -359,7 +380,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
             for &i in &mine[p] {
                 let mut x = rhs[i];
                 for &(j, wij) in &w[i] {
-                    x += wij * own[p].get(&j).or_else(|| halo[p].get(&j)).copied().unwrap_or(0.0);
+                    x = ar.add(x, ar.mul(wij, own[p].get(&j).or_else(|| halo[p].get(&j)).copied().unwrap_or(0.0)));
                 }
                 next.insert(i, x);
             }
@@ -398,8 +419,8 @@ impl Iteration {
         if demand.fields.len() != 1 {
             return Err(SplitError::mode_unsupported("exact", format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
         }
-        let scale = scale_of(&rhs);
-        Ok(Iteration { weights: weights(demand), rhs, scale })
+        let scale = scale_of(Arithmetic::F64, &rhs);
+        Ok(Iteration { weights: weights(Arithmetic::F64, demand), rhs, scale })
     }
 
     pub fn units(&self) -> usize {
@@ -443,7 +464,7 @@ impl Iteration {
                 }
             }
             let sums = self.residual(state, part, parts, 0.0).0;
-            solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?
+            solve_dense(Arithmetic::F64, &coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?
         } else {
             vec![0.0f64; parts]
         };
@@ -495,10 +516,15 @@ pub fn convergence_of(plan: &PartitionPlan) -> (f64, u64) {
 
 /// Solves `a x = b` by Gaussian elimination without pivoting choices that depend on anything but the matrix (the
 /// largest magnitude in the column, the lowest row on ties). `None` if the matrix is singular to working precision.
-fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+fn solve_dense(p: Arithmetic, a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
     let mut m: Vec<Vec<f64>> = a.iter().map(|r| r.to_vec()).collect();
     let mut x: Vec<f64> = b.to_vec();
+    // a few hundred units of the format's last digit
+    let singular = match p {
+        Arithmetic::F64 => 1e-13,
+        Arithmetic::F32 => 5e-5,
+    };
     let scale = m.iter().flat_map(|r| r.iter()).fold(0.0f64, |s, v| s.max(v.abs()));
     for col in 0..n {
         let mut pivot = col;
@@ -507,28 +533,28 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
                 pivot = row;
             }
         }
-        if m[pivot][col].abs() <= scale * 1e-13 {
+        if m[pivot][col].abs() <= scale * singular {
             return None;
         }
         m.swap(col, pivot);
         x.swap(col, pivot);
         for row in col + 1..n {
-            let f = m[row][col] / m[col][col];
+            let f = p.round(m[row][col] / m[col][col]);
             if f != 0.0 {
                 for k in col..n {
                     let t = m[col][k];
-                    m[row][k] -= f * t;
+                    m[row][k] = p.sub(m[row][k], p.mul(f, t));
                 }
-                x[row] -= f * x[col];
+                x[row] = p.sub(x[row], p.mul(f, x[col]));
             }
         }
     }
     for col in (0..n).rev() {
         for k in col + 1..n {
             let t = x[k];
-            x[col] -= m[col][k] * t;
+            x[col] = p.sub(x[col], p.mul(m[col][k], t));
         }
-        x[col] /= m[col][col];
+        x[col] = p.round(x[col] / m[col][col]);
     }
     Some(x)
 }
@@ -545,16 +571,18 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
     if demand.fields.len() != 1 {
         return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
+    let ar = arithmetic_of(plan)?;
+    let rhs = &ar.all(rhs)[..];
     let part = plan.part_of_units(n)?;
     let np = plan.parts.len();
     let (tolerance, max_exchanges) = convergence_of(plan);
-    let w = weights(demand);
-    let scale = scale_of(rhs);
+    let w = weights(ar, demand);
+    let scale = scale_of(ar, rhs);
     let mut coarse = vec![vec![0.0f64; np]; np];
     for i in 0..n {
-        coarse[part[i]][part[i]] += 1.0;
+        coarse[part[i]][part[i]] = ar.add(coarse[part[i]][part[i]], 1.0);
         for &(j, wij) in &w[i] {
-            coarse[part[i]][part[j]] -= wij;
+            coarse[part[i]][part[j]] = ar.sub(coarse[part[i]][part[j]], wij);
         }
     }
     let mut u = vec![0.0f64; n];
@@ -566,15 +594,15 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
-                x += wij * u[j];
+                x = ar.add(x, ar.mul(wij, u[j]));
             }
-            let ri = x - u[i];
-            sums[part[i]] += ri;
-            squares[part[i]] += ri * ri;
+            let ri = ar.sub(x, u[i]);
+            sums[part[i]] = ar.add(sums[part[i]], ri);
+            squares[part[i]] = ar.add(squares[part[i]], ar.mul(ri, ri));
         }
         let mut total = 0.0f64;
         for sq in &squares {
-            total += sq;
+            total = ar.add(total, *sq);
         }
         if converged(total, tolerance, scale) {
             return Ok((u, iterations, true));
@@ -584,16 +612,16 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         }
         // the correction follows a sweep: none before the first
         if iterations > 1 {
-            let e = solve_dense(&coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
+            let e = solve_dense(ar, &coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
             for i in 0..n {
-                u[i] += e[part[i]];
+                u[i] = ar.add(u[i], e[part[i]]);
             }
         }
         let mut next = vec![0.0f64; n];
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
-                x += wij * u[j];
+                x = ar.add(x, ar.mul(wij, u[j]));
             }
             next[i] = x;
         }

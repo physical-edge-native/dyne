@@ -1337,17 +1337,26 @@ impl Builder {
         }
         let mut second = vec![0u64; len.div_ceil(64)];
         (0..len).filter(|&e| !takes_a(e)).for_each(|e| second[e / 64] |= 1 << (e % 64));
-        let from_b: usize = second.iter().map(|w| w.count_ones() as usize).sum();
         let mut stretched = |v: ValueId| {
             let (base, first, steps) = self.even(v)?;
             Some(Builder::at_even(base, first, dims, &broadcast_steps(self.dims(v), dims, &steps)))
         };
-        if from_b == 0 || from_b == len {
-            return stretched(if from_b == 0 { a } else { b });
-        }
         let from = Box::new([stretched(a)?, stretched(b)?]);
         let roots = distinct((0..len).map(|e| from[(second[e / 64] >> (e % 64) & 1) as usize].get(e).0));
         Some(Elements::Either { from, second, roots })
+    }
+
+    /// `v` repeated to the shape `dims`, which it broadcasts to.
+    fn expanded(&mut self, v: ValueId, name: &str, dims: Vec<usize>) -> ValueId {
+        if self.dims(v).iter().product::<usize>() == dims.iter().product() {
+            return self.reshaped(name, v, dims);
+        }
+        if let Some((root, first, steps)) = self.even(v) {
+            let steps = broadcast_steps(self.dims(v), &dims, &steps);
+            return self.even_view(v, name, dims, first, &steps, root);
+        }
+        let index = broadcast_index(self.dims(v), &dims);
+        self.view(v, name, dims, index.into_iter().map(|e| (v, e as usize)).collect())
     }
 
     /// Which elements `v` consists of.
@@ -1798,13 +1807,7 @@ impl Builder {
                 let v = self.arg(n, 0)?;
                 let shape = sizes(&at, "size", self.ints(self.arg(n, 1)?)?, 0)?;
                 let dims = broadcast(&at, self.dims(v), &shape)?;
-                if let Some((root, first, steps)) = self.even(v) {
-                    let steps = broadcast_steps(self.dims(v), &dims, &steps);
-                    self.even_view(v, &out_name, dims, first, &steps, root);
-                    return Ok(());
-                }
-                let index = broadcast_index(self.dims(v), &dims);
-                self.view(v, &out_name, dims, index.into_iter().map(|e| (v, e as usize)).collect());
+                self.expanded(v, &out_name, dims);
                 Ok(())
             }
             "Where" => {
@@ -1820,6 +1823,12 @@ impl Builder {
                 let (ic, ia, ib) = (broadcast_even(self.dims(c), &dims), broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
                 let out = match self.g.stored(c) {
                     // a stored condition only chooses elements: no node
+                    // the same everywhere (a test that every index of a list is in range): one of the two, repeated if
+                    // it is smaller, without a list
+                    Some(cond) if !cond.is_empty() && cond.iter().all(|&x| (x != 0.0) == (cond[0] != 0.0)) => {
+                        let one = if cond[0] != 0.0 { a } else { b };
+                        self.expanded(one, &out_name, dims)
+                    }
                     Some(cond) => match self.either(a, b, &dims, |i| cond[ic.at(i)] != 0.0) {
                         Some(elements) => self.push(&out_name, dims, int, Kind::View(elements)),
                         None => {
