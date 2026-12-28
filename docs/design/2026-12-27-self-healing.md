@@ -173,3 +173,12 @@ Whether a rollback is possible was read from the running plan. A plan made betwe
 devices for the saves, so a run could go back to a save that no device left held, and call the result right (the
 simulator has every value). The holders are now kept with the save, and a lost device is struck off them. When a part
 of the last save is held by no device that is left, the run stops with `E_NO_FALLBACK`.
+
+## No copy of `resource.yaml` per fallback plan (2026-12-28)
+
+Every fallback plan came with the `resource.yaml` it was made for. That file lists the ways between all pairs of
+devices, so the copies grew with the cube of the number of devices. The text follows from `device.yaml` and the name
+of the lost device, and the plan has its hash, so `dyne verify --plan` works it out again (from `device.yaml`, since a
+run rewrites `resource.yaml`). In memory a fallback plan no longer keeps the text or the matcher's table of ways.
+Heat on 100 x 100 places, 200 devices, one release build each: 849 MB of files and 3164 MB of memory before, 354 MB
+and 1398 MB after. What remains are the plans (301 MB) and the parts' descriptions; they grow with the square.
