@@ -2,6 +2,9 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::PathBuf;
 
 use dyne_split::device_map::DeviceMapInput;
@@ -80,6 +83,9 @@ fn a_directory_read_back_is_the_conversion_that_was_written() {
         assert_eq!(weights(now), weights(&c), "{name}");
         let mut plan = now.plan.clone();
         plan.input.devices_sha256.clone_from(&c.plan.input.devices_sha256);
+        // (the pair that was parted and is back has a reason of its own)
+        assert!(common::decisions_as_interfaces(&plan) > 0);
+        plan.decisions.clone_from(&c.plan.decisions);
         assert_eq!(plan, c.plan, "{name}");
         assert_eq!(plan.guarantees.task_metric.as_ref().unwrap().batch, (name == "trained").then_some(3));
     }
@@ -263,4 +269,32 @@ fn last_values_are_read_in_every_round_as_on_one_device() {
         assert_eq!(out.outputs.iter().filter(|v| v.is_nan()).count(), c.model.places_of(part).len());
         assert!(live.state().unwrap().iter().all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn a_part_whose_device_is_no_longer_listed_waits_for_it() {
+    let devices = row(4, 0);
+    let c = line(16, &devices, Settings::default());
+    let last = c.plan.parts.iter().find(|p| p.device == "d3").unwrap().id;
+    let mut live = Live::from_dir(&written("unlisted", &c)).unwrap();
+    live.set_state(start(16)).unwrap();
+    live.step().unwrap();
+    // the device map without the fourth device, then with another change, then as it was
+    let mut resource = devices.resource().unwrap();
+    let whole = devices.map.clone();
+    let fewer = DeviceMapInput::from_yaml(&devices.yaml.replace("  - id: w2\n    kind: wired\n    devices: [d2, d3]\n", "").replace("  - id: d3\n    class: cpu\n", "")).unwrap().map;
+    assert!(resource.refresh(&fewer).unwrap());
+    assert!(!resource.devices.iter().any(|d| d.id == "d3"));
+    assert_eq!(live.revise(&resource, &[]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    let revised = live.revise(&resource, &[(last, None)]).unwrap().unwrap();
+    assert_eq!(revised.stopped, [last]);
+    assert_eq!(live.plan().input.devices_sha256, resource.sha256());
+    let single = live.run_single(live.state().unwrap()).unwrap();
+    assert_eq!(bits(&live.step().unwrap().outputs), bits(&single));
+    resource.set_observed_strength("w0", Rational::new(1, 2).unwrap()).unwrap();
+    assert_eq!(live.revise(&resource, &[]).unwrap().unwrap().stopped, [last]);
+    assert!(resource.refresh(&whole).unwrap());
+    assert!(live.revise(&resource, &[]).unwrap().unwrap().stopped.is_empty());
+    live.step().unwrap();
+    assert!(live.state().unwrap().iter().all(|v| v.is_finite()));
 }

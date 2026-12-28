@@ -247,6 +247,7 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert_eq!((c.plan.guarantees.stability.status.as_str(), c.plan.guarantees.stability.method.as_str()), ("not_applicable", "single_pass"));
     let (got, sent) = c.run(&[block(&x)], Options::default()).unwrap();
     assert!(worst_difference(&got, &want) <= TOLERANCE, "{}", worst_difference(&got, &want));
+    common::decisions_as_interfaces(&c.plan);
     // what was sent is what the plan says, and only between its interfaces
     assert_eq!(sent, c.planned);
     assert!(sent.between.keys().all(|&(a, b)| c.plan.interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b)))));
@@ -398,6 +399,7 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     for d in [&out, &in_row] {
         let two = dyne_split::commands::RunSettings { inputs: Some(dir.join("sets")), ..Default::default() };
         let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
+        common::decisions_as_interfaces(&plan);
         common::assert_traffic_as_planned(&plan, &dyne_split::commands::run(d, &two).unwrap());
         assert!(!plan.traffic.total.summary.is_zero());
     }
