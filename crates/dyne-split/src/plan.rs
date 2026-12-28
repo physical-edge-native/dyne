@@ -1005,6 +1005,15 @@ pub fn build_plan_with_means(
     Ok(PlanFiles { plan, artifacts })
 }
 
+impl Traffic {
+    /// The table as the plan's JSON writes it (`{"networks":[…],"total":{…}}`), for the statistics of a run.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        J::Obj(vec![("networks", J::Arr(self.networks.iter().map(|(id, r)| traffic_row(Some(id), r)).collect())), ("total", traffic_row(None, &self.total))]).write(&mut out);
+        out
+    }
+}
+
 fn traffic_row(id: Option<&String>, r: &TrafficRow) -> J {
     let mut o = Vec::new();
     if let Some(id) = id {

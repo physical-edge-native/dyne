@@ -12,6 +12,12 @@
 //!   in a fixed order (samples in order, places in order, neighbours in increasing order), in the model's number
 //!   format ([`crate::num::Format`]), with Dyne's own `tanh`.
 //!
+//! **Outputs in different units.** The outputs of a model recorded elsewhere can differ in size by orders of
+//! magnitude (a depth near 1, a focal length in pixels near 500), and a step of 1/100 then never reaches the
+//! large ones. For such a model ([`OutputScale`]) the output layers start at the mean of every output value over
+//! the training data and take steps in proportion to its deviation. The objective is the same; only where the
+//! output layers start and how far they step differ. The finished weights hold no trace of it.
+//!
 //! Training stops when the measure on the data set aside reaches the threshold; it is looked at every
 //! [`CHECK_EVERY`] steps and after the last step. If it is not reached in `max_steps` steps the conversion stops
 //! with `E_TASK_METRIC`.
@@ -406,6 +412,34 @@ fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], 
     loss
 }
 
+/// The mean and the standard deviation of every output value over the training data: of every value of a place
+/// (over all places, which share their weights) and of every output without a place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputScale {
+    pub place: Vec<(f64, f64)>,
+    pub free: Vec<(f64, f64)>,
+}
+
+impl OutputScale {
+    /// Of `want` (the outputs of `places` places of `values_out` values each, then those without a place), summed
+    /// in order in the format `n`.
+    pub fn of(n: Format, want: &[Vec<f64>], places: usize, values_out: usize) -> OutputScale {
+        let stat = |values: &dyn Fn() -> std::boxed::Box<dyn Iterator<Item = f64>>| {
+            let count = n.round(values().count().max(1) as f64);
+            let mean = n.div(n.sum(values()), count);
+            let var = n.div(n.sum(values().map(|v| n.mul(n.sub(v, mean), n.sub(v, mean)))), count);
+            (mean, n.sqrt(var))
+        };
+        let placed = places * values_out;
+        let free = want.first().map_or(0, |y| y.len() - placed);
+        let column = |first: usize, step: usize, many: usize| {
+            let v: Vec<f64> = want.iter().flat_map(|y| (0..many).map(move |i| n.round(y[first + i * step]))).collect();
+            stat(&move || std::boxed::Box::new(v.clone().into_iter()))
+        };
+        OutputScale { place: (0..values_out).map(|o| column(o, values_out, places)).collect(), free: (0..free).map(|f| column(placed + f, 1, 1)).collect() }
+    }
+}
+
 /// What [`fit`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fit {
@@ -420,16 +454,33 @@ pub struct Fit {
 
 /// Trains `model` (its weights must be network weights, [`initial`]) on `train` against `want` (the original
 /// model's outputs for `train`), `batch` samples per step, at most `max_steps` steps. `measure(model)` gives the
-/// measure on the data set aside; training stops when it is at least `threshold`.
+/// measure on the data set aside; training stops when it is at least `threshold`. `scale`: see the module's
+/// description.
 #[allow(clippy::too_many_arguments)]
-pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usize, max_steps: u64, threshold: f64, measure: &mut dyn FnMut(&Model) -> SplitResult<f64>) -> SplitResult<Fit> {
+pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usize, max_steps: u64, threshold: f64, scale: Option<&OutputScale>, measure: &mut dyn FnMut(&Model) -> SplitResult<f64>) -> SplitResult<Fit> {
     let n = model.format;
     let Local::Shared(Weights::Net(weights)) = &model.local else {
         return Err(crate::error::SplitError::bad_input("model", "training needs shared network weights"));
     };
     let scale_rel = weights.rel_scale;
     let mut p = Params::of(model, weights);
-    let len = p.layout().len;
+    let l = p.layout();
+    let len = l.len;
+    let mut rate = vec![n.round(RATE); len];
+    if let Some(s) = scale {
+        let h = p.hidden;
+        let place = s.place.iter().enumerate().map(|(o, &v)| (l.w3 + o * h, l.b3 + o, v));
+        let free = s.free.iter().enumerate().filter(|_| p.has_global).map(|(o, &v)| (l.free_w + o * h, l.free_b + o, v));
+        for (w, b, (mean, deviation)) in place.chain(free) {
+            for k in w..w + h {
+                p.v[k] = n.mul(p.v[k], deviation);
+                rate[k] = n.mul(rate[k], deviation);
+            }
+            p.v[b] = mean;
+            rate[b] = n.mul(rate[b], deviation);
+        }
+        p.write(model, scale_rel);
+    }
     // the relative positions phi reads, once
     let rel: Vec<Vec<[f64; 3]>> = (0..model.len())
         .map(|i| {
@@ -446,14 +497,14 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
     let mut m2 = vec![0.0f64; len];
     let (mut pow1, mut pow2) = (1.0f64, 1.0f64);
     let batch = batch.min(train.len()).max(1);
-    let scale = n.round(1.0 / (batch * (model.len() * model.values_out + model.free().1)) as f64);
+    let per_value = n.round(1.0 / (batch * (model.len() * model.values_out + model.free().1)) as f64);
     let mut at = 0usize;
     let mut fit = Fit { steps: 0, value: f64::NAN, reached: false, last_loss: f64::NAN };
     for step in 1..=max_steps {
         let mut grad = vec![0.0f64; len];
         let mut loss = 0.0f64;
         for _ in 0..batch {
-            loss = n.add(loss, sample_gradient(model, &p, &rel, &train[at], &want[at], scale, &mut grad));
+            loss = n.add(loss, sample_gradient(model, &p, &rel, &train[at], &want[at], per_value, &mut grad));
             at = (at + 1) % train.len();
         }
         pow1 *= BETA1;
@@ -463,10 +514,10 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
             m1[k] = n.add(n.mul(n.round(BETA1), m1[k]), n.mul(n.round(1.0 - BETA1), grad[k]));
             m2[k] = n.add(n.mul(n.round(BETA2), m2[k]), n.mul(n.round(1.0 - BETA2), n.mul(grad[k], grad[k])));
             let update = n.div(n.div(m1[k], c1), n.add(n.sqrt(n.div(m2[k], c2)), n.round(FLOOR)));
-            p.v[k] = n.sub(p.v[k], n.mul(n.round(RATE), update));
+            p.v[k] = n.sub(p.v[k], n.mul(rate[k], update));
         }
         fit.steps = step;
-        fit.last_loss = n.mul(loss, scale);
+        fit.last_loss = n.mul(loss, per_value);
         if step % CHECK_EVERY == 0 || step == max_steps {
             p.write(model, scale_rel);
             fit.value = measure(model)?;
@@ -508,6 +559,7 @@ mod tests {
             *w = rng.symmetric();
         }
         Model {
+            classical: Default::default(),
             format,
             part_of_place: vec![0, 0, 1, 0, 1, 1],
             parts: 2,

@@ -175,6 +175,56 @@ impl Elements {
         }
         Ok(out)
     }
+
+    /// Reads a declaration of the elements' places: one run of elements per line, in the order the model has them
+    /// (the elements of its first input, row-major, then of the next; the outputs likewise),
+    ///
+    /// ```text
+    /// input image <channels> <height> <width> <patch>   # an image, colour by colour; patches row by row
+    /// input places <first> <count> <values>             # <count> places from <first> on, <values> elements each
+    /// input none <count>                                # elements without a place
+    /// output ...                                        # the same three forms
+    /// ```
+    ///
+    /// Empty lines and what follows a `#` are skipped. `E_BAD_INPUT` names the line that is wrong. That the
+    /// elements fit the model and the places is checked by [`convert`].
+    pub fn from_text(text: &str) -> SplitResult<Elements> {
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        for (k, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let wrong = |reason: String| SplitError::bad_input(format!("elements: line {}", k + 1), reason);
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let side = match words[0] {
+                "input" => &mut inputs,
+                "output" => &mut outputs,
+                other => return Err(wrong(format!("a line starts with input or output, not {other:?}"))),
+            };
+            let numbers: Option<Vec<usize>> = words.iter().skip(2).map(|w| w.parse().ok()).collect();
+            let numbers = numbers.ok_or_else(|| wrong("the counts are whole numbers".to_string()))?;
+            // a declaration longer than any model that fits in memory is a mistake in a number
+            let size = |factors: &[usize]| factors.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).filter(|&n| n > 0 && n <= 1 << 32).ok_or_else(|| wrong("the counts are above 0 and their product at most 2^32".to_string()));
+            match (words.get(1).copied(), numbers.as_slice()) {
+                (Some("image"), &[channels, height, width, patch]) => {
+                    size(&[channels, height, width])?;
+                    side.extend(Elements::image(channels, height, width, patch).map_err(|e| wrong(e.message.clone()))?);
+                }
+                (Some("places"), &[first, count, values]) => {
+                    size(&[count, values])?;
+                    let end = first.checked_add(count).ok_or_else(|| wrong("the counts are too large".to_string()))?;
+                    side.extend((first..end).flat_map(|p| core::iter::repeat_n(Some(p), values)));
+                }
+                (Some("none"), &[count]) => {
+                    size(&[count])?;
+                    side.extend(core::iter::repeat_n(None, count));
+                }
+                _ => return Err(wrong("a line is `input|output image <channels> <height> <width> <patch>`, `... places <first> <count> <values>` or `... none <count>`".to_string())),
+            }
+        }
+        Ok(Elements { inputs, outputs })
+    }
 }
 
 /// How the model's elements are laid out for the converted model: the values of the places, place by place,
@@ -565,9 +615,14 @@ impl Model {
     /// The weights of part `p`'s places as canonical text: the shared weights, or the weights of each of its
     /// places in order. It does not contain the neighbours, so it does not change when they are decided again.
     pub fn weights_text(&self, p: usize) -> String {
+        let own = self.places_of(p);
         let weights = match &self.local {
+            // a classical solver in the part's place: its coefficients at each of the part's places
+            _ if own.iter().any(|i| self.classical.contains_key(i)) => {
+                J::Obj(vec![("shared", J::Bool(false)), ("solver", J::Str("classical".to_string())), ("weights", J::Arr(own.iter().map(|&i| weights_json(self.weights_of(i))).collect()))])
+            }
             Local::Shared(w) => J::Obj(vec![("shared", J::Bool(true)), ("weights", weights_json(w))]),
-            Local::PerPlace(list) => J::Obj(vec![("shared", J::Bool(false)), ("weights", J::Arr(self.places_of(p).iter().map(|&i| weights_json(&list[i])).collect()))]),
+            Local::PerPlace(list) => J::Obj(vec![("shared", J::Bool(false)), ("weights", J::Arr(own.iter().map(|&i| weights_json(&list[i])).collect()))]),
         };
         let mut s = J::Obj(vec![
             ("format", J::Str(self.format.name().to_string())),
@@ -693,6 +748,24 @@ fn eval_arranged(original: &Original, arrangement: &Arrangement, x: &[f64]) -> S
         return original.eval(x);
     }
     Ok(arrangement.output(&original.eval(&arrangement.input_back(x))?))
+}
+
+/// The data, laid out for the converted model (they come in the model's own order).
+fn arranged_samples(data: &Data, arrangement: &Arrangement) -> SplitResult<data::Samples> {
+    let mut samples = data::samples(data, arrangement.inputs.len(), arrangement.outputs.len())?;
+    if !arrangement.is_plain() {
+        for list in [&mut samples.train, &mut samples.held_out] {
+            for x in list.iter_mut() {
+                *x = arrangement.input(x);
+            }
+        }
+        for list in [&mut samples.train_answers, &mut samples.held_out_answers].into_iter().flatten() {
+            for y in list.iter_mut() {
+                *y = arrangement.output(y);
+            }
+        }
+    }
+    Ok(samples)
 }
 
 /// The outputs of the original and of the converted model on the data set aside, and the measure. The samples
@@ -841,20 +914,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings, (values_in, values_out))?;
     let parts = device_of_part.len();
     // the data, for training and for the measure
-    let mut samples = data::samples(&settings.data, inputs, outputs)?;
-    if !arrangement.is_plain() {
-        // the data come in the model's own order
-        for list in [&mut samples.train, &mut samples.held_out] {
-            for x in list.iter_mut() {
-                *x = arrangement.input(x);
-            }
-        }
-        for list in [&mut samples.train_answers, &mut samples.held_out_answers].into_iter().flatten() {
-            for y in list.iter_mut() {
-                *y = arrangement.output(y);
-            }
-        }
-    }
+    let samples = arranged_samples(&settings.data, &arrangement)?;
     // the weights
     let linear = original.linear();
     let mut sharing = Sharing { shared: false, reason: String::new(), form: None, weights_sha256: Vec::new() };
@@ -902,6 +962,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         neighbors: decided.place.clone(),
         outside,
         local: local.unwrap_or(Local::PerPlace(Vec::new())),
+        classical: Default::default(),
         rounds: settings.rounds,
         summary: {
             // component k starts as value k of the place
@@ -941,7 +1002,9 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
             }
         };
         let mut name = String::new();
-        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, &mut |m: &Model| {
+        // a recorded model's outputs come in whatever units it has
+        let scale = matches!(original, Original::Recorded { .. }).then(|| train::OutputScale::of(format, &want, n, values_out));
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), &mut |m: &Model| {
             let (metric, value) = measure(original, &arrangement, m, &samples)?;
             name = metric;
             Ok(value)
@@ -1246,6 +1309,77 @@ impl Converted {
         Ok(true)
     }
 
+    /// Puts a classical solver in place of the small model of part `part`, and gives the new converted model;
+    /// `self` is not changed.
+    ///
+    /// `solver` is one step of the classical solver over all places, as a linear model laid out place by place
+    /// (for a heat problem [`command::heat_step`], with `format` set to the converted model's); the part takes the
+    /// rows of its own places. **The interface stays the same**: the part reads the same values of the same
+    /// neighbours and gives the same values, in the same number format, at the same rate. A solver of another
+    /// form (numbers of values, format), or one that reads a place the part does not receive, stops with
+    /// `E_INTERFACE_MISMATCH`. Every other part and the global model keep their files and hashes. The part still
+    /// sends its summary; it does not apply the correction ([`Model::classical`]).
+    ///
+    /// The plan records the part's solver as `classical`. The result is measured again against `original` on the
+    /// data set aside of the conversion, and the plan records the new value: `E_TASK_METRIC` if it is below the
+    /// conversion's threshold. For a [`Settings::recurrent`] model the stability is examined again
+    /// (`E_STABILITY_UNVERIFIED`). The part's load in the plan stays the one it was split with.
+    pub fn replace_solver(&self, part: usize, solver: &LinearModel, original: &Original) -> SplitResult<Converted> {
+        let model = &self.model;
+        let (n, ci, co) = (model.len(), model.values_in, model.values_out);
+        if part >= model.parts {
+            return Err(SplitError::bad_input("part", format!("part {part}; there are {} parts", model.parts)));
+        }
+        if solver.constant.len() != solver.rows.len() {
+            return Err(SplitError::bad_input("solver", "one constant per output is needed"));
+        }
+        if original.elements()? != (self.arrangement.inputs.len(), self.arrangement.outputs.len()) {
+            return Err(SplitError::bad_input("model", "not the model this was converted from: it has other numbers of inputs or outputs"));
+        }
+        let form = |inputs: usize, outputs: usize, format: Format| Json::object([("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("format", Json::from(format.name()))]);
+        if (solver.inputs, solver.rows.len(), solver.format) != (n * ci, n * co, model.format) {
+            return Err(SplitError::interface_mismatch(form(n * ci, n * co, model.format), form(solver.inputs, solver.rows.len(), solver.format)));
+        }
+        let kept = PlaceGraph { adj: model.neighbors.clone() };
+        let mut out = self.clone();
+        for i in model.places_of(part) {
+            for &(j, _) in solver.rows[i * co..(i + 1) * co].iter().flatten() {
+                let from = j / ci;
+                if from != i && kept.adj[i].binary_search(&from).is_err() {
+                    return Err(SplitError::interface_mismatch(
+                        Json::object([("place", Json::from(i as u64)), ("reads", Json::uints(kept.adj[i].iter().map(|&k| k as u64)))]),
+                        Json::object([("place", Json::from(i as u64)), ("reads", Json::from(from as u64))]),
+                    ));
+                }
+            }
+            let weights = direct::of_place(solver, &model.places, &kept, i, ci, co)
+                .ok_or_else(|| SplitError::bad_input("places", format!("two neighbours of place {i} lie in the same direction at the same distance, so their coefficients cannot be told apart")))?;
+            out.model.classical.insert(i, Weights::Linear(weights));
+            for o in i * co..(i + 1) * co {
+                out.model.outside[o] = model.format.round(solver.constant[o]);
+            }
+        }
+        out.plan.parts[part].solver = "classical".to_string();
+        let samples = arranged_samples(&self.settings.data, &self.arrangement)?;
+        let (metric, value) = measure(original, &self.arrangement, &out.model, &samples)?;
+        if let Some(wanted) = self.settings.metric_threshold {
+            if value.is_nan() || value < wanted.to_f64() {
+                return Err(task_metric_error(&metric, value, wanted, self.equivalence.steps));
+            }
+        }
+        out.equivalence.metric = metric;
+        out.equivalence.value = value;
+        if self.settings.recurrent {
+            let record = stability::record(&stability::model_gain(&out.model));
+            stability::require(&record, self.settings.allow_unverified)?;
+            out.plan.guarantees.stability = record;
+        }
+        let resource = Resource::parse(&self.resource_yaml)?;
+        let supply = crate::matching::Supply::from_device_graph(&resource.graph());
+        out.rebuild(&resource, &supply, self.settings.halo, self.settings.rate_hz, false)?;
+        Ok(out)
+    }
+
     /// Lays the weights over a domain of another size: the same shared weights at every place of `places`, split
     /// over `devices` and with neighbours decided as in [`convert`], with the settings of this conversion. Nothing
     /// is trained and no weight changes: every small model's weights file has the hash it had. The global model
@@ -1256,6 +1390,9 @@ impl Converted {
     ///
     /// `E_BAD_INPUT` when the weights are not shared: weights of single places belong to those places.
     pub fn deploy(&self, places: &Places, devices: &DeviceMapInput) -> SplitResult<Converted> {
+        if !self.model.classical.is_empty() {
+            return Err(SplitError::bad_input("weights", "a part with a classical solver holds coefficients of single places, which cannot be laid over another domain"));
+        }
         if !self.model.local.is_shared() {
             return Err(SplitError::bad_input("weights", "weights kept per place cannot be laid over another domain; convert with shared weights"));
         }
@@ -1278,6 +1415,7 @@ impl Converted {
             neighbors: decided.place.clone(),
             outside: vec![0.0; places.len() * values.1],
             local: self.model.local.clone(),
+            classical: Default::default(),
             rounds: self.model.rounds,
             summary: self.model.summary.clone(),
             global: self.model.global.clone(),
