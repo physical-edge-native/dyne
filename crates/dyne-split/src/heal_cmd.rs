@@ -98,6 +98,15 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn goes_on_without_all(&self) -> bool {
         (**self).goes_on_without_all()
     }
+    fn round(&self, value: f64) -> f64 {
+        (**self).round(value)
+    }
+    fn bits(&self) -> u32 {
+        (**self).bits()
+    }
+    fn flip(&self, value: f64, bit: u32) -> f64 {
+        (**self).flip(value, bit)
+    }
     fn corrects(&self, step: u64) -> bool {
         (**self).corrects(step)
     }
@@ -735,6 +744,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let expect = stepper.initial();
+    if let Some((_, _, _, Fault::FlipBit(bit), place)) = rt.faults.iter().find(|f| matches!(f.3, Fault::FlipBit(b) if b >= stepper.bits())) {
+        return Err(bad(place, std::format!("the devices compute in {} bits: a value has the bits 0 to {}, not {bit}", stepper.bits(), stepper.bits() - 1)));
+    }
     check_names(&rt, &devices, stepper.units(), matches!(&input, Input::Problem { file, .. } if file.kind == "advection_upwind"))?;
     let settings_ref = &settings;
     // the input the plan is made again from: the directory's, and for a flow the one with the velocity of the
@@ -850,7 +862,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         let alone = ExchangeTable { part: std::vec![0; units], parts: 1, flows: Vec::new(), interval: std::vec![1; units] };
         for s in 0..steps {
             for &(u, v) in &rt.inputs {
-                reference[u * w] += v;
+                reference[u * w] = b.plus(reference[u * w], v);
             }
             reference = b.step(s, &reference, &alone)?;
         }
