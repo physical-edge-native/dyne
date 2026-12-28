@@ -428,6 +428,12 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         let mut other = plan.clone();
         other.parts[0].memory_bytes -= 1;
         assert_ne!(expected_plan(d, &other).unwrap(), other);
+        let d_of = d;
+        if let Some(d) = plan.decisions.iter().position(|d| d.interface.is_some()) {
+            let mut other = plan.clone();
+            other.decisions[d].evidence[0].1 += "0";
+            assert!(expected_plan(d_of, &other).is_err());
+        }
         // a file of a part, which no run reads
         let file = d.join("parts/part-0002.json");
         let text = std::fs::read_to_string(&file).unwrap();
