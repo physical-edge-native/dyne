@@ -107,7 +107,9 @@ pub struct HealSettings {
     pub allow_no_fallback: bool,
     /// The first split may leave units suspended (no device can take them) in place of the usual error.
     pub allow_suspended: bool,
-    /// Keep a copy of the global component on a second device.
+    /// Keep a copy of the global component on a second device: the one that carries the component in the fallback
+    /// plan for the loss of its device ([`place_replica`]). The parts send their summaries to both; when the
+    /// component's device is lost, the copy's correction is used from the next step on.
     pub global_replica: bool,
 }
 
@@ -356,6 +358,8 @@ pub struct RunStats {
     pub reconstructed: Vec<Reconstructed>,
     /// The steps at which every device's state was saved and acknowledged.
     pub checkpoints: Vec<u64>,
+    /// The bytes sent between devices for each of them.
+    pub checkpoint_bytes: Vec<u64>,
     /// Readings of `device.yaml` that were not a valid device map; the run went on with the last valid one.
     pub bad_device_maps: u64,
     /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
@@ -426,17 +430,49 @@ fn state_bytes(part: &Partitioned, share: (u64, u64)) -> Vec<u64> {
     out.iter().map(|&b| (b as u128 * share.0 as u128).div_ceil(share.1.max(1) as u128) as u64).collect()
 }
 
+/// Where the saves are and what they take.
+struct Saves {
+    /// Per part, the devices that keep a copy.
+    on: Vec<Vec<String>>,
+    /// `None` when nothing is saved to go back to.
+    figures: Option<crate::plan::PlanCheckpoint>,
+}
+
+impl Saves {
+    fn none(parts: usize) -> Saves {
+        Saves { on: alloc::vec![Vec::new(); parts], figures: None }
+    }
+
+    /// Writes them into `plan`, which has none yet: a part's memory then includes what its device holds of saves
+    /// (REQ-SP-5).
+    fn write(&self, plan: &mut crate::plan::PartitionPlan) {
+        for (p, on) in plan.parts.iter_mut().zip(&self.on) {
+            p.checkpoint_on = on.clone();
+            p.saved_states_bytes = self.figures.iter().flat_map(|c| &c.held).find(|h| h.0 == p.device).map_or(0, |h| h.1);
+            p.memory_bytes = p.memory_bytes.saturating_add(p.saved_states_bytes);
+        }
+        plan.checkpoint = self.figures.clone();
+    }
+}
+
 /// Where every part's state is saved: for the part's device, the alive devices it reaches directly, by the time
 /// its state takes to get there and then by id; the first `replicas` of them.
 ///
 /// With `count_memory` (the recovery goes back to saved state), a device also holds its own last save and the
 /// saves others send it, and all of that must fit in its share of memory: `E_INFEASIBLE_MEMORY` otherwise.
 pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Vec<Vec<String>>, SplitError> {
+    Ok(saves_of(part, resource, heal, memory_share, count_memory)?.on)
+}
+
+/// [`checkpoint_devices`] with what the saves take.
+fn saves_of(part: &Partitioned, resource: &Resource, heal: &HealSettings, memory_share: (u64, u64), count_memory: bool) -> Result<Saves, SplitError> {
     let graph = resource.graph();
     let replicas = heal.replicas;
     let bytes = state_bytes(part, heal.saved_share);
     let mut out = Vec::new();
     let mut held = alloc::vec![0u64; graph.devices.len()];
+    let mut saved = held.clone();
+    let mut sent = 0u64;
     for (p, pp) in part.plan.parts.iter().enumerate() {
         let Some(d) = graph.device(&pp.device) else {
             out.push(Vec::new());
@@ -449,12 +485,13 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
         // the devices are in the order of their ids, so the index breaks ties by id
         near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
         near.truncate(replicas);
-        held[d] = held[d].saturating_add(pp.memory_bytes);
+        held[d] = held[d].saturating_add(pp.without_saves().memory_bytes);
         if count_memory {
-            held[d] = held[d].saturating_add(bytes[p]);
-            for &(_, x) in &near {
+            for x in core::iter::once(d).chain(near.iter().map(|n| n.1)) {
                 held[x] = held[x].saturating_add(bytes[p]);
+                saved[x] = saved[x].saturating_add(bytes[p]);
             }
+            sent = sent.saturating_add(bytes[p].saturating_mul(near.len() as u64));
         }
         out.push(near.iter().map(|&(_, x)| graph.devices[x].id.clone()).collect());
     }
@@ -462,7 +499,7 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
         for (d, dev) in graph.devices.iter().enumerate() {
             let limit = (dev.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128) as u64;
             if held[d] > limit {
-                let saves = held[d] - part.plan.parts.iter().filter(|p| p.device == dev.id).map(|p| p.memory_bytes).sum::<u64>();
+                let saves = saved[d];
                 let mut e = SplitError::infeasible_memory(held[d], limit);
                 e.message = alloc::format!(
                     "device {} needs {} bytes and {limit} are available: {saves} of them are for saved states (its own part's last state and those of the parts that save on it, --recovery rollback with --replicas {replicas}). Less is needed with a smaller --replicas, or with --recovery reconstruct or none, which save nothing; --set memory_share= says how much of a memory may be used",
@@ -476,7 +513,9 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, heal: &HealSe
             }
         }
     }
-    Ok(out)
+    let held: Vec<(String, u64)> = graph.devices.iter().zip(&saved).filter(|x| *x.1 > 0).map(|(d, &b)| (d.id.clone(), b)).collect();
+    let figures = (!held.is_empty()).then(|| crate::plan::PlanCheckpoint { interval_steps: heal.checkpoint_interval, bytes_per_checkpoint: sent, held });
+    Ok(Saves { on: out, figures })
 }
 
 /// What a split needs to leave units out: the whole graph, and the ordinary split of another graph (the graph of
@@ -487,6 +526,84 @@ pub struct Suspend<'a> {
     pub matcher: crate::matching::Settings,
     #[allow(clippy::type_complexity)]
     pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
+}
+
+/// Where the parts of a converted model go when some have lost their device. Such a part has weights of its own, so it
+/// is not split again: it moves as it is. `placed[p]` is the device of part `p` of `plan` now, `None` for one that
+/// waits for a device. The result lists every part whose device is not alive (or not listed) and every waiting one,
+/// in increasing order, with the device it goes to, or `None` if it has to wait.
+///
+/// A device takes a part if it is alive, has no part and not the global component, computes in the part's number
+/// format, has the memory (within `memory_share`) and reaches the devices of all the part's neighbours that have
+/// one. Among such devices the one with the shortest exchanges is taken, then the first by id. As many parts as
+/// possible get a device; if not all can, those with the smaller number go first.
+pub fn moves_of_parts(plan: &crate::plan::PartitionPlan, placed: &[Option<String>], resource: &Resource, memory_share: (u64, u64)) -> Vec<(usize, Option<String>)> {
+    let graph = resource.graph();
+    let at: Vec<Option<usize>> = (0..plan.parts.len())
+        .map(|p| placed.get(p).and_then(|d| d.as_deref()).and_then(|id| graph.device(id)).filter(|&d| graph.devices[d].alive))
+        .collect();
+    let global = plan.global.as_ref().and_then(|g| graph.device(&g.device));
+    let homeless: Vec<usize> = (0..at.len()).filter(|&p| at[p].is_none()).collect();
+    // all parts have to stay together: the devices that reach each other and have the most parts, or, if no part has
+    // a device left, those a new plan would be made for
+    let groups = graph.components();
+    let parts_on = |g: &Vec<usize>| at.iter().flatten().filter(|d| g.contains(d)).count();
+    let most = groups.iter().map(parts_on).max().unwrap_or(0);
+    let together: &[usize] = match groups.iter().find(|g| most > 0 && parts_on(g) == most) {
+        Some(g) => g,
+        None if groups.is_empty() => &[],
+        None => &groups[running_group(&graph, &groups)],
+    };
+    // per part without a device, the devices that can take it, the best first
+    let candidates: Vec<Vec<usize>> = homeless
+        .iter()
+        .map(|&p| {
+            let part = &plan.parts[p];
+            let mut can: Vec<(Rational, usize)> = together
+                .iter()
+                .copied()
+                .filter(|&d| {
+                    let x = &graph.devices[d];
+                    let limit = x.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128;
+                    x.alive && global != Some(d) && !at.contains(&Some(d)) && x.numeric.name() == part.target.1 && part.memory_bytes as u128 <= limit
+                })
+                .filter_map(|d| {
+                    let near = plan.interfaces.iter().filter_map(|i| if i.a == p { Some((i, i.b)) } else { (i.b == p).then_some((i, i.a)) });
+                    let mut cost = Rational::ZERO;
+                    for (i, other) in near {
+                        if let Some(o) = at[other] {
+                            cost = cost.checked_add(graph.transfer_s(d, o, i.exchange.bytes_a_to_b.saturating_add(i.exchange.bytes_b_to_a))?)?;
+                        }
+                    }
+                    Some((cost, d))
+                })
+                .collect();
+            can.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(core::cmp::Ordering::Equal).then(x.1.cmp(&y.1)));
+            can.into_iter().map(|x| x.1).collect()
+        })
+        .collect();
+    // a part gets its best free device; if all are taken, the parts before it make room where they have another
+    fn take(k: usize, candidates: &[Vec<usize>], taken: &mut alloc::collections::BTreeMap<usize, usize>, tried: &mut Vec<usize>) -> bool {
+        let (free, held): (Vec<usize>, Vec<usize>) = candidates[k].iter().partition(|d| !taken.contains_key(d));
+        for d in free.into_iter().chain(held) {
+            if tried.contains(&d) {
+                continue;
+            }
+            tried.push(d);
+            let holder = taken.get(&d).copied();
+            if holder.is_none_or(|h| take(h, candidates, taken, tried)) {
+                taken.insert(d, k);
+                return true;
+            }
+        }
+        false
+    }
+    let mut taken = alloc::collections::BTreeMap::new();
+    for k in 0..homeless.len() {
+        take(k, &candidates, &mut taken, &mut Vec::new());
+    }
+    let device_of = |k: usize| taken.iter().find(|x| *x.1 == k).map(|x| graph.devices[*x.0].id.clone());
+    homeless.iter().enumerate().map(|(k, &p)| (p, device_of(k))).collect()
 }
 
 /// Which of the groups of devices that cannot reach each other a plan is made for (see [`partition_observed`]).
@@ -509,7 +626,8 @@ pub fn cloud_out_of_reach(plan: &crate::plan::PartitionPlan, resource: &Resource
     let graph = resource.graph();
     let groups = graph.components();
     let running: &[usize] = if groups.is_empty() { &[] } else { &groups[running_group(&graph, &groups)] };
-    let used = |id: &str| plan.parts.iter().any(|p| p.device == id) || plan.global.as_ref().is_some_and(|g| g.device == id);
+    let global = |id: &str| plan.global.as_ref().is_some_and(|g| g.device == id || g.replica.as_ref().is_some_and(|r| r.device == id));
+    let used = |id: &str| plan.parts.iter().any(|p| p.device == id) || global(id);
     graph
         .devices
         .iter()
@@ -811,6 +929,8 @@ fn mark_global_lost(plan: &mut crate::plan::PartitionPlan, device: Option<&str>,
 /// [`HealSettings::allow_suspended`] says (it is about a first split). Leaving units out needs `suspend`, which a
 /// graph given directly has. Only when another unit has nowhere to go is the device a single point of failure.
 ///
+/// [`HealSettings::global_replica`] is not looked at here; [`place_replica`] puts the copy into the result.
+///
 /// The default way of restoring state is that of the plan's mode ([`Recovery::default_of`]). `memory_share` is the
 /// matcher's ([`crate::matching::Settings::memory_share`]).
 pub fn prepare_with(
@@ -859,9 +979,6 @@ fn prepare(
     ahead: Option<SideBySide>,
 ) -> Result<Prepared, SplitError> {
     // units are left out only where the settings allow it (a first split: only on request)
-    if heal.global_replica {
-        return Err(SplitError::mode_unsupported("global_replica", "a copy of the global component on another device is not implemented; the fallback plan puts the component on another device after a loss"));
-    }
     let any_suspend = suspend;
     let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;
@@ -872,7 +989,8 @@ fn prepare(
     let recovery = heal.recovery_in(&partitioned.plan.mode);
     let saves = recovery != Recovery::None;
     let rollback = recovery == Recovery::Rollback;
-    let checkpoint_on = if saves { checkpoint_devices(&partitioned, &base, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); partitioned.plan.parts.len()] };
+    let kept = if saves { saves_of(&partitioned, &base, heal, memory_share, rollback)? } else { Saves::none(partitioned.plan.parts.len()) };
+    let checkpoint_on = kept.on.clone();
     let mut fallbacks = Vec::new();
     let mut single_points = Vec::new();
     let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive).collect();
@@ -919,10 +1037,9 @@ fn prepare(
             }
             let mut part = part;
             share_demand(&mut part, &partitioned);
-            let checkpoint_on = if saves { checkpoint_devices(&part, &without, heal, memory_share, rollback)? } else { alloc::vec![Vec::new(); part.plan.parts.len()] };
-            for (p, on) in checkpoint_on.iter().enumerate() {
-                part.plan.parts[p].checkpoint_on = on.clone();
-            }
+            let kept = if saves { saves_of(&part, &without, heal, memory_share, rollback)? } else { Saves::none(part.plan.parts.len()) };
+            kept.write(&mut part.plan);
+            let checkpoint_on = kept.on;
             if recovery == Recovery::Reconstruct {
                 part.plan.guarantees.recovery = Some("approximate".to_string());
             }
@@ -958,9 +1075,7 @@ fn prepare(
     }
     partitioned.plan.fallbacks = fallbacks.iter().map(|f| (f.failed_device.clone(), f.path.clone())).collect();
     partitioned.plan.single_points = single_points.iter().map(|s| (s.device.clone(), s.reason.clone())).collect();
-    for (p, on) in checkpoint_on.iter().enumerate() {
-        partitioned.plan.parts[p].checkpoint_on = on.clone();
-    }
+    kept.write(&mut partitioned.plan);
     if recovery == Recovery::Reconstruct {
         partitioned.plan.guarantees.recovery = Some("approximate".to_string());
     }
@@ -976,6 +1091,16 @@ fn prepare(
     }
     let suspended = partitioned.plan.suspended.iter().map(|(unit, reason, text)| Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
     Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended, matcher: any_suspend.map(|s| s.matcher.clone()) })
+}
+
+/// Puts a copy of the global component on the device that carries the component in the fallback plan for the loss of
+/// its device. Whether there is one: `false` without a global component, or if no other device can hold it.
+pub fn place_replica(prepared: &mut Prepared, matcher: &crate::matching::Settings) -> Result<bool, SplitError> {
+    let Some(global) = &prepared.partitioned.plan.global else { return Ok(false) };
+    let after = prepared.fallbacks.iter().find(|f| f.failed_device == global.device).and_then(|f| f.partitioned.plan.global.as_ref());
+    let Some(device) = after.map(|g| g.device.clone()) else { return Ok(false) };
+    crate::replica::add_global_replica(&mut prepared.partitioned, &device, matcher)?;
+    Ok(true)
 }
 
 /// The matcher's settings of a split; realtime if either `--mode realtime` or `--set mode=realtime` asked for it.
@@ -1020,7 +1145,16 @@ pub fn partition_with_fallbacks(
     // (a split that may leave units out goes through `suspend`, one after the other)
     let ahead = (!heal.allow_suspended).then_some(SideBySide { threads: &splits_at_once, split: &side_by_side });
     let mut prepared = prepare(devices, settings.matcher.memory_share, &heal, &split, suspend.as_ref(), ahead)?;
-    prepared.matcher = Some(matcher_of(settings));
+    let matcher = matcher_of(settings);
+    if heal.global_replica {
+        let Some(global) = prepared.partitioned.plan.global.as_ref().map(|g| g.device.clone()) else {
+            return Err(SplitError::bad_input("global_replica", "the plan has no global component to keep a copy of"));
+        };
+        if !place_replica(&mut prepared, &matcher)? && !heal.allow_no_fallback {
+            return Err(SplitError::no_fallback(global, "no other device can hold a copy of the global component"));
+        }
+    }
+    prepared.matcher = Some(matcher);
     Ok(prepared)
 }
 

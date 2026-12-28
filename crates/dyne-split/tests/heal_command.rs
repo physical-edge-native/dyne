@@ -501,6 +501,84 @@ fn a_solve_by_iteration_goes_on_when_a_device_is_lost() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What the saves take is in the plan and in the run's statistics; a plan whose figures disagree does not pass, and
+/// neither does one that puts more on a device without a part than it has room for.
+#[test]
+fn the_figures_of_the_saves_are_checked_and_counted() {
+    let dir = scratch("saves");
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    // `aside` is next to every device by a fast way and too slow for a part: it keeps every copy
+    let map = "networks:\n  - {id: near, kind: wired, latency_s: 0.00001, devices: [aside, b, c]}\n  - {id: far, kind: wired, latency_s: 0.0001, devices: [b, c]}\ndevices:\n  - {id: aside, class: cpu, flops: 10}\n  - {id: b, class: cpu, flops: 1000000}\n  - {id: c, class: cpu, flops: 1000000}\n";
+    std::fs::write(dir.join("device.yaml"), map).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=auto", "--recovery", "rollback", "--checkpoint-interval", "8", "--allow-no-fallback", "-o", s(&out)]);
+    ok(&["verify", s(&out)]);
+    let text_of_plan = read(&out.join("plan.json"));
+    let plan = dyne_split::plan::PartitionPlan::from_json(&text_of_plan).unwrap();
+    assert_eq!(plan.parts.iter().map(|p| p.device.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+    let c = plan.checkpoint.clone().unwrap();
+    assert_eq!((c.bytes_per_checkpoint, &c.held[0]), (18 * 12 * 8, &("aside".to_string(), 18 * 12 * 8)));
+    // the statistics: what each save sent
+    let (file, stats) = (dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&file, "step_s: 0.001\n").unwrap();
+    ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats)]);
+    let j = read(&stats);
+    assert!(j.contains("\"checkpoints\":[8,16,24,32],\"checkpoint_bytes\":[1728,1728,1728,1728]"), "{j}");
+    // plans that say something else
+    let mut wrong = plan.clone();
+    wrong.parts[0].saved_states_bytes += 8;
+    wrong.parts[0].memory_bytes += 8;
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("saved_states_bytes"));
+    let mut wrong = plan.clone();
+    wrong.checkpoint.as_mut().unwrap().held[0].1 = u64::MAX;
+    std::fs::write(out.join("plan.json"), wrong.to_json()).unwrap();
+    assert!(fails(&["verify", s(&out)], "E_PLAN_INVALID").contains("checkpoint.held[0]"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With a copy of the global component on a second device, the loss of the component's device changes no bit of the
+/// solve: the copy has the same summaries and gives the same correction from the next step on.
+#[test]
+fn a_copy_of_the_global_component_takes_over_without_a_gap() {
+    let dir = scratch("replica");
+    // the slow hub is in the middle: it gets the component and no part
+    let map = "networks:\n  - {id: left, kind: wired, latency_s: 0.00001, devices: [a, hub]}\n  - {id: right, kind: wired, latency_s: 0.00001, devices: [b, hub]}\n  - {id: side, kind: wired, latency_s: 0.0001, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu, flops: 100000}\n  - {id: b, class: cpu, flops: 100000}\n  - {id: hub, class: cpu, flops: 1000}\n";
+    std::fs::write(dir.join("device.yaml"), map).unwrap();
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    let split = |out: &Path, more: &[&str]| {
+        ok(&[&["partition", s(&dir.join("poisson.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=auto", "--recovery", "rollback", "-o", s(out)][..], more].concat());
+        ok(&["verify", s(out)]);
+        dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap()
+    };
+    let plain = split(&dir.join("plain"), &[]);
+    let plan = split(&out, &["--global-replica"]);
+    let global = plan.global.clone().unwrap();
+    let replica = global.replica.expect("a copy");
+    assert!(plain.global.unwrap().replica.is_none() && replica.device != global.device);
+    assert!(plan.parts.iter().all(|p| p.device != global.device));
+    let run = |out: &Path, yaml: &str| {
+        std::fs::write(&file, yaml).unwrap();
+        let o = dyne(&["run", s(out), "--runtime", s(&file), "--stats", s(&stats)]);
+        assert!(o.status.success(), "{yaml}: {}", text(&o.stderr));
+        (text(&o.stdout), read(&stats), text(&o.stderr))
+    };
+    let field = |t: &str, key: &str| t.split(&format!("\"{key}\":")).nth(1).unwrap().split(']').next().unwrap().to_string();
+    let lose = format!("step_s: 0.05\nevents:\n  - {{step: 12, stop_device: {}}}\n", global.device);
+    let (_, calm, _) = run(&out, "step_s: 0.05\n");
+    let (_, lost, warnings) = run(&out, &lose);
+    assert!(!warnings.contains("W_DEGRADED") && field(&lost, "degraded") == "[", "{warnings}");
+    assert!(lost.contains("\"cause\":\"device_lost\"") && lost.contains("\"rollbacks\":[]"));
+    for key in ["residual_norm", "values"] {
+        assert_eq!(field(&lost, key), field(&calm, key), "{key}");
+    }
+    // without the copy the same loss is a stretch without the correction
+    let (_, _, warnings) = run(&dir.join("plain"), &lose);
+    assert!(warnings.contains("W_DEGRADED"), "{warnings}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Heat in which some places take small steps of their own: whichever device is lost, the one with those places too,
 /// and given back later, every step has the bits of the undisturbed run.
 #[test]
