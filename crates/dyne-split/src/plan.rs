@@ -1459,7 +1459,12 @@ fn decisions(
             source: vec!["device".to_string()],
             evidence: vec![("unused_devices".to_string(), spare.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: using them would not shorten the step.", spare.join(", ")),
+            // (with `parts = all` every device gets a part as long as there are units for it)
+            text: if settings.parts == crate::matching::Parts::All || m.parts.len() == demand.units.len() {
+                format!("Devices {} get no part: there are too few units that can be on different devices (units that must share a device count as one) for more than {} parts.", spare.join(", "), m.parts.len())
+            } else {
+                format!("Devices {} get no part: using them would not shorten the step.", spare.join(", "))
+            },
         });
     }
     if !m.unreachable_devices.is_empty() {
@@ -2289,6 +2294,34 @@ pub fn partition_graph(
     provenance: &Provenance,
     options: &PlanOptions,
 ) -> Result<Partitioned, SplitError> {
+    partition_or_describe(graph, devices, settings, provenance, options, None)
+}
+
+/// What [`partition_graph`] would give had the matcher chosen this division: unit `u` on the device number
+/// `division[u]` of the device map. For a division that was changed after the matching, or read from a plan. The
+/// errors are the hard rules the division breaks. Not for a graph with fields of the role `global`.
+pub fn plan_division(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+    division: &[usize],
+) -> Result<Partitioned, SplitError> {
+    if !graph.global_fields().is_empty() || division.len() != graph.len() {
+        return Err(SplitError::bad_input("division", "one device per unit, for a graph without a global field"));
+    }
+    partition_or_describe(graph, devices, settings, provenance, options, Some(division))
+}
+
+fn partition_or_describe(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+    given: Option<&[usize]>,
+) -> Result<Partitioned, SplitError> {
     // the observed state if the split is made again while running, else the map with its blanks filled
     // fields that say `role: global` are the global component: their units go to one device together, are in
     // no part and outside the balance; the rest is split as usual
@@ -2314,7 +2347,11 @@ pub fn partition_graph(
         demand.edges.edit(|e| e.span = 1);
     }
     // a model with a format of its own is computed in that; a graph given directly has no arithmetic
-    let split = if options.model_dtype.is_some() || direct { crate::matching::match_split } else { crate::matching::match_one_format };
+    let search = if options.model_dtype.is_some() || direct { crate::matching::match_split } else { crate::matching::match_one_format };
+    let split = |demand: &Demand, supply: &Supply, settings: &Settings| match given {
+        Some(division) => crate::matching::describe_assignment(demand, supply, settings, division),
+        None => search(demand, supply, settings),
+    };
     let matched = |demand: &Demand| -> Result<(Matching, Supply), SplitError> {
         let matching = split(demand, &supply, settings);
         if power {
@@ -2335,6 +2372,10 @@ pub fn partition_graph(
         }
         Ok((matching?, supply.clone()))
     };
+    if options.values_in_fixed_point && settings.given.as_ref().is_some_and(|g| g.iter().any(|&d| d < supply.devices.len() && in_fixed_point(&supply, d, options))) {
+        // (a split given with such a part: values from the start, for as fluxes it need not keep the limits)
+        exchange_values(&mut demand);
+    }
     // a device that no build of the module fits, or a problem too large for the modules: say so
     let limit = |d: &crate::matching::SupplyDevice| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
     let least = |s: &crate::matching::ModuleSizes| s.builds.iter().map(|b| b.1 + b.2).min().unwrap_or(0);

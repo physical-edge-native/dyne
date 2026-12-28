@@ -625,7 +625,7 @@ pub struct StabilityEvidence {
 fn formula_error(place: &str, reason: String) -> GraphError {
     let missing = reason.strip_prefix("the formula needs \"").and_then(|r| r.split_once('"')).filter(|r| r.1 == ", which the problem does not give").map(|r| r.0.to_string());
     match missing {
-        Some(name) => GraphError::new(format!("[coefficients] {name}"), "this coefficient is required"),
+        Some(name) => GraphError::new(format!("[coefficients] {name}"), format!("the coefficient {name} is required")),
         None => GraphError::new(place, reason),
     }
 }

@@ -480,7 +480,8 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
         assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
     }
     assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
-    assert!(plan.contains("\"magnitude\":\"1/1\"}"), "{plan}");
+    // with the short form, the bound worked out for the run's arithmetic, which holds
+    assert!(plan.contains("\"magnitude\":\"1/1\",\"bound_worked_out\":\""), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
@@ -848,6 +849,56 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     assert_eq!((plan.kind.as_str(), plan.guarantees.equivalence.as_str(), plan.guarantees.equivalence_reference.as_deref()), ("distributed", "bit_exact", Some("same_solvers_single_device")));
     ok(&["verify", s(&out)]);
     assert!(text.contains("stability verified"), "{text}");
+    {
+        use dyne_split::sn::replace::{claims_from_files, solver_path};
+        let plan_of = |d: &std::path::Path| dyne_split::plan::PartitionPlan::from_json(&read(&d.join("plan.json"))).unwrap();
+        assert_eq!(claims_from_files(&out, &plan_of(&out)).unwrap(), plan_of(&out));
+        // another network under the name of the one that was checked, and none at all
+        let file = out.join(solver_path(2));
+        let good = std::fs::read(&file).unwrap();
+        let mut steep = good.clone();
+        let n = steep.len();
+        steep[n - 24..n - 8].copy_from_slice(&[5f64.to_le_bytes(), (-5f64).to_le_bytes()].concat());
+        for missing in [false, true] {
+            if missing { std::fs::remove_file(&file).unwrap() } else { std::fs::write(&file, &steep).unwrap() }
+            fails(&["verify", s(&out)], "E_PLAN_INVALID");
+            fails(&["run", s(&out), "--skip-verify"], "E_PLAN_INVALID");
+        }
+        std::fs::write(&file, &good).unwrap();
+        // two parts: the record is about both, and a part replaced again has one network
+        let bad = dir.join("steep.dynm");
+        std::fs::write(&bad, &steep).unwrap();
+        fails(&["replace", s(&out), "--part", "1", "--solver", s(&bad)], "E_STABILITY_UNVERIFIED");
+        let two = dir.join("two");
+        ok(&["partition", s(&heat), "--devices", "4", "-o", s(&two)]);
+        let untouched = (read(&two.join("plan.json")), read(&two.join("parts/part-0001.json")));
+        ok(&["replace", s(&two), "--part", "1", "--solver", s(&bad), "--allow-unverified"]);
+        ok(&["replace", s(&two), "--part", "2", "--solver", s(&solver), "--allow-unverified"]);
+        let stability = plan_of(&two).guarantees.stability;
+        assert!(stability.status == "unverified" && stability.evidence.iter().any(|(k, v)| k == "part 1: k" && v == "5/1"), "{stability:?}");
+        ok(&["replace", s(&two), "--part", "1", "--solver", s(&solver)]);
+        assert_eq!(plan_of(&two).guarantees.stability.status, "verified");
+        assert_eq!(read(&two.join("parts/part-0001.json")).matches("\"network").count(), 2);
+        ok(&["verify", s(&two)]);
+        // the first description put back: the claims made again are those of the split
+        std::fs::write(two.join("parts/part-0001.json"), &untouched.1).unwrap();
+        let mut plan = plan_of(&two);
+        plan.parts[1].artifact_sha256 = Some(dyne_split::sha256::sha256_hex(untouched.1.as_bytes()));
+        std::fs::write(two.join("plan.json"), plan.to_json()).unwrap();
+        fails(&["verify", s(&two)], "E_PLAN_INVALID");
+        plan = claims_from_files(&two, &plan).unwrap();
+        assert_eq!((plan.parts[1].solver.as_str(), plan.kind.as_str()), ("classical", "distributed"));
+        let first = dyne_split::plan::PartitionPlan::from_json(&untouched.0).unwrap();
+        std::fs::remove_file(two.join(solver_path(1))).unwrap();
+        ok(&["partition", s(&heat), "--devices", "4", "-o", s(&dir.join("whole"))]);
+        assert_eq!(claims_from_files(&dir.join("whole"), &first).unwrap(), first);
+        // the run with a network is an exact one
+        let late = dir.join("late");
+        let slow = dir.join("slow.toml");
+        std::fs::write(&slow, read(&heat).replace("spacing = 0.05", "spacing = 1.0").replace("alpha = 0.5", "alpha = 0.001")).unwrap();
+        ok(&["partition", s(&slow), "--devices", "4", "--mode", "realtime", "-o", s(&late)]);
+        fails(&["replace", s(&late), "--part", "1", "--solver", s(&solver)], "E_MODE_UNSUPPORTED");
+    }
     let plan = read(&out.join("plan.json"));
     assert_eq!(plan.matches("\"solver\":\"neural\"").count(), 1, "{plan}");
     ok(&["verify", s(&out)]);
