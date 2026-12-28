@@ -2036,7 +2036,8 @@ fn partition_with_global_units(
     let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
     // the memory the global units need, and what each part sends them and reads from them (a unit once)
     let is_global = |u: u64| global_units.binary_search(&u).is_ok();
-    let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum();
+    let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum::<u64>()
+        + graph.shared().iter().filter(|w| w.units.iter().any(|&(a, b)| global_units.iter().any(|u| (a..=b).contains(u)))).map(|w| w.bytes).sum::<u64>();
     let part = out.plan.part_of_units_partial(graph.len());
     let mut up: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
     let mut down: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
@@ -2068,7 +2069,13 @@ fn partition_with_global_units(
     for (d, dev) in supply.devices.iter().enumerate() {
         let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
         let held: u64 = out.matching.parts.iter().filter(|p| p.device == d).map(|p| p.memory_bytes).sum();
-        if !dev.alive || held.saturating_add(needed) > limit {
+        // the rules of the global units themselves: a device they are fixed to, a sensor, a runtime
+        let allowed = global_units.iter().map(|&u| graph.unit(u)).all(|u| {
+            u.pin.as_ref().is_none_or(|p| *p == dev.id)
+                && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
+                && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
+        });
+        if !dev.alive || !allowed || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;
