@@ -2,8 +2,9 @@
 //!
 //! A model of operators holds each of its weights as 64-bit numbers, twice the size of a 32-bit file, whether or
 //! not they are needed at the same time. [`Numbers`] is either that ([`Numbers::Held`]) or the place of the
-//! numbers in a file ([`Numbers::Stored`]). Both are read through a [`Reader`], which gives element `e` as the same
-//! 64-bit number in both cases (a 32-bit number widens exactly).
+//! numbers in a file ([`Numbers::Stored`]); the weights of a model that is being trained are held in 32 bits if the
+//! model is one of 32 bits ([`Numbers::Narrow`]). All are read through a [`Reader`], which gives element `e` as the same
+//! 64-bit number in every case (a 32-bit number widens exactly).
 //!
 //! A reader of stored numbers keeps a bounded amount of the file: blocks of [`BLOCK_BYTES`], as many as the
 //! caller allows. Reading along the file is one read per block; reading a matrix by its columns stays cheap as
@@ -49,6 +50,8 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Numbers {
     Held(Vec<f64>),
+    /// In memory as 32-bit numbers: the weights of a 32-bit model while it is trained.
+    Narrow(Vec<f32>),
     Stored(Place),
 }
 
@@ -59,6 +62,23 @@ impl From<Vec<f64>> for Numbers {
 }
 
 impl Numbers {
+    /// All the numbers in memory as 32-bit numbers, for a tensor whose numbers all are (`Err` if a read fails).
+    pub(crate) fn narrow(&self) -> SplitResult<Cow<'_, [f32]>> {
+        match self {
+            Numbers::Narrow(v) => Ok(Cow::Borrowed(v)),
+            Numbers::Held(v) => {
+                debug_assert!(v.iter().all(|&x| f64::from(x as f32) == x || x.is_nan()), "32-bit numbers");
+                Ok(Cow::Owned(v.iter().map(|&x| x as f32).collect()))
+            }
+            Numbers::Stored(_) => {
+                let mut r = self.reader(BLOCK_BYTES);
+                let out = (0..self.len()).map(|e| r.get(e) as f32).collect();
+                r.finish()?;
+                Ok(Cow::Owned(out))
+            }
+        }
+    }
+
     /// `len` numbers of type `dtype` from byte `offset` of a file. The file must be long enough now; it must stay as
     /// it is while the numbers are used.
     pub fn in_file(path: impl AsRef<Path>, offset: u64, dtype: Format, len: usize) -> SplitResult<Numbers> {
@@ -74,6 +94,7 @@ impl Numbers {
     pub fn len(&self) -> usize {
         match self {
             Numbers::Held(v) => v.len(),
+            Numbers::Narrow(v) => v.len(),
             Numbers::Stored(p) => p.len,
         }
     }
@@ -82,11 +103,11 @@ impl Numbers {
         self.len() == 0
     }
 
-    /// The numbers as a slice, if they are in memory.
+    /// The numbers as a slice, if they are in memory as 64-bit numbers.
     pub fn held(&self) -> Option<&[f64]> {
         match self {
             Numbers::Held(v) => Some(v),
-            Numbers::Stored(_) => None,
+            Numbers::Narrow(_) | Numbers::Stored(_) => None,
         }
     }
 
@@ -94,6 +115,7 @@ impl Numbers {
     pub fn to_vec(&self) -> SplitResult<Vec<f64>> {
         match self {
             Numbers::Held(v) => Ok(v.clone()),
+            Numbers::Narrow(v) => Ok(v.iter().map(|&x| f64::from(x)).collect()),
             Numbers::Stored(p) => {
                 let mut r = self.reader(BLOCK_BYTES);
                 let out = (0..p.len).map(|e| r.get(e)).collect();
@@ -108,25 +130,25 @@ impl Numbers {
     pub fn slice(&self) -> SplitResult<Cow<'_, [f64]>> {
         match self {
             Numbers::Held(v) => Ok(Cow::Borrowed(v)),
-            Numbers::Stored(_) => self.to_vec().map(Cow::Owned),
+            Numbers::Narrow(_) | Numbers::Stored(_) => self.to_vec().map(Cow::Owned),
         }
     }
 
     /// The numbers to be changed: brought into memory first if they are in the file (which is not changed).
     pub fn held_mut(&mut self) -> SplitResult<&mut Vec<f64>> {
-        if let Numbers::Stored(_) = self {
+        if self.held().is_none() {
             *self = Numbers::Held(self.to_vec()?);
         }
         match self {
             Numbers::Held(v) => Ok(v),
-            Numbers::Stored(_) => unreachable!("held since the line above"),
+            Numbers::Narrow(_) | Numbers::Stored(_) => unreachable!("held since the line above"),
         }
     }
 
     /// The type the numbers have in the file, if they are there.
     pub fn stored_type(&self) -> Option<Format> {
         match self {
-            Numbers::Held(_) => None,
+            Numbers::Held(_) | Numbers::Narrow(_) => None,
             Numbers::Stored(p) => Some(p.dtype),
         }
     }
@@ -143,6 +165,16 @@ impl Numbers {
                     match format {
                         Format::F32 => piece.iter().for_each(|&x| bytes.extend_from_slice(&(x as f32).to_le_bytes())),
                         Format::F64 => piece.iter().for_each(|&x| bytes.extend_from_slice(&x.to_le_bytes())),
+                    }
+                    hash.update(&bytes);
+                }
+            }
+            Numbers::Narrow(v) => {
+                for piece in v.chunks(8192) {
+                    bytes.clear();
+                    match format {
+                        Format::F32 => piece.iter().for_each(|x| bytes.extend_from_slice(&x.to_le_bytes())),
+                        Format::F64 => piece.iter().for_each(|&x| bytes.extend_from_slice(&f64::from(x).to_le_bytes())),
                     }
                     hash.update(&bytes);
                 }
@@ -168,7 +200,7 @@ impl Numbers {
     /// memory.
     pub fn reader(&self, cache_bytes: usize) -> Reader<'_> {
         let blocks = match self {
-            Numbers::Held(_) => 0,
+            Numbers::Held(_) | Numbers::Narrow(_) => 0,
             // no more blocks than the numbers have
             Numbers::Stored(p) => (cache_bytes / BLOCK_BYTES).clamp(1, (p.len * p.dtype.bytes() as usize).div_ceil(BLOCK_BYTES).max(1)),
         };
@@ -288,6 +320,10 @@ impl Reader<'_> {
         match self.numbers {
             Numbers::Held(v) => match v.get(e) {
                 Some(&x) => x,
+                None => self.outside(e),
+            },
+            Numbers::Narrow(v) => match v.get(e) {
+                Some(&x) => f64::from(x),
                 None => self.outside(e),
             },
             Numbers::Stored(p) => {

@@ -756,7 +756,7 @@ fn the_loss_of_an_unused_device_keeps_the_plan() {
         let p = &f.partitioned.plan;
         p.verify(&f.partitioned.demand).unwrap();
         assert!(p.parts.iter().all(|x| x.device != f.failed_device));
-        assert_eq!(dyne_split::sha256::sha256_hex(f.partitioned.resource_yaml.as_bytes()), p.input.devices_sha256);
+        assert!(dyne_split::heal::resource_without(&devices, &f.failed_device, &p.input.devices_sha256).unwrap().is_some());
         if !used.contains(&f.failed_device.as_str()) {
             assert_eq!(p.parts.iter().map(|x| (&x.device, &x.units)).collect::<Vec<_>>(), plan.parts.iter().map(|x| (&x.device, &x.units)).collect::<Vec<_>>());
             assert_eq!(p.interfaces, plan.interfaces);
