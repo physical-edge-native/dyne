@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::format;
 use std::string::{String, ToString};
 use std::vec;
+use std::sync::Arc;
 use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult, UnsupportedOp};
@@ -199,6 +200,18 @@ pub enum Elements {
     /// Tensors joined along an axis (a `Concat`): each run of `width` elements holds, for every part in order, the
     /// next `n` elements of it, `(n, part)`.
     Parts { width: usize, parts: Vec<(usize, Elements)> },
+    /// A transposed, sliced or repeated tensor that is no single value: element `e` is element `at.at(e)` of `of`, which
+    /// every such view of one tensor shares. `roots`: the values the chosen elements are taken from.
+    Chosen { of: Arc<Elements>, at: Even, roots: Vec<u32> },
+    /// One of two tensors, element by element (a `Where` with a stored condition): bit `e` of `second` says that element
+    /// `e` is that of the second one. `roots`: as in `Chosen`.
+    Either { from: Box<[Elements; 2]>, second: Vec<u64>, roots: Vec<u32> },
+}
+
+/// What a view at even distances is a view of ([`Builder::even`]).
+enum Base {
+    Value(ValueId),
+    Shared(Arc<Elements>),
 }
 
 /// From this many elements on, a `Gather` or a `Concat` is kept as rows or parts instead of a list.
@@ -309,6 +322,8 @@ impl Elements {
                 }
                 unreachable!("the parts fill the width")
             }
+            Elements::Chosen { of, at, .. } => of.get(at.at(e)),
+            Elements::Either { from, second, .. } => from[(second[e / 64] >> (e % 64) & 1) as usize].get(e),
         }
     }
 
@@ -318,6 +333,8 @@ impl Elements {
             Elements::Even(_, v) => v.len(),
             Elements::Rows { row, rows, .. } => row * rows.len(),
             Elements::Parts { width, parts } => parts.first().map_or(0, |(n, part)| part.len() / n * width),
+            Elements::Chosen { at, .. } => at.len(),
+            Elements::Either { from, .. } => from[0].len(),
         }
     }
 
@@ -333,7 +350,41 @@ impl Elements {
             Elements::Even(root, v) => Box::new((v.len() > 0).then_some(*root).into_iter()),
             Elements::Rows { of, .. } => of.roots(),
             Elements::Parts { parts, .. } => Box::new(parts.iter().flat_map(|p| p.1.roots())),
+            Elements::Chosen { roots, .. } | Elements::Either { roots, .. } => Box::new(roots.iter().map(|&r| r as usize)),
         }
+    }
+}
+
+/// Which elements an interpolated element is made of, and with what weights. They are kept per axis: a list for all
+/// elements would be many times as long as the result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taps {
+    /// Per axis and position of the result: the positions of the operand and their weights.
+    axes: Vec<Vec<Vec<(u32, f64)>>>,
+    /// The operand's distance between neighbours along each axis.
+    strides: Vec<usize>,
+    format: Format,
+}
+
+impl Taps {
+    /// Calls `visit(element, weight)` for the elements of the operand that result element `i` is made of: the corners in
+    /// row-major order; a corner's weight is the product of its axes' weights.
+    pub fn each(&self, i: usize, visit: &mut dyn FnMut(usize, f64)) {
+        self.along(0, i, self.axes.iter().map(Vec::len).product(), 0, 1.0, visit);
+    }
+
+    fn along(&self, k: usize, i: usize, len: usize, element: usize, weight: f64, visit: &mut dyn FnMut(usize, f64)) {
+        let Some(axis) = self.axes.get(k) else { return visit(element, self.format.r(weight)) };
+        let inner = len / axis.len();
+        for &(p, w) in &axis[i / inner] {
+            self.along(k + 1, i % inner, inner, element + p as usize * self.strides[k], weight * w, visit);
+        }
+    }
+
+    /// How many elements result element `i` is made of.
+    pub fn count(&self, i: usize) -> usize {
+        let mut rest = i;
+        self.axes.iter().rev().map(|axis| { let at = rest % axis.len(); rest /= axis.len(); axis[at].len() }).product()
     }
 }
 
@@ -345,10 +396,24 @@ pub struct Value {
     pub dims: Vec<usize>,
     /// Whether it holds whole numbers (indices), not numbers of the model's format.
     pub int: bool,
+    /// Whole numbers that a node computes with 32 bits (INT32): a result beyond them stops the run.
+    pub small: bool,
     pub kind: Kind,
 }
 
 impl Value {
+    /// Whether `x` can be a result of arithmetic in this value: for whole numbers, one within 32 bits (`small`), or one
+    /// below 2^53, up to which every whole number is held exactly.
+    pub(crate) fn holds(&self, x: f64) -> bool {
+        if !self.int {
+            true
+        } else if self.small {
+            (-2147483648.0..=2147483647.0).contains(&x)
+        } else {
+            x.abs() < 9007199254740992.0
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.dims.iter().product()
     }
@@ -460,6 +525,12 @@ pub enum Unary {
     Number,
     /// 1 where the number is not a number, else 0 (a condition).
     IsNaN,
+    /// 1 where the number is not zero (also where it is not a number), else 0 (`Cast` to a condition).
+    NotZero,
+    /// A number without its fraction, as a whole number (`Cast` of floating point to whole numbers).
+    Whole,
+    /// The lowest 32 bits of a whole number, with their sign (`Cast` of INT64 to INT32).
+    Low32,
     Neg,
     Reciprocal,
     Exp,
@@ -484,7 +555,7 @@ pub enum Binary {
     GreaterOrEqual,
     LessOrEqual,
     And,
-    /// The larger, the smaller (the first of two equal ones).
+    /// The larger, the smaller (the first of two equal ones); not a number if one of the two is not.
     Max,
     Min,
 }
@@ -518,9 +589,9 @@ pub enum Op {
     /// the convolution it is the transpose of: `win.in_spatial` is this operator's output, `win.out_spatial` its
     /// input.
     ConvTranspose { x: ValueId, w: ValueId, b: Option<ValueId>, group: usize, win: Window },
-    /// `Resize` by interpolation: output element `i` is the sum of `weight * x[element]` over
-    /// `taps[start[i]..start[i + 1]]`, in this order; the weights are fixed when the model is read.
-    Interpolate { x: ValueId, start: Vec<u32>, taps: Vec<(u32, f64)> },
+    /// `Resize` by interpolation: output element `i` is the sum of `weight * x[element]` over the taps of `i`; the weights
+    /// are fixed when the model is read.
+    Interpolate { x: ValueId, taps: Taps },
     /// Output number `output` of fallback block `block` ([`OpGraph::fallback`]): nodes without an implementation
     /// of Dyne's own, run as a whole by ONNX Runtime from the values `inputs` (the block's inputs, in its
     /// order). It has no backward computation.
@@ -625,6 +696,24 @@ pub struct OpGraph {
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(at, reason)
 }
+
+/// The different values of `values`, in the order in which they first appear.
+fn distinct(values: impl Iterator<Item = ValueId>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut last = usize::MAX;
+    for v in values {
+        if v != last && !out.contains(&(v as u32)) {
+            out.push(v as u32);
+        }
+        last = v;
+    }
+    out
+}
+
+/// ONNX's numbers of element types.
+const INT32: u64 = 6;
+const INT64: u64 = 7;
+const BOOL: u64 = 9;
 
 /// The size from which [`OpGraph::from_onnx_file`] leaves a stored tensor in its file.
 pub const LEAVE_BYTES: u64 = 1 << 20;
@@ -767,7 +856,7 @@ impl OpGraph {
             })
             .map(|n| n.name.clone())
             .collect();
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format }, names: BTreeMap::new(), readers: BTreeMap::new(), opset: version };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset: version };
         for n in &model.nodes {
             for name in &n.inputs {
                 *b.readers.entry(name.clone()).or_insert(0) += 1;
@@ -795,7 +884,9 @@ impl OpGraph {
             }
             let v = b.push(name, dims, matches!(info.elem_type, 6 | 7 | 9), Kind::Input);
             b.g.inputs.push(v);
+            b.types.insert(name.clone(), info.elem_type);
         }
+        b.types.extend(coverage.constants.iter().map(|(name, t)| (name.clone(), *t)));
         // the constants in the order of the file (the map is sorted by name; the scan kept the order)
         let mut seen: Vec<&str> = Vec::new();
         for (name, _) in &coverage.constants {
@@ -858,7 +949,7 @@ impl OpGraph {
             for item in waiting {
                 let ready = |names: &[String]| names.iter().all(|s| s.is_empty() || b.names.contains_key(s));
                 match item {
-                    Item::Node(k) if blocks.is_empty() || ready(&model.nodes[k].inputs) => b.node(&model.nodes[k])?,
+                    Item::Node(k) if blocks.is_empty() || ready(&model.nodes[k].inputs) => b.typed_node(&model.nodes[k])?,
                     Item::Block(blk) if ready(&blocks[blk].inputs) => {
                         let block = &blocks[blk];
                         let inputs: Vec<ValueId> = block.inputs.iter().map(|name| b.names[name]).collect();
@@ -1004,6 +1095,10 @@ impl OpGraph {
 struct Builder {
     g: OpGraph,
     names: BTreeMap<String, ValueId>,
+    /// The ONNX type of the values by name, as far as they are whole numbers or conditions (others: not relied on).
+    types: BTreeMap<String, u64>,
+    /// Whether the node being read computes in INT32.
+    small: bool,
     /// how many node inputs and model outputs name each value
     readers: BTreeMap<String, usize>,
     opset: i64,
@@ -1133,7 +1228,7 @@ fn sizes(at: &str, what: &str, v: Vec<i64>, min: i64) -> SplitResult<Vec<usize>>
 
 impl Builder {
     fn push(&mut self, name: &str, dims: Vec<usize>, int: bool, kind: Kind) -> ValueId {
-        self.g.values.push(Value { name: name.to_string(), dims, int, kind });
+        self.g.values.push(Value { name: name.to_string(), dims, int, small: int && self.small, kind });
         let v = self.g.values.len() - 1;
         if !name.is_empty() {
             self.names.insert(name.to_string(), v);
@@ -1186,22 +1281,38 @@ impl Builder {
         self.push(name, dims, int, Kind::View(Elements::List(map)))
     }
 
-    /// Where the elements of `v` are, if they lie at even distances in one value that is not a view: that value, the
-    /// first element, and the distance between neighbours along each dimension of `v`. A transposed matrix then
-    /// needs no list as long as the matrix.
-    fn even(&self, v: ValueId) -> Option<(ValueId, usize, Vec<isize>)> {
+    /// Where the elements of `v` are, if they lie at even distances in one value that is not a view, or in the elements of a
+    /// long view: that value or view, the first element, and the distance between neighbours along each dimension of `v`.
+    /// A transposed matrix then needs no list as long as the matrix.
+    fn even(&mut self, v: ValueId) -> Option<(Base, usize, Vec<isize>)> {
         let value = &self.g.values[v];
-        match &value.kind {
-            Kind::View(Elements::Even(root, x)) => x.steps_over(&value.dims).map(|steps| (*root, x.first, steps)),
+        let along = match &value.kind {
+            Kind::View(Elements::Even(root, x)) => x.steps_over(&value.dims).map(|steps| (Base::Value(*root), x.first, steps)),
+            Kind::View(Elements::Chosen { of, at, .. }) => at.steps_over(&value.dims).map(|steps| (Base::Shared(of.clone()), at.first, steps)),
             Kind::View(_) => None,
-            _ => Some((v, 0, strides_along(&value.dims))),
+            _ => Some((Base::Value(v), 0, strides_along(&value.dims))),
+        };
+        if along.is_some() || value.len() < LONG_LIST {
+            return along;
         }
+        let steps = strides_along(&value.dims);
+        Some((Base::Shared(self.shared(v)), 0, steps))
+    }
+
+    /// The elements of the view `v`, held once for all views of them.
+    fn shared(&mut self, v: ValueId) -> Arc<Elements> {
+        let Kind::View(elements) = &mut self.g.values[v].kind else { unreachable!("a view") };
+        let roots = distinct(elements.roots());
+        let at = Even::new(0, &[elements.len()], &[1]);
+        let of = Arc::new(std::mem::replace(elements, Elements::List(Vec::new())));
+        *elements = Elements::Chosen { of: of.clone(), at, roots };
+        of
     }
 
     /// A view of elements at even distances ([`Builder::even`]).
-    fn even_view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, first: usize, steps: &[isize], root: ValueId) -> ValueId {
+    fn even_view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, first: usize, steps: &[isize], base: Base) -> ValueId {
         let int = self.g.values[like].int;
-        let elements = Elements::Even(root, Even::new(first, &dims, steps));
+        let elements = Builder::at_even(base, first, &dims, steps);
         self.push(name, dims, int, Kind::View(elements))
     }
 
@@ -1218,8 +1329,45 @@ impl Builder {
         self.view(v, name, dims, index.into_iter().map(|e| (v, e as usize)).collect())
     }
 
+    fn at_even(base: Base, first: usize, dims: &[usize], steps: &[isize]) -> Elements {
+        let at = Even::new(first, dims, steps);
+        match base {
+            Base::Value(root) => Elements::Even(root, at),
+            Base::Shared(of) if at.len() < LONG_LIST => Elements::List((0..at.len()).map(|e| of.get(at.at(e))).map(|(r, e)| (r as u32, e as u32)).collect()),
+            Base::Shared(of) => {
+                let roots = distinct((0..at.len()).map(|e| of.get(at.at(e)).0));
+                Elements::Chosen { of, at, roots }
+            }
+        }
+    }
+
+    /// The elements of a `Where` with a stored condition (`takes_a(i)`: element `i` is that of `a`), without a list of
+    /// them; `None` if they are few, or `a` or `b` does not allow it.
+    fn either(&mut self, a: ValueId, b: ValueId, dims: &[usize], takes_a: impl Fn(usize) -> bool) -> Option<Elements> {
+        let len: usize = dims.iter().product();
+        if len < LONG_LIST {
+            return None;
+        }
+        let mut second = vec![0u64; len.div_ceil(64)];
+        (0..len).filter(|&e| !takes_a(e)).for_each(|e| second[e / 64] |= 1 << (e % 64));
+        let from_b: usize = second.iter().map(|w| w.count_ones() as usize).sum();
+        let mut stretched = |v: ValueId| {
+            let (base, first, steps) = self.even(v)?;
+            Some(Builder::at_even(base, first, dims, &broadcast_steps(self.dims(v), dims, &steps)))
+        };
+        if from_b == 0 || from_b == len {
+            return stretched(if from_b == 0 { a } else { b });
+        }
+        let from = Box::new([stretched(a)?, stretched(b)?]);
+        let roots = distinct((0..len).map(|e| from[(second[e / 64] >> (e % 64) & 1) as usize].get(e).0));
+        Some(Elements::Either { from, second, roots })
+    }
+
     /// Which elements `v` consists of.
-    fn elements(&self, v: ValueId) -> Elements {
+    fn elements(&mut self, v: ValueId) -> Elements {
+        if matches!(&self.g.values[v].kind, Kind::View(Elements::List(list)) if list.len() >= LONG_LIST) {
+            self.shared(v);
+        }
         match &self.g.values[v].kind {
             Kind::View(elements) => elements.clone(),
             _ => Elements::Even(v, Even::new(0, &[self.g.values[v].len()], &[1])),
@@ -1337,6 +1485,8 @@ impl Builder {
         let span: Vec<usize> = (0..rank).map(|k| dilations[k] * (kernel[k] - 1) + 1).collect();
         let (mut begin, mut end) = (vec![0usize; rank], vec![0usize; rank]);
         match str_attr(n, "auto_pad", "NOTSET")? {
+            // ONNX Runtime pads as if the kernel were not dilated, ONNX's reference pads the dilated one
+            "SAME_UPPER" | "SAME_LOWER" if pooling && dilations.iter().any(|&d| d > 1) => return Err(bad(&at, "auto_pad with dilations in a pooling: implementations differ, give pads")),
             "NOTSET" => {
                 if let Some(p) = ints_attr(n, "pads")? {
                     let p = sizes(&at, "padding", p, 0)?;
@@ -1392,7 +1542,6 @@ impl Builder {
     /// `E_BAD_INPUT`. Of whole numbers given or computed at run time (positions counted from a mask) it is a node;
     /// their division is not read (`E_UNSUPPORTED_DTYPE`).
     fn whole(&mut self, n: &Node, name: &str, f: Binary, a: ValueId, b: ValueId) -> SplitResult<ValueId> {
-        const EXACT: i64 = 1 << 53;
         let at = n.at();
         let dims = broadcast(&at, self.dims(a), self.dims(b))?;
         let (ia, ib) = (broadcast_even(self.dims(a), &dims), broadcast_even(self.dims(b), &dims));
@@ -1402,7 +1551,8 @@ impl Builder {
             }
             return self.compute_typed(n, name, Op::Binary { a, b, f, ia, ib }, dims, true);
         };
-        let exact = |v: Option<i64>| v.filter(|v| (-EXACT..=EXACT).contains(v));
+        let small = self.small;
+        let exact = |v: Option<i64>| v.filter(|v| if small { i32::try_from(*v).is_ok() } else { v.unsigned_abs() < 1 << 53 });
         let mut data = Vec::with_capacity(ia.len());
         for i in 0..ia.len() {
             let (x, y) = (x[ia.at(i)] as i64, y[ib.at(i)] as i64);
@@ -1588,6 +1738,32 @@ impl Builder {
         self.names.insert(n.outputs[0].clone(), v);
     }
 
+    /// The ONNX type of what node `n` computes, if it is whole numbers or conditions. [`Value`] holds them all alike; the
+    /// width matters for a `Cast` and for arithmetic.
+    fn type_of(&self, n: &Node) -> u64 {
+        let input = |k: usize| n.inputs.get(k).and_then(|name| self.types.get(name)).copied().unwrap_or(INT64);
+        match n.op.as_str() {
+            "Cast" => n.int("to", 0).unwrap_or(0) as u64,
+            "Constant" | "ConstantOfShape" if n.tensor_type != 0 => n.tensor_type,
+            "Constant" | "ConstantOfShape" | "Shape" => INT64,
+            "Equal" | "Greater" | "GreaterOrEqual" | "LessOrEqual" | "And" | "IsNaN" => BOOL,
+            "Where" => input(1),
+            _ => input(0),
+        }
+    }
+
+    /// Reads one node, and notes the types of its results.
+    fn typed_node(&mut self, n: &Node) -> SplitResult<()> {
+        let t = self.type_of(n);
+        self.small = t == INT32;
+        let read = self.node(n);
+        self.small = false;
+        n.outputs.iter().for_each(|name| {
+            self.types.insert(name.clone(), t);
+        });
+        read
+    }
+
     fn node(&mut self, n: &Node) -> SplitResult<()> {
         let at = n.at();
         if n.outputs.first().map_or(true, |s| s.is_empty()) {
@@ -1657,10 +1833,13 @@ impl Builder {
                         let one = if cond[0] != 0.0 { a } else { b };
                         self.expanded(one, &out_name, dims)
                     }
-                    Some(cond) => {
-                        let src = (0..ic.len()).map(|i| if cond[ic.at(i)] != 0.0 { (a, ia.at(i)) } else { (b, ib.at(i)) }).collect();
-                        self.view(a, &out_name, dims, src)
-                    }
+                    Some(cond) => match self.either(a, b, &dims, |i| cond[ic.at(i)] != 0.0) {
+                        Some(elements) => self.push(&out_name, dims, int, Kind::View(elements)),
+                        None => {
+                            let src = (0..ic.len()).map(|i| if cond[ic.at(i)] != 0.0 { (a, ia.at(i)) } else { (b, ib.at(i)) }).collect();
+                            self.view(a, &out_name, dims, src)
+                        }
+                    },
                     None => self.compute(n, Op::Where { c, a, b, ic, ia, ib }, dims)?,
                 };
                 self.g.values[out].int = int;
@@ -1837,8 +2016,25 @@ impl Builder {
                 match (to, int) {
                     // between floating-point types: the model has one number format, so nothing changes
                     (1 | 11, false) => self.name_out(n, v),
-                    // whole numbers stay whole numbers; a condition (BOOL) is a whole number that is zero or not
-                    (6 | 7 | 9, true) => self.name_out(n, v),
+                    // whole numbers stay whole numbers, unless they may not fit; a condition is 0 or 1
+                    (6 | 7 | 9, true) => {
+                        let from = self.types.get(&n.inputs[0]).copied().unwrap_or(INT64);
+                        let f = match to as u64 {
+                            BOOL if from != BOOL => Unary::NotZero,
+                            INT32 if from == INT64 => Unary::Low32,
+                            _ => {
+                                self.name_out(n, v);
+                                return Ok(());
+                            }
+                        };
+                        let dims = self.dims(v).to_vec();
+                        self.compute_typed(n, &out_name, Op::Unary { x: v, f }, dims, true)?;
+                    }
+                    (6 | 7 | 9, false) => {
+                        let dims = self.dims(v).to_vec();
+                        let f = if to as u64 == BOOL { Unary::NotZero } else { Unary::Whole };
+                        self.compute_typed(n, &out_name, Op::Unary { x: v, f }, dims, true)?;
+                    }
                     (1 | 11, true) if self.g.stored(v).is_none() => {
                         let dims = self.dims(v).to_vec();
                         self.compute(n, Op::Unary { x: v, f: Unary::Number }, dims)?;
@@ -1849,11 +2045,6 @@ impl Builder {
                         let f = self.g.format;
                         let dims = self.dims(v).to_vec();
                         self.push(&out_name, dims, false, Kind::Const { data: data.iter().map(|&x| f.r(x)).collect::<Vec<f64>>().into(), param: false });
-                    }
-                    (7, false) => {
-                        let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of floating point to whole numbers is read for constants only"))?;
-                        let dims = self.dims(v).to_vec();
-                        self.push(&out_name, dims, true, Kind::Const { data: data.iter().map(|&x| x.trunc()).collect::<Vec<f64>>().into(), param: false });
                     }
                     _ => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(to as u64), at)),
                 }
@@ -1982,8 +2173,8 @@ impl Builder {
                 let outer: usize = dims[..axis].iter().product();
                 let inner: usize = dims[axis + 1..].iter().product();
                 if dims.iter().product::<usize>() >= LONG_LIST {
-                    let filled = parts.iter().filter(|&&p| self.dims(p)[axis] > 0);
-                    let joined = filled.map(|&p| (self.dims(p)[axis] * inner, self.elements(p))).collect();
+                    let filled: Vec<ValueId> = parts.iter().copied().filter(|&p| self.dims(p)[axis] > 0).collect();
+                    let joined = filled.iter().map(|&p| (self.dims(p)[axis] * inner, self.elements(p))).collect();
                     let int = self.g.values[first].int;
                     self.push(&out_name, dims.clone(), int, Kind::View(Elements::Parts { width: dims[axis] * inner, parts: joined }));
                     return Ok(());
@@ -2448,31 +2639,35 @@ impl Builder {
         }
         let transform = str_attr(n, "coordinate_transformation_mode", "half_pixel")?;
         // the position in the input that an output position stands for
+        let mode = str_attr(n, "mode", "nearest")?;
+        let nearest = mode == "nearest";
         let source = |k: usize, o: usize| -> SplitResult<f64> {
-            let (o, size_in, size_out) = (o as f64, d[k] as f64, out[k] as f64);
+            // `nearest` picks by where the position is rounded to: it is computed in 32 bits, as ONNX Runtime does
+            let r = |x: f64| if nearest { f64::from(x as f32) } else { x };
+            let (o, size_in, size_out, scale) = (o as f64, d[k] as f64, out[k] as f64, r(scale[k]));
+            let half_pixel = || r(r(r(o + 0.5) / scale) - 0.5);
             Ok(match transform {
-                "half_pixel" => (o + 0.5) / scale[k] - 0.5,
+                "half_pixel" => half_pixel(),
                 "pytorch_half_pixel" => {
                     if out[k] > 1 {
-                        (o + 0.5) / scale[k] - 0.5
+                        half_pixel()
                     } else {
                         0.0
                     }
                 }
                 "align_corners" => {
                     if out[k] > 1 {
-                        o * (size_in - 1.0) / (size_out - 1.0)
+                        r(r(o * (size_in - 1.0)) / (size_out - 1.0))
                     } else {
                         0.0
                     }
                 }
-                "asymmetric" => o / scale[k],
+                "asymmetric" => r(o / scale),
                 other => return Err(bad(&at, format!("coordinate_transformation_mode {other}"))),
             })
         };
         let strides = strides_of(&d);
         let total: usize = out.iter().product();
-        let mode = str_attr(n, "mode", "nearest")?;
         let nearest_mode = str_attr(n, "nearest_mode", "round_prefer_floor")?;
         let cubic_a = n.float("cubic_coeff_a", -0.75)?;
         let exclude_outside = n.int("exclude_outside", 0)? != 0;
@@ -2553,34 +2748,14 @@ impl Builder {
             }
             per_axis.push(column);
         }
-        let f = self.g.format;
-        let mut start = Vec::with_capacity(total + 1);
-        let mut taps: Vec<(u32, f64)> = Vec::new();
-        let mut counter = vec![0usize; rank];
-        for _ in 0..total {
-            start.push(taps.len() as u32);
-            // the corners in row-major order; a corner's weight is the product of its axes' weights
-            let mut corners: Vec<(usize, f64)> = vec![(0, 1.0)];
-            for k in 0..rank {
-                let choices = &per_axis[k][counter[k]];
-                let stride = strides[k];
-                corners = corners.iter().flat_map(|&(e, w)| choices.iter().map(move |&(p, pw)| (e + p * stride, w * pw))).collect();
-            }
-            taps.extend(corners.into_iter().map(|(e, w)| (e as u32, f.r(w))));
-            for k in (0..rank).rev() {
-                counter[k] += 1;
-                if counter[k] < out[k] {
-                    break;
-                }
-                counter[k] = 0;
-            }
-        }
-        start.push(taps.len() as u32);
+        let axes = per_axis.into_iter().map(|axis| axis.into_iter().map(|taps| taps.into_iter().map(|(p, w)| (p as u32, w)).collect()).collect()).collect();
+        let taps = Taps { axes, strides, format: self.g.format };
         if mode == "nearest" {
-            let out_name = n.outputs[0].clone();
-            self.view(x, &out_name, out, taps.into_iter().map(|(e, _)| (x, e as usize)).collect());
+            let mut src = Vec::with_capacity(total);
+            (0..total).for_each(|i| taps.each(i, &mut |e, _| src.push((x, e))));
+            self.view(x, &n.outputs[0], out, src);
         } else {
-            self.compute(n, Op::Interpolate { x, start, taps }, out)?;
+            self.compute(n, Op::Interpolate { x, taps }, out)?;
         }
         Ok(())
     }
@@ -2804,7 +2979,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
     // `all_stored`: every operand is taken as stored. For a single node that is no loss, and it lets an
     // operator whose output's shape depends on an operand's values (Range) be evaluated.
     let build = |all_stored: bool| -> SplitResult<(Builder, Vec<Tensor>)> {
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new() }, names: BTreeMap::new(), readers: BTreeMap::new(), opset };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new() }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset };
         let mut given: Vec<Tensor> = Vec::new();
         for (name, t) in n.inputs.iter().zip(args) {
             let Some(t) = t else { continue };
@@ -2820,7 +2995,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
                 given.push((*t).clone());
             }
         }
-        b.node(n)?;
+        b.typed_node(n)?;
         Ok((b, given))
     };
     let (mut b, given) = match build(false) {

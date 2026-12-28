@@ -44,10 +44,8 @@ fn component(plan: &PartitionPlan, demand: &Demand, step: Ratio) -> Result<Compo
     let np = plan.parts.len();
     match g.kind.as_str() {
         "coarse_space" => {
-            let value = g.bytes_per_part;
-            // the coarse problem's matrix and right-hand side, and the summaries it is made of
-            let n = np as u64;
-            let memory = value * (n * n + n + g.summary_per_part * n);
+            let value = g.bytes_per_part / (g.summary_per_part + g.correction_per_part).max(1);
+            let memory = crate::plan::coarse_memory(np as u64, g.summary_per_part, value);
             Ok(Component { each: vec![(g.summary_per_part * value, g.correction_per_part * value); np], rate, memory, units: Vec::new() })
         }
         "global_field" => {
@@ -252,16 +250,24 @@ pub fn add_global_replica(part: &mut Partitioned, device: &str, settings: &Setti
         text: format!("The parts send their summaries to device {device} as well: it goes on with the global component when device {} is lost.", g.device),
     });
     g.replica = Some(GlobalReplica { device: device.to_string(), links: more.links });
+    crate::plan::state_iteration_basis(plan);
     Ok(())
 }
 
-/// Checks a plan's global component against its inputs: the summaries and corrections its traffic counts, and its
-/// replica's device, ways and room. `E_PLAN_INVALID` otherwise, or the replica's own error
+/// Checks a plan's global component against its inputs: its memory next to the part its device has, the summaries and
+/// corrections its traffic counts, and its replica's device, ways and room. `E_PLAN_INVALID` otherwise, or the replica's own error
 /// ([`add_global_replica`]). A plan without a component, or with one that is a model of its own, is left alone.
 #[cfg(feature = "std")]
 pub(crate) fn check(plan: &PartitionPlan, demand: &Demand, supply: &Supply, matching: &Matching, settings: &Settings) -> Result<(), SplitError> {
     let Some(g) = plan.global.as_ref().filter(|g| g.kind == "coarse_space" || g.kind == "global_field") else { return Ok(()) };
     let c = component(plan, demand, matching.step_rate_hz)?;
+    // (a component that the graph names is placed with its units' memory; both are counted alike here)
+    let has = supply.devices.iter().find(|d| d.id == g.device).map_or(0, |d| d.memory_bytes);
+    let limit = (has as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+    let needed = plan.parts.iter().filter(|p| p.device == g.device).fold(c.memory, |x, p| x.saturating_add(p.memory_bytes));
+    if needed > limit {
+        return Err(SplitError::plan_invalid("REQ-SP-5", "global.device", format!("the global component and the part on {} need {needed} bytes, and it may use {limit}", g.device)));
+    }
     let mut want = sent_to(plan, supply, device_of(supply, &g.device, "global.device")?, c.rate, |k| c.each[k].0 + c.each[k].1)?;
     if let Some(r) = &g.replica {
         // the load without the replica: the parts' exchanges and the component's

@@ -888,7 +888,8 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             crate::plan::partition_graph_with_weights(&graph, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") }, &weight)
         }
         Input::Body { .. } => {
-            let notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
+            let mut notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
+            notes.extend((!realtime).then(|| crate::plan::NOT_RUN.to_string()));
             partition_graph(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
         }
         Input::Onnx { net, .. } => {

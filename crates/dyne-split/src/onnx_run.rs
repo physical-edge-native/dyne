@@ -429,6 +429,9 @@ pub(crate) struct Node {
     pub(crate) attrs: BTreeMap<String, Attr>,
     /// The operator's domain as the file writes it (empty or `ai.onnx`: the default one).
     pub(crate) domain: String,
+    /// The element type of the node's tensor attribute as the file has it (0: none): a [`Tensor`] holds every kind of whole
+    /// number alike.
+    pub(crate) tensor_type: u64,
 }
 
 impl Node {
@@ -497,9 +500,25 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     Ok((name, attr))
 }
 
+/// The element type of the tensor of an attribute.
+fn tensor_type(attribute: &[u8]) -> SplitResult<u64> {
+    let (mut p, mut found) = (Pb::new(attribute), 0);
+    while let Some((field, val)) = p.next()? {
+        if let (5, Val::Bytes(b)) = (field, val) {
+            let mut t = Pb::new(b);
+            while let Some((field, val)) = t.next()? {
+                if let (2, Val::Varint(v)) = (field, val) {
+                    found = v;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn node(bytes: &[u8]) -> SplitResult<Node> {
     let mut p = Pb::new(bytes);
-    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new() };
+    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: BTreeMap::new(), domain: String::new(), tensor_type: 0 };
     while let Some((field, val)) = p.next()? {
         match (field, val) {
             (1, Val::Bytes(b)) => n.inputs.push(text(b)),
@@ -509,6 +528,9 @@ pub(crate) fn node(bytes: &[u8]) -> SplitResult<Node> {
             (7, Val::Bytes(b)) => n.domain = text(b),
             (5, Val::Bytes(b)) => {
                 let (name, attr) = attribute(b)?;
+                if matches!(attr, Attr::Tensor(_)) {
+                    n.tensor_type = tensor_type(b)?;
+                }
                 n.attrs.insert(name, attr);
             }
             _ => {}

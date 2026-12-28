@@ -310,7 +310,8 @@ pub struct PlanGlobal {
     /// `each_iteration`: one summary up and one correction down per iteration of the field's solve. `each_step`: one
     /// of each every `period_steps` steps, at the slower rate of the units on the two sides.
     pub per_step: String,
-    /// Bytes of one summary and of one correction.
+    /// For a classical solver: the bytes of the summary and the correction of the part that exchanges most, together
+    /// and for one exchange (every part's of a `coarse_space`).
     pub bytes_per_part: u64,
     /// The path from each part's device to the global component's device, by identifiers.
     pub links: Vec<Vec<String>>,
@@ -443,6 +444,9 @@ pub struct TaskMetric {
     pub threshold: Option<Ratio>,
     pub data_sha256: String,
     pub seed: u64,
+    /// The samples of one training step, which change the value as the seed does. `None` without training; written only
+    /// when present.
+    pub batch: Option<u64>,
     /// Training steps (0 for a conversion without training).
     pub steps: u64,
 }
@@ -841,6 +845,8 @@ pub fn build_plan_with_means(
             },
             field_periods: i.field_periods.iter().map(|&(a, b, p)| (field_id(a), field_id(b), p)).collect(),
             if_reversed: match direction {
+                // (nothing in a neural network can turn round)
+                _ if options.solver == "neural" => None,
                 Flow::AToB => Some((i.a_to_b.bytes, i.a_to_b.reader_bytes)),
                 Flow::BToA => Some((i.b_to_a.reader_bytes, i.b_to_a.bytes)),
                 Flow::Both => None,
@@ -865,7 +871,10 @@ pub fn build_plan_with_means(
         // one device that reaches every part: the smallest worst path (time for one summary plus latency), then the
         // fastest, then the lowest number
         let bytes = options.summary_value_bytes;
+        let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
         let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
+        // the least that is needed on a device that reaches every part and has no room, with what it may use
+        let mut no_room: Option<(u64, u64)> = None;
         for (d, dev) in supply.devices.iter().enumerate() {
             if !dev.alive {
                 continue;
@@ -891,7 +900,14 @@ pub fn build_plan_with_means(
                     }
                 }
             }
-            if ok {
+            // the component's memory next to the part the device has (REQ-SP-5)
+            let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+            let needed = m.parts.iter().filter(|p| p.device == d).fold(memory, |x, p| x.saturating_add(p.memory_bytes));
+            if ok && needed > limit {
+                if no_room.is_none_or(|(n, l)| needed.saturating_sub(limit) < n.saturating_sub(l)) {
+                    no_room = Some((needed, limit));
+                }
+            } else if ok {
                 let key = (worst, core::cmp::Reverse(dev.flops), d);
                 if best.is_none_or(|b| key < b) {
                     best = Some(key);
@@ -899,7 +915,10 @@ pub fn build_plan_with_means(
             }
         }
         let Some((_, _, d)) = best else {
-            return Err(SplitError::global_without_coarse(name(m.global_fields[0])));
+            return Err(match no_room {
+                Some((needed, limit)) => SplitError::infeasible_memory(needed, limit),
+                None => SplitError::global_without_coarse(name(m.global_fields[0])),
+            });
         };
         let mut links = Vec::new();
         for p in &m.parts {
@@ -927,7 +946,7 @@ pub fn build_plan_with_means(
             correction_per_part: m.parts.len() as u64,
             period_steps: 1,
             per_step: "each_iteration".to_string(),
-            bytes_per_part: bytes,
+            bytes_per_part: (2 + m.parts.len() as u64) * bytes,
             links,
             units: Vec::new(),
             artifact: None,
@@ -975,12 +994,11 @@ pub fn build_plan_with_means(
         }
     }
     // guarantees
+    let realtime = settings.mode == crate::matching::Mode::Realtime;
+    // a shared flux keeps a quantity only where a flux is what is sent, and where both sides use it in the same step
     let mut conservation: Vec<Conservation> = Vec::new();
-    for i in &m.interfaces {
-        if i.kind != Kind::Flux {
-            continue;
-        }
-        for &f in &i.fields {
+    for (i, _) in m.interfaces.iter().zip(&interfaces).filter(|(_, p)| !realtime && p.exchange.form == Form::Flux) {
+        for &f in i.fields.iter().filter(|&&f| demand.fields[f].flux_form) {
             if let Some(q) = &demand.fields[f].conserved {
                 if !conservation.iter().any(|c| c.quantity == *q) {
                     conservation.push(Conservation { quantity: q.clone(), method: "shared_flux".to_string() });
@@ -989,7 +1007,6 @@ pub fn build_plan_with_means(
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
-    let realtime = settings.mode == crate::matching::Mode::Realtime;
     let guarantees = Guarantees {
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
@@ -1101,7 +1118,44 @@ pub fn build_plan_with_means(
             }
         }
     }
+    state_iteration_basis(&mut plan);
     Ok(PlanFiles { plan, artifacts })
+}
+
+/// The bytes a coarse component of `parts` parts holds: the coarse problem's matrix and right-hand side, and the
+/// summaries it is made of, `summary` numbers from every part.
+pub(crate) fn coarse_memory(parts: u64, summary: u64, value_bytes: u64) -> u64 {
+    value_bytes * (parts * parts + parts + summary * parts)
+}
+
+/// The name of the basis of the figures of a plan whose field is solved by iteration (decision `REQ-TRAF-1`).
+pub const ONE_ITERATION: &str = "one_iteration_per_step";
+
+/// For a plan with a field solved by iteration: states on what basis its figures per second are (one iteration per
+/// step), and what the traffic is at most, with the largest number of iterations its interfaces allow. A statement
+/// that is there already is replaced. Other plans stay as they are.
+pub(crate) fn state_iteration_basis(plan: &mut PartitionPlan) {
+    plan.decisions.retain(|d| !(d.rule == "REQ-TRAF-1" && d.evidence.first().is_some_and(|(k, v)| k == "basis" && v == ONE_ITERATION)));
+    let Some(most) = plan.interfaces.iter().find_map(|i| match i.exchange.per_step {
+        PerStep::UntilConverged { max_exchanges, .. } => Some(max_exchanges),
+        PerStep::Times(_) => None,
+    }) else {
+        return;
+    };
+    let at_most = |x: Ratio| x.checked_mul(Ratio::from_int(most)).map_or("too large to state".to_string(), |x| x.text());
+    plan.decisions.push(Decision {
+        interface: None,
+        rule: "REQ-TRAF-1".to_string(),
+        source: vec!["equation".to_string()],
+        evidence: vec![
+            ("basis".to_string(), ONE_ITERATION.to_string()),
+            ("max_iterations_per_step".to_string(), most.to_string()),
+            ("interface_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.interface)),
+            ("summary_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.summary)),
+        ],
+        alternatives: Vec::new(),
+        text: format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
+    });
 }
 
 impl Traffic {
@@ -1428,18 +1482,23 @@ fn decisions(
             Flow::AToB => "from the lower to the higher part only",
             Flow::BToA => "from the higher to the lower part only",
         };
+        // in flux form the owner sends one flux per face and gets values; else both send values
+        let sends = |part: usize, values: usize| match pi.exchange.form {
+            Form::Flux if pi.owner == Some(part) => format!("{} fluxes", pi.variables),
+            _ => format!("{values} values"),
+        };
         let text = format!(
-            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}); {} values go from part {} to part {} and {} back ({}), over {}.{}",
+            "Parts {} and {} meet here: {} cut edges of strength {} to {} (mean of all edges {}); {} go from part {} to part {} and {} back ({}), over {}.{}",
             pi.a,
             pi.b,
             info.cut_edges,
             info.strength_min.text(),
             info.strength_max.text(),
             fixed_text(mean_strength),
-            info.a_to_b.units.len(),
+            sends(pi.a, info.a_to_b.units.len()),
             pi.a,
             pi.b,
-            info.b_to_a.units.len(),
+            sends(pi.b, info.b_to_a.units.len()),
             way,
             pi.networks.join(" > "),
             coefficient_note
@@ -1461,7 +1520,11 @@ fn decisions(
                 source: vec!["equation".to_string()],
                 evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), pi.a.to_string())],
                 alternatives: Vec::new(),
-                text: format!("Flux edges are cut here: each of the {} faces has one flux, computed by part {}; one side subtracts it and the other adds the same value.", pi.variables, pi.a),
+                text: match (pi.exchange.form, pi.owner) {
+                    (Form::Flux, Some(owner)) if realtime => format!("Flux edges are cut here: each of the {} faces has one flux, computed by part {owner}. In realtime mode the other side can use it in a later step, or miss it, so conservation is not claimed.", pi.variables),
+                    (Form::Flux, Some(owner)) => format!("Flux edges are cut here: each of the {} faces has one flux, computed by part {owner}; one side subtracts it and the other adds the same value.", pi.variables),
+                    _ => format!("Flux edges are cut here ({} faces) and values are sent, not fluxes: each side works out what crosses a face for itself, so no conservation by a shared flux is claimed.", pi.variables),
+                },
             });
         }
         // realtime mode: the fastest cut edge against the latency of the way (REQ-SP-2 asks for `latency_factor` times)
@@ -1704,7 +1767,7 @@ impl PartitionPlan {
                 match (&self.guarantees.equivalence_reference, self.guarantees.equivalence_tolerance) {
                     _ if self.guarantees.task_metric.is_some() => {
                         let m = self.guarantees.task_metric.as_ref().expect("checked");
-                        J::Obj(vec![
+                        let mut members = vec![
                             ("kind", J::s(self.guarantees.equivalence.clone())),
                             ("metric", J::s(m.metric.clone())),
                             ("value", J::s(m.value.clone())),
@@ -1712,7 +1775,9 @@ impl PartitionPlan {
                             ("data_sha256", J::s(m.data_sha256.clone())),
                             ("seed", J::Num(u128::from(m.seed))),
                             ("steps", J::Num(u128::from(m.steps))),
-                        ])
+                        ];
+                        members.extend(m.batch.map(|b| ("batch", J::Num(u128::from(b)))));
+                        J::Obj(members)
                     }
                     (Some(r), Some(t)) => J::Obj(vec![
                         ("kind", J::s(self.guarantees.equivalence.clone())),
@@ -2141,6 +2206,9 @@ pub struct Partitioned {
     pub supply: Supply,
 }
 
+/// The note of an exact plan whose model nothing here computes.
+pub const NOT_RUN: &str = "guarantees.equivalence is what a run gives that follows this plan's exchange: dyne has no solver for this model, so no run has shown it";
+
 /// What comes with a graph besides the graph: where it came from and what is known about its stability.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Provenance {
@@ -2251,6 +2319,9 @@ pub fn partition_graph(
     if direct {
         options.artifacts = false;
         options.analysis.notes.push("no artifacts: a coupling graph given directly comes without the model they would be made from".to_string());
+        if settings.mode == crate::matching::Mode::Exact {
+            options.analysis.notes.push(NOT_RUN.to_string());
+        }
         options.stability = Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() };
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
@@ -2911,6 +2982,10 @@ impl PartitionPlan {
                     },
                     data_sha256: text_of(eq, "guarantees.equivalence", "data_sha256")?,
                     seed: num(eq, "guarantees.equivalence", "seed")?,
+                    batch: match eq.get("batch") {
+                        None => None,
+                        Some(_) => Some(num(eq, "guarantees.equivalence", "batch")?),
+                    },
                     steps: num(eq, "guarantees.equivalence", "steps")?,
                 }),
             },
