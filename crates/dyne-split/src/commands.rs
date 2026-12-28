@@ -1227,7 +1227,7 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
     // a network's graph holds blocks; the demand is counted on the single couplings
     let model_path = dir.join("model.dynm");
     let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
-    let demand = Demand::from_graph(&expanded(&graph, model.as_deref())?);
+    let demand = if graph.blocks().is_empty() { Demand::from_graph(&graph) } else { Demand::from_graph(&expanded(&graph, model.as_deref())?) };
     Ok(Output { plan, graph, demand, blocks_only: false })
 }
 
