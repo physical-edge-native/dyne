@@ -34,7 +34,10 @@
 //!
 //! Weights that several units use (a convolution's kernel, [`crate::coupling::SharedWeights`]) are in a last list,
 //! written only when there are any: `"shared":[{"bytes":B,"units":[[first,last],…]}]`. A part keeps them once if
-//! it has one of the units; they are not in the units' `memory`.
+//! it has one of the units; they are not in the units' `memory`. After it, also only when there are any, comes what
+//! the units that hold several values send ([`crate::coupling::Sends`]):
+//! `"sends":[{"src":U,"bytes":B,"readers":[[first,last],…]}]`, for such a unit one entry per set of values with the
+//! same readers.
 //!
 //! `reach` is `{"kind":"finite","hops":N}`, `{"kind":"decaying","length":"n/d"}` or `{"kind":"global"}`;
 //! `timescale_s` is `"n/d"` or `"inf"`; `kind` is `flux`, `constraint` or `info`.
@@ -164,12 +167,23 @@ fn write(g: &CouplingGraph, labels: bool) -> String {
         o.push_str("\n],\n\"shared\":[");
         for (i, w) in g.shared().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
-            let ranges: Vec<String> = w.units.iter().map(|&(a, b)| format!("[{a},{b}]")).collect();
-            let _ = write!(o, "{{\"bytes\":{},\"units\":[{}]}}", w.bytes, ranges.join(","));
+            let _ = write!(o, "{{\"bytes\":{},\"units\":[{}]}}", w.bytes, ranges_text(&w.units));
+        }
+    }
+    // and what the units that hold several values send
+    if !g.sends().is_empty() {
+        o.push_str("\n],\n\"sends\":[");
+        for (i, e) in g.sends().iter().enumerate() {
+            o.push_str(if i == 0 { "\n" } else { ",\n" });
+            let _ = write!(o, "{{\"src\":{},\"bytes\":{},\"readers\":[{}]}}", e.src, e.bytes, ranges_text(&e.readers));
         }
     }
     o.push_str("\n]}\n");
     o
+}
+
+fn ranges_text(ranges: &[(u64, u64)]) -> String {
+    ranges.iter().map(|&(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>().join(",")
 }
 
 /// The `.dcg` text of a graph (with the fields' labels).
@@ -432,21 +446,31 @@ fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
     Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv })
 }
 
+fn ranges_in(v: &Value, place: &str, key: &str) -> Result<Vec<(u64, u64)>, GraphError> {
+    let expected = "expected a list of ranges [first, last]";
+    let Some(ranges) = need(v, place, key)?.as_arr() else {
+        return bad(&format!("{place}.{key}"), expected);
+    };
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match r.as_arr().map(|a| a.iter().map(|x| x.as_u64()).collect::<Vec<_>>()).as_deref() {
+            Some([Some(a), Some(b)]) => out.push((*a, *b)),
+            _ => return bad(&format!("{place}.{key}"), expected),
+        }
+    }
+    Ok(out)
+}
+
 fn shared_of(v: &Value, i: usize) -> Result<crate::coupling::SharedWeights, GraphError> {
     let place = format!("shared[{i}]");
     members(v, &place, &["bytes", "units"])?;
-    let expected = "expected a list of ranges [first, last]";
-    let Some(ranges) = need(v, &place, "units")?.as_arr() else {
-        return bad(&format!("{place}.units"), expected);
-    };
-    let mut units = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        match r.as_arr().map(|a| a.iter().map(|x| x.as_u64()).collect::<Vec<_>>()).as_deref() {
-            Some([Some(a), Some(b)]) => units.push((*a, *b)),
-            _ => return bad(&format!("{place}.units"), expected),
-        }
-    }
-    Ok(crate::coupling::SharedWeights { bytes: int(v, &place, "bytes")?, units })
+    Ok(crate::coupling::SharedWeights { bytes: int(v, &place, "bytes")?, units: ranges_in(v, &place, "units")? })
+}
+
+fn sends_of(v: &Value, i: usize) -> Result<crate::coupling::Sends, GraphError> {
+    let place = format!("sends[{i}]");
+    members(v, &place, &["src", "bytes", "readers"])?;
+    Ok(crate::coupling::Sends { src: int(v, &place, "src")?, bytes: int(v, &place, "bytes")?, readers: ranges_in(v, &place, "readers")? })
 }
 
 /// Reads a `.dcg` text. Every failure is an `E_BAD_INPUT` with the place and the reason.
@@ -455,7 +479,7 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -473,10 +497,14 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
         let blocks = list("blocks")?.iter().enumerate().map(|(i, x)| block_of(x, i)).collect::<Result<Vec<_>, _>>()?;
         CouplingGraph::with_blocks(fields, units, couplings, blocks)?
     };
-    if v.get("shared").is_none() {
-        return Ok(g);
+    let mut g = g;
+    if v.get("shared").is_some() {
+        g = g.with_shared(list("shared")?.iter().enumerate().map(|(i, x)| shared_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
     }
-    g.with_shared(list("shared")?.iter().enumerate().map(|(i, x)| shared_of(x, i)).collect::<Result<Vec<_>, _>>()?)
+    if v.get("sends").is_some() {
+        g = g.with_sends(list("sends")?.iter().enumerate().map(|(i, x)| sends_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
+    }
+    Ok(g)
 }
 
 /// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too.
@@ -646,5 +674,32 @@ mod tests {
             assert!(plain.clone().with_shared(vec![SharedWeights { bytes: wrong.0, units: wrong.1.clone() }]).is_err(), "{wrong:?}");
         }
         assert!(from_text(&to_text(&g).replace("[1,3]", "[1]")).is_err());
+    }
+
+    #[test]
+    fn what_a_unit_of_several_values_sends_is_written_read_and_checked() {
+        use crate::coupling::{Coupling, Field, Kind, Reach, Sends, Timescale, Unit};
+        use crate::rational::Rational;
+        // unit 0 holds two values of 4 bytes: units 1 and 2 read the first, 2 and 3 the second
+        let units = (0..4).map(|u| Unit::new(u, 0, 1, 8, Rational::ONE)).collect::<Vec<_>>();
+        let c = |dst, bytes| Coupling::new(0, dst, Rational::ONE, Timescale::Inf, Kind::Info, bytes);
+        let plain = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, vec![c(1, 4), c(2, 8), c(3, 4)]).unwrap();
+        assert!(!to_text(&plain).contains("sends"));
+        let (first, second) = (Sends::of_units(0, 4, [1, 2]), Sends::of_units(0, 4, [2, 3]));
+        assert!(first.read_by(2) && !first.read_by(3) && !first.read_by(0));
+        let g = plain.clone().with_sends(vec![second.clone(), first.clone()]).unwrap();
+        assert_eq!(g.sends(), [first.clone(), second.clone()]);
+        assert!(to_text(&g).ends_with("\"sends\":[\n{\"src\":0,\"bytes\":4,\"readers\":[[1,2]]},\n{\"src\":0,\"bytes\":4,\"readers\":[[2,3]]}\n]}\n"), "{}", to_text(&g));
+        assert_eq!(from_text(&to_text(&g)).unwrap(), g);
+        assert_ne!(sha256_hex(&g), sha256_hex(&plain));
+        assert_eq!(g.stripped().sends(), g.sends());
+        let refused = |sends: Vec<Sends>| plain.clone().with_sends(sends).unwrap_err().reason;
+        // the entries must divide what every coupling of the unit carries
+        assert!(refused(vec![first.clone()]).contains("carries 8 bytes"));
+        assert!(refused(vec![Sends::of_units(0, 4, [1, 2, 3])]).contains("carries 8 bytes"));
+        assert!(refused(vec![first.clone(), first.clone(), second.clone()]).contains("same readers"));
+        assert!(refused(vec![Sends::of_units(1, 4, [2])]).contains("no coupling"));
+        assert!(refused(vec![Sends::of_units(9, 4, [2])]).contains("existing sending unit"));
+        assert!(refused(vec![Sends { src: 0, bytes: 4, readers: vec![(1, 1), (2, 2)] }]).contains("not touching"));
     }
 }

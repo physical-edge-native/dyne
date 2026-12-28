@@ -767,6 +767,18 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     let json = read(&stats);
     assert!(json.starts_with("{\"equal_to_single\":true,\"interfaces\":[{\"bytes_per_exchange\":") && json.contains("\"steps\":60,"), "{json}");
     assert_eq!(json.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').count(), 64);
+    // with a file of initial values the mixed run starts from it: insulated walls keep its sum
+    let start: Vec<f64> = (0..64).map(|p| ((p * 29 + 5) % 64) as f64 / 8.0).collect();
+    let bytes: Vec<u8> = start.iter().flat_map(|x| x.to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+    let named = dir.join("named.toml");
+    std::fs::write(&named, format!("{}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", read(&heat), dyne_split::sha256::sha256_hex(&bytes))).unwrap();
+    let from_file = dir.join("from-file");
+    ok(&["partition", s(&named), "--devices", "4", "-o", s(&from_file)]);
+    ok(&["replace", s(&from_file), "--part", "2", "--solver", s(&solver)]);
+    ok(&["run", s(&from_file), "--verify-single", "--stats", s(&stats)]);
+    let sum: f64 = read(&stats).split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse::<f64>().unwrap()).sum();
+    assert!((sum - start.iter().sum::<f64>()).abs() < 1e-10, "{sum}");
     // wrong uses
     let artifact = out.join("parts").join("part-0000.json");
     fails(&["replace", s(&out), "--part", "2", "--solver", s(&solver), "--artifact", s(&artifact)], "E_BAD_INPUT");
