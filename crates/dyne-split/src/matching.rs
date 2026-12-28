@@ -2743,7 +2743,7 @@ impl Supply {
                 flops: whole(d.flops).max(1),
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
-                sensors: crate::fallback::capabilities(&d.sensors, d.class),
+                sensors: crate::fallback::capabilities(&d.sensors, d.class, d.runtimes.as_deref()),
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),

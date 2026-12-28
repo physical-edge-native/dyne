@@ -150,6 +150,23 @@ pub fn find(bytes: &[u8]) -> SplitResult<Vec<FallbackBlock>> {
     find_in(&Model::parse(bytes)?)
 }
 
+fn read(path: &std::path::Path) -> SplitResult<Model> {
+    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+    // weights the model keeps in separate files are found next to it
+    Model::parse_in(&bytes, path.parent())
+}
+
+/// [`find`] for a model file; weights the model keeps in separate files (ONNX's external data) are read from
+/// the model's directory.
+pub fn find_file(path: impl AsRef<std::path::Path>) -> SplitResult<Vec<FallbackBlock>> {
+    find_in(&read(path.as_ref())?)
+}
+
+/// [`require`] for a model file, with its separate weight files read from the model's directory.
+pub fn require_file(path: impl AsRef<std::path::Path>, policy: Policy, training: bool) -> SplitResult<Vec<FallbackBlock>> {
+    require_in(&read(path.as_ref())?, policy, training)
+}
+
 pub(crate) fn find_in(model: &Model) -> SplitResult<Vec<FallbackBlock>> {
     let impossible = uses(model, &|s| s == Status::Impossible);
     if !impossible.is_empty() {
@@ -345,12 +362,15 @@ fn with_reason(mut e: SplitError, reason: impl Into<String>) -> SplitError {
 /// the model's fallback blocks ([`find`]). `training`: the model is to be trained, which a fallback block cannot
 /// be: `E_UNSUPPORTED_OP` listing the operators of the blocks, with the reason.
 pub fn require(bytes: &[u8], policy: Policy, training: bool) -> SplitResult<Vec<FallbackBlock>> {
-    let model = Model::parse(bytes)?;
-    let not_own = uses(&model, &|s| matches!(s, Status::Fallback | Status::Impossible));
+    require_in(&Model::parse(bytes)?, policy, training)
+}
+
+fn require_in(model: &Model, policy: Policy, training: bool) -> SplitResult<Vec<FallbackBlock>> {
+    let not_own = uses(model, &|s| matches!(s, Status::Fallback | Status::Impossible));
     if policy == Policy::Forbid {
         return if not_own.is_empty() { Ok(Vec::new()) } else { Err(SplitError::unsupported_op(not_own)) };
     }
-    let blocks = find_in(&model)?;
+    let blocks = find_in(model)?;
     if training && !blocks.is_empty() {
         return Err(with_reason(SplitError::unsupported_op(not_own), "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
@@ -394,13 +414,25 @@ pub fn runs_by_default(class: crate::device_map::DeviceClass) -> bool {
     matches!(class, crate::device_map::DeviceClass::Cpu | crate::device_map::DeviceClass::Gpu)
 }
 
-/// What the matcher may require of a device: its sensors, and the runtimes it has ([`runs_by_default`]).
-pub fn capabilities(sensors: &[String], class: crate::device_map::DeviceClass) -> Vec<String> {
+/// What the matcher may require of a device: its sensors, and its runtimes. `runtimes` is what the device map
+/// names for the device (`runtimes` in `device.yaml`); `None`: it names none, and the class decides
+/// ([`runs_by_default`]).
+pub fn capabilities(sensors: &[String], class: crate::device_map::DeviceClass, runtimes: Option<&[String]>) -> Vec<String> {
     let mut out = sensors.to_vec();
-    if runs_by_default(class) {
-        out.push(capability(RUNTIME));
+    match runtimes {
+        Some(named) => out.extend(named.iter().map(|r| capability(r))),
+        None if runs_by_default(class) => out.push(capability(RUNTIME)),
+        None => {}
     }
     out
+}
+
+/// Whether a device of the device graph runs ONNX Runtime: as its device map says, else by its class.
+pub fn runs(device: &crate::device_graph::GraphDevice) -> bool {
+    match &device.runtimes {
+        Some(named) => named.iter().any(|r| r == RUNTIME),
+        None => runs_by_default(device.class),
+    }
 }
 
 /// The matcher's error for a unit whose required capability no device has, when that capability is a runtime:
@@ -419,9 +451,9 @@ pub fn no_runtime(unit: u64, capability: &str) -> Option<SplitError> {
 /// has the memory for it. `E_UNSUPPORTED_OP` with the block's operators and the reason in `details.reason`.
 pub fn check_placement(blocks: &[(u64, FallbackBlock)], devices: &crate::device_graph::DeviceGraph) -> SplitResult<()> {
     for (_, block) in blocks {
-        let able: Vec<&crate::device_graph::GraphDevice> = devices.devices.iter().filter(|d| d.alive && runs_by_default(d.class)).collect();
+        let able: Vec<&crate::device_graph::GraphDevice> = devices.devices.iter().filter(|d| d.alive && runs(d)).collect();
         if able.is_empty() {
-            return Err(no_device(block, "no device of the device map runs ONNX Runtime (by default the classes cpu and gpu do)"));
+            return Err(no_device(block, "no device of the device map runs ONNX Runtime (the classes cpu and gpu do unless `runtimes` in the device map says otherwise)"));
         }
         let largest = able.iter().map(|d| d.memory_bytes).max().unwrap_or(0);
         if largest < block.memory() {
