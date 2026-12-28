@@ -36,7 +36,7 @@ use std::{format, vec};
 
 use crate::commands::Input;
 use crate::device_map::DeviceMapInput;
-use crate::error::{SplitError, SplitResult, StagedDir};
+use crate::error::{Json, SplitError, SplitResult, StagedDir};
 use crate::num::Format;
 use crate::rational::Rational;
 use crate::sn::{convert, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
@@ -263,6 +263,11 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
 pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
     let declared = arguments.places_file.as_ref().map(|path| Places::from_text(&read_text(path)?)).transpose()?;
     let (model, places, solver) = original(input, arguments.places, declared)?;
+    convert_given(&model, &places, solver, devices, arguments, matcher)
+}
+
+/// The conversion with the files `--elements-file` and `--data` name.
+fn convert_given(model: &Original, places: &Places, solver: &str, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
     let mut settings = arguments.settings.clone();
     settings.matcher = matcher.clone();
     settings.solver = solver.to_string();
@@ -273,7 +278,16 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         let (inputs, outputs) = model.elements()?;
         settings.data = read_data(path, inputs, outputs)?;
     }
-    convert(&model, &places, devices, &settings)
+    convert(model, places, devices, &settings)
+}
+
+/// The places `--places-file` or `--places` gives.
+fn given_places(arguments: &Arguments) -> SplitResult<Places> {
+    match (&arguments.places_file, arguments.places) {
+        (Some(path), _) => Places::from_text(&read_text(path)?),
+        (None, Some(shape)) => Places::grid(shape, 1.0),
+        (None, None) => Err(bad("--places", "a network's places are not in its file: give a grid (--places 8x8) or a declaration of places (--places-file FILE)")),
+    }
 }
 
 fn read_text(path: &str) -> SplitResult<String> {
@@ -288,11 +302,7 @@ fn read_data(path: &str, inputs: usize, outputs: usize) -> SplitResult<Data> {
 /// (`--places` or `--places-file`), the elements' places (`--elements-file`, which also says how many inputs and
 /// outputs the model has) and the pairs (`--data`) are all required; the model computes in `format`.
 pub fn partition_recorded(format: Format, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
-    let places = match (&arguments.places_file, arguments.places) {
-        (Some(path), _) => Places::from_text(&read_text(path)?)?,
-        (None, Some(shape)) => Places::grid(shape, 1.0)?,
-        (None, None) => return Err(bad("--places", "give a grid (--places 8x8) or a declaration of places (--places-file FILE)")),
-    };
+    let places = given_places(arguments)?;
     let elements = arguments.elements_file.as_ref().ok_or_else(|| bad("--elements-file", "required: it says which place every input and output of the recorded model belongs to"))?;
     let elements = Elements::from_text(&read_text(elements)?)?;
     let data = arguments.data_file.as_ref().ok_or_else(|| bad("--data", "required: the recorded inputs and outputs"))?;
@@ -302,6 +312,92 @@ pub fn partition_recorded(format: Format, devices: &DeviceMapInput, arguments: &
     settings.data = read_data(data, inputs, outputs)?;
     settings.elements = Some(elements);
     convert(&Original::Recorded { format, inputs, outputs }, &places, devices, &settings)
+}
+
+/// The numbers of input and output elements an ONNX file declares, and the format it computes in, as an original
+/// known through recorded pairs. Only the declarations of the graph's inputs and outputs are read: no operator and
+/// no weight, so a model Dyne cannot run (or could not hold in memory as a graph of operators) can still be
+/// converted. `E_DYNAMIC_SHAPE` for an open dimension, `E_UNSUPPORTED_DTYPE` when no output is floating point of
+/// 32 or 64 bits.
+pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
+    use crate::onnx_run::{Pb, Val};
+    let mut graph: Option<&[u8]> = None;
+    let mut p = Pb::new(onnx);
+    while let Some((field, val)) = p.next()? {
+        if let (7, Val::Bytes(b)) = (field, val) {
+            graph = Some(b);
+        }
+    }
+    let mut p = Pb::new(graph.ok_or_else(|| bad("ONNX file", "the file has no graph"))?);
+    let (mut inputs, mut outputs, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some((field, val)) = p.next()? {
+        match (field, val) {
+            (11, Val::Bytes(b)) => inputs.push(crate::onnx_ops::value_info(b)?),
+            (12, Val::Bytes(b)) => outputs.push(crate::onnx_ops::value_info(b)?),
+            // a stored tensor: its name is field 8
+            (5, Val::Bytes(b)) => {
+                let mut t = Pb::new(b);
+                while let Some((field, val)) = t.next()? {
+                    if let (8, Val::Bytes(name)) = (field, val) {
+                        constants.push(crate::onnx_run::text(name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    inputs.retain(|v| !constants.contains(&v.name));
+    let count = |list: &[crate::onnx_ops::ValueInfo]| -> SplitResult<usize> {
+        list.iter().try_fold(0usize, |sum, v| {
+            let dims: Option<Vec<usize>> = v.shape.as_ref().and_then(|s| s.iter().map(|d| d.and_then(|d| usize::try_from(d).ok())).collect());
+            let dims = dims.ok_or_else(|| SplitError::dynamic_shape(v.name.clone()))?;
+            dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).and_then(|n| sum.checked_add(n)).ok_or_else(|| bad("ONNX file", format!("{:?} is too large", v.name)))
+        })
+    };
+    let has = |wanted: u64| outputs.iter().any(|v| v.elem_type == wanted);
+    let format = match (has(1), has(11)) {
+        (_, true) => Format::F64,
+        (true, _) => Format::F32,
+        _ => return Err(SplitError::unsupported_dtype("no floating-point output", "the model's outputs")),
+    };
+    Ok(Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? })
+}
+
+/// `dyne partition model.onnx --ai-mode structure-native … --data PAIRS`, to be asked before the model is read as
+/// a graph of operators: the conversion of an ONNX model from its recorded pairs ([`declared_original`]), written
+/// to `out`, and the text to print. `None` when it is another input or another way to split, or when `--data` was
+/// not given.
+pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<Option<String>> {
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    if settings.ai_mode != "structure-native" || path.extension().and_then(|e| e.to_str()) != Some("onnx") || option("--data").is_none() {
+        return Ok(None);
+    }
+    exact_inference(settings)?;
+    let arguments = arguments(&option, &|name| flags.contains(&name))?;
+    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+    let model = declared_original(&bytes)?;
+    let (inputs, outputs) = model.elements()?;
+    let converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut original = Json::object([("file", Json::from(name)), ("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("sha256", Json::from(crate::sha256::sha256_hex(&bytes)))]).to_json();
+    original.push('\n');
+    write_files(out, devices, &converted, &[("original.json", original.as_bytes())])?;
+    Ok(Some(finished(out, &converted)))
+}
+
+fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult<()> {
+    if settings.mode != "exact" || settings.task != "infer" {
+        return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
+    }
+    Ok(())
+}
+
+/// Prints the warnings on the standard error output and gives the text to print.
+fn finished(out: &Path, converted: &Converted) -> String {
+    for w in crate::commands::plan_warnings(&converted.plan).iter().chain(&converted.warnings) {
+        std::eprintln!("{}", w.to_json());
+    }
+    summary(out, converted)
 }
 
 /// Writes the output directory (see the module's description), all of it or nothing.
@@ -373,15 +469,10 @@ pub fn from_command_line(
             None => Ok(None),
         };
     }
-    if settings.mode != "exact" || settings.task != "infer" {
-        return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
-    }
+    exact_inference(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     let converted = partition(input, devices, &arguments, &settings.matcher)?;
     write_output(out, input, devices, &converted)?;
-    for w in crate::commands::plan_warnings(&converted.plan).iter().chain(&converted.warnings) {
-        std::eprintln!("{}", w.to_json());
-    }
-    Ok(Some(summary(out, &converted)))
+    Ok(Some(finished(out, &converted)))
 }
