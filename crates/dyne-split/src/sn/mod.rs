@@ -44,6 +44,7 @@ pub mod model;
 pub mod neighbors;
 pub mod places;
 pub mod replace;
+pub mod run;
 pub mod stability;
 pub mod train;
 
@@ -1248,6 +1249,7 @@ impl Converted {
         .text();
         neighbors.push('\n');
         self.artifacts.push(("neighbors.json".to_string(), neighbors));
+        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement)));
         // the guarantees
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;
@@ -1491,6 +1493,7 @@ impl Converted {
     /// conditions, the measure under `guarantees.equivalence`, and the global model's file and form) with one
     /// more key, `weights`: how the weights are shared and the hash of each part's weights.
     pub fn plan_json(&self) -> String {
+        let hash = |name: &str| self.artifacts.iter().find(|(n, _)| n == name).map_or(J::Null, |(_, t)| J::Str(sha256_hex(t.as_bytes())));
         let J::Obj(mut top) = self.plan.json() else { unreachable!("a plan is an object") };
         top.retain(|(k, _)| *k != "weights");
         let at = top.iter().position(|(k, _)| *k == "structure_native").map_or(0, |p| p + 1);
@@ -1505,6 +1508,8 @@ impl Converted {
                     ("direct_conversion", J::Bool(self.direct)),
                     ("deployed_from_places", self.deployed_from_places.map_or(J::Null, |n| J::Num(n as u128))),
                     ("sha256", J::Arr(self.sharing.weights_sha256.iter().map(|s| J::Str(s.clone())).collect())),
+                    ("layout_sha256", hash(run::LAYOUT)),
+                    ("neighbors_sha256", hash("neighbors.json")),
                 ]),
             ),
         );
