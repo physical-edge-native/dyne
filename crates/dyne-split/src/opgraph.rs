@@ -101,8 +101,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("AveragePool"),
     both("BatchNormalization"),
     both("Cast"),
-    // run only: as in `crate::train`, a model with a Clip is not trained
-    OpSupport { op: "Clip", infer: true, train: false },
+    both("Clip"),
     both("Concat"),
     both("Constant"),
     both("ConstantOfShape"),
@@ -904,10 +903,11 @@ impl Builder {
         Ok(v)
     }
 
-    /// A value whose element `e` is element `src[e].1` of value `src[e].0`.
-    fn view(&mut self, name: &str, dims: Vec<usize>, src: Vec<(ValueId, usize)>) -> ValueId {
+    /// A value whose element `e` is element `src[e].1` of value `src[e].0`; `like` is a value of its type (there
+    /// may be no element to take it from).
+    fn view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, src: Vec<(ValueId, usize)>) -> ValueId {
         debug_assert_eq!(dims.iter().product::<usize>(), src.len());
-        let int = src.first().map_or(false, |&(v, _)| self.g.values[v].int);
+        let int = self.g.values[like].int;
         let map: Vec<(u32, u32)> = src
             .into_iter()
             .map(|(v, e)| {
@@ -921,11 +921,13 @@ impl Builder {
     /// The same elements in the same order under another shape.
     fn reshaped(&mut self, name: &str, v: ValueId, dims: Vec<usize>) -> ValueId {
         let n = self.g.values[v].len();
-        self.view(name, dims, (0..n).map(|e| (v, e)).collect())
+        self.view(v, name, dims, (0..n).map(|e| (v, e)).collect())
     }
 
     /// Adds a computing node; if all it reads is stored in the model and none of it is a parameter, its result
-    /// is computed now and stored as a constant.
+    /// is computed now and stored as a constant. A node that reads parameters only (an interpolated position
+    /// embedding) stays a node, so that a training step reaches the parameters; its elements must be points,
+    /// since an element-by-element result belongs to the point of its operand and here there is none.
     fn compute(&mut self, n: &Node, op: Op, dims: Vec<usize>) -> SplitResult<ValueId> {
         self.compute_as(n, &n.outputs[0], op, dims)
     }
@@ -941,8 +943,11 @@ impl Builder {
                 let len = self.g.values[v].len();
                 (0..len).any(|e| matches!(self.g.values[self.g.root(v, e).0].kind, Kind::Const { param: true, .. }))
             });
+            if uses_param && self.g.nodes.last().is_some_and(|n| !n.op.is_elementwise()) {
+                return Ok(out);
+            }
             if uses_param {
-                return Err(bad(&n.at(), "it computes from parameters only; a value computed from the model's weights alone is not read here"));
+                return Err(bad(&n.at(), "an element-by-element operator that reads parameters only is not read here"));
             }
             let data = crate::oprun::fold(&self.g, self.g.nodes.len() - 1)?;
             self.g.nodes.pop();
@@ -1005,10 +1010,41 @@ impl Builder {
     }
 
     fn binary(&mut self, n: &Node, f: Binary) -> SplitResult<()> {
+        let (a, b) = (self.arg(n, 0)?, self.arg(n, 1)?);
+        if self.g.values[a].int && self.g.values[b].int && matches!(f, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div) {
+            return self.whole(n, f, a, b);
+        }
         let (a, b) = (self.float_arg(n, 0)?, self.float_arg(n, 1)?);
         let dims = broadcast(&n.at(), self.dims(a), self.dims(b))?;
         let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
         self.compute(n, Op::Binary { a, b, f, ia, ib }, dims)?;
+        Ok(())
+    }
+
+    /// `Add`, `Sub`, `Mul`, `Div` (toward zero) of whole numbers stored in the model, as exporters write the
+    /// arithmetic of shapes and indices: computed now, exactly. Numbers of more than 53 bits stop with
+    /// `E_BAD_INPUT`; whole numbers given or computed at run time with `E_UNSUPPORTED_DTYPE`.
+    fn whole(&mut self, n: &Node, f: Binary, a: ValueId, b: ValueId) -> SplitResult<()> {
+        const EXACT: i64 = 1 << 53;
+        let at = n.at();
+        let (Some(x), Some(y)) = (self.g.stored(a), self.g.stored(b)) else {
+            return Err(SplitError::unsupported_dtype("INT64", at));
+        };
+        let dims = broadcast(&at, self.dims(a), self.dims(b))?;
+        let (ia, ib) = (broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
+        let exact = |v: Option<i64>| v.filter(|v| (-EXACT..=EXACT).contains(v));
+        let mut data = Vec::with_capacity(ia.len());
+        for (&i, &j) in ia.iter().zip(&ib) {
+            let (x, y) = (x[i as usize] as i64, y[j as usize] as i64);
+            let r = exact(Some(x)).and(exact(Some(y))).and(match f {
+                Binary::Add => x.checked_add(y),
+                Binary::Sub => x.checked_sub(y),
+                Binary::Mul => x.checked_mul(y),
+                _ => x.checked_div(y),
+            });
+            data.push(exact(r).ok_or_else(|| bad(&at, format!("{} of the whole numbers {x} and {y}", n.op)))? as f64);
+        }
+        self.push(&n.outputs[0], dims, true, Kind::Const { data, param: false });
         Ok(())
     }
 
@@ -1168,7 +1204,7 @@ impl Builder {
                 counter[k] = 0;
             }
         }
-        self.view("", out_dims, src)
+        self.view(v, "", out_dims, src)
     }
 
     fn name_out(&mut self, n: &Node, v: ValueId) {
@@ -1223,26 +1259,29 @@ impl Builder {
                 let shape = sizes(&at, "size", self.ints(self.arg(n, 1)?)?, 0)?;
                 let dims = broadcast(&at, self.dims(v), &shape)?;
                 let index = broadcast_index(self.dims(v), &dims);
-                self.view(&out_name, dims, index.into_iter().map(|e| (v, e as usize)).collect());
+                self.view(v, &out_name, dims, index.into_iter().map(|e| (v, e as usize)).collect());
                 Ok(())
             }
             "Where" => {
-                let (c, a, b) = (self.arg(n, 0)?, self.float_arg(n, 1)?, self.float_arg(n, 2)?);
+                let (c, a, b) = (self.arg(n, 0)?, self.arg(n, 1)?, self.arg(n, 2)?);
                 if !self.g.values[c].int {
                     return Err(bad(&at, "the condition of a Where must be a condition or whole numbers"));
                 }
+                let int = self.g.values[a].int;
+                if int != self.g.values[b].int {
+                    return Err(bad(&at, "Where between whole numbers and floating-point numbers"));
+                }
                 let dims = broadcast(&at, &broadcast(&at, self.dims(a), self.dims(b))?, self.dims(c))?;
                 let (ic, ia, ib) = (broadcast_index(self.dims(c), &dims), broadcast_index(self.dims(a), &dims), broadcast_index(self.dims(b), &dims));
-                match self.g.stored(c) {
+                let out = match self.g.stored(c) {
                     // a stored condition only chooses elements: no node
                     Some(cond) => {
                         let src = (0..ic.len()).map(|i| if cond[ic[i] as usize] != 0.0 { (a, ia[i] as usize) } else { (b, ib[i] as usize) }).collect();
-                        self.view(&out_name, dims, src);
+                        self.view(a, &out_name, dims, src)
                     }
-                    None => {
-                        self.compute(n, Op::Where { c, a, b, ic, ia, ib }, dims)?;
-                    }
-                }
+                    None => self.compute(n, Op::Where { c, a, b, ic, ia, ib }, dims)?,
+                };
+                self.g.values[out].int = int;
                 Ok(())
             }
             "Relu" => self.unary(n, Unary::Relu),
@@ -1323,7 +1362,7 @@ impl Builder {
                     }
                     first += size;
                     if !n.outputs[k].is_empty() {
-                        self.view(&n.outputs[k].clone(), dims, src);
+                        self.view(v, &n.outputs[k].clone(), dims, src);
                     }
                 }
                 Ok(())
@@ -1559,7 +1598,7 @@ impl Builder {
                         src.extend((0..chunk).map(|e| (p, o * chunk + e)));
                     }
                 }
-                self.view(&out_name, dims, src);
+                self.view(first, &out_name, dims, src);
                 Ok(())
             }
             "Slice" => {
@@ -1611,7 +1650,7 @@ impl Builder {
                         counter[k] = 0;
                     }
                 }
-                self.view(&out_name, dims, src);
+                self.view(v, &out_name, dims, src);
                 Ok(())
             }
             "Gather" => {
@@ -1638,7 +1677,7 @@ impl Builder {
                                 src.extend((0..post).map(|q| (data, (p * d[axis] + i as usize) * post + q)));
                             }
                         }
-                        self.view(&out_name, dims, src);
+                        self.view(data, &out_name, dims, src);
                     }
                     // indices given at run time: only into a stored table (an embedding); the edges of a graph
                     // network must be constants
@@ -1689,7 +1728,7 @@ impl Builder {
                                 src[f + t] = (upd, s * tail + t);
                             }
                         }
-                        self.view(&out_name, d, src);
+                        self.view(data, &out_name, d, src);
                     }
                     "add" => {
                         if self.g.values[data].int || self.g.values[upd].int {
@@ -1966,7 +2005,7 @@ impl Builder {
         }
     }
 
-    /// `Resize`: `nearest` only renumbers elements; `linear` is a node whose weights are fixed here.
+    /// `Resize`: `nearest` only renumbers elements; `linear` and `cubic` are a node whose weights are fixed here.
     fn resize(&mut self, n: &Node) -> SplitResult<()> {
         let at = n.at();
         let x = self.float_arg(n, 0)?;
@@ -2019,12 +2058,15 @@ impl Builder {
         let total: usize = out.iter().product();
         let mode = str_attr(n, "mode", "nearest")?;
         let nearest_mode = str_attr(n, "nearest_mode", "round_prefer_floor")?;
+        let cubic_a = n.float("cubic_coeff_a", -0.75)?;
+        let exclude_outside = n.int("exclude_outside", 0)? != 0;
         // per axis and output position: the input positions read and their weights
         let mut per_axis: Vec<Vec<Vec<(usize, f64)>>> = Vec::with_capacity(rank);
         for k in 0..rank {
             let mut column = Vec::with_capacity(out[k]);
             for o in 0..out[k] {
-                if out[k] == d[k] {
+                // (the same size is not enough: 16 * 1.05 is 16 too, and the positions move)
+                if scale[k] == 1.0 {
                     column.push(vec![(o, 1.0)]);
                     continue;
                 }
@@ -2058,7 +2100,39 @@ impl Builder {
                             vec![(low as usize, 1.0 - part), (high as usize, part)]
                         }
                     }
-                    other => return Err(bad(&at, format!("mode {other}: nearest and linear are read"))),
+                    // Keys' cubic over the four nearest positions; one outside the input is the border's
+                    // element, or, with exclude_outside, is left out and the others are scaled to a sum of 1
+                    "cubic" => {
+                        let low = at_in.floor();
+                        let part = at_in - low;
+                        let weight = |t: f64| {
+                            let t = t.abs();
+                            if t <= 1.0 {
+                                ((cubic_a + 2.0) * t - (cubic_a + 3.0)) * t * t + 1.0
+                            } else {
+                                ((cubic_a * t - 5.0 * cubic_a) * t + 8.0 * cubic_a) * t - 4.0 * cubic_a
+                            }
+                        };
+                        let mut taps: Vec<(usize, f64)> = Vec::with_capacity(4);
+                        for q in -1..=2 {
+                            let p = low + f64::from(q);
+                            let w = weight(f64::from(q) - part);
+                            if w == 0.0 || (exclude_outside && !(0.0..=last).contains(&p)) {
+                                continue;
+                            }
+                            let p = p.clamp(0.0, last) as usize;
+                            match taps.last_mut() {
+                                Some(t) if t.0 == p => t.1 += w,
+                                _ => taps.push((p, w)),
+                            }
+                        }
+                        if exclude_outside {
+                            let sum: f64 = taps.iter().map(|t| t.1).sum();
+                            taps.iter_mut().for_each(|t| t.1 /= sum);
+                        }
+                        taps
+                    }
+                    other => return Err(bad(&at, format!("mode {other}: nearest, linear and cubic are read"))),
                 });
             }
             per_axis.push(column);
@@ -2088,7 +2162,7 @@ impl Builder {
         start.push(taps.len() as u32);
         if mode == "nearest" {
             let out_name = n.outputs[0].clone();
-            self.view(&out_name, out, taps.into_iter().map(|(e, _)| (x, e as usize)).collect());
+            self.view(x, &out_name, out, taps.into_iter().map(|(e, _)| (x, e as usize)).collect());
         } else {
             self.compute(n, Op::Interpolate { x, start, taps }, out)?;
         }

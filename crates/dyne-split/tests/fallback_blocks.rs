@@ -206,7 +206,7 @@ fn what_cannot_be_run_or_sized_stops_with_its_code() {
 #[test]
 fn every_operator_has_one_status_and_the_coverage_prints_it() {
     assert_eq!(status("", "Relu"), Status::OwnTraining);
-    assert_eq!(status("ai.onnx", "Clip"), Status::OwnInference);
+    assert_eq!(status("ai.onnx", "Clip"), Status::OwnTraining);
     assert_eq!(status("", "Sinh"), Status::Fallback);
     assert_eq!(status("", "Loop"), Status::Impossible);
     assert_eq!(status("", "SequenceAt"), Status::Impossible);
@@ -214,7 +214,7 @@ fn every_operator_has_one_status_and_the_coverage_prints_it() {
     let nodes = [node("Relu", &["x"], "a", &[]), node("Sinh", &["a"], "b", &[]), node("Clip", &["b"], "c", &[]), node("Loop", &["c"], "y", &[])];
     let coverage = scan_bytes(&model(&nodes, &[], &["a", "b", "c"])).unwrap();
     let text = coverage.to_text_by_status();
-    assert_eq!(text, "Clip\t1\tsupported\town (inference)\nLoop\t1\tunsupported\timpossible\nRelu\t1\tsupported\town (training)\nSinh\t1\tunsupported\tfallback\nsupported for inference: 2 of 4 kinds; for training: 1 of 4 kinds\n");
+    assert_eq!(text, "Clip\t1\tsupported\town (training)\nLoop\t1\tunsupported\timpossible\nRelu\t1\tsupported\town (training)\nSinh\t1\tunsupported\tfallback\nsupported for inference: 2 of 4 kinds; for training: 2 of 4 kinds\n");
     // the first three columns and the last line are the forms that existed before
     let first_three: String = text.lines().take(4).map(|l| l.rsplit_once('\t').unwrap().0.to_string() + "\n").collect();
     assert_eq!(first_three, coverage.to_text());

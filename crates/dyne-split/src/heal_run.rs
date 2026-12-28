@@ -32,6 +32,10 @@
 //! (`reconstruct`, exact mode), or, in the realtime mode, the step at which the loss was noticed plus the margin
 //! (3 by default); until then the others go on with the last values they received from the lost part.
 //!
+//! **Messages in the realtime mode** (built-in solvers): a message arrives after the latency of its way, as in the
+//! plain realtime run; a lost one ([`Drops`]) and those of a device that is down never do. A part always uses the
+//! last value that has arrived. After a change of plan every device knows the states that were handed over.
+//!
 //! After the switch to the fallback plan, the plan is made again for the devices as they are now; it has the same
 //! parts and interfaces as the fallback plan, so nothing is switched and the [`Switch`] says `changed: false`.
 //!
@@ -90,7 +94,23 @@ pub trait Stepper {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
         Ok((self.step(step, state, table)?, false))
     }
+    /// The time one step stands for, in seconds: a message's latency divided by it is its delay in steps. `None`:
+    /// not known, and messages are never late.
+    fn step_seconds(&self) -> Option<crate::rational::Rational> {
+        None
+    }
+    /// One step of the realtime mode: every part uses the last value that has arrived. `flight` holds the
+    /// messages of the earlier steps under the same table (`None`: every part knows `state`); `arrivals[i]` is
+    /// the step at which the message sent now over the table's flow `i` arrives, `None` if it never does.
+    /// Returns the state after the step and the messages then. `None`: this computation has no realtime form,
+    /// and [`Stepper::step_plan`] is used (every message in time).
+    fn step_realtime(&self, _step: u64, _state: &[f64], _flight: Option<Flight>, _table: &ExchangeTable, _arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
+        None
+    }
 }
+
+/// What every exchange last delivered and what is still on its way, between two steps of the realtime mode.
+pub type Flight = crate::realtime_run::RealtimeState;
 
 /// A shape from a voxel file leaves grid points without a unit, which the steppers do not handle.
 fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
@@ -179,6 +199,14 @@ impl BuiltinStepper {
         self.kind == "wave" || self.kind == "vibration"
     }
 
+    fn unpack(&self, step: u64, state: &[f64]) -> crate::builtin_run::BuiltinState {
+        if self.leapfrog() {
+            crate::builtin_run::BuiltinState { step, values: state.iter().step_by(2).copied().collect(), previous: state.iter().skip(1).step_by(2).copied().collect() }
+        } else {
+            crate::builtin_run::BuiltinState { step, values: state.to_vec(), previous: Vec::new() }
+        }
+    }
+
     fn pack(&self, st: &crate::builtin_run::BuiltinState) -> Vec<f64> {
         if self.leapfrog() {
             st.values.iter().zip(&st.previous).flat_map(|(&v, &p)| [v, p]).collect()
@@ -206,13 +234,25 @@ impl Stepper for BuiltinStepper {
         crate::builtin_run::check_form(&self.kind, plan)
     }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        let before = if self.leapfrog() {
-            crate::builtin_run::BuiltinState { step, values: state.iter().step_by(2).copied().collect(), previous: state.iter().skip(1).step_by(2).copied().collect() }
-        } else {
-            crate::builtin_run::BuiltinState { step, values: state.to_vec(), previous: Vec::new() }
-        };
-        let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &before, Some(table), 1)?;
+        let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
         Ok(self.pack(&after))
+    }
+    fn step_seconds(&self) -> Option<crate::rational::Rational> {
+        Some(self.instance.dt)
+    }
+    fn step_realtime(&self, step: u64, state: &[f64], flight: Option<Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
+        let now = self.unpack(step, state);
+        let flight = match flight {
+            // the messages are the earlier steps'; the state is the caller's (an input can have changed it)
+            Some(mut f) => {
+                f.state = now;
+                f
+            }
+            None => Flight::new(now),
+        };
+        let arrival = |flow: usize, _send: u64| arrivals.get(flow).copied().flatten();
+        let options = crate::realtime_run::RealtimeOptions { tolerance: f64::INFINITY, arrival: &arrival };
+        Some(crate::realtime_run::run_builtin_realtime_step(&self.kind, &self.instance, &flight, table, 1, &options).map(|(_, after)| (self.pack(&after.state), after)))
     }
 }
 
@@ -316,6 +356,10 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     suspend: Option<(crate::coupling::CouplingGraph, GraphSplitFn<'a>)>,
     /// The last step used the exchange the plan prepared for a reversed flow.
     other_way: bool,
+    /// Realtime mode: the messages between two steps (`None` right after a start or a change of plan).
+    flight: Option<Flight>,
+    /// Realtime mode: per flow of the table, the delay of the way between the two devices, in steps.
+    delay: Vec<crate::rational::Rational>,
 }
 
 /// A wrong computation, for trying out the record.
@@ -412,9 +456,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             installed: Vec::new(),
             suspend: None,
             other_way: false,
+            flight: None,
+            delay: Vec::new(),
             prepared,
         };
         run.sums = run.part_sums();
+        run.delay = run.delays();
         run.note_suspended();
         Ok(run)
     }
@@ -615,6 +662,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             self.frozen[u] = !self.up.get(&self.owner[u]).copied().unwrap_or(false);
         }
         self.record.plan_changed(self.step, &self.table.part);
+        // the states were handed over: every device knows them, and nothing of the old plan is on its way
+        self.flight = None;
+        self.delay = self.delays();
         self.other_way = false;
         self.sums = self.part_sums();
         self.note_suspended();
@@ -698,6 +748,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.state[u * w + k] = x[i] + shift;
             }
         }
+        let made_up = units.iter().map(|&u| (u, self.state[u * w..(u + 1) * w].to_vec())).collect();
+        self.record.made_up(self.step, made_up);
         self.stats.reconstructed.push(Reconstructed { part, step: self.step });
         self.report("W_DEGRADED", std::format!("the state of part {part} was made up at step {} (reconstructed: approximate)", self.step));
     }
@@ -899,7 +951,30 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 before[u * w] += v;
             }
         }
-        let (mut after, other_way) = self.stepper.step_plan(s, &before, &self.table, &self.prepared.partitioned.plan, &self.prepared.partitioned.demand)?;
+        let missed = self.count_messages(s)?;
+        let mut arrivals = Vec::new();
+        let mut realtime = None;
+        if self.mode == "realtime" {
+            // a lost message, and one from a device that is down, never arrives; the others after their way's delay
+            arrivals = (0..self.table.flows.len())
+                .map(|i| {
+                    let sender = self.prepared.partitioned.plan.parts.get(self.table.flows[i].from);
+                    let up = sender.is_some_and(|p| self.up.get(&p.device).copied().unwrap_or(false));
+                    (up && !missed.contains(&i)).then(|| crate::realtime_run::arrival_after(self.delay[i], s))
+                })
+                .collect();
+            realtime = self.stepper.step_realtime(s, &before, self.flight.take(), &self.table, &arrivals).transpose()?;
+            if realtime.is_none() {
+                arrivals.clear();
+            }
+        }
+        let (mut after, other_way) = match realtime {
+            Some((after, flight)) => {
+                self.flight = Some(flight);
+                (after, false)
+            }
+            None => self.stepper.step_plan(s, &before, &self.table, &self.prepared.partitioned.plan, &self.prepared.partitioned.demand)?,
+        };
         if other_way && !self.other_way {
             self.stats.direction_switches.push(s);
         }
@@ -915,9 +990,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 Fault::FlipBit(bit) => f64::from_bits(after[u * w].to_bits() ^ (1u64 << (bit % 64))),
             };
         }
-        self.count_messages(s)?;
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
-        self.record.push(StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()));
+        self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
         self.state = after;
         self.step = s + 1;
         self.stats.steps = self.step;
@@ -926,13 +1000,15 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     }
 
     /// Counts the step's interface messages that did not arrive at the first try ([`Drops`]): sent again in the
-    /// exact mode, missed in the realtime mode; either way the keeper hears of it.
-    fn count_messages(&mut self, s: u64) -> Result<(), SplitError> {
+    /// exact mode, missed in the realtime mode; either way the keeper hears of it. Returns the table's flows
+    /// whose message of this step did not arrive at the first try.
+    fn count_messages(&mut self, s: u64) -> Result<Vec<usize>, SplitError> {
+        let mut missed = Vec::new();
         if self.drops.rate <= 0.0 && self.drops.every_nth.is_none() {
-            return Ok(());
+            return Ok(missed);
         }
-        let due: Vec<usize> = self.table.flows.iter().filter(|f| s % f.period_steps.max(1) == f.phase_steps).map(|f| f.interface).collect();
-        for i in due {
+        let due: Vec<(usize, usize)> = self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps).map(|(k, f)| (k, f.interface)).collect();
+        for (flow, i) in due {
             let networks = self.plan().interfaces.get(i).map(|x| x.networks.clone()).unwrap_or_default();
             if self.drops.network.as_ref().is_some_and(|n| !networks.contains(n)) {
                 continue;
@@ -958,6 +1034,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 }
             };
             if lost {
+                missed.push(flow);
                 if self.mode == "realtime" {
                     self.stats.interfaces[entry].2 += 1;
                 } else {
@@ -976,7 +1053,20 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 }
             }
         }
-        Ok(())
+        Ok(missed)
+    }
+
+    /// Per flow of the table: the latency of the way between the two parts' devices, in steps (0 where the
+    /// step's length is not known or there is no way).
+    fn delays(&self) -> Vec<crate::rational::Rational> {
+        use crate::rational::Rational;
+        let Some(dt) = self.stepper.step_seconds().filter(|_| self.mode == "realtime") else {
+            return vec![Rational::ZERO; self.table.flows.len()];
+        };
+        let graph = self.keeper.resource().graph();
+        let device = |part: usize| self.plan().parts.get(part).and_then(|p| graph.device(&p.device));
+        let of = |from: usize, to: usize| graph.latency_s(device(from)?, device(to)?)?.checked_div(dt);
+        self.table.flows.iter().map(|f| of(f.from, f.to).unwrap_or(Rational::ZERO)).collect()
     }
 
     /// Ends the run and returns what it reports, with the record.

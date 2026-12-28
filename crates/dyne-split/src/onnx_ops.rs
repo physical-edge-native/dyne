@@ -72,14 +72,15 @@ pub struct ValueInfo {
 /// model using it can be trained. An operator that is not in the table is unsupported. A new operator is added
 /// here (and, while it exists, to [`SUPPORTED_OPS`], which lists the names with `inference`).
 ///
-/// `Clip` has no gradient outside its limits and is accepted at a network's output only: inference only.
+/// A dense network with a `Clip` at its output ([`crate::train`]) is not trained; a model of operators
+/// ([`crate::oprun`]) is, with a gradient of 0 outside the limits.
 pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Add", true, true),
     ("And", true, true),
     ("AveragePool", true, true),
     ("BatchNormalization", true, true),
     ("Cast", true, true),
-    ("Clip", true, false),
+    ("Clip", true, true),
     ("Concat", true, true),
     ("Constant", true, true),
     ("ConstantOfShape", true, true),
@@ -861,10 +862,10 @@ mod tests {
         let c = scan_bytes(&m).unwrap();
         assert_eq!(
             c.to_text_by_task(),
-            "Clip\t1\tinference:yes\ttraining:no\nGemm\t2\tinference:yes\ttraining:yes\nLoop\t1\tinference:no\ttraining:no\n\
-             supported for inference: 2 of 3 kinds; for training: 1 of 3 kinds\n"
+            "Clip\t1\tinference:yes\ttraining:yes\nGemm\t2\tinference:yes\ttraining:yes\nLoop\t1\tinference:no\ttraining:no\n\
+             supported for inference: 2 of 3 kinds; for training: 2 of 3 kinds\n"
         );
-        assert!(is_trainable("", "Gemm") && !is_trainable("", "Clip") && !is_trainable("", "Loop") && !is_trainable("com.example", "Gemm"));
+        assert!(is_trainable("", "Gemm") && is_trainable("", "Clip") && !is_trainable("", "Loop") && !is_trainable("com.example", "Gemm"));
         // the table is sorted, and the list of supported names is its inference column
         assert!(OPERATORS.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(OPERATORS.iter().filter(|e| e.1).map(|e| e.0).collect::<Vec<_>>(), SUPPORTED_OPS);
