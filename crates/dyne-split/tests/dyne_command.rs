@@ -634,8 +634,9 @@ fn the_split_says_what_its_plan_does_not_have() {
     let (advection, boards) = (dir.join("advection.toml"), dir.join("boards.yaml"));
     std::fs::write(&advection, "[problem]\nkind = \"advection_upwind\"\ngrid = [24, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 3\n\n[flow]\nvelocity = [1, 0]\n").unwrap();
     std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 4194304}\n  - {id: b, class: cpu}\n").unwrap();
-    let no_run = "note: `dyne run` cannot run this plan: the realtime run is for";
-    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (MODEL, "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
+    let (no_run, tree) = ("note: `dyne run` cannot run this plan: the realtime run is for", dir.join("body.xml"));
+    std::fs::write(&tree, "<mujoco><option timestep=\"0.002\"/><worldbody><body name=\"a\"><joint name=\"j0\" type=\"hinge\"/><geom size=\"0.1\"/><body name=\"b\"><joint name=\"j1\" type=\"hinge\"/><geom size=\"0.1\"/></body></body></worldbody></mujoco>").unwrap();
+    for (k, (input, mode, noted)) in [(s(&advection), "realtime", true), (s(&tree), "realtime", true), (s(&advection), "exact", false), (MODEL, "exact", false)].into_iter().enumerate() {
         let out = dir.join(format!("out{k}"));
         let printed = ok(&["partition", input, "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         assert_eq!(printed.contains(no_run), noted, "{input} {mode}: {printed}");
@@ -1257,5 +1258,37 @@ fn a_microcontrollers_module_is_replaced_by_one_of_the_same_interface() {
     ok(&["verify", s(&out)]);
     let o = dyne(&["run", s(&out), "--verify-single"]);
     assert!(!o.status.success(), "{}", text(&o.stdout));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A dense network's plan of the realtime mode runs (REQ-EX-2): every part goes on with the newest values, and the
+/// result is compared with one device within the plan's tolerance.
+#[test]
+fn a_network_runs_in_real_time() {
+    let dir = scratch("network-realtime");
+    let map = |latency: &str| format!("networks:\n  - {{id: lan, kind: wired, latency_s: {latency}, devices: [a, b, c]}}\ndevices:\n  - {{id: a, class: cpu}}\n  - {{id: b, class: cpu}}\n  - {{id: c, class: cpu}}\n");
+    let split = |name: &str, latency: &str| {
+        let (devices, out) = (dir.join(format!("{name}.yaml")), dir.join(name));
+        std::fs::write(&devices, map(latency)).unwrap();
+        let said = ok(&["partition", MODEL, "--devices", s(&devices), "--mode", "realtime", "-o", s(&out)]);
+        assert!(!said.contains("cannot run this plan"), "{said}");
+        out
+    };
+    let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    // in time: the values of the exact run, after one step per layer
+    let exact = dir.join("exact");
+    ok(&["partition", MODEL, "--devices", "3", "-o", s(&exact)]);
+    let fast = ok(&["run", s(&split("fast", "0.001")), "--verify-single"]);
+    assert!(fast.contains(" 0 late, ") && fast.contains("network: 3 layers, 3 steps"), "{fast}");
+    assert_eq!(sha(&fast), sha(&ok(&["run", s(&exact)])));
+    // every message late: too short a run is outside the tolerance and says so, the default length is inside it
+    let slow = split("slow", "2.5");
+    let short = dyne(&["run", s(&slow), "--steps", "3", "--verify-single"]);
+    assert!(!short.status.success(), "{}", text(&short.stdout));
+    let short = ok(&["run", s(&slow), "--steps", "3"]);
+    assert!(short.trim_end().ends_with(": NO") && !short.contains(" 0 late, "), "{short}");
+    let whole = ok(&["run", s(&slow), "--verify-single"]);
+    assert!(whole.trim_end().ends_with(": yes") && !whole.contains(" 0 late, "), "{whole}");
+    assert_eq!(sha(&whole), sha(&fast));
     std::fs::remove_dir_all(&dir).unwrap();
 }

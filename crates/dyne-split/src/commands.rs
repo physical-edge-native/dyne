@@ -159,7 +159,8 @@
 //!
 //! The settings are the matcher's ([`crate::matching::Settings::set`], which also has `memory_share`).
 //!
-//! **A plan of the mode `realtime`** (heat, wave, vibration, lbm) runs with [`crate::realtime_run`]: every part
+//! **A plan of the mode `realtime`** (heat, wave, vibration, lbm; a dense network from a `.dynm` file, on one input
+//! that stays the same, one step per layer and more where messages are late) runs with [`crate::realtime_run`]: every part
 //! goes on with the newest values that have arrived, a message arrives after the latency of its path in
 //! `resource.yaml`, and the output gives per interface and direction what was sent, late and lost, and the relative
 //! L2 difference of the final state from one device against the plan's tolerance
@@ -1684,6 +1685,17 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, traffic, training: Some(report.to_json(&split)), ..RunReport::default() })
 }
 
+/// The ONNX model of an output directory as its split read it: with the shapes that were fixed, or as a dense chain
+/// read in a stream when the directory records none, and with the grain of `settings`.
+pub(crate) fn model_input(dir: &Path, model: &Path, settings: &PartitionSettings) -> Result<Input, SplitError> {
+    let shapes = dir.join("model.shapes");
+    let mut input = if shapes.exists() { Input::read_onnx(model, &shapes_of(&read_text(&shapes)?)?)? } else { Input::read(model)? };
+    if let Input::Operators { grain, .. } = &mut input {
+        *grain = settings.grain;
+    }
+    Ok(input)
+}
+
 /// What an output directory for training holds: its plan, the model as the split read it, the devices, and the
 /// settings of the split ([`TASK_FILE`]).
 pub(crate) fn training_of(dir: &Path) -> Result<(PartitionPlan, Input, DeviceMapInput, PartitionSettings), SplitError> {
@@ -2069,6 +2081,46 @@ fn run_graph(plan: &PartitionPlan, out: &Output, resource_yaml: Option<&str>, se
     Ok(report)
 }
 
+/// The realtime run of a dense network (a `.dynm` file; REQ-EX-2): one step computes every row once from the newest
+/// values that have arrived, on the same input all the time, so the output follows `layers` steps behind, and
+/// later where messages are late. Without `--steps` the run is long enough for the slowest message to pass every
+/// layer. The values are compared with one device that takes the same steps.
+fn run_network_realtime(plan: &PartitionPlan, out: &Output, bytes: &[u8], resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
+    let resource_yaml = resource_yaml.ok_or_else(|| SplitError::mode_unsupported("realtime", "the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
+    let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
+    let m = load_network(bytes, "model.dynm")?;
+    let model = crate::mlp_model::MlpVertices::new(&m, numbers(m.n_in(), settings.input_seed));
+    let model = if out.graph.blocks().iter().any(|b| b.nonzero.is_some()) { model.pruned() } else { model };
+    let layers = model.steps();
+    let problem = out.demand.problem();
+    let table = plan.exchange_table(&out.demand)?;
+    let rate = crate::traffic::step_rate(&out.demand);
+    let dt = Rational::ONE.checked_div(rate).ok_or_else(|| SplitError::bad_input("graph.dcg", "no unit has a rate above zero"))?;
+    let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), dt)?;
+    let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
+    let latest = (0..table.flows.len()).filter_map(|i| arrival(i, 0)).max().unwrap_or(0);
+    let steps = settings.steps.unwrap_or(layers.saturating_mul(latest.saturating_add(1)));
+    let tolerance = crate::realtime_run::plan_tolerance(plan)?;
+    let run = crate::realtime_run::run_model_realtime(&problem, &table, &model, steps, &crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival })?;
+    let values_sha256 = digest(&run.values);
+    let mut text = format!("network: {layers} layers, {steps} steps on the input of seed {}\n", settings.input_seed);
+    text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
+    if steps < layers {
+        text += &format!("note: {steps} steps are fewer than the layers: the output is not computed from the input yet\n");
+    }
+    text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
+    text += &deliveries_text(&run.deliveries, &delay, &compute);
+    text += &format!(
+        "relative L2 difference of the final state from one device: {:e} (largest over the steps {:e}); within the tolerance {tolerance:e}: {}\n",
+        run.final_error,
+        run.worst_error,
+        yes(run.within)
+    );
+    // (one direction of an interface can be several flows)
+    let measured = run.deliveries.iter().zip(&table.flows).map(|(d, f)| (d.interface, d.from, d.to, table.flow_bytes(&problem, f), d.sent)).collect();
+    Ok(finished(plan, Some(rate), RunReport { values: run.values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), text, ..RunReport::default() }))
+}
+
 /// The run of a plan of the mode `realtime` (REQ-EX-2): every part advances by its own clock and uses the newest
 /// values that have arrived; a message sent for a step arrives after the latency of the path between the two
 /// devices, as `resource.yaml` gives it ([`crate::realtime_run::arrival_after`]). The final state is compared with
@@ -2079,8 +2131,11 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     if let Model::Graph = model {
         return run_graph(plan, out, resource_yaml, settings);
     }
+    if let Model::Network(bytes) = model {
+        return run_network_realtime(plan, out, bytes, resource_yaml, settings);
+    }
     let Model::Problem(pf) = model else {
-        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration and lbm problems; this plan has no such problem"));
+        return Err(unsupported("the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs; this plan has none of them"));
     };
     crate::formats::problem_run(plan, &pf.kind)?;
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
@@ -2953,8 +3008,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);
             } else if !matches!(input, Input::Graph { .. }) {
-                if part.plan.mode == "realtime" {
-                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems and for coupling graphs\n";
+                if part.plan.mode == "realtime" && !matches!(input, Input::Network { .. }) {
+                    text += "note: `dyne run` cannot run this plan: the realtime run is for the built-in heat, wave, vibration and lbm problems, dense networks from a .dynm file and coupling graphs\n";
                 }
                 let small: Vec<&str> = part.plan.parts.iter().filter(|p| p.target.0 == "mcu").map(|p| p.device.as_str()).collect();
                 if !small.is_empty() {
@@ -3017,7 +3072,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // a run under self-healing, with events, statistics and a record (heal_cmd)
             allowed(&["--steps", "--verify-single", "--skip-verify", "--runtime", "--stats", "--record", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"])?;
             // what a training step is made with, for a directory of the task `train`
-            let given = ["--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].into_iter().find(|n| option(n).is_some());
+            let given = ["--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].into_iter().filter(|n| option(n).is_some());
             let plain = TrainSettings::default();
             let training = TrainSettings {
                 rate: rate()?.unwrap_or(plain.rate),
@@ -3034,7 +3089,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 record: option("--record").map(PathBuf::from),
                 verify_single: set.contains(&"--verify-single"),
                 training,
-                training_option: given.map(str::to_string),
+                training_options: given.map(str::to_string).collect(),
             };
             let dir = one("output directory")?;
             if crate::sn::run::is_converted(&dir) || crate::sn::inherit::is_inherited(&dir) {
