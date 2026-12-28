@@ -155,9 +155,9 @@ impl Arithmetic {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Network {
     pub layers: Vec<DenseLayer>,
-    /// Whether the weights are 32-bit values: from an ONNX file, its weights' type; from an `mlp-core` model,
-    /// whether every weight and bias is exactly a 32-bit number. They are held as `f64` either way; this only says
-    /// how many bytes a device needs to keep one ([`Network::bytes_per_weight`]).
+    /// Whether the weights are stored as 32-bit values: from an ONNX file, its weights' type; from an `mlp-core`
+    /// model, the file's flag. They are held as `f64` either way; this only says how many bytes a device needs to
+    /// keep one ([`Network::bytes_per_weight`]). What is computed in is [`Network::numeric`].
     pub weights_f32: bool,
     /// The limits `(low, high)` the outputs are clipped to, if any.
     pub clip: Option<(f64, f64)>,
@@ -184,8 +184,7 @@ impl Network {
                 bias: (0..ly.n_out).map(|k| m.param(b_off + k)).collect(),
             });
         }
-        let weights_f32 = layers.iter().all(|l| l.w.iter().chain(&l.bias).all(|&v| f64::from(v as f32).to_bits() == v.to_bits()));
-        let net = Network { layers, weights_f32, clip: m.clip(), arithmetic: Arithmetic::MLP_CORE };
+        let net = Network { layers, weights_f32: m.param_bytes() == 4, clip: m.clip(), arithmetic: Arithmetic::MLP_CORE };
         net.check()?;
         Ok(net)
     }
@@ -214,6 +213,15 @@ impl Network {
                 let same = |x: &[f64], y: &[f64]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
                 a.n_in == b.n_in && a.n_out == b.n_out && a.act == b.act && same(&a.w, &b.w) && same(&a.bias, &b.bias)
             })
+    }
+
+    /// The number format the network is computed in, for `parts[].target` of a plan: 64 bits for an `mlp-core`
+    /// model, also for one whose weights are stored in 32 bits.
+    pub fn numeric(&self) -> crate::device_map::Numeric {
+        match self.arithmetic.format {
+            Format::F32 => crate::device_map::Numeric::F32,
+            Format::F64 => crate::device_map::Numeric::F64,
+        }
     }
 
     /// 4 for 32-bit weights, 8 otherwise.
