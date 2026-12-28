@@ -1898,11 +1898,13 @@ impl Builder {
             "CumSum" => {
                 let x = self.float_arg(n, 0)?;
                 let d = self.dims(x).to_vec();
-                let axis_value = self.ints(self.arg(n, 1)?)?;
-                if axis_value.len() != 1 {
+                let given = self.arg(n, 1)?;
+                if !self.g.values[given].int || self.g.values[given].len() != 1 {
                     return Err(bad(&at, "the axis of a CumSum must be one whole number"));
                 }
-                let axis = axis_of(&at, axis_value[0], d.len())?;
+                // which elements are added depends on the axis, so it must be stored (`E_DYNAMIC_SHAPE`), except
+                // for a tensor with one axis: there is no other
+                let axis = if d.len() == 1 && self.g.stored(given).is_none() { 0 } else { axis_of(&at, self.ints(given)?[0], d.len())? };
                 let (exclusive, reverse) = (n.int("exclusive", 0)? != 0, n.int("reverse", 0)? != 0);
                 let stride: usize = d[axis + 1..].iter().product();
                 let total: usize = d.iter().product();

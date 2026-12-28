@@ -186,3 +186,20 @@ fn a_where_between_whole_numbers_chosen_at_run_time() {
 fn tensor_rows(g: &OpGraph) -> Vec<f64> {
     g.stored(g.params[0]).unwrap()
 }
+
+#[test]
+fn the_axis_of_a_running_sum_given_at_run_time() {
+    // as 32-bit and as 64-bit whole numbers; the node evaluator takes any tensor, a split graph one with one axis
+    let of = |elem_type: u64, dims: &[usize]| model_typed(&[node("CumSum", &["x", "axis"], "y", &[])], &[], &[("x", 11, dims), ("axis", elem_type, &[])], &["y"], true, 14);
+    let x = Tensor::new(Dtype::F64, vec![4], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let rows = Tensor::new(Dtype::F64, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    for elem_type in [6, 7] {
+        let evaluator = |dims: &[usize]| dyne_split::onnx_run::Model::from_bytes(&of(elem_type, dims)).unwrap();
+        assert_eq!(evaluator(&[4]).run(&[x.clone(), ints(&[], &[0.0])]).unwrap()[0].data, [1.0, 3.0, 6.0, 10.0]);
+        assert_eq!(evaluator(&[2, 2]).run(&[rows.clone(), ints(&[], &[0.0])]).unwrap()[0].data, [1.0, 2.0, 4.0, 6.0]);
+        assert_eq!(evaluator(&[2, 2]).run(&[rows.clone(), ints(&[], &[1.0])]).unwrap()[0].data, [1.0, 3.0, 3.0, 7.0]);
+        let g = OpGraph::from_onnx(&of(elem_type, &[4]), &[]).unwrap();
+        assert_eq!(infer(&g, &[x.clone(), ints(&[], &[0.0])]).unwrap()[0].data, [1.0, 3.0, 6.0, 10.0]);
+        assert_eq!(OpGraph::from_onnx(&of(elem_type, &[2, 2]), &[]).unwrap_err().code, ErrorCode::DynamicShape);
+    }
+}

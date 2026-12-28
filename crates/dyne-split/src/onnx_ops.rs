@@ -303,7 +303,8 @@ impl Coverage {
         }
         for (what, values) in [("input", &self.inputs), ("output", &self.outputs)] {
             for v in values.iter() {
-                if ![TYPE_F32, TYPE_F64, TYPE_I64].contains(&v.elem_type) {
+                // INT32 and BOOL are held as 64-bit whole numbers, as in stored tensors
+                if ![TYPE_F32, TYPE_F64, TYPE_I64, 6, 9].contains(&v.elem_type) {
                     return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(v.elem_type), std::format!("{what} {}", v.name)));
                 }
             }
@@ -959,10 +960,13 @@ mod tests {
             Err((ErrorCode::UnsupportedDtype, "{\"dtype\":\"FLOAT16\",\"location\":\"input x\"}".to_string()))
         );
         assert!(code(declared(Some(17), input_of(11, Some(&[Some(1), Some(4)])), 11)).is_ok());
-        // 64-bit integers may be declared (a shape); 32-bit integers (6) may not
+        // whole numbers of 64 and 32 bits (6) and conditions (9) may be declared; 8-bit ones (2) may not
         assert!(code(declared(Some(17), fixed.clone(), 7)).is_ok());
         assert!(code(declared(Some(17), input_of(7, Some(&[Some(4)])), 1)).is_ok());
-        assert_eq!(code(declared(Some(17), input_of(6, Some(&[Some(4)])), 1)).unwrap_err().0, ErrorCode::UnsupportedDtype);
+        for given in [6, 9] {
+            assert!(code(declared(Some(17), input_of(given, Some(&[Some(4)])), 1)).is_ok());
+        }
+        assert_eq!(code(declared(Some(17), input_of(2, Some(&[Some(4)])), 1)).unwrap_err().0, ErrorCode::UnsupportedDtype);
 
         // shapes: an open batch dimension passes; any other open dimension, or no shape, does not
         assert!(code(declared(Some(17), input_of(1, Some(&[None, Some(4)])), 1)).is_ok());
