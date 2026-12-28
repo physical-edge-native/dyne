@@ -23,10 +23,20 @@ pub struct Rational {
 }
 
 fn gcd(mut a: u128, mut b: u128) -> u128 {
+    // with a power of two (the denominator of every binary fraction) the common factor is a count of zeros
+    if a != 0 && b != 0 && (a.is_power_of_two() || b.is_power_of_two()) {
+        return 1 << a.trailing_zeros().min(b.trailing_zeros());
+    }
     while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
+        if let (Ok(x), Ok(y)) = (u64::try_from(a), u64::try_from(b)) {
+            // the rest in 64 bits, which a processor divides by itself
+            let (mut x, mut y) = (x, y);
+            while y != 0 {
+                (x, y) = (y, x % y);
+            }
+            return x as u128;
+        }
+        (a, b) = (b, a % b);
     }
     a
 }
@@ -148,11 +158,27 @@ impl Rational {
     }
 
     pub fn checked_add(self, o: Rational) -> Option<Rational> {
+        if self.den.is_power_of_two() && o.den.is_power_of_two() {
+            return self.add_binary(o);
+        }
         let g = gcd(self.den, o.den);
         let den = (self.den / g).checked_mul(o.den)?;
         let a = self.num.checked_mul(o.den / g)?;
         let b = o.num.checked_mul(self.den / g)?;
         Rational::new(a.checked_add(b)?, den)
+    }
+
+    /// The sum of two binary fractions (the weights of a network), with shifts in place of divisions. It gives the
+    /// same number as the general sum, and `None` in the same cases.
+    fn add_binary(self, o: Rational) -> Option<Rational> {
+        let (k, l) = (self.den.trailing_zeros(), o.den.trailing_zeros());
+        let up = |x: u128, by: u32| (x == 0 || by <= x.leading_zeros()).then(|| x.checked_shl(by).unwrap_or(0));
+        let sum = up(self.num, k.max(l) - k)?.checked_add(up(o.num, k.max(l) - l)?)?;
+        if sum == 0 {
+            return Some(Rational::ZERO);
+        }
+        let common = sum.trailing_zeros().min(k.max(l));
+        Some(Rational { num: sum >> common, den: 1 << (k.max(l) - common) })
     }
 
     /// `self - o`; `None` if the result would be negative or does not fit.
@@ -248,6 +274,41 @@ impl PartialOrd for Rational {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ways without divisions give what the plain ones give, and refuse the same sums.
+    #[test]
+    fn binary_fractions_add_as_all_others() {
+        fn plain_gcd(a: u128, b: u128) -> u128 {
+            if b == 0 { a } else { plain_gcd(b, a % b) }
+        }
+        fn plain_add(x: Rational, y: Rational) -> Option<(u128, u128)> {
+            let g = plain_gcd(x.den, y.den);
+            let den = (x.den / g).checked_mul(y.den)?;
+            let num = x.num.checked_mul(y.den / g)?.checked_add(y.num.checked_mul(x.den / g)?)?;
+            let g = plain_gcd(num, den);
+            Some((num / g, den / g))
+        }
+        let mut state = 7u64;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state >> 31
+        };
+        let (mut sums, mut refused) = (0, 0);
+        for i in 0..200_000u32 {
+            let mut one = |binary: bool| {
+                let num = (((next() as u128) << 95) | ((next() as u128) << 60) | next() as u128) >> (next() % 128);
+                let den = if binary { 1 << (next() % 128) } else { ((next() as u128 * next() as u128) >> (next() % 66)).max(1) };
+                Rational::new(num, den).unwrap()
+            };
+            let (x, y) = (one(i % 4 != 0), one(i % 3 != 0));
+            let sum = x.checked_add(y);
+            assert_eq!(sum.map(|s| (s.num, s.den)), plain_add(x, y), "{x:?} + {y:?}");
+            assert_eq!(gcd(x.num, y.den), plain_gcd(x.num, y.den));
+            assert_eq!(gcd(x.num, y.num), plain_gcd(x.num, y.num));
+            if sum.is_some() { sums += 1 } else { refused += 1 }
+        }
+        assert!(sums > 10_000 && refused > 10_000, "{sums} {refused}");
+    }
 
     #[test]
     fn lowest_terms_and_text() {
