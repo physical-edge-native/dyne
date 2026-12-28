@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use dyne_split::coupling::{Kind, Rational};
+use dyne_split::coupling::{CouplingGraph, Kind, Rational};
 use dyne_split::opcoupling::{coupling_graph, coupling_graph_walked, point_graph, Grain, OpCoupling, Options};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
@@ -15,6 +15,14 @@ use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
 /// What a unit keeps, the values it holds for a time included.
 fn memory_of(c: &OpCoupling, u: u64) -> u64 {
     c.graph.units()[u as usize].memory + c.graph.held().iter().filter(|h| h.unit == u).map(|h| h.bytes).sum::<u64>()
+}
+
+/// `c` with the values its units hold for a time in their memory: then what several parts keep adds up.
+fn with_values_in_memory(c: &OpCoupling) -> OpCoupling {
+    let mut units = c.graph.units().to_vec();
+    units.iter_mut().for_each(|u| u.memory = memory_of(c, u.id));
+    let graph = CouplingGraph::new(c.graph.fields().to_vec(), units, c.graph.couplings().iter().collect::<Vec<_>>()).unwrap();
+    OpCoupling { graph, ..c.clone() }
 }
 
 fn hz() -> Rational {
@@ -92,8 +100,7 @@ fn a_small_convolutional_network_is_split_by_its_units() {
         })
         .collect();
     // both parts use both kernels: each is counted once in each part
-    // (counted as in training, where a unit's values are in its memory: what two parts hold adds up)
-    let kept = coupling_graph(&g, &Options { train: true, ..Options::new(hz()) }).unwrap();
+    let kept = with_values_in_memory(&c);
     let memory = kept.part_memory(&part, 2);
     let own: u64 = kept.graph.units().iter().map(|u| u.memory).sum();
     let kernels: u64 = c.shared.iter().map(|s| s.bytes).sum();
@@ -263,13 +270,12 @@ fn an_embedding_table_is_in_the_memory_of_who_looks_it_up() {
     let g = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("tokens", 7, &[1, 3])], &["y"], false, 13), &[]).unwrap();
     for grain in [Grain::Element, Grain::Along { axis: 1 }] {
         let c = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: false, recompute: 0 }).unwrap();
-        let kept = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: true, recompute: 0 }).unwrap();
+        let kept = with_values_in_memory(&c);
         let table = c.shared.iter().find(|s| s.name == "table").expect("a shared tensor");
         assert_eq!((table.bytes, table.units.len(), table.trainable), (160, 3, true));
         assert_eq!(c.graph.shared().iter().map(|s| s.bytes).max(), Some(160));
         // the three tokens on two devices: each holds the table; the products' device does not
         let parts: Vec<usize> = (0..c.graph.units().len()).map(|u| if u < 3 { u % 2 } else { 2 }).collect();
-        // (counted as in training, where a unit's values are in its memory)
         let memory = kept.part_memory(&parts, 3);
         let own = |p: usize| kept.graph.units().iter().filter(|u| parts[u.id as usize] == p).map(|u| u.memory).sum::<u64>();
         assert_eq!((memory[0] - own(0), memory[1] - own(1)), (160, 160));
