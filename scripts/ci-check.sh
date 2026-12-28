@@ -398,10 +398,14 @@
 #      made by ONNX Runtime with graph optimisations off. Nothing is downloaded.
 #  97. the microcontrollers' solver that dyne-split's build puts into the library (crates/dyne-split/build.rs, issue
 #      #561), built with the pinned toolchain of step 49: its SHA-256 and size equal
-#      crates/dyne-split/data/solver_sha256.txt (a line per build: parts of up to 2048 units, up to 1024) on every system and from every directory. A change of
-#      crates/split-actor or dyne-wire changes the file: write the new line with
+#      crates/dyne-split/data/solver_sha256.txt (a line per build: parts of up to 2048 units, up to 1024, then
+#      the lattice Boltzmann solver for up to 640, 256 and 96 cells) on every system and from every directory. A change of
+#      crates/split-actor, crates/lbm-actor, flow3d-core or dyne-wire changes the file: write the new line with
 #      `cargo +1.97.0 run -q -p dyne-split --example solver_sha256 > crates/dyne-split/data/solver_sha256.txt`;
 #      a difference between systems is a fault of the build
+#  98. a split lattice Boltzmann problem on microcontrollers (crates/lbm-actor, issue #561): its modules on simulated
+#      boards over a lossy, reordering network against the run on one device, in f64 and f32, bit for bit; its three
+#      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
 set -euo pipefail
 
 EXE=""
@@ -2032,6 +2036,13 @@ elif SV_GOT=$("${FUEL_CARGO[@]}" run -q -p dyne-split --target-dir target/fuel-l
   echo "solver-bytes     PASS (rustc $FUEL_TOOLCHAIN: $SV_GOT, as in crates/dyne-split/data/solver_sha256.txt)"
 else
   printf '%s\n' "${SV_GOT:-}"; echo "solver-bytes     FAIL (want $SV_WANT; issue #561)"; fail=1
+fi
+
+echo "== [98] a split lattice Boltzmann problem as modules on simulated boards (issue #561) =="
+if (cd crates/lbm-actor && cargo test --release --quiet > ../../target/ci-lbm-actor.log 2>&1); then
+  echo "lbm-actor        PASS (f64 and f32, walls and periodic, slabs, pillars and scattered parts, 20 % loss: the bits of the run on one device)"
+else
+  cat target/ci-lbm-actor.log; echo "lbm-actor        FAIL (issue #561)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

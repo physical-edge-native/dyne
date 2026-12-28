@@ -1,4 +1,4 @@
-//! Builds `crates/split-actor`, the solver for microcontrollers, for `wasm32-unknown-unknown`, so that it is part
+//! Builds `crates/split-actor` and `crates/lbm-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
 //! of this library and `dyne partition` can write a module for every part on a microcontroller without being told
 //! where the solver is (issue #561).
 //!
@@ -29,33 +29,55 @@ fn copy_sources(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The solver and the one crate of this repository it uses, laid out as a workspace of their own under `stage`.
+/// The solver `name` and the crates of this repository it uses, laid out as a workspace of their own under `stage`.
 /// Cargo puts the absolute path of a crate outside the workspace into its symbols' names, and with it the order
 /// of the functions depends on where the repository is; in one workspace the paths are relative.
-fn lay_out(crates: &Path, stage: &Path) -> Result<(), String> {
+fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let lock_path = crates.join("split-actor").join("Cargo.lock");
     let lock = std::fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?.replace("\r\n", "\n");
     let libm = lock.split("[[package]]\n").find(|p| p.starts_with("name = \"libm\"\n")).map(str::trim_end).ok_or("crates/split-actor/Cargo.lock has no libm")?;
     let version = libm.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"')).ok_or("crates/split-actor/Cargo.lock: libm has no version")?;
-    copy_sources(&crates.join("split-actor").join("src"), &stage.join("split-actor").join("src")).map_err(io)?;
-    copy_sources(&crates.join("dyne-wire").join("src"), &stage.join("dyne-wire").join("src")).map_err(io)?;
+    // per crate: what it depends on, of this repository's and of the others
+    let fluid = name == "lbm-actor";
+    let packages: Vec<(&str, Vec<&str>)> = if fluid { vec![("dyne-wire", vec![]), ("flow3d-core", vec!["libm"]), (name, vec!["dyne-wire", "flow3d-core"])] } else { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire", "libm"])] };
     let write = |name: &str, text: String| std::fs::write(stage.join(name), text).map_err(io);
-    // the dependencies and the release profile of crates/split-actor/Cargo.toml, without the feature mlp
-    write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"split-actor\", \"dyne-wire\"]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"z\"\nlto = true\nstrip = \"symbols\"\n".to_string())?;
-    write("split-actor/Cargo.toml", format!("[package]\nname = \"split-actor\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[features]\nsmall = []\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\ndyne-wire = {{ path = \"../dyne-wire\" }}\nlibm = \"={version}\"\n"))?;
-    write("dyne-wire/Cargo.toml", "[package]\nname = \"dyne-wire\"\nversion = \"0.0.0\"\nedition = \"2021\"\n".to_string())?;
     let head = lock.split("[[package]]").next().unwrap_or("");
-    write("Cargo.lock", format!("{head}[[package]]\nname = \"dyne-wire\"\nversion = \"0.0.0\"\n\n[[package]]\n{libm}\n\n[[package]]\nname = \"split-actor\"\nversion = \"0.0.0\"\ndependencies = [\n \"dyne-wire\",\n \"libm\",\n]\n"))
+    let mut locked = vec![("libm", format!("[[package]]\n{libm}\n"))];
+    for (package, uses) in &packages {
+        copy_sources(&crates.join(package).join("src"), &stage.join(package).join("src")).map_err(io)?;
+        let mut text = format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n");
+        if *package == name {
+            text += if fluid { "\n[features]\nsmall = []\nmedium = []\n" } else { "\n[features]\nsmall = []\n" };
+            text += "\n[lib]\ncrate-type = [\"cdylib\"]\n";
+        }
+        let mut entry = format!("[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\n");
+        if !uses.is_empty() {
+            text += "\n[dependencies]\n";
+            entry += "dependencies = [\n";
+            for d in uses {
+                text += &if *d == "libm" { format!("libm = \"={version}\"\n") } else { format!("{d} = {{ path = \"../{d}\" }}\n") };
+                entry += &format!(" \"{d}\",\n");
+            }
+            entry += "]\n";
+        }
+        write(&format!("{package}/Cargo.toml"), text)?;
+        locked.push((package, entry));
+    }
+    // the release profile of the solvers' own Cargo.toml
+    let members: Vec<String> = packages.iter().map(|(p, _)| format!("{p:?}")).collect();
+    write("Cargo.toml", format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"z\"\nlto = true\nstrip = \"symbols\"\n", members.join(", ")))?;
+    locked.sort_unstable();
+    write("Cargo.lock", format!("{head}{}", locked.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n")))
 }
 
-/// The solver with (`small`) or without the smaller arrays for parts of at most 1024 units.
-fn build(crates: &Path, out: &Path, small: bool) -> Result<Vec<u8>, String> {
-    if !crates.join("split-actor").join("Cargo.toml").exists() {
-        return Err("its source, crates/split-actor, is not beside crates/dyne-split".to_string());
+/// One build of the solver `name`, with the arrays its `size` (a feature, or none for the largest) asks for.
+fn build(crates: &Path, out: &Path, name: &str, size: Option<&str>) -> Result<Vec<u8>, String> {
+    if !crates.join(name).join("Cargo.toml").exists() {
+        return Err(format!("its source, crates/{name}, is not beside crates/dyne-split"));
     }
-    let (stage, target) = (out.join("solver"), out.join("solver-target"));
-    lay_out(crates, &stage)?;
+    let (stage, target) = (out.join(format!("solver-{name}")), out.join("solver-target"));
+    lay_out(crates, &stage, name)?;
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     // settings of the build this one runs in would change the bytes
     for (name, _) in std::env::vars_os() {
@@ -75,16 +97,16 @@ fn build(crates: &Path, out: &Path, small: bool) -> Result<Vec<u8>, String> {
     let run = cargo
         .current_dir(&stage)
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"))
-        .args(["build", "--release", "--locked", "-p", "split-actor", "--target", "wasm32-unknown-unknown", "--target-dir"])
+        .args(["build", "--release", "--locked", "-p", name, "--target", "wasm32-unknown-unknown", "--target-dir"])
         .arg(&target)
-        .args(if small { &["--features", "small"][..] } else { &[] })
+        .args(size.iter().flat_map(|size| ["--features", *size]))
         .output()
         .map_err(|e| format!("cargo could not be started: {e}"))?;
     if !run.status.success() {
         let text = String::from_utf8_lossy(&run.stderr);
         return Err(text.lines().find(|l| l.starts_with("error")).unwrap_or("the build failed").to_string());
     }
-    let wasm = target.join("wasm32-unknown-unknown").join("release").join("split_actor.wasm");
+    let wasm = target.join("wasm32-unknown-unknown").join("release").join(format!("{}.wasm", name.replace('-', "_")));
     std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))
 }
 
@@ -93,19 +115,30 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     let crates = here.parent().unwrap_or(&here).to_path_buf();
     println!("cargo:rerun-if-changed=build.rs");
-    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "dyne-wire/src", "dyne-wire/Cargo.toml"] {
+    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml"] {
         println!("cargo:rerun-if-changed={}", crates.join(path).display());
     }
     // the library without `std` is for microcontrollers, which make no modules
-    let (bytes, small, why) = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
-        (Vec::new(), Vec::new(), "this library was built without the feature std".to_string())
+    // (the file in `OUT_DIR`, the solver, its size)
+    let builds = [
+        ("split_actor.wasm", "split-actor", None),
+        ("split_actor_small.wasm", "split-actor", Some("small")),
+        ("lbm_actor.wasm", "lbm-actor", None),
+        ("lbm_actor_medium.wasm", "lbm-actor", Some("medium")),
+        ("lbm_actor_small.wasm", "lbm-actor", Some("small")),
+    ];
+    let made = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
+        Err("this library was built without the feature std".to_string())
     } else {
-        match build(&crates, &out, false).and_then(|large| Ok((large, build(&crates, &out, true)?))) {
-            Ok((large, small)) => (large, small, String::new()),
-            Err(why) => (Vec::new(), Vec::new(), why),
-        }
+        builds.iter().map(|&(_, name, size)| build(&crates, &out, name, size)).collect::<Result<Vec<_>, _>>()
     };
-    std::fs::write(out.join("split_actor.wasm"), bytes).expect("OUT_DIR can be written");
-    std::fs::write(out.join("split_actor_small.wasm"), small).expect("OUT_DIR can be written");
+    // all of them or none: an empty file says that there is no solver
+    let (files, why) = match made {
+        Ok(files) => (files, String::new()),
+        Err(why) => (vec![Vec::new(); builds.len()], why),
+    };
+    for ((file, ..), bytes) in builds.iter().zip(files) {
+        std::fs::write(out.join(file), bytes).expect("OUT_DIR can be written");
+    }
     println!("cargo:rustc-env=DYNE_SOLVER_MISSING={}", why.replace('\n', " "));
 }
