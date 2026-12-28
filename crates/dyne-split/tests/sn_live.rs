@@ -11,12 +11,15 @@ use dyne_split::resource::Resource;
 use dyne_split::sn::live::Live;
 use dyne_split::sn::{self, Converted, Data, Distribution, LinearModel, Original, Places, Settings};
 
-/// Four computers in a row, each wired to the next; `memory` of the last one but one in bytes.
-fn row(memory: u64) -> DeviceMapInput {
+/// `n` computers in a row, each wired to the next; with a fifth, wired to the third too, of `memory` bytes.
+fn row(n: usize, memory: u64) -> DeviceMapInput {
     let mut yaml = "version: 1\nnetworks:\n".to_string();
     (0..3).for_each(|k| yaml += &format!("  - id: w{k}\n    kind: wired\n    devices: [d{k}, d{}]\n", k + 1));
+    if n > 4 {
+        yaml += "  - id: w4\n    kind: wired\n    devices: [d2, d4]\n";
+    }
     yaml += "devices:\n";
-    (0..4).for_each(|k| yaml += &format!("  - id: d{k}\n    class: cpu\n{}", if k == 2 { format!("    memory_bytes: {memory}\n") } else { String::new() }));
+    (0..n).for_each(|k| yaml += &format!("  - id: d{k}\n    class: cpu\n{}", if k == 4 { format!("    memory_bytes: {memory}\n") } else { String::new() }));
     DeviceMapInput::from_yaml(&yaml).unwrap()
 }
 
@@ -56,7 +59,7 @@ fn weights(c: &Converted) -> Vec<(String, String)> {
 
 #[test]
 fn a_directory_read_back_is_the_conversion_that_was_written() {
-    let devices = row(1 << 30);
+    let devices = row(4, 0);
     for (name, more) in [
         ("shared", Settings::default()),
         ("per-place", Settings { share_weights: Some(false), ..Settings::default() }),
@@ -84,7 +87,7 @@ fn a_directory_read_back_is_the_conversion_that_was_written() {
 
 #[test]
 fn a_lost_link_changes_the_neighbours_between_two_steps_and_nothing_else() {
-    let devices = row(1 << 30);
+    let devices = row(4, 0);
     let c = line(16, &devices, Settings::default());
     let mut live = Live::from_dir(&written("link", &c)).unwrap();
     assert_eq!(live.step().unwrap_err().code.as_str(), "E_BAD_INPUT");
@@ -97,7 +100,7 @@ fn a_lost_link_changes_the_neighbours_between_two_steps_and_nothing_else() {
     let mut resource = devices.resource().unwrap();
     // the same revision: nothing is decided, and nothing may be moved
     assert_eq!(live.revise(&resource, &[]).unwrap(), None);
-    assert_eq!(live.revise(&resource, &[(0, "d1".to_string())]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    assert_eq!(live.revise(&resource, &[(0, Some("d1".to_string()))]).unwrap_err().code.as_str(), "E_BAD_INPUT");
     resource.set_observed_strength("w1", Rational::ZERO).unwrap();
     let revised = live.revise(&resource, &[]).unwrap().unwrap();
     assert_eq!((revised.revision, revised.joined.len(), revised.parted.len(), revised.moved.len()), (resource.revision, 0, 1, 0));
@@ -130,30 +133,38 @@ fn a_lost_link_changes_the_neighbours_between_two_steps_and_nothing_else() {
 }
 
 #[test]
-fn a_part_of_a_lost_device_goes_on_with_its_weights_on_another() {
-    let devices = row(1 << 30);
+fn a_part_of_a_lost_device_goes_on_with_its_weights_on_a_free_one() {
+    let devices = row(4, 0);
     let c = line(16, &devices, Settings::default());
     let last = c.plan.parts.iter().find(|p| p.device == "d3").unwrap().id;
     let mut live = Live::from_dir(&written("device", &c)).unwrap();
     live.set_state(start(16)).unwrap();
     live.step().unwrap();
     let mut undisturbed = live.clone();
-    let mut resource = devices.resource().unwrap();
-    resource.set_alive("d3", false).unwrap();
-    // a wrong or missing answer to the question who takes over leaves the model as it was
-    for moves in [vec![], vec![(last, "d9".to_string())], vec![(7, "d2".to_string())], vec![(last, "d3".to_string())]] {
+    // a fifth device comes in, and the fourth is lost
+    let joined = |memory: u64| -> Resource {
+        let mut resource = devices.resource().unwrap();
+        assert!(resource.refresh(&row(5, memory).map).unwrap());
+        resource.set_alive("d3", false).unwrap();
+        resource
+    };
+    let resource = joined(1 << 30);
+    let to = |d: &str| Some(d.to_string());
+    // a wrong or missing answer to the question who takes over leaves the model as it was: nobody, a device that is not
+    // there, a part that is not there, the lost device itself, one that has a part, a stop of a part that can run
+    for moves in [vec![], vec![(last, to("d9"))], vec![(7, to("d4"))], vec![(last, to("d3"))], vec![(last, to("d2"))], vec![(last, to("d4")), (0, None)]] {
         assert_eq!(live.revise(&resource, &moves).unwrap_err().code.as_str(), "E_BAD_INPUT", "{moves:?}");
         assert_eq!(live.plan(), &c.plan);
     }
-    let revised = live.revise(&resource, &[(last, "d2".to_string())]).unwrap().unwrap();
-    assert_eq!(revised.moved, [(last, "d3".to_string(), "d2".to_string())]);
-    assert_eq!((revised.joined.len(), revised.parted.len(), revised.degraded.len()), (0, 0, 0));
+    assert_eq!(live.revise(&joined(64), &[(last, to("d4"))]).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
+    let revised = live.revise(&resource, &[(last, to("d4"))]).unwrap().unwrap();
+    assert_eq!(revised.moved, [(last, "d3".to_string(), "d4".to_string())]);
+    assert_eq!((revised.joined.len(), revised.parted.len(), revised.degraded.len(), revised.stopped.len()), (0, 0, 0, 0));
     let plan = live.plan();
-    assert_eq!(plan.parts[last].device, "d2");
+    assert_eq!(plan.parts[last].device, "d4");
     assert!(plan.interfaces.iter().all(|i| !i.link.contains(&"d3".to_string())) && plan.global.as_ref().unwrap().device != "d3");
-// nothing goes over the wire to the lost device, and what the two parts on one device exchange is no traffic
-    assert!(plan.traffic.networks.iter().any(|(id, r)| id == "w2" && r.interface.is_zero() && r.summary.is_zero()));
-    assert!(plan.traffic.total.interface < c.plan.traffic.total.interface);
+    let sent = |id: &str| plan.traffic.networks.iter().find(|(n, _)| n == id).map(|(_, r)| r.interface.is_zero());
+    assert_eq!((sent("w2"), sent("w4")), (Some(true), Some(false)));
     assert_eq!(weights(live.converted()), weights(&c));
     // every neighbour is still there, so it gives the bits it would have given
     for _ in 0..3 {
@@ -164,16 +175,47 @@ fn a_part_of_a_lost_device_goes_on_with_its_weights_on_another() {
 }
 
 #[test]
-fn a_device_takes_no_more_than_its_memory() {
-    let plenty = line(16, &row(1 << 30), Settings::default());
-    let most = plenty.plan.parts.iter().map(|p| p.memory_bytes).max().unwrap();
-    let devices = row(most * 3 / 2);
+fn a_part_without_a_device_stops_and_goes_on_when_it_is_back() {
+    let devices = row(4, 0);
     let c = line(16, &devices, Settings::default());
-    let mut live = Live::from_dir(&written("memory", &c)).unwrap();
-    let mut resource: Resource = devices.resource().unwrap();
-    resource.set_alive("d3", false).unwrap();
     let last = c.plan.parts.iter().find(|p| p.device == "d3").unwrap().id;
-    assert_eq!(live.revise(&resource, &[(last, "d2".to_string())]).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
-    assert_eq!(live.plan(), &c.plan);
-    assert!(live.revise(&resource, &[(last, "d1".to_string())]).unwrap().is_some());
+    let mut live = Live::from_dir(&written("stopped", &c)).unwrap();
+    live.set_state(start(16)).unwrap();
+    live.step().unwrap();
+    let before = live.state().unwrap().to_vec();
+    let mut resource = devices.resource().unwrap();
+    resource.set_alive("d3", false).unwrap();
+    let revised = live.revise(&resource, &[(last, None)]).unwrap().unwrap();
+    assert_eq!((revised.stopped.clone(), revised.degraded.clone(), revised.parted.len()), (vec![last], vec![last], 1));
+    assert!(revised.warnings.iter().any(|w| w.code.as_str() == "W_DEGRADED" && w.to_json().contains("stopped_parts")));
+    let of_last: Vec<bool> = c.model.part_of_place.iter().map(|&p| p == last).collect();
+    let single = live.run_single(&before).unwrap();
+    let out = live.step().unwrap();
+    assert_eq!(bits(&out.outputs), bits(&single));
+    let after = live.state().unwrap().to_vec();
+    for i in 0..16 {
+        // its places give no output and keep their last values; the others go on and read none of it
+        assert_eq!(out.outputs[i].is_nan(), of_last[i], "{i}");
+        assert!(!of_last[i] || after[i].to_bits() == before[i].to_bits(), "{i}");
+        assert!(after[i].is_finite());
+    }
+    assert_ne!(bits(&after), bits(&before));
+    // from the same state the same bits, as often as it is asked for
+    for _ in 0..2 {
+        live.set_state(before.clone()).unwrap();
+        live.step().unwrap();
+        assert_eq!(bits(live.state().unwrap()), bits(&after));
+    }
+    // another change while it is stopped: it need not be named again; then its device is back
+    resource.set_observed_strength("w0", Rational::ZERO).unwrap();
+    assert_eq!(live.revise(&resource, &[]).unwrap().unwrap().stopped, [last]);
+    resource.set_observed_strength("w0", Rational::ONE).unwrap();
+    resource.set_alive("d3", true).unwrap();
+    let back = live.revise(&resource, &[]).unwrap().unwrap();
+    assert!(back.stopped.is_empty() && back.degraded.is_empty() && back.warnings.is_empty());
+    let mut fresh = Live::from_dir(&written("stopped-again", &c)).unwrap();
+    fresh.set_state(after).unwrap();
+    fresh.step().unwrap();
+    live.step().unwrap();
+    assert_eq!(bits(live.state().unwrap()), bits(fresh.state().unwrap()));
 }
