@@ -309,3 +309,49 @@ fn one_step_at_a_time_keeps_the_messages_in_flight() {
         }
     }
 }
+
+/// With messages in time the real-time run is the exact run whatever the problem sets: every boundary, solid cells,
+/// a coefficient per place. (So none of these is accepted and left unused.)
+#[test]
+fn in_time_it_is_the_exact_run_for_every_setting() {
+    use dyne_split::template::{Boundary, Coefficient};
+    let in_time = |_: usize, s: u64| Some(s);
+    for (kind, base, initial) in problems() {
+        let points = initial.len();
+        let mut seen: Vec<Vec<f64>> = Vec::new();
+        for boundary in [Boundary::Insulated, Boundary::Fixed, Boundary::Periodic] {
+            for solid in [false, true] {
+                for per_place in [false, true] {
+                    let mut inst = base.clone();
+                    inst.boundary = boundary;
+                    if solid {
+                        inst.solid = Some((0..points).map(|i| i % 37 == 20).collect());
+                    }
+                    if per_place {
+                        if kind != "heat" {
+                            continue;
+                        }
+                        let a = inst.coefficients["alpha"].reference;
+                        let values = (0..points).map(|i| if i % 4 == 1 { a.checked_div(r(2, 1)).unwrap() } else { a }).collect();
+                        inst.coefficients.insert("alpha".to_string(), Coefficient { reference: a, values: Some(values) });
+                    }
+                    // (a slope on top: a symmetric start would look the same insulated and periodic)
+                    let start: Vec<f64> = (0..points).filter(|i| !solid || i % 37 != 20).map(|i| initial[i] + 0.02 * i as f64 / points as f64).collect();
+                    let t = table(kind, &inst, 2);
+                    let options = RealtimeOptions { tolerance: TOLERANCE, arrival: &in_time };
+                    let run = run_builtin_realtime(kind, &inst, &start, &t, 12, &options);
+                    if kind == "lbm" && boundary == Boundary::Fixed {
+                        assert!(run.is_err());
+                        continue;
+                    }
+                    let run = run.unwrap_or_else(|e| panic!("{kind} {boundary:?} {solid} {per_place}: {}", e.to_json()));
+                    assert_eq!(run.states, run_builtin_single(kind, &inst, &start, 12).unwrap(), "{kind} {boundary:?} {solid} {per_place}");
+                    // and every setting changed the result
+                    let last = run.states[11].clone();
+                    assert!(!seen.contains(&last), "{kind} {boundary:?} {solid} {per_place} changes nothing");
+                    seen.push(last);
+                }
+            }
+        }
+    }
+}
