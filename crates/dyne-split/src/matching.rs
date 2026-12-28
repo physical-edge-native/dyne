@@ -1118,15 +1118,17 @@ impl<'a> Ctx<'a> {
     }
 
     fn allowed(&self, block: usize, dev: usize) -> bool {
+        // a group that only some devices can hold, or finish in time, goes to one of those
+        self.may_hold(block, dev) && self.block_fits.get(&block).is_none_or(|devs| devs.binary_search(&dev).is_ok())
+    }
+
+    /// [`Self::allowed`] but for the device's size and speed: the fixed device, the sensors and the cloud.
+    fn may_hold(&self, block: usize, dev: usize) -> bool {
         if self.block_pin[block].is_some_and(|p| p != dev) {
             return false;
         }
         // the cloud: only what is slow against the way there (REQ-MAP-10)
         if self.cloud_lat[dev] > self.tolerates(block) {
-            return false;
-        }
-        // a group that only some devices can hold, or finish in time, goes to one of those
-        if self.block_fits.get(&block).is_some_and(|devs| devs.binary_search(&dev).is_err()) {
             return false;
         }
         match self.block_devices.get(&block) {
@@ -1749,15 +1751,39 @@ fn better(ctx: &Ctx, o1: &Objective, a1: &[usize], o2: &Objective, a2: &[usize])
     match o1.cmp(o2) {
         core::cmp::Ordering::Less => true,
         core::cmp::Ordering::Greater => false,
-        core::cmp::Ordering::Equal => {
-            for &b in &ctx.block_of {
-                if a1[b] != a2[b] {
-                    return a1[b] < a2[b];
-                }
-            }
-            false
-        }
+        core::cmp::Ordering::Equal => lower_devices(ctx, a1, a2),
     }
+}
+
+/// The last tie rule: the assignment with the lower device at the first unit on which the two differ.
+fn lower_devices(ctx: &Ctx, a1: &[usize], a2: &[usize]) -> bool {
+    ctx.block_of.iter().find(|&&b| a1[b] != a2[b]).is_some_and(|&b| a1[b] < a2[b])
+}
+
+/// How far two sums of strength times bytes can be apart by rounding alone: a strength is rounded down by less than
+/// one unit, before it is multiplied by the edge's bytes.
+fn rounding_of(ctx: &Ctx) -> u128 {
+    ctx.demand.edges.iter().map(|e| e.bytes.max(1) as u128).sum()
+}
+
+/// Whether two objectives are equal up to the first tie rule, and in that apart by `rounding` at most.
+fn within(rounding: u128, x: &Objective, y: &Objective) -> bool {
+    (x.excess, &x.deviations, x.weighted, x.e_cut, &x.t_exact) == (y.excess, &y.deviations, y.weighted, y.e_cut, &y.t_exact) && x.cut_strength_bytes.abs_diff(y.cut_strength_bytes) <= rounding
+}
+
+/// What decides after the strengths.
+fn after_strength(o: &Objective) -> impl Ord + '_ {
+    (o.bytes, o.deviation, o.distance, o.rounds)
+}
+
+/// The order of two splits of the same demand over different devices when only the rounding of the strengths may tell
+/// them apart: by the exact sums. `None` when it is not so, or there is no exact sum.
+fn exactly(x: (&Ctx, &[usize], &Objective), y: (&Ctx, &[usize], &Objective)) -> Option<core::cmp::Ordering> {
+    if !within(rounding_of(x.0), x.2, y.2) {
+        return None;
+    }
+    let (a, b) = (cut_strength(x.0, x.1)?, cut_strength(y.0, y.1)?);
+    Some(a.cmp(&b).then_with(|| after_strength(x.2).cmp(&after_strength(y.2))))
 }
 
 /// Hop distances from `from` over the blocks' neighbour graph (`usize::MAX`: not reachable).
@@ -2320,35 +2346,38 @@ fn exhaustive(ctx: &Ctx) -> Option<(Vec<usize>, Objective)> {
     let mut digits = vec![0usize; nb];
     let mut assign: Vec<usize> = vec![ctx.used[0]; nb];
     let mut best: Option<(Vec<usize>, Objective)> = None;
-    // the others that only the exact sums of the strengths can tell from the best ([`exact_strengths`]), at most two
-    let mut close: Vec<Candidate> = Vec::new();
-    // (a strength is rounded down by less than one unit, before it is multiplied by the edge's bytes)
-    let rounding: u128 = ctx.demand.edges.iter().map(|e| e.bytes.max(1) as u128).sum();
-    let within_rounding = |x: &Objective, y: &Objective| {
-        (x.excess, &x.deviations, x.weighted, x.e_cut, &x.t_exact) == (y.excess, &y.deviations, y.weighted, y.e_cut, &y.t_exact) && x.cut_strength_bytes.abs_diff(y.cut_strength_bytes) <= rounding
-    };
+    // the exact sum of the best's strengths, once it was needed
+    let mut best_sum: Option<Option<StepTime>> = None;
+    let rounding = rounding_of(ctx);
     loop {
         if (0..nb).all(|b| ctx.allowed(b, assign[b])) {
             if let Some(o) = ctx.key(&assign) {
-                if best.as_ref().is_none_or(|(ba, bo)| better(ctx, &o, &assign, bo, ba)) {
-                    // what was the best stays as long as only the rounding of the strengths may tell the two apart
-                    close.extend(best.take().map(|(assign, objective)| Candidate { label: String::new(), assign, objective }));
-                    close.retain(|c| within_rounding(&c.objective, &o));
+                let mut sum = None;
+                let is_better = match &best {
+                    None => true,
+                    // where only the rounding of the strengths may tell the two apart, their exact sums are compared
+                    Some((ba, bo)) if within(rounding, &o, bo) => {
+                        let theirs = best_sum.get_or_insert_with(|| cut_strength(ctx, ba));
+                        let mine = if theirs.is_some() { cut_strength(ctx, &assign) } else { None };
+                        let first = match (&mine, &*theirs) {
+                            (Some(x), Some(y)) => x.cmp(y).then_with(|| after_strength(&o).cmp(&after_strength(bo))),
+                            _ => o.cmp(bo),
+                        };
+                        sum = Some(mine);
+                        first.is_lt() || first.is_eq() && lower_devices(ctx, &assign, ba)
+                    }
+                    Some((ba, bo)) => better(ctx, &o, &assign, bo, ba),
+                };
+                if is_better {
                     best = Some((assign.clone(), o));
-                } else if close.len() < 2 && best.as_ref().is_some_and(|(_, bo)| within_rounding(&o, bo)) {
-                    close.push(Candidate { label: String::new(), assign: assign.clone(), objective: o });
+                    best_sum = sum;
                 }
             }
         }
         let mut i = nb;
         loop {
             if i == 0 {
-                let (assign, objective) = best?;
-                close.insert(0, Candidate { label: String::new(), assign, objective });
-                close.truncate(3);
-                exact_strengths(ctx, &mut close);
-                let first = close.swap_remove(0);
-                return Some((first.assign, first.objective));
+                return best;
             }
             i -= 1;
             if digits[i] + 1 < ctx.used.len() {
@@ -2626,6 +2655,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             return Err(SplitError::no_runtime_device(*u as u64, runtime));
         }
         let mut e = SplitError::no_sensor_device(*u as u64, s.clone());
+        if let Some(zone) = demand.units[*u].zone.as_ref().filter(|_| used.iter().any(|&d| supply.devices[d].sensors.contains(s))) {
+            e.message = format!("unit {u} needs a sensor of kind {s:?} in zone {zone:?}, and the devices that have one are in other zones");
+        }
         if let crate::error::Json::Object(details) = &mut e.details {
             use crate::error::Json;
             details.insert(
@@ -2639,6 +2671,10 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         // a block of more than one unit must fit some device (REQ-SP-1)
         let largest = used.iter().map(|&d| mem_limit[d]).max().unwrap_or(0);
         if !merge_uncuttable && us.len() > 1 && block_alone[b] > largest {
+            // (one that is not among the devices chosen can: then it is the choice that does not do)
+            if (0..nd).any(|d| supply.devices[d].alive && block_alone[b] <= mem_limit[d]) {
+                return Err(SplitError::infeasible_memory(block_alone[b], largest));
+            }
             let group = us.iter().find_map(|&u| demand.units[u].group);
             return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_alone[b], largest));
         }
@@ -3223,6 +3259,27 @@ fn grid_axes(ctx: &Ctx) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// Why a group of units has no device: those that may hold it (its fixed device, those with its sensors) are all too
+/// small for it, or in realtime mode too slow, while others that may not are not. `None` when every group has one.
+fn homeless(ctx: &Ctx) -> Option<MatchError> {
+    let mut slow = None;
+    for b in (0..ctx.blocks.len()).filter(|b| ctx.block_fits.contains_key(b) && !ctx.used.iter().any(|&d| ctx.allowed(*b, d))) {
+        let may = || ctx.used.iter().copied().filter(|&d| ctx.may_hold(b, d));
+        let Some(most) = may().map(|d| ctx.mem_limit[d]).max() else { continue };
+        if ctx.block_alone[b] > most {
+            return Some(SplitError::infeasible_memory(ctx.block_alone[b], most));
+        }
+        if slow.is_none() {
+            // the fastest of them; seconds of work per second against one second
+            let d = may().filter(|&d| ctx.block_alone[b] <= ctx.mem_limit[d]).max_by(|&x, &y| ctx.supply.devices[x].flops.cmp(&ctx.supply.devices[y].flops).then(y.cmp(&x)))?;
+            let work = ctx.blocks[b].iter().map(|&u| &ctx.demand.units[u]).fold(Ratio::ZERO, |x, u| u.rate_hz.checked_mul(Ratio::from_int(u.compute)).and_then(|y| x.checked_add(y)).unwrap_or(x));
+            let needs = work.checked_div(Ratio::from_int(ctx.supply.devices[d].flops.max(1))).unwrap_or(work);
+            slow = Some(SplitError::infeasible_compute(ctx.supply.devices[d].id.clone(), needs.text(), "1"));
+        }
+    }
+    slow
+}
+
 /// All candidates for the used devices of `ctx`, best first.
 fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> {
     let nb = ctx.blocks.len();
@@ -3239,6 +3296,9 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         if let Some(d) = device_without_group(ctx) {
             return Err(ctx.no_unit_for(d));
         }
+    }
+    if let Some(e) = homeless(ctx) {
+        return Err(e);
     }
     let mut cands: Vec<Candidate> = Vec::new();
     let add = |label: String, assign: Vec<usize>, objective: Objective, cands: &mut Vec<Candidate>| {
@@ -3388,7 +3448,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
                     }
                 }
             }
-            if let Some(e) = ctx.eval(&a) {
+            if let Some(e) = ctx.eval(&a).filter(|_| pinned_ok(&a)) {
                 return Ok(vec![Candidate { label: "groups placed by memory, largest first".to_string(), assign: a, objective: e.objective }]);
             }
         }
@@ -3412,13 +3472,16 @@ fn exact_strengths(ctx: &Ctx, cands: &mut [Candidate]) {
     if n < 2 {
         return;
     }
-    let Some(sums) = cands[..n].iter().map(|c| cut_strength(ctx, &c.assign)).collect::<Option<Vec<StepTime>>>() else { return };
+    let Some(sums) = cands[..n].iter().map(|c| cut_strength(ctx, &c.assign)).collect::<Option<Vec<StepTime>>>() else {
+        cands[0].label.push_str(" (equal step times told apart by rounded sums of the strengths: too many different fractions for exact ones)");
+        return;
+    };
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&x, &y| {
         sums[x].cmp(&sums[y]).then_with(|| {
             let key = |k: usize| {
                 let o = &cands[k].objective;
-                (o.bytes, o.deviation, o.distance, &cands[k].assign)
+                (after_strength(o), &cands[k].assign)
             };
             key(x).cmp(&key(y))
         })
@@ -3443,11 +3506,20 @@ fn cut_strength(ctx: &Ctx, assign: &[usize]) -> Option<StepTime> {
             continue;
         }
         let iterative = [e.src, e.dst].iter().any(|&u| ctx.demand.fields[ctx.demand.units[u].field].iterative);
-        let num = e.strength.num().checked_mul(if iterative { 1 } else { e.bytes as u128 })?;
-        let slot = by_den.entry(e.strength.den()).or_insert(0);
-        match slot.checked_add(num) {
-            Some(x) => *slot = x,
-            None => sum.push((core::mem::replace(slot, num), e.strength.den())),
+        // the bytes in pieces that keep the product within 128 bits: one piece, but for a very fine fraction
+        let mut bytes = if iterative { 1 } else { e.bytes as u128 };
+        let piece = u128::MAX / e.strength.num().max(1);
+        if bytes / piece > 64 {
+            return None;
+        }
+        while bytes > 0 {
+            let num = e.strength.num() * bytes.min(piece);
+            bytes -= bytes.min(piece);
+            let slot = by_den.entry(e.strength.den()).or_insert(0);
+            match slot.checked_add(num) {
+                Some(x) => *slot = x,
+                None => sum.push((core::mem::replace(slot, num), e.strength.den())),
+            }
         }
         // many different denominators would make one very long number
         if by_den.len() > 256 {
@@ -3680,6 +3752,9 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     // for the way to it, a device too small for any group of units) is not used: recorded, not an error
     {
         let probe = context(demand, supply, settings, all.clone(), false)?;
+        if let Some(e) = homeless(&probe) {
+            return Err(e);
+        }
         let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_alone[b] <= probe.mem_limit[d])).collect();
         if usable.len() < all.len() && !usable.is_empty() {
             drop(probe);
@@ -3718,8 +3793,10 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     };
     // how many groups of units can be separated: with fewer than devices, the spare devices are not used even
     // with parts = all (REQ-SP-7). Kept are, first, the devices the hard rules name (REQ-SP-6: a device units are
-    // fixed to; for units that need sensors and are fixed nowhere, the fastest device that has them), then the
-    // fastest of the others, lower number first among equals.
+    // fixed to; for units that need sensors, or more memory or speed than some device has, and are fixed nowhere, the
+    // fastest device that can take them), then the fastest of the others, lower number first among equals. When no
+    // split over devices chosen this way keeps the memory, those with the most memory are taken in place of the
+    // fastest.
     let whole = context(demand, supply, settings, all.clone(), false)?;
     let mut by_speed = all.clone();
     by_speed.sort_by(|&a, &b| supply.devices[b].flops.cmp(&supply.devices[a].flops).then(a.cmp(&b)));
@@ -3738,7 +3815,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             continue;
         }
         free_blocks += 1;
-        if whole.block_sensors.contains_key(&b) && !needed.iter().any(|&d| whole.allowed(b, d)) {
+        if (whole.block_sensors.contains_key(&b) || whole.block_fits.contains_key(&b)) && !needed.iter().any(|&d| whole.allowed(b, d)) {
             if let Some(&d) = by_speed.iter().find(|&&d| whole.allowed(b, d)) {
                 needed.push(d);
             }
@@ -3746,12 +3823,15 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     }
     // blocks fixed to one device cannot be separated from each other
     let groups = free_blocks + pinned_devices;
+    let mut by_room = by_speed.clone();
+    by_room.sort_by(|&a, &b| whole.mem_limit[b].cmp(&whole.mem_limit[a]));
     drop(whole);
+    let of_memory = |e: &MatchError| matches!(e.code, crate::error::ErrorCode::InfeasibleMemory | crate::error::ErrorCode::ConstraintTooLarge);
     // the devices used when `k` are asked for: the needed ones, then the fastest others (more than `k` only when
     // the hard rules need more)
-    let pick = |k: usize| -> Vec<usize> {
+    let pick = |k: usize, others: &[usize]| -> Vec<usize> {
         let mut used = needed.clone();
-        for &d in &by_speed {
+        for &d in others {
             if used.len() >= k {
                 break;
             }
@@ -3771,8 +3851,9 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             let mut found = None;
             let mut first_err: Option<MatchError> = None;
             let mut k = groups.max(1);
+            let mut others = &by_speed;
             loop {
-                let used = pick(k);
+                let used = pick(k, others);
                 let n = used.len();
                 match run(used) {
                     Ok(r) => {
@@ -3787,7 +3868,11 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                     }
                 }
                 if k <= 1 || n > k {
-                    break;
+                    if core::ptr::eq(others, &by_room) || by_room == by_speed || !first_err.as_ref().is_some_and(of_memory) {
+                        break;
+                    }
+                    (others, k) = (&by_room, groups.max(1));
+                    continue;
                 }
                 k -= 1;
             }
@@ -3837,8 +3922,12 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             counts.push(nd);
             let mut tried: Vec<Vec<usize>> = Vec::new();
-            for k in counts {
-                let used = pick(k);
+            let choices = counts.iter().map(|&k| (k, &by_speed)).chain(counts.iter().map(|&k| (k, &by_room)));
+            for (k, others) in choices {
+                if core::ptr::eq(others, &by_room) && (best.is_some() || !first_err.as_ref().is_some_and(of_memory)) {
+                    break;
+                }
+                let used = pick(k, others);
                 if tried.contains(&used) {
                     continue;
                 }
@@ -3856,7 +3945,10 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                 };
                 match r {
                     Ok((c, s)) => {
-                        if best.as_ref().is_none_or(|(_, bs)| s[0].objective < bs[0].objective) {
+                        if best.as_ref().is_none_or(|(b, bs)| match exactly((&c, &s[0].assign, &s[0].objective), (b, &bs[0].assign, &bs[0].objective)) {
+                            Some(o) => o.is_lt(),
+                            None => s[0].objective < bs[0].objective,
+                        }) {
                             best = Some((c, s));
                         }
                     }
@@ -4474,7 +4566,8 @@ impl Supply {
                 // whether the network's users share its bandwidth: wireless by default, by the graph's sharing model
                 wireless: n.shared,
                 capacity_bps: whole(n.effective_bps),
-                latency_ns: (n.latency_s.num().saturating_mul(1_000_000_000) / n.latency_s.den()).min(u64::MAX as u128) as u64,
+                // (rounded up: a part of a nanosecond must not make a coupling look slow enough)
+                latency_ns: n.latency_s.num().saturating_mul(1_000_000_000).div_ceil(n.latency_s.den()).min(u64::MAX as u128) as u64,
                 energy_j_per_bit: n.energy_j_per_bit,
             })
             .collect();
