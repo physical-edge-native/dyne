@@ -1066,7 +1066,8 @@ fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settin
     if let Some(e) = equal {
         text += &format!("equal to one device bit for bit: {}\n", yes(e));
     }
-    Ok(finished(plan, None, RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, ..RunReport::default() }))
+    crate::verify_rules::exchanged_as_planned(plan, &measured, &planned_inferences(plan, 1))?;
+    Ok(finished(plan, None, RunReport { values, values_sha256, steps, inferences: Some(1), measured, equal_to_single: equal, text, ..RunReport::default() }))
 }
 
 /// [`run_onnx`] with the model's own inputs (`--inputs`) or its outputs as files (`--outputs`): the values are the
@@ -1128,7 +1129,8 @@ fn run_onnx_inputs(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream,
     if let Some(e) = equal {
         text += &format!("equal to one device bit for bit: {}\n", yes(e));
     }
-    Ok(finished(plan, None, RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, ..RunReport::default() }))
+    crate::verify_rules::exchanged_as_planned(plan, &measured, &planned_inferences(plan, runs))?;
+    Ok(finished(plan, None, RunReport { values, values_sha256, steps, inferences: Some(runs), measured, equal_to_single: equal, text, ..RunReport::default() }))
 }
 
 /// What `dyne partition` and `dyne run` read back from an output directory.
@@ -1395,6 +1397,8 @@ pub struct RunReport {
     /// SHA-256 of `values` (each as its eight bytes, low byte first).
     pub values_sha256: String,
     pub steps: u64,
+    /// For a network used for inference: how many inferences the run made, over which its traffic is counted.
+    pub inferences: Option<u64>,
     /// Per interface and direction: `(interface, from part, to part, bytes of one exchange, exchanges)`, as measured.
     pub measured: Vec<(usize, usize, usize, u64, u64)>,
     /// With `verify_single`: whether the comparison held (see the module's table); `None` without it.
@@ -1469,10 +1473,15 @@ pub(crate) fn largest_line(values: &[f64]) -> (String, bool) {
 /// The line in place of a comparison when a run was asked for no steps.
 pub(crate) const NOTHING_COMPUTED: &str = "no step was computed: there is nothing to compare\n";
 
+/// What `inferences` of a network send by its plan: every interface once per inference, both ways.
+fn planned_inferences(plan: &PartitionPlan, inferences: u64) -> Vec<(usize, usize, usize, u64, u64)> {
+    plan.interfaces.iter().flat_map(|i| [(i.id, i.a, i.b, i.exchange.bytes_a_to_b, inferences), (i.id, i.b, i.a, i.exchange.bytes_b_to_a, inferences)]).collect()
+}
+
 /// Completes a report. With `verify_single` the text gets the largest absolute value, before its last line (the
 /// comparison), and a run with a value that is not finite does not pass whatever it equals: two runs that blow up
 /// in the same way have the same bits. [`RunReport::traffic`] comes from the report's own counts; a solve is one
-/// step, whatever number of steps was asked. `step_rate`: the steps of a second, from the graph's demand
+/// step, whatever number of steps was asked, and so is an inference, whatever number of layers it has. `step_rate`: the steps of a second, from the graph's demand
 /// ([`crate::traffic::step_rate`]); without it, from an interface that exchanges every step.
 ///
 /// A run of no steps has the start values on both sides. It gets [`NOTHING_COMPUTED`] in place of every
@@ -1496,7 +1505,7 @@ fn finished(plan: &PartitionPlan, step_rate: Option<crate::matching::Ratio>, mut
         .iter()
         .map(|&(interface, from, to, bytes, n)| crate::exec::Measured { interface, from, to, bytes_per_exchange: bytes, values_per_exchange: 0, exchanges: n, period_steps: 1, bytes: bytes * n })
         .collect();
-    let (steps, summaries, corrections) = report.solve.as_ref().map_or((report.steps, 0, 0), |s| (1, s.summaries, s.corrections));
+    let (steps, summaries, corrections) = report.solve.as_ref().map_or((report.inferences.unwrap_or(report.steps), 0, 0), |s| (1, s.summaries, s.corrections));
     let counts = crate::traffic::RunCounts { steps, measured: &measured, summaries, corrections };
     let traffic = match step_rate {
         Some(rate) => crate::traffic::measured_traffic_at(plan, &counts, rate),
@@ -1637,7 +1646,7 @@ fn run_read(dir: &Path, out: &Output, settings: &RunSettings) -> Result<RunRepor
             let one: Vec<_> = report.measured.iter().map(|&(i, from, to, bytes, n)| (i, from, to, bytes, n.min(1))).collect();
             crate::verify_rules::exchanged_as_planned(&out.plan, &one, &expected(1)?)?;
         } else {
-            crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
+            crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.inferences.unwrap_or(report.steps))?)?;
         }
     }
     if settings.verify_single && out.plan.mode == "exact" && report.steps > 0 {
@@ -1865,7 +1874,7 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
             format!("equal to one device within {}/{} x (1 + |x|): {}\n", crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1, yes(same))
         };
     }
-    Ok(finished(plan, None, RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, ..RunReport::default() }))
+    Ok(finished(plan, None, RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, ..RunReport::default() }))
 }
 
 /// `dyne partition` and `dyne run` in one call, without files: runs the plan `part` of `input` as [`run`] would
@@ -2161,6 +2170,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     // why the bound of a fixed-point run proves nothing, when it does not
     let mut no_bound: Option<String> = None;
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
+    let mut inferences = None;
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
         let arithmetic = match crate::formats::problem_run(plan, &pf.kind)? {
@@ -2322,8 +2332,10 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         let x = numbers(m.n_in(), settings.input_seed);
         // the plan's graph says whether the terms of weight zero are left out
         let pruned = graph.blocks().iter().any(|b| b.nonzero.is_some());
-        let model = crate::mlp_model::MlpVertices::new(&m, x.clone());
+        let model = crate::mlp_model::MlpVertices::new(&m, x.clone()).layer_by_layer();
         let model = if pruned { model.pruned() } else { model };
+        let table = model.each_value_once(&table);
+        inferences = Some(1);
         steps = model.steps();
         if settings.steps.is_some_and(|s| s != steps) {
             return Err(SplitError::bad_input("--steps", format!("a network of {steps} layers runs {steps} steps (one inference)")));
@@ -2366,7 +2378,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             text += &format!("equal to one device bit for bit: {}\n", yes(e));
         }
     }
-    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, solve, substeps, ..RunReport::default() }))
+    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, solve, substeps, inferences, ..RunReport::default() }))
 }
 
 /// What [`run_tiled_lbm`] found.
