@@ -127,6 +127,7 @@ pub struct RealtimeRun {
 }
 
 /// The messages of one exchange: those still on their way, and the latest that has arrived.
+#[derive(Clone, Debug, PartialEq)]
 struct Channel {
     /// `(arrival step, send step, payload)`.
     pending: Vec<(u64, u64, Vec<f64>)>,
@@ -184,7 +185,7 @@ pub fn run_builtin_realtime(
     // the checks of the table against the problem: one exact step
     run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
     let state = BuiltinState::initial(kind, initial);
-    realtime_started(kind, instance, &state, reference, table, steps, options)
+    Ok(realtime_started(kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options)?.0)
 }
 
 /// [`run_builtin_realtime`] continued: runs the steps `state.step .. state.step + steps` from `state` (a saved
@@ -204,9 +205,15 @@ pub fn run_builtin_realtime_from(
     // the reference and the checks, through the exact run continued from the state
     let reference = run_builtin_from(kind, instance, state, None, steps)?.0.states;
     run_builtin_from(kind, instance, state, Some(table), steps.min(1))?;
-    let run = realtime_started(kind, instance, state, reference, table, steps, options)?;
+    let run = realtime_started(kind, instance, state, &state.values, Vec::new(), reference, table, steps, options)?.0;
+    let after = state_after(kind, state, &run, steps);
+    Ok((run, after))
+}
+
+/// The state after `steps` steps of `run`, which started from `state`.
+fn state_after(kind: &str, state: &BuiltinState, run: &RealtimeRun, steps: u64) -> BuiltinState {
     let leapfrog = kind == "wave" || kind == "vibration";
-    let after = match run.states.len() {
+    match run.states.len() {
         0 => state.clone(),
         len => BuiltinState {
             step: state.step + steps,
@@ -217,19 +224,72 @@ pub fn run_builtin_realtime_from(
                 (true, _) => run.states[len - 2].clone(),
             },
         },
-    };
-    Ok((run, after))
+    }
 }
 
+/// A real-time run's state with its messages: the solver's state, what every exchange last delivered and what
+/// is still on its way. With it a run can be made in pieces, even one step at a time, and a message lost or late
+/// in one piece leaves the receiver with the older value in the next ([`run_builtin_realtime_step`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RealtimeState {
+    pub state: BuiltinState,
+    /// The values all parts had in common when the messages started: what a part uses of another part until a
+    /// first message arrives.
+    base: Vec<f64>,
+    /// One per flow of the exchange table the pieces run under; empty before the first piece.
+    channels: Vec<Channel>,
+}
+
+impl RealtimeState {
+    /// Nothing sent yet: every part knows `state` (a start, a saved state all parts went back to, or the state
+    /// handed over at a change of plan). Take a new one whenever the exchange table changes.
+    pub fn new(state: BuiltinState) -> RealtimeState {
+        RealtimeState { base: state.values.clone(), state, channels: Vec::new() }
+    }
+
+    /// Messages still on their way.
+    pub fn in_flight(&self) -> usize {
+        self.channels.iter().map(|c| c.pending.len()).sum()
+    }
+}
+
+/// [`run_builtin_realtime_from`] with the messages kept between calls: runs the steps
+/// `state.state.step .. + steps` and returns the run and the state with its messages after them. `steps` calls of
+/// one step give the states of one call of `steps` steps. The table must be the one of the earlier pieces
+/// (`E_PLAN_INVALID` otherwise; after a change of plan start from [`RealtimeState::new`]). The counts in
+/// [`RealtimeRun::deliveries`] are those of this call; the longest run of stale steps does not continue across
+/// calls. The error of a call is measured against the exact run continued from the state the call started
+/// from, so for the error against one uninterrupted single-device run compare the states yourself.
+pub fn run_builtin_realtime_step(
+    kind: &str,
+    instance: &ProblemInstance,
+    state: &RealtimeState,
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<(RealtimeRun, RealtimeState), SplitError> {
+    if !state.channels.is_empty() && state.channels.len() != table.flows.len() {
+        return Err(SplitError::plan_invalid("REQ-EX-2", "state", "the state's messages belong to another exchange table"));
+    }
+    let reference = run_builtin_from(kind, instance, &state.state, None, steps)?.0.states;
+    run_builtin_from(kind, instance, &state.state, Some(table), steps.min(1))?;
+    let (run, channels) = realtime_started(kind, instance, &state.state, &state.base, state.channels.clone(), reference, table, steps, options)?;
+    let after = state_after(kind, &state.state, &run, steps);
+    Ok((run, RealtimeState { state: after, base: state.base.clone(), channels }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn realtime_started(
     kind: &str,
     instance: &ProblemInstance,
     state: &BuiltinState,
+    base: &[f64],
+    channels_in: Vec<Channel>,
     reference: Vec<Vec<f64>>,
     table: &ExchangeTable,
     steps: u64,
     options: &RealtimeOptions<'_>,
-) -> Result<RealtimeRun, SplitError> {
+) -> Result<(RealtimeRun, Vec<Channel>), SplitError> {
     let first = state.step;
     let initial: &[f64] = &state.values;
     let made = crate::entries::builtin(kind, instance)?;
@@ -245,7 +305,7 @@ fn realtime_started(
     let part = &table.part;
     let lbm = kind == "lbm";
     let ndim = instance.grid.len();
-    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+    let mut channels: Vec<Channel> = if channels_in.is_empty() { table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect() } else { channels_in };
     let mut deliveries: Vec<Delivery> = table
         .flows
         .iter()
@@ -286,8 +346,8 @@ fn realtime_started(
             post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out);
             out
         };
-        let start: Vec<[f64; Q]> = initial.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
-        let mut f = start.clone();
+        let start: Vec<[f64; Q]> = base.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
+        let mut f: Vec<[f64; Q]> = initial.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
         for step in first..first + steps {
             for (i, fl) in table.flows.iter().enumerate() {
                 let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u]).collect();
@@ -370,7 +430,7 @@ fn realtime_started(
                 let at = table.flows[value_flow].units.binary_search(&theirs).expect("checked by the exact step");
                 let other_value = match &channels[value_flow].latest {
                     Some((_, payload)) => payload[at],
-                    None => initial[theirs],
+                    None => base[theirs],
                 };
                 let (u_lo, u_hi) = if part[lo] == owner { (cur[lo], other_value) } else { (other_value, cur[hi]) };
                 let f = ks(k.up[lo][axis]) * (u_hi - u_lo);
@@ -437,7 +497,7 @@ fn realtime_started(
     let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
     let final_error = error.last().copied().unwrap_or(0.0);
     let within = final_error <= options.tolerance;
-    Ok(RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within, deliveries })
+    Ok((RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within, deliveries }, channels))
 }
 
 /// The arrival step of a message with the values for step `s`, in steps: `s + floor(compute_steps + delay_steps)`.

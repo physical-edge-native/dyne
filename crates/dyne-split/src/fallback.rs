@@ -365,6 +365,22 @@ pub fn require(bytes: &[u8], policy: Policy, training: bool) -> SplitResult<Vec<
     require_in(&Model::parse(bytes)?, policy, training)
 }
 
+/// [`require_file`] for a split over the devices of a device map. Whether any device in use runs ONNX Runtime is
+/// asked before the blocks are sized: if none does, `E_UNSUPPORTED_OP` lists the operators with that reason,
+/// whatever shapes the file declares.
+pub fn require_file_on(path: impl AsRef<std::path::Path>, policy: Policy, training: bool, devices: &crate::device_graph::DeviceGraph) -> SplitResult<Vec<FallbackBlock>> {
+    let model = read(path.as_ref())?;
+    let to_hand_over = uses(&model, &|s| s == Status::Fallback);
+    let impossible = uses(&model, &|s| s == Status::Impossible);
+    let refused_anyway = policy == Policy::Forbid || training || !impossible.is_empty();
+    if !refused_anyway && !to_hand_over.is_empty() && !devices.devices.iter().any(|d| d.alive && runs(d)) {
+        return Err(with_reason(SplitError::unsupported_op(to_hand_over), NO_RUNTIME));
+    }
+    require_in(&model, policy, training)
+}
+
+const NO_RUNTIME: &str = "no device of the device map runs ONNX Runtime (the classes cpu and gpu do unless `runtimes` in the device map says otherwise)";
+
 fn require_in(model: &Model, policy: Policy, training: bool) -> SplitResult<Vec<FallbackBlock>> {
     let not_own = uses(model, &|s| matches!(s, Status::Fallback | Status::Impossible));
     if policy == Policy::Forbid {
@@ -414,7 +430,7 @@ pub fn check_placement(blocks: &[(u64, FallbackBlock)], devices: &crate::device_
     for (_, block) in blocks {
         let able: Vec<&crate::device_graph::GraphDevice> = devices.devices.iter().filter(|d| d.alive && runs(d)).collect();
         if able.is_empty() {
-            return Err(no_device(block, "no device of the device map runs ONNX Runtime (the classes cpu and gpu do unless `runtimes` in the device map says otherwise)"));
+            return Err(no_device(block, NO_RUNTIME));
         }
         let largest = able.iter().map(|d| d.memory_bytes).max().unwrap_or(0);
         if largest < block.memory() {
