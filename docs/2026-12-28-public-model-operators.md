@@ -184,16 +184,19 @@ Sorted by the number of models that use the operator, then by occurrences.
 
 Measured on 2026-12-28. Each exported file was read as Dyne's graph of operators and run on one device
 (`dyne_split::oprun`, one thread), on the input the export was checked with. Expected values: the published ONNX
-file in ONNX Runtime 1.29.0 (optimisations off, one thread) for the first two, PyTorch 2.8.0 for the third.
+file in ONNX Runtime 1.29.0 (optimisations off, one thread) for the first two, PyTorch 2.8.0 for the third and
+PyTorch 2.12.1 for the fourth. SmolVLA's run held at most 1.8 GB.
 
 | model | computing nodes | points | largest `|got - expected| / (1 + |expected|)` | time |
 |---|---:|---:|---:|---:|
 | ResNet-18 | 48 | 2,836,456 | 3.3e-6 | 18 s |
 | DistilBERT SST-2, 16 tokens | 272 | 775,362 | 4.4e-7 | 6 s |
 | Depth Anything 3 small, 1 view, 224 x 224 | 949 | 30,625,685 | 5.2e-7 (worst of four outputs) | 73 s |
+| SmolVLA, one denoising step, 3 cameras of 512 x 512 | 3,303 | 1,269,096,759 | 3.8e-6 | 178 s |
 
 The rule for a whole model is 1e-4. One input per model was compared. The times are those of a reference that
-computes element by element in a fixed order; it is not made to be fast.
+keeps a fixed order of every sum; it is not made to be fast. The first three were taken before matrix products were
+computed by rows, the fourth after.
 
     target/release/dyne-onnx-run exported/resnet18/model.onnx --graph --input exported/resnet18/input_0.pb \
         --expect exported/resnet18/expected_output_0.pb --rtol 1e-4 --atol 1e-4
@@ -203,16 +206,11 @@ and `Where` on whole numbers stored in the model; `Resize` with `mode = cubic`, 
 embedding, that is, to weights alone; and, for a training step, `Clip`. None of the exported models uses an
 `Einsum` with `...` or a `ConvTranspose` with `auto_pad`, and these stay refused.
 
-SmolVLA (393 million weights in the graph) is not run as a whole yet: reading it needs more than 14 GB, because every
-weight is held as a 64-bit number. A cut of it was run instead, which is NOT the published model: 2 of the 16
-layers and 1 camera of 128 x 128, with the published weights. Against PyTorch 2.12.1 its largest difference is 2.3e-6
-(792 computing nodes, 9.0 million points, 78 s). It needed whole numbers computed at run time (`Add`, `Sub`,
-`CumSum`, `ReduceSum`, `ReduceMin`: token positions counted from the mask). The model computes the embedding of its
-time step in 64 bits; Dyne computes a model in one format, that of its inputs and weights, so here in 32 bits,
-and names the nodes that ask for the other one.
+SmolVLA needed whole numbers computed at run time (`Add`, `Sub`, `CumSum`, `ReduceSum`, `ReduceMin`: token positions
+counted from the mask). The model computes the embedding of its time step in 64 bits; Dyne computes a model in one
+format, that of its inputs and weights, so here in 32 bits, and names the nodes that ask for the other one.
 
-GraphCast has not been run as a whole either: written element by element it has billions of points (an estimate), more
-than fits in 15 GB. A cut was run, which is NOT the published model: a 10 degree grid, mesh level 2 and 2 of the 16
+GraphCast has not been run as a whole: by an estimate it has about 2.6 billion points, twice as many as SmolVLA. A cut was run, which is NOT the published model: a 10 degree grid, mesh level 2 and 2 of the 16
 rounds, with the published weights (which do not depend on the grid or the mesh). Against JAX 0.12.1 its largest
 difference is 1.5e-5 (362 computing nodes, 14.6 million points). It needed operators that compute from stored
 tensors alone: the fixed geometry of the mesh, embedded by the network. The weights and the files made from them
@@ -222,9 +220,11 @@ The coupling graph of the whole models, with one unit per token or image row (re
 
 | model | units | couplings | time | highest memory |
 |---|---:|---:|---:|---:|
-| ResNet-18, along the image rows | 837 | 2,377 | 19 s | 187 MiB |
-| DistilBERT SST-2, 16 tokens, along the tokens | 1,314 | 6,498 | 2.5 s | 304 MiB |
-| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 37 s | 1,710 MiB |
+| ResNet-18, along the image rows | 837 | 2,377 | 3 s | 145 MiB |
+| DistilBERT SST-2, 16 tokens, along the tokens | 1,314 | 6,498 | 2 s | 24 MiB |
+| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 14 s | 903 MiB |
+
+`dyne partition` of the whole SmolVLA over four devices of 16 GB: 17,595 units, 366 s, at most 11.4 GB.
 
 ## Reproducing
 

@@ -281,6 +281,9 @@ fn fixed_point_in_the_realtime_mode_shows_the_conversions_error() {
         // the plan's tolerance is the one of a converted run, 1e-3; the coarse format is outside it, and says so
         assert_eq!(number(&ran, "within the tolerance "), 1e-3, "{ran}");
         assert!(ran.contains(if error <= 1e-3 { "1e-3: yes" } else { "1e-3: NO" }), "{ran}");
+        // the bound of the conversion is stated, and that it proves nothing for the coarse format
+        assert!(number(&ran, "after 20 steps: ") > 0.0, "{ran}");
+        assert_eq!(ran.contains("says nothing about how good the result is"), format == "q12.3", "{ran}");
         errors.push(error);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -305,4 +308,56 @@ fn a_bound_as_large_as_the_values_is_not_called_a_success() {
         assert_eq!(runs(&["run", s(&out)]).contains("says nothing about how good the result is"), useless);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// The split says at once that its plan has no run here, and what to state for one; a plan with a run says nothing.
+#[test]
+fn the_split_says_when_its_plan_has_no_run() {
+    let dir = scratch("note");
+    let printed = |kind: &str, map: &str, more: &[&str]| {
+        let (model, path, out) = (dir.join("problem.toml"), dir.join("device.yaml"), dir.join("out"));
+        std::fs::write(&model, problem(kind)).unwrap();
+        std::fs::write(&path, map).unwrap();
+        let o = dyne(&[&["partition", s(&model), "--devices", s(&path), "-o", s(&out)][..], more].concat());
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        let ran = dyne(&["run", s(&out)]);
+        (text(&o.stdout), ran.status.success(), text(&ran.stderr))
+    };
+    let half = devices("cpu", [Some("f16"), None]);
+    let cases = [
+        ("heat", half.as_str(), &[][..], false),
+        ("heat", half.as_str(), &["--mode", "realtime"][..], false),
+        ("wave", &devices("mcu", [Some("q15.16"), None]), &[], false),
+        ("heat", &devices("mcu", [Some("q15.16"), None]), &[], true),
+        ("wave", &devices("gpu", [Some("f64"), Some("f64")]), &[], true),
+    ];
+    for (kind, map, more, runs) in cases {
+        let (out, ran, error) = printed(kind, map, more);
+        assert_eq!((out.contains("note: `dyne run` cannot run this plan: the device `left`"), ran), (!runs, runs), "{kind} {more:?}: {out}{error}");
+        assert_eq!(out.contains("state `numeric: f64`") && error.contains("state `numeric: f64`"), !runs, "{kind} {more:?}: {out}{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The bound a realtime run states: against the same run in 64 bits, with the same late and lost messages.
+#[test]
+fn the_conversions_bound_holds_with_late_and_lost_messages() {
+    use dyne_split::{commands::{self, Input, PartitionSettings}, device_map::DeviceMapInput, fixed::Q, fixed_run::MixedDiffusion, realtime_run::{run_heat_realtime_fixed, RealtimeOptions}};
+    let dir = scratch("late");
+    let model = dir.join("problem.toml");
+    std::fs::write(&model, problem("heat")).unwrap();
+    let file = dyne_split::problem_file::read_file(&model).unwrap();
+    let made = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [Some("q7.12"), None])).unwrap(), &PartitionSettings::default()).unwrap();
+    let table = made.plan.exchange_table(&made.demand).unwrap();
+    let start = file.initial_state().unwrap();
+    let q = Q { int_bits: 7, frac_bits: 12 };
+    let mixed = MixedDiffusion::new(&file, table.part.iter().map(|&p| (p == 0).then_some(q)).collect()).unwrap();
+    // every message three steps late, and every fourth one lost
+    let arrival = |_: usize, s: u64| (s % 4 != 1).then_some(s + 3);
+    let options = RealtimeOptions { tolerance: 1.0, arrival: &arrival };
+    let [a, b] = [mixed.clone(), mixed.floating()].map(|m| run_heat_realtime_fixed(&m, &file.instance, &start, &table, 20, &options).unwrap());
+    let largest = a.states.last().unwrap().iter().zip(b.states.last().unwrap()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    assert!(largest > 0.0 && largest <= mixed.error_bound(20).unwrap(), "{largest:e} {:e}", mixed.error_bound(20).unwrap());
+    assert!(b.final_error > 0.0 && a.deliveries.iter().all(|d| d.lost == 5 && d.late == 15), "{:?}", a.deliveries);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

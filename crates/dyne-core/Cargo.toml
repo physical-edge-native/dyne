@@ -14,7 +14,8 @@ default = ["std"]
 std = ["dep:wasmi"]
 
 [dependencies]
-wasmi = { version = "0.47", optional = true }
+# (without the default feature `wat`: the text form of WebAssembly is not read, and its parser is large)
+wasmi = { version = "0.47", default-features = false, features = ["std"], optional = true }
 dyne-wire = { path = "../dyne-wire" }
 # 純Rustの数学関数 (exp/log/sqrt)。透過境界の係数計算をプラットフォーム非依存
 # (OS間ビット一致) に保つため、std の libm 依存関数は使わない

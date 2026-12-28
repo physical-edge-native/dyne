@@ -83,6 +83,21 @@ fn settings_of(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<Partit
     Ok(Some(settings))
 }
 
+/// The settings to split an output directory's input again with, so that it gives its `plan`: those of `file` (the
+/// content of [`SETTINGS_FILE`], if the directory has one), or the defaults of the plan's mode; `None` when neither
+/// has the plan's hash. What the plan itself shows is taken from it: whether units were left out, and whether a
+/// stability that is not verified was accepted. `E_PLAN_INVALID` for a file that is not the plan's.
+pub fn split_settings(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<PartitionSettings>, SplitError> {
+    let Some(settings) = settings_of(plan, file)? else { return Ok(None) };
+    let settings = PartitionSettings {
+        mode: plan.mode.clone(),
+        allow_suspended: !plan.suspended.is_empty(),
+        allow_unverified: plan.guarantees.stability.status == "unverified",
+        ..settings
+    };
+    Ok(Some(settings))
+}
+
 /// The rule an evaluation's error is about.
 fn rule_of(code: ErrorCode) -> &'static str {
     match code {
@@ -205,10 +220,6 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     let supply = Supply::from_device_graph(&device_graph);
     let part_of = plan.part_of_units_partial(number.iter().max().map_or(0, |&m| m as usize + 1));
     let device_of: Vec<usize> = plan.parts.iter().map(|p| supply.devices.iter().position(|d| d.id == p.device).expect("checked above")).collect();
-    let numeric = |d: usize| crate::device_graph::target_numeric(supply.devices[d].numeric, if let Source::Model { dtype, .. } = given.source { *dtype } else { None });
-    if matches!(given.source, Source::Problem { .. }) && device_of.iter().any(|&d| matches!(numeric(d), crate::device_map::Numeric::Fixed { .. })) {
-        crate::plan::exchange_values(&mut demand);
-    }
     let mut assignment = Vec::with_capacity(number.len());
     for &u in &number {
         match device_of.get(part_of[u as usize]) {
