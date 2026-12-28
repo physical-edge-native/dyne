@@ -946,3 +946,67 @@ fn an_exact_split_stays_with_one_number_format() {
     s.devices.iter_mut().for_each(|x| x.memory_bytes = 10);
     assert_eq!(match_one_format(&d, &s, &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
 }
+
+/// Units and devices that have only a zone: a unit starts on a device of its zone, and a zone's units are divided
+/// among its devices; a unit without a device in its zone still gets one.
+#[test]
+fn zones_place_units_where_there_are_no_positions() {
+    // two zones of eight units, taken turn by turn, that exchange nothing: only the zones tell them apart
+    let mut d = Demand { units: vec![unit(0); 16], fields: vec![field("u")], ..Demand::default() };
+    for (u, x) in d.units.iter_mut().enumerate() {
+        x.zone = Some(["hall", "yard"][u % 2].to_string());
+    }
+    let mut s = Supply::uniform(4, 20_000_000, 1 << 20, 100_000_000, 1_000_000);
+    for (i, x) in s.devices.iter_mut().enumerate() {
+        x.zone = Some(["yard", "hall", "hall", "yard"][i].to_string());
+    }
+    let settings = Settings { parts: Parts::All, ..Settings::default() };
+    let all = candidates(&d, &s, &settings).unwrap();
+    let first = &all.iter().find(|c| c.0 == "every unit on its nearest device").expect("the first placement").2;
+    assert!((0..16).all(|u| s.devices[first[u]].zone == d.units[u].zone), "{first:?}");
+    assert!((0..4).all(|k| first.iter().filter(|&&x| x == k).count() == 4), "{first:?}");
+    // a zone without a device, and devices without any place
+    d.units[0].zone = Some("roof".to_string());
+    s.devices[3].zone = None;
+    assert!(match_split(&d, &s, &settings).is_ok());
+    // without zones on the units there is no such placement
+    d.units.iter_mut().for_each(|x| x.zone = None);
+    assert!(candidates(&d, &s, &settings).unwrap().iter().all(|c| !c.0.contains("nearest device")));
+}
+
+#[test]
+fn settings_read_small_quantities_as_the_device_map_does() {
+    let mut s = Settings::default();
+    for key in ["deadline_s", "power_budget_w", "energy_weight"] {
+        s.set(key, "1e-15").unwrap_or_else(|e| panic!("{key}: {}", e.to_json()));
+    }
+    let small = ratio(1, 1_000_000_000_000_000);
+    assert_eq!((s.deadline_s, s.power_budget_w, s.energy_weight), (Some(small), Some(small), small));
+    assert_eq!(Settings::from_canonical(&s.canonical()).unwrap(), s);
+    for (key, wrong) in [("deadline_s", "0"), ("deadline_s", "-1"), ("power_budget_w", "x"), ("energy_weight", "1e")] {
+        assert!(s.set(key, wrong).is_err(), "{key} {wrong}");
+    }
+}
+
+/// The first tie rule is exact between the last candidates: two sums that differ by less than the search's fixed
+/// point holds are told apart.
+#[test]
+fn equal_step_times_are_told_apart_by_the_exact_strengths() {
+    // four units in a ring, fixed so that two splits remain: {0, 1} and {2, 3}, or {0, 3} and {1, 2}; both cut two
+    // edges of equal bytes, and the strengths differ far below 2^-64
+    let tiny = 1u128 << 80;
+    for (weak, expected) in [((1, 2), [0, 0, 1, 1]), ((0, 1), [0, 1, 1, 0])] {
+        let mut d = Demand { units: vec![unit(0); 4], fields: vec![field("u")], ..Demand::default() };
+        d.units[0].pin = Some("node0".into());
+        d.units[2].pin = Some("node1".into());
+        for (a, b) in [(0usize, 1usize), (1, 2), (2, 3), (0, 3)] {
+            let strength = if (a, b) == weak { (tiny - 1, 4 * tiny) } else { (tiny, 4 * tiny) };
+            for (s, t) in [(a, b), (b, a)] {
+                d.edges.push(edge(s, t, Kind::Info, strength));
+            }
+        }
+        d.edges.sort();
+        let m = match_split(&d, &Supply::uniform(2, 20_000_000, 1 << 20, 100_000_000, 1_000_000), &Settings::default()).unwrap();
+        assert_eq!(m.device, expected, "weak edge {weak:?}");
+    }
+}
