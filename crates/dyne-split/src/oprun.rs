@@ -43,11 +43,14 @@
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use std::borrow::Cow;
+use std::boxed::Box;
+use std::cell::RefCell;
 use std::format;
 use std::vec;
 use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult};
+use crate::numbers::Reader;
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS};
 use crate::fallback::Runner;
@@ -207,6 +210,70 @@ fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
     }
 }
 
+/// The elements of a stored tensor in one mark: a device that has read all of them needs no bit per element.
+const MARKED: usize = 4096;
+
+/// Which of [`MARKED`] neighbouring elements of a stored tensor one device has read.
+#[derive(Clone)]
+enum Mark {
+    None,
+    Some(Box<[u64; MARKED / 64]>, u32),
+    All,
+}
+
+/// Which elements of a stored tensor every device has read. A device mostly reads whole rows, so nearly all marks are
+/// `None` or `All`, a few bytes for 4096 elements; at worst it is one bit per element and device.
+#[derive(Clone, Default)]
+struct Marks {
+    len: usize,
+    per_device: usize,
+    marks: Vec<Mark>,
+}
+
+impl Marks {
+    fn new(len: usize, devices: usize) -> Marks {
+        let per_device = len.div_ceil(MARKED);
+        Marks { len, per_device, marks: vec![Mark::None; per_device * devices] }
+    }
+
+    /// Marks element `e` as read by device `d`; whether it was not before.
+    #[inline]
+    fn set(&mut self, d: u32, e: usize) -> bool {
+        let (m, at) = (e / MARKED, e % MARKED);
+        let size = MARKED.min(self.len - m * MARKED) as u32;
+        let mark = &mut self.marks[d as usize * self.per_device + m];
+        if let Mark::None = mark {
+            *mark = Mark::Some(Box::new([0; MARKED / 64]), 0);
+        }
+        let Mark::Some(bits, count) = mark else { return false };
+        let (word, bit) = (at / 64, 1u64 << (at % 64));
+        if bits[word] & bit != 0 {
+            return false;
+        }
+        bits[word] |= bit;
+        *count += 1;
+        if *count == size {
+            *mark = Mark::All;
+        }
+        true
+    }
+
+    fn has(&self, d: usize, e: usize) -> bool {
+        match &self.marks[d * self.per_device + e / MARKED] {
+            Mark::None => false,
+            Mark::Some(bits, _) => bits[e % MARKED / 64] & 1 << (e % 64) != 0,
+            Mark::All => true,
+        }
+    }
+
+    /// How many elements device `d` has read.
+    fn count(&self, d: usize) -> u64 {
+        let of_device = &self.marks[d * self.per_device..(d + 1) * self.per_device];
+        let size = |m: usize| MARKED.min(self.len - m * MARKED) as u64;
+        of_device.iter().enumerate().map(|(m, mark)| match mark { Mark::None => 0, Mark::Some(_, n) => u64::from(*n), Mark::All => size(m) }).sum()
+    }
+}
+
 /// What the devices of a split hold and have sent.
 struct Split {
     nd: usize,
@@ -215,8 +282,10 @@ struct Split {
     bytes: Vec<u64>,
     /// per value given or computed: the device of each element
     owner: Vec<Vec<u32>>,
-    /// per value: for each element, one bit per device that holds a copy without owning it
+    /// per value given or computed: for each element, one bit per device that holds a copy without owning it
     held: Vec<Vec<u64>>,
+    /// per stored value: the elements every device has read
+    marks: Vec<Marks>,
     /// per parameter: the device that adds each element's gradient
     home: Vec<Vec<u32>>,
     forward: Vec<u64>,
@@ -227,6 +296,16 @@ impl Split {
     #[inline]
     fn read(&mut self, d: u32, rv: usize, re: usize) {
         if d == FREE {
+            return;
+        }
+        if self.marks[rv].len > 0 {
+            // a stored number is nobody's: every device that reads it keeps it; in training the first one that
+            // reads a parameter adds its gradient
+            if self.marks[rv].set(d, re) {
+                if let Some(h) = self.home[rv].get_mut(re).filter(|h| **h == FREE) {
+                    *h = d;
+                }
+            }
             return;
         }
         let (word, bit) = (re * self.words + d as usize / 64, 1u64 << (d % 64));
@@ -240,10 +319,6 @@ impl Split {
         self.held[rv][word] |= bit;
         if owner != FREE {
             self.forward[owner as usize * self.nd + d as usize] += self.bytes[rv];
-        } else if let Some(h) = self.home[rv].get_mut(re) {
-            if *h == FREE {
-                *h = d;
-            }
         }
     }
 }
@@ -261,6 +336,8 @@ struct State<'g> {
     g: &'g OpGraph,
     f: Format,
     val: Vec<Cow<'g, [f64]>>,
+    /// per value: how to read its numbers if they were left in their file (`val` is empty then)
+    stored: Vec<Option<RefCell<Reader<'g>>>>,
     grad: Vec<Vec<f64>>,
     split: Option<Split>,
     outside: Option<Outside<'g>>,
@@ -272,7 +349,38 @@ struct State<'g> {
     err: Option<SplitError>,
 }
 
+/// How much of one stored tensor left in its file a run keeps in memory while a node reads it. A matrix read by its
+/// columns is read once from the file as long as it fits; a larger one is still read right, and slowly.
+pub(crate) const KEPT_BYTES: usize = 256 << 20;
+
 impl<'g> State<'g> {
+    /// Element `re` of value `rv`, which is not a view.
+    #[inline]
+    fn number(&self, rv: usize, re: usize) -> f64 {
+        match self.stored.get(rv) {
+            Some(Some(r)) => r.borrow_mut().get(re),
+            _ => self.val[rv][re],
+        }
+    }
+
+    /// Gives back what was kept of the stored tensors node `k` reads, and stops if one could not be read.
+    fn close_stored(&self, k: usize) -> SplitResult<()> {
+        let close = |rv: usize| match self.stored.get(rv) {
+            Some(Some(r)) => {
+                r.borrow_mut().forget();
+                r.borrow().check()
+            }
+            _ => Ok(()),
+        };
+        for v in self.g.nodes[k].op.operands() {
+            match &self.g.values[v].kind {
+                Kind::View(map) => map.roots().try_for_each(close)?,
+                _ => close(v)?,
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn rd(&mut self, d: u32, v: usize, e: usize) -> f64 {
         if let Some(o) = &mut self.outside {
@@ -286,7 +394,7 @@ impl<'g> State<'g> {
         if let Some(s) = &mut self.split {
             s.read(d, rv, re);
         }
-        self.val[rv][re]
+        self.number(rv, re)
     }
 
     #[inline]
@@ -295,7 +403,7 @@ impl<'g> State<'g> {
             return o.x.get(o.operands.iter().position(|&x| x == v).expect("an operand"), e);
         }
         let (rv, re) = self.g.root(v, e);
-        self.val[rv][re]
+        self.number(rv, re)
     }
 
     /// Gives term `t`, computed on device `d`, to element `e` of value `v`.
@@ -818,6 +926,7 @@ impl<'g> State<'g> {
             if let Some(e) = self.err.take() {
                 return Err(e);
             }
+            self.close_stored(k)?;
         }
         Ok(())
     }
@@ -889,9 +998,16 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usiz
     }
     let f = g.format;
     let mut val: Vec<Cow<'g, [f64]>> = Vec::with_capacity(g.values.len());
+    let mut stored: Vec<Option<RefCell<Reader<'g>>>> = Vec::with_capacity(g.values.len());
     for value in &g.values {
+        // training changes and compares every number: they are in memory then
+        stored.push(match &value.kind {
+            Kind::Const { data, .. } if data.held().is_none() && !train => Some(RefCell::new(data.reader(KEPT_BYTES))),
+            _ => None,
+        });
         val.push(match &value.kind {
-            Kind::Const { data, .. } => Cow::Borrowed(&data[..]),
+            Kind::Const { .. } if stored.last().is_some_and(Option::is_some) => Cow::Owned(Vec::new()),
+            Kind::Const { data, .. } => data.slice()?,
             Kind::Node(_) => Cow::Owned(vec![0.0; value.len()]),
             Kind::Input | Kind::View(_) => Cow::Owned(Vec::new()),
         });
@@ -933,13 +1049,14 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<&[usiz
                     owner[n.out] = vec![FREE; g.values[n.out].len()];
                 }
             }
-            let held = g.values.iter().map(|value| if matches!(value.kind, Kind::View(_)) { Vec::new() } else { vec![0u64; value.len() * words] }).collect();
-            let home = g.values.iter().map(|value| if matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
+            let held = g.values.iter().map(|value| if matches!(value.kind, Kind::View(_) | Kind::Const { .. }) { Vec::new() } else { vec![0u64; value.len() * words] }).collect();
+            let marks = g.values.iter().map(|value| if matches!(value.kind, Kind::Const { .. }) { Marks::new(value.len(), nd) } else { Marks::default() }).collect();
+            let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
-            Some(Split { nd, words, bytes, owner, held, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd] })
+            Some(Split { nd, words, bytes, owner, held, marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd] })
         }
     };
-    Ok(State { g, f, val, grad, split, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, split, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -951,12 +1068,12 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             let (rv, _) = g.root(v, e);
             if let Kind::Const { data, .. } = &g.values[rv].kind {
                 if val[rv].is_empty() {
-                    val[rv] = Cow::Borrowed(&data[..]);
+                    val[rv] = data.slice()?;
                 }
             }
         }
     }
-    let mut st = State { g, f: g.format, val, grad: Vec::new(), split: None, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -997,6 +1114,11 @@ fn memory(g: &OpGraph, s: &Split) -> Vec<u64> {
         for &o in &s.owner[v] {
             if o != FREE {
                 out[o as usize] += s.bytes[v];
+            }
+        }
+        if s.marks[v].len > 0 {
+            for (d, bytes) in out.iter_mut().enumerate() {
+                *bytes += s.marks[v].count(d) * s.bytes[v];
             }
         }
         for (w, &word) in s.held[v].iter().enumerate() {
@@ -1058,7 +1180,7 @@ impl Step {
     pub fn apply(&self, g: &OpGraph) -> OpGraph {
         let mut out = g.clone();
         for (&v, t) in g.params.iter().zip(&self.updated) {
-            out.values[v].kind = Kind::Const { data: t.data.clone(), param: true };
+            out.values[v].kind = Kind::Const { data: t.data.clone().into(), param: true };
         }
         out
     }
@@ -1165,15 +1287,8 @@ pub fn sgd_step_split(g: &OpGraph, device_of_point: &[usize], inputs: &[Tensor],
             if h == FREE {
                 continue;
             }
-            for w in 0..s.words {
-                let mut bits = s.held[v][e * s.words + w];
-                while bits != 0 {
-                    let d = w * 64 + bits.trailing_zeros() as usize;
-                    if d != h as usize {
-                        update_bytes[h as usize * s.nd + d] += s.bytes[v];
-                    }
-                    bits &= bits - 1;
-                }
+            for d in (0..s.nd).filter(|&d| d != h as usize && s.marks[v].has(d, e)) {
+                update_bytes[h as usize * s.nd + d] += s.bytes[v];
             }
         }
     }
@@ -1214,7 +1329,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 

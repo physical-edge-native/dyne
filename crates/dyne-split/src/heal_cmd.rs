@@ -192,13 +192,13 @@ fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -
 
 /// `dyne partition` with self-healing: splits, prepares the fallback plans and writes the output directory with
 /// them and with `healing.yaml`. `options` and `flags` are the command's own (the ones
-/// [`crate::commands::partition_settings`] reads), kept for `dyne run`.
-pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> Result<Partitioned, SplitError> {
+/// [`crate::commands::partition_settings`] reads), kept for `dyne run`; `actor` and what is returned are those of
+/// [`crate::commands::write_output_built`]. The fallback plans keep the JSON descriptions of all their parts.
+pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str], actor: Option<&[u8]>) -> Result<(Partitioned, String), SplitError> {
     let prepared = partition_with_fallbacks(input, devices, settings, heal)?;
     let mut more = prepared.fallback_files();
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags)));
-    crate::commands::write_output_of(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?)?;
-    Ok(prepared.partitioned)
+    crate::commands::write_output_built(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?, actor)
 }
 
 /// `dyne partition` without fallback plans: the ordinary split, except that with `--allow-suspended` a graph
@@ -525,8 +525,16 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let device_yaml = dir.join("device.yaml");
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
-    // the plans made while running must continue the plan of the directory
-    let same = prepared.partitioned.plan.same_split(&plan) && (!prepared_with_healing || prepared.partitioned.plan.fallbacks == plan.fallbacks);
+    // the plans made while running must continue the plan of the directory; an artifact is not part of the split
+    // (a part on a microcontroller has a module, or none)
+    let without_artifacts = |p: &PartitionPlan| {
+        let mut p = p.clone();
+        for part in p.parts.iter_mut() {
+            (part.artifact, part.artifact_sha256) = (None, None);
+        }
+        p
+    };
+    let same = without_artifacts(&prepared.partitioned.plan).same_split(&without_artifacts(&plan)) && (!prepared_with_healing || prepared.partitioned.plan.fallbacks == plan.fallbacks);
     if !same {
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's input again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }
@@ -811,6 +819,9 @@ pub fn replace(dir: &Path, part: usize, artifact: &Path) -> Result<String, Split
     let Some(p) = plan.parts.get(part) else { return Err(bad("--part", std::format!("the plan has {} parts", plan.parts.len()))) };
     let Some(relative) = p.artifact.clone() else { return Err(bad("--part", "the plan has no descriptions of parts (a graph given directly)")) };
     let parse = |text: &str, place: &str| crate::json::parse(text).map_err(|_| bad(place, "not JSON")).and_then(|v| form_of(&v).ok_or_else(|| bad(place, "a part's description has `interfaces` and `global`")));
+    if relative.ends_with(".wasm") {
+        return Err(SplitError::mode_unsupported("replace", std::format!("part {part}'s artifact is a module for a microcontroller ({relative}), not a description; split again to change it")));
+    }
     let old_text = read(&dir.join(&relative))?;
     let new_text = read(artifact)?;
     let expected = parse(&old_text, &relative)?;

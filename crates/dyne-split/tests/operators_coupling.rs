@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use dyne_split::coupling::{Kind, Rational};
-use dyne_split::opcoupling::{coupling_graph, point_graph, Grain, Options};
+use dyne_split::opcoupling::{coupling_graph, coupling_graph_walked, point_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
 
@@ -210,4 +210,40 @@ fn the_evaluator_and_the_coverage_accept_the_operators() {
     let e = Model::from_bytes(&model(&[node("Conv", &["x", "w"], "c", &[]), node("LSTM", &["c"], "y", &[])], &[tensor("w", &[1, 1, 1, 1], &[1.0], true)], &[1, 1, 2, 2], true)).unwrap_err();
     assert_eq!(e.code, dyne_split::error::ErrorCode::UnsupportedOp);
     assert!(e.to_json().contains("LSTM") && !e.to_json().contains("Conv"));
+}
+
+/// The sums by rows (products, `Softmax`) give what the walk over every product gives: units, couplings with their
+/// exact strengths and bytes, work, memory, shared tensors.
+#[test]
+fn rows_summed_once_give_the_couplings_of_every_product() {
+    let onnx = |nodes: &[Vec<u8>], constants: &[Vec<u8>], x: &[usize]| OpGraph::from_onnx(&model(nodes, constants, x, false), &[]).unwrap();
+    let mut graphs = vec![
+        OpGraph::from_onnx(&encoder(3, true, false), &[]).unwrap(),
+        OpGraph::from_onnx(&encoder(5, false, true), &[]).unwrap(),
+        OpGraph::from_onnx(&graph_network(false), &[]).unwrap(),
+        // the stored operand on the left; and a weight whose rows are read twice (an Expand of one row)
+        onnx(&[node("MatMul", &["w", "x"], "y", &[])], &[tensor("w", &[5, 4], &numbers(1, 20), false)], &[2, 4, 3]),
+        onnx(&[node("Expand", &["w", "size"], "ww", &[]), node("MatMul", &["x", "ww"], "h", &[]), node("Softmax", &["h"], "y", &[int_attr("axis", 1)])], &[tensor("w", &[1, 3], &numbers(2, 3), false), int_tensor("size", &[2], &[4, 3])], &[2, 5, 4]),
+        // a value times its own transpose, with a scale and a stored third operand
+        onnx(&[node("Transpose", &["x"], "t", &[ints_attr("perm", &[1, 0])]), node("Gemm", &["x", "t", "c"], "y", &[float_attr("alpha", 0.5)])], &[tensor("c", &[4], &numbers(3, 4), false)], &[4, 3]),
+        // a vector, and a product whose rows are part stored, part given (walked)
+        onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[6, 2], &numbers(4, 12), false)], &[6]),
+        onnx(&[node("Concat", &["x", "k"], "xk", &[int_attr("axis", 1)]), node("MatMul", &["xk", "w"], "y", &[])], &[tensor("k", &[3, 2], &numbers(5, 6), false), tensor("w", &[4, 2], &numbers(6, 8), false)], &[3, 2]),
+    ];
+    // a weight of zero still makes a coupling
+    graphs.push(onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, 0.0, 0.0, -1.5], false)], &[3, 2]));
+    for (k, g) in graphs.iter().enumerate() {
+        for axis in 0..4 {
+            for train in [false, true] {
+                let options = Options { rate_hz: hz(), grain: Grain::Along { axis }, train };
+                let (rows, walked) = (coupling_graph(g, &options).unwrap(), coupling_graph_walked(g, &options).unwrap());
+                assert!(!rows.graph.units().is_empty());
+                assert_eq!(rows, walked, "model {k}, axis {axis}");
+            }
+        }
+    }
+    // a weight that is not a number is refused in both
+    let g = onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, f64::NAN, 1.0, 1.0], false)], &[3, 2]);
+    let options = Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false };
+    assert_eq!(coupling_graph(&g, &options).unwrap_err().code, coupling_graph_walked(&g, &options).unwrap_err().code);
 }
