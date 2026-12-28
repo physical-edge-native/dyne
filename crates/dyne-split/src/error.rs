@@ -774,6 +774,22 @@ mod output {
             fs::write(&path, bytes).map_err(|e| SplitError::io(&path, &e))
         }
 
+        /// [`StagedDir::write`] of a text that `pieces` hands over piece by piece.
+        pub fn write_pieces(&self, relative: impl AsRef<Path>, pieces: impl FnOnce(&mut dyn FnMut(&str))) -> SplitResult<()> {
+            use std::io::Write;
+            self.write(&relative, &[])?;
+            let path = self.tmp.join(relative);
+            let io = |e: &std::io::Error| SplitError::io(&path, e);
+            let mut file = fs::File::create(&path).map_err(|e| io(&e))?;
+            let mut written = Ok(());
+            pieces(&mut |text| {
+                if written.is_ok() {
+                    written = file.write_all(text.as_bytes());
+                }
+            });
+            written.map_err(|e| io(&e))
+        }
+
         /// Moves the outputs to the destination. If the destination does not exist, the temporary directory is
         /// renamed to it (one step). If it exists, each top-level entry of the temporary directory replaces the
         /// entry of the same name there, and entries of other names stay.

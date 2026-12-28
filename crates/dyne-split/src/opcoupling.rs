@@ -55,6 +55,7 @@ use crate::opgraph::{Kind, Op, OpGraph, ValueId};
 use crate::ops::Operator;
 use crate::oprun::{cost, NodeOperator, Zeros};
 use crate::rational::Rational;
+use crate::run_list::RunList;
 
 /// What a unit is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +114,7 @@ pub struct UnitSends {
 pub struct OpCoupling {
     pub graph: CouplingGraph,
     /// The unit of every point.
-    pub unit_of_point: Vec<UnitId>,
+    pub unit_of_point: RunList<UnitId>,
     pub shared: Vec<SharedParams>,
     /// Per unit: how many of the values it keeps are numbers of the model's format (not indices). Training keeps
     /// one error term for each ([`crate::optrain`]).
@@ -144,11 +145,11 @@ pub struct OpCoupling {
 
 impl OpCoupling {
     /// The device of every point, for [`crate::oprun::infer_split`], from the device of every unit.
-    pub fn device_of_point(&self, device_of_unit: &[usize]) -> SplitResult<Vec<usize>> {
+    pub fn device_of_point(&self, device_of_unit: &[usize]) -> SplitResult<RunList<usize>> {
         if device_of_unit.len() != self.graph.units().len() {
             return Err(SplitError::bad_input("device_of_unit", format!("{} entries for a graph of {} units", device_of_unit.len(), self.graph.units().len())));
         }
-        Ok(self.unit_of_point.iter().map(|&u| device_of_unit[u as usize]).collect())
+        Ok(self.unit_of_point.map(|&u| device_of_unit[u as usize]))
     }
 
     /// The graph with its blocks written out as single couplings, with the weights of `g` (the model the graph
@@ -1238,6 +1239,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         .map_err(graph_error)?;
     let graph = graph.with_held(held.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect()).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
+    let unit_of_point = unit_of_point.into_iter().collect();
     Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training: terms.finish() })
 }
 
