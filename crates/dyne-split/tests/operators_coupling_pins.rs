@@ -2,7 +2,8 @@
 //! must then give the same units, couplings, work and memory, bit for bit, at every grain.
 //!
 //! The models are built in the tests. A pin is the SHA-256 of the graph's canonical text together with the
-//! builder's other results (the unit of every point, the shared tensors, the counts for training).
+//! builder's other results (the unit of every point, the shared tensors, the counts for training). The list of
+//! shared weights the graph carries is taken out of the text, since the shared tensors are in the pin by themselves.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -16,7 +17,7 @@ use dyne_split::sha256::sha256_hex;
 
 fn digest(c: &OpCoupling) -> String {
     let shared: Vec<String> = c.shared.iter().map(|s| format!("{}:{}:{:?}:{}", s.name, s.bytes, s.units, s.trainable)).collect();
-    let text = format!("{}|{:?}|{:?}|{:?}|{:?}|{:?}", dyne_split::dcg::canonical(&c.graph), c.unit_of_point, shared, c.unit_values, c.unit_params, c.block_kernels);
+    let text = format!("{}|{:?}|{:?}|{:?}|{:?}|{:?}", dyne_split::dcg::canonical(&c.graph.clone().with_shared(Vec::new()).unwrap()), c.unit_of_point, shared, c.unit_values, c.unit_params, c.block_kernels);
     sha256_hex(text.as_bytes())
 }
 
