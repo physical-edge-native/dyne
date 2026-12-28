@@ -141,5 +141,8 @@ fn the_command_leaves_units_out_with_allow_suspended() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("\"code\":\"W_DEGRADED\""));
     let plan = std::fs::read_to_string(dir.join("out/plan.json")).unwrap();
     assert!(plan.contains("\"suspended\":[{\"unit\":0,\"reason\":\"sensor\","), "{plan}");
+    // the plan is checked like any other
+    let o = dyne(&["verify", "out"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -132,28 +132,7 @@ pub fn lift_plan(plan: &mut PartitionPlan, old: &[u64], suspended: &[Suspended],
 /// The part of every unit of a plan with suspended units: the plan's parts, and one more number (the number of
 /// parts) for the suspended units. `E_PLAN_INVALID` if a unit is in no part and not suspended, or in two.
 pub fn part_of_units(plan: &PartitionPlan, units: usize) -> Result<Vec<usize>, SplitError> {
-    let invalid = |why: String| SplitError::plan_invalid("REQ-PLAN-1", "parts", why);
-    let mut part = vec![usize::MAX; units];
-    for p in &plan.parts {
-        for u in p.units.iter().flat_map(|&(a, b)| a..=b) {
-            let u = u as usize;
-            if u >= units || part[u] != usize::MAX {
-                return Err(invalid(std::format!("unit {u} is outside the graph or in two parts")));
-            }
-            part[u] = p.id;
-        }
-    }
-    for (u, _, _) in &plan.suspended {
-        let u = *u as usize;
-        if u >= units || part[u] != usize::MAX {
-            return Err(invalid(std::format!("the suspended unit {u} is outside the graph or in a part")));
-        }
-        part[u] = plan.parts.len();
-    }
-    match part.iter().position(|&p| p == usize::MAX) {
-        Some(u) => Err(invalid(std::format!("unit {u} is in no part and is not suspended"))),
-        None => Ok(part),
-    }
+    plan.part_of_units(units)
 }
 
 /// The exchange table of a plan. Without suspended units it is the plan's own
@@ -164,6 +143,7 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
     if plan.suspended.is_empty() {
         return plan.exchange_table(demand);
     }
+    // (the plan's own function comes here for a plan with suspended units; below it is called on a plan without)
     let n = demand.units.len();
     let part = part_of_units(plan, n)?;
     let out = plan.parts.len();
