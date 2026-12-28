@@ -235,6 +235,7 @@ pub fn run_blocks(
     steps: u64,
     every: u64,
 ) -> Result<crate::lbm_digest::LbmDigest, SplitError> {
+    crate::formats::check_f64(&made.plan, "the run of a large lattice Boltzmann room")?;
     let table = made.plan.exchange_table(&made.demand)?;
     if table.part.len() != blocks.boxes.len() {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("the plan has {} units and the room {} blocks", table.part.len(), blocks.boxes.len())));

@@ -4,21 +4,30 @@
 //! The models are built in the tests. A pin is the SHA-256 of the graph's canonical text together with the
 //! builder's other results (the unit of every point, the shared tensors, the counts for training). The list of
 //! shared weights the graph carries is taken out of the text, since the shared tensors are in the pin by themselves,
-//! and so is the list of what units send, which tests/operators_sends.rs checks against runs.
+//! and so is the list of what units send, which tests/operators_sends.rs checks against runs. The values held for a time
+//! (tests/operators_held.rs) are put back into the units' memory.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 mod common;
 
 use common::*;
-use dyne_split::coupling::Rational;
+use dyne_split::coupling::{CouplingGraph, Rational};
 use dyne_split::opcoupling::{coupling_graph, coupling_graph_with_blocks, Grain, OpCoupling, Options};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::sha256::sha256_hex;
 
+/// The graph as it was pinned: with the bytes a unit holds for a time counted in its memory. So the rows of `held` are
+/// checked as well: together they are exactly the bytes that were there.
+fn all_in_memory(g: &CouplingGraph) -> CouplingGraph {
+    let mut units = g.units().to_vec();
+    g.held().iter().for_each(|h| units[h.unit as usize].memory += h.bytes);
+    CouplingGraph::with_blocks(g.fields().to_vec(), units, g.couplings().iter().collect::<Vec<_>>(), g.blocks().to_vec()).unwrap()
+}
+
 fn digest(c: &OpCoupling) -> String {
     let shared: Vec<String> = c.shared.iter().map(|s| format!("{}:{}:{:?}:{}", s.name, s.bytes, s.units, s.trainable)).collect();
-    let text = format!("{}|{:?}|{:?}|{:?}|{:?}|{:?}", dyne_split::dcg::canonical(&c.graph.clone().with_shared(Vec::new()).unwrap().with_sends(Vec::new()).unwrap()), c.unit_of_point, shared, c.unit_values, c.unit_params, c.block_kernels);
+    let text = format!("{}|{:?}|{:?}|{:?}|{:?}|{:?}", dyne_split::dcg::canonical(&all_in_memory(&c.graph)), c.unit_of_point, shared, c.unit_values, c.unit_params, c.block_kernels);
     sha256_hex(text.as_bytes())
 }
 

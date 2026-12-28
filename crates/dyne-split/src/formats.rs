@@ -12,7 +12,9 @@
 
 use std::format;
 use std::string::String;
+use std::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::device_map::Numeric;
 use crate::error::SplitError;
 use crate::plan::PartitionPlan;
@@ -38,17 +40,54 @@ pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
     check(plan, what, "f64 only", &|n| n == Numeric::F64)
 }
 
-/// Whether `dyne run` has a run for the plan of a built-in problem (`kind`) in the formats of its parts: the one
-/// place that says it, for the run and for the note `dyne partition` prints ([`note`]).
-pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<(), SplitError> {
-    if plan.mode == "realtime" {
-        check_f64(plan, &format!("the realtime run of \"{kind}\""))
-    } else if kind == "heat" {
-        check(plan, "the run of \"heat\"", "f64 or fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))
-    } else {
-        // (fixed point needs a bound of its error, which only the explicit heat step has)
-        check(plan, &format!("the run of \"{kind}\""), "f64 only (just the explicit heat step has a bound of the fixed-point error)", &|n| n == Numeric::F64)
+fn of(numeric: Numeric) -> Option<Arithmetic> {
+    match numeric {
+        Numeric::F64 => Some(Arithmetic::F64),
+        Numeric::F32 => Some(Arithmetic::F32),
+        _ => None,
     }
+}
+
+/// The floating-point format of every part, for a run that lets every part compute in its own.
+pub fn floats(plan: &PartitionPlan, what: &str) -> Result<Vec<Arithmetic>, SplitError> {
+    check(plan, what, "f64 or f32", &|n| of(n).is_some())?;
+    Ok(plan.parts.iter().map(|p| Numeric::from_name(&p.target.1).and_then(of).expect("checked above")).collect())
+}
+
+/// The one floating-point format all parts compute in, for an exact run. Parts of different formats have no exact
+/// run: equal bits are promised between devices of one format only (REQ-DET-2).
+pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitError> {
+    let formats = floats(plan, what)?;
+    let first = formats.first().copied().unwrap_or_default();
+    if let Some(i) = formats.iter().position(|&f| f != first) {
+        return Err(SplitError::mode_unsupported(
+            plan.mode.clone(),
+            format!(
+                "the device `{}` (part {}) computes in {}, and the device `{}` (part {}) in {}; devices of different floating-point formats do not give the bits of one device, so {what} needs one format on all of them (`numeric` in the device map) or the realtime mode",
+                plan.parts[i].device, plan.parts[i].id, formats[i].name(), plan.parts[0].device, plan.parts[0].id, first.name()
+            ),
+        ));
+    }
+    Ok(first)
+}
+
+/// Whether `dyne run` has a run for the plan of a built-in problem (`kind`) in the formats of its parts: the one
+/// place that says it, for the run and for the note `dyne partition` prints ([`note`]). For an exact run: the
+/// floating-point format it computes in (parts in fixed point apart, which only the explicit heat step has).
+pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Arithmetic, SplitError> {
+    let built_in = matches!(kind, "heat" | "wave" | "vibration" | "lbm");
+    if plan.mode == "realtime" {
+        return Ok(floats(plan, &format!("the realtime run of \"{kind}\""))?.first().copied().unwrap_or_default());
+    }
+    let what = format!("the run of \"{kind}\"");
+    let fixed = plan.parts.iter().any(|p| matches!(Numeric::from_name(&p.target.1), Some(Numeric::Fixed { .. })));
+    match (fixed, kind) {
+        (true, "heat") => check(plan, &what, "f64 or fixed point where a device is fixed-point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?,
+        (true, _) => check(plan, &what, "floating point only (just the explicit heat step has a bound of the fixed-point error)", &|n| of(n).is_some())?,
+        (false, _) if built_in => return one_float(plan, &what),
+        (false, _) => check_f64(plan, &what)?,
+    }
+    Ok(Arithmetic::F64)
 }
 
 /// What `dyne partition` says when `dyne run` will not run the plan of a problem of `kind`; empty otherwise.
