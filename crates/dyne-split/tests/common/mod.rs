@@ -140,6 +140,50 @@ pub fn node_with_outputs(op: &str, inputs: &[&str], outputs: &[&str], attrs: &[V
     n
 }
 
+/// A stored tensor of ONNX element type `elem_type` given as its raw bytes (6: 32-bit whole numbers, 4 bytes
+/// each; 9: conditions, 1 byte each).
+pub fn raw_tensor(name: &str, dims: &[usize], elem_type: u64, raw: &[u8]) -> Vec<u8> {
+    let mut t = Vec::new();
+    for &d in dims {
+        t.extend(int_field(1, d as u64));
+    }
+    t.extend(int_field(2, elem_type));
+    t.extend(bytes_field(8, name.as_bytes()));
+    t.extend(bytes_field(9, raw));
+    t
+}
+
+/// [`model_with`] with the ONNX element type of every input given (1 FLOAT, 6 INT32, 7 INT64, 9 BOOL,
+/// 11 DOUBLE): `(name, element type, shape)`.
+pub fn model_typed(nodes: &[Vec<u8>], constants: &[Vec<u8>], inputs: &[(&str, u64, &[usize])], outputs: &[&str], wide: bool, opset: u64) -> Vec<u8> {
+    let mut g = Vec::new();
+    for n in nodes {
+        g.extend(bytes_field(1, n));
+    }
+    for t in constants {
+        g.extend(bytes_field(5, t));
+    }
+    for (name, elem_type, dims) in inputs {
+        let mut shape = Vec::new();
+        for &d in *dims {
+            shape.extend(bytes_field(1, &int_field(1, d as u64)));
+        }
+        let mut t = int_field(1, *elem_type);
+        t.extend(bytes_field(2, &shape));
+        let mut v = bytes_field(1, name.as_bytes());
+        v.extend(bytes_field(2, &bytes_field(1, &t)));
+        g.extend(bytes_field(11, &v));
+    }
+    for o in outputs {
+        let mut v = bytes_field(1, o.as_bytes());
+        v.extend(bytes_field(2, &bytes_field(1, &int_field(1, if wide { 11 } else { 1 }))));
+        g.extend(bytes_field(12, &v));
+    }
+    let mut m = bytes_field(7, &g);
+    m.extend(bytes_field(8, &int_field(2, opset)));
+    m
+}
+
 /// A declared input: its name, whether it holds whole numbers, and its shape (`None`: an open dimension).
 pub struct Input<'a> {
     pub name: &'a str,

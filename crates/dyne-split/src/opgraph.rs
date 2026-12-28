@@ -97,6 +97,7 @@ const fn both(op: &'static str) -> OpSupport {
 /// using it runs split; `train`: a training step of such a model runs split too ([`crate::oprun`]).
 pub const OPERATORS: &[OpSupport] = &[
     both("Add"),
+    both("And"),
     both("AveragePool"),
     both("BatchNormalization"),
     both("Cast"),
@@ -108,6 +109,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Conv"),
     both("ConvTranspose"),
     both("Cos"),
+    both("CumSum"),
     both("Div"),
     both("Einsum"),
     both("Elu"),
@@ -121,9 +123,12 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Gemm"),
     both("GlobalAveragePool"),
     both("Greater"),
+    both("GreaterOrEqual"),
     both("Identity"),
+    both("IsNaN"),
     both("LayerNormalization"),
     both("LeakyRelu"),
+    both("LessOrEqual"),
     both("MatMul"),
     both("Max"),
     both("MaxPool"),
@@ -134,6 +139,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Range"),
     both("Reciprocal"),
     both("ReduceMean"),
+    both("ReduceMin"),
     both("ReduceSum"),
     both("ReduceSumSquare"),
     both("Relu"),
@@ -295,6 +301,8 @@ pub enum Unary {
     Clip(f64, f64),
     /// A whole number as a number of the model's format (`Cast` of computed whole numbers).
     Number,
+    /// 1 where the number is not a number, else 0 (a condition).
+    IsNaN,
     Neg,
     Reciprocal,
     Exp,
@@ -315,6 +323,10 @@ pub enum Binary {
     Equal,
     /// 1 where the first is greater, else 0 (a condition).
     Greater,
+    /// Conditions: the first is at least, at most the second; both conditions hold.
+    GreaterOrEqual,
+    LessOrEqual,
+    And,
     /// The larger, the smaller (the first of two equal ones).
     Max,
     Min,
@@ -356,6 +368,11 @@ pub enum Op {
     /// of Dyne's own, run as a whole by ONNX Runtime from the values `inputs` (the block's inputs, in its
     /// order). It has no backward computation.
     Fallback { block: usize, inputs: Vec<ValueId>, output: usize },
+    /// Sums of chosen elements (`CumSum`): output element `i` is the sum of the elements
+    /// `list[start[i]..start[i + 1]]` of `x`, in this order.
+    Sums { x: ValueId, start: Vec<u32>, list: Vec<u32> },
+    /// `ReduceMin` (or the largest, `max`): the first smallest element among `base[i] + offs[..]` of `x`.
+    Extreme { x: ValueId, base: Vec<u32>, offs: Vec<u32>, max: bool },
     /// `Einsum`: output element `i` is the sum, over the positions `terms` of the summed labels in row-major
     /// order, of the product of one element of every operand: operand `k` reads element
     /// `out_part[k][i] + sum_part[k][t]`.
@@ -385,7 +402,7 @@ impl Op {
             Op::Where { c, a, b, .. } => vec![*a, *b, *c],
             Op::Einsum { operands, .. } => operands.clone(),
             Op::ConvTranspose { x, w, b, .. } => [Some(*x), Some(*w), *b].into_iter().flatten().collect(),
-            Op::Interpolate { x, .. } => vec![*x],
+            Op::Interpolate { x, .. } | Op::Sums { x, .. } | Op::Extreme { x, .. } => vec![*x],
             Op::Fallback { inputs, .. } => inputs.clone(),
             Op::BatchNorm { x, scale, bias, mean, var, .. } => vec![*x, *scale, *bias, *mean, *var],
         }
@@ -530,7 +547,8 @@ impl OpGraph {
             match v.elem_type {
                 1 => note(Format::F32),
                 11 => note(Format::F64),
-                7 => {}
+                // whole numbers of 64 or 32 bits and conditions: given at run time as whole numbers
+                6 | 7 | 9 => {}
                 other => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(other), format!("input {}", v.name))),
             }
         }
@@ -581,7 +599,7 @@ impl OpGraph {
                     return Err(bad(&format!("input {name}"), format!("the shape {dims:?} given for it does not fit the declared shape {declared:?}")));
                 }
             }
-            let v = b.push(name, dims, info.elem_type == 7, Kind::Input);
+            let v = b.push(name, dims, matches!(info.elem_type, 6 | 7 | 9), Kind::Input);
             b.g.inputs.push(v);
         }
         // the constants in the order of the file (the map is sorted by name; the scan kept the order)
@@ -1413,7 +1431,7 @@ impl Builder {
                     // between floating-point types: the model has one number format, so nothing changes
                     (1 | 11, false) => self.name_out(n, v),
                     // whole numbers stay whole numbers; a condition (BOOL) is a whole number that is zero or not
-                    (7 | 9, true) => self.name_out(n, v),
+                    (6 | 7 | 9, true) => self.name_out(n, v),
                     (1 | 11, true) if self.g.stored(v).is_none() => {
                         let dims = self.dims(v).to_vec();
                         self.compute(n, Op::Unary { x: v, f: Unary::Number }, dims)?;
@@ -1808,13 +1826,85 @@ impl Builder {
                 let square = self.binary_as(n, &format!("{out_name}.square"), Binary::Mul, x, x)?;
                 self.reduce(n, square, false)
             }
-            "Greater" => {
+            "Greater" | "GreaterOrEqual" | "LessOrEqual" | "And" => {
                 let (a, b) = (self.arg(n, 0)?, self.arg(n, 1)?);
-                if self.g.values[a].int != self.g.values[b].int {
-                    return Err(bad(&at, "Greater of whole numbers with floating-point numbers"));
+                if self.g.values[a].int != self.g.values[b].int || (n.op == "And" && !self.g.values[a].int) {
+                    return Err(bad(&at, format!("{} of operands of these types", n.op)));
                 }
-                let out = self.binary_as(n, &out_name, Binary::Greater, a, b)?;
+                let f = match n.op.as_str() {
+                    "Greater" => Binary::Greater,
+                    "GreaterOrEqual" => Binary::GreaterOrEqual,
+                    "LessOrEqual" => Binary::LessOrEqual,
+                    _ => Binary::And,
+                };
+                let out = self.binary_as(n, &out_name, f, a, b)?;
                 self.g.values[out].int = true;
+                Ok(())
+            }
+            "IsNaN" => {
+                let x = self.float_arg(n, 0)?;
+                let out = self.unary_as(n, &out_name, Unary::IsNaN, x)?;
+                self.g.values[out].int = true;
+                Ok(())
+            }
+            "ReduceMin" => {
+                let x = self.float_arg(n, 0)?;
+                let d = self.dims(x).to_vec();
+                let axes = match ints_attr(n, "axes")? {
+                    Some(a) => Some(a),
+                    None => match self.opt(n, 1)? {
+                        Some(a) => Some(self.ints(a)?),
+                        None => None,
+                    },
+                };
+                let mut axes: Vec<usize> = match axes {
+                    Some(a) if !a.is_empty() => a.iter().map(|&v| axis_of(&at, v, d.len())).collect::<SplitResult<_>>()?,
+                    _ if n.int("noop_with_empty_axes", 0)? != 0 => {
+                        self.name_out(n, x);
+                        return Ok(());
+                    }
+                    _ => (0..d.len()).collect(),
+                };
+                axes.sort_unstable();
+                axes.dedup();
+                if d.iter().product::<usize>() == 0 {
+                    return Err(bad(&at, format!("the smallest of no element (input of shape {d:?})")));
+                }
+                let keep = n.int("keepdims", 1)? != 0;
+                let dims: Vec<usize> = (0..d.len()).filter(|k| keep || !axes.contains(k)).map(|k| if axes.contains(&k) { 1 } else { d[k] }).collect();
+                let (offs, all_base) = rows_over(&d, &axes);
+                let base: Vec<u32> = (0..all_base.len() as u32).filter(|&e| all_base[e as usize] == e).collect();
+                self.compute(n, Op::Extreme { x, base, offs, max: false }, dims)?;
+                Ok(())
+            }
+            "CumSum" => {
+                let x = self.float_arg(n, 0)?;
+                let d = self.dims(x).to_vec();
+                let axis_value = self.ints(self.arg(n, 1)?)?;
+                if axis_value.len() != 1 {
+                    return Err(bad(&at, "the axis of a CumSum must be one whole number"));
+                }
+                let axis = axis_of(&at, axis_value[0], d.len())?;
+                let (exclusive, reverse) = (n.int("exclusive", 0)? != 0, n.int("reverse", 0)? != 0);
+                let stride: usize = d[axis + 1..].iter().product();
+                let total: usize = d.iter().product();
+                let (mut start, mut list) = (Vec::with_capacity(total + 1), Vec::new());
+                for e in 0..total {
+                    start.push(list.len() as u32);
+                    let at_axis = e / stride % d[axis];
+                    let first = e - at_axis * stride;
+                    // the elements before it (or after it, `reverse`) along the axis, itself unless `exclusive`,
+                    // always in increasing index
+                    let range = match (reverse, exclusive) {
+                        (false, false) => 0..at_axis + 1,
+                        (false, true) => 0..at_axis,
+                        (true, false) => at_axis..d[axis],
+                        (true, true) => at_axis + 1..d[axis],
+                    };
+                    list.extend(range.map(|c| (first + c * stride) as u32));
+                }
+                start.push(list.len() as u32);
+                self.compute(n, Op::Sums { x, start, list }, d)?;
                 Ok(())
             }
             "Max" | "Min" => {

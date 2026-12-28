@@ -231,7 +231,7 @@ impl Tensor {
         let (mut location, mut offset, mut length) = (None, 0u64, None);
         let loaded: Vec<u8>;
         let (mut dims, mut data_type, mut name) = (Vec::new(), 0u64, String::new());
-        let (mut f32s, mut f64s, mut i64s) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut f32s, mut f64s, mut i64s, mut i32s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut raw: Option<&[u8]> = None;
         let mut external = false;
         while let Some((field, val)) = p.next()? {
@@ -239,6 +239,8 @@ impl Tensor {
                 (1, v) => ints(v, &mut dims)?,
                 (2, Val::Varint(v)) => data_type = v,
                 (4, v) => floats32(v, &mut f32s)?,
+                // int32_data: also what conditions (BOOL) are stored in
+                (5, v) => ints(v, &mut i32s)?,
                 (7, v) => ints(v, &mut i64s)?,
                 (8, Val::Bytes(b)) => name = text(b),
                 (9, Val::Bytes(b)) => raw = Some(b),
@@ -294,8 +296,14 @@ impl Tensor {
             1 => (Dtype::F32, 4, "FLOAT"),
             11 => (Dtype::F64, 8, "DOUBLE"),
             7 => (Dtype::I64, 8, "INT64"),
+            // 32-bit whole numbers and conditions are whole numbers here: kept as `I64`
+            6 => (Dtype::I64, 4, "INT32"),
+            9 => (Dtype::I64, 1, "BOOL"),
             other => return Err(SplitError::unsupported_dtype(onnx_type_name(other), at)),
         };
+        if data_type == 6 || data_type == 9 {
+            i64s = i32s.iter().map(|&v| if data_type == 9 { i64::from(v != 0) } else { i64::from(v as i32) }).collect();
+        }
         let data = match raw {
             Some(b) => {
                 if b.len() % width != 0 {
@@ -305,7 +313,11 @@ impl Tensor {
                     .map(|c| match dtype {
                         Dtype::F32 => f64::from(f32::from_le_bytes(c.try_into().unwrap())),
                         Dtype::F64 => f64::from_le_bytes(c.try_into().unwrap()),
-                        Dtype::I64 => i64::from_le_bytes(c.try_into().unwrap()) as f64,
+                        Dtype::I64 => match width {
+                            8 => i64::from_le_bytes(c.try_into().unwrap()) as f64,
+                            4 => f64::from(i32::from_le_bytes(c.try_into().unwrap())),
+                            _ => f64::from(u8::from(c[0] != 0)),
+                        },
                     })
                     .collect()
             }

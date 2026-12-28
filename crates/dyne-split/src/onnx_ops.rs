@@ -35,12 +35,13 @@ use crate::error::{SplitError, SplitResult, UnsupportedOp};
 /// activations that [`crate::dense`] and `scripts/onnx_import.py` take, and the operators of [`crate::opgraph`]
 /// (convolution, pooling, normalisation, attention, graph networks, the operators that move elements).
 pub const SUPPORTED_OPS: &[&str] = &[
-    "Add", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape", "Conv",
-    "ConvTranspose", "Cos", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten", "Gather", "Gelu",
-    "Gemm", "GlobalAveragePool", "Greater", "Identity", "LayerNormalization", "LeakyRelu", "MatMul", "Max",
-    "MaxPool", "Min", "Mul", "Neg", "Pow", "Range", "Reciprocal", "ReduceMean", "ReduceSum", "ReduceSumSquare",
-    "Relu", "Reshape", "Resize", "ScatterND", "Shape", "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt",
-    "Squeeze", "Sub", "Tan", "Tanh", "Transpose", "Unsqueeze", "Where",
+    "Add", "And", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape",
+    "Conv", "ConvTranspose", "Cos", "CumSum", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten",
+    "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Greater", "GreaterOrEqual", "Identity", "IsNaN",
+    "LayerNormalization", "LeakyRelu", "LessOrEqual", "MatMul", "Max", "MaxPool", "Min", "Mul", "Neg", "Pow",
+    "Range", "Reciprocal", "ReduceMean", "ReduceMin", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize",
+    "ScatterND", "Shape", "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh",
+    "Transpose", "Unsqueeze", "Where",
 ];
 
 /// The oldest supported version of the default operator set. Version 7 is the first in which `Add`, `Sub`, `Mul`,
@@ -74,6 +75,7 @@ pub struct ValueInfo {
 /// `Clip` has no gradient outside its limits and is accepted at a network's output only: inference only.
 pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Add", true, true),
+    ("And", true, true),
     ("AveragePool", true, true),
     ("BatchNormalization", true, true),
     ("Cast", true, true),
@@ -84,6 +86,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Conv", true, true),
     ("ConvTranspose", true, true),
     ("Cos", true, true),
+    ("CumSum", true, true),
     ("Div", true, true),
     ("Einsum", true, true),
     ("Elu", true, true),
@@ -97,9 +100,12 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Gemm", true, true),
     ("GlobalAveragePool", true, true),
     ("Greater", true, true),
+    ("GreaterOrEqual", true, true),
     ("Identity", true, true),
+    ("IsNaN", true, true),
     ("LayerNormalization", true, true),
     ("LeakyRelu", true, true),
+    ("LessOrEqual", true, true),
     ("MatMul", true, true),
     ("Max", true, true),
     ("MaxPool", true, true),
@@ -110,6 +116,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Range", true, true),
     ("Reciprocal", true, true),
     ("ReduceMean", true, true),
+    ("ReduceMin", true, true),
     ("ReduceSum", true, true),
     ("ReduceSumSquare", true, true),
     ("Relu", true, true),

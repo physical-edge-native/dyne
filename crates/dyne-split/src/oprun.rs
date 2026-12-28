@@ -89,6 +89,13 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
         Unary::Erf => f.erf(x),
         Unary::Sqrt => f.sqrt(x),
         Unary::Number => f.r(x),
+        Unary::IsNaN => {
+            if x.is_nan() {
+                1.0
+            } else {
+                0.0
+            }
+        }
         Unary::Neg => f.r(-x),
         Unary::Reciprocal => f.d(1.0, x),
         Unary::Exp => f.exp(x),
@@ -141,6 +148,7 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
         Unary::Sqrt => f.d(g, f.m(2.0, y)),
         // a whole number has no gradient
         Unary::Number => 0.0,
+        Unary::IsNaN => 0.0,
         Unary::Neg => f.r(-g),
         Unary::Reciprocal => f.r(-f.m(g, f.m(y, y))),
         Unary::Exp => f.m(g, y),
@@ -178,6 +186,9 @@ fn binary_forward(f: Format, kind: Binary, a: f64, b: f64) -> f64 {
                 0.0
             }
         }
+        Binary::GreaterOrEqual => f64::from(u8::from(a >= b)),
+        Binary::LessOrEqual => f64::from(u8::from(a <= b)),
+        Binary::And => f64::from(u8::from(a != 0.0 && b != 0.0)),
         Binary::Max => {
             if b > a {
                 b
@@ -499,6 +510,25 @@ impl<'g> State<'g> {
                 }
                 f64::NAN
             }
+            Op::Sums { x, start, list } => {
+                let mut acc = 0.0;
+                for &e in &list[start[i] as usize..start[i + 1] as usize] {
+                    acc = f.a(acc, self.rd(d, *x, e as usize));
+                }
+                acc
+            }
+            Op::Extreme { x, base, offs, max } => {
+                let b = base[i] as usize;
+                let (mut best, mut first) = (f64::NAN, true);
+                for &o in offs {
+                    let v = self.rd(d, *x, b + o as usize);
+                    if first || (*max && v > best) || (!*max && v < best) {
+                        best = v;
+                        first = false;
+                    }
+                }
+                best
+            }
             Op::Einsum { operands, out_part, sum_part } => {
                 let mut acc = 0.0;
                 for t in 0..sum_part[0].len() {
@@ -635,7 +665,7 @@ impl<'g> State<'g> {
                     Binary::Div => (f.d(gi, bv), f.r(-f.d(f.m(gi, y), bv))),
                     Binary::Pow => (f.m(gi, f.m(bv, f.r(libm::pow(av, f.s(bv, 1.0))))), f.m(gi, f.m(y, f.r(libm::log(av))))),
                     // a condition has no gradient
-                    Binary::Equal | Binary::Greater => return,
+                    Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And => return,
                     // the gradient goes to the one that was taken (the first of two equal ones)
                     Binary::Max => {
                         if bv > av {
@@ -682,6 +712,26 @@ impl<'g> State<'g> {
             }
             // a training step with a block is refused before it starts
             Op::Fallback { .. } => {}
+            Op::Sums { x, start, list } => {
+                for &e in &list[start[i] as usize..start[i + 1] as usize] {
+                    self.put(d, *x, e as usize, gi);
+                }
+            }
+            Op::Extreme { x, base, offs, max } => {
+                // to the first smallest (largest) element
+                let b = base[i] as usize;
+                let (mut best, mut at_best) = (f64::NAN, None);
+                for &o in offs {
+                    let v = self.pk(*x, b + o as usize);
+                    if at_best.is_none() || (*max && v > best) || (!*max && v < best) {
+                        best = v;
+                        at_best = Some(b + o as usize);
+                    }
+                }
+                if let Some(e) = at_best {
+                    self.put(d, *x, e, gi);
+                }
+            }
             Op::Einsum { operands, out_part, sum_part } => {
                 // each operand's element gets the gradient times the product of the other operands' elements,
                 // multiplied from the left
@@ -1267,7 +1317,7 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
         Op::Lookup { .. } => (0, 1),
         Op::Unary { f, .. } => match f {
             Unary::Relu | Unary::Clip(..) | Unary::LeakyRelu(_) | Unary::Sqrt => (1, 2),
-            Unary::Number => (1, 0),
+            Unary::Number | Unary::IsNaN => (1, 0),
             Unary::Neg | Unary::Reciprocal => (1, 3),
             Unary::Exp => (20, 1),
             Unary::Sin | Unary::Cos | Unary::Tan => (20, 22),
@@ -1280,10 +1330,15 @@ pub fn cost(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Binary::Mul => (1, 4),
             Binary::Div => (1, 5),
             Binary::Pow => (20, 46),
-            Binary::Equal | Binary::Greater => (1, 0),
+            Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And => (1, 0),
             Binary::Max | Binary::Min => (1, 2),
         },
         Op::Where { .. } => (1, 1),
+        Op::Sums { start, .. } => {
+            let n = u64::from(start[i + 1] - start[i]);
+            (n, n)
+        }
+        Op::Extreme { offs, .. } => (offs.len() as u64, offs.len() as u64 + 1),
         // counted for the block as a whole (`crate::opcoupling`)
         Op::Fallback { .. } => (0, 0),
         Op::ConvTranspose { w, b, group, win, .. } => {
