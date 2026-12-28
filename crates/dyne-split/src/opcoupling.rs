@@ -205,10 +205,17 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
             };
         }
     }
-    // what every element reads: (value, element, strength); and the work of every element
+    // what every element reads, summed between units while the nodes are walked: the strength, and the distinct
+    // values read (value, element)
     struct Edge {
         strength: Rational,
-        sources: BTreeSet<(usize, usize)>,
+        sources: BTreeSet<(u32, u32)>,
+    }
+    let mut edges: BTreeMap<(UnitId, UnitId), Edge> = BTreeMap::new();
+    fn add_edge(edges: &mut BTreeMap<(UnitId, UnitId), Edge>, src: UnitId, dst: UnitId, strength: Rational) -> SplitResult<&mut BTreeSet<(u32, u32)>> {
+        let edge = edges.entry((src, dst)).or_insert_with(|| Edge { strength: Rational::ZERO, sources: BTreeSet::new() });
+        edge.strength = edge.strength.checked_add(strength).ok_or_else(|| SplitError::bad_input(format!("coupling ({src}, {dst})"), "the sum of the weights' magnitudes does not fit an exact rational of 128 bits"))?;
+        Ok(&mut edge.sources)
     }
     let mut point_compute = vec![0u64; points];
     let mut point_memory = vec![0u64; points];
@@ -218,12 +225,55 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
     const MANY: u32 = u32::MAX - 1;
     let mut read: Vec<Vec<u32>> = g.values.iter().map(|v| if matches!(v.kind, Kind::Const { .. }) { vec![NONE; v.len()] } else { Vec::new() }).collect();
     let mut readers: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); g.values.len()];
-    let mut reads_of_point: Vec<Vec<(u32, usize, usize, Rational)>> = Vec::new(); // (dst point, value, element, strength)
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
-    for range in &ranges {
+
+    // units: per point, or per (range, position). They are numbered as the ranges come (the inputs, then the nodes
+    // in order), and within a range in the order in which its positions first appear, so a point's unit is known
+    // as soon as the point is walked
+    struct Units {
+        of_point: Vec<UnitId>,
+        field: Vec<u32>,
+        label: Vec<u32>,
+        of_block: BTreeMap<usize, u64>,
+        // the units of the range being numbered, by position
+        by_label: BTreeMap<u32, u64>,
+        range: usize,
+    }
+    impl Units {
+        fn assign(&mut self, g: &OpGraph, ranges: &[crate::opgraph::PointRange], r: usize, p: usize, label: u32, along: bool) -> UnitId {
+            let range = &ranges[r];
+            if self.range != r {
+                self.by_label.clear();
+                self.range = r;
+            }
+            let op = range.node.map(|k| &g.nodes[k].op);
+            let (field, labels) = (&mut self.field, &mut self.label);
+            let mut fresh = |l: u32| {
+                field.push(r as u32);
+                labels.push(l);
+                field.len() as u64 - 1
+            };
+            let unit = if let Some(Op::Fallback { block, .. }) = op {
+                // all outputs of a fallback block are one unit, whatever the grain
+                *self.of_block.entry(*block).or_insert_with(|| fresh(NONE))
+            } else if !along {
+                fresh(match op {
+                    Some(Op::ScatterAdd { .. }) => (p / g.values[range.value].dims[1..].iter().product::<usize>()) as u32,
+                    _ => NONE,
+                })
+            } else {
+                *self.by_label.entry(label).or_insert_with(|| fresh(label))
+            };
+            self.of_point[range.first + p] = unit;
+            unit
+        }
+    }
+    let mut units = Units { of_point: vec![0; points], field: Vec::new(), label: Vec::new(), of_block: BTreeMap::new(), by_label: BTreeMap::new(), range: usize::MAX };
+    for (r, range) in ranges.iter().enumerate() {
         if range.node.is_none() {
             for p in 0..range.len {
+                units.assign(g, &ranges, r, p, label[range.value][p], along.is_some());
                 point_memory[range.first + p] += bytes_of(range.value);
                 point_values[range.first + p] += u64::from(!g.values[range.value].int);
             }
@@ -236,12 +286,179 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
         let operator = NodeOperator { graph: g, node: k };
         let paired = matches!(node.op, Op::Conv { .. } | Op::MatMul { .. });
         let elementwise = node.op.is_elementwise();
+        // the node's range of points, if it has one of its own
+        let own_range = if elementwise { None } else { range_of_value.get(&out).copied() };
         if elementwise {
             home[out] = vec![NONE; len];
         }
         label[out] = vec![NONE; len];
-        let mut edges: Vec<(u32, usize, usize, Rational)> = Vec::new();
-        for i in 0..len {
+
+        // a convolution as blocks, one per sample: its couplings from the input are not listed
+        let mut as_block: Option<(BTreeSet<usize>, Vec<u32>)> = None;
+        if let (true, None, Op::Conv { x, w, b, .. }) = (as_blocks, along, &node.op) {
+            let win = match &node.op {
+                Op::Conv { win, .. } => win,
+                _ => unreachable!("a convolution"),
+            };
+            let kernel = match &g.values[*w].kind {
+                Kind::Const { data, .. } => Some(data),
+                _ => None,
+            };
+            let bias_stored = b.is_none_or(|b| matches!(g.values[b].kind, Kind::Const { .. }));
+            let xd = &g.values[*x].dims;
+            let (samples, channels, in_len) = (xd[0], xd[1], win.in_len());
+            // where the input's elements live: one run of points per sample, in the input's own order
+            let source = |e: usize| {
+                let (v, at) = g.root(*x, e);
+                (v, home[v].get(at).copied().unwrap_or(NONE))
+            };
+            let per_sample = channels * in_len;
+            let in_order = (0..samples).all(|n| {
+                let (v0, first) = source(n * per_sample);
+                first != NONE && (0..per_sample).all(|e| source(n * per_sample + e) == (v0, first + e as u32))
+            });
+            if kernel.is_some() && bias_stored && in_order {
+                let from_input: BTreeSet<usize> = (0..g.values[*x].len()).map(|e| g.root(*x, e).0).collect();
+                as_block = Some((from_input, (0..samples).map(|n| source(n * per_sample).1).collect()));
+            }
+        }
+
+        // a convolution with a stored kernel whose input elements at one position belong to one unit, whatever
+        // their channel: the sum over the channels is taken from the kernel once, not walked product by product
+        let mut walked = true;
+        if let Op::Conv { x, w, b, group, win } = &node.op {
+            let stored_kernel = match &g.values[*w].kind {
+                Kind::Const { data, .. } => Some(data),
+                _ => None,
+            };
+            let bias_stored = b.is_none_or(|b| matches!(g.values[b].kind, Kind::Const { .. }));
+            if let (Some(kernel), true, Some(r)) = (stored_kernel, bias_stored, own_range) {
+                let (xd, wd) = (&g.values[*x].dims, &g.values[*w].dims);
+                let (m, cg) = (wd[0], wd[1]);
+                let (samples, channels) = (xd[0], xd[1]);
+                let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+                // the unit of the input at (sample, group, position), if it is the same for every channel
+                let mut source_unit: Vec<UnitId> = Vec::with_capacity(samples * group * isz);
+                let mut uniform = true;
+                'positions: for n in 0..samples {
+                    for gi in 0..*group {
+                        for at in 0..isz {
+                            let mut unit = None;
+                            for c in 0..cg {
+                                let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
+                                let h = if matches!(g.values[v].kind, Kind::Const { .. }) { NONE } else { home[v].get(e).copied().unwrap_or(NONE) };
+                                if h == NONE || unit.is_some_and(|u| u != units.of_point[h as usize]) {
+                                    uniform = false;
+                                    break 'positions;
+                                }
+                                unit = Some(units.of_point[h as usize]);
+                            }
+                            source_unit.push(unit.unwrap_or(0));
+                        }
+                    }
+                }
+                if uniform && cg > 0 {
+                    walked = false;
+                    // per output channel and kernel position: the exact sum of |w| over the group's input channels
+                    let mut channel_sum: Vec<Rational> = Vec::with_capacity(m * ksz);
+                    for o in 0..m {
+                        for kp in 0..ksz {
+                            let mut sum = Rational::ZERO;
+                            for c in 0..cg {
+                                let weight = Rational::from_f64_abs(kernel[(o * cg + c) * ksz + kp]).ok_or_else(|| SplitError::bad_input(format!("node {}", node.name), "a weight is not finite or is not an exact rational of 128 bits"))?;
+                                sum = sum.checked_add(weight).ok_or_else(|| SplitError::bad_input(format!("node {}", node.name), "the sum of the weights' magnitudes does not fit an exact rational of 128 bits"))?;
+                            }
+                            channel_sum.push(sum);
+                        }
+                    }
+                    // the kernel positions inside the input, per output position; and how many output positions use
+                    // each kernel position (with the last of them)
+                    let taps: Vec<Vec<(usize, usize)>> = (0..osz)
+                        .map(|sp| {
+                            let mut t = Vec::new();
+                            win.taps(sp, |kp, at| t.push((kp, at)));
+                            t
+                        })
+                        .collect();
+                    let mut used = vec![(0usize, 0usize); ksz];
+                    for (sp, t) in taps.iter().enumerate() {
+                        for &(kp, _) in t {
+                            used[kp] = (used[kp].0 + 1, sp);
+                        }
+                    }
+                    let first = ranges[r].first;
+                    let listed = as_block.is_none();
+                    let mut counted: BTreeSet<(UnitId, u32)> = BTreeSet::new();
+                    for i in 0..len {
+                        let (n, o, sp) = (i / (m * osz), (i / osz) % m, i % osz);
+                        let gi = o / (m / group);
+                        let point = (first + i) as u32;
+                        // the position: that of the first element read that has one (channels in order, then the
+                        // kernel positions in order)
+                        let mut position = NONE;
+                        'first: for c in 0..cg {
+                            for &(_, at) in &taps[sp] {
+                                let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
+                                let l = label[v].get(e).copied().unwrap_or(NONE);
+                                if l != NONE {
+                                    position = l;
+                                    break 'first;
+                                }
+                            }
+                        }
+                        label[out][i] = position;
+                        let unit = units.assign(g, &ranges, r, i, position, along.is_some());
+                        let (forward, backward) = cost(g, k, i);
+                        point_compute[point as usize] += forward + if options.train { backward } else { 0 };
+                        point_memory[point as usize] += bytes_of(out);
+                        point_values[point as usize] += u64::from(!g.values[out].int);
+                        if !taps[sp].is_empty() {
+                            readers[*w].insert(point);
+                        }
+                        if let Some(b) = b {
+                            readers[*b].insert(point);
+                        }
+                        if !listed {
+                            continue;
+                        }
+                        for &(kp, at) in &taps[sp] {
+                            let at_input = (n * group + gi) * isz + at;
+                            let from = source_unit[at_input];
+                            if from == unit {
+                                continue;
+                            }
+                            let sources = add_edge(&mut edges, from, unit, channel_sum[o * ksz + kp])?;
+                            if counted.insert((unit, at_input as u32)) {
+                                for c in 0..cg {
+                                    let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
+                                    sources.insert((v as u32, e as u32));
+                                }
+                            }
+                        }
+                    }
+                    // which points read each stored number: one, or many
+                    let mark = |slot: &mut u32, count: usize, point: u32| {
+                        if count > 0 {
+                            *slot = if count == 1 && (*slot == NONE || *slot == point) { point } else { MANY };
+                        }
+                    };
+                    for o in 0..m {
+                        for kp in 0..ksz {
+                            let count = used[kp].0 * samples;
+                            let point = (first + o * osz + used[kp].1) as u32;
+                            for c in 0..cg {
+                                mark(&mut read[*w][(o * cg + c) * ksz + kp], count, point);
+                            }
+                        }
+                        if let Some(b) = b {
+                            mark(&mut read[*b][o], samples * osz, (first + o * osz) as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..if walked { len } else { 0 } {
             let mut raw: Vec<(usize, usize)> = Vec::new();
             operator.reads_in_order(i, &mut |input, e| raw.push(g.root(operands[input], e)));
             let stored = |(v, e): (usize, usize)| match &g.values[v].kind {
@@ -264,6 +481,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                 }
                 _ => raw.iter().map(|&(v, e)| label[v].get(e).copied().unwrap_or(NONE)).find(|&l| l != NONE).unwrap_or(NONE),
             };
+            if let Some(r) = own_range {
+                units.assign(g, &ranges, r, i, label[out][i], along.is_some());
+            }
             if point == NONE {
                 continue;
             }
@@ -295,14 +515,18 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                 strengths.extend(raw.iter().filter(|&&r| stored(r).is_none()).map(|&r| (r, None)));
             }
             for ((v, e), w) in strengths {
-                if home[v].get(e).copied().unwrap_or(NONE) == NONE {
+                let Some(&from_point) = home[v].get(e).filter(|&&h| h != NONE) else { continue };
+                if as_block.as_ref().is_some_and(|b| b.0.contains(&v)) {
                     continue;
                 }
                 let strength = match w {
                     None => Rational::ONE,
                     Some(w) => Rational::from_f64_abs(w).ok_or_else(|| SplitError::bad_input(format!("node {}", node.name), "a weight is not finite or is not an exact rational of 128 bits"))?,
                 };
-                edges.push((point, v, e, strength));
+                let (src, dst) = (units.of_point[from_point as usize], units.of_point[point as usize]);
+                if src != dst {
+                    add_edge(&mut edges, src, dst, strength)?.insert((v as u32, e as u32));
+                }
             }
             for &r in &raw {
                 if stored(r).is_some() {
@@ -312,27 +536,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                 }
             }
         }
-        // a convolution as blocks, one per sample: its couplings from the input leave the list of edges
-        if let (true, None, Op::Conv { x, w, b, group, win }) = (as_blocks, along, &node.op) {
-            let kernel = match &g.values[*w].kind {
-                Kind::Const { data, .. } => Some(data),
-                _ => None,
-            };
-            let bias_stored = b.is_none_or(|b| matches!(g.values[b].kind, Kind::Const { .. }));
-            let xd = &g.values[*x].dims;
-            let (samples, channels, in_len) = (xd[0], xd[1], win.in_len());
-            let out_channels = g.values[out].dims[1];
-            // where the input's elements live: one run of points per sample, in the input's own order
-            let source = |e: usize| {
-                let (v, at) = g.root(*x, e);
-                (v, home[v].get(at).copied().unwrap_or(NONE))
-            };
-            let per_sample = channels * in_len;
-            let in_order = (0..samples).all(|n| {
-                let (v0, first) = source(n * per_sample);
-                first != NONE && (0..per_sample).all(|e| source(n * per_sample + e) == (v0, first + e as u32))
-            });
-            if let (Some(kernel), true, true) = (kernel, bias_stored, in_order) {
+        if let (Some((_, sample_first)), Op::Conv { x, w, group, win, .. }) = (&as_block, &node.op) {
+            let Kind::Const { data: kernel, .. } = &g.values[*w].kind else { unreachable!("checked above") };
+            let (channels, out_channels) = (g.values[*x].dims[1], g.values[out].dims[1]);
+            {
                 let as_u64 = |v: &[usize]| v.iter().map(|&x| x as u64).collect::<Vec<u64>>();
                 let window = crate::blocks::ConvWindow {
                     in_channels: channels as u64,
@@ -347,63 +554,17 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
                 };
                 let columns = (channels / group * win.kernel_len()) as u64;
                 let out_first = ranges[range_of_value[&out]].first;
-                let from_input: BTreeSet<usize> = (0..g.values[*x].len()).map(|e| g.root(*x, e).0).collect();
-                for n in 0..samples {
-                    let src_first = u64::from(source(n * per_sample).1);
+                for n in 0..sample_first.len() {
+                    let src_first = u64::from(sample_first[n]);
                     let dst_first = (out_first + n * out_channels * win.out_len()) as u64;
                     let block = crate::blocks::Block::conv(src_first, dst_first, CouplingKind::Info, g.format.bytes(), Timescale::Inf, g.format, window.clone(), &|row, col| kernel[(row * columns + col) as usize])?;
                     blocks.push(block);
                     block_kernels.push((dst_first, *w));
                 }
-                edges.retain(|edge| !from_input.contains(&edge.1));
-            }
-        }
-        reads_of_point.push(edges);
-    }
-
-    // units: per point, or per (range, position)
-    let mut unit_of_point: Vec<UnitId> = vec![0; points];
-    let mut unit_field: Vec<u32> = Vec::new();
-    let mut unit_label: Vec<u32> = Vec::new();
-    let mut block_unit: BTreeMap<usize, u64> = BTreeMap::new();
-    for (r, range) in ranges.iter().enumerate() {
-        // all outputs of a fallback block are one unit, whatever the grain
-        if let Some(Op::Fallback { block, .. }) = range.node.map(|k| &g.nodes[k].op) {
-            let unit = *block_unit.entry(*block).or_insert_with(|| {
-                unit_field.push(r as u32);
-                unit_label.push(NONE);
-                unit_field.len() as u64 - 1
-            });
-            for p in 0..range.len {
-                unit_of_point[range.first + p] = unit;
-            }
-            continue;
-        }
-        match along {
-            None => {
-                for p in 0..range.len {
-                    unit_of_point[range.first + p] = unit_field.len() as u64;
-                    unit_field.push(r as u32);
-                    unit_label.push(match range.node.map(|k| &g.nodes[k].op) {
-                        Some(Op::ScatterAdd { .. }) => (p / g.values[range.value].dims[1..].iter().product::<usize>()) as u32,
-                        _ => NONE,
-                    });
-                }
-            }
-            Some(_) => {
-                let mut by_label: BTreeMap<u32, u64> = BTreeMap::new();
-                for p in 0..range.len {
-                    let l = label[range.value][p];
-                    let unit = *by_label.entry(l).or_insert_with(|| {
-                        unit_field.push(r as u32);
-                        unit_label.push(l);
-                        unit_field.len() as u64 - 1
-                    });
-                    unit_of_point[range.first + p] = unit;
-                }
             }
         }
     }
+    let Units { of_point: unit_of_point, field: unit_field, label: unit_label, of_block: block_unit, .. } = units;
     let n_units = unit_field.len();
     let mut compute = vec![0u64; n_units];
     let mut memory = vec![0u64; n_units];
@@ -446,20 +607,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool) -> SplitResult<OpCoupl
     }
 
     // couplings between units
-    let mut edges: BTreeMap<(UnitId, UnitId), Edge> = BTreeMap::new();
-    for (point, v, e, strength) in reads_of_point.into_iter().flatten() {
-        let (src, dst) = (unit_of_point[home[v][e] as usize], unit_of_point[point as usize]);
-        if src == dst {
-            continue;
-        }
-        let edge = edges.entry((src, dst)).or_insert_with(|| Edge { strength: Rational::ZERO, sources: BTreeSet::new() });
-        edge.strength = edge.strength.checked_add(strength).ok_or_else(|| SplitError::bad_input(format!("coupling ({src}, {dst})"), "the sum of the weights' magnitudes does not fit an exact rational of 128 bits"))?;
-        edge.sources.insert((v, e));
-    }
     let couplings: Vec<Coupling> = edges
         .into_iter()
         .map(|((src, dst), edge)| {
-            let bytes: u64 = edge.sources.iter().map(|&(v, _)| bytes_of(v)).sum();
+            let bytes: u64 = edge.sources.iter().map(|&(v, _)| bytes_of(v as usize)).sum();
             Coupling::new(src, dst, edge.strength, Timescale::Inf, CouplingKind::Info, bytes)
         })
         .collect();
