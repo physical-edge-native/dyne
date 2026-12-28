@@ -135,8 +135,8 @@ pub mod fallback;
 #[cfg(feature = "onnxruntime")]
 pub mod fallback_ort;
 #[cfg(feature = "std")]
-pub mod operator_train;
 pub mod opgrain;
+pub mod operator_train;
 #[cfg(feature = "std")]
 pub mod opgraph;
 #[cfg(feature = "std")]

@@ -878,7 +878,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
     let mut first_run = Vec::with_capacity(analysed.runs.len()); // the number of the first run of each level
     let mut run_first = Vec::new(); // the first row (unit number) of each run
     let mut run_len = Vec::new();
-    let mut coarse = Demand { units: Vec::new(), edges: Vec::new(), fields: rows.fields.clone() };
+    let mut coarse = Demand { units: Vec::new(), edges: Vec::new(), fields: rows.fields.clone(), shared: Vec::new() };
     let mut unit = 0usize;
     for level in &analysed.runs {
         first_run.push(run_first.len());
