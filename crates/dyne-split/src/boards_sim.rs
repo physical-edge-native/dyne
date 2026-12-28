@@ -1095,7 +1095,6 @@ mod tests {
             return;
         };
         let heat = HeatGrid { nx: 24, ny: 40, r: 0.2, hot: [8, 14, 10, 20], t_hot: 100.0, t_cold: 20.0 };
-        let p = heat.problem();
         let peers: Vec<String> = (0..4).map(|i| format!("10.0.0.{}:4210", 10 + i)).collect();
         let rows = |w: &[f64]| {
             let mut device = Vec::new();
