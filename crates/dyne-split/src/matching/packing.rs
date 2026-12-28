@@ -62,6 +62,9 @@ struct Load {
     kept: u64,
     /// the values from units that are not on the device
     received: u64,
+    /// at least the largest message that only passes through (a unit added later can make it too large, never too
+    /// small)
+    passing: u64,
 }
 
 /// Storage of the filling, kept between fillings. A stamp says for which device's load an item is valid.
@@ -71,6 +74,8 @@ struct Stamps {
     /// per sending unit: the bytes counted for it
     counted: Vec<(u32, u64)>,
     entry: Vec<u32>,
+    /// per sending unit: the bytes of it that only pass through
+    passing: Vec<(u32, u64)>,
     here: Vec<u32>,
     /// values held for a time: the device's own, and with those it receives
     own: memory::Peak,
@@ -82,7 +87,7 @@ impl Load {
         s.next += 1;
         s.own.clear();
         s.all.clear();
-        Load { stamp: s.next, kept: 0, received: 0 }
+        Load { stamp: s.next, kept: 0, received: 0, passing: 0 }
     }
 
     /// What the device needs at least, whatever is added to it.
@@ -92,7 +97,7 @@ impl Load {
 
     /// What the device needs as it is.
     fn now(&self, s: &Stamps) -> u64 {
-        self.kept.saturating_add(self.received).saturating_add(s.all.most())
+        self.kept.saturating_add(self.received).saturating_add(self.passing).saturating_add(s.all.most())
     }
 
     /// `bytes` more (or fewer) are received from unit `from`.
@@ -140,7 +145,10 @@ impl Load {
                         let place = x.readers.partition_point(|&(_, last)| last < u);
                         if s.entry[k] != t && x.readers.get(place).is_some_and(|&(first, _)| first <= u) {
                             s.entry[k] = t;
-                            sum += x.bytes;
+                            sum += x.bytes - x.passing;
+                            let all = if s.passing[from].0 == t { s.passing[from].1 } else { 0 } + x.passing;
+                            s.passing[from] = (t, all);
+                            self.passing = self.passing.max(all);
                         }
                     }
                     sum
@@ -286,6 +294,7 @@ pub(super) fn pack(ctx: &Ctx) -> (Vec<Candidate>, Vec<String>) {
         shared: vec![0; ctx.shared.len()],
         counted: vec![(0, 0); ctx.block_of.len()],
         entry: vec![0; if inc.entries.is_empty() { 0 } else { ctx.demand.sends.len() }],
+        passing: vec![(0, 0); if inc.entries.is_empty() { 0 } else { ctx.block_of.len() }],
         here: vec![0; nb],
         own: memory::Peak::new(ctx.positions),
         all: memory::Peak::new(ctx.positions),

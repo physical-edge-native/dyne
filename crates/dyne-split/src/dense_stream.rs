@@ -989,7 +989,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         for (a, groups) in runs.iter().enumerate() {
             for (to, &rows) in groups.iter().filter(|(to, _)| !to.is_empty()) {
                 let readers = to.iter().map(|&b| (first_run[l + 1] + b, first_run[l + 1] + b)).collect();
-                coarse.sends.push(crate::matching::DemandSends { src: first_run[l] + a, bytes: rows * value_bytes, readers });
+                coarse.sends.push(crate::matching::DemandSends { src: first_run[l] + a, bytes: rows * value_bytes, readers, passing: 0 });
             }
         }
     }

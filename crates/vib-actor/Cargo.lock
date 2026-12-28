@@ -96,7 +96,6 @@ dependencies = [
 name = "dyne-split"
 version = "0.3.0"
 dependencies = [
- "dyne-wire",
  "flow3d-core",
  "libm",
 ]

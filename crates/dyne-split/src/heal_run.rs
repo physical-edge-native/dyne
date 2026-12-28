@@ -57,6 +57,7 @@ use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
+use crate::builtin_run::Arithmetic;
 use crate::clock::Clock;
 use crate::device_map::DeviceMapInput;
 use crate::error::SplitError;
@@ -232,9 +233,12 @@ pub struct BuiltinStepper {
     pub instance: crate::template::ProblemInstance,
     /// One value per unit, as the problem gives them (`lbm`: the density).
     pub initial: Vec<f64>,
+    /// The floating-point format every device computes in; a plan with another one is not accepted.
+    pub arithmetic: Arithmetic,
 }
 
 impl BuiltinStepper {
+
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
@@ -244,7 +248,7 @@ impl BuiltinStepper {
         let given = file.initial_state().map_err(SplitError::from)?;
         // the same initial values as `dyne run`: for lbm the values given are a small change of the density 1
         let initial = if file.kind == "lbm" { given.iter().map(|x| 1.0 + 0.01 * x).collect() } else { given };
-        Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
+        Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial, arithmetic: Arithmetic::F64 })
     }
 
     fn leapfrog(&self) -> bool {
@@ -280,14 +284,15 @@ impl Stepper for BuiltinStepper {
         }
     }
     fn initial(&self) -> Vec<f64> {
-        self.pack(&crate::builtin_run::BuiltinState::initial(&self.kind, &self.initial))
+        self.pack(&crate::builtin_run::BuiltinState::initial_in(self.arithmetic, &self.kind, &self.initial))
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
         crate::builtin_run::check_form(&self.kind, plan)?;
-        crate::formats::check_f64(plan, &std::format!("the self-healing run of \"{}\"", self.kind))
+        let what = std::format!("the self-healing run of \"{}\"", self.kind);
+        crate::formats::check(plan, &what, self.arithmetic.name(), &|n| n.name() == self.arithmetic.name())
     }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        let (_, after) = crate::builtin_run::run_builtin_from(&self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
+        let (_, after) = crate::builtin_run::run_builtin_from_in(self.arithmetic, &self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
         Ok(self.pack(&after))
     }
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
@@ -305,7 +310,7 @@ impl Stepper for BuiltinStepper {
         };
         let arrival = |flow: usize, _send: u64| arrivals.get(flow).copied().flatten();
         let options = crate::realtime_run::RealtimeOptions { tolerance: f64::INFINITY, arrival: &arrival };
-        Some(crate::realtime_run::run_builtin_realtime_step(&self.kind, &self.instance, &flight, table, 1, &options).map(|(_, after)| (self.pack(&after.state), after)))
+        Some(crate::realtime_run::run_builtin_realtime_step_in(&std::vec![self.arithmetic; table.parts], &self.kind, &self.instance, &flight, table, 1, &options).map(|(_, after)| (self.pack(&after.state), after)))
     }
 }
 

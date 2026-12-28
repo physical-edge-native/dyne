@@ -365,12 +365,21 @@ pub struct Sends {
     pub bytes: u64,
     /// The units that read these values, as inclusive ranges in increasing order that do not touch each other.
     pub readers: Vec<(UnitId, UnitId)>,
+    /// How many of `bytes` only pass through: the receiver adds them to what it already holds, or replaces it with
+    /// them, on arrival (the gradient terms and the updated numbers of a training step). It needs room for the
+    /// largest message of such bytes from one unit, not for all of them.
+    pub passing: u64,
 }
 
 impl Sends {
     /// From the readers themselves, in increasing order without repeats.
     pub fn of_units(src: UnitId, bytes: u64, readers: impl IntoIterator<Item = UnitId>) -> Sends {
-        Sends { src, bytes, readers: ranges_of(readers) }
+        Sends { src, bytes, readers: ranges_of(readers), passing: 0 }
+    }
+
+    /// The entry with `passing` of its bytes only passing through.
+    pub fn with_passing(self, passing: u64) -> Sends {
+        Sends { passing, ..self }
     }
 
     /// Whether `u` reads these values.
@@ -630,6 +639,9 @@ impl CouplingGraph {
             }
             if !are_ranges(&e.readers, n) {
                 return wrong(RANGES);
+            }
+            if e.passing > e.bytes {
+                return wrong("more bytes pass through than are sent");
             }
             if i > 0 && (sends[i - 1].src, &sends[i - 1].readers) == (e.src, &e.readers) {
                 return wrong("two entries of one unit have the same readers: they are one entry");

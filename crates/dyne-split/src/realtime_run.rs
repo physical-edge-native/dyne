@@ -38,9 +38,9 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use flow3d_core::{opp, post_collision, Cell, C, Q};
+use flow3d_core::{opp, C, Q};
 
-use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_from, run_builtin_single, unsupported, BuiltinRun, BuiltinState, Grid, Nb};
+use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_from, run_builtin_from_in, run_builtin_single_in, unsupported, Arithmetic, BuiltinRun, BuiltinState, Grid, Nb};
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
 use crate::template::{Boundary, ProblemInstance};
@@ -85,13 +85,13 @@ pub fn run_builtin_realtime_plan(
     tolerance: Option<f64>,
 ) -> Result<RealtimeRun, SplitError> {
     crate::builtin_run::check_form(kind, plan)?;
-    crate::formats::check_f64(plan, &format!("the realtime run of \"{kind}\""))?;
+    let arithmetic = crate::formats::floats(plan, &format!("the realtime run of \"{kind}\""))?;
     let tolerance = match tolerance {
         Some(t) => t,
         None => plan_tolerance(plan)?,
     };
     let table = plan.exchange_table(demand)?;
-    run_builtin_realtime(kind, instance, initial, &table, steps, &RealtimeOptions { tolerance, arrival })
+    run_builtin_realtime_in(&arithmetic, kind, instance, initial, &table, steps, &RealtimeOptions { tolerance, arrival })
 }
 
 /// What happened on one directed exchange (one flow of the table).
@@ -182,12 +182,29 @@ pub fn run_builtin_realtime(
     steps: u64,
     options: &RealtimeOptions<'_>,
 ) -> Result<RealtimeRun, SplitError> {
+    run_builtin_realtime_in(&vec![Arithmetic::F64; table.parts], kind, instance, initial, table, steps, options)
+}
+
+/// [`run_builtin_realtime`] with the floating-point format of every part (REQ-MAP-3). A part computes in its own
+/// format and rounds what it receives to it. The reference on one device computes in the parts' format when they
+/// all have the same, and in `f64` otherwise.
+pub fn run_builtin_realtime_in(
+    arithmetic: &[Arithmetic],
+    kind: &str,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<RealtimeRun, SplitError> {
+    let one = reference_format(arithmetic, table)?;
     // the reference, and all the checks of the problem (kind, stability, sizes)
-    let reference = run_builtin_single(kind, instance, initial, steps)?;
+    let reference = run_builtin_single_in(one, kind, instance, initial, steps)?;
     // the checks of the table against the problem: one exact step
     run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
-    let state = BuiltinState::initial(kind, initial);
-    Ok(realtime_started(kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options)?.0)
+    // every part rounds the initial values to its own format when it starts
+    let state = BuiltinState::initial_in(one, kind, initial);
+    Ok(realtime_started(arithmetic, kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options)?.0)
 }
 
 /// [`run_builtin_realtime`] continued: runs the steps `state.step .. state.step + steps` from `state` (a saved
@@ -205,9 +222,10 @@ pub fn run_builtin_realtime_from(
     options: &RealtimeOptions<'_>,
 ) -> Result<(RealtimeRun, BuiltinState), SplitError> {
     // the reference and the checks, through the exact run continued from the state
+    let f64s = vec![Arithmetic::F64; table.parts];
     let reference = run_builtin_from(kind, instance, state, None, steps)?.0.states;
     run_builtin_from(kind, instance, state, Some(table), steps.min(1))?;
-    let run = realtime_started(kind, instance, state, &state.values, Vec::new(), reference, table, steps, options)?.0;
+    let run = realtime_started(&f64s, kind, instance, state, &state.values, Vec::new(), reference, table, steps, options)?.0;
     let after = state_after(kind, state, &run, steps);
     Ok((run, after))
 }
@@ -270,18 +288,43 @@ pub fn run_builtin_realtime_step(
     steps: u64,
     options: &RealtimeOptions<'_>,
 ) -> Result<(RealtimeRun, RealtimeState), SplitError> {
+    run_builtin_realtime_step_in(&vec![Arithmetic::F64; table.parts], kind, instance, state, table, steps, options)
+}
+
+/// [`run_builtin_realtime_step`] with the floating-point format of every part, as [`run_builtin_realtime_in`].
+pub fn run_builtin_realtime_step_in(
+    arithmetic: &[Arithmetic],
+    kind: &str,
+    instance: &ProblemInstance,
+    state: &RealtimeState,
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<(RealtimeRun, RealtimeState), SplitError> {
     if !state.channels.is_empty() && state.channels.len() != table.flows.len() {
         return Err(SplitError::plan_invalid("REQ-EX-2", "state", "the state's messages belong to another exchange table"));
     }
-    let reference = run_builtin_from(kind, instance, &state.state, None, steps)?.0.states;
+    let reference = run_builtin_from_in(reference_format(arithmetic, table)?, kind, instance, &state.state, None, steps)?.0.states;
     run_builtin_from(kind, instance, &state.state, Some(table), steps.min(1))?;
-    let (run, channels) = realtime_started(kind, instance, &state.state, &state.base, state.channels.clone(), reference, table, steps, options)?;
+    let (run, channels) = realtime_started(arithmetic, kind, instance, &state.state, &state.base, state.channels.clone(), reference, table, steps, options)?;
     let after = state_after(kind, &state.state, &run, steps);
     Ok((run, RealtimeState { state: after, base: state.base.clone(), channels }))
 }
 
+/// The format of the reference run on one device: the parts' when it is the same for all, else `f64`.
+fn reference_format(arithmetic: &[Arithmetic], table: &ExchangeTable) -> Result<Arithmetic, SplitError> {
+    if arithmetic.len() != table.parts {
+        return Err(SplitError::bad_input("arithmetic", format!("{} formats for {} parts", arithmetic.len(), table.parts)));
+    }
+    Ok(match arithmetic.first() {
+        Some(&first) if arithmetic.iter().all(|&a| a == first) => first,
+        _ => Arithmetic::F64,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn realtime_started(
+    arithmetic: &[Arithmetic],
     kind: &str,
     instance: &ProblemInstance,
     state: &BuiltinState,
@@ -343,14 +386,10 @@ fn realtime_started(
     let mut states: Vec<Vec<f64>> = Vec::with_capacity(steps as usize);
 
     if lbm {
-        let omega = 1.0 / instance.coefficients["tau"].reference.to_f64();
-        let collide = |pop: &[f64]| {
-            let mut out = [0.0; Q];
-            post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out);
-            out
-        };
+        let tau = instance.coefficients["tau"].reference.to_f64();
+        let collide = |p: usize, pop: &[f64]| arithmetic[p].collide(pop, arithmetic[p].omega(tau));
         let start: Vec<[f64; Q]> = base.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
-        let mut f: Vec<[f64; Q]> = initial.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
+        let mut f: Vec<[f64; Q]> = initial.chunks_exact(Q).enumerate().map(|(v, c)| <[f64; Q]>::try_from(c).expect("Q values").map(|x| arithmetic[part[v]].round(x))).collect();
         for step in first..first + steps {
             for (i, fl) in table.flows.iter().enumerate() {
                 let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u]).collect();
@@ -363,13 +402,13 @@ fn realtime_started(
                 mark(i, channels[i].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
                 for (k, &u) in fl.units.iter().enumerate() {
                     let pop = match &channels[i].latest {
-                        Some((_, payload)) => collide(&payload[k * Q..(k + 1) * Q]),
-                        None => collide(&start[u]),
+                        Some((_, payload)) => collide(fl.to, &payload[k * Q..(k + 1) * Q]),
+                        None => collide(fl.to, &start[u]),
                     };
                     halo[fl.to].insert(u, pop);
                 }
             }
-            let own: Vec<[f64; Q]> = f.iter().map(|p| collide(p)).collect();
+            let own: Vec<[f64; Q]> = f.iter().enumerate().map(|(v, p)| collide(part[v], p)).collect();
             let mut next = vec![[0.0f64; Q]; n];
             for v in 0..n {
                 next[v][0] = own[v][0];
@@ -409,10 +448,12 @@ fn realtime_started(
                 }
             }
         }
-        let mut cur = initial.to_vec();
-        let mut prev = if leapfrog { state.previous.clone() } else { initial.to_vec() };
+        // a unit's value in its own part's format
+        let own = |x: &[f64]| -> Vec<f64> { x.iter().zip(part).map(|(&x, &p)| arithmetic[p].round(x)).collect() };
+        let mut cur = own(initial);
+        let mut prev = if leapfrog { own(&state.previous) } else { cur.clone() };
         for step in first..first + steps {
-            let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
+            let ks = |r: Arithmetic, x: f64| if leapfrog && step == 0 { r.mul(0.5, r.round(x)) } else { r.round(x) };
             // 1. the higher-numbered parts send their border values
             for (i, fl) in table.flows.iter().enumerate() {
                 if cuts.iter().any(|c| c.3 == i) {
@@ -436,7 +477,8 @@ fn realtime_started(
                     None => base[theirs],
                 };
                 let (u_lo, u_hi) = if part[lo] == owner { (cur[lo], other_value) } else { (other_value, cur[hi]) };
-                let f = ks(k.up[lo][axis]) * (u_hi - u_lo);
+                let r = arithmetic[owner];
+                let f = r.flux(ks(r, k.up[lo][axis]), r.round(u_lo), r.round(u_hi));
                 owner_flux.insert((lo, hi), f);
                 outgoing[flux_flow].push(f);
             }
@@ -461,35 +503,37 @@ fn realtime_started(
             }
             // 4. the update, as in the exact run
             let face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
+                let r = arithmetic[part[me]];
                 if k.closed(lo, a) {
                     0.0
                 } else if part[lo] == part[hi] {
-                    ks(k.up[lo][a]) * (cur[hi] - cur[lo])
+                    r.flux(ks(r, k.up[lo][a]), cur[lo], cur[hi])
                 } else if part[me] == part[lo].min(part[hi]) {
                     owner_flux[&(lo, hi)]
                 } else {
-                    other_flux[&(lo, hi)]
+                    r.round(other_flux[&(lo, hi)])
                 }
             };
             let mut next = vec![0.0f64; n];
             for v in 0..n {
+                let r = arithmetic[part[v]];
                 let u = cur[v];
                 let mut acc = 0.0f64;
                 for a in 0..ndim {
                     let low = match neighbour(v, a, -1) {
                         Nb::Unit(w) if k.closed(w, a) => 0.0,
                         Nb::Unit(w) => -face(w, v, a, v),
-                        Nb::None if fixed => -(ks(k.own[v]) * (u - 0.0)),
+                        Nb::None if fixed => -r.flux(ks(r, k.own[v]), 0.0, u),
                         _ => 0.0,
                     };
                     let high = match neighbour(v, a, 1) {
                         Nb::Unit(w) => face(v, w, a, v),
-                        Nb::None if fixed => ks(k.own[v]) * (0.0 - u),
+                        Nb::None if fixed => r.flux(ks(r, k.own[v]), u, 0.0),
                         _ => 0.0,
                     };
-                    acc = if a == 0 { low + high } else { (acc + low) + high };
+                    acc = r.add(if a == 0 { low } else { r.add(acc, low) }, high);
                 }
-                next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
+                next[v] = r.advance(u, (leapfrog && step > 0).then(|| prev[v]), acc);
             }
             prev = cur;
             cur = next;

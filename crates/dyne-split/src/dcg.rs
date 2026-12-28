@@ -37,7 +37,7 @@
 //! it has one of the units; they are not in the units' `memory`. After it, also only when there are any, comes what
 //! the units that hold several values send ([`crate::coupling::Sends`]):
 //! `"sends":[{"src":U,"bytes":B,"readers":[[first,last],…]}]`, for such a unit one entry per set of values with the
-//! same readers.
+//! same readers, with `"passing":B` after the readers when B of its bytes only pass through the receiver.
 //! Last, only when there are any, the values that a run holds only for a time ([`crate::coupling::Held`]):
 //! `"held":[{"unit":U,"bytes":B,"first":P,"last":Q}]`, from position P to position Q of the run, both included. They
 //! are not in the units' `memory` either.
@@ -78,24 +78,18 @@ fn write_opt_str(out: &mut String, s: &Option<String>) {
     }
 }
 
-/// How long the text of a graph gets before it is handed over.
-const PIECE_BYTES: usize = 32 << 10;
-
-/// Gives the text written so far to `out` if it is longer than `most`.
-fn hand_over(text: &mut String, most: usize, out: &mut dyn FnMut(&str)) {
-    if text.len() > most {
-        out(text);
-        text.clear();
-    }
+fn write(g: &CouplingGraph, labels: bool) -> String {
+    write_in_pieces(g, labels, &mut |_| {})
 }
 
-fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
+/// Writes the text; after every unit and coupling `written` may take what is there and empty the string. Gives back
+/// what is left at the end.
+fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut String)) -> String {
     let mut o = String::new();
     // write! to a String cannot fail
     let _ = write!(o, "{{\"version\":{VERSION},\n\"fields\":[");
     for (i, f) in g.fields().iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
-        hand_over(&mut o, PIECE_BYTES, out);
         let _ = write!(o, "{{\"id\":{},\"reach\":", f.id);
         match f.reach {
             Reach::Finite { hops } => {
@@ -118,7 +112,6 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
     o.push_str("\n],\n\"units\":[");
     for (i, u) in g.units().iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
-        hand_over(&mut o, PIECE_BYTES, out);
         let _ = write!(
             o,
             "{{\"id\":{},\"field\":{},\"compute\":{},\"memory\":{},\"rate_hz\":\"{}\",\"pin\":",
@@ -148,11 +141,11 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
             write_opt_str(&mut o, &u.requires);
         }
         o.push('}');
+        written(&mut o);
     }
     o.push_str("\n],\n\"couplings\":[");
     for (i, c) in g.couplings().iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
-        hand_over(&mut o, PIECE_BYTES, out);
         let _ = write!(
             o,
             "{{\"src\":{},\"dst\":{},\"strength\":\"{}\",\"base\":\"{}\",\"factor\":\"{}\",\"timescale_s\":",
@@ -169,6 +162,7 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
             Timescale::Inf => o.push_str("\"inf\""),
         }
         let _ = write!(o, ",\"kind\":\"{}\",\"bytes\":{},\"raw\":{},\"span\":{}}}", c.kind.name(), c.bytes, c.raw, c.span);
+        written(&mut o);
     }
     // the blocks, only when there are any: a graph without blocks keeps the bytes it always had. The file form
     // says where the weights are; the canonical form (the hash) does not: a path is not part of a model
@@ -176,7 +170,6 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
         o.push_str("\n],\n\"blocks\":[");
         for (i, b) in g.blocks().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
-            hand_over(&mut o, PIECE_BYTES, out);
             o.push_str(&b.text(labels));
         }
     }
@@ -185,7 +178,6 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
         o.push_str("\n],\n\"shared\":[");
         for (i, w) in g.shared().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
-            hand_over(&mut o, PIECE_BYTES, out);
             let _ = write!(o, "{{\"bytes\":{},\"units\":[{}]}}", w.bytes, ranges_text(&w.units));
         }
     }
@@ -194,8 +186,12 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
         o.push_str("\n],\n\"sends\":[");
         for (i, e) in g.sends().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
-            hand_over(&mut o, PIECE_BYTES, out);
-            let _ = write!(o, "{{\"src\":{},\"bytes\":{},\"readers\":[{}]}}", e.src, e.bytes, ranges_text(&e.readers));
+            let _ = write!(o, "{{\"src\":{},\"bytes\":{},\"readers\":[{}]", e.src, e.bytes, ranges_text(&e.readers));
+            // only when there are any, as every later addition
+            if e.passing > 0 {
+                let _ = write!(o, ",\"passing\":{}", e.passing);
+            }
+            o.push('}');
         }
     }
     // and the values that are held only for a time
@@ -207,7 +203,7 @@ fn write(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
         }
     }
     o.push_str("\n]}\n");
-    hand_over(&mut o, 0, out);
+    o
 }
 
 fn ranges_text(ranges: &[(u64, u64)]) -> String {
@@ -216,27 +212,34 @@ fn ranges_text(ranges: &[(u64, u64)]) -> String {
 
 /// The `.dcg` text of a graph (with the fields' labels).
 pub fn to_text(g: &CouplingGraph) -> String {
-    let mut text = String::new();
-    write(g, true, &mut |piece| text.push_str(piece));
-    text
+    write(g, true)
 }
 
-/// [`to_text`] in pieces, one after another, for a graph whose text is not to be held in memory.
+/// [`to_text`] piece by piece, for a graph whose text is not to be held in memory: it is several times the graph.
 pub fn text_in_pieces(g: &CouplingGraph, out: &mut dyn FnMut(&str)) {
-    write(g, true, out);
+    pieces(g, true, out);
+}
+
+/// Hands the text over in pieces of about 64 KiB.
+fn pieces(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
+    let rest = write_in_pieces(g, labels, &mut |o| {
+        if o.len() >= 1 << 16 {
+            out(o);
+            o.clear();
+        }
+    });
+    out(&rest);
 }
 
 /// The canonical bytes of a graph's content: [`to_text`] without labels.
 pub fn canonical(g: &CouplingGraph) -> String {
-    let mut text = String::new();
-    write(g, false, &mut |piece| text.push_str(piece));
-    text
+    write(g, false)
 }
 
 /// The content hash: SHA-256 of [`canonical`], as 64 hexadecimal digits.
 pub fn sha256_hex(g: &CouplingGraph) -> String {
     let mut hash = crate::sha256::Sha256::new();
-    write(g, false, &mut |piece| hash.update(piece.as_bytes()));
+    pieces(g, false, &mut |text| hash.update(text.as_bytes()));
     hash.finish_hex()
 }
 
@@ -521,8 +524,9 @@ fn shared_of(v: &Value, i: usize) -> Result<crate::coupling::SharedWeights, Grap
 
 fn sends_of(v: &Value, i: usize) -> Result<crate::coupling::Sends, GraphError> {
     let place = format!("sends[{i}]");
-    members(v, &place, &["src", "bytes", "readers"])?;
-    Ok(crate::coupling::Sends { src: int(v, &place, "src")?, bytes: int(v, &place, "bytes")?, readers: ranges_in(v, &place, "readers")? })
+    members(v, &place, &["src", "bytes", "readers", "passing"])?;
+    let passing = if v.get("passing").is_some() { int(v, &place, "passing")? } else { 0 };
+    Ok(crate::coupling::Sends { src: int(v, &place, "src")?, bytes: int(v, &place, "bytes")?, readers: ranges_in(v, &place, "readers")?, passing })
 }
 
 fn held_of(v: &Value, i: usize) -> Result<crate::coupling::Held, GraphError> {
@@ -762,7 +766,11 @@ mod tests {
         assert!(refused(vec![first.clone(), first.clone(), second.clone()]).contains("same readers"));
         assert!(refused(vec![Sends::of_units(1, 4, [2])]).contains("no coupling"));
         assert!(refused(vec![Sends::of_units(9, 4, [2])]).contains("existing sending unit"));
-        assert!(refused(vec![Sends { src: 0, bytes: 4, readers: vec![(1, 1), (2, 2)] }]).contains("not touching"));
+        assert!(refused(vec![first.clone().with_passing(5), second.clone()]).contains("pass through"));
+        let part = plain.clone().with_sends(vec![first.clone().with_passing(3), second.clone()]).unwrap();
+        assert!(to_text(&part).contains("\"readers\":[[1,2]],\"passing\":3}"), "{}", to_text(&part));
+        assert_eq!(from_text(&to_text(&part)).unwrap(), part);
+        assert!(refused(vec![Sends { src: 0, bytes: 4, readers: vec![(1, 1), (2, 2)], passing: 0 }]).contains("not touching"));
     }
 
     #[test]
@@ -780,5 +788,15 @@ mod tests {
         for wrong in [vec![row(3, 8, 0, 1)], vec![row(0, 0, 0, 1)], vec![row(0, 8, 2, 1)], vec![row(0, 8, 0, 1), row(0, 4, 0, 1)]] {
             assert!(plain.clone().with_held(wrong.clone()).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn the_hash_is_that_of_the_whole_canonical_text() {
+        // long enough for several pieces
+        let units: Vec<crate::coupling::Unit> = (0..3000).map(|u| crate::coupling::Unit::new(u, 0, 1, u, crate::rational::Rational::ONE)).collect();
+        let links = (0..2999).map(|u| Coupling::new(u, u + 1, crate::rational::Rational::new(1, 3 + u as u128).unwrap(), Timescale::Inf, Kind::Info, 8)).collect();
+        let g = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, links).unwrap();
+        assert!(canonical(&g).len() > 5 << 16);
+        assert_eq!(sha256_hex(&g), crate::sha256::sha256_hex(canonical(&g).as_bytes()));
     }
 }

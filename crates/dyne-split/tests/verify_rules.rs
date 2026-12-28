@@ -121,3 +121,43 @@ fn a_run_that_sends_something_else_than_the_plan_says_is_an_error() {
     assert!(e.contains("REQ-EXC-2"), "{e}");
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
+
+/// What the plan promises is worked out again too: a promise made weaker is refused like one made stronger.
+#[test]
+fn the_guarantees_are_worked_out_again() {
+    use dyne_split::rational::Rational;
+    let tolerance = |p: &mut PartitionPlan| {
+        p.guarantees.equivalence = "tolerance".to_string();
+        p.guarantees.equivalence_tolerance = Rational::new(1, 2);
+    };
+    assert_eq!(rule_after("tolerance", tolerance), "REQ-EX-1");
+    assert_eq!(rule_after("status", |p| p.guarantees.stability.status = "unverified".to_string()), "REQ-ST-1");
+    assert_eq!(rule_after("evidence", |p| p.guarantees.stability.evidence[0].1 = "1/9".to_string()), "REQ-ST-1");
+    assert_eq!(rule_after("conservation", |p| p.guarantees.conservation.clear()), "REQ-SP-3");
+    assert_eq!(rule_after("form", |p| p.interfaces[0].exchange.form = dyne_split::plan::Form::Values), "REQ-SP-3");
+    assert_eq!(rule_after("halo", |p| p.interfaces[0].exchange.halo_width = 2), "REQ-EXC-1");
+    assert_eq!(rule_after("recovery", |p| p.guarantees.recovery = Some("approximate".to_string())), "REQ-HEAL-3");
+    assert_eq!(rule_after("target", |p| p.parts[0].target.1 = "f32".to_string()), "REQ-MAP-3");
+}
+
+#[test]
+fn a_tolerance_is_the_one_of_the_splits_settings() {
+    use dyne_split::rational::Rational;
+    let out = made("realtime", &["--mode", "realtime", "--set", "tolerance=1/50"]);
+    verify(&out).unwrap();
+    edit(&out.join("plan.json"), |p| p.guarantees.equivalence_tolerance = Rational::new(1, 2));
+    assert!(verify(&out).unwrap_err().to_json().contains("REQ-EX-2"));
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}
+
+/// Without its settings file a realtime plan is still checked as one of its mode, and the text says what was left
+/// out.
+#[test]
+fn unknown_settings_are_said_and_the_other_claims_are_checked() {
+    let out = made("unknown", &["--mode", "realtime", "--set", "deadline_s=1/10"]);
+    std::fs::remove_file(out.join("settings.txt")).unwrap();
+    assert!(verify(&out).unwrap().contains("not checked"));
+    edit(&out.join("plan.json"), |p| p.guarantees.equivalence = "bit_exact".to_string());
+    assert!(verify(&out).is_err());
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}
