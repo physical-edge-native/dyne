@@ -539,13 +539,17 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     Ok(rt)
 }
 
-/// What `healing.yaml` of an output directory says; the defaults (nothing saved, no error for a device without a
-/// fallback plan) for a directory made without self-healing.
-fn healing_of(dir: &Path, mode: &str) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
+/// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
+/// a device without a fallback plan, and the settings its `plan` was split with.
+fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
     let path = dir.join("healing.yaml");
     if !path.exists() {
-        let mut settings = PartitionSettings::default();
-        settings.mode = mode.to_string();
+        // the settings of the split, kept beside the plan when they are not the defaults
+        let kept = dir.join(crate::verify_rules::SETTINGS_FILE);
+        let text = if kept.exists() { Some(read(&kept)?) } else { None };
+        let settings = crate::verify_rules::split_settings(plan, text.as_deref())?.ok_or_else(|| {
+            SplitError::plan_invalid("REQ-HEAL-5", "input.config_sha256", std::format!("the plan was made with other settings than the defaults, and the directory does not say which ({} is missing); make it again with `dyne partition`", crate::verify_rules::SETTINGS_FILE))
+        })?;
         return Ok((HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }, settings, false));
     }
     let place = path.display().to_string();
@@ -709,7 +713,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         }
     }
     let (input, stepper, model, file_steps) = model_of(dir)?;
-    let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
+    let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan)?;
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
     let steps = args.steps.or(file_steps).ok_or_else(|| bad("--steps", "the number of steps is required for an input without one"))?;
     let device_yaml = dir.join("device.yaml");
@@ -961,7 +965,7 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
 /// not taken as finished then. The fallback plan ends that. If the state goes back to a save, those iterations are
 /// done again and count again.
 fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs, rt: Runtime, mut heal: HealSettings) -> Result<String, SplitError> {
-    let (made_with, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
+    let (made_with, settings, prepared_with_healing) = healing_of(dir, plan)?;
     // how the directory was made says what was prepared, the runtime file the times
     heal.recovery = made_with.recovery;
     heal.checkpoint_interval = made_with.checkpoint_interval;

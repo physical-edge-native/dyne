@@ -568,3 +568,32 @@ fn the_traffic_of_a_calm_run_is_the_ordinary_runs() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// An output directory made with settings and without a self-healing option: a run under self-healing splits again
+/// with the settings of its plan, not with the defaults.
+#[test]
+fn a_run_uses_the_settings_the_directory_was_split_with() {
+    let dir = scratch("settings");
+    std::fs::write(dir.join("device.yaml"), "networks:\n  - {id: cable, kind: wired, latency_s: 0.0005, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu, flops: 3e9}\n  - {id: c, class: cpu}\n").unwrap();
+    let poisson = "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n";
+    let hash = |t: &str| t.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    std::fs::write(dir.join("clock.yaml"), "step_s: 0.01\n").unwrap();
+    for (name, problem, options) in [
+        ("latency", HEAT, &["--mode", "realtime", "--set", "latency_factor=1", "--set", "tolerance=1/100"][..]),
+        ("balance", HEAT, &["--set", "parts=auto", "--set", "memory_share=1/2"]),
+        ("solve", poisson, &["--set", "solve_tolerance=1/1000", "--set", "solve_max_exchanges=5000"]),
+    ] {
+        std::fs::write(dir.join("problem.toml"), problem).unwrap();
+        let out = dir.join(name);
+        ok(&[&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out)][..], options].concat());
+        assert!(out.join("settings.txt").exists() && !out.join("healing.yaml").exists());
+        let plain = ok(&["run", s(&out)]);
+        let healed = ok(&["run", s(&out), "--runtime", s(&dir.join("clock.yaml"))]);
+        assert_eq!(hash(&healed), hash(&plain), "{name}");
+        // settings that are not the plan's are found out
+        let file = out.join("settings.txt");
+        std::fs::write(&file, read(&file).replace("1/", "2/")).unwrap();
+        fails(&["run", s(&out), "--runtime", s(&dir.join("clock.yaml"))], "E_PLAN_INVALID");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

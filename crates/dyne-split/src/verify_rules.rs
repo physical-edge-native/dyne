@@ -74,6 +74,20 @@ fn settings_of(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<Settin
     Ok(Some(settings))
 }
 
+/// The settings to split an output directory's input again with, so that it gives its `plan`: those of `file` (the
+/// content of [`SETTINGS_FILE`], if the directory has one), or the defaults of the plan's mode; `None` when neither
+/// has the plan's hash. What the plan itself shows is taken from it: whether units were left out, and whether a
+/// stability that is not verified was accepted. `E_PLAN_INVALID` for a file that is not the plan's.
+pub fn split_settings(plan: &PartitionPlan, file: Option<&str>) -> Result<Option<PartitionSettings>, SplitError> {
+    let Some(matcher) = settings_of(plan, file)? else { return Ok(None) };
+    let mut settings = PartitionSettings { mode: plan.mode.clone(), matcher, allow_suspended: !plan.suspended.is_empty(), allow_unverified: plan.guarantees.stability.status == "unverified", ..PartitionSettings::default() };
+    for line in file.unwrap_or("").lines().skip(1).filter(|l| !l.is_empty()) {
+        let (key, value) = line.split_once('=').ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", SETTINGS_FILE, format!("{line:?} is not KEY=VALUE")))?;
+        settings.set(key, value)?;
+    }
+    Ok(Some(settings))
+}
+
 /// The rule an evaluation's error is about.
 fn rule_of(code: ErrorCode) -> &'static str {
     match code {
