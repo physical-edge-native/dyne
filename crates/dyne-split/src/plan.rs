@@ -1106,7 +1106,7 @@ pub fn build_plan_with_means(
     Ok(PlanFiles { plan, artifacts })
 }
 
-/// The name of the basis of the figures of a plan whose field is solved by iteration ([`state_iteration_basis`]).
+/// The name of the basis of the figures of a plan whose field is solved by iteration (decision `REQ-TRAF-1`).
 pub const ONE_ITERATION: &str = "one_iteration_per_step";
 
 /// For a plan with a field solved by iteration: states on what basis its figures per second are (one iteration per
