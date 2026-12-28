@@ -89,9 +89,10 @@
 //! `--stats FILE` also writes the run as JSON ([`RunReport::stats_json`]): the final value of every unit and
 //! what every interface exchanged.
 //!
-//! The devices' number formats are read from the directory's `resource.yaml`. Another equation with a part on a
-//! fixed-point device stops with `E_MODE_UNSUPPORTED` (its error has no bound here); a network runs in its own data
-//! type on every device.
+//! The devices' number formats are the plan's. `heat`, `wave`, `vibration` and `lbm` run in `f32` when all devices
+//! compute in it, compared with one device in `f32`; in the mode `realtime` every part computes in its own of `f32`
+//! and `f64`, and `heat` in fixed point too. Every other combination stops with `E_MODE_UNSUPPORTED`, naming the
+//! device ([`crate::formats`]). A network runs in its own data type on every device.
 //!
 //! Initial values are the problem file's `[initial] pattern`; for `lbm` the density is `1 + 0.01 × pattern`, at
 //! rest. A graph given directly and a joint tree have no arithmetic here: `run` stops with `E_MODE_UNSUPPORTED`.
@@ -1211,8 +1212,18 @@ pub(crate) fn verify_to_run(dir: &Path) -> Result<String, SplitError> {
 
 /// [`verify`] on an output directory whose plan and graph are read already; `to_run`: see [`verify_to_run`].
 fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitError> {
+    // a model of message passing divided with its weights may have more places than the graph it was split on has
+    // units (points that follow their nearest vertex): its plan counts places
+    let places = if crate::sn::inherit::is_inherited(dir) {
+        let (_, program, _) = crate::sn::inherit::read_dir(dir)?;
+        Some(program.vertex_spaces().iter().map(|&s| program.spaces[s].rows).sum::<usize>()).filter(|&n| n != out.graph.len())
+    } else {
+        None
+    };
     if out.blocks_only {
         crate::dense_stream::verify_plan(&out.graph, &out.plan)?;
+    } else if let Some(n) = places {
+        out.plan.part_of_units(n)?;
     } else {
         out.plan.verify(&out.demand)?;
     }
@@ -1265,13 +1276,13 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
         }
     }
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
-    let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
+    let expanded_graph = if out.blocks_only || places.is_some() { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
     let settings = if settings_path.exists() { Some(read_text(&settings_path)?) } else { None };
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
     let problem = if dir.join("problem.toml").exists() { Some(crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?) } else { None };
     let source = source_of(dir, out, problem.as_ref())?;
-    let reconstructs = dir.join("healing.yaml").exists() && crate::heal_cmd::reconstructs(dir, &out.plan.mode)?;
+    let reconstructs = dir.join("healing.yaml").exists() && crate::heal_cmd::reconstructs(dir, &out.plan)?;
     let training = if out.plan.task == "train" && dir.join(TASK_FILE).exists() {
         let (options, _) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
         Some(options.into_iter().find(|(k, _)| k == "--train-guarantee").map_or("bit_exact".to_string(), |(_, v)| v))
@@ -1623,6 +1634,17 @@ fn run_read(dir: &Path, out: &Output, settings: &RunSettings) -> Result<RunRepor
         if report.solve.is_some() {
             let one: Vec<_> = report.measured.iter().map(|&(i, from, to, bytes, n)| (i, from, to, bytes, n.min(1))).collect();
             crate::verify_rules::exchanged_as_planned(&out.plan, &one, &expected(1)?)?;
+        } else if out.plan.parts.iter().any(|p| p.target.1.starts_with('q')) {
+            // a run with parts in fixed point exchanges values both ways (`fixed_run`) where the plan counts one flux
+            // per face: an interface may carry less than the plan states, never more
+            let planned: Vec<_> = expected(report.steps)?;
+            let sum = |list: &[(usize, usize, usize, u64, u64)], i: usize, from: usize| list.iter().filter(|m| (m.0, m.1) == (i, from)).map(|m| m.3 as u128 * m.4 as u128).sum::<u128>();
+            for &(i, from, ..) in &report.measured {
+                let (sent, stated) = (sum(&report.measured, i, from), sum(&planned, i, from));
+                if sent > stated {
+                    return Err(SplitError::plan_invalid("REQ-EXC-2", format!("interfaces[{i}]"), format!("the run sent {sent} bytes from part {from}, more than the {stated} the plan's settings give")));
+                }
+            }
         } else {
             crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
         }
@@ -1934,6 +1956,42 @@ impl<'a> Ways<'a> {
     }
 }
 
+/// The fixed-point format of every unit's device (`None`: floating point); a problem has no data type of its own,
+/// so the device's counts.
+fn unit_formats(plan: &PartitionPlan, units: usize, fixed: &[(String, Q)]) -> Vec<Option<Q>> {
+    let mut formats = vec![None; units];
+    for part in &plan.parts {
+        if let Some((_, q)) = fixed.iter().find(|(id, _)| *id == part.device) {
+            for unit in part.units.iter().flat_map(|&(a, b)| a..=b) {
+                formats[unit as usize] = Some(*q);
+            }
+        }
+    }
+    formats
+}
+
+/// What every part computes in, for the report of a run with parts in fixed point.
+fn formats_text(plan: &PartitionPlan) -> String {
+    let names: Vec<String> = plan.parts.iter().map(|p| format!("part {} on {}: {}", p.id, p.device, p.target.1)).collect();
+    format!("number formats: {}\n", names.join("; "))
+}
+
+/// The bound of the fixed-point conversion after `steps` steps, with what it assumes (24.1 item 13).
+fn bound_text(model: &crate::fixed_run::MixedDiffusion, steps: u64) -> Result<String, SplitError> {
+    Ok(format!(
+        "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
+        model.error_bound(steps)?,
+        model.magnitude(),
+        model.recorded_bound(steps)
+    ))
+}
+
+/// Why that bound proves nothing, when it is not smaller than the values it is about.
+fn useless_bound(model: &crate::fixed_run::MixedDiffusion, steps: u64) -> Result<Option<String>, SplitError> {
+    let (bound, size) = (model.error_bound(steps)?, model.magnitude());
+    Ok((bound >= size).then(|| format!("the bound {bound:e} is not smaller than the assumed magnitude of the values {size:e}, so it says nothing about how good the result is; a format with more bits after the point has a smaller one")))
+}
+
 /// Per flow of `table`: [`Ways::message`] between the two parts' devices.
 fn lateness(plan: &PartitionPlan, table: &crate::exec::ExchangeTable, ways: &Ways, dt: Rational) -> Result<(Vec<Rational>, Vec<Rational>), SplitError> {
     let times = table.flows.iter().map(|f| ways.message(&plan.parts[f.from].device, &plan.parts[f.to].device, plan.parts[f.from].compute, dt));
@@ -2033,17 +2091,30 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
-    let arithmetic = crate::formats::floats(plan, &format!("the realtime run of \"{}\"", pf.kind))?;
+    let formats = crate::formats::problem_run(plan, &pf.kind)?;
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
     // the tolerance is the plan's (guarantees.equivalence.tolerance); a plan without one has the run's default
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
     let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
-    let run = crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?;
+    let mut conversion = String::new();
+    let run = match formats {
+        crate::formats::Formats::WithFixed => {
+            let model = crate::fixed_run::MixedDiffusion::new(pf, unit_formats(plan, n, &fixed_devices(resource_yaml)?))?;
+            conversion = formats_text(plan) + &bound_text(&model, steps)?;
+            if let Some(why) = useless_bound(&model, steps)? {
+                conversion += &format!("{why}\n");
+            }
+            conversion += "the bound is of the conversion alone: against the same run, with the same messages, in 64-bit floating point\n";
+            crate::realtime_run::run_heat_realtime_fixed(&model, &pf.instance, &initial, &table, steps, &options)?
+        }
+        crate::formats::Formats::Floats(arithmetic) => crate::realtime_run::run_builtin_realtime_in(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options)?,
+    };
     let values = run.states.last().cloned().unwrap_or(initial);
     let values_sha256 = digest(&values);
     let mut text = format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
+    text += &conversion;
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
@@ -2086,31 +2157,20 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let mut text = String::new();
     let (values, steps, measured, equal);
     let mut fixed_check: Option<bool> = None;
+    // why the bound of a fixed-point run proves nothing, when it does not
+    let mut no_bound: Option<String> = None;
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
-        let what = format!("the run of \"{}\"", pf.kind);
-        let mut arithmetic = crate::builtin_run::Arithmetic::F64;
-        if fixed.is_empty() && matches!(pf.kind.as_str(), "heat" | "wave" | "vibration" | "lbm") {
-            arithmetic = crate::formats::one_float(plan, &what)?;
-        } else {
-            crate::formats::check(plan, &what, "f64 or fixed point", &|n| matches!(n, crate::device_map::Numeric::F64 | crate::device_map::Numeric::Fixed { .. }))?;
-        }
+        let arithmetic = match crate::formats::problem_run(plan, &pf.kind)? {
+            crate::formats::Formats::Floats(all) => all.first().copied().unwrap_or_default(),
+            crate::formats::Formats::WithFixed => crate::builtin_run::Arithmetic::F64,
+        };
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
         text += &format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
-        // the number format of every unit's device; a problem has no data type of its own, so the device's counts
-        let mut formats: Vec<Option<Q>> = vec![None; out.graph.len()];
-        for part in &out.plan.parts {
-            if let Some((_, q)) = fixed.iter().find(|(id, _)| *id == part.device) {
-                for &(a, b) in &part.units {
-                    for unit in a..=b {
-                        formats[unit as usize] = Some(*q);
-                    }
-                }
-            }
-        }
+        let formats = unit_formats(&out.plan, out.graph.len(), fixed);
         match pf.kind.as_str() {
             _ if formats.iter().any(Option::is_some) => {
                 // parts on fixed-point devices: the converted step, compared by its bound (see `fixed_run`)
@@ -2118,16 +2178,12 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 let problem = out.demand.problem();
                 let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
                 let bound = model.error_bound(steps)?;
-                let names: Vec<String> = out.plan.parts.iter().map(|p| format!("part {} on {}: {}", p.id, p.device, fixed.iter().find(|(id, _)| *id == p.device).map_or("f64".to_string(), |(_, q)| q.name()))).collect();
-                text += &format!("number formats: {}\n", names.join("; "));
-                text += &format!(
-                    "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {bound:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
-                    model.magnitude(),
-                    model.recorded_bound(steps)
-                );
+                text += &formats_text(&out.plan);
+                text += &bound_text(&model, steps)?;
                 if !bound.is_finite() {
                     return Err(SplitError::mode_unsupported("exact", format!("the fixed-point format is too coarse for {steps} steps: the difference from floating point has no finite bound")));
                 }
+                no_bound = useless_bound(&model, steps)?;
                 fixed_check = if settings.verify_single {
                     let floating = crate::exec::run_table_single(&problem, &table, &model.floating(), steps).map_err(exec_error)?;
                     let again = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
@@ -2301,8 +2357,14 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     for (interface, from, to, bytes, exchanges) in &measured {
         text += &format!("interface {interface}, part {from} to part {to}: {exchanges} exchanges of {bytes} bytes\n");
     }
+    if let (Some(why), None) = (&no_bound, fixed_check) {
+        text += &format!("{why}\n");
+    }
     if let Some(e) = fixed_check {
-        text += &format!("within the bound of the fixed-point conversion: {}\n", yes(e));
+        text += &match no_bound {
+            Some(why) => format!("within the bound of the fixed-point conversion: {}, but {why}\n", yes(e)),
+            None => format!("within the bound of the fixed-point conversion: {}\n", yes(e)),
+        };
     } else if let Some(e) = equal {
         if out.plan.global.is_some() {
             // another iteration than on one device: not the same bits (the plan's equivalence is a tolerance)
@@ -2744,6 +2806,11 @@ pub fn partition_settings(options: &[(&str, &str)], set: &[&str]) -> Result<Part
     Ok(settings)
 }
 
+/// The error of a solve that used up its iterations: what it has is not the solution the plan promises.
+fn not_converged(text: &str) -> SplitError {
+    SplitError::mode_unsupported("exact", format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
+}
+
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.
 pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("usage: {USAGE}"));
@@ -2859,6 +2926,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
             }
+            if let Input::Problem { file, .. } = &input {
+                text += &crate::formats::note(&part.plan, &file.kind);
+            }
             Ok(text + &crate::part_module::modules_text(&part))
         }
         "train" => {
@@ -2926,6 +2996,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 verify_to_run(&dir)?;
             }
             let text = crate::heal_cmd::run(&dir, &args)?;
+            if text.contains("residual within the plan's tolerance: NO") {
+                return Err(not_converged(&text));
+            }
             if text.contains("bit for bit: NO") {
                 return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
             }
@@ -2959,6 +3032,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // the statistics are written whatever the comparison says: they are what was run
             if let Some(stats) = option("--stats") {
                 crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
+            }
+            if report.solve.as_ref().is_some_and(|s| !s.converged) {
+                return Err(not_converged(&report.text));
             }
             if report.equal_to_single == Some(false) {
                 let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };

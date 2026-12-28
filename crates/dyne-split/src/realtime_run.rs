@@ -311,6 +311,72 @@ pub fn run_builtin_realtime_step_in(
     Ok((run, RealtimeState { state: after, base: state.base.clone(), channels }))
 }
 
+/// The realtime run of a heat problem whose parts are not all in floating point (REQ-EX-2, REQ-MAP-3): every unit
+/// computes `model`'s step in its device's format, from the newest values that have arrived; before any has, from
+/// the initial ones. A message carries the values of the flow's units. The state is compared with the run on one
+/// device in `f64` ([`run_builtin_single`](crate::builtin_run::run_builtin_single)), so the error holds the
+/// conversion to fixed point as well as the late messages.
+#[cfg(feature = "std")]
+pub fn run_heat_realtime_fixed(
+    model: &crate::fixed_run::MixedDiffusion,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<RealtimeRun, SplitError> {
+    use crate::exec::VertexModel;
+    let reference = run_builtin_single_in(Arithmetic::F64, "heat", instance, initial, steps)?;
+    run_builtin("heat", instance, initial, Some(table), steps.min(1))?;
+    let n = initial.len();
+    let mut cur: Vec<f64> = (0..n).map(|v| model.init(v)).collect();
+    // what every part last received: before the first message, the initial values it was given
+    let mut known: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
+    for f in &table.flows {
+        known[f.to].extend(f.units.iter().map(|&u| (u, cur[u])));
+    }
+    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+    let mut deliveries: Vec<Delivery> = table
+        .flows
+        .iter()
+        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
+        .collect();
+    let mut stale_run = vec![0u64; table.flows.len()];
+    let mut states = Vec::with_capacity(steps as usize);
+    for step in 0..steps {
+        for (i, f) in table.flows.iter().enumerate() {
+            let (channel, d) = (&mut channels[i], &mut deliveries[i]);
+            d.sent += 1;
+            match (options.arrival)(i, step) {
+                None => d.lost += 1,
+                Some(a) if a < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {a}"))),
+                Some(a) => {
+                    d.late += u64::from(a > step);
+                    channel.pending.push((a, step, f.units.iter().map(|&u| cur[u]).collect()));
+                }
+            }
+            channel.deliver(step);
+            if let Some((_, payload)) = &channel.latest {
+                known[f.to].extend(f.units.iter().copied().zip(payload.iter().copied()));
+            }
+            if channel.latest.as_ref().is_some_and(|(s, _)| *s == step) {
+                stale_run[i] = 0;
+            } else {
+                stale_run[i] += 1;
+                d.stale_steps += 1;
+                d.longest_stale_run = d.longest_stale_run.max(stale_run[i]);
+            }
+        }
+        // the table delivers every value a part reads: checked by the exact step above
+        cur = (0..n).map(|v| model.update(v, step, &cur[v], &|u| if table.part[u] == table.part[v] { cur[u] } else { known[table.part[v]][&u] })).collect();
+        states.push(cur.clone());
+    }
+    let error: Vec<f64> = states.iter().zip(&reference).map(|(x, r)| relative_l2(x, r)).collect();
+    let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
+    let final_error = error.last().copied().unwrap_or(0.0);
+    Ok(RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within: final_error <= options.tolerance, deliveries })
+}
+
 /// The format of the reference run on one device: the parts' when it is the same for all, else `f64`.
 fn reference_format(arithmetic: &[Arithmetic], table: &ExchangeTable) -> Result<Arithmetic, SplitError> {
     if arithmetic.len() != table.parts {

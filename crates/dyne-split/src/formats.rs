@@ -11,6 +11,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use std::format;
+use std::string::String;
 use std::vec::Vec;
 
 use crate::builtin_run::Arithmetic;
@@ -25,9 +26,10 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
         let numeric = Numeric::from_name(name)
             .ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{}].target.numeric", part.id), format!("`{name}` is not a number format")))?;
         if !computes(numeric) {
+            let kind = if matches!(numeric, Numeric::Fixed { .. }) { " (a fixed-point format)" } else { "" };
             return Err(SplitError::mode_unsupported(
                 plan.mode.clone(),
-                format!("the device `{}` (part {}) computes in {name}, and {what} computes in {formats}; a run in another format would not give this device's values", part.device, part.id),
+                format!("the device `{}` (part {}) computes in {name}{kind}, and {what} computes in {formats}; a run in another format would not give this device's values. To run this split here, state `numeric: f64` for the device in the device map and split again; the plan itself is valid for the device", part.device, part.id),
             ));
         }
     }
@@ -68,4 +70,46 @@ pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitEr
         ));
     }
     Ok(first)
+}
+
+/// What the parts of a plan compute in, for its run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Formats {
+    /// Every part in floating point: one format per part. An exact run has the same for all.
+    Floats(Vec<Arithmetic>),
+    /// The heat step with parts in fixed point, the others in `f64`.
+    WithFixed,
+}
+
+/// The formats `dyne run` runs the plan of a built-in problem (`kind`) in, or why it has no run in the formats of
+/// the plan's parts: the one place that says it, for the run and for the note `dyne partition` prints ([`note`]).
+pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Formats, SplitError> {
+    let realtime = plan.mode == "realtime";
+    let what = format!("the {}run of \"{kind}\"", if realtime { "realtime " } else { "" });
+    // (fixed point needs a bound of its error, which only the explicit heat step has)
+    if kind == "heat" && plan.parts.iter().any(|p| matches!(Numeric::from_name(&p.target.1), Some(Numeric::Fixed { .. }))) {
+        check(plan, &what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?;
+        return Ok(Formats::WithFixed);
+    }
+    if !matches!(kind, "heat" | "wave" | "vibration" | "lbm") {
+        check_f64(plan, &what)?;
+        return floats(plan, &what).map(Formats::Floats);
+    }
+    if !realtime {
+        one_float(plan, &what)?;
+    }
+    floats(plan, &what).map(Formats::Floats)
+}
+
+/// What `dyne partition` says when `dyne run` will not run the plan of a problem of `kind`; empty otherwise.
+pub fn note(plan: &PartitionPlan, kind: &str) -> String {
+    let Err(e) = problem_run(plan, kind) else { return String::new() };
+    let reason = match &e.details {
+        crate::error::Json::Object(o) => match o.get("reason") {
+            Some(crate::error::Json::Str(s)) => s.clone(),
+            _ => e.message.clone(),
+        },
+        _ => e.message.clone(),
+    };
+    format!("note: `dyne run` cannot run this plan: {reason}\n")
 }
