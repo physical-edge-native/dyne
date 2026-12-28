@@ -1283,7 +1283,7 @@ impl<'g> State<'g> {
             // every device reads the rows of `a` and the columns of `b` its elements are computed from, once
             // (one bit per line and device that has read it: a weight is the right side of every batch, and reading a line
             // again changes nothing)
-            let words = self.split.as_ref().map_or(0, |s| s.words);
+            let words = self.split.as_ref().map_or(0, |s| s.nd.div_ceil(64));
             let bits = |batches: &[u32], lines: usize| vec![0u64; batches.iter().max().map_or(0, |&m| m as usize + 1) * lines * words];
             let mut seen = [bits(ba, *rows), bits(bb, *cols)];
             let mut readers: Vec<u32> = Vec::new();
