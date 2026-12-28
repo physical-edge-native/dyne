@@ -348,3 +348,55 @@ devices:
     let e = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &budget, &PlanOptions::default()).err().expect("must stop");
     assert_eq!(e.code.as_str(), "E_INFEASIBLE_POWER");
 }
+
+/// A graph given directly may say that a field is the global component: its units go to one device together,
+/// are in no part and outside the balance, and the plan lists them (24.1 item 8).
+#[test]
+fn a_field_with_the_role_global_becomes_the_plans_global_component() {
+    use dyne_split::coupling::{Coupling, CouplingGraph, Field, FieldRole, Kind, Reach, Timescale, Unit};
+    use dyne_split::plan::{partition_graph, PartitionPlan, Provenance};
+    // a chain of 8 units, and one unit of a global field that reads all of them and is read by all
+    let mut global = Field::new(1, Reach::Global);
+    global.role = FieldRole::Global;
+    let fields = vec![Field::new(0, Reach::Finite { hops: 1 }), global];
+    let mut units: Vec<Unit> = (0..8).map(|u| Unit::new(u, 0, 1000, 64, r(100, 1))).collect();
+    units.push(Unit::new(8, 1, 50_000, 64, r(100, 1)));
+    let mut couplings = Vec::new();
+    for u in 0..8u64 {
+        if u > 0 {
+            couplings.push(Coupling::new(u, u - 1, r(1, 1), Timescale::Inf, Kind::Flux, 8));
+        }
+        if u < 7 {
+            couplings.push(Coupling::new(u, u + 1, r(1, 1), Timescale::Inf, Kind::Flux, 8));
+        }
+        couplings.push(Coupling::new(u, 8, r(1, 1), Timescale::Inf, Kind::Info, 8));
+        couplings.push(Coupling::new(8, u, r(1, 1), Timescale::Inf, Kind::Info, 8));
+    }
+    let graph = CouplingGraph::new(fields, units, couplings).unwrap();
+    let devices = DeviceMapInput::from_yaml(ROOM).unwrap();
+    for parts in ["all", "auto"] {
+        let mut settings = Settings::default();
+        settings.set("parts", parts).unwrap();
+        let p = partition_graph(&graph, &devices, &settings, &Provenance::direct(), &PlanOptions::default()).unwrap();
+        let g = p.plan.global.clone().expect("a global component");
+        assert_eq!((g.kind.as_str(), g.units.clone(), g.fields.clone(), g.summary_dimension), ("global_field", vec![(8, 8)], vec![1], 1));
+        // the chain's units are in the parts, the global unit in none; the heavy global unit does not count in the balance
+        let in_parts: Vec<u64> = p.plan.parts.iter().flat_map(|x| x.units.iter().flat_map(|&(a, b)| a..=b)).collect();
+        assert_eq!(in_parts.len(), 8);
+        assert!(!in_parts.contains(&8));
+        if parts == "all" {
+            assert!(p.plan.parts.iter().all(|x| x.units.iter().map(|&(a, b)| b - a + 1).sum::<u64>() == 2), "{:?}", p.plan.parts);
+        }
+        assert_eq!(p.plan.kind, "structure_native");
+        assert!(p.plan.structure_native.global_model);
+        assert!(p.plan.traffic.total.summary > r(0, 1) || p.plan.parts.len() == 1);
+        let text = p.plan.to_json();
+        assert!(text.contains(r#""units":[[8,8]]"#), "{text}");
+        assert_eq!(PartitionPlan::from_json(&text).unwrap(), p.plan);
+        p.plan.verify(&p.demand).unwrap();
+        // the table exchanges nothing with the global unit: it is on one more part
+        let table = p.plan.exchange_table(&p.demand).unwrap();
+        assert_eq!(table.part[8], p.plan.parts.len());
+        assert!(table.flows.iter().all(|f| !f.units.contains(&8)));
+    }
+}

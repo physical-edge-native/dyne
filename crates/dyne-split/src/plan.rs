@@ -287,6 +287,9 @@ pub struct PlanGlobal {
     pub bytes_per_part: u64,
     /// The path from each part's device to the global component's device, by identifiers.
     pub links: Vec<Vec<String>>,
+    /// For a graph whose fields say `role: global` themselves: the units of those fields, as inclusive ranges.
+    /// They are on `device`, in no part, and outside the balance. Empty otherwise; written only when not empty.
+    pub units: Vec<(u64, u64)>,
     /// For a global model that is a file of its own ([`crate::sn`]): the file, its hash, and how it serves a
     /// domain of another size (`size_free` or `retrained`). `None` otherwise; written only when present.
     pub artifact: Option<String>,
@@ -802,6 +805,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
             per_step: "each_iteration".to_string(),
             bytes_per_part: bytes,
             links,
+            units: Vec::new(),
             artifact: None,
             artifact_sha256: None,
             form: None,
@@ -1451,6 +1455,9 @@ impl PartitionPlan {
                 ("bytes_per_part", J::Num(g.bytes_per_part as u128)),
                 ("links", J::Arr(g.links.iter().map(|l| J::Arr(l.iter().map(|d| J::s(d.clone())).collect())).collect())),
                 ];
+                if !g.units.is_empty() {
+                    members.push(("units", ranges_json(&g.units)));
+                }
                 for (key, value) in [("artifact", &g.artifact), ("artifact_sha256", &g.artifact_sha256), ("form", &g.form)] {
                     if let Some(v) = value {
                         members.push((key, J::s(v.clone())));
@@ -1630,10 +1637,40 @@ impl PartitionPlan {
             }
             part[u] = self.parts.len();
         }
+        // so do the units of a global component that the graph names itself
+        for &(a, b) in self.global.iter().flat_map(|g| g.units.iter()) {
+            for u in a..=b {
+                let u = u as usize;
+                if u >= units || part[u] != usize::MAX {
+                    return Err(SplitError::plan_invalid("REQ-PLAN-1", "global.units", format!("the global unit {u} is outside the graph or in a part")));
+                }
+                part[u] = self.parts.len();
+            }
+        }
         if let Some(u) = part.iter().position(|&p| p == usize::MAX) {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part")));
         }
         Ok(part)
+    }
+
+    /// The part of every unit, `usize::MAX` for a unit that is in none.
+    fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
+        let mut part = vec![usize::MAX; units];
+        for p in &self.parts {
+            for &(a, b) in &p.units {
+                for u in a..=b {
+                    if (u as usize) < units {
+                        part[u as usize] = p.id;
+                    }
+                }
+            }
+        }
+        part
+    }
+
+    /// Whether some units are in no part: suspended ones, or those of a global component the graph names.
+    pub fn has_units_outside_parts(&self) -> bool {
+        !self.suspended.is_empty() || self.global.as_ref().is_some_and(|g| !g.units.is_empty())
     }
 }
 
@@ -1647,9 +1684,9 @@ impl PartitionPlan {
     /// period delivers the value before it is read.
     pub fn exchange_table(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
         use crate::exec::{ExchangeTable, Flow as TableFlow};
-        if !self.suspended.is_empty() {
-            // the table of the units that are computed, with the suspended ones on one more part that exchanges
-            // nothing
+        if self.has_units_outside_parts() {
+            // the table of the units that are computed, with the suspended ones (and those of a global component
+            // the graph names) on one more part that exchanges nothing
             return crate::suspend::exchange_table(self, demand);
         }
         let n = demand.units.len();
@@ -1848,6 +1885,13 @@ pub fn partition_graph(
     options: &PlanOptions,
 ) -> Result<Partitioned, SplitError> {
     // the observed state if the split is made again while running, else the map with its blanks filled
+    // fields that say `role: global` are the global component: their units go to one device together, are in
+    // no part and outside the balance; the rest is split as usual
+    let global_ids = graph.global_fields();
+    let global_units: Vec<u64> = graph.units().iter().filter(|u| global_ids.contains(&u.field)).map(|u| u.id).collect();
+    if !global_units.is_empty() {
+        return partition_with_global_units(graph, devices, settings, provenance, options, &global_ids, &global_units);
+    }
     // with a power budget or a weight on energy, the paths of least power are recorded and may be used
     let power = settings.power_budget_w.is_some() || !settings.energy_weight.is_zero();
     let resource = devices.resource()?.with_power_paths(power);
@@ -1904,6 +1948,135 @@ pub fn partition_graph(
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, resource_yaml, matching, demand, supply })
+}
+
+/// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
+/// usual; the global units are placed together on the device from which the parts are reached soonest (the
+/// largest latency to a part's device is smallest; then the fastest device, then the first), which must have
+/// the memory for them. The plan lists them in `global.units`; what the parts send them and get back is the
+/// summary and the correction. `matching` in the result is the matching of the other units, in their own
+/// numbering; `demand` is the whole graph's.
+fn partition_with_global_units(
+    graph: &crate::coupling::CouplingGraph,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    provenance: &Provenance,
+    options: &PlanOptions,
+    global_ids: &[crate::coupling::FieldId],
+    global_units: &[u64],
+) -> Result<Partitioned, SplitError> {
+    let leave: Vec<crate::heal::Suspended> = global_units.iter().map(|&u| crate::heal::Suspended { unit: u, reason: "global".to_string(), text: String::new() }).collect();
+    let (rest, old) = crate::suspend::without(graph, &leave)?;
+    let mut out = partition_graph(&rest, devices, settings, provenance, options)?;
+    crate::suspend::lift_plan(&mut out.plan, &old, &[], graph);
+    let supply = &out.supply;
+    let nparts = out.plan.parts.len();
+    let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
+    // the memory the global units need, and what each part sends them and reads from them (a unit once)
+    let is_global = |u: u64| global_units.binary_search(&u).is_ok();
+    let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum();
+    let part = out.plan.part_of_units_partial(graph.len());
+    let mut up: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
+    let mut down: Vec<alloc::collections::BTreeMap<u64, u64>> = vec![Default::default(); nparts];
+    for c in graph.couplings() {
+        match (is_global(c.src), is_global(c.dst)) {
+            (false, true) => {
+                let e = up[part[c.src as usize]].entry(c.src).or_insert(0);
+                *e = (*e).max(c.bytes);
+            }
+            (true, false) => {
+                let e = down[part[c.dst as usize]].entry(c.src).or_insert(0);
+                *e = (*e).max(c.bytes);
+            }
+            _ => {}
+        }
+    }
+    let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
+    for (d, dev) in supply.devices.iter().enumerate() {
+        let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+        let held: u64 = out.matching.parts.iter().filter(|p| p.device == d).map(|p| p.memory_bytes).sum();
+        if !dev.alive || held.saturating_add(needed) > limit {
+            continue;
+        }
+        let mut worst = 0u128;
+        let mut reached = true;
+        for &pd in &part_device {
+            if pd != d {
+                match &supply.paths[pd][d] {
+                    None => reached = false,
+                    Some(path) => worst = worst.max(path.networks.iter().map(|&n| supply.networks[n].latency_ns as u128).sum()),
+                }
+            }
+        }
+        let key = (worst, core::cmp::Reverse(dev.flops), d);
+        if reached && best.is_none_or(|b| key < b) {
+            best = Some(key);
+        }
+    }
+    let Some((_, _, d)) = best else {
+        return Err(SplitError::global_without_coarse(global_ids.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")));
+    };
+    let step = out.matching.step_rate_hz;
+    let mut links = Vec::new();
+    let mut bytes_per_part = 0u64;
+    for k in 0..nparts {
+        let both: u64 = up[k].values().sum::<u64>() + down[k].values().sum::<u64>();
+        bytes_per_part = bytes_per_part.max(both);
+        if part_device[k] == d {
+            links.push(vec![supply.devices[d].id.clone()]);
+            continue;
+        }
+        let path = supply.paths[part_device[k]][d].as_ref().expect("checked above");
+        links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
+        // one summary up and one correction down per step
+        let per_second = ratio(both as u128 * step.num(), step.den());
+        let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
+        plus(&mut out.plan.traffic.total.summary, per_second);
+        for &n in &path.networks {
+            plus(&mut out.plan.traffic.networks[n].1.summary, per_second);
+            let bits = ratio(both as u128 * 8 * step.num(), step.den());
+            out.plan.networks[n].load_bps = out.plan.networks[n].load_bps.saturating_add(bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64);
+        }
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &u in global_units {
+        match ranges.last_mut() {
+            Some(last) if last.1 + 1 == u => last.1 = u,
+            _ => ranges.push((u, u)),
+        }
+    }
+    out.plan.global = Some(PlanGlobal {
+        kind: "global_field".to_string(),
+        device: supply.devices[d].id.clone(),
+        fields: global_ids.iter().map(|&f| f as u64).collect(),
+        summary_per_part: up.iter().map(|m| m.len() as u64).max().unwrap_or(0),
+        summary_dimension: global_units.len() as u64,
+        correction_per_part: down.iter().map(|m| m.len() as u64).max().unwrap_or(0),
+        period_steps: 1,
+        per_step: "each_step".to_string(),
+        bytes_per_part,
+        links,
+        units: ranges,
+        artifact: None,
+        artifact_sha256: None,
+        form: None,
+    });
+    out.plan.structure_native.global_model = true;
+    out.plan.kind = out.plan.structure_native.kind(out.plan.mode == "exact").to_string();
+    out.plan.decisions.push(Decision {
+        interface: None,
+        rule: "REQ-SP-4".to_string(),
+        source: vec!["equation".to_string(), "device".to_string()],
+        evidence: vec![("global_units".to_string(), global_units.len().to_string()), ("device".to_string(), supply.devices[d].id.clone())],
+        alternatives: Vec::new(),
+        text: format!(
+            "The {} units of the fields with the role global are the global component: together on device {}, in no part and outside the balance.",
+            global_units.len(),
+            supply.devices[d].id
+        ),
+    });
+    out.demand = Demand::from_graph(graph);
+    Ok(out)
 }
 
 /// [`partition_graph`] for a graph that holds couplings as blocks ([`crate::blocks::Block`]): every block is
@@ -2183,6 +2356,21 @@ impl PartitionPlan {
                 per_step: text_of(g, "global", "per_step")?,
                 bytes_per_part: num(g, "global", "bytes_per_part")?,
                 links,
+                units: {
+                    let mut units = Vec::new();
+                    if g.get("units").is_some() {
+                        for r in list(g, "global", "units")? {
+                            match r.as_arr() {
+                                Some([a, b]) => match (a.as_u64(), b.as_u64()) {
+                                    (Some(a), Some(b)) if a <= b => units.push((a, b)),
+                                    _ => return Err(bad("global.units", "a range is two whole numbers, first no larger than last")),
+                                },
+                                _ => return Err(bad("global.units", "a range is a list of two numbers")),
+                            }
+                        }
+                    }
+                    units
+                },
                 artifact: g.get("artifact").and_then(Value::as_str).map(str::to_string),
                 artifact_sha256: g.get("artifact_sha256").and_then(Value::as_str).map(str::to_string),
                 form: g.get("form").and_then(Value::as_str).map(str::to_string),
