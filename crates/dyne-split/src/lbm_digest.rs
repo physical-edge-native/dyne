@@ -40,11 +40,11 @@ pub struct Box3 {
 }
 
 impl Box3 {
-    fn n(&self) -> [usize; 3] {
+    pub(crate) fn n(&self) -> [usize; 3] {
         [self.hi[0] - self.lo[0], self.hi[1] - self.lo[1], self.hi[2] - self.lo[2]]
     }
 
-    fn cells(&self) -> usize {
+    pub(crate) fn cells(&self) -> usize {
         let n = self.n();
         n[0] * n[1] * n[2]
     }
@@ -106,6 +106,11 @@ fn setup(instance: &ProblemInstance) -> Result<([usize; 3], f64, bool), SplitErr
     }
     let g = [instance.grid[0] as usize, instance.grid[1] as usize, instance.grid[2] as usize];
     Ok((g, 1.0 / tau.reference.to_f64(), instance.boundary == Boundary::Periodic))
+}
+
+/// Whether the digest runs compute `instance`.
+pub(crate) fn check(instance: &ProblemInstance) -> Result<(), SplitError> {
+    setup(instance).map(|_| ())
 }
 
 fn hash_cells(h: &mut Sha256, pops: &[f64]) {
@@ -176,8 +181,17 @@ pub fn run_lbm_digest_single(instance: &ProblemInstance, density: &dyn Fn(usize)
 /// The run split into the boxes `parts`, which must tile the grid ([`Box3::tiling`] makes such boxes). See the
 /// module's description; `density` and `every` as in [`run_lbm_digest_single`].
 pub fn run_lbm_digest(instance: &ProblemInstance, density: &dyn Fn(usize) -> f64, parts: &[Box3], steps: u64, every: u64) -> Result<LbmDigest, SplitError> {
+    run_boxes(instance, density, parts, &(0..parts.len()).collect::<Vec<_>>(), steps, every)
+}
+
+/// [`run_lbm_digest`] for parts of several boxes: `part[i]` is the part that computes box `i`. The boxes come part by
+/// part (`part` never decreases) and tile the grid. What the boxes of one part read from each other is not traffic.
+pub(crate) fn run_boxes(instance: &ProblemInstance, density: &dyn Fn(usize) -> f64, parts: &[Box3], part: &[usize], steps: u64, every: u64) -> Result<LbmDigest, SplitError> {
     let (g, omega, periodic) = setup(instance)?;
     let n = g[0] * g[1] * g[2];
+    if part.len() != parts.len() || part.windows(2).any(|w| w[0] > w[1]) || part.last().is_some_and(|&p| p >= u16::MAX as usize) {
+        return Err(SplitError::bad_input("parts", "one part per box, in increasing order"));
+    }
     if parts.is_empty() || parts.len() > u16::MAX as usize {
         return Err(SplitError::bad_input("parts", "1 to 65535 boxes"));
     }
@@ -237,7 +251,7 @@ pub fn run_lbm_digest(instance: &ProblemInstance, density: &dyn Fn(usize) -> f64
         }
         h.finish_hex()
     };
-    let np = parts.len();
+    let np = part.last().map_or(0, |p| p + 1);
     let mut traffic = vec![0u64; np * np];
     let mut marks = Vec::new();
     // the part that last counted a cell as received (for the traffic figures, first step only)
@@ -279,9 +293,9 @@ pub fn run_lbm_digest(instance: &ProblemInstance, density: &dyn Fn(usize) -> f64
                         let k = ex + e[0] * (ey + e[1] * ez);
                         // a cell of another part: its previous populations are received, 152 bytes
                         // (counted once per cell: on a periodic grid the same cell can appear twice around a box)
-                        if o != p && step == 0 && received[x + g[0] * (y + g[1] * z)] != p as u16 {
-                            received[x + g[0] * (y + g[1] * z)] = p as u16;
-                            traffic[o * np + p] += (Q * 8) as u64;
+                        if part[o] != part[p] && step == 0 && received[x + g[0] * (y + g[1] * z)] != part[p] as u16 {
+                            received[x + g[0] * (y + g[1] * z)] = part[p] as u16;
+                            traffic[part[o] * np + part[p]] += (Q * 8) as u64;
                         }
                         post_collision(Cell::Fluid, &f[o][l * Q..(l + 1) * Q], omega, [0.0; 3], &mut post[k * Q..(k + 1) * Q]);
                         is_cell[k] = true;

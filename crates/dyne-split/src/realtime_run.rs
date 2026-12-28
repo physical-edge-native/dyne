@@ -19,7 +19,8 @@
 //! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
 //! single-device run; [`RealtimeRun::error`] gives the relative L2 difference after every step
 //! (`|x - reference| / |reference|` over all values), and [`RealtimeRun::within`] whether the final state is within
-//! the tolerance (1e-5 by default; 1e-3 is the default for arithmetic converted to fixed point; both are settings of
+//! the tolerance, which is the criterion the run is judged by, not something the plan guarantees (1e-5 by default;
+//! 1e-3 is the default for arithmetic converted to fixed point; both are settings of
 //! [`RealtimeOptions`]). Per exchange the run counts the messages that were late and lost and the steps at which
 //! the receiver went on with an older value.
 //!
@@ -556,8 +557,9 @@ impl Drops {
     }
 }
 
-/// The observed strength of a network from what arrives over it: every 10 misses in a row halve it (not below
-/// 1/20); 100 arrivals in a row put it back to the declared value.
+/// The observed strength of a network from what arrives over it: every 10 misses in a row halve it, not below 1/20;
+/// 100 arrivals in a row put it back to the declared value. Misses never raise it: a network declared weaker than
+/// 1/20 stays at its declared value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrengthObserver {
     pub declared: crate::rational::Rational,
@@ -587,7 +589,7 @@ impl StrengthObserver {
             if self.miss_run % 10 == 0 {
                 let floor = Rational::new(1, 20).expect("a constant");
                 let half = self.observed.checked_div(Rational::from_int(2)).unwrap_or(floor);
-                self.observed = half.max(floor);
+                self.observed = half.max(floor.min(self.observed));
             }
         }
         (self.observed != before).then_some(self.observed)

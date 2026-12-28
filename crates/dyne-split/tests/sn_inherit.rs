@@ -325,6 +325,13 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     assert!(printed.contains("weights inherited: 4 small models, 4 rounds") && printed.trim_end().ends_with("yes"), "{printed}");
     let got = block(&Tensor::from_file(dir.join("output_0.pb")).unwrap());
     assert!(worst_difference(&[got], &original(&path, &x)) <= TOLERANCE);
+    // the parts compute with the model's own weights: there is nothing to put another solver for
+    let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {
+        let e = main(&["replace", &s(&out), "--part", "0", option[0], option[1]]).unwrap_err();
+        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("inherit"), "{}", e.message);
+    }
+    assert_ne!(main(&["run", &s(&out), "--input-seed", "2"]).unwrap(), main(&["run", &s(&out)]).unwrap());
     // a changed division stops the run; training instead of inheriting asks for data
     std::fs::write(out.join(inherit::FILE), std::fs::read_to_string(out.join(inherit::FILE)).unwrap() + " ").unwrap();
     assert_eq!(inherit::read_dir(&out).unwrap_err().code.as_str(), "E_PLAN_INVALID");
