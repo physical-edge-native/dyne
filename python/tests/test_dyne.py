@@ -38,6 +38,25 @@ def read(path):
         return f.read()
 
 
+def onnx_model(ops, width):
+    """A chain of operators with one input of `width` 32-bit numbers, in ONNX's file format."""
+    def number(field, value):
+        return bytes([field << 3, value])
+
+    def block(field, content):
+        assert len(content) < 128
+        return bytes([field << 3 | 2, len(content)]) + content
+
+    def value(name):
+        shape = block(1, number(1, 1)) + block(1, number(1, width))
+        return block(1, name) + block(2, block(1, number(1, 1) + block(2, shape)))
+
+    names = [b"v%d" % i for i in range(len(ops) + 1)]
+    nodes = b"".join(block(1, block(1, a) + block(2, b) + block(4, op.encode())) for a, b, op in zip(names, names[1:], ops))
+    graph = nodes + block(2, b"g") + block(11, value(names[0])) + block(12, value(names[-1]))
+    return number(1, 8) + block(7, graph) + block(8, number(2, 17))
+
+
 class DyneFromPython(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -100,6 +119,15 @@ class DyneFromPython(unittest.TestCase):
             dyne.partition(os.path.join(self.dir, "no-such.toml"), 2, missing)
         self.assertEqual(e.exception.code, "E_BAD_INPUT")
         self.assertFalse(os.path.exists(missing))
+
+    def test_the_list_of_operators(self):
+        model = os.path.join(self.dir, "chain.onnx")
+        with open(model, "wb") as f:
+            f.write(onnx_model(["Relu", "Frobnicate", "Relu"], 4))
+        self.assertEqual(dyne.onnx_coverage(model), [("Frobnicate", 1, False), ("Relu", 2, True)])
+        self.assertEqual(dyne.onnx_coverage_by_task(model), [("Frobnicate", 1, False, False), ("Relu", 2, True, True)])
+        printed = subprocess.run([dyne.binary(), "onnx-coverage", model], check=True, stdout=subprocess.PIPE).stdout.decode()
+        self.assertEqual([len(line.split("\t")) for line in printed.splitlines() if "\t" in line], [6, 6])
 
     def test_settings_are_the_commands(self):
         by_python = dyne.partition(self.heat, self.map, os.path.join(self.dir, "py"), task="infer", allow_unverified=True,
