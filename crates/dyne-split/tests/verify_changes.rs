@@ -188,7 +188,7 @@ fn network() -> Vec<u8> {
     let numbers: u32 = layers.iter().map(|(a, b)| (a + 1) * b).sum();
     let mut out = b"DYNM\x01\x00\x00\x00".to_vec();
     let mut head = vec![widths[0], layers.len() as u32, numbers, 0];
-    head.extend(layers.iter().flat_map(|&(a, b)| [a, b, 1, 0]));
+    head.extend(layers.iter().flat_map(|&(a, b)| [1, a, b, 1]));
     out.extend(head.iter().flat_map(|x| x.to_le_bytes()));
     out.extend((0..numbers).flat_map(|k| (f64::from(k % 7) / 8.0 - 0.375).to_le_bytes()));
     out
