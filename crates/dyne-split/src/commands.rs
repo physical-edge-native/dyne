@@ -2937,7 +2937,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let part = match crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"))? {
                 Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
                 None => {
-                    let part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
+                    let mut part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
+                    // the split is made: writing it needs the graph again, and no longer the matcher's copy of it
+                    part.demand = Default::default();
                     // a plan for training keeps the options its split was counted with, for `dyne run`
                     let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
                     // and one with other settings than the defaults keeps them, for `dyne verify`

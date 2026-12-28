@@ -913,3 +913,36 @@ fn bytes_that_pass_through_need_room_for_one_message() {
     d.sends.iter_mut().for_each(|x| x.passing = 0);
     assert_eq!(d.part_memory(&m.part, 2), [316, 48]);
 }
+
+/// Exact mode over devices of different number formats: the group with the shortest step is taken, fixed point goes
+/// with 64 bits, and a model that needs both groups stops.
+#[test]
+fn an_exact_split_stays_with_one_number_format() {
+    use dyne_split::device_map::Numeric;
+    let d = grid(12, 1, Some((1, 4)), None, false);
+    let mut s = Supply::uniform(4, 1_000_000, 1 << 20, 100_000_000, 100);
+    let formats = [Numeric::F32, Numeric::F64, Numeric::F32, Numeric::Fixed { int_bits: 15, frac_bits: 16 }];
+    s.devices.iter_mut().zip(formats).for_each(|(x, f)| x.numeric = f);
+    let settings = Settings::default();
+    let used = |m: &Matching| m.parts.iter().map(|p| p.device).collect::<Vec<_>>();
+    // two groups of two, equally fast: the one with the first device
+    let m = match_one_format(&d, &s, &settings).unwrap();
+    assert_eq!((used(&m), &m.other_format_devices[..]), (vec![0, 2], &[1, 3][..]));
+    assert_eq!(match_split(&d, &s, &settings).unwrap().parts.len(), 4);
+    // the other one when it is faster
+    s.devices[3].flops = 3_000_000;
+    let m = match_one_format(&d, &s, &Settings { balance_tolerance: (1, 2), ..settings.clone() }).unwrap();
+    assert_eq!((used(&m), &m.other_format_devices[..]), (vec![1, 3], &[0, 2][..]));
+    // realtime mode takes all
+    assert_eq!(match_one_format(&d, &s, &Settings { mode: Mode::Realtime, balance_tolerance: (1, 2), ..settings.clone() }).unwrap().parts.len(), 4);
+    // units fixed to devices of both groups
+    let mut both = d.clone();
+    both.units[0].pin = Some("node0".into());
+    both.units[11].pin = Some("node1".into());
+    let e = match_one_format(&both, &s, &settings).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED", "{}", e.to_json());
+    assert!(e.to_json().contains("f32") && e.to_json().contains("f64"));
+    // a model that fits no group and not all together keeps its own error
+    s.devices.iter_mut().for_each(|x| x.memory_bytes = 10);
+    assert_eq!(match_one_format(&d, &s, &settings).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
+}

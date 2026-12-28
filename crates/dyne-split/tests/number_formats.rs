@@ -59,12 +59,34 @@ fn split(dir: &Path, kind: &str, devices: &str, more: &[&str]) -> PathBuf {
     out
 }
 
+/// The output directory of an exact plan over devices of two formats, which `dyne partition` does not make: made for
+/// two devices of the format `first`, and the plan then names `second` for the device `right`.
+fn split_mixed(dir: &Path, kind: &str, first: Option<&str>, second: &str) -> PathBuf {
+    let out = split(dir, kind, &devices("cpu", [first, first]), &[]);
+    let path = out.join("plan.json");
+    let plan = std::fs::read_to_string(&path).unwrap();
+    let place = plan.find("\"device\":\"right\"").unwrap();
+    let old = format!("\"numeric\":\"{}\"", first.unwrap_or("f64"));
+    let changed = format!("{}{}", &plan[..place], plan[place..].replacen(&old, &format!("\"numeric\":\"{second}\""), 1));
+    assert_ne!(plan, changed);
+    std::fs::write(&path, changed).unwrap();
+    out
+}
+
 /// The run stops, and the error names the device and its format.
 fn stops(args: &[&str], device: &str, format: &str) {
     let o = dyne(args);
     let error = text(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{args:?} ran: {}", text(&o.stdout));
     assert!(error.contains("E_MODE_UNSUPPORTED") && error.contains(device) && error.contains(format), "{args:?}: {error}");
+}
+
+/// The run stops at a plan that was edited to name another format than its inputs give.
+fn stops_at_the_plan(args: &[&str]) {
+    let o = dyne(args);
+    let error = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{args:?} ran: {}", text(&o.stdout));
+    assert!(error.contains("E_PLAN_INVALID") && error.contains("f32"), "{args:?}: {error}");
 }
 
 const KINDS: [&str; 6] = ["heat", "wave", "vibration", "lbm", "poisson", "advection_upwind"];
@@ -84,14 +106,21 @@ fn a_format_a_run_does_not_compute_in_stops_it() {
 fn different_floating_point_formats_have_no_exact_run() {
     for kind in KINDS {
         let dir = scratch(&format!("mixed-{kind}"));
-        let out = split(&dir, kind, &devices("cpu", [None, Some("f32")]), &[]);
-        stops(&["run", s(&out), "--verify-single"], "right", "f32");
+        let out = split_mixed(&dir, kind, None, "f32");
+        // no split makes such a plan, and the command does not take it from a file
+        stops_at_the_plan(&["run", s(&out), "--verify-single"]);
+        // the check of the formats itself, for a caller that has such a plan
+        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+        let e = dyne_split::formats::problem_run(&plan, kind).err().unwrap_or_else(|| panic!("{kind}: a run over two formats"));
+        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("`right`") && e.message.contains("f32"), "{kind}: {}", e.message);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     // fixed point goes with 64-bit floating point in the heat step, not with 32-bit
     let dir = scratch("mixed-fixed");
-    let out = split(&dir, "heat", &devices("cpu", [Some("q15.16"), Some("f32")]), &[]);
-    stops(&["run", s(&out)], "right", "f32");
+    let out = split_mixed(&dir, "heat", Some("q15.16"), "f32");
+    stops_at_the_plan(&["run", s(&out)]);
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert!(dyne_split::formats::problem_run(&plan, "heat").is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -99,10 +128,17 @@ fn different_floating_point_formats_have_no_exact_run() {
 fn a_self_healing_run_checks_the_formats_too() {
     for kind in KINDS {
         let dir = scratch(&format!("healing-{kind}"));
-        let out = split(&dir, kind, &devices("cpu", [None, Some("f32")]), &[]);
+        // these two are computed in 64 bits only, and the others in one format
+        let wide = matches!(kind, "poisson" | "advection_upwind");
+        let out = if wide { split(&dir, kind, &devices("cpu", [Some("f32"), Some("f32")]), &[]) } else { split_mixed(&dir, kind, None, "f32") };
         let runtime = dir.join("runtime.yaml");
         std::fs::write(&runtime, "version: 1\nclock: mock\n").unwrap();
-        stops(&["run", s(&out), "--runtime", s(&runtime)], "right", "f32");
+        let run = ["run", s(&out), "--runtime", s(&runtime)];
+        if wide {
+            stops(&run, "left", "f32");
+        } else {
+            stops_at_the_plan(&run);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -114,12 +150,14 @@ fn the_library_runs_of_a_plan_check_the_formats() {
     let model = dir.join("problem.toml");
     std::fs::write(&model, problem("heat")).unwrap();
     let file = dyne_split::problem_file::read_file(&model).unwrap();
-    let made = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [None, Some("f32")])).unwrap(), &PartitionSettings::default()).unwrap();
+    let mut made = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [None, None])).unwrap(), &PartitionSettings::default()).unwrap();
+    made.plan.parts[1].target.1 = "f32".to_string();
     let start = file.initial_state().unwrap();
     let e = dyne_split::builtin_run::run_builtin_plan("heat", &file.instance, &start, &made.plan, &made.demand, 3).err().expect("another format ran");
     assert_eq!(e.code, ErrorCode::ModeUnsupported);
     // the realtime run computes every part in its own floating-point format, but knows f32 and f64 only
-    let half = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [None, Some("f16")])).unwrap(), &PartitionSettings::default()).unwrap();
+    let mut half = made.clone();
+    half.plan.parts[1].target.1 = "f16".to_string();
     let e = dyne_split::realtime_run::run_builtin_realtime_plan("heat", &file.instance, &start, &half.plan, &half.demand, 3, &|_, s| Some(s), Some(1e-5)).err().expect("another format ran");
     assert_eq!(e.code, ErrorCode::ModeUnsupported);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -310,6 +348,45 @@ fn a_bound_as_large_as_the_values_is_not_called_a_success() {
     }
 }
 
+/// An exact split takes devices of one format only, and says which it left out and why; its run is bit-exact. The
+/// realtime mode takes them all.
+#[test]
+fn an_exact_split_takes_devices_of_one_format() {
+    for (kind, formats) in [("heat", [None, Some("f32")]), ("wave", [Some("f32"), None]), ("poisson", [None, Some("f32")])] {
+        let dir = scratch(&format!("one-format-{kind}"));
+        let out = split(&dir, kind, &devices("cpu", formats), &[]);
+        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        assert_eq!(plan.matches("\"numeric\":").count(), 1, "{kind}: one part");
+        assert!(plan.contains("\"device\":\"left\"") && plan.contains("another number format") && plan.contains("REQ-DET-2"), "{kind}: {plan}");
+        assert!(runs(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"), "{kind}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let dir = scratch("one-format-realtime");
+    let out = split(&dir, "heat", &devices("cpu", [None, Some("f32")]), &["--mode", "realtime"]);
+    assert_eq!(std::fs::read_to_string(out.join("plan.json")).unwrap().matches("\"numeric\":").count(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With a part in fixed point the run sends values both ways: the plan counts those, claims no shared flux, and the
+/// run and `dyne verify` agree with it. Without one it counts fluxes as before.
+#[test]
+fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
+    for mode in ["exact", "realtime"] {
+        for (format, form) in [("q15.16", "values"), ("f64", "flux")] {
+            let dir = scratch(&format!("form-{mode}-{format}"));
+            let out = split(&dir, "heat", &devices("cpu", [None, Some(format)]), &["--mode", mode]);
+            let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+            assert_eq!(plan.matches("\"numeric\":").count(), 2);
+            assert!(plan.contains(&format!("\"form\":\"{form}\"")), "{mode} {format}: {plan}");
+            assert_eq!(plan.contains("shared_flux"), form == "flux", "{mode} {format}: {plan}");
+            // (it compares what was sent with the plan, byte for byte)
+            runs(&["run", s(&out), "--steps", "5"]);
+            runs(&["verify", s(&out)]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 /// The split says at once that its plan has no run here, and what to state for one; a plan with a run says nothing.
 #[test]
 fn the_split_says_when_its_plan_has_no_run() {
@@ -324,8 +401,11 @@ fn the_split_says_when_its_plan_has_no_run() {
         (text(&o.stdout), ran.status.success(), text(&ran.stderr))
     };
     let half = devices("cpu", [Some("f16"), None]);
+    let both_half = devices("cpu", [Some("f16"), Some("f16")]);
     let cases = [
-        ("heat", half.as_str(), &[][..], false),
+        // (in exact mode the device that computes in 64 bits is taken alone where there is one)
+        ("heat", both_half.as_str(), &[][..], false),
+        ("heat", half.as_str(), &[], true),
         ("heat", half.as_str(), &["--mode", "realtime"][..], false),
         ("wave", &devices("mcu", [Some("q15.16"), None]), &[], false),
         ("heat", &devices("mcu", [Some("q15.16"), None]), &[], true),

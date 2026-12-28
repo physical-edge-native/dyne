@@ -25,6 +25,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::string::ToString;
+use std::string::String;
 use std::sync::Arc;
 use std::vec;
 use std::vec::Vec;
@@ -128,6 +129,39 @@ impl Numbers {
             Numbers::Held(_) => None,
             Numbers::Stored(p) => Some(p.dtype),
         }
+    }
+
+    /// The SHA-256 of the numbers in order, each in `format`, little-endian, as 64 hexadecimal digits. Numbers left in
+    /// a file are read in pieces.
+    pub fn sha256(&self, format: Format) -> SplitResult<String> {
+        let mut hash = crate::sha256::Sha256::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        match self {
+            Numbers::Held(v) => {
+                for piece in v.chunks(8192) {
+                    bytes.clear();
+                    match format {
+                        Format::F32 => piece.iter().for_each(|&x| bytes.extend_from_slice(&(x as f32).to_le_bytes())),
+                        Format::F64 => piece.iter().for_each(|&x| bytes.extend_from_slice(&x.to_le_bytes())),
+                    }
+                    hash.update(&bytes);
+                }
+            }
+            // the file holds them in this form already
+            Numbers::Stored(p) if p.dtype == format => {
+                let mut file = File::open(&**p.path).map_err(|e| SplitError::io(&p.path, &e))?;
+                file.seek(SeekFrom::Start(p.offset)).map_err(|e| SplitError::io(&p.path, &e))?;
+                let mut left = p.len * p.dtype.bytes() as usize;
+                while left > 0 {
+                    bytes.resize(left.min(BLOCK_BYTES), 0);
+                    file.read_exact(&mut bytes).map_err(|e| SplitError::io(&p.path, &e))?;
+                    hash.update(&bytes);
+                    left -= bytes.len();
+                }
+            }
+            Numbers::Stored(_) => return Numbers::Held(self.to_vec()?).sha256(format),
+        }
+        Ok(hash.finish_hex())
     }
 
     /// A reader that keeps at most `cache_bytes` of the file (at least one block). It costs nothing for numbers in
