@@ -11,7 +11,11 @@
 //! Then the plan is made a second time, by [`crate::plan::partition_graph`] with the plan's own division given to it
 //! ([`Settings::given`]) and from the problem or model in the directory ([`Source`]), and the two are compared field by
 //! field, the words apart (`compare`). A guarantee that was made weaker is refused like one that was made stronger.
-//! What cannot be worked out again, the report names.
+//! What cannot be worked out again, the report names. The plan of a conversion, and the claims about a replaced solver,
+//! are made again from the directory's files by the code that wrote them ([`crate::sn::expected`],
+//! [`crate::sn::replace::claims_from_files`]).
+//!
+//! Of the decisions only the warnings are compared; the file of every part is compared with what the split gives it.
 //!
 //! The evaluation needs the settings of the split (a deadline, a memory share, a power budget). A plan holds only
 //! their hash. A split with other settings than its mode's defaults therefore writes them next to the plan
@@ -150,6 +154,11 @@ pub struct Given<'a> {
     /// For the task `train`: what a step sends between the parts, from the part of every unit and the number of parts;
     /// `None` when only a run can count it.
     pub training_traffic: Option<&'a TrainingTraffic<'a>>,
+    /// What the file of each part holds, in the order of the plan's parts; `None` for a part without a file.
+    pub files: &'a [Option<Vec<u8>>],
+    /// For a converted model and for a split with a replaced solver: the plan the files of the directory lead to, made
+    /// by the code that wrote it.
+    pub from_files: Option<&'a PartitionPlan>,
 }
 
 /// How the parts' state is saved (`healing.yaml`).
@@ -274,14 +283,12 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     })?;
     if matches!(given.source, Source::Rebuilt) {
         rebuilt_claims(plan)?;
-        return Ok(format!("the split keeps the mandatory rules; the measure a converted model is judged by needs its data and was not worked out again{unknown}"));
+        let want = given.from_files.ok_or_else(|| SplitError::plan_invalid("REQ-SN-1", "plan.json", "the files of the conversion are missing"))?;
+        every_field(plan, want)?;
+        return Ok(format!("the split keeps the mandatory rules; its figures are those the files of the conversion give; the measure a converted model is judged by needs its data and was not worked out again; not compared: {}{unknown}", crate::sn::expected::TAKEN_OVER.join("; ")));
     }
     let left_out = compare(plan, made, given, &number, &suspended, &matcher, known.is_some())?;
-    let guarantees = match given.source {
-        Source::Problem { replaced: true, .. } => "; its figures and guarantees are those the inputs give, but for the replaced solver's stability",
-        _ => "; its figures and guarantees are those the inputs give",
-    };
-    Ok(format!("the split keeps the mandatory rules{guarantees}{left_out}{unknown}"))
+    Ok(format!("the split keeps the mandatory rules; its figures and guarantees are those the inputs give{left_out}{unknown}"))
 }
 
 /// Compares the whole plan with `made`, the split its inputs give for its own division. The result says what could
@@ -308,7 +315,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     if !suspended.is_empty() {
         crate::suspend::lift_plan(&mut made.plan, number, suspended, graph);
     }
-    let mut want = made.plan;
+    let (mut want, artifacts) = (made.plan, made.artifacts);
     want.input.graph_sha256 = plan.input.graph_sha256.clone();
     if let Some(traffic) = given.training_traffic {
         match traffic(&made.matching.part, plan.parts.len())? {
@@ -335,12 +342,13 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         }
     }
     if matches!(given.source, Source::Problem { replaced: true, .. }) {
-        for (w, p) in want.parts.iter_mut().zip(&plan.parts) {
+        let files = given.from_files.ok_or_else(|| SplitError::plan_invalid("REQ-HY-1", "parts", "the networks of the replaced solvers are missing"))?;
+        for (w, p) in want.parts.iter_mut().zip(&files.parts) {
             w.solver = p.solver.clone();
         }
-        want.guarantees.stability = plan.guarantees.stability.clone();
-        want.guarantees.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
-        want.kind = want.structure_native.kind(want.keeps_the_original()).to_string();
+        want.guarantees.stability = files.guarantees.stability.clone();
+        want.guarantees.equivalence_reference = files.guarantees.equivalence_reference.clone();
+        want.kind = files.kind.clone();
     }
     // the files a part is in are compared by their hashes, and the fallback plans are checked one by one
     for (w, p) in want.parts.iter_mut().zip(&plan.parts) {
@@ -357,9 +365,45 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         }
         not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
     }
+    // the warnings are how a plan says that something is wrong with it: none may be missing or added
+    if known {
+        let warnings = |p: &PartitionPlan| -> Vec<(Option<usize>, String, Vec<(String, String)>)> {
+            let ours = ["W_IMBALANCE", "W_LATENCY_MARGIN", "W_STRONG_CUT", "W_STABILITY_UNVERIFIED"];
+            p.decisions.iter().filter(|d| ours.contains(&d.rule.as_str())).map(|d| (d.interface, d.rule.clone(), d.evidence.clone())).collect()
+        };
+        differs("REQ-IN-1", "decisions (warnings)".to_string(), &warnings(plan), &warnings(&want))?;
+    } else {
+        not_compared.push("the warnings, which depend on the settings");
+    }
     // the words
     (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
     claims(plan, &want)?;
+    every_field(plan, &want)?;
+    // every part's file is that part's: the same units, and the same values sent and received
+    let mut other_solver: Vec<String> = Vec::new();
+    if suspended.is_empty() {
+        for (k, p) in plan.parts.iter().enumerate() {
+            let Some(file) = given.files.get(k).and_then(Option::as_ref) else { continue };
+            let made = artifacts.iter().find(|(name, _)| Some(name) == p.artifact.as_ref()).map(|(_, text)| text.as_str());
+            if !is_the_parts(p, file, made)? {
+                other_solver.push(p.id.to_string());
+            }
+        }
+        if let Source::Problem { file, .. } = given.source {
+            if !crate::part_module::are_the_parts(plan, graph.len(), file, given.files)? {
+                not_compared.push("what the parts' modules exchange (this build has no solver for microcontrollers)");
+            }
+        }
+    }
+    let mut said = if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) };
+    if !other_solver.is_empty() {
+        said += &format!("; the description of part(s) {} names another solver than the plan, as `dyne replace --artifact` allows", other_solver.join(", "));
+    }
+    Ok(said)
+}
+
+/// `E_PLAN_INVALID` with the place of the first field in which `plan` is not `want`.
+fn every_field(plan: &PartitionPlan, want: &PartitionPlan) -> Result<(), SplitError> {
     let (said, is) = (plan.json(), want.json());
     let member = |j: &J, key: &str| match j {
         J::Obj(m) => m.iter().find(|x| x.0 == key).map_or(J::Null, |x| x.1.clone()),
@@ -378,7 +422,27 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         };
         return Err(SplitError::plan_invalid(rule, place, format!("the plan says {said}, its inputs give {is}")));
     }
-    Ok(if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) })
+    Ok(())
+}
+
+/// Whether the description `file` is the one of part `p`; `made` is the description the split gives. Only what the part
+/// is and what it exchanges is compared: `dyne replace --artifact` may change the rest. `false`: it names another solver
+/// than the plan.
+fn is_the_parts(p: &crate::plan::PlanPart, file: &[u8], made: Option<&str>) -> Result<bool, SplitError> {
+    let place = format!("parts[{}].artifact", p.id);
+    let (Some(name), Some(made)) = (&p.artifact, made) else { return Ok(true) };
+    if !name.ends_with(".json") {
+        return Ok(true);
+    }
+    let read = |text: &str| crate::json::parse(text).map_err(|_| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} is not JSON")));
+    let text = std::str::from_utf8(file).map_err(|_| SplitError::plan_invalid("REQ-OPS-2", place.clone(), format!("{name} is not UTF-8 text")))?;
+    let (said, is) = (read(text)?, read(made)?);
+    for key in ["part", "units", "interfaces", "global"] {
+        if said.get(key) != is.get(key) {
+            return Err(SplitError::plan_invalid("REQ-OPS-2", place, format!("`{key}` in {name} is not what the plan gives part {}", p.id)));
+        }
+    }
+    Ok(said.get("solver").and_then(crate::json::Value::as_str) == Some(p.solver.as_str()))
 }
 
 /// The first place where two JSON values differ, with what stands there in each.
@@ -431,7 +495,8 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
         Source::Body | Source::Rebuilt => settings.plan_options("classical"),
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },
     };
-    options.artifacts = false;
+    // (the descriptions too: the files are compared with them)
+    options.artifacts = !matches!(given.source, Source::Direct | Source::Rebuilt);
     options.received_in_units = given.received_in_units;
     options.train_guarantee = given.training.map(str::to_string);
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
