@@ -651,6 +651,12 @@ impl Model {
         Ok(Model { nodes, constants, left, inputs, outputs, opset, declared })
     }
 
+    /// The number type and shape of the stored tensor `name`, in memory or left in its file.
+    pub(crate) fn stored(&self, name: &str) -> Option<(Dtype, &[usize])> {
+        let held = self.constants.get(name).map(|t| (t.dtype, &t.dims[..]));
+        held.or_else(|| self.left.get(name).map(|t| (t.dtype, &t.dims[..])))
+    }
+
     /// [`Model::from_bytes`] of a file.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> SplitResult<Model> {
         let path = path.as_ref();
@@ -688,6 +694,8 @@ impl Model {
             let stacked = n.op == "MatMul" && args.iter().flatten().any(|t| t.dims.len() > 2);
             let name = n.outputs.first().filter(|s| !s.is_empty());
             let name = name.ok_or_else(|| bad(&n.at(), "the node has no output"))?;
+            // (and arithmetic of whole numbers)
+            let stacked = stacked || matches!(n.op.as_str(), "Add" | "Sub" | "Mul" | "Div") && args.iter().flatten().all(|t| t.dtype == Dtype::I64);
             let outs = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { vec![eval(n, &args)?] } else { crate::opgraph::eval_single(n, &args, self.opset)? };
             // one tensor per named output, in the node's order
             let names = core::iter::once(name).chain(n.outputs[1..].iter().filter(|s| !s.is_empty()));

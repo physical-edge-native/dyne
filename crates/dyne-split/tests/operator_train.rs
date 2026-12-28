@@ -36,38 +36,53 @@ fn settings(optimizer: &str, guarantee: &str) -> PartitionSettings {
     s
 }
 
-#[test]
-fn every_optimizer_and_guarantee_trains_on_the_split_with_the_bits_of_one_device() {
-    let (path, source) = model("all");
+/// Both guarantees with one optimizer on three devices: the bits of one device.
+fn both_guarantees(optimizer: &str) {
+    let (path, source) = model(optimizer);
     let run = TrainSettings { steps: 4, verify_single: true, ..TrainSettings::default() };
-    let mut results = Vec::new();
-    for optimizer in ["sgd", "momentum", "adam"] {
-        for guarantee in ["bit_exact", "deterministic"] {
-            let three = train(&source, &DeviceMapInput::from_nodes(3).unwrap(), &settings(optimizer, guarantee), &run).unwrap();
-            assert_eq!(three.verified, Some(true), "{}", three.text);
-            assert_eq!(three.losses.len(), 4);
-            let plan = &three.partitioned.plan;
-            assert_eq!((plan.task.as_str(), plan.guarantees.training.as_deref(), plan.parts.len()), ("train", Some(guarantee), 3));
-            // what went forward and back is on the interfaces, and the plan survives its file
-            assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0)), "{}", three.text);
-            // parts that only share the convolution's weights have no interface: said in the plan, with the bytes
-            let apart = plan.decisions.iter().filter(|d| d.rule == "REQ-AI-2" && d.evidence.iter().any(|(k, v)| k == "backward_bytes" && v != "0")).count();
-            assert_eq!(apart, three.text.matches("have no interface and exchange").count());
-            assert!(apart > 0, "{}", three.text);
-            assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
-            // one device ends with the same parameters
-            let one = train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings(optimizer, guarantee), &run).unwrap();
-            assert_eq!(one.parameters_sha256, three.parameters_sha256);
-            assert_eq!(one.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(), three.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>());
-            if guarantee == "deterministic" {
-                assert!(three.text.contains("loss 0e0 relative, parameters 0e0 relative L2"), "{}", three.text);
-            }
-            results.push(three.parameters_sha256);
+    // one device ends with the same parameters
+    let one = train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings(optimizer, "bit_exact"), &run).unwrap();
+    for guarantee in ["bit_exact", "deterministic"] {
+        let three = train(&source, &DeviceMapInput::from_nodes(3).unwrap(), &settings(optimizer, guarantee), &run).unwrap();
+        assert_eq!(three.verified, Some(true), "{}", three.text);
+        assert_eq!(three.losses.len(), 4);
+        let plan = &three.partitioned.plan;
+        assert_eq!((plan.task.as_str(), plan.guarantees.training.as_deref(), plan.parts.len()), ("train", Some(guarantee), 3));
+        // what went forward and back is on the interfaces, and the plan survives its file
+        assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0)), "{}", three.text);
+        assert_eq!(three.text.matches("bytes of gradient terms backward").count(), plan.interfaces.iter().filter(|i| i.training.is_some()).count());
+        assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
+        assert_eq!(one.parameters_sha256, three.parameters_sha256);
+        assert_eq!(one.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(), three.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>());
+        if guarantee == "deterministic" {
+            assert!(three.text.contains("loss 0e0 relative, parameters 0e0 relative L2"), "{}", three.text);
         }
     }
-    // the guarantee does not change the result here, the optimizer does
-    assert_eq!((results[0] == results[1], results[2] == results[3], results[4] == results[5]), (true, true, true));
-    assert!(results[0] != results[2] && results[2] != results[4] && results[0] != results[4]);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn plain_descent_on_the_split_has_the_bits_of_one_device() {
+    both_guarantees("sgd");
+}
+
+#[test]
+fn momentum_on_the_split_has_the_bits_of_one_device() {
+    both_guarantees("momentum");
+}
+
+#[test]
+fn adam_on_the_split_has_the_bits_of_one_device() {
+    both_guarantees("adam");
+}
+
+#[test]
+fn the_optimizer_changes_the_parameters() {
+    let (path, source) = model("differ");
+    let run = TrainSettings { steps: 4, ..TrainSettings::default() };
+    let end = |o| train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings(o, "bit_exact"), &run).unwrap().parameters_sha256;
+    let (sgd, momentum, adam) = (end("sgd"), end("momentum"), end("adam"));
+    assert!(sgd != momentum && momentum != adam && sgd != adam);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -78,6 +93,13 @@ fn training_lowers_the_loss_and_the_optimizers_follow_their_rules() {
     let report = train(&source, &DeviceMapInput::from_nodes(2).unwrap(), &settings("sgd", "bit_exact"), &run).unwrap();
     assert!(report.losses[59] < 0.7 * report.losses[0], "{:?}", report.losses);
     assert_eq!(report.verified, None);
+    // units that are groups of points (rows of the image) give the same parameters
+    let Source::Operators { path: p, .. } = &source else { unreachable!() };
+    let mut rows = settings("sgd", "bit_exact");
+    rows.grain = dyne_split::opgrain::GrainSetting::Along(2);
+    let grouped = train(&rows.read_input(p).unwrap(), &DeviceMapInput::from_nodes(2).unwrap(), &rows, &run).unwrap();
+    assert_eq!(grouped.parameters_sha256, report.parameters_sha256);
+    assert!(grouped.partitioned.plan.parts.iter().flat_map(|p| &p.units).map(|(a, b)| b - a + 1).sum::<u64>() < report.partitioned.plan.parts.iter().flat_map(|p| &p.units).map(|(a, b)| b - a + 1).sum::<u64>());
 
     let Source::Operators { graph: g, .. } = &source else { unreachable!() };
     let data = |v: usize, seed| dyne_split::onnx_run::Tensor { name: String::new(), dtype: dyne_split::onnx_run::Dtype::F32, dims: g.values[v].dims.clone(), data: numbers(seed, g.values[v].len()).iter().map(|&x| x as f32 as f64).collect() };

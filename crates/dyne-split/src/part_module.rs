@@ -142,6 +142,7 @@ pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Res
     if inst.solid.is_some() {
         return Err(no("solid cells".to_string()));
     }
+    crate::template::check_stability(&file.template(), inst, false)?;
     crate::template::whole_steps_only(&file.template(), inst)?;
     let r = crate::builtin_run::coefficient(&file.kind, inst)?;
     let grid = crate::fixed_run::grid_only(inst, file.initial_state()?, r);
@@ -289,37 +290,66 @@ fn wants_module(p: &crate::plan::PlanPart) -> bool {
     p.target.0 == "mcu" || p.target.1.starts_with('q')
 }
 
-/// The one call of `dyne partition` for these artifacts: every part on a microcontroller or on a fixed-point device
-/// gets its module, written under `folder` (the directory the output is being put together in) as
-/// `parts/part-NNNN.wasm`, and the returned partitioning names it, with its SHA-256, in place of the part's JSON
-/// description. Write `plan.json` and the remaining descriptions from what is returned.
-///
-/// `actor` is the built solver. Without it such a part has no artifact (`null` in the plan), and the returned text
-/// says so in one line per part. The text is empty for a plan without such parts, which comes back as it was.
+/// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library
+/// (`build.rs` builds `crates/split-actor`). `E_BAD_INPUT` with the reason and the way to build it when it is not
+/// there.
+pub fn solver(given: Option<&[u8]>) -> Result<&[u8], SplitError> {
+    static BUILT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_actor.wasm"));
+    match given {
+        Some(actor) => Ok(actor),
+        None if !BUILT.is_empty() => Ok(BUILT),
+        None => Err(bad(
+            "the solver for microcontrollers",
+            format!(
+                "it is not part of this build ({}); install its target with `rustup target add wasm32-unknown-unknown` and build dyne-split again, or build crates/split-actor (cargo build --release --target wasm32-unknown-unknown) and name the file with --actor",
+                env!("DYNE_SOLVER_MISSING")
+            ),
+        )),
+    }
+}
+
+/// The artifacts of a split problem's parts on microcontrollers and on fixed-point devices (REQ-MAP-3): each gets
+/// its module, `parts/part-NNNN.wasm`, in [`crate::plan::Partitioned::modules`], and the plan names it, with its
+/// SHA-256, in place of the part's JSON description. `actor`: [`solver`]'s.
 ///
 /// When every part of the plan computes in `f64` the modules are [`flux_part_modules`]'; with a fixed-point part
-/// they are [`part_modules`]'. Errors are theirs, and `E_MODE_UNSUPPORTED` for a module part whose number format is
-/// neither `f64` nor fixed point.
-pub fn write_modules(mut made: crate::plan::Partitioned, file: &ProblemFile, actor: Option<&[u8]>, folder: &std::path::Path) -> Result<(crate::plan::Partitioned, String), SplitError> {
+/// they are [`part_modules`]'. For a problem the solver cannot compute (another equation, more units or neighbours
+/// than it holds) those parts have no artifact, `null` in the plan, and the plan's notes say why. `E_BAD_INPUT`
+/// when there is no solver, or `actor` is not one.
+pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, actor: Option<&[u8]>) -> Result<(), SplitError> {
     let chosen: Vec<usize> = (0..made.plan.parts.len()).filter(|&i| wants_module(&made.plan.parts[i])).collect();
     if chosen.is_empty() {
-        return Ok((made, String::new()));
+        return Ok(());
     }
-    let Some(actor) = actor else {
-        let mut text = String::new();
-        for &i in &chosen {
-            let part = &mut made.plan.parts[i];
-            if let Some(old) = part.artifact.take() {
-                made.artifacts.retain(|(path, _)| *path != old);
-            }
-            part.artifact_sha256 = None;
-            text += &format!("part {i} on {} ({}, {}) has no artifact: the built solver for microcontrollers was not given (--actor FILE)\n", part.device, part.target.0, part.target.1);
+    let actor = solver(actor)?;
+    made.modules.clear();
+    match modules_of(&made.plan, made.demand.units.len(), file, actor) {
+        Ok(mut modules) => {
+            modules.retain(|m| chosen.contains(&m.part));
+            record_modules(&mut made.plan, &mut made.artifacts, &modules)?;
+            made.modules = modules.into_iter().map(|m| (m.path, m.bytes)).collect();
         }
-        return Ok((made, text));
-    };
-    let mut device = std::vec![0usize; made.demand.units.len()];
-    let mut formats = std::vec![None; device.len()];
-    for (i, part) in made.plan.parts.iter().enumerate() {
+        Err(e) if e.code == crate::error::ErrorCode::ModeUnsupported => {
+            for &i in &chosen {
+                let part = &mut made.plan.parts[i];
+                if let Some(old) = part.artifact.take() {
+                    made.artifacts.retain(|(path, _)| *path != old);
+                }
+                part.artifact_sha256 = None;
+            }
+            let list: Vec<String> = chosen.iter().map(|i| i.to_string()).collect();
+            made.plan.analysis.notes.push(format!("no artifact for part(s) {} on microcontrollers or fixed-point devices: {}", list.join(", "), e.message));
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// The module of every part of `plan`, a plan of the problem `file` with `units` units.
+fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: &[u8]) -> Result<Vec<PartModule>, SplitError> {
+    let mut device = std::vec![0usize; units];
+    let mut formats = std::vec![None; units];
+    for (i, part) in plan.parts.iter().enumerate() {
         let numeric = crate::device_map::Numeric::from_name(&part.target.1).ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{i}].target.numeric"), "not a number format"))?;
         let format = Q::of(&numeric)?;
         if wants_module(part) && format.is_none() && numeric != crate::device_map::Numeric::F64 {
@@ -331,19 +361,41 @@ pub fn write_modules(mut made: crate::plan::Partitioned, file: &ProblemFile, act
         }
     }
     let split = Split { device };
-    let mut modules = if formats.iter().all(Option::is_none) { flux_part_modules(actor, file, &split)? } else { part_modules(actor, &MixedDiffusion::new(file, formats)?, &split)? };
-    modules.retain(|m| chosen.contains(&m.part));
-    record_modules(&mut made.plan, &mut made.artifacts, &modules)?;
-    let mut text = String::new();
-    for m in &modules {
-        let path = folder.join(&m.path);
+    if formats.iter().all(Option::is_none) {
+        flux_part_modules(actor, file, &split)
+    } else {
+        part_modules(actor, &MixedDiffusion::new(file, formats)?, &split)
+    }
+}
+
+/// [`add_modules`], with the modules written under `folder` too, and one line per module (or the reason there is
+/// none).
+pub fn write_modules(mut made: crate::plan::Partitioned, file: &ProblemFile, actor: Option<&[u8]>, folder: &std::path::Path) -> Result<(crate::plan::Partitioned, String), SplitError> {
+    add_modules(&mut made, file, actor)?;
+    for (name, bytes) in &made.modules {
+        let path = folder.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| SplitError::io(parent, &e))?;
         }
-        std::fs::write(&path, &m.bytes).map_err(|e| SplitError::io(&path, &e))?;
-        text += &format!("part {} on {}: {} ({} bytes)\n", m.part, made.plan.parts[m.part].device, m.path, m.bytes.len());
+        std::fs::write(&path, bytes).map_err(|e| SplitError::io(&path, &e))?;
     }
+    let text = modules_text(&made);
     Ok((made, text))
+}
+
+/// What `dyne partition` prints about the modules: a line per module, or why there is none; empty for a split
+/// without parts on microcontrollers.
+pub fn modules_text(made: &crate::plan::Partitioned) -> String {
+    let mut text = String::new();
+    for part in &made.plan.parts {
+        if let Some((name, bytes)) = made.modules.iter().find(|(name, _)| Some(name) == part.artifact.as_ref()) {
+            text += &format!("part {} on {}: {name} ({} bytes)\n", part.id, part.device, bytes.len());
+        }
+    }
+    for note in made.plan.analysis.notes.iter().filter(|n| n.starts_with("no artifact for part(s) ")) {
+        text += &format!("{note}\n");
+    }
+    text
 }
 
 /// Runs the modules an output directory holds, when all parts of `plan` have one: every unit's value after `steps`

@@ -55,6 +55,9 @@ fn run() -> SplitResult<bool> {
         let g = OpGraph::from_onnx_file(&path, &[])?;
         let read = start.elapsed();
         eprintln!("{} nodes, {} points, {} trained numbers, read in {:.2} s", g.nodes.len(), g.points(), g.param_count(), read.as_secs_f64());
+        if let Some(first) = g.other_format.first() {
+            eprintln!("{} node(s) asking for the other floating-point format are computed in the model's, the first: {first}", g.other_format.len());
+        }
         let outputs = oprun::infer(&g, &inputs)?;
         eprintln!("run in {:.2} s", (start.elapsed() - read).as_secs_f64());
         outputs

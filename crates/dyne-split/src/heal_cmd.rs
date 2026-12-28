@@ -192,13 +192,14 @@ fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -
 
 /// `dyne partition` with self-healing: splits, prepares the fallback plans and writes the output directory with
 /// them and with `healing.yaml`. `options` and `flags` are the command's own (the ones
-/// [`crate::commands::partition_settings`] reads), kept for `dyne run`; `actor` and what is returned are those of
-/// [`crate::commands::write_output_built`]. The fallback plans keep the JSON descriptions of all their parts.
-pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str], actor: Option<&[u8]>) -> Result<(Partitioned, String), SplitError> {
+/// [`crate::commands::partition_settings`] reads), kept for `dyne run`.
+pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> Result<Partitioned, SplitError> {
     let prepared = partition_with_fallbacks(input, devices, settings, heal)?;
-    let mut more = prepared.fallback_files();
-    more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags)));
-    crate::commands::write_output_built(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?, actor)
+    let mut more: Vec<(String, Vec<u8>)> = prepared.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
+    more.extend(prepared.fallback_modules());
+    more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_for(input, settings)?)?;
+    Ok(prepared.partitioned)
 }
 
 /// `dyne partition` without fallback plans: the ordinary split, except that with `--allow-suspended` a graph
@@ -526,7 +527,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     // the plans made while running must continue the plan of the directory; an artifact is not part of the split
-    // (a part on a microcontroller has a module, or none)
+    // (a part on a microcontroller has a module, which `--actor` may have made from another solver)
     let without_artifacts = |p: &PartitionPlan| {
         let mut p = p.clone();
         for part in p.parts.iter_mut() {
@@ -668,6 +669,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
             reference = b.step(s, &reference, &alone)?;
         }
         let equal = reference.iter().zip(&state).all(|(a, b)| a.to_bits() == b.to_bits());
+        // two runs that blew up in the same way are equal and wrong: that is never a yes
+        let (line, finite) = crate::commands::largest_line(&state);
+        text += &line;
+        let equal = equal && finite;
         text += &std::format!("equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
     }
     Ok(text)

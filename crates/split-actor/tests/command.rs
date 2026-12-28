@@ -79,34 +79,49 @@ fn parts_on_microcontrollers_are_modules_that_give_the_runs_values() {
 }
 
 #[test]
-fn a_part_without_the_solver_has_no_artifact_and_the_others_keep_theirs() {
-    let dir = scratch("without");
+fn the_command_brings_its_own_solver_also_for_the_fallback_plans() {
+    let dir = scratch("own");
     let (file, devices) = (dir.join("problem.toml"), dir.join("device.yaml"));
     std::fs::write(&file, "[problem]\nkind = \"heat\"\ngrid = [30]\nspacing = 0.1\ndt = 0.0025\nsteps = 20\n[coefficients]\nalpha = 0.5\n").unwrap();
     std::fs::write(&devices, map(["f64"; 3], "cpu").replace("class: mcu", "class: mcu, flops: 1000000000").replace("class: cpu", "class: cpu, flops: 1000000000")).unwrap();
-    for more in [&[][..], &["--recovery", "rollback"][..]] {
-        let out = dir.join(format!("out-{}", more.len()));
-        let mut args = vec!["partition", s(&file), "--devices", s(&devices), "-o", s(&out)];
-        args.extend(more);
-        let text = ok(&args);
-        assert_eq!(text.matches("has no artifact: the built solver for microcontrollers was not given (--actor FILE)").count(), 2, "{text}");
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\nevents:\n  - {step: 5, stop_device: m1}\n").unwrap();
+    let mut shas = Vec::new();
+    for (n, more) in [&[][..], &["--recovery", "rollback"][..], &["--recovery", "rollback", "--actor", ACTOR][..]].into_iter().enumerate() {
+        let out = dir.join(format!("out-{n}"));
+        let text = ok(&[&["partition", s(&file), "--devices", s(&devices), "-o", s(&out)][..], more].concat());
+        // the two microcontrollers have modules, the computer keeps its description
+        assert_eq!(text.matches(".wasm (").count(), 2, "{text}");
         let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
-        assert_eq!((plan.matches("\"artifact\":null").count(), plan.matches("\"artifact\":\"parts/part-").count()), (2, 1), "{plan}");
+        assert!(!plan.contains("\"artifact\":null") && plan.matches(".wasm\"").count() == 2, "{plan}");
         ok(&["verify", s(&out)]);
         assert!(ok(&["run", s(&out), "--verify-single"]).trim_end().ends_with("equal to one device bit for bit: yes"));
-        // the self-healing run makes the split again and compares the splits, not the artifacts
-        std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
         assert!(ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"]).contains("bit for bit: yes"));
-        // mixed: the microcontrollers get modules, the computer keeps its description
-        args.extend(["--actor", ACTOR]);
-        let mixed = dir.join(format!("mixed-{}", more.len()));
-        args[5] = s(&mixed);
-        ok(&args);
-        let plan = std::fs::read_to_string(mixed.join("plan.json")).unwrap();
-        assert_eq!((plan.matches(".wasm\"").count(), plan.matches(".json\"").count() >= 1), (2, true), "{plan}");
-        ok(&["verify", s(&mixed)]);
-        assert!(ok(&["run", s(&mixed), "--runtime", s(&dir.join("runtime.yaml")), "--verify-single"]).contains("bit for bit: yes"));
+        shas.push(std::fs::read(out.join("parts/part-0000.wasm")).or_else(|_| std::fs::read(out.join("parts/part-0001.wasm"))).unwrap());
+        if n > 0 {
+            // a device switches to a fallback plan: its parts on microcontrollers have modules too, beside the plan
+            let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("fallback/without-m1.json")).unwrap()).unwrap();
+            for part in &plan.parts {
+                let name = part.artifact.as_ref().unwrap();
+                assert_eq!(name.ends_with(".wasm"), part.target.0 == "mcu");
+                let bytes = std::fs::read(out.join("fallback/without-m1").join(name)).unwrap();
+                assert_eq!(part.artifact_sha256.as_deref(), Some(dyne_split::sha256::sha256_hex(&bytes).as_str()));
+            }
+            assert!(plan.parts.iter().any(|p| p.target.0 == "mcu"));
+        }
     }
+    assert_eq!(shas[0], shas[1]);
+    assert_ne!(shas[0], shas[2]);
+    // a problem the solver has no arithmetic for: planned as before, without artifacts, and the plan says why
+    let flow = dir.join("flow.toml");
+    std::fs::write(&flow, "[problem]\nkind = \"advection_upwind\"\ngrid = [30]\nspacing = 0.1\ndt = 0.0025\nsteps = 20\n[flow]\nvelocity = [1]\n").unwrap();
+    let out = dir.join("flow");
+    let text = ok(&["partition", s(&flow), "--devices", s(&devices), "-o", s(&out)]);
+    let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    assert!(text.contains("no artifact for part(s) ") && plan.contains("no artifact for part(s) ") && plan.contains("advection_upwind"), "{text}{plan}");
+    assert_eq!(plan.matches("\"artifact\":null").count(), 2, "{plan}");
+    ok(&["verify", s(&out)]);
+    // a file that is not there, and one that is not a solver
     fails(&["partition", s(&file), "--devices", s(&devices), "--actor", s(&dir.join("absent.wasm")), "-o", s(&dir.join("none"))], "E_BAD_INPUT");
+    fails(&["partition", s(&file), "--devices", s(&devices), "--actor", s(&file), "-o", s(&dir.join("none"))], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }

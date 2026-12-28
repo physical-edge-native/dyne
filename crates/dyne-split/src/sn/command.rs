@@ -480,7 +480,13 @@ pub fn from_command_line(
     // with the options, so that the conversion can be made again (`dyne replace`)
     let mut files = crate::sn::kept::files_of(options, flags, input)?;
     match input {
-        Input::Problem { text, .. } => files.push(("problem.toml".to_string(), text.clone().into_bytes())),
+        Input::Problem { text, file } => {
+            files.push(("problem.toml".to_string(), text.clone().into_bytes()));
+            if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
+                crate::commands::below(&named.file)?;
+                files.push((named.file.clone(), values.iter().flat_map(|v| v.to_le_bytes()).collect()));
+            }
+        }
         Input::Network { bytes } => files.push(("model.dynm".to_string(), bytes.clone())),
         _ => {}
     }

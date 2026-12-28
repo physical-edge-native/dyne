@@ -585,5 +585,5 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunRepo
         text += &format!("equal to the same converted model on one device, every step, bit for bit: {}\n", if e { "yes" } else { "no" });
     }
     let values_sha256 = sha256_hex(&last.outputs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-    Ok(Some(RunReport { values: last.outputs, values_sha256, steps, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None }))
+    Ok(Some(RunReport { values: last.outputs, values_sha256, steps, measured, equal_to_single: equal, text, ..RunReport::default() }))
 }

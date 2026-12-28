@@ -421,10 +421,134 @@ pub struct Suspend<'a> {
     pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
 }
 
+/// Which of the groups of devices that cannot reach each other a plan is made for (see [`partition_observed`]).
+fn running_group(graph: &crate::device_graph::DeviceGraph, groups: &[Vec<usize>]) -> usize {
+    let on_site = |g: &Vec<usize>| g.iter().any(|&d| graph.devices[d].location != crate::device_map::Location::Cloud);
+    let total = |g: &Vec<usize>| g.iter().fold(Rational::ZERO, |a, &d| a.checked_add(graph.devices[d].flops).unwrap_or(a));
+    // the groups are ordered by their first device, so the first of equal totals holds the smallest id
+    let mut best = 0;
+    for i in 1..groups.len() {
+        if (on_site(&groups[i]), total(&groups[i])) > (on_site(&groups[best]), total(&groups[best])) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The cloud devices among the devices of `plan` that `resource` says are lost, or that the devices on site
+/// cannot reach any more (all ways to them have the strength 0 or lead over lost devices).
+pub fn cloud_out_of_reach(plan: &crate::plan::PartitionPlan, resource: &Resource) -> Vec<String> {
+    let graph = resource.graph();
+    let groups = graph.components();
+    let running: &[usize] = if groups.is_empty() { &[] } else { &groups[running_group(&graph, &groups)] };
+    let used = |id: &str| plan.parts.iter().any(|p| p.device == id) || plan.global.as_ref().is_some_and(|g| g.device == id);
+    graph
+        .devices
+        .iter()
+        .enumerate()
+        .filter(|(d, x)| x.location == crate::device_map::Location::Cloud && used(&x.id) && !running.contains(d))
+        .map(|(_, x)| x.id.clone())
+        .collect()
+}
+
+/// The plan to go on with when cloud devices are lost or out of reach and the devices on site cannot take all
+/// that was there (REQ-MAP-10: what REQ-HEAL-4 says of the global component holds for everything placed in the
+/// cloud): the units that were on the devices `gone` and that no device on site can take wait. `None` if units
+/// that were elsewhere would have to wait too, or if the rest cannot be split.
+///
+/// The units that wait are the ones no single device can take ([`crate::suspend::suspended_units`]). If the rest
+/// still does not fit, the units of `gone` wait one after the other, the heaviest first (work, or memory if
+/// memory is what lacks), and the smallest number of them with which the rest fits is taken.
+fn cloud_units_wait(main: &Partitioned, gone: &[String], devices: &DeviceMapInput, without: &Resource, why: &SplitError, s: &Suspend) -> Option<(Partitioned, Vec<String>)> {
+    let on = |id: &str| gone.iter().any(|g| g == id);
+    let parts = main.plan.parts.iter().filter(|p| on(&p.device)).flat_map(|p| p.units.iter());
+    let global = main.plan.global.iter().filter(|g| on(&g.device)).flat_map(|g| g.units.iter());
+    let there: alloc::collections::BTreeSet<u64> = parts.chain(global).flat_map(|&(a, b)| a..=b).collect();
+    let only_theirs = |p: &Partitioned| p.plan.suspended.iter().all(|x| there.contains(&x.0));
+    let mut why = why.clone();
+    match partition_observed(devices, without, &|d| (s.split)(s.graph, d), Some(s)) {
+        Ok(x) if only_theirs(&x.0) => return Some(x),
+        Ok(_) => return None,
+        Err(e) => why = if why.code == ErrorCode::NoFallback { e } else { why },
+    }
+    let memory = why.code == ErrorCode::InfeasibleMemory;
+    let mut heaviest: Vec<u64> = there.iter().copied().collect();
+    heaviest.sort_by_key(|&u| {
+        let x = s.graph.unit(u);
+        (core::cmp::Reverse(if memory { x.memory } else { x.compute }), u)
+    });
+    let reason = if memory { "memory" } else { "deadline" };
+    let attempt = |k: usize| -> Option<(Partitioned, Vec<String>)> {
+        let left_out: Vec<Suspended> = {
+            let mut v: Vec<Suspended> = heaviest[..k]
+                .iter()
+                .map(|&u| Suspended { unit: u, reason: reason.to_string(), text: alloc::format!("unit {u} was on a cloud device that is lost or out of reach ({}), and the devices on site cannot take it as well ({})", gone.join(", "), why.code.as_str()) })
+                .collect();
+            v.sort_by_key(|x| x.unit);
+            crate::suspend::with_tied(s.graph, v)
+        };
+        let x = split_leaving_out(devices, without, s, left_out).ok()?;
+        only_theirs(&x.0).then_some(x)
+    };
+    // the smallest number of units that is enough: 1, 2, 4, … until one is, then by halving
+    let (mut low, mut high) = (0, 1.min(heaviest.len()));
+    let mut best = loop {
+        match attempt(high) {
+            Some(x) => break x,
+            None if high >= heaviest.len() => return None,
+            None => (low, high) = (high, (2 * high).min(heaviest.len())),
+        }
+    };
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        match attempt(mid) {
+            Some(x) => (best, high) = (x, mid),
+            None => low = mid,
+        }
+    }
+    Some(best)
+}
+
+/// The split of the units that are not in `left_out`; units that nothing can take for another reason wait as
+/// well. The plan lists all of them, in the numbers of the whole graph, with a `W_DEGRADED` decision.
+fn split_leaving_out(devices: &DeviceMapInput, resource: &Resource, s: &Suspend, mut left_out: Vec<Suspended>) -> Result<(Partitioned, Vec<String>), SplitError> {
+    let (rest, old) = crate::suspend::without(s.graph, &left_out)?;
+    if rest.is_empty() {
+        return Err(SplitError::bad_input("devices", "every unit would be suspended"));
+    }
+    let inner = Suspend { graph: &rest, matcher: s.matcher.clone(), split: s.split };
+    let (mut part, unreachable) = partition_observed(devices, resource, &|d| (s.split)(&rest, d), Some(&inner))?;
+    left_out.extend(part.plan.suspended.iter().map(|(u, reason, text)| Suspended { unit: old[*u as usize], reason: reason.clone(), text: text.clone() }));
+    left_out.sort_by_key(|x| x.unit);
+    crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
+    part.demand = crate::matching::Demand::from_graph(s.graph);
+    if !part.plan.decisions.iter().any(|d| d.rule == "W_DEGRADED") {
+        part.plan.decisions.push(suspended_decision(&left_out));
+    }
+    if left_out.iter().any(|x| x.reason == "global") && !part.plan.global_lost() {
+        mark_global_lost(&mut part.plan, None, "E_INFEASIBLE_COMPUTE");
+    }
+    Ok((part, unreachable))
+}
+
+fn suspended_decision(left_out: &[Suspended]) -> Decision {
+    let units: Vec<String> = left_out.iter().map(|x| x.unit.to_string()).collect();
+    Decision {
+        interface: None,
+        rule: "W_DEGRADED".to_string(),
+        source: alloc::vec!["device".to_string()],
+        evidence: alloc::vec![("suspended_units".to_string(), units.join(","))],
+        alternatives: Vec::new(),
+        text: alloc::format!("{} units are suspended: no alive device that can be reached can take them; their neighbours go on with the last values", left_out.len()),
+    }
+}
+
 /// The plan for `resource` (the observed state of `devices`' map), by the ordinary split `split`.
 ///
 /// If the alive devices fall into two or more groups that cannot reach each other, the plan is made for the group
-/// with the largest total speed (`flops`; for equal totals, the one with the device of the smallest id), and the
+/// with the largest total speed (`flops`; for equal totals, the one with the device of the smallest id;
+/// [`running_group`]). A group of cloud devices only is never chosen over one with a device on site: the cloud
+/// helps, and what is on site goes on without it (REQ-MAP-10). The
 /// alive devices outside it are returned and recorded in the plan's `decisions`. The plan's `resource.yaml` is
 /// `resource` as it is: those devices stay alive in it.
 ///
@@ -441,14 +565,7 @@ pub fn partition_observed(
     if groups.is_empty() {
         return Err(SplitError::bad_input("devices", "no device is alive"));
     }
-    let total = |g: &Vec<usize>| g.iter().fold(Rational::ZERO, |a, &d| a.checked_add(graph.devices[d].flops).unwrap_or(a));
-    // the groups are ordered by their first device, so the first of equal totals holds the smallest id
-    let mut best = 0;
-    for i in 1..groups.len() {
-        if total(&groups[i]) > total(&groups[best]) {
-            best = i;
-        }
-    }
+    let best = running_group(&graph, &groups);
     let outside: Vec<usize> = groups.iter().enumerate().filter(|&(i, _)| i != best).flat_map(|(_, g)| g.iter().copied()).collect();
     let mut reachable = resource.clone();
     for &d in &outside {
@@ -464,15 +581,7 @@ pub fn partition_observed(
             let mut part = (s.split)(&reduced, &devices.with_observed(reachable))?;
             crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
             part.demand = crate::matching::Demand::from_graph(s.graph);
-            let units: Vec<String> = left_out.iter().map(|x| x.unit.to_string()).collect();
-            part.plan.decisions.push(Decision {
-                interface: None,
-                rule: "W_DEGRADED".to_string(),
-                source: alloc::vec!["device".to_string()],
-                evidence: alloc::vec![("suspended_units".to_string(), units.join(","))],
-                alternatives: Vec::new(),
-                text: alloc::format!("{} units are suspended: no alive device that can be reached can take them; their neighbours go on with the last values", left_out.len()),
-            });
+            part.plan.decisions.push(suspended_decision(&left_out));
             if left_out.iter().any(|x| x.reason == "global") {
                 mark_global_lost(&mut part.plan, None, "E_INFEASIBLE_COMPUTE");
             }
@@ -597,14 +706,16 @@ fn mark_global_lost(plan: &mut crate::plan::PartitionPlan, device: Option<&str>,
 /// plan holds a save of the lost device's part, or when the saves do not fit in memory, the device is a single
 /// point of failure: `E_NO_FALLBACK`, or an entry of [`Prepared::single_points`] with
 /// [`HealSettings::allow_no_fallback`]. Losing the global component alone is not a failure: if no other device
-/// can hold it, the fallback plan goes on without it, with a `W_DEGRADED` decision. Only when an ordinary unit
-/// has nowhere to go is the device a single point of failure.
+/// can hold it, the fallback plan goes on without it, with a `W_DEGRADED` decision. The same holds for every unit
+/// placed in the cloud: when a cloud device is lost, or the loss of another device cuts the way to it, the units
+/// that were there and that nothing on site can take wait (`suspended`), whatever
+/// [`HealSettings::allow_suspended`] says (it is about a first split). Leaving units out needs `suspend`, which a
+/// graph given directly has. Only when another unit has nowhere to go is the device a single point of failure.
 ///
-/// `mode` is the plan's mode (`exact` or `realtime`), for the default way of restoring state; `memory_share` is the
+/// The default way of restoring state is that of the plan's mode ([`Recovery::default_of`]). `memory_share` is the
 /// matcher's ([`crate::matching::Settings::memory_share`]).
 pub fn prepare_with(
     devices: &DeviceMapInput,
-    mode: &str,
     memory_share: (u64, u64),
     heal: &HealSettings,
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
@@ -617,7 +728,8 @@ pub fn prepare_with(
     // a running system goes on without a global component that no device can hold
     let go_on = |resource: &Resource, e: SplitError| suspend.and_then(|s| split_without_global(devices, resource, s, None, &e)).ok_or(e);
     let (mut partitioned, _) = partition_observed(devices, &base, split, suspend).or_else(|e| go_on(&base, e))?;
-    let recovery = heal.recovery_in(mode);
+    // the plan says its mode, whichever setting asked for it (`--mode` or `--set mode=`)
+    let recovery = heal.recovery_in(&partitioned.plan.mode);
     let saves = recovery != Recovery::None;
     let rollback = recovery == Recovery::Rollback;
     let checkpoint_on = if saves { checkpoint_devices(&partitioned, &base, heal.replicas, memory_share, rollback)? } else { alloc::vec![Vec::new(); partitioned.plan.parts.len()] };
@@ -659,7 +771,15 @@ pub fn prepare_with(
                 // the global component alone has nowhere to go: degraded operation, not a stop
                 match degraded_without(&partitioned, devices, &without, &lost.id, &e, any_suspend) {
                     Some(part) => as_fallback(part).map_err(|_| e),
-                    None => go_on(&without, e).and_then(&as_fallback),
+                    None => {
+                        // what was in the cloud waits if nothing on site can take it
+                        let gone = cloud_out_of_reach(&partitioned.plan, &without);
+                        let waiting = any_suspend.filter(|_| !gone.is_empty()).and_then(|s| cloud_units_wait(&partitioned, &gone, devices, &without, &e, s));
+                        match waiting.map(&as_fallback) {
+                            Some(Ok(f)) => Ok(f),
+                            _ => go_on(&without, e).and_then(&as_fallback),
+                        }
+                    }
                 }
             })
         } else {
@@ -694,7 +814,7 @@ pub fn prepare_with(
     Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended })
 }
 
-/// The matcher's settings of a split, with the mode of the command (`--mode`).
+/// The matcher's settings of a split; realtime if either `--mode realtime` or `--set mode=realtime` asked for it.
 pub fn matcher_of(settings: &crate::commands::PartitionSettings) -> crate::matching::Settings {
     let mut m = settings.matcher.clone();
     if settings.mode == "realtime" {
@@ -718,7 +838,7 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
-    prepare_with(devices, &settings.mode, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
+    prepare_with(devices, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
 }
 
 impl Prepared {
@@ -739,11 +859,21 @@ impl Prepared {
         out
     }
 
+    /// The modules of the fallback plans' parts on microcontrollers, beside those plans' descriptions.
+    pub fn fallback_modules(&self) -> Vec<(String, Vec<u8>)> {
+        let of = |f: &Fallback| {
+            let stem = f.path.strip_suffix(".json").unwrap_or(&f.path).to_string();
+            f.partitioned.modules.iter().map(move |(name, bytes)| (alloc::format!("{stem}/{name}"), bytes.clone())).collect::<Vec<_>>()
+        };
+        self.fallbacks.iter().flat_map(of).collect()
+    }
+
     /// Writes the output directory of `dyne partition` with the fallback plans in it, all of it or nothing.
     pub fn write(&self, dir: &std::path::Path, input: &crate::commands::Input, devices: &DeviceMapInput) -> Result<(), SplitError> {
         // a graph given directly has no descriptions of parts, in the plan or in its fallback plans
-        let more = self.fallback_files();
-        crate::commands::write_output_with(dir, input, devices, &self.partitioned, &more)
+        let mut more: Vec<(String, Vec<u8>)> = self.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
+        more.extend(self.fallback_modules());
+        crate::commands::write_output_files(dir, input, devices, &self.partitioned, &more, &input.graph()?)
     }
 }
 
