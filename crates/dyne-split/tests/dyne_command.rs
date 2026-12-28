@@ -736,7 +736,7 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     let (text, out) = plan_of("sgd", &["--steps", "3", "--batch", "4", "--verify-single"]);
     assert!(text.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes\n"), "{text}");
     let json = read(&out.join("training.json"));
-    assert!(json.starts_with("{\"batch\":4,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"guarantee\":\"bit_exact\",\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
+    assert!(json.starts_with("{\"batch\":4,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"guarantee\":\"bit_exact\",\"largest_difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
     // gradient descent on one fixed batch with a small rate: the loss goes down from step to step
     let l = losses(&json);
     assert!(l.len() == 3 && l[0] > l[1] && l[1] > l[2] && l[2] > 0.0, "{l:?}");
@@ -774,6 +774,24 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     // the weaker guarantee: the same bits when repeated, and the difference from one device is reported
     let (det, _) = plan_of("det", &["--train-guarantee", "deterministic", "--verify-single"]);
     assert!(det.contains("largest difference from one device: loss ") && det.trim_end().ends_with("the same bits when the split run is repeated: yes"), "{det}");
+    // it is measured without the comparison too, after the last step and as the largest of the steps
+    let (det, out_det) = plan_of("det-plain", &["--train-guarantee", "deterministic", "--steps", "3"]);
+    assert!(det.contains("difference from one device after the last step: loss ") && !det.contains("is repeated"), "{det}");
+    let json = read(&out_det.join("training.json"));
+    let figures = |key: &str| -> Vec<f64> { json.split(&format!("\"{key}\":{{")).nth(1).unwrap().split('}').next().unwrap().split(',').map(|x| x.split(':').nth(1).unwrap().parse().unwrap()).collect() };
+    let (last, largest) = (figures("difference"), figures("largest_difference"));
+    assert!(last.iter().zip(&largest).all(|(a, b)| a <= b && *b < 1e-12) && json.ends_with("\"verified\":null}\n"), "{json}");
+    assert!(read(&plain.join("training.json")).contains("\"difference\":null") && read(&plain.join("training.json")).contains("\"largest_difference\":null"));
+    // the split alone already says what a step sends forward and backward, as the steps then do
+    for (guarantee, trained) in [("bit_exact", &out), ("deterministic", &out_det)] {
+        let split = dir.join(format!("split-{guarantee}"));
+        let batch = if guarantee == "bit_exact" { "4" } else { "1" };
+        ok(&["partition", MODEL, "--devices", "3", "--task", "train", "--batch", batch, "--train-guarantee", guarantee, "-o", s(&split)]);
+        let plan = dyne_split::plan::PartitionPlan::from_json(&read(&split.join("plan.json"))).unwrap();
+        assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0 && i.bytes == f + b)));
+        assert_eq!(plan.interfaces, dyne_split::plan::PartitionPlan::from_json(&read(&trained.join("plan.json"))).unwrap().interfaces, "{guarantee}");
+        ok(&["verify", s(&split)]);
+    }
     // wrong uses
     let none = dir.join("none");
     fails(&["train", MODEL, "-o", s(&none)], "E_NO_DEVICE_MAP");
@@ -1183,5 +1201,57 @@ fn a_solve_that_does_not_converge_is_an_error() {
     }
     // the statistics of what was run are there all the same
     assert!(read(&stats).contains("\"converged\":false"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The module of a part on a microcontroller is replaced by another one that exchanges in the same form, also one
+/// made from another build of the solver; the other parts keep their files and hashes (REQ-OPS-2).
+#[test]
+fn a_microcontrollers_module_is_replaced_by_one_of_the_same_interface() {
+    let dir = scratch("replace-module");
+    let (heat, boards, out) = (dir.join("heat.toml"), dir.join("boards.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&boards, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu}\n  - {id: b, class: mcu}\n").unwrap();
+    ok(&["partition", s(&heat), "--devices", s(&boards), "-o", s(&out)]);
+    let module = |p: usize| out.join(format!("parts/part-000{p}.wasm"));
+    let (first, second) = (std::fs::read(module(0)).unwrap(), std::fs::read(module(1)).unwrap());
+    let replace = |bytes: &[u8]| {
+        std::fs::write(dir.join("new.wasm"), bytes).unwrap();
+        dyne(&["replace", s(&out), "--part", "1", "--artifact", s(&dir.join("new.wasm"))])
+    };
+    let refused = |bytes: &[u8], code: &str| {
+        let (before, o) = (read(&out.join("plan.json")), replace(bytes));
+        assert!(!o.status.success() && text(&o.stderr).contains(code), "{code}: {}", text(&o.stderr));
+        assert!(read(&out.join("plan.json")) == before && std::fs::read(module(1)).unwrap() == second, "{code}");
+    };
+    // another part's module, no module, a module without a part's configuration, and one whose solver is damaged
+    refused(&first, "E_INTERFACE_MISMATCH");
+    refused(b"{}", "E_BAD_INPUT");
+    refused(&second[..8], "E_BAD_INPUT");
+    let step = second.windows(9).position(|w| w == b"dyne_step").expect("the solver's function");
+    let mut damaged = second.clone();
+    damaged[step] = b'x';
+    refused(&damaged, "E_BAD_INPUT");
+    // another build: a section with a note, which changes the bytes and not the function
+    let other = [&second[..8], &[0, 5, 4, b'n', b'o', b't', b'e'], &second[8..]].concat();
+    let plan = |out: &Path| dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+    let before = plan(&out);
+    let o = replace(&other);
+    assert!(o.status.success() && text(&o.stdout).starts_with("part 1: parts/part-0001.wasm replaced"), "{}", text(&o.stderr));
+    let after = plan(&out);
+    assert_eq!(after.parts[0], before.parts[0]);
+    assert_ne!(after.parts[1].artifact_sha256, before.parts[1].artifact_sha256);
+    assert!(std::fs::read(module(0)).unwrap() == first && std::fs::read(module(1)).unwrap() == other);
+    ok(&["verify", s(&out)]);
+    // the two builds run together
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("the parts' modules on simulated boards give the same values bit for bit: yes"));
+    // a module of another coefficient exchanges in the same form too; the run then says that its values differ
+    let warm = dir.join("warm");
+    std::fs::write(&heat, HEAT.replace("alpha = 0.5", "alpha = 0.25")).unwrap();
+    ok(&["partition", s(&heat), "--devices", s(&boards), "-o", s(&warm)]);
+    assert!(replace(&std::fs::read(warm.join("parts/part-0001.wasm")).unwrap()).status.success());
+    ok(&["verify", s(&out)]);
+    let o = dyne(&["run", s(&out), "--verify-single"]);
+    assert!(!o.status.success(), "{}", text(&o.stdout));
     std::fs::remove_dir_all(&dir).unwrap();
 }

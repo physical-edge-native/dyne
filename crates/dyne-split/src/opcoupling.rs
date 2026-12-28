@@ -141,6 +141,8 @@ pub struct OpCoupling {
     /// gradient terms and updated parameters. [`crate::train_traffic`] defines them and puts them into the graph.
     /// Empty for inference and with blocks.
     pub training: Vec<UnitSends>,
+    /// The part of `training` that is updated parameters, sent forward after the update; the rest is gradient terms.
+    pub updates: Vec<UnitSends>,
 }
 
 impl OpCoupling {
@@ -320,8 +322,8 @@ impl Terms<'_> {
     }
 
     /// Everything as [`OpCoupling::training`]: the terms, and every number of a parameter after the update, from the
-    /// unit that adds its gradient to the others that read it.
-    fn finish(self) -> Vec<UnitSends> {
+    /// unit that adds its gradient to the others that read it. Second: the latter alone ([`OpCoupling::updates`]).
+    fn finish(self) -> (Vec<UnitSends>, Vec<UnitSends>) {
         let bytes = self.g.format.bytes();
         let mut sent: BTreeMap<(UnitId, Vec<UnitId>), u64> = BTreeMap::new();
         for (&(from, to), &n) in &self.count {
@@ -330,6 +332,7 @@ impl Terms<'_> {
         for (key, b) in &self.chosen {
             *sent.entry(key.clone()).or_insert(0) += b;
         }
+        let mut updates: BTreeMap<(UnitId, Vec<UnitId>), u64> = BTreeMap::new();
         for (&v, by_unit) in self.param_reads.iter().filter(|p| p.1.len() > 1) {
             let sets: Vec<(Vec<UnitId>, &Runs)> = by_unit.iter().map(|(&u, r)| (vec![u], r)).collect();
             Runs::by_members(&sets, |_, of, who| {
@@ -343,13 +346,17 @@ impl Terms<'_> {
                     };
                     let others: Vec<UnitId> = who.iter().copied().filter(|&u| u != u64::from(adder)).collect();
                     if !others.is_empty() {
-                        *sent.entry((u64::from(adder), others)).or_insert(0) += u64::from(to - from) * bytes;
+                        *updates.entry((u64::from(adder), others)).or_insert(0) += u64::from(to - from) * bytes;
                     }
                     from = to;
                 }
             });
         }
-        sent.into_iter().map(|((src, readers), bytes)| UnitSends { src, bytes, readers }).collect()
+        for (key, b) in &updates {
+            *sent.entry(key.clone()).or_insert(0) += b;
+        }
+        let list = |of: BTreeMap<(UnitId, Vec<UnitId>), u64>| of.into_iter().map(|((src, readers), bytes)| UnitSends { src, bytes, readers }).collect();
+        (list(sent), list(updates))
     }
 
     /// `unit` reads all of `v`, which nothing has read before.
@@ -1368,7 +1375,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training: terms.finish() })
+    let (training, updates) = terms.finish();
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the

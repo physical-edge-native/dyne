@@ -816,6 +816,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             match split {
                 Ok(mut part) => {
                     if train {
+                        // what a step will send forward and backward (REQ-AI-2)
+                        let traffic = crate::train_traffic::both_directions(&units, &part.matching.part, part.plan.parts.len());
+                        part.plan.set_training(&traffic)?;
                         part.plan.task = "train".to_string();
                         part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
                     }
@@ -841,8 +844,11 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         };
         let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
         let mut part = crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?)?;
+        // what a step will send forward and backward (REQ-AI-2)
+        let guarantee = settings.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact);
+        part.plan.set_training(&crate::train::step_traffic(&net, &part.matching.part, settings.batch, guarantee))?;
         part.plan.task = "train".to_string();
-        part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
+        part.plan.guarantees.training = Some(guarantee.name().to_string());
         // the network's own data type wins over the devices' number formats, as for inference
         let dtype = net.numeric();
         for p in part.plan.parts.iter_mut() {
@@ -2571,22 +2577,27 @@ pub struct TrainReport {
     /// and optimizer state had the bits of the step on one device; for `deterministic`, whether a second split
     /// run gave the same bits. Never true when a loss, a gradient or a parameter was not finite. `None` without it.
     pub verified: Option<bool>,
-    /// With `verify_single`: the largest difference from one device over the steps.
+    /// The difference from one device after the last step (REQ-TASK-3): measured with `verify_single`, and always
+    /// under the guarantee `deterministic`.
     pub difference: Option<crate::train::Difference>,
+    /// The largest difference from one device over the steps, measured when `difference` is.
+    pub largest_difference: Option<crate::train::Difference>,
     /// The lines the command prints.
     pub text: String,
 }
 
 impl TrainReport {
     /// The run as one line of JSON (`training.json` in the output directory): `batch`, `difference` (from one
-    /// device: `loss_relative` and `parameters_relative_l2`, or null when it was not measured), `guarantee`, `losses`, `optimizer`,
+    /// device after the last step: `loss_relative` and `parameters_relative_l2`, or null when it was not measured),
+    /// `guarantee`, `largest_difference` (the same over all steps), `losses`, `optimizer`,
     /// `parameters_sha256`, `steps`, `verified` (true, false or null), keys in alphabetical order.
     pub fn to_json(&self, settings: &PartitionSettings) -> String {
         let number = |x: f64| if x.is_finite() { format!("{x:?}") } else { "null".to_string() };
-        let difference = self.difference.as_ref().map_or("null".to_string(), |d| format!("{{\"loss_relative\":{},\"parameters_relative_l2\":{}}}", number(d.loss_relative), number(d.parameters_relative_l2)));
+        let of = |d: &Option<crate::train::Difference>| d.as_ref().map_or("null".to_string(), |d| format!("{{\"loss_relative\":{},\"parameters_relative_l2\":{}}}", number(d.loss_relative), number(d.parameters_relative_l2)));
+        let (difference, largest) = (of(&self.difference), of(&self.largest_difference));
         let losses: Vec<String> = self.losses.iter().map(|l| if l.is_finite() { format!("{l:?}") } else { "null".to_string() }).collect();
         format!(
-            "{{\"batch\":{},\"difference\":{difference},\"guarantee\":\"{}\",\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
+            "{{\"batch\":{},\"difference\":{difference},\"guarantee\":\"{}\",\"largest_difference\":{largest},\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
             settings.batch,
             settings.train_guarantee.as_deref().unwrap_or("bit_exact"),
             losses.join(","),
@@ -2596,6 +2607,12 @@ impl TrainReport {
             self.verified.map_or("null".to_string(), |v| v.to_string())
         )
     }
+}
+
+/// The lines on how far training under `deterministic` is from one device.
+pub(crate) fn differences_text(last: &crate::train::Difference, largest: &crate::train::Difference) -> String {
+    let line = |what: &str, d: &crate::train::Difference| format!("{what}: loss {:e} relative, parameters {:e} relative L2\n", d.loss_relative, d.parameters_relative_l2);
+    line("difference from one device after the last step", last) + &line("largest difference from one device", largest)
 }
 
 fn parameters_digest(net: &crate::dense::Network) -> String {
@@ -2616,7 +2633,9 @@ fn parameters_digest(net: &crate::dense::Network) -> String {
 /// With `verify_single` every step is also taken on one device ([`crate::train::train_step`]) from the same
 /// network and state: under the guarantee `bit_exact` the gradients, the updated parameters and the optimizer's
 /// state must have the same bits; under `deterministic` a second split run must give the same bits, and the
-/// difference from one device is reported ([`crate::train::difference`]).
+/// difference from one device is reported ([`crate::train::difference`]): after the last step, and the largest of
+/// the steps. Under `deterministic` that difference is measured without `verify_single` too (REQ-TASK-3), which
+/// takes the step on one device every time.
 ///
 /// `E_MODE_UNSUPPORTED` for an input that is not a network; the errors of the split and of the step otherwise
 /// (`E_INFEASIBLE_MEMORY` with what the training memory is made of, `E_UNSUPPORTED_OP` for an output clip).
@@ -2662,19 +2681,23 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
     let mut finite = Finite::default();
+    // the difference from one device is part of the weaker guarantee's report (REQ-TASK-3)
+    let measured = run.verify_single || guarantee == TrainGuarantee::Deterministic;
     let mut worst = crate::train::Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
+    let mut now = worst;
     for _ in 0..run.steps {
         let (step, next) = train_step_on_plan(&net, &mut part, &inputs, &targets, rate, &hyper, &state, guarantee)?;
         losses.push(step.step.loss);
         finite.look(losses.len(), step.step.loss, step.step.gradients.numbers(), step.step.updated.numbers());
-        if run.verify_single {
+        if measured {
             let (single, single_next) = train_step(&single_net, &inputs, &targets, rate, &hyper, &single_state)?;
-            let d = crate::train::difference(&single, &step.step);
-            worst = worst.or(&d);
+            now = crate::train::difference(&single, &step.step);
+            worst = worst.or(&now);
             let same = match guarantee {
                 TrainGuarantee::BitExact => {
                     single.loss.to_bits() == step.step.loss.to_bits() && single.gradients.same_bits(&step.step.gradients) && single.updated.same_bits(&step.step.updated) && single_next == next
                 }
+                TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (second, second_next) = train_step_on_plan(&again_net, &mut again_part, &inputs, &targets, rate, &hyper, &again_state, guarantee)?;
                     let same = second.step.loss.to_bits() == step.step.loss.to_bits() && second.step.updated.same_bits(&step.step.updated) && second_next == next;
@@ -2682,7 +2705,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
                     same
                 }
             };
-            verified = Some(verified == Some(true) && same);
+            verified = verified.map(|v| v && same);
             (single_net, single_state) = (single.updated, single_next);
         }
         (net, state) = (step.step.updated, next);
@@ -2700,17 +2723,17 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         }
     }
     text += &finite.text();
+    if guarantee == TrainGuarantee::Deterministic {
+        text += &differences_text(&now, &worst);
+    }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
-            TrainGuarantee::Deterministic => {
-                text += &format!("largest difference from one device: loss {:e} relative, parameters {:e} relative L2\n", worst.loss_relative, worst.parameters_relative_l2);
-                text += &format!("the same bits when the split run is repeated: {}\n", yes(v));
-            }
+            TrainGuarantee::Deterministic => text += &format!("the same bits when the split run is repeated: {}\n", yes(v)),
         }
     }
-    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, difference: verified.is_some().then_some(worst), text })
+    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
 }
 
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
