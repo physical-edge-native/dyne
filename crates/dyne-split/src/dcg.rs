@@ -798,5 +798,10 @@ mod tests {
         let g = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, links).unwrap();
         assert!(canonical(&g).len() > 5 << 16);
         assert_eq!(sha256_hex(&g), crate::sha256::sha256_hex(canonical(&g).as_bytes()));
+        {
+            let mut written = String::new();
+            text_in_pieces(&g, &mut |t| written.push_str(t));
+            assert_eq!(written, to_text(&g));
+        }
     }
 }
