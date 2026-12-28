@@ -197,7 +197,7 @@ fn chosen_rows_and_joined_parts_are_the_elements_they_name() {
     };
     for (n, copies, kept) in [(2usize, 2usize, false), (40, 8, true)] {
         let g = OpGraph::from_onnx(&build(n, copies), &[]).unwrap();
-        let forms = g.values.iter().filter(|v| matches!(v.kind, Kind::View(Elements::Rows { .. } | Elements::Parts { .. }))).count();
+        let forms = g.values.iter().filter(|v| matches!(v.kind, Kind::View(Elements::Rows { .. } | Elements::Parts { .. } | Elements::Chosen { .. }))).count();
         assert_eq!(forms > 0, kept, "{forms} views by rows or parts");
         let x = input(&[n, 3, 4], 9, true);
         let (k, w) = (numbers(5, n * 8), numbers(6, 20));
@@ -317,7 +317,6 @@ fn views_of_joined_tensors_need_no_list() {
     let condition: Vec<f64> = (0..n * m).map(|e| f64::from(u8::from(e % 7 < 3))).collect();
     let raw: Vec<u8> = condition.iter().map(|&c| c as u8).collect();
     let constants = [
-        tensor("k", &[n, m], &k, true),
         raw_tensor("c", &[n, m], 9, &raw),
         raw_tensor("all", &[1, 1], 9, &[1]),
         int_tensor("start", &[2], &[-1, 3]),
@@ -339,7 +338,7 @@ fn views_of_joined_tensors_need_no_list() {
         node("Where", &["all", "k", "x"], "only", &[]),
         node("Add", &["only", "x"], "y2", &[]),
     ];
-    let bytes = model_typed(&nodes, &constants, &[("x", 11, &[n, m])], &["y0", "y1", "y2"], true, 17);
+    let bytes = model_typed(&nodes, &constants, &[("x", 11, &[n, m]), ("k", 11, &[n, m])], &["y0", "y1", "y2"], true, 17);
     let g = OpGraph::from_onnx(&bytes, &[]).unwrap();
     let longest = g.values.iter().map(|v| if let Kind::View(Elements::List(list)) = &v.kind { list.len() } else { 0 }).max();
     assert_eq!(longest, Some(0));
@@ -353,9 +352,9 @@ fn views_of_joined_tensors_need_no_list() {
     }
     let y1: Vec<f64> = (0..m).flat_map(|q| (0..n).map(move |r| r * m + q)).map(|e| if condition[e] != 0.0 { -x[e] } else { -k[e] }).collect();
     let y2: Vec<f64> = (0..n * m).map(|e| k[e] + x[e]).collect();
-    let given = Tensor::new(Dtype::F64, vec![n, m], x.clone()).unwrap();
+    let given = [&x, &k].map(|v| Tensor::new(Dtype::F64, vec![n, m], v.clone()).unwrap());
     let targets: Vec<Tensor> = g.outputs.iter().map(|&v| Tensor::new(Dtype::F64, g.values[v].dims.clone(), vec![0.5; g.values[v].len()]).unwrap()).collect();
-    let got = check_split(&g, &[given], &targets);
+    let got = check_split(&g, &given, &targets);
     assert!(got[0].data == y0 && got[1].data == y1 && got[2].data == y2);
     // a view says which values its elements are from, not which the joined tensor has
     let roots = |name: &str| match &g.values.iter().find(|v| v.name == name).unwrap().kind {
