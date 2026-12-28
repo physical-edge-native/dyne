@@ -314,3 +314,37 @@ fn an_unverifiable_field_stops_unless_allowed() {
     let p = partition_instance(&t, &instance(&[8, 8]), &devices, &Settings::default(), &allowed).unwrap();
     assert_eq!(p.plan.guarantees.stability.status, "unverified");
 }
+
+/// With a power budget, the path of least power between two devices is tried before the split is refused for
+/// its power (REQ-MAP-6).
+#[test]
+fn under_a_power_budget_the_path_of_least_power_is_used() {
+    // two pairs of devices joined by a fast bridge that spends a thousand times the energy of the slow one
+    let yaml = "version: 1
+networks:
+  - {id: left, kind: wired, bandwidth_bps: 100000000, latency_s: 0.001, energy_j_per_bit: 0.000000001, devices: [a, b]}
+  - {id: right, kind: wired, bandwidth_bps: 100000000, latency_s: 0.001, energy_j_per_bit: 0.000000001, devices: [c, d]}
+  - {id: fast, kind: wired, bandwidth_bps: 1000000000, latency_s: 0.0001, energy_j_per_bit: 0.000001, devices: [b, c]}
+  - {id: slow, kind: wired, bandwidth_bps: 1000000, latency_s: 0.01, energy_j_per_bit: 0.000000001, devices: [b, c]}
+devices:
+  - {id: a, class: cpu, flops: 200000}
+  - {id: b, class: cpu, flops: 200000}
+  - {id: c, class: cpu, flops: 200000}
+  - {id: d, class: cpu, flops: 200000}
+";
+    let devices = DeviceMapInput::from_yaml(yaml).unwrap();
+    let bridge = |p: &Partitioned| -> Vec<String> { p.plan.interfaces.iter().find(|i| i.link == ["b", "c"]).expect("b and c share an interface").networks.clone() };
+    let plain = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert_eq!(bridge(&plain), ["fast"]);
+    assert!(!plain.resource_yaml.contains("power_paths"));
+    // 4 values of 8 bytes each way, 100 times a second: 51 200 bit/s, 51 mW over the fast bridge
+    let mut budget = Settings::default();
+    budget.set("power_budget_w", "0.001").unwrap();
+    let frugal = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &budget, &PlanOptions::default()).unwrap();
+    assert_eq!(bridge(&frugal), ["slow"]);
+    assert!(frugal.resource_yaml.contains("power_paths"));
+    // a budget that even the slow bridge does not keep
+    budget.set("power_budget_w", "0.00000001").unwrap();
+    let e = partition_instance(&equations::heat(), &instance(&[16, 4]), &devices, &budget, &PlanOptions::default()).err().expect("must stop");
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_POWER");
+}

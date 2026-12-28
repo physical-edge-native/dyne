@@ -1828,9 +1828,12 @@ pub fn partition_graph(
     options: &PlanOptions,
 ) -> Result<Partitioned, SplitError> {
     // the observed state if the split is made again while running, else the map with its blanks filled
-    let resource = devices.resource()?;
+    // with a power budget or a weight on energy, the paths of least power are recorded and may be used
+    let power = settings.power_budget_w.is_some() || !settings.energy_weight.is_zero();
+    let resource = devices.resource()?.with_power_paths(power);
     let resource_yaml = resource.to_yaml();
-    let supply = Supply::from_device_graph(&resource.graph_with(&settings.sharing));
+    let device_graph = resource.graph_with(&settings.sharing);
+    let supply = Supply::from_device_graph(&device_graph);
     let mut demand = Demand::from_graph(graph);
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
@@ -1842,7 +1845,26 @@ pub fn partition_graph(
             e.span = 1;
         }
     }
-    let matching = crate::matching::match_split(&demand, &supply, settings)?;
+    let mut matching = crate::matching::match_split(&demand, &supply, settings);
+    let mut supply = supply;
+    if power {
+        // the same matching over the paths of least power; the better of the two is taken (the fastest paths
+        // when equal), and its failure is reported only if both fail
+        let frugal = Supply::from_device_graph_least_power(&device_graph);
+        if frugal != supply {
+            let other = crate::matching::match_split(&demand, &frugal, settings);
+            let take = match (&matching, &other) {
+                (Ok(a), Ok(b)) => b.objective < a.objective,
+                (Err(_), Ok(_)) => true,
+                _ => false,
+            };
+            if take {
+                matching = other;
+                supply = frugal;
+            }
+        }
+    }
+    let matching = matching?;
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: crate::dcg::sha256_hex(graph),

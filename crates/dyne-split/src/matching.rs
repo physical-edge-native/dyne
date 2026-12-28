@@ -3083,6 +3083,21 @@ impl Supply {
     /// What a device graph offers. Speeds and bandwidths are rounded down to whole operations and bits per second,
     /// latencies to whole nanoseconds. A device observed as not answering stays in the list (so that numbers keep
     /// their meaning) but gets no part.
+    /// [`Supply::from_device_graph`] with, between every two devices, the path that spends the least energy per
+    /// bit instead of the fastest one (REQ-MAP-6).
+    pub fn from_device_graph_least_power(graph: &crate::device_graph::DeviceGraph) -> Supply {
+        let mut s = Supply::from_device_graph(graph);
+        let nd = graph.devices.len();
+        for a in 0..nd {
+            for b in 0..nd {
+                if a != b {
+                    s.paths[a][b] = graph.power_route(a, b).map(|r| SupplyPath { devices: r.devices.clone(), networks: r.networks.clone() });
+                }
+            }
+        }
+        s
+    }
+
     pub fn from_device_graph(graph: &crate::device_graph::DeviceGraph) -> Supply {
         let whole = |r: Ratio| -> u64 { (r.num() / r.den()).min(u64::MAX as u128) as u64 };
         let nd = graph.devices.len();
