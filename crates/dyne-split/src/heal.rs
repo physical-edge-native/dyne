@@ -191,6 +191,9 @@ pub struct Prepared {
     pub checkpoint_on: Vec<Vec<String>>,
     /// Units that are not placed ([`HealSettings::allow_suspended`]).
     pub suspended: Vec<Suspended>,
+    /// The matcher's settings the plans were made with, for the plans made while running. `None`: made by
+    /// [`prepare_with`] without `suspend`, which does not see them.
+    pub matcher: Option<crate::matching::Settings>,
 }
 
 /// Why the running plan was replaced.
@@ -844,7 +847,7 @@ pub fn prepare_with(
         });
     }
     let suspended = partitioned.plan.suspended.iter().map(|(unit, reason, text)| Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
-    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended })
+    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended, matcher: any_suspend.map(|s| s.matcher.clone()) })
 }
 
 /// The matcher's settings of a split; realtime if either `--mode realtime` or `--set mode=realtime` asked for it.
@@ -873,7 +876,9 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
-    prepare_with(devices, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
+    let mut prepared = prepare_with(devices, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())?;
+    prepared.matcher = Some(matcher_of(settings));
+    Ok(prepared)
 }
 
 impl Prepared {
