@@ -135,3 +135,34 @@ pub fn bytes_between(graph: &CouplingGraph, part_of_unit: &[usize], parts: usize
     }
     out
 }
+
+/// What one training step sends between every two parts that exchange, both ways together: `(a, b, forward, backward)`
+/// with `a < b`: forward the values and the updated numbers, backward the gradient terms, as `dyne train` states them
+/// after its last step. The exceptions of the module documentation hold: there `backward` is an upper bound.
+pub fn both_directions(c: &OpCoupling, part_of_unit: &[usize], parts: usize) -> Vec<(usize, usize, u64, u64)> {
+    let all = bytes_between(&c.graph, part_of_unit, parts);
+    let between = |sends: &[crate::opcoupling::UnitSends]| {
+        let mut out = vec![0u64; parts * parts];
+        for s in sends {
+            let from = part_of_unit[s.src as usize];
+            let to: BTreeSet<usize> = s.readers.iter().map(|&r| part_of_unit[r as usize]).filter(|&p| p != from).collect();
+            for p in to {
+                out[from * parts + p] += s.bytes;
+            }
+        }
+        out
+    };
+    let (training, updates) = (between(&c.training), between(&c.updates));
+    let mut out = Vec::new();
+    for a in 0..parts {
+        for b in a + 1..parts {
+            let (k, l) = (a * parts + b, b * parts + a);
+            let backward = training[k] + training[l] - updates[k] - updates[l];
+            let total = all[k] + all[l];
+            if total > 0 {
+                out.push((a, b, total - backward, backward));
+            }
+        }
+    }
+    out
+}

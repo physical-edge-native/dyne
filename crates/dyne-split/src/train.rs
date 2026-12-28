@@ -709,6 +709,34 @@ pub fn sgd_step_on_plan_with(
     Ok(step)
 }
 
+/// What one training step over `batch` samples sends between every two parts, counted without running it:
+/// `(a, b, forward, backward)` with `a < b`, both ways together, as [`SplitStep::interfaces`] gives it after a step.
+pub fn step_traffic(net: &Network, part_of_unit: &[usize], batch: u64, guarantee: TrainGuarantee) -> Vec<(usize, usize, u64, u64)> {
+    let off = crate::build::mlp_offsets(&net.widths());
+    let parts = part_of_unit.iter().max().map_or(1, |&p| p + 1);
+    let bytes = net.arithmetic.format.bytes() * batch;
+    let mut sent = vec![(0u64, 0u64); parts * parts]; // [lower part * parts + higher part]
+    for (l, ly) in net.layers.iter().enumerate() {
+        // how many rows of the layer every part has: each of them reads every unit below
+        let mut rows = vec![0u64; parts];
+        for i in 0..ly.n_out {
+            rows[part_of_unit[off[l + 1] + i]] += 1;
+        }
+        for j in 0..ly.n_in {
+            let owner = part_of_unit[off[l] + j];
+            for (p, &n) in rows.iter().enumerate().filter(|&(p, &n)| p != owner && n > 0) {
+                let s = &mut sent[owner.min(p) * parts + owner.max(p)];
+                s.0 += bytes;
+                if l > 0 {
+                    // one term per row, or one sum
+                    s.1 += bytes * if guarantee == TrainGuarantee::BitExact { n } else { 1 };
+                }
+            }
+        }
+    }
+    sent.into_iter().enumerate().filter(|(_, s)| s.0 + s.1 > 0).map(|(k, s)| (k / parts, k % parts, s.0, s.1)).collect()
+}
+
 /// Writes what a split step sent into the plan's interfaces (`PartitionPlan::set_training`).
 fn record_step(partitioned: &mut crate::plan::Partitioned, step: &SplitStep) -> SplitResult<()> {
     let device = &partitioned.matching.device;
