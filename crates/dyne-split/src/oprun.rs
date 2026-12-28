@@ -46,6 +46,7 @@ use std::borrow::Cow;
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::format;
+use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
@@ -500,6 +501,8 @@ struct State<'g> {
     split: Option<Split<'g>>,
     /// a training step: every value is kept for the backward computation
     train: bool,
+    /// compute products and `Softmax` element by element too (what the faster ways are tested against)
+    by_element: bool,
     outside: Option<Outside<'g>>,
     /// what runs fallback blocks, and which blocks have been run
     runner: Option<&'g dyn Runner>,
@@ -516,26 +519,26 @@ pub(crate) const KEPT_BYTES: usize = 256 << 20;
 /// How much of the right side of a matrix product is copied at one time.
 const PIECE_BYTES: usize = if cfg!(test) { 64 } else { 64 << 20 };
 
-/// The numbers of one value in a run: those of a 32-bit model in 32 bits, as a device holds them; whole numbers and stored
-/// tensors in 64 bits.
+/// The numbers of one value in a run: those of a 32-bit model in 32 bits, as a device holds them; whole numbers, and stored
+/// tensors in inference, in 64 bits.
 #[derive(Clone)]
 enum Held<'g> {
     Wide(Cow<'g, [f64]>),
-    Narrow(Vec<f32>),
+    Narrow(Cow<'g, [f32]>),
 }
 
 impl<'g> Held<'g> {
     const NONE: Held<'static> = Held::Wide(Cow::Borrowed(&[]));
 
-    /// Whether the numbers of `value`, given or computed in a model of format `f`, are held in 32 bits.
+    /// Whether the numbers of `value`, given, computed or trained in a model of format `f`, are held in 32 bits.
     fn narrow(f: Format, value: &crate::opgraph::Value) -> bool {
-        f == Format::F32 && !value.int && matches!(value.kind, Kind::Node(_) | Kind::Input)
+        f == Format::F32 && !value.int
     }
 
     /// `x` as the numbers of `value`, rounded to the format.
     fn of(f: Format, value: &crate::opgraph::Value, x: &[f64]) -> Held<'g> {
         if Held::narrow(f, value) {
-            Held::Narrow(x.iter().map(|&x| x as f32).collect())
+            Held::Narrow(Cow::Owned(x.iter().map(|&x| x as f32).collect()))
         } else {
             Held::Wide(Cow::Owned(if value.int { x.to_vec() } else { x.iter().map(|&x| f.r(x)).collect() }))
         }
@@ -543,7 +546,7 @@ impl<'g> Held<'g> {
 
     fn zeros(f: Format, value: &crate::opgraph::Value) -> Held<'g> {
         if Held::narrow(f, value) {
-            Held::Narrow(vec![0.0; value.len()])
+            Held::Narrow(Cow::Owned(vec![0.0; value.len()]))
         } else {
             Held::Wide(Cow::Owned(vec![0.0; value.len()]))
         }
@@ -562,7 +565,7 @@ impl<'g> Held<'g> {
     fn set(&mut self, e: usize, x: f64) {
         match self {
             Held::Wide(all) => all.to_mut()[e] = x,
-            Held::Narrow(all) => all[e] = x as f32,
+            Held::Narrow(all) => all.to_mut()[e] = x as f32,
         }
     }
 
@@ -571,6 +574,36 @@ impl<'g> Held<'g> {
             Held::Wide(x) => x.len(),
             Held::Narrow(x) => x.len(),
         }
+    }
+}
+
+/// The parts of the input a convolution's outputs read: per output position, the kernel positions inside the input and the
+/// input positions under them ([`crate::opgraph::Window::taps`]).
+struct Patches {
+    taps: Vec<Vec<(u32, u32)>>,
+}
+
+impl Patches {
+    /// The input's numbers under the kernel for the `width` output positions from `s0` on, zero outside the input: a row per
+    /// (input channel, kernel position) and a column per output position, or the other way round (`turned`).
+    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), s0: usize, width: usize, turned: bool) {
+        let line = channels * ksz;
+        into.clear();
+        into.resize(line * width, T::default());
+        for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
+            for c in 0..channels {
+                for &(kp, at) in taps {
+                    let q = c * ksz + kp as usize;
+                    into[if turned { s * line + q } else { q * width + s }] = input[c * isz + at as usize];
+                }
+            }
+        }
+    }
+
+    /// `count` rows of output positions with their taps: (row, (position, taps)...).
+    #[allow(clippy::type_complexity)]
+    fn rows(&self, count: usize) -> impl Iterator<Item = (usize, std::iter::Enumerate<std::slice::Iter<'_, Vec<(u32, u32)>>>)> {
+        (0..count).map(|row| (row, self.taps.iter().enumerate()))
     }
 }
 
@@ -1159,7 +1192,7 @@ impl<'g> State<'g> {
                 self.give_back(&done[k]);
                 continue;
             }
-            if self.products(k) {
+            if self.products(k) || self.convolution(k) {
                 self.close_stored(k)?;
                 self.weigh(k);
                 self.give_back(&done[k]);
@@ -1226,12 +1259,16 @@ impl<'g> State<'g> {
         let g = self.g;
         let node = &g.nodes[k];
         let Op::MatMul { a, b, .. } = &node.op else { return false };
-        // the first device that reads a parameter keeps its gradient: a split training step reads in the old order
-        if [*a, *b, node.out].iter().any(|&v| g.values[v].int) || self.train && self.split.is_some() {
+        if self.by_element || [*a, *b, node.out].iter().any(|&v| g.values[v].int) {
+            return false;
+        }
+        // the first device that reads a parameter keeps its gradient: the readings below give the same first one as those
+        // of element after element, unless both sides hold the same parameter
+        if self.train && self.split.is_some() && self.roots(*a).iter().any(|r| self.roots(*b).contains(r)) {
             return false;
         }
         let Some(mut out) = (match self.f {
-            Format::F32 => self.products_in::<f32>(k).map(Held::Narrow),
+            Format::F32 => self.products_in::<f32>(k).map(|x| Held::Narrow(Cow::Owned(x))),
             Format::F64 => self.products_in::<f64>(k).map(|x| Held::Wide(Cow::Owned(x))),
         }) else {
             return false;
@@ -1327,6 +1364,398 @@ impl<'g> State<'g> {
             out.extend(sum);
         }
         Some(out)
+    }
+
+    fn roots(&self, v: usize) -> Vec<usize> {
+        match &self.g.values[v].kind {
+            Kind::View(map) => {
+                let mut out: Vec<usize> = Vec::new();
+                map.roots().for_each(|r| {
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                });
+                out
+            }
+            _ => vec![v],
+        }
+    }
+
+    /// Whether every element of `v` is an element of its own (no element shows twice, as in a stretched tensor).
+    fn each_once(&self, v: usize) -> bool {
+        let value = &self.g.values[v];
+        let Kind::View(map) = &value.kind else { return true };
+        let mut seen: std::collections::BTreeMap<usize, Vec<u64>> = std::collections::BTreeMap::new();
+        for r in self.roots(v) {
+            seen.insert(r, vec![0; self.g.values[r].len().div_ceil(64)]);
+        }
+        (0..value.len()).all(|e| {
+            let (r, re) = map.get(e);
+            let word = &mut seen.get_mut(&r).expect("a root")[re / 64];
+            std::mem::replace(word, *word | 1 << (re % 64)) >> (re % 64) & 1 == 0
+        })
+    }
+
+    /// The bytes of the terms that `count[d]` elements of every device `d` give to element `e` of value `v`, one term each.
+    fn count_terms(&mut self, count: &[u64], v: usize, e: usize) {
+        let (rv, re) = self.g.root(v, e);
+        if self.grad[rv].len() == 0 {
+            return;
+        }
+        let Some(s) = &mut self.split else { return };
+        let to = match s.owner[rv].get(re) {
+            Some(&o) => o,
+            None => s.home[rv].get(re).copied().unwrap_or(FREE),
+        };
+        if to != FREE {
+            for (d, &n) in count.iter().enumerate().filter(|&(d, &n)| n > 0 && d != to as usize) {
+                s.backward[d * s.nd + to as usize] += n * s.bytes[rv];
+            }
+        }
+    }
+
+    /// The gradient of element `e` of `v` so far; zero if it takes none.
+    fn error_at(&self, v: usize, e: usize) -> f64 {
+        let (rv, re) = self.g.root(v, e);
+        if self.grad[rv].len() == 0 { 0.0 } else { self.grad[rv].get(re) }
+    }
+
+    /// The gradient of element `e` of `v` becomes `x`, if it takes one.
+    fn set_error(&mut self, v: usize, e: usize, x: f64) {
+        let (rv, re) = self.g.root(v, e);
+        if self.grad[rv].len() > 0 {
+            self.grad[rv].set(re, x);
+        }
+    }
+
+    /// How many of the `of` elements of node result `out` from `first` on, `step` apart, each device has.
+    fn counted(&self, out: usize, first: usize, step: usize, of: usize) -> Vec<u64> {
+        let Some(s) = &self.split else { return Vec::new() };
+        let mut count = vec![0; s.nd];
+        for m in 0..of {
+            let d = s.owner[out][first + m * step];
+            if d != FREE {
+                count[d as usize] += 1;
+            }
+        }
+        count
+    }
+
+    /// The backward computation of matrix product `k` by blocks, with the bits and the messages of
+    /// [`State::backward`] for one element after another: every sum has the same terms in the same order. `false`: the
+    /// node is to be computed element by element.
+    fn products_back(&mut self, k: usize) -> bool {
+        match self.f {
+            Format::F32 => self.products_back_in::<f32>(k),
+            Format::F64 => self.products_back_in::<f64>(k),
+        }
+    }
+
+    fn products_back_in<T: Real>(&mut self, k: usize) -> bool {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::MatMul { a, b, rows, inner, cols, ba, bb, c, alpha, beta } = &g.nodes[k].op else { return false };
+        let (a, b, rows, inner, cols) = (*a, *b, *rows, *inner, *cols);
+        // each sum is one side's or the other's
+        let (ra, rb) = (self.roots(a), self.roots(b));
+        let rc = c.as_ref().map_or(Vec::new(), |c| self.roots(c.0));
+        if [a, b].iter().any(|&v| g.values[v].int) || ra.iter().any(|r| rb.contains(r)) || rc.iter().any(|r| ra.contains(r) || rb.contains(r)) || !self.each_once(a) || !self.each_once(b) {
+            return false;
+        }
+        let takes = |st: &Self, roots: &[usize]| roots.iter().any(|&r| st.grad[r].len() > 0);
+        let (to_a, to_b) = (takes(self, &ra), takes(self, &rb));
+        let f = self.f;
+        let turned = |x: &[T], rows: usize, cols: usize| -> Vec<T> { (0..rows * cols).map(|e| x[e % rows * cols + e / rows]).collect() };
+        for t in 0..ba.len() {
+            let (a0, b0, i0) = (ba[t] as usize * rows * inner, bb[t] as usize * inner * cols, t * rows * cols);
+            let error = |st: &Self, i: usize| {
+                let gi = st.grad[out].get(i0 + i);
+                T::of(if *alpha != 1.0 { f.m(gi, *alpha) } else { gi }).expect("a number of the format")
+            };
+            let errors: Vec<T> = (0..rows * cols).map(|i| error(self, i)).collect();
+            // the numbers of both sides before either's sums change
+            if to_b {
+                // row q, column c of `b` sums over the rows r: error[r, c] * a[r, q]
+                let left: Vec<T> = (0..inner * rows).map(|e| T::of(self.pk(a, a0 + e % rows * inner + e / rows)).expect("a number of the format")).collect();
+                let mut sums: Vec<T> = (0..inner * cols).map(|e| T::of(self.error_at(b, b0 + e)).expect("a number of the format")).collect();
+                add_products(&left, rows, 0, &errors, cols, &mut sums, cols, 0);
+                sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(b, b0 + e, x.into()));
+            }
+            if to_a {
+                // row r, column q of `a` sums over the columns c: b[q, c] * error[r, c]
+                let right: Vec<T> = (0..inner * cols).map(|e| T::of(self.pk(b, b0 + e)).expect("a number of the format")).collect();
+                let right = turned(&right, inner, cols);
+                let mut sums: Vec<T> = (0..rows * inner).map(|e| T::of(self.error_at(a, a0 + e)).expect("a number of the format")).collect();
+                add_products(&errors, cols, 0, &right, inner, &mut sums, inner, 0);
+                sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(a, a0 + e, x.into()));
+            }
+            if self.split.is_some() {
+                for r in 0..rows {
+                    let count = self.counted(out, i0 + r * cols, 1, cols);
+                    (0..inner).for_each(|q| self.count_terms(&count, a, a0 + r * inner + q));
+                }
+                for col in 0..cols {
+                    let count = self.counted(out, i0 + col, cols, rows);
+                    (0..inner).for_each(|q| self.count_terms(&count, b, b0 + q * cols + col));
+                }
+            }
+        }
+        if let Some((c, ci)) = c {
+            for i in 0..g.values[out].len() {
+                let gi = self.grad[out].get(i);
+                let d = self.split.as_ref().map_or(0, |s| s.owner[out][i]);
+                self.put(d, *c, ci[i % ci.len()] as usize, if *beta == 1.0 { gi } else { f.m(*beta, gi) });
+            }
+        }
+        true
+    }
+
+    /// What convolution `k` needs to be computed by blocks; `None` if it is to be computed element by element.
+    fn patches(&self, k: usize) -> Option<Patches> {
+        let g = self.g;
+        let Op::Conv { x, w, b, win, .. } = &g.nodes[k].op else { return None };
+        if self.by_element || self.outside.is_some() || g.values[g.nodes[k].out].int {
+            return None;
+        }
+        // each sum is one operand's, and of one element of it
+        let (rx, rw) = (self.roots(*x), self.roots(*w));
+        let rb = b.map_or(Vec::new(), |b| self.roots(b));
+        if rx.iter().any(|r| rw.contains(r)) || rb.iter().any(|r| rx.contains(r) || rw.contains(r)) || !self.each_once(*x) || !self.each_once(*w) {
+            return None;
+        }
+        // a position of the kernel over the padding counts as a zero in the products below, which leaves a sum as it is
+        // (no sum is -0, since each begins at +0) unless it is multiplied by a number that is not finite
+        if !(0..g.values[*w].len()).all(|e| self.pk(*w, e).is_finite()) {
+            return None;
+        }
+        let taps = (0..win.out_len())
+            .map(|sp| {
+                let mut of = Vec::new();
+                win.taps(sp, |kp, at| of.push((kp as u32, at as u32)));
+                of
+            })
+            .collect();
+        Some(Patches { taps })
+    }
+
+    /// Computes convolution `k` as products of its kernels with patches of the input, with the bits and, on a split, the
+    /// readings of [`State::forward`]. `false`: the node is to be computed element by element.
+    fn convolution(&mut self, k: usize) -> bool {
+        let Some(patches) = self.patches(k) else { return false };
+        let done = match self.f {
+            Format::F32 => self.convolution_in::<f32>(k, &patches).map(|x| Held::Narrow(Cow::Owned(x))),
+            Format::F64 => self.convolution_in::<f64>(k, &patches).map(|x| Held::Wide(Cow::Owned(x))),
+        };
+        let Some(out) = done else { return false };
+        self.val[self.g.nodes[k].out] = out;
+        true
+    }
+
+    fn convolution_in<T: Real>(&mut self, k: usize, patches: &Patches) -> Option<Vec<T>> {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::Conv { x, w, b, group, win } = &g.nodes[k].op else { return None };
+        let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+        let (m, cg, per_group) = (wd[0], wd[1], wd[0] / group);
+        let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+        let line = cg * ksz;
+        let mut result = vec![T::default(); g.values[out].len()];
+        let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let mut patch: Vec<T> = Vec::new();
+        for gi in 0..*group {
+            let kernels: Vec<T> = (0..per_group * line).map(|e| T::of(self.pk(*w, gi * per_group * line + e))).collect::<Option<_>>()?;
+            for n in 0..xd[0] {
+                let input: Vec<T> = (0..cg * isz).map(|e| T::of(self.pk(*x, (n * xd[1] + gi * cg) * isz + e))).collect::<Option<_>>()?;
+                let first = (n * m + gi * per_group) * osz;
+                for s0 in (0..osz).step_by(step) {
+                    let width = step.min(osz - s0);
+                    // row (channel, kernel position), column (output position)
+                    patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
+                    add_products(&kernels, line, 0, &patch, width, &mut result[first..first + per_group * osz], osz, s0);
+                }
+            }
+        }
+        if self.split.is_some() {
+            let nd = self.split.as_ref().map_or(0, |s| s.nd);
+            let mut by_input = vec![usize::MAX; nd * isz];
+            let mut by_kernel = vec![usize::MAX; nd * ksz];
+            for (row, of_row) in patches.rows(xd[0] * m) {
+                let (n, o) = (row / m, row % m);
+                let (gi, set) = (o / per_group, n * group + o / per_group);
+                for (sp, taps) in of_row {
+                    let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][row * osz + sp]);
+                    if d == FREE {
+                        continue;
+                    }
+                    for &(kp, at) in taps {
+                        let (kp, at) = (kp as usize, at as usize);
+                        if std::mem::replace(&mut by_kernel[d as usize * ksz + kp], row) != row {
+                            for c in 0..cg {
+                                let (rv, re) = g.root(*w, (o * cg + c) * ksz + kp);
+                                self.split.as_mut().expect("a split").read(d, rv, re);
+                            }
+                        }
+                        if std::mem::replace(&mut by_input[d as usize * isz + at], set) != set {
+                            for c in 0..cg {
+                                let (rv, re) = g.root(*x, (n * xd[1] + gi * cg + c) * isz + at);
+                                self.split.as_mut().expect("a split").read(d, rv, re);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(b) = b {
+            for (i, y) in result.iter_mut().enumerate() {
+                let d = self.split.as_ref().map_or(0, |s| s.owner[out][i]);
+                *y = *y + T::of(self.rd(d, *b, i / osz % m))?;
+            }
+        }
+        Some(result)
+    }
+
+    /// The backward computation of convolution `k` by blocks, as [`State::products_back`] for products.
+    fn convolution_back(&mut self, k: usize) -> bool {
+        let out = self.g.nodes[k].out;
+        // (a term of an error that is not finite: see [`State::patches`])
+        if !matches!(self.g.nodes[k].op, Op::Conv { .. }) || !(0..self.grad[out].len()).all(|e| self.grad[out].get(e).is_finite()) {
+            return false;
+        }
+        let Some(patches) = self.patches(k) else { return false };
+        match self.f {
+            Format::F32 => self.convolution_back_in::<f32>(k, &patches),
+            Format::F64 => self.convolution_back_in::<f64>(k, &patches),
+        }
+        true
+    }
+
+    fn convolution_back_in<T: Real>(&mut self, k: usize, patches: &Patches) {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::Conv { x, w, b, group, win } = &g.nodes[k].op else { return };
+        let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+        let (m, cg, per_group) = (wd[0], wd[1], wd[0] / group);
+        let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+        let line = cg * ksz;
+        let of = |x: f64| T::of(x).expect("a number of the format");
+        let takes = |st: &Self, v: usize| st.roots(v).iter().any(|&r| st.grad[r].len() > 0);
+        let (to_w, to_x) = (takes(self, *w), takes(self, *x));
+        let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let mut patch: Vec<T> = Vec::new();
+        for n in 0..xd[0] {
+            for gi in 0..*group {
+                let (w0, x0) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz);
+                let errors: Vec<T> = (0..per_group * osz).map(|e| of(self.grad[out].get((n * m + gi * per_group) * osz + e))).collect();
+                if to_w {
+                    // a kernel's number sums over the output positions: error * input
+                    let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
+                    let mut sums: Vec<T> = (0..per_group * line).map(|e| of(self.error_at(*w, w0 + e))).collect();
+                    for s0 in (0..osz).step_by(step) {
+                        patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(osz - s0), true);
+                        add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
+                    }
+                    sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(*w, w0 + e, v.into()));
+                }
+                if to_x {
+                    // an input's number sums over the output channels, then over the output positions: kernel * error; all
+                    // input channels at one position at the same time
+                    let kernels: Vec<T> = (0..per_group * line).map(|e| (e / line, e % line)).map(|(o, e)| of(self.pk(*w, w0 + (o * cg + e % cg) * ksz + e / cg))).collect();
+                    let mut sums: Vec<T> = (0..cg * isz).map(|e| of(self.error_at(*x, x0 + e % cg * isz + e / cg))).collect();
+                    for (kernel, errors) in kernels.chunks_exact(line.max(1)).zip(errors.chunks_exact(osz.max(1))) {
+                        for (taps, &error) in patches.taps.iter().zip(errors) {
+                            for &(kp, at) in taps {
+                                let (kp, at) = (kp as usize * cg, at as usize * cg);
+                                for (s, &w) in sums[at..at + cg].iter_mut().zip(&kernel[kp..kp + cg]) {
+                                    *s = *s + w * error;
+                                }
+                            }
+                        }
+                    }
+                    sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(*x, x0 + e % cg * isz + e / cg, v.into()));
+                }
+            }
+        }
+        let Some(nd) = self.split.as_ref().map(|s| s.nd) else {
+            if let Some(b) = b {
+                (0..g.values[out].len()).for_each(|i| self.put(0, *b, i / osz % m, self.grad[out].get(i)));
+            }
+            return;
+        };
+        // the terms every device gives: to a kernel's number per output channel, to an input's number per group
+        let mut to_kernel = vec![0u64; nd * ksz];
+        let mut to_input = vec![0u64; nd * isz];
+        for (row, of_row) in patches.rows(xd[0] * m) {
+            let (n, o) = (row / m, row % m);
+            let gi = o / per_group;
+            for (sp, taps) in of_row {
+                let i = row * osz + sp;
+                let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][i]);
+                if let Some(b) = b {
+                    self.put(d, *b, o, self.grad[out].get(i));
+                }
+                if d == FREE {
+                    continue;
+                }
+                for &(kp, at) in taps {
+                    to_kernel[kp as usize * nd + d as usize] += 1;
+                    to_input[at as usize * nd + d as usize] += 1;
+                }
+            }
+            for (kp, count) in to_kernel.chunks_exact(nd).enumerate() {
+                (0..cg).for_each(|c| self.count_terms(count, *w, (o * cg + c) * ksz + kp));
+            }
+            to_kernel.fill(0);
+            if (o + 1) % per_group == 0 {
+                for (at, count) in to_input.chunks_exact(nd).enumerate() {
+                    (0..cg).for_each(|c| self.count_terms(count, *x, (n * xd[1] + gi * cg + c) * isz + at));
+                }
+                to_input.fill(0);
+            }
+        }
+    }
+
+    /// The backward computation of `Softmax` node `k` row by row, as [`State::products_back`] for products.
+    fn softmax_back(&mut self, k: usize) -> bool {
+        match self.f {
+            Format::F32 => self.softmax_back_in::<f32>(k),
+            Format::F64 => self.softmax_back_in::<f64>(k),
+        }
+    }
+
+    fn softmax_back_in<T: Real + std::ops::Sub<Output = T>>(&mut self, k: usize) -> bool {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::Softmax { x, base, offs } = &g.nodes[k].op else { return false };
+        if !self.each_once(*x) || offs.is_empty() {
+            return false;
+        }
+        let of = |x: f64| T::of(x).expect("a number of the format");
+        let one = of(1.0);
+        // a row begins at the element that is its own first one
+        for first in (0..g.values[out].len()).filter(|&i| base.at(i) + offs[0] as usize == i) {
+            let row: Vec<usize> = offs.iter().map(|&o| base.at(first) + o as usize).collect();
+            let y: Vec<T> = row.iter().map(|&j| of(self.val[out].get(j))).collect();
+            let mut sums: Vec<T> = row.iter().map(|&j| of(self.error_at(*x, j))).collect();
+            for (i, &at) in row.iter().enumerate() {
+                let (gi, yi) = (of(self.grad[out].get(at)), y[i]);
+                // the slope of result i by input j is y[i] * ((i == j) - y[j])
+                let zero = T::default();
+                for (s, &yj) in sums[..i].iter_mut().zip(&y[..i]) {
+                    *s = *s + gi * (yi * (zero - yj));
+                }
+                sums[i] = sums[i] + gi * (yi * (one - yi));
+                for (s, &yj) in sums[i + 1..].iter_mut().zip(&y[i + 1..]) {
+                    *s = *s + gi * (yi * (zero - yj));
+                }
+            }
+            row.iter().zip(sums).for_each(|(&j, s)| self.set_error(*x, j, s.into()));
+            if let Some(s) = &self.split {
+                let mut count = vec![0; s.nd];
+                row.iter().map(|&i| s.owner[out][i]).filter(|&d| d != FREE).for_each(|d| count[d as usize] += 1);
+                row.iter().for_each(|&j| self.count_terms(&count, *x, j));
+            }
+        }
+        true
     }
 
     /// Runs fallback block `block` once, from the values `inputs`, and stores all of its outputs.
@@ -1430,6 +1859,8 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         });
         val.push(match &value.kind {
             Kind::Const { .. } if stored.last().is_some_and(Option::is_some) => Held::NONE,
+            // (a model's 32-bit numbers read from its file are not held twice as large to be trained)
+            Kind::Const { data, .. } if train && Held::narrow(f, value) => Held::Narrow(data.narrow()?),
             Kind::Const { data, .. } => Held::Wide(data.slice()?),
             // a computed value takes memory from its node to its last reader
             Kind::Node(_) | Kind::Input | Kind::View(_) => Held::NONE,
@@ -1481,7 +1912,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             Some(split)
         }
     };
-    Ok(State { g, f, val, stored, grad, split, train, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, split, train, by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -1498,7 +1929,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -1603,7 +2034,8 @@ impl Step {
     }
 }
 
-fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<Step> {
+/// The forward and the backward computation of a training step; returns the loss.
+fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<f64> {
     let g = st.g;
     let f = st.f;
     if targets.len() != g.outputs.len() {
@@ -1645,7 +2077,8 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
         }
         st.open_errors(out);
         node.op.operands().into_iter().for_each(|v| st.open_errors(v));
-        for i in 0..g.values[out].len() {
+        let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
+        for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
             let (y, gi) = (st.val[out].get(i), st.grad[out].get(i));
             let d = match &st.split {
                 None => 0,
@@ -1659,18 +2092,99 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
             s.close_errors(out);
         }
     }
+    Ok(f.d(loss, count as f64))
+}
+
+/// The gradients and the updated parameters of the step that [`run_backward`] has computed with `loss`.
+fn finish(st: &mut State<'_>, rate: f64, loss: f64) -> Step {
+    let (g, f) = (st.g, st.f);
     let dtype = if f == Format::F32 { Dtype::F32 } else { Dtype::F64 };
     let (mut gradients, mut updated) = (Vec::with_capacity(g.params.len()), Vec::with_capacity(g.params.len()));
     for &v in &g.params {
         let value = &g.values[v];
         // the last use of both: the gradient moves out, and the old numbers go as soon as the new ones are there
-        let (Held::Wide(grads), Held::Wide(old)) = (std::mem::replace(&mut st.grad[v], Held::NONE), std::mem::replace(&mut st.val[v], Held::NONE)) else { unreachable!("a stored tensor is held in 64 bits") };
-        let grads = grads.into_owned();
-        let new: Vec<f64> = old.iter().zip(&grads).map(|(&p, &gp)| f.s(p, f.m(f.r(rate), gp))).collect();
-        gradients.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: grads });
+        let (gradient, old) = (std::mem::replace(&mut st.grad[v], Held::NONE), std::mem::replace(&mut st.val[v], Held::NONE));
+        let new: Vec<f64> = (0..old.len()).map(|e| f.s(old.get(e), f.m(f.r(rate), gradient.get(e)))).collect();
+        drop(old);
+        let gradient = match gradient {
+            Held::Wide(x) => x.into_owned(),
+            Held::Narrow(x) => x.iter().map(|&x| f64::from(x)).collect(),
+        };
+        gradients.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: gradient });
         updated.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: new });
     }
-    Ok(Step { gradients, updated, loss: f.d(loss, count as f64) })
+    Step { gradients, updated, loss }
+}
+
+/// A training step that keeps no gradients: the updated parameters take their place, in the model's number format, so that
+/// the step needs no more memory than [`crate::optrain::training_memory`] counts for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Advance {
+    /// The loss before the step, as [`Step::loss`].
+    pub loss: f64,
+    /// The parameters after the step, one entry per entry of [`OpGraph::params`]: those of [`Step::updated`].
+    pub updated: Vec<crate::numbers::Numbers>,
+    /// The SHA-256 of all gradients in that order, each number in eight bytes: equal for two steps whose gradients have
+    /// the same bits.
+    pub gradients_sha256: String,
+    /// Whether every gradient, and every updated parameter, is finite.
+    pub gradients_finite: bool,
+    pub updated_finite: bool,
+}
+
+impl Advance {
+    /// What a step leaves behind, without its gradients.
+    pub(crate) fn of(step: Step, f: Format) -> Advance {
+        let mut hash = crate::sha256::Sha256::new();
+        for piece in step.gradients.iter().flat_map(|t| t.data.chunks(4096)) {
+            hash.update(&piece.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        }
+        let finite = |tensors: &[Tensor]| tensors.iter().all(|t| t.data.iter().all(|x| x.is_finite()));
+        let (gradients_finite, updated_finite) = (finite(&step.gradients), finite(&step.updated));
+        let updated = step.updated.into_iter().map(|t| if f == Format::F32 { crate::numbers::Numbers::Narrow(t.data.iter().map(|&x| x as f32).collect()) } else { t.data.into() }).collect();
+        Advance { loss: step.loss, updated, gradients_sha256: hash.finish_hex(), gradients_finite, updated_finite }
+    }
+
+    /// Whether every gradient, every updated parameter and the loss have the same bits as in `other`.
+    pub fn same_bits(&self, other: &Advance) -> bool {
+        let same = |a: &crate::numbers::Numbers, b: &crate::numbers::Numbers| {
+            let (mut x, mut y) = (a.reader(0), b.reader(0));
+            a.len() == b.len() && (0..a.len()).all(|e| x.get(e).to_bits() == y.get(e).to_bits())
+        };
+        self.loss.to_bits() == other.loss.to_bits() && self.gradients_sha256 == other.gradients_sha256 && self.updated.len() == other.updated.len() && self.updated.iter().zip(&other.updated).all(|(a, b)| same(a, b))
+    }
+}
+
+/// [`finish`], with every parameter's new numbers written over its gradient.
+fn finish_in_place(st: &mut State<'_>, rate: f64, loss: f64) -> Advance {
+    use crate::numbers::Numbers;
+    let (g, f) = (st.g, st.f);
+    let mut hash = crate::sha256::Sha256::new();
+    let (mut gradients_finite, mut updated_finite, mut bytes) = (true, true, Vec::new());
+    let updated = g
+        .params
+        .iter()
+        .map(|&v| {
+            let (mut numbers, old) = (std::mem::replace(&mut st.grad[v], Held::NONE), std::mem::replace(&mut st.val[v], Held::NONE));
+            for first in (0..old.len()).step_by(4096) {
+                bytes.clear();
+                for e in first..old.len().min(first + 4096) {
+                    let gradient = numbers.get(e);
+                    let new = f.s(old.get(e), f.m(f.r(rate), gradient));
+                    gradients_finite &= gradient.is_finite();
+                    updated_finite &= new.is_finite();
+                    bytes.extend_from_slice(&gradient.to_le_bytes());
+                    numbers.set(e, new);
+                }
+                hash.update(&bytes);
+            }
+            match numbers {
+                Held::Wide(x) => Numbers::Held(x.into_owned()),
+                Held::Narrow(x) => Numbers::Narrow(x.into_owned()),
+            }
+        })
+        .collect();
+    Advance { loss, updated, gradients_sha256: hash.finish_hex(), gradients_finite, updated_finite }
 }
 
 /// One step of stochastic gradient descent on one device, for the batch the inputs hold: the loss is the mean of
@@ -1678,7 +2192,15 @@ fn run_step(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<St
 /// operations is in the module documentation.
 pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Step> {
     let mut st = prepare(g, inputs, None, true)?;
-    run_step(&mut st, targets, rate)
+    let loss = run_backward(&mut st, targets, rate)?;
+    Ok(finish(&mut st, rate, loss))
+}
+
+/// [`sgd_step`] without its gradients, in less memory.
+pub fn sgd_advance(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Advance> {
+    let mut st = prepare(g, inputs, None, true)?;
+    let loss = run_backward(&mut st, targets, rate)?;
+    Ok(finish_in_place(&mut st, rate, loss))
 }
 
 /// The result of one training step of a split model.
@@ -1706,8 +2228,32 @@ pub struct SplitStep {
 /// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
 /// have the bits of [`sgd_step`] for every assignment.
 pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
-    let mut st = prepare(g, inputs, Some(device_of_point.into()), true)?;
-    let step = run_step(&mut st, targets, rate)?;
+    split_step(g, device_of_point.into(), inputs, targets, rate, finish).map(|(step, sent)| SplitStep { step, ..sent })
+}
+
+/// [`sgd_step_split`] without its gradients, in less memory. The second value is what the devices sent and held, with an
+/// empty [`SplitStep::step`].
+pub fn sgd_advance_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<(Advance, SplitStep)> {
+    split_step(g, device_of_point.into(), inputs, targets, rate, finish_in_place)
+}
+
+/// [`sgd_step_split`] with every product and `Softmax` computed element by element, which is slow: the definition the
+/// computation by blocks is tested against.
+#[doc(hidden)]
+pub fn sgd_step_split_by_element<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
+    let mut by_element = |st: &mut State<'_>| st.by_element = true;
+    split_step_with(g, device_of_point.into(), inputs, targets, rate, &mut by_element, finish).map(|(step, sent)| SplitStep { step, ..sent })
+}
+
+fn split_step<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
+    split_step_with(g, device_of_point, inputs, targets, rate, &mut |_| {}, finish)
+}
+
+fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, set: &mut dyn FnMut(&mut State<'_>), finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
+    let mut st = prepare(g, inputs, Some(device_of_point), true)?;
+    set(&mut st);
+    let loss = run_backward(&mut st, targets, rate)?;
+    let result = finish(&mut st, rate, loss);
     let s = st.split.expect("a split");
     let mut update_bytes = vec![0u64; s.nd * s.nd];
     for &v in &g.params {
@@ -1721,7 +2267,8 @@ pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, 
         }
     }
     let memory_bytes = memory(g, &s);
-    Ok(SplitStep { step, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes, most_error_bytes: s.most_errors })
+    let none = Step { gradients: Vec::new(), updated: Vec::new(), loss };
+    Ok((result, SplitStep { step: none, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes, most_error_bytes: s.most_errors }))
 }
 
 pub(crate) struct Zeros;
@@ -1757,7 +2304,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 

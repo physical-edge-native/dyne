@@ -1324,6 +1324,13 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             return Err(differs("device_yaml_sha256", "device.yaml"));
         }
     }
+    // before anything was observed, resource.yaml is what device.yaml gives
+    if resource.revision == 1 {
+        let first = DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?.resource()?;
+        if [false, true].iter().all(|&power| first.clone().with_power_paths(power).sha256() != resource.sha256()) {
+            return Err(SplitError::plan_invalid("REQ-MAP-1", "input.devices_sha256", "resource.yaml is not what device.yaml gives"));
+        }
+    }
     if dir.join(crate::opgrain::UNITS_FILE).exists() {
         // the units of a model of operators are groups of its points: the file must name the graph's units
         let model = onnx_of(dir)?.ok_or_else(|| SplitError::bad_input(crate::opgrain::UNITS_FILE, "there is no model it could belong to"))?;
@@ -1333,7 +1340,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             return Err(SplitError::plan_invalid("REQ-PLAN-1", crate::opgrain::UNITS_FILE, format!("it names {units} units, and graph.dcg has {}", out.graph.len())));
         }
     }
-    descriptions_are_the_plans(dir, &out.plan)?;
+    let files = descriptions_are_the_plans(dir, &out.plan)?;
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
     let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
@@ -1341,6 +1348,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     let received_in_units = out.plan.task == "train" && dir.join("model.dynm").exists();
     let problem = if dir.join("problem.toml").exists() { Some(crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?) } else { None };
     let source = source_of(dir, out, problem.as_ref())?;
+    graph_is_the_inputs(dir, out, &source)?;
     let reconstructs = dir.join("healing.yaml").exists() && crate::heal_cmd::reconstructs(dir, &out.plan)?;
     let training = if out.plan.task == "train" && dir.join(TASK_FILE).exists() {
         let (options, _) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
@@ -1351,7 +1359,12 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     let devices = DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?;
     let saves = crate::heal_cmd::saves_of(dir, &out.plan)?;
     let traffic = if out.plan.task == "train" && dir.join(TASK_FILE).exists() { Some(training_traffic_of(dir, out.graph.len())?) } else { None };
-    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref() };
+    let from_files = match &source {
+        crate::verify_rules::Source::Rebuilt => Some(crate::sn::expected::expected_plan(dir, &out.plan)?),
+        crate::verify_rules::Source::Problem { replaced: true, .. } => Some(crate::sn::replace::claims_from_files(dir, &out.plan)?),
+        _ => None,
+    };
+    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref(), from_files: from_files.as_ref(), files: &files };
     let rules = crate::verify_rules::check(&out.plan, &given)?;
     // (a converted model's parts move as they are: there are no plans for a loss)
     prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some() && !matches!(source, crate::verify_rules::Source::Rebuilt))?;
@@ -1369,13 +1382,13 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             return Err(named(SplitError::plan_invalid("REQ-HEAL-1", "fallbacks", "a fallback plan has none of its own")));
         }
         // (its parts' descriptions are below a directory of its own)
-        descriptions_are_the_plans(&dir.join(file.strip_suffix(".json").unwrap_or(file)), &plan).map_err(named)?;
+        let files = descriptions_are_the_plans(&dir.join(file.strip_suffix(".json").unwrap_or(file)), &plan).map_err(named)?;
         // a replaced solver belongs to the part of the plan it was put in: a fallback plan has the problem's own
         let own = match &source {
             crate::verify_rules::Source::Problem { file, .. } => Some(crate::verify_rules::Source::Problem { file, replaced: false }),
             _ => None,
         };
-        crate::verify_rules::check(&plan, &crate::verify_rules::Given { resource: &without, source: own.as_ref().unwrap_or(&source), ..given }).map_err(named)?;
+        crate::verify_rules::check(&plan, &crate::verify_rules::Given { resource: &without, source: own.as_ref().unwrap_or(&source), files: &files, ..given }).map_err(named)?;
     }
     Ok(format!(
         "plan in {}: {} parts, {} interfaces; {rules}; the exchange settings agree with graph.dcg; the hashes of graph.dcg, resource.yaml, device.yaml and the parts' descriptions agree\n",
@@ -1385,8 +1398,29 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     ))
 }
 
-/// Every part's description is the file the plan names, by its hash; a plan that names none has none beside it.
-fn descriptions_are_the_plans(dir: &Path, plan: &PartitionPlan) -> Result<(), SplitError> {
+/// `graph.dcg` is the graph of the problem or the model beside it, for what is read quickly: a problem, a body and a
+/// network in a `.dynm` file. (The graph of an ONNX model is not made again.)
+fn graph_is_the_inputs(dir: &Path, out: &Output, source: &crate::verify_rules::Source<'_>) -> Result<(), SplitError> {
+    use crate::verify_rules::Source;
+    let (file, graph) = match source {
+        Source::Problem { file, .. } => ("problem.toml", file.graph().map_err(SplitError::from)?.graph),
+        Source::Body => ("body.xml", Input::Body { xml: read_text(&dir.join("body.xml"))? }.graph()?),
+        Source::Model { .. } if dir.join("model.dynm").exists() && out.plan.task != "train" => {
+            let Input::Network { bytes } = Input::read(&dir.join("model.dynm"))? else { unreachable!("a .dynm file is a network") };
+            ("model.dynm", crate::blocks::dense_graph_with(&dense_of(&bytes, "model")?, Rational::ONE, is_pruned(&out.plan))?)
+        }
+        _ => return Ok(()),
+    };
+    if crate::dcg::sha256_hex(&graph) != out.plan.input.graph_sha256 {
+        return Err(SplitError::plan_invalid("REQ-PLAN-1", "input.graph_sha256", format!("graph.dcg is not the graph of {file}")));
+    }
+    Ok(())
+}
+
+/// Every part's description is the file the plan names, by its hash; a plan that names none has none beside it. Returns
+/// what the files hold.
+fn descriptions_are_the_plans(dir: &Path, plan: &PartitionPlan) -> Result<Vec<Option<Vec<u8>>>, SplitError> {
+    let mut files = Vec::with_capacity(plan.parts.len());
     for part in &plan.parts {
         let place = format!("parts[{}].artifact_sha256", part.id);
         let invalid = |why: String| Err(SplitError::plan_invalid("REQ-OPS-2", place.clone(), why));
@@ -1396,12 +1430,13 @@ fn descriptions_are_the_plans(dir: &Path, plan: &PartitionPlan) -> Result<(), Sp
                 if *hash != sha256_hex(&bytes) {
                     return invalid(format!("it is not the hash of {name}"));
                 }
+                files.push(Some(bytes));
             }
-            (None, None) => {}
+            (None, None) => files.push(None),
             _ => return invalid("a description has both a file and a hash".to_string()),
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 /// Every device whose loss a plan is prepared for has a fallback plan or is named as a single point of failure, once;
@@ -2035,9 +2070,6 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
                 measured.push((interface, a, b, sent / sets.len() as u64, sets.len() as u64));
             }
         }
-    }
-    if let Some(versions) = blocks.runner.versions() {
-        text += &format!("parts of the model run by {versions}\n");
     }
     if let Some(same) = equal {
         text += &if g.fallback.is_empty() {
@@ -3340,7 +3372,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if report.equal_to_single == Some(false) {
                 let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
-                return Err(SplitError::mode_unsupported(mode, format!("the split run does not agree with one device ({})", report.text.trim_end().replace('\n', "; "))));
+                // (a value that is not finite is refused even where both runs have it)
+                let why = if report.text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the split run does not agree with one device" };
+                return Err(SplitError::mode_unsupported(mode, format!("{why} ({})", report.text.trim_end().replace('\n', "; "))));
             }
             Ok(report.text)
         }

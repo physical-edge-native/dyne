@@ -1170,8 +1170,11 @@ impl Converted {
         let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps };
         let raw = crate::json::parse(&read("plan.json")?).map_err(|e| SplitError::bad_input("plan.json", format!("{e:?}")))?;
         let w = raw.get("weights").ok_or_else(|| wrong("\"weights\""))?;
-        let text = |key: &str| w.get(key).and_then(|v| v.as_str()).map(str::to_string);
-        let shared = w.get("shared").and_then(|v| v.as_bool()).ok_or_else(|| wrong("weights.shared"))?;
+        // how the weights came about: from the layout, whose hash was checked, and not from what the plan says of it
+        let layout = crate::json::parse(&read(run::LAYOUT)?).map_err(|e| SplitError::bad_input(run::LAYOUT, format!("{e:?}")))?;
+        let missing = |key: &str| SplitError::bad_input(run::LAYOUT, format!("{key:?} is missing"));
+        let text = |key: &str| layout.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        let shared = loaded.parts.iter().any(|p| p.local.is_shared());
         let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
         let resource_yaml = read("resource.yaml")?;
         // the devices the neighbours were decided for: resource.yaml may have been changed by observation since
@@ -1229,8 +1232,8 @@ impl Converted {
             kind: PlanKind::of(&Conditions { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model }, true, plan.global.is_some()),
             conditions: Conditions { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model },
             structure: check::check(&model, &decided.parts.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(), summary_limit),
-            sharing: Sharing { shared, reason: text("reason").ok_or_else(|| wrong("weights.reason"))?, form: text("form"), weights_sha256: Vec::new() },
-            direct: w.get("direct_conversion").and_then(|v| v.as_bool()).ok_or_else(|| wrong("weights.direct_conversion"))?,
+            sharing: Sharing { shared, reason: text("weights_shared_because").ok_or_else(|| missing("weights_shared_because"))?, form: text("weights_form"), weights_sha256: Vec::new() },
+            direct: layout.get("weights_from_coefficients").and_then(|v| v.as_bool()).ok_or_else(|| missing("weights_from_coefficients"))?,
             global_form: plan.global.as_ref().and_then(|g| g.form.clone()),
             deployed_from_places: w.get("deployed_from_places").and_then(|v| v.as_u64()).map(|n| n as usize),
             arrangement: loaded.arrangement.clone(),
@@ -1317,6 +1320,7 @@ impl Converted {
             i.if_reversed = None;
             interfaces.push(i);
         }
+        self.plan.decisions = crate::plan::follow_interfaces(&self.plan.decisions, &old, &interfaces, bytes);
         self.plan.interfaces = interfaces;
         self.plan.part_order.clear();
         // the global model and its device
@@ -1406,6 +1410,10 @@ impl Converted {
         // the files
         self.artifacts.clear();
         self.sharing.weights_sha256.clear();
+        if self.model.classical.len() == self.model.len() {
+            // every part has a classical solver now: the coefficients are each place's own
+            (self.sharing.shared, self.sharing.reason, self.sharing.form) = (false, "per_place".to_string(), None);
+        }
         for p in 0..self.model.parts {
             let weights = self.model.weights_text(p);
             let weights_path = format!("parts/part-{p:04}.weights.json");
@@ -1442,7 +1450,7 @@ impl Converted {
         .text();
         neighbors.push('\n');
         self.artifacts.push(("neighbors.json".to_string(), neighbors));
-        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo)));
+        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo, &self.sharing, self.direct)));
         // the guarantees
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;

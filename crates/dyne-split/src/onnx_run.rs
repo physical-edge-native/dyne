@@ -500,17 +500,23 @@ fn attribute(bytes: &[u8]) -> SplitResult<(String, Attr)> {
     Ok((name, attr))
 }
 
+/// The element type of a serialised tensor.
+fn element_type(tensor: &[u8]) -> SplitResult<u64> {
+    let (mut p, mut found) = (Pb::new(tensor), 0);
+    while let Some((field, val)) = p.next()? {
+        if let (2, Val::Varint(v)) = (field, val) {
+            found = v;
+        }
+    }
+    Ok(found)
+}
+
 /// The element type of the tensor of an attribute.
 fn tensor_type(attribute: &[u8]) -> SplitResult<u64> {
     let (mut p, mut found) = (Pb::new(attribute), 0);
     while let Some((field, val)) = p.next()? {
         if let (5, Val::Bytes(b)) = (field, val) {
-            let mut t = Pb::new(b);
-            while let Some((field, val)) = t.next()? {
-                if let (2, Val::Varint(v)) = (field, val) {
-                    found = v;
-                }
-            }
+            found = element_type(b)?;
         }
     }
     Ok(found)
@@ -581,6 +587,9 @@ pub(crate) fn external_files(bytes: &[u8]) -> SplitResult<Vec<String>> {
     Ok(out)
 }
 
+/// ONNX's number of the element type INT32.
+const INT32: u64 = 6;
+
 /// An ONNX model made of supported operators, ready to run.
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -597,6 +606,9 @@ pub struct Model {
     /// What the file declares about its values (inputs, outputs and `value_info`): element type and shape, by
     /// name.
     pub(crate) declared: BTreeMap<String, onnx_ops::ValueInfo>,
+    /// Whether any of its numbers are INT32: held like INT64 here, so arithmetic with a result beyond 32 bits is
+    /// left to [`crate::opgraph`], which knows which is which.
+    has_int32: bool,
 }
 
 impl Model {
@@ -651,6 +663,7 @@ impl Model {
         let (mut nodes, mut constants, mut left) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         let mut declared = BTreeMap::new();
+        let mut has_int32 = false;
         while let Some((field, val)) = p.next()? {
             if let (11..=13, Val::Bytes(b)) = (field, &val) {
                 let info = onnx_ops::value_info(b)?;
@@ -659,6 +672,7 @@ impl Model {
             match (field, val) {
                 (1, Val::Bytes(b)) => nodes.push(node(b)?),
                 (5, Val::Bytes(b)) => {
+                    has_int32 |= element_type(b)? == INT32;
                     match read_tensor(b, dir, leave_from)? {
                         OneTensor::Loaded(t) => drop(constants.insert(t.name.clone(), t)),
                         OneTensor::Left(t) => drop(left.insert(t.name.clone(), t)),
@@ -670,7 +684,9 @@ impl Model {
             }
         }
         inputs.retain(|name| !constants.contains_key(name) && !left.contains_key(name));
-        Ok(Model { nodes, constants, left, inputs, outputs, opset, declared })
+        has_int32 |= declared.values().any(|v: &onnx_ops::ValueInfo| v.elem_type == INT32);
+        has_int32 |= nodes.iter().any(|n: &Node| n.tensor_type == INT32 || n.op == "Cast" && n.int("to", 0).is_ok_and(|to| to == INT32 as i64));
+        Ok(Model { nodes, constants, left, inputs, outputs, opset, declared, has_int32 })
     }
 
     /// The number type and shape of the stored tensor `name`, in memory or left in its file.
@@ -717,8 +733,13 @@ impl Model {
             let name = n.outputs.first().filter(|s| !s.is_empty());
             let name = name.ok_or_else(|| bad(&n.at(), "the node has no output"))?;
             // (and arithmetic of whole numbers)
-            let stacked = stacked || matches!(n.op.as_str(), "Add" | "Sub" | "Mul" | "Div") && args.iter().flatten().all(|t| t.dtype == Dtype::I64);
+            let whole = matches!(n.op.as_str(), "Add" | "Sub" | "Mul" | "Div" | "ReduceSum" | "CumSum") && args.iter().flatten().all(|t| t.dtype == Dtype::I64);
+            let stacked = stacked || whole;
             let outs = if DENSE_OPS.contains(&n.op.as_str()) && !stacked { vec![eval(n, &args)?] } else { crate::opgraph::eval_single(n, &args, self.opset)? };
+            // a result beyond 32 bits: whether it may be is known to the graph of operators only
+            if whole && self.has_int32 && outs.iter().any(|t| t.data.iter().any(|&x| x as i64 as i32 as f64 != x)) {
+                return Err(SplitError::unsupported_dtype("INT32", n.at()));
+            }
             // one tensor per named output, in the node's order
             let names = core::iter::once(name).chain(n.outputs[1..].iter().filter(|s| !s.is_empty()));
             for (name, mut out) in names.zip(outs) {

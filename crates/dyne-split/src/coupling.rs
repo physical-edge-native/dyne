@@ -367,7 +367,8 @@ pub struct Sends {
     pub readers: Vec<(UnitId, UnitId)>,
     /// How many of `bytes` only pass through: the receiver adds them to what it already holds, or replaces it with
     /// them, on arrival (the gradient terms and the updated numbers of a training step). It needs room for the
-    /// largest message of such bytes from one unit, not for all of them.
+    /// largest message of such bytes from one unit, or for one piece of it ([`crate::matching::PASSING_PIECE`]), not
+    /// for all of them.
     pub passing: u64,
 }
 

@@ -508,3 +508,21 @@ pub fn assert_traffic_as_planned(plan: &dyne_split::plan::PartitionPlan, run: &d
         assert_eq!(u128::from(net.load_bps), bits.num().div_ceil(bits.den()), "{id}");
     }
 }
+
+/// Holds the reasons of every interface against the interface: its number, bytes and way, and that each has one.
+/// Returns how many there are.
+pub fn decisions_as_interfaces(plan: &dyne_split::plan::PartitionPlan) -> usize {
+    let mut count = 0;
+    for d in &plan.decisions {
+        let Some(i) = d.interface.map(|k| &plan.interfaces[k]) else { continue };
+        let said = |name: &str| d.evidence.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        if let Some(there) = said("bytes_a_to_b") {
+            assert_eq!((there, said("bytes_b_to_a")), (i.exchange.bytes_a_to_b.to_string(), Some(i.exchange.bytes_b_to_a.to_string())), "{}", d.text);
+            assert_eq!(said("path"), Some(i.link.join(" > ")));
+            assert!(d.text.starts_with(&format!("Parts {} and {} ", i.a, i.b)), "{}", d.text);
+            count += 1;
+        }
+    }
+    assert_eq!(count, plan.interfaces.len());
+    count
+}

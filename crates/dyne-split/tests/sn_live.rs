@@ -2,6 +2,9 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::PathBuf;
 
 use dyne_split::device_map::DeviceMapInput;
@@ -80,6 +83,9 @@ fn a_directory_read_back_is_the_conversion_that_was_written() {
         assert_eq!(weights(now), weights(&c), "{name}");
         let mut plan = now.plan.clone();
         plan.input.devices_sha256.clone_from(&c.plan.input.devices_sha256);
+        // (the pair that was parted and is back has a reason of its own)
+        assert!(common::decisions_as_interfaces(&plan) > 0);
+        plan.decisions.clone_from(&c.plan.decisions);
         assert_eq!(plan, c.plan, "{name}");
         assert_eq!(plan.guarantees.task_metric.as_ref().unwrap().batch, (name == "trained").then_some(3));
     }

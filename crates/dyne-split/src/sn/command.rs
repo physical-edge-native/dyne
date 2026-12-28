@@ -651,7 +651,7 @@ pub fn from_command_line(
 ) -> SplitResult<Option<String>> {
     if settings.ai_mode != "structure-native" {
         // the flag `--recurrent` is the exact split's too: `commands::partition` reads it
-        return match options.iter().map(|(k, _)| *k).find(|k| OPTIONS.contains(k)) {
+        return match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| OPTIONS.contains(k) || *k == "--uneven-places") {
             Some(k) => Err(bad(k, "an option of --ai-mode structure-native")),
             None => Ok(None),
         };
