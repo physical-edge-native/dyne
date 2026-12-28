@@ -1666,6 +1666,8 @@ fn decisions(
             alternatives: Vec::new(),
             text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from the exact one is not bounded by that.")
+            } else if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The field is solved by iteration: sweeps with older values converge to the same solution in more rounds, and the run says at its end whether the residual is within the tolerance.")
             } else {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound.")
             },
@@ -2443,6 +2445,7 @@ fn partition_or_describe(
         .zip(&supply.modules)
         .filter_map(|(d, m)| m.as_ref().filter(|m| d.alive && m.room(limit(d)) == 0).map(|m| format!("{} may use {} bytes and the smallest module needs {}", d.id, limit(d), least(m))))
         .collect();
+<<<<<<< HEAD
     let explained = |mut e: SplitError| {
         if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
             let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
@@ -2450,6 +2453,8 @@ fn partition_or_describe(
         }
         e
     };
+=======
+>>>>>>> origin/561-coupling-graph
     // the hash of a large graph takes as long as a part of the matching: beside it, on a thread of its own
     let (found, graph_sha256) = if graph.len() + graph.couplings().len() > 200_000 {
         std::thread::scope(|scope| {
@@ -2460,7 +2465,17 @@ fn partition_or_describe(
     } else {
         (matched(&demand), String::new())
     };
+<<<<<<< HEAD
     let (mut matching, mut supply_used) = found.map_err(explained)?;
+=======
+    let (mut matching, mut supply_used) = found.map_err(|mut e| {
+        if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
+            let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
+            e.message = format!("{} (these are bytes of the units' values; a part on a microcontroller is a module that holds at most {most} units{})", e.message, if too_small.is_empty() { String::new() } else { format!("; {}", too_small.join("; ")) });
+        }
+        e
+    })?;
+>>>>>>> origin/561-coupling-graph
     let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
     if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
         // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is

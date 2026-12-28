@@ -1,12 +1,14 @@
-//! Prints the SHA-256 and the size of the two builds of the microcontrollers' solver that this library carries (`build.rs` builds it
-//! from `crates/split-actor`). scripts/ci-check.sh compares it, built with a pinned compiler, on every system.
+//! Prints the SHA-256 and the size of the builds of the microcontrollers' solvers that this library carries (`build.rs` builds them
+//! from `crates/split-actor`, two sizes, and `crates/lbm-actor`, three). scripts/ci-check.sh compares it, built with a pinned compiler, on every system.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 fn main() {
-    // the build for parts of up to 2048 units, then the one for up to 1024
-    for units in [2048, 1024] {
-        match dyne_split::part_module::solver_for(units) {
+    // the builds for parts of up to 2048 units and up to 1024, then the lattice Boltzmann solver's, largest first
+    use dyne_split::part_module::{lbm_solver_for, solver_for, LBM_SIZES};
+    let fluid = LBM_SIZES.iter().rev().map(|&(cells, received)| lbm_solver_for(cells, received));
+    for wasm in [2048, 1024].map(solver_for).into_iter().chain(fluid) {
+        match wasm {
             Ok(wasm) => println!("{} {} bytes", dyne_split::sha256::sha256_hex(wasm), wasm.len()),
             Err(e) => {
                 eprintln!("{}", e.to_json());

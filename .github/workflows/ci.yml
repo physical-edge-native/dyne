@@ -35,6 +35,7 @@ jobs:
             crates/heat1d-pinn-actor
             crates/heat2d-actor
             crates/split-actor
+            crates/lbm-actor
             crates/imu-fusion-actor
             crates/wave2d-actor
             crates/mlp-core
