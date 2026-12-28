@@ -128,17 +128,20 @@ def opsets(model):
     return {(o.domain or 'ai.onnx'): o.version for o in model.opset_import}
 
 
-def run_onnx(model_path, feeds):
-    """The model's outputs from ONNX Runtime as the reference is made: CPU, graph optimisations off, one
-    thread. `feeds` is {input name: numpy array}."""
+def open_session(model_path):
+    """ONNX Runtime as the reference is made: CPU, graph optimisations off, one thread."""
     import onnxruntime as ort
 
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
-    session = ort.InferenceSession(model_path, sess_options=options, providers=['CPUExecutionProvider'])
-    return session.run(None, feeds)
+    return ort.InferenceSession(model_path, sess_options=options, providers=['CPUExecutionProvider'])
+
+
+def run_onnx(model_path, feeds):
+    """The model's outputs from [`open_session`]. `feeds` is {input name: numpy array}."""
+    return open_session(model_path).run(None, feeds)
 
 
 def run_onnx_in_pieces(model_path, feeds, piece_bytes):

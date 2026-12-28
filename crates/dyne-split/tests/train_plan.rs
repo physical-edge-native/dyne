@@ -48,14 +48,14 @@ fn two_devices(memory_bytes: u64) -> DeviceMapInput {
 fn the_memory_of_training_is_weights_gradients_optimizer_state_and_kept_values() {
     let net = network(&[3, 5, 2]);
     // batch 4, stochastic gradient descent, 8-byte values.
-    // inputs: 8 * 4; hidden rows: 2 * 8 * (3 + 1) + 2 * 8 * 4 + 8 + 8 * 2; output rows: 2 * 8 * (5 + 1) + 2 * 8 * 4 + 8
+    // inputs: 8 * 4; hidden rows: 2 * 8 * (3 + 1) + 2 * 8 * 4 + 2 * 8; output rows: 2 * 8 * (5 + 1) + 2 * 8 * 4 + 2 * 8
     let m = training_unit_memory(&net, 4, Optimizer::Sgd);
-    assert_eq!(m, [32, 32, 32, 152, 152, 152, 152, 152, 168, 168]);
+    assert_eq!(m, [32, 32, 32, 144, 144, 144, 144, 144, 176, 176]);
     // the optimizer's state: one more copy of the weights for momentum, two for Adam
-    assert_eq!(training_unit_memory(&net, 4, Optimizer::Momentum)[3], 152 + 32);
-    assert_eq!(training_unit_memory(&net, 4, Optimizer::Adam)[8], 168 + 2 * 48);
+    assert_eq!(training_unit_memory(&net, 4, Optimizer::Momentum)[3], 144 + 32);
+    assert_eq!(training_unit_memory(&net, 4, Optimizer::Adam)[8], 176 + 2 * 48);
     // a larger batch keeps more values
-    assert_eq!(training_unit_memory(&net, 64, Optimizer::Sgd)[3], 152 + 2 * 8 * 60);
+    assert_eq!(training_unit_memory(&net, 64, Optimizer::Sgd)[3], 144 + 2 * 8 * 60);
     // work: forward 2 * n_in, backward 4 * n_in + 2
     assert_eq!(training_unit_compute(&net), [0, 0, 0, 20, 20, 20, 20, 20, 32, 32]);
 
@@ -64,12 +64,15 @@ fn the_memory_of_training_is_weights_gradients_optimizer_state_and_kept_values()
     let inference = dense_network(&net.widths(), &|l, i, j| net.weight(l, i, j), rate).unwrap();
     assert_eq!(g.units().iter().map(|u| u.memory).collect::<Vec<_>>(), m);
     assert_eq!(g.units().iter().map(|u| u.compute).collect::<Vec<_>>(), training_unit_compute(&net));
-    // every coupling and its reverse: the gradient goes back along the same edges
-    assert_eq!(g.couplings().len(), 2 * inference.couplings().len());
+    // every coupling, for the four samples of a step, and its reverse where the gradient goes back: along the same
+    // edges, but not to the inputs, which a step sends nothing (3 inputs, 5 rows that read them)
+    assert_eq!(g.couplings().len(), 2 * inference.couplings().len() - 15);
     for c in inference.couplings() {
-        let back = g.coupling(c.dst, c.src).expect("the reverse coupling");
-        assert_eq!((back.strength(), back.bytes), (c.strength(), 8));
-        assert!(g.coupling(c.src, c.dst).is_some());
+        assert_eq!(g.coupling(c.src, c.dst).expect("the coupling itself").bytes, 4 * 8);
+        match g.coupling(c.dst, c.src) {
+            Some(back) => assert_eq!((back.strength(), back.bytes, c.src >= 3), (c.strength(), 4 * 8, true)),
+            None => assert!(c.src < 3, "no way back from {} to {}", c.dst, c.src),
+        }
     }
     assert!(training_graph(&net, rate, 0, Optimizer::Sgd).is_err());
 }
@@ -104,7 +107,8 @@ fn a_split_that_holds_inference_can_be_too_small_for_training() {
     assert!(d.contains("\"required_bytes\":") && d.contains("\"available_bytes\":"), "{d}");
     // a larger batch needs more: the amount of kept values grows with it
     assert!(training_memory(&net, 64, Optimizer::Sgd).activations == 4 * training_memory(&net, 16, Optimizer::Sgd).activations);
-    assert!(partition_for_training(&net, &two_devices(2 * with_training), &settings, rate, 16, Optimizer::Sgd).is_ok());
+    let trained = partition_for_training(&net, &two_devices(2 * with_training), &settings, rate, 16, Optimizer::Sgd).unwrap().plan;
+    assert_eq!((trained.task.as_str(), trained.guarantees.training.as_deref()), ("train", Some("bit_exact")));
 
     // with enough memory: every part's memory includes what its units keep for the backward pass
     let roomy = two_devices(2 * with_training);
@@ -182,4 +186,93 @@ fn momentum_and_adam_run_on_a_plan_with_the_bits_of_one_device() {
         let e = train_step_on_plan(&other, &mut p, &inputs, &targets, 0.01, &hyper, &OptimizerState::new(optimizer, &other), TrainGuarantee::BitExact).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanInvalid);
     }
+}
+
+/// The bytes a plan counts for training are the bytes the step sends, forward and backward together, for a whole
+/// batch: in total and on every interface, on two and on three devices.
+#[test]
+fn the_plan_counts_the_bytes_a_training_step_sends() {
+    let net = network(&[8, 16, 12, 4]);
+    let rate = Rational::new(10, 1).unwrap();
+    let settings = Settings { explain: false, ..Settings::default() };
+    for batch in [1u64, 3] {
+        for n in [2usize, 3] {
+            let names: Vec<String> = (0..n).map(|i| format!("d{i}")).collect();
+            let yaml = format!(
+                "version: 1\nnetworks:\n  - {{id: lan, kind: wired, devices: [{}]}}\ndevices:\n{}",
+                names.join(", "),
+                names.iter().map(|d| format!("  - {{id: {d}, class: cpu}}\n")).collect::<String>()
+            );
+            let devices = DeviceMapInput::from_yaml(&yaml).unwrap();
+            let mut p = partition_for_training(&net, &devices, &settings, rate, batch, Optimizer::Sgd).unwrap();
+            assert_eq!(p.plan.parts.len(), n);
+            let counted: Vec<(usize, usize, u64)> = p.plan.interfaces.iter().map(|i| (i.a, i.b, i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a)).collect();
+            let inputs: Vec<Vec<f64>> = (0..batch).map(|s| numbers(200 + s, 8)).collect();
+            let targets: Vec<Vec<f64>> = (0..batch).map(|s| numbers(300 + s, 4)).collect();
+            let step = sgd_step_on_plan(&net, &mut p, &inputs, &targets, 0.01).unwrap();
+            let part = |d: usize| p.matching.parts.iter().find(|x| x.device == d).unwrap().id;
+            let mut sent: Vec<(usize, usize, u64)> =
+                step.interfaces().iter().map(|i| (part(i.a).min(part(i.b)), part(i.a).max(part(i.b)), i.forward_bytes + i.backward_bytes)).collect();
+            sent.sort_unstable();
+            assert_eq!(counted, sent, "batch {batch}, {n} devices");
+            assert!(step.interfaces().iter().any(|i| i.backward_bytes > i.forward_bytes));
+            // the memory of a part: what its units keep, and one value per sender and sample of the batch
+            let kept = training_unit_memory(&net, batch, Optimizer::Sgd);
+            for x in &p.matching.parts {
+                let units: u64 = x.units.iter().flat_map(|&(a, b)| a..=b).map(|u| kept[u]).sum();
+                assert!(x.memory_bytes >= units && x.memory_bytes <= units + 40 * 8 * batch, "{} against {units}", x.memory_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_training_plan_states_the_bytes_of_the_step_before_it_runs() {
+    let settings = Settings { explain: false, ..Settings::default() };
+    let rate = Rational::new(10, 1).unwrap();
+    for widths in [vec![8, 16, 16, 4], vec![6, 12, 5], vec![5, 9, 7, 8, 3]] {
+        let net = network(&widths);
+        // a step on one sample
+        let (x, t) = (vec![numbers(200, widths[0])], vec![numbers(300, *widths.last().unwrap())]);
+        let need = training_memory(&net, 1, Optimizer::Sgd).total();
+        let mut p = partition_for_training(&net, &two_devices(need * 3 / 4), &settings, rate, 1, Optimizer::Sgd).unwrap();
+        assert_eq!((p.plan.task.as_str(), p.plan.interfaces.len()), ("train", 1));
+        let (exchange, on) = (p.plan.interfaces[0].exchange.clone(), p.matching.device.clone());
+        let step = sgd_step_on_plan(&net, &mut p, &x, &t, 0.01).unwrap();
+        let sent = step.interfaces();
+        // per direction; part 0 is on the device of a unit of part 0
+        let device = |part: usize| on[p.matching.part.iter().position(|&q| q == part).unwrap()];
+        let one_way = |a: usize, b: usize| step.forward_bytes[device(a) * step.devices + device(b)] + step.backward_bytes[device(a) * step.devices + device(b)];
+        assert_eq!((exchange.bytes_a_to_b, exchange.bytes_b_to_a), (one_way(0, 1), one_way(1, 0)), "{widths:?}");
+        assert_eq!(exchange.bytes_a_to_b + exchange.bytes_b_to_a, sent[0].forward_bytes + sent[0].backward_bytes);
+        assert!(sent[0].backward_bytes > sent[0].forward_bytes, "one term per weight, not one per value");
+    }
+}
+
+#[test]
+fn a_32_bit_network_is_planned_with_the_bytes_its_step_sends_in_both_directions() {
+    use dyne_split::num::Format;
+    let settings = Settings { explain: false, ..Settings::default() };
+    let rate = Rational::new(10, 1).unwrap();
+    let mut per_value = Vec::new();
+    for format in [Format::F32, Format::F64] {
+        for batch in [1usize, 4] {
+            let mut net = network(&[8, 16, 16, 4]);
+            net.arithmetic = Arithmetic::of(format);
+            let x: Vec<Vec<f64>> = (0..batch as u64).map(|s| numbers(200 + s, 8)).collect();
+            let t: Vec<Vec<f64>> = (0..batch as u64).map(|s| numbers(300 + s, 4)).collect();
+            let need = training_memory(&net, batch as u64, Optimizer::Sgd).total();
+            let mut p = partition_for_training(&net, &two_devices(need), &settings, rate, batch as u64, Optimizer::Sgd).unwrap();
+            assert_eq!(p.plan.interfaces.len(), 1);
+            let planned = p.plan.interfaces[0].exchange.clone();
+            let device = |part: usize| p.matching.device[p.matching.part.iter().position(|&q| q == part).unwrap()];
+            let (a, b) = (device(0), device(1));
+            let step = sgd_step_on_plan(&net, &mut p, &x, &t, 0.01).unwrap();
+            let one_way = |from: usize, to: usize| step.forward_bytes[from * step.devices + to] + step.backward_bytes[from * step.devices + to];
+            assert_eq!((planned.bytes_a_to_b, planned.bytes_b_to_a), (one_way(a, b), one_way(b, a)), "{format:?}, batch {batch}");
+            per_value.push(planned.bytes_a_to_b + planned.bytes_b_to_a);
+        }
+    }
+    // four bytes a value against eight: half the traffic, and four samples send four times one sample's
+    assert_eq!((2 * per_value[0], 2 * per_value[1], 4 * per_value[0]), (per_value[2], per_value[3], per_value[1]));
 }

@@ -361,3 +361,125 @@ fn initial_values_from_a_file_are_used_by_the_self_healing_run() {
     assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A setting of the runtime file either takes effect or is refused, and the error names it.
+#[test]
+fn a_runtime_setting_without_effect_is_refused_by_name() {
+    let dir = scratch("strict");
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--recovery", "rollback", "-o", s(&out)]);
+    let file = dir.join("runtime.yaml");
+    let refused = |out: &Path, yaml: &str, named: &str, more: &[&str], code: &str| {
+        std::fs::write(&file, yaml).unwrap();
+        let mut args = vec!["run", s(out), "--runtime", s(&file)];
+        args.extend_from_slice(more);
+        let o = dyne(&args);
+        let e = text(&o.stderr);
+        assert!(!o.status.success() && e.contains(code) && e.contains(named), "{yaml:?} {more:?}: {e} {}", text(&o.stdout));
+    };
+    for (yaml, named) in [
+        ("version: 9\n", "version"),
+        ("clock: [mock]\n", "clock"),
+        ("clock: system\nstep_s: 0.1\n", "step_s"),
+        ("heartbeat_timeout_s: -1\n", "heartbeat_timeout_s"),
+        ("drop_rate: 1.5\n", "drop_rate"),
+        ("n: 5\n", "drop_pattern"),
+        ("seed: 5\n", "seed"),
+        ("drop_network: cable\n", "drop_network"),
+        ("drop_rate: 0.1\ndrop_network: nowhere\n", "nowhere"),
+        ("flow_turn_degrees: 10\n", "flow_turn_degrees"),
+        ("inputs: {unit: 0, add: 1}\n", "inputs"),
+        ("inputs:\n  - {unit: 9999, add: 1}\n", "9999"),
+        ("inputs:\n  - {unit: 0, add: 1, ad: 2}\n", "ad"),
+        ("events: {step: 1, stop_device: b}\n", "events"),
+        ("events:\n  - {step: 1, hold_heartbeat: b, for_s: 1, foor_s: 3}\n", "foor_s"),
+        ("events:\n  - {step: 1, stop_device: b, start_device: b}\n", "start_device"),
+        ("events:\n  - {step: 1, at_s: 1, stop_device: b}\n", "at_s"),
+        ("events:\n  - {step: 1, stop_device: nobody}\n", "nobody"),
+        ("events:\n  - {step: 1, stop_device: [b]}\n", "stop_device"),
+        ("events:\n  - {step: 1, flip_bit: 64, unit: 0}\n", "flip_bit"),
+        ("events:\n  - {step: 1, device_yaml: missing.yaml}\n", "missing.yaml"),
+        ("events:\n  - {step: 1, lose_messages: 2, network: nowhere}\n", "nowhere"),
+        ("events:\n  - {after_iteration: 3, stop_global_actor: true}\n", "stop_global_actor"),
+        ("events:\n  - {after_iteration: 3, stop_global_actor: false}\n", "stop_global_actor"),
+    ] {
+        refused(&out, yaml, named, &[], "E_BAD_INPUT");
+    }
+    // an event after the end is no error, but it is said
+    std::fs::write(&file, "events:\n  - {step: 90000, stop_device: b}\n  - {step: 90001, flip_bit: 1, unit: 0}\n").unwrap();
+    let o = dyne(&["run", s(&out), "--runtime", s(&file)]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("stop_device after step 90000") && text(&o.stdout).contains("flip_bit after step 90001"), "{}", text(&o.stdout));
+
+    // a solve by iteration refuses by name what it cannot do, and does the rest
+    std::fs::write(dir.join("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [10, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let solve = dir.join("solve");
+    ok(&["partition", s(&dir.join("poisson.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&solve)]);
+    for (yaml, named) in [
+        ("events:\n  - {step: 1, stop_device: b}\n", "stop_device"),
+        ("events:\n  - {step: 1, flip_bit: 0, unit: 1}\n", "flip_bit"),
+        ("inputs:\n  - {unit: 0, add: 1}\n", "inputs"),
+        ("drop_rate: 0.5\n", "drop_rate"),
+        ("clock: system\n", "clock"),
+    ] {
+        refused(&solve, yaml, named, &[], "E_MODE_UNSUPPORTED");
+    }
+    refused(&solve, "version: 1\n", "--record", &["--record", s(&dir.join("rec"))], "E_MODE_UNSUPPORTED");
+    refused(&solve, "version: 1\n", "--steps", &["--steps", "7"], "E_MODE_UNSUPPORTED");
+    std::fs::write(&file, "version: 1\n").unwrap();
+    let whole = ok(&["run", s(&solve), "--runtime", s(&file), "--verify-single"]);
+    assert!(whole.contains("equal to one device bit for bit: yes"), "{whole}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Heat in which some places take small steps of their own: whichever device is lost, the one with those places too,
+/// and given back later, every step has the bits of the undisturbed run.
+#[test]
+fn a_device_lost_and_given_back_under_local_time_steps() {
+    let dir = scratch("small-steps");
+    // six places conduct 15 times better: three small steps there
+    let alpha: Vec<&str> = (0..24).map(|p| if (9..15).contains(&p) { "1.5" } else { "0.1" }).collect();
+    let problem = format!("[problem]\nkind = \"heat\"\ngrid = [24]\nspacing = 1\ndt = 1\nsteps = 60\nlocal_time_steps = true\n\n[coefficients]\nalpha = {{ values = [{}] }}\n", alpha.join(", "));
+    std::fs::write(dir.join("rod.toml"), problem).unwrap();
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    let field = |json: &str, key: &str| json.split(&format!("\"{key}\":[")).nth(1).unwrap().split(']').next().unwrap().to_string();
+    let part_with_small_steps = |plan: &str| {
+        let at = plan.find("\"substeps\":3").expect("a part takes small steps");
+        let before = &plan[..at];
+        before[before.rfind("\"device\":\"").unwrap() + 10..].chars().next().unwrap()
+    };
+    let mut undisturbed: Option<String> = None;
+    let mut fast_lost = false;
+    for lost in ['a', 'b', 'c'] {
+        let out = dir.join(format!("out-{lost}"));
+        ok(&["partition", s(&dir.join("rod.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out), "--checkpoint-interval", "8"]);
+        let holder = part_with_small_steps(read(&out.join("plan.json")).split("\"parts\":").nth(1).unwrap());
+        fast_lost |= holder == lost;
+        std::fs::write(dir.join("none.yaml"), "version: 1\n").unwrap();
+        let calm = ok(&["run", s(&out), "--runtime", s(&dir.join("none.yaml")), "--stats", s(&dir.join("calm.json"))]);
+        let calm_steps = field(&read(&dir.join("calm.json")), "step_sha256");
+        assert_eq!(calm_steps.split(',').count(), 60);
+        // the same whatever the output directory, and as the plain run ends
+        assert_eq!(*undisturbed.get_or_insert(calm_steps.clone()), calm_steps);
+        let plain = ok(&["run", s(&out), "--verify-single"]);
+        let hash = |t: &str| t.lines().find(|l| l.contains("sha256 of the final values")).unwrap().rsplit(' ').next().unwrap().to_string();
+        assert_eq!(hash(&plain), hash(&calm));
+        std::fs::write(dir.join("events.yaml"), format!("events:\n  - {{step: 20, stop_device: {lost}}}\n  - {{step: 35, start_device: {lost}}}\n")).unwrap();
+        let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("events.yaml")), "--stats", s(&dir.join("stats.json")), "--record", s(&dir.join("rec")), "--verify-single"]);
+        assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
+        let stats = read(&dir.join("stats.json"));
+        assert_eq!(field(&stats, "step_sha256"), calm_steps, "device {lost}");
+        // it did go back to a save and put another plan in place, and the device did return
+        assert!(stats.contains("\"to_step\":16}") && stats.contains("\"cause\":\"device_lost\""), "{stats}");
+        let returned = stats.split("\"cause\":\"device_returned\"").nth(1).unwrap_or_else(|| panic!("{stats}"));
+        assert!(returned.contains("\"changed\":true") && returned.contains("\"devices\":[\"a\",\"b\",\"c\"]"), "{stats}");
+        assert!(read(&out.join(format!("fallback/without-{lost}.json"))).contains("\"substeps\":3"));
+        let largest = field(&stats, "step_max");
+        assert!(largest.split(',').all(|x| (0.0..=1.0).contains(&x.parse::<f64>().unwrap())), "{largest}");
+        assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"));
+    }
+    assert!(fast_lost, "the device with the small steps was lost once");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

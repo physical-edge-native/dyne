@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
-//!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
+//!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
 //!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
 //!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
 //!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
@@ -20,7 +20,8 @@
 //!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
-//! ([`Elements::from_text`]).
+//! ([`Elements::from_text`]). With `--uneven-places` the places may hold different numbers of elements: a robot's joint
+//! and a patch of its camera's image, for example ([`crate::sn::Arrangement::new`]).
 //!
 //! **The data file** is text or a NumPy array file, by its content ([`Data::from_bytes`]).
 //!
@@ -46,10 +47,10 @@ use crate::sn::{convert, Converted, Data, Distribution, Elements, GlobalSetting,
 /// The options of the conversion that take a value, and its flag.
 pub const OPTIONS: [&str; 16] =
     ["--places-file", "--elements-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
-pub const FLAGS: [&str; 1] = ["--recurrent"];
+pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--places NXxNYxNZ | --places-file FILE] [--elements-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -196,6 +197,7 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
         s.data = data_gen(&v)?;
     }
     s.recurrent = flag("--recurrent");
+    s.uneven_places = flag("--uneven-places");
     s.allow_unverified = flag("--allow-unverified");
     let places = option("--places").map(|v| grid_shape(&v)).transpose()?;
     let places_file = option("--places-file");
@@ -478,7 +480,13 @@ pub fn from_command_line(
     // with the options, so that the conversion can be made again (`dyne replace`)
     let mut files = crate::sn::kept::files_of(options, flags, input)?;
     match input {
-        Input::Problem { text, .. } => files.push(("problem.toml".to_string(), text.clone().into_bytes())),
+        Input::Problem { text, file } => {
+            files.push(("problem.toml".to_string(), text.clone().into_bytes()));
+            if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
+                crate::commands::below(&named.file)?;
+                files.push((named.file.clone(), values.iter().flat_map(|v| v.to_le_bytes()).collect()));
+            }
+        }
         Input::Network { bytes } => files.push(("model.dynm".to_string(), bytes.clone())),
         _ => {}
     }

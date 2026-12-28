@@ -15,11 +15,10 @@
 //! it is used for both; under `deterministic` the measured difference is therefore 0, and nothing is saved in
 //! bytes by asking for less. The report says so.
 //!
-//! **What is sent.** An interface of the plan carries the values sent forward and the gradient terms sent back
-//! (`training`). Parts that share a parameter and nothing else have no interface, because the training graph the
-//! matcher splits has no coupling for a shared parameter; the gradient terms they exchange are then in the plan's
-//! `decisions` (rule REQ-AI-2) and in the report. A parameter that several devices use lives on one of them and is sent to the others after the
-//! update; those bytes are in the report and not in the plan's interfaces, which have no place for them.
+//! **What is sent.** The training graph the matcher splits holds everything a step sends
+//! ([`crate::train_traffic`]), so every two parts that exchange something have an interface. It carries
+//! (`training`) the bytes sent forward (the values, and after the update the parameters that both parts use, from
+//! the part that keeps them) and the bytes of gradient terms sent back, as the last step sent them.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -171,7 +170,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
         .ok_or_else(|| SplitError::bad_input("--optimizer", format!("sgd, momentum or adam, not {:?}", settings.optimizer)))?;
     let mut partitioned = crate::commands::partition(input, devices, &settings)?;
     // the points run where the plan puts them: the numbers of the parts stand for the devices
-    let part = input.part_of_points(&partitioned.plan)?;
+    let part = crate::commands::part_of_points(&partitioned)?;
     let inputs: Vec<Tensor> = graph.inputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.input_seed.wrapping_add(k as u64))).collect();
     let targets: Vec<Tensor> = graph.outputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.target_seed.wrapping_add(k as u64))).collect();
     let (rate, hyper) = (run.rate.to_f64(), Hyper::default());
@@ -225,24 +224,11 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let sent = |bytes: &[u64], a: usize, b: usize| if a < step.devices && b < step.devices { bytes[a * step.devices + b] + bytes[b * step.devices + a] } else { 0 };
     let parts = partitioned.plan.parts.len();
     let pairs = || (0..parts).flat_map(move |a| (a + 1..parts).map(move |b| (a, b)));
-    let traffic: Vec<(usize, usize, u64, u64)> =
-        pairs().map(|(a, b)| (a, b, sent(&step.forward_bytes, a, b), sent(&step.backward_bytes, a, b))).filter(|t| t.2 + t.3 > 0).collect();
-    let joined = |a: usize, b: usize| partitioned.plan.interfaces.iter().any(|i| (i.a, i.b) == (a, b));
-    let (on_interfaces, apart): (Vec<_>, Vec<_>) = traffic.into_iter().partition(|t| joined(t.0, t.1));
-    partitioned.plan.set_training(&on_interfaces)?;
-    // two parts that share a parameter and nothing else exchange its gradient terms and have no interface
-    for &(a, b, forward, backward) in &apart {
-        let note = format!("parts {a} and {b} have no interface and exchange {forward} bytes of values and {backward} bytes of gradient terms per training step: a parameter that both use lives on one of them. The matcher did not count these bytes");
-        text += &format!("{note}\n");
-        partitioned.plan.decisions.push(crate::plan::Decision {
-            interface: None,
-            rule: "REQ-AI-2".to_string(),
-            source: vec!["equation".to_string()],
-            evidence: vec![("parts".to_string(), format!("{a},{b}")), ("forward_bytes".to_string(), forward.to_string()), ("backward_bytes".to_string(), backward.to_string())],
-            alternatives: Vec::new(),
-            text: note,
-        });
-    }
+    let traffic: Vec<(usize, usize, u64, u64)> = pairs()
+        .map(|(a, b)| (a, b, sent(&step.forward_bytes, a, b) + sent(&step.update_bytes, a, b), sent(&step.backward_bytes, a, b)))
+        .filter(|t| t.2 + t.3 > 0)
+        .collect();
+    partitioned.plan.set_training(&traffic)?;
     partitioned.plan.task = "train".to_string();
     partitioned.plan.guarantees.training = Some(guarantee.name().to_string());
 
@@ -253,11 +239,8 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     text += &format!("sha256 of the parameters after the last step {parameters_sha256}\n");
     for i in &partitioned.plan.interfaces {
         if let Some((forward, backward)) = i.training {
-            text += &format!("interface {}, parts {} and {}: {forward} bytes of values forward and {backward} bytes of gradient terms backward in the last step\n", i.id, i.a, i.b);
+            text += &format!("interface {}, parts {} and {}: {forward} bytes of values and updated parameters forward and {backward} bytes of gradient terms backward in the last step\n", i.id, i.a, i.b);
         }
-    }
-    for (a, b) in pairs().filter(|&(a, b)| sent(&step.update_bytes, a, b) > 0) {
-        text += &format!("parts {a} and {b}: {} bytes of updated parameters that both use, after the last step\n", sent(&step.update_bytes, a, b));
     }
     if guarantee == TrainGuarantee::Deterministic {
         text += "the operators are trained with the bit-exact sums under this guarantee too: more than it asks for, at the same bytes\n";
@@ -272,5 +255,5 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
             }
         }
     }
-    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, text })
+    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference: verified.is_some().then_some(worst), text })
 }

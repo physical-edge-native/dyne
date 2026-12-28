@@ -36,6 +36,10 @@
 //! | `fourth_order` | `kappa` | |
 //! | `one_way_pair` | `alpha`, `alpha_source`, `gamma` | `[problem] source_every = 4` (1 if left out) |
 //!
+//! A coefficient or a velocity that the equation does not use on this grid is an error, not ignored. Two settings
+//! are required although some equations do not use them: `lbm` and its kinds compute in lattice units, so `spacing`
+//! and `dt` do not change their run (only `tau` does); `vibration` does not use `spacing`, and `poisson` not `dt`.
+//!
 //! **A coefficient per place**: `alpha = { values = [0.5, 0.5, 0.01, ...] }`, one value per grid point, x fastest
 //! (the value on a face is the harmonic mean of its two points). `reference = 0.5` may be added: the value the
 //! base strength of the couplings is computed with (left out: the largest value). Values from a file are not read
@@ -662,6 +666,16 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
     let kind = kind.ok_or_else(|| missing("kind"))?;
     if crate::entries::equation_template(&kind, source_every).is_none() {
         return Err(GraphError::new("[problem]", format!("`kind` \"{kind}\" is not one of {}", crate::entries::EQUATIONS.join(", "))));
+    }
+    // what the equation does not read would be accepted and change nothing: a misspelled name, or a setting of
+    // another equation
+    let names = crate::entries::equation_template(&kind, source_every).expect("checked above").coefficient_names(instance.grid.len());
+    if let Some(name) = instance.coefficients.keys().find(|n| !names.contains(n)) {
+        if ["u_x", "u_y", "u_z"].contains(&name.as_str()) {
+            return Err(GraphError::new("[flow]", format!("the equation \"{kind}\" has no velocity to give")));
+        }
+        let known = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+        return Err(GraphError::new("[coefficients]", format!("the equation \"{kind}\" on this grid does not use `{name}` (it uses: {known})")));
     }
     if source_every != 1 && kind != "one_way_pair" {
         return Err(GraphError::new("[problem]", "`source_every` belongs to the kind \"one_way_pair\""));

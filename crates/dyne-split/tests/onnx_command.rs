@@ -168,8 +168,8 @@ fn unsupported_operators_and_the_training_task() {
     let plan = read(&train.join("plan.json"));
     assert!(plan.contains("\"task\":\"train\"") && plan.contains("\"training\":\"bit_exact\""), "{plan}");
     ok(&["verify", s(&train)]);
-    // running training steps of such a model is not in the command: it says so instead of running an inference
-    assert!(fails(&["run", s(&train)], "E_MODE_UNSUPPORTED").contains("train"));
+    // the plan for training is run by training steps
+    assert!(ok(&["run", s(&train), "--verify-single"]).trim_end().ends_with("equal to one device bit for bit: yes"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -400,5 +400,127 @@ fn a_model_of_operators_is_trained_by_the_command_by_points_and_by_rows() {
     std::fs::write(&open, small_model(true)).unwrap();
     fails(&["train", s(&open), "--devices", "2", "-o", s(&dir.join("none"))], "E_DYNAMIC_SHAPE");
     ok(&["train", s(&open), "--devices", "2", "--input-shape", "2,3,6,6", "--verify-single", "-o", s(&dir.join("fixed"))]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_plan_for_training_is_run_by_training_steps() {
+    let dir = scratch("run-training");
+    let model = dir.join("net.onnx");
+    std::fs::write(&model, image_model(8)).unwrap();
+    let map = dir.join("device.yaml");
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let stats = dir.join("stats.json");
+    let parameters = |text: &str| text.split("sha256 of the parameters after the last step ").nth(1).unwrap()[..64].to_string();
+    for (n, (devices, guarantee)) in [("2", "bit_exact"), (s(&map), "deterministic")].into_iter().enumerate() {
+        let (out, trained) = (dir.join(format!("out-{n}")), dir.join(format!("trained-{n}")));
+        let split = [s(&model), "--devices", devices, "--grain", "axis:2", "--optimizer", "adam", "--train-guarantee", guarantee];
+        ok(&[&["partition", "--task", "train", "-o", s(&out)][..], &split].concat());
+        ok(&["verify", s(&out)]);
+        let steps = ["--steps", "3", "--rate", "1/50", "--input-seed", "5", "--target-seed", "6", "--verify-single"];
+        let ran = ok(&[&["run", s(&out), "--stats", s(&stats)][..], &steps].concat());
+        // the same steps as `dyne train`, whose directory can be run again too
+        let direct = ok(&[&["train", "-o", s(&trained)][..], &split, &steps].concat());
+        assert_eq!(parameters(&ran), parameters(&direct));
+        assert_eq!(parameters(&ok(&[&["run", s(&trained)][..], &steps].concat())), parameters(&ran));
+        let json = read(&stats);
+        assert!(json.contains("\"training\":{\"batch\":1,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0}"), "{json}");
+        assert!(json.contains(&format!("\"values_sha256\":\"{}\"", parameters(&ran))) && json.contains("\"steps\":3,"), "{json}");
+        // one step without more options; another plan in the directory is found out
+        assert_ne!(parameters(&ok(&["run", s(&out)])), parameters(&ran));
+        fails(&["run", s(&out), "--inputs", s(&dir)], "E_MODE_UNSUPPORTED");
+        let plan = read(&out.join("plan.json"));
+        std::fs::write(out.join("task.json"), read(&out.join("task.json")).replace("axis:2", "axis:3")).unwrap();
+        fails(&["run", s(&out)], "E_PLAN_INVALID");
+        assert_eq!(read(&out.join("plan.json")), plan);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_streamed_chain_takes_its_own_inputs_and_writes_its_outputs() {
+    use dyne_split::onnx_run::Tensor;
+    let dir = scratch("stream-inputs");
+    let model = dir.join("chain.onnx");
+    // three numbers, a rectifier, two outputs of half the first two
+    std::fs::write(&model, chain(0.5, 2)).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&model), "--devices", "2", "-o", s(&out)]);
+    assert!(!out.join("model.shapes").exists());
+    let (one, two) = (dir.join("in").join("one"), dir.join("in").join("two"));
+    for (folder, dims, data) in [(&one, vec![1, 3], vec![1.0, -2.0, 3.0]), (&two, vec![2, 3], vec![4.0, 6.0, 1.0, -1.0, 0.25, 8.0])] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("input_0.pb"), Tensor { dims, data, ..input(&[1, 3], 1, false) }.to_bytes()).unwrap();
+    }
+    let results = dir.join("results");
+    let report = ok(&["run", s(&out), "--inputs", s(&dir.join("in")), "--outputs", s(&results), "--verify-single"]);
+    assert!(report.starts_with("network: 3 inferences") && report.contains("largest absolute value: 3.0\n") && report.trim_end().ends_with("equal to one device bit for bit: yes"), "{report}");
+    let got = |name: &str| Tensor::from_file(results.join(name).join("output_0.pb")).unwrap();
+    assert_eq!((got("one").dims, got("one").data), (vec![1, 2], vec![0.5, 0.0]));
+    assert_eq!((got("two").dims, got("two").data), (vec![2, 2], vec![2.0, 3.0, 0.0, 0.125]));
+    // outputs without inputs: the drawn input's
+    ok(&["run", s(&out), "--outputs", s(&results)]);
+    assert_eq!(Tensor::from_file(results.join("output_0.pb")).unwrap().dims, [1, 2]);
+    // rows of another width, and numbers of another type
+    std::fs::write(one.join("input_0.pb"), input(&[1, 4], 1, false).to_bytes()).unwrap();
+    fails(&["run", s(&out), "--inputs", s(&one)], "E_BAD_INPUT");
+    std::fs::write(one.join("input_0.pb"), input(&[1, 3], 1, true).to_bytes()).unwrap();
+    fails(&["run", s(&out), "--inputs", s(&one)], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 301 channels of 9 by 9: a factor per channel, then the largest value in a window that covers the image. One row
+/// of all channels is 10 836 bytes, one channel 324.
+fn wide_model() -> Vec<u8> {
+    let kernel = tensor("w", &[301, 1, 1, 1], &numbers(1, 301), false);
+    let window = [ints_attr("kernel_shape", &[9, 9]), ints_attr("pads", &[4, 4, 4, 4])];
+    model(&[node("Conv", &["x", "w"], "c", &[int_attr("group", 301)]), node("MaxPool", &["c"], "y", &window)], &[kernel], &[1, 301, 9, 9], false)
+}
+
+#[test]
+fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
+    let dir = scratch("axes");
+    let model = dir.join("wide.onnx");
+    std::fs::write(&model, wide_model()).unwrap();
+    let map = |devices: usize, bytes: u64| {
+        let ids: Vec<String> = (0..devices).map(|d| format!("d{d:02}")).collect();
+        let path = dir.join(format!("device-{devices}-{bytes}.yaml"));
+        let list: String = ids.iter().map(|d| format!("  - {{id: {d}, class: cpu, memory_bytes: {bytes}}}\n")).collect();
+        std::fs::write(&path, format!("networks:\n  - {{id: lan, kind: wired, devices: [{}]}}\ndevices:\n{list}", ids.join(", "))).unwrap();
+        path
+    };
+    // 90 % of a device's memory may be used: 10 620 bytes of a tight one
+    let (roomy, tight, tiny) = (map(3, 4_000_000), map(64, 11_800), map(64, 300));
+    let plan = |name: &str| read(&dir.join(name).join("plan.json"));
+    // enough memory: rows, and nothing else was tried
+    ok(&["partition", s(&model), "--devices", s(&roomy), "-o", s(&dir.join("rows"))]);
+    assert!(plan("rows").contains("along axis 2 of the inputs") && !plan("rows").contains("were tried before"));
+    // no device holds a row: units along the channels fit
+    let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
+    assert!(!rows.contains("tried"), "{rows}");
+    let out = dir.join("channels");
+    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&out)]);
+    assert!(plan("channels").contains("along axis 1 of the inputs") && plan("channels").contains("units along axis:2 were tried before: E_INFEASIBLE_MEMORY"), "{}", plan("channels"));
+    ok(&["verify", s(&out)]);
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
+    // it is the split `--grain axis:1` gives, and the same every time
+    let asked = dir.join("asked");
+    ok(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:1", "-o", s(&asked)]);
+    for name in ["graph.dcg", "model.units"] {
+        assert_eq!(read(&asked.join(name)), read(&out.join(name)), "{name}");
+    }
+    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&dir.join("again"))]);
+    assert_eq!(plan("again"), plan("channels"));
+    // the fallback plans are over the plan's units
+    let few = map(3, 4_000_000);
+    let healed = dir.join("healed");
+    ok(&["partition", s(&model), "--devices", s(&few), "--recovery", "none", "-o", s(&healed)]);
+    assert_eq!(read(&healed.join("model.units")), read(&dir.join("rows").join("model.units")));
+    // no axis fits: the error is the first one's and lists all that were tried
+    let none = fails(&["partition", s(&model), "--devices", s(&tiny), "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
+    for grain in ["axis:2", "axis:1", "axis:3"] {
+        assert!(none.contains(&format!("\"grain\":\"{grain}\"")), "{none}");
+    }
+    assert!(!dir.join("none").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }

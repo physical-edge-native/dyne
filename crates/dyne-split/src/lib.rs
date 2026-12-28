@@ -117,6 +117,8 @@ pub mod transport_run;
 #[cfg(feature = "std")]
 pub mod train;
 #[cfg(feature = "std")]
+pub mod train_traffic;
+#[cfg(feature = "std")]
 pub mod mlp_model;
 #[cfg(feature = "std")]
 pub mod netrun;

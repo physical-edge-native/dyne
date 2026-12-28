@@ -130,6 +130,8 @@ fn converged(residual_squares: f64, tolerance: f64, rhs_squares: f64) -> bool {
 /// The Jacobi iteration on one device: sweeps until the residual's 2-norm is at most `tolerance` times the
 /// right-hand side's 2-norm, or `max_sweeps` sweeps. Returns the values, the sweeps and whether it
 /// converged.
+/// The boundary is not part of the graph: the value outside the grid is taken as 0. A caller that has the problem
+/// checks it first ([`crate::solvers::check_poisson`]) or uses [`crate::solvers::solve_poisson`].
 pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u64) -> (Vec<f64>, u64, bool) {
     let n = demand.units.len();
     assert_eq!(rhs.len(), n, "one right-hand side value per unit");
@@ -167,6 +169,8 @@ pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u6
 /// Errors: `E_PLAN_INVALID` when the plan and the graph disagree or the plan has no global component although
 /// `use_global` asks for one; `E_GLOBAL_WITHOUT_COARSE` when the coarse problem cannot be solved (the system does
 /// not fix the level of the solution, for example a periodic box).
+/// As in [`solve_single`] the value outside the grid is taken as 0; [`crate::solvers::solve_poisson`] refuses a
+/// problem with another boundary.
 pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global: bool) -> Result<GlobalRun, SplitError> {
     solve_plan_with(demand, plan, rhs, &GlobalOptions { use_global, global_until: None })
 }

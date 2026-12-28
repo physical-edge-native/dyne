@@ -161,3 +161,63 @@ fn the_poisson_right_hand_side_is_scaled_from_the_source() {
     file.apply_initial(&bytes).unwrap();
     assert_eq!(poisson_rhs(&file), poisson_constants(&file.instance, &source));
 }
+
+/// A setting is used or refused: an equation takes only its own coefficients and flow, and the solver without a
+/// changing velocity refuses one.
+#[test]
+fn settings_the_equation_does_not_use_are_refused() {
+    let text = |kind: &str, grid: &str, coefficients: &str, rest: &str| {
+        format!("[problem]\nkind = \"{kind}\"\ngrid = {grid}\nspacing = 1\ndt = 0.1\nsteps = 3\n[coefficients]\n{coefficients}\n{rest}\n")
+    };
+    let parse = dyne_split::problem_file::parse;
+    for (kind, grid, own) in [
+        ("heat", "[7, 6]", "alpha = 1"),
+        ("wave", "[7, 6]", "c = 2"),
+        ("vibration", "[7, 6]", "k = 9\nm = 1"),
+        ("lbm", "[5, 4, 4]", "tau = 0.8"),
+        ("anisotropic_diffusion", "[7, 6]", "alpha_x = 1\nalpha_y = 0.3"),
+        ("fourth_order", "[9, 9]", "kappa = 0.1"),
+        ("one_way_pair", "[7, 6]", "alpha = 1\nalpha_source = 0.5\ngamma = 0.2"),
+        ("poisson", "[7, 6]", ""),
+        ("lbm_with_scalar_3d", "[5, 4, 4]", "tau = 0.8\nu_ref = 0.05"),
+    ] {
+        let good = parse(&text(kind, grid, own, "")).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert!(good.graph().is_ok(), "{kind}");
+        let e = parse(&text(kind, grid, &format!("{own}\nzeta = 3"), "")).unwrap_err();
+        assert!(e.reason.contains("does not use `zeta`"), "{kind}: {e}");
+        let speeds = if grid.matches(',').count() == 2 { "[1, 1, 1]" } else { "[1, 1]" };
+        let e = parse(&text(kind, grid, own, &format!("[flow]\nvelocity = {speeds}"))).unwrap_err();
+        assert!(e.reason.contains("no velocity"), "{kind}: {e}");
+    }
+    // an axis the grid does not have
+    assert!(parse(&text("anisotropic_diffusion", "[7, 6]", "alpha_x = 1\nalpha_y = 1\nalpha_z = 1", "")).unwrap_err().reason.contains("alpha_z"));
+    assert!(parse(&text("anisotropic_diffusion", "[7, 6, 5]", "alpha_x = 1\nalpha_y = 1\nalpha_z = 1", "")).is_ok());
+    // a velocity that changes is flow_run's
+    let turning = parse(&text("advection_upwind", "[7, 6]", "", "[flow]\nvelocity_schedule = [[0, 2, 1], [5, -2, 1]]")).unwrap();
+    assert_eq!(GridSolver::new(&turning).unwrap_err().code, dyne_split::error::ErrorCode::ModeUnsupported);
+}
+
+/// The Poisson solve takes 0 outside the grid: a problem with another boundary or solid cells is refused, not solved
+/// as if it had that one.
+#[test]
+fn a_poisson_problem_with_another_boundary_is_refused() {
+    use dyne_split::global::solve_plan;
+    use dyne_split::solvers::{poisson_constants, solve_poisson};
+    let map = DeviceMapInput::from_yaml("version: 1\nnetworks:\n  - {id: l, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let source = vec![1.0; 20];
+    for boundary in ["fixed", "insulated", "periodic"] {
+        let f = dyne_split::problem_file::parse(&format!("[problem]\nkind = \"poisson\"\ngrid = [20]\nspacing = 0.5\ndt = 1\nsteps = 1\n[boundary]\nkind = \"{boundary}\"\n")).unwrap();
+        let p = partition_instance(&f.template(), &f.instance, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let run = solve_poisson(&f.instance, &p.demand, &p.plan, &source, true);
+        if boundary == "fixed" {
+            let run = run.unwrap();
+            assert!(run.converged);
+            assert_eq!(run, solve_plan(&p.demand, &p.plan, &poisson_constants(&f.instance, &source), true).unwrap());
+            let mut walled = f.instance.clone();
+            walled.solid = Some((0..20).map(|i| i == 9).collect());
+            assert!(solve_poisson(&walled, &p.demand, &p.plan, &source, true).is_err());
+        } else {
+            assert_eq!(run.unwrap_err().code, dyne_split::error::ErrorCode::ModeUnsupported, "{boundary}");
+        }
+    }
+}
