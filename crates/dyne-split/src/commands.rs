@@ -704,8 +704,7 @@ impl PartitionSettings {
         // what a run on fixed-point devices will do, for the bound the plan records (it is written only when a
         // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
         // itself, and the largest magnitude of an initial value
-        let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
-        let fixed_point_run = Rational::parse(&format!("{largest}")).map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
+        let fixed_point_run = crate::fixed_run::assumed_magnitude(file)?.map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
@@ -927,6 +926,10 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         Input::Problem { file, .. } => {
             let plan_options = settings.problem_options(file)?;
             let mut part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
+            let worked_out = crate::fixed_run::plan_bound(file, &part.plan)?;
+            if let Some(f) = part.plan.guarantees.fixed_point.as_mut() {
+                f.bound_worked_out = worked_out;
+            }
             if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
                 // a plan states them on its interfaces; one part has none
                 crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);

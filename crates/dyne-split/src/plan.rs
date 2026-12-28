@@ -455,8 +455,10 @@ pub struct FixedPoint {
     pub operations: u64,
     pub bound: Ratio,
     pub magnitude: Ratio,
-    /// A bound worked out for the run's own arithmetic (it also counts the conversion of the coefficients), when
-    /// the caller has one; recorded beside `bound`, never instead of it. Written only when present.
+    /// A bound worked out for the run's own arithmetic: the difference from 64-bit floating point is never larger
+    /// ([`crate::fixed_run::MixedDiffusion::error_bound`]). `bound` is the short form of the instructions, `steps x
+    /// operations x half a unit`; it leaves out the conversion of the coefficients, and a run can be further off
+    /// than it. Written only when present: a split problem with a run in fixed point has it.
     pub bound_worked_out: Option<Ratio>,
 }
 

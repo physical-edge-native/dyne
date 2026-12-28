@@ -286,10 +286,11 @@ fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
 }
 
 /// The form a part's module exchanges in (REQ-OPS-2): the part, its units, its links, the grid the units' numbers are
-/// of, and which units go over which link each way. What the solver computes with (the equation, its coefficients,
-/// the initial values, the number format) is not in it: every message carries `f64` values.
+/// of, which units go over which link each way, and what decides the flux of a cut face, which both sides work out for
+/// themselves: the solver's model, the part's number format and its neighbours'. The coefficients and the initial
+/// values are not in it.
 fn interface_form(c: &BoardConfig) -> Json {
-    use dyne_wire::abi::split::{CFG_CLEAR, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
+    use dyne_wire::abi::split::{CFG_CLEAR, CFG_FRAC_BITS, CFG_INT_BITS, CFG_MODEL, CFG_NDIM, CFG_NX, CFG_NY, CFG_NZ, CFG_SEND};
     let pair = |a: u64, b: u64| Json::Array(std::vec![Json::UInt(a), Json::UInt(b)]);
     let mut units: Vec<(u64, u64)> = Vec::new();
     for &v in &c.own {
@@ -300,12 +301,14 @@ fn interface_form(c: &BoardConfig) -> Json {
     }
     let exchange = |k: u32| (CFG_SEND..CFG_CLEAR).contains(&k);
     let grid = |k: u32| [CFG_NX, CFG_NY, CFG_NZ, CFG_NDIM].contains(&k);
+    let format = |k: u32| [CFG_MODEL, CFG_INT_BITS, CFG_FRAC_BITS].contains(&k);
     let of = |chosen: &dyn Fn(u32) -> bool| Json::Array(c.cfg.iter().filter(|(k, _)| chosen(*k)).map(|&(k, v)| pair(k as u64, v as u64)).collect());
     Json::object([
         ("part", Json::UInt(c.idx as u64)),
         ("units", Json::Array(units.into_iter().map(|(a, b)| pair(a, b)).collect())),
         ("links", Json::Array(c.links.iter().map(|&(id, e)| pair(id as u64, e as u64)).collect())),
         ("grid", of(&grid)),
+        ("format", of(&format)),
         ("exchange", of(&exchange)),
     ])
 }

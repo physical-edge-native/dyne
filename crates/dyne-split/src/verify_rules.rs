@@ -306,6 +306,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             let mut o = settings.problem_options(file)?;
             // (the figures of the modules that are there: `dyne partition --actor` can have made them from another solver)
             o.modules = crate::part_module::sizes_of_plan(plan);
+            o.fixed_point_bound_worked_out = crate::fixed_run::plan_bound(file, plan)?;
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
             if o.substeps > 1 {
                 let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;

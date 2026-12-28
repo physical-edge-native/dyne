@@ -621,6 +621,15 @@ pub struct StabilityEvidence {
     pub holds: bool,
 }
 
+/// The error of a formula at `place`: a coefficient that is not given is named where it belongs in a problem file.
+fn formula_error(place: &str, reason: String) -> GraphError {
+    let missing = reason.strip_prefix("the formula needs \"").and_then(|r| r.split_once('"')).filter(|r| r.1 == ", which the problem does not give").map(|r| r.0.to_string());
+    match missing {
+        Some(name) => GraphError::new(format!("[coefficients] {name}"), "this coefficient is required"),
+        None => GraphError::new(place, reason),
+    }
+}
+
 fn bad<T>(place: impl Into<String>, reason: impl Into<String>) -> Result<T, GraphError> {
     Err(GraphError::new(place, reason))
 }
@@ -808,7 +817,7 @@ fn couple(
     for job in &jobs {
         let e = job.entry;
         let Some(off) = offset_of(e, instance) else { continue };
-        let reference = |f: &Formula| f.eval(&|v| ctx.var(v, None)).map_err(|r| GraphError::new(job.place.clone(), r));
+        let reference = |f: &Formula| f.eval(&|v| ctx.var(v, None)).map_err(|r| formula_error(&job.place, r));
         let base = reference(&e.strength)?;
         let local_strength = ctx.varies(&e.strength);
         let local_time = e.timescale.as_ref().is_some_and(|t| ctx.varies(t));
@@ -862,7 +871,7 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
                             continue;
                         }
                     }
-                    let local = |f: &Formula| f.eval(&|v| ctx.var(v, Some((dp, sp)))).map_err(|r| GraphError::new(job.place.clone(), r));
+                    let local = |f: &Formula| f.eval(&|v| ctx.var(v, Some((dp, sp)))).map_err(|r| formula_error(&job.place, r));
                     let strength = if local_strength { local(&e.strength)? } else { base };
                     if strength.is_zero() {
                         prov[job.to].removed_by_coefficient += 1;
@@ -1037,7 +1046,14 @@ pub fn instantiate(template: &Template, instance: &ProblemInstance) -> Result<In
     let mut notes: Vec<String> = Vec::new();
     let (unit_of, next) = number_units(template, &ctx);
     let (couplings, prov, removed_at) = couple(template, instance, &ctx, &unit_of, None, &mut notes)?;
-    finish(template, instance, &ctx, unit_of, next, couplings, prov, removed_at, notes)
+    finish(template, instance, &ctx, unit_of, next, couplings, prov, removed_at, notes).map_err(|e| {
+        // on a periodic axis of two points the neighbour on both sides is the same point
+        let two = instance.grid.iter().position(|&n| n == 2).filter(|_| instance.boundary == Boundary::Periodic && e.reason.contains("given twice"));
+        match two {
+            Some(axis) => GraphError::new(format!("grid[{axis}]"), "a periodic axis of 2 points: the neighbours on its two sides are the same point, and two points can have only one coupling; use 1 point, at least 3, or another boundary"),
+            None => e,
+        }
+    })
 }
 
 /// The result of [`rebuild`].

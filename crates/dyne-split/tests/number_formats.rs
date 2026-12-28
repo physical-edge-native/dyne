@@ -588,3 +588,20 @@ fn a_solve_that_32_bits_cannot_bring_within_the_tolerance_says_what_to_do() {
     assert!(ran[1].equal_to_single == Some(true) && !ran[1].text.contains(hint), "{}", ran[1].text);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two messages that say what to change: a coefficient that is not given, and a periodic axis of two points.
+#[test]
+fn a_missing_coefficient_and_an_axis_of_two_points_are_named() {
+    let dir = scratch("named");
+    let (model, map) = (dir.join("problem.toml"), dir.join("device.yaml"));
+    std::fs::write(&map, devices("cpu", [None, None])).unwrap();
+    let missing = problem("heat").replace("alpha = 0.5", "");
+    let two = problem("heat").replace("[12, 8]", "[12, 2]") + "\n[boundary]\nkind = \"periodic\"\n";
+    for (text_of, says) in [(missing, &["[coefficients] alpha"][..]), (two, &["grid[1]", "periodic axis of 2 points"][..])] {
+        std::fs::write(&model, text_of).unwrap();
+        let o = dyne(&["partition", s(&model), "--devices", s(&map), "-o", s(&dir.join("out"))]);
+        let error = text(&o.stderr);
+        assert!(!o.status.success() && error.contains("E_BAD_INPUT") && says.iter().all(|x| error.contains(x)), "{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

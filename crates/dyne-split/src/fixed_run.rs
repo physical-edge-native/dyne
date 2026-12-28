@@ -25,7 +25,7 @@
 //!
 //! **Conservation.** When every unit is in fixed point, of one format or several, and nothing leaves through a fixed
 //! edge, the total is the same after every step, to the bit: every flux is added on one side and subtracted on the
-//! other, and sums in fixed point are exact. A unit in `f64` rounds when it adds the flux; there it is the flux, not the total, that
+//! other, and sums in fixed point are sums of whole numbers. A unit in `f64` rounds when it adds the flux; there it is the flux, not the total, that
 //! both sides agree on to the bit, as in a run that is `f64` throughout.
 //!
 //! The wave equation and the other steps are not converted: their errors are not damped from step to step, so no
@@ -45,7 +45,8 @@
 //! E' <= (|1 − sum r'| + sum r') E + sum over the faces of (|r − r'| 2U + h (+ 2 r' h))
 //! ```
 //!
-//! and the factor is 1 as long as `sum r' <= 1`. The same holds when a unit reads older values of its
+//! and the factor is 1 because `sum r' <= 1`: a stable coefficient whose nearest number in the format is above
+//! `1 / (2 × dimensions)`, the limit of a stable step, is taken as the largest number below it. The same holds when a unit reads older values of its
 //! neighbours, if both runs read the same ones, because `E` never falls: the bound is also that of a realtime run
 //! in which each side computes the flux from the newest values it has
 //! ([`crate::realtime_run::run_heat_realtime_fixed`]). It does not hold for fluxes that arrive late.
@@ -73,6 +74,7 @@ use crate::error::SplitError;
 use crate::exec::VertexModel;
 use crate::builtin_run::{Arithmetic, FluxRule};
 use crate::fixed::{LinearBound, Q};
+use crate::matching::Ratio;
 use crate::problem_file::ProblemFile;
 use crate::template::Boundary;
 
@@ -108,7 +110,7 @@ impl MixedDiffusion {
             return Err(no("solid cells"));
         }
         crate::template::whole_steps_only(&file.template(), inst)?;
-        let c = inst.coefficients.get("alpha").ok_or_else(|| SplitError::bad_input("coefficients.alpha", "this coefficient is required"))?;
+        let c = inst.coefficients.get("alpha").ok_or_else(|| SplitError::bad_input("[coefficients] alpha", "this coefficient is required"))?;
         if c.values.is_some() {
             return Err(no("a coefficient given per place"));
         }
@@ -213,14 +215,55 @@ impl MixedDiffusion {
         (0..self.format.len()).map(|v| self.start(v).abs()).fold(0.0, f64::max)
     }
 
-    /// The flux from the value `lo` on the lower side of a face to `hi` on its upper side, computed in `format`.
+    /// The step's coefficient as the format `q` computes with it: the nearest whole number of units, but for a
+    /// stable step never more than `1 / (2 × dimensions)`, where it stops being stable: a coefficient just below that
+    /// limit can have its nearest number above it. `E_BAD_INPUT` outside the format.
+    fn coefficient(&self, q: Q) -> Result<i64, SplitError> {
+        let nearest = q.to_fixed(self.r)?;
+        let stable = self.r * self.faces() as f64 <= 1.0;
+        Ok(if stable { nearest.min((1i64 << q.frac_bits) / self.faces() as i64) } else { nearest })
+    }
+
+    /// The flux from the value `lo` on the lower side of a face to `hi` on its upper side, computed in `format`. Not a
+    /// number when something leaves the format: it then spreads, and the run ends with an error
+    /// ([`MixedDiffusion::check_states`]).
     fn flux(&self, format: Option<Q>, lo: f64, hi: f64) -> f64 {
         let Some(q) = format else { return Arithmetic::F64.flux(self.r, lo, hi) };
-        // A value outside the format cannot arise within the bound's assumptions (the values stay below the
-        // initial magnitude plus the bound); if one does, the step stops loudly instead of wrapping round.
-        let r = q.to_fixed(self.r).expect("checked when the model was made");
-        let [lo, hi] = [lo, hi].map(|x| q.to_fixed(x).expect("a value outside the fixed-point format of a face"));
-        q.to_f64(q.mul(r, hi - lo).expect("a flux outside the fixed-point format"))
+        let of = || -> Result<f64, SplitError> { Ok(q.to_f64(q.mul(self.coefficient(q)?, q.to_fixed(hi)? - q.to_fixed(lo)?)?)) };
+        of().unwrap_or(f64::NAN)
+    }
+
+    /// Unit `v` after a step in which it gains `gained` through its faces. In fixed point the sum is one of whole
+    /// numbers of units: one large flux can cancel another, so it need not be exact in `f64` on the way. Not a number
+    /// when the result is outside the unit's format.
+    fn after(&self, v: usize, u: f64, gained: &[f64]) -> f64 {
+        let Some(q) = self.format[v] else {
+            return u + gained[1..].iter().fold(gained[0], |acc, g| acc + g);
+        };
+        // every term is a whole number of units (a face's format has no more bits after the point), below 2^104
+        let units = |x: f64| x * (1u64 << q.frac_bits) as f64;
+        if gained.iter().chain([&u]).any(|x| !x.is_finite()) {
+            return f64::NAN;
+        }
+        let sum = gained.iter().fold(units(u) as i128, |acc, &g| acc + units(g) as i128);
+        if sum.unsigned_abs() >= 1u128 << (q.int_bits as u32 + q.frac_bits as u32) {
+            return f64::NAN;
+        }
+        q.to_f64(sum as i64)
+    }
+
+    /// `E_MODE_UNSUPPORTED` when a value left its format in one of `states` (the state after every step).
+    pub fn check_states(&self, states: &[Vec<f64>]) -> Result<(), SplitError> {
+        for (step, state) in states.iter().enumerate() {
+            if let Some(v) = state.iter().position(|x| x.is_nan()) {
+                let own = self.format[v].map_or(std::string::String::from("f64"), |q| q.name());
+                return Err(SplitError::mode_unsupported(
+                    "exact",
+                    format!("in step {step} a value or a flux at unit {v} (computed in {own}) left a fixed-point format; the values start as large as {:e}, and a device needs a format with room for all of them, also for those of its neighbours", self.magnitude()),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The format with the fewest bits after the point among the units'; `None` if every unit is in floating point.
@@ -256,14 +299,14 @@ impl MixedDiffusion {
                     sum += self.r;
                     continue;
                 };
-                let r = q.to_f64(q.to_fixed(self.r)?);
+                let r = q.to_f64(self.coefficient(q)?);
                 sum += r;
                 per_step += (self.r - r).abs() * 2.0 * u + q.half_unit();
                 // a value of another format is converted to the face's; the faces of a unit of this format can
                 // have one on the other side
                 per_step += 2.0 * r * q.half_unit();
             }
-            // (1 up to rounding, where the coefficient is that of a stable step)
+            // (1 up to rounding for a stable step: a face's coefficient is then at most one over the number of faces)
             let gain = if sum <= 1.0 { 1.0 } else { 2.0 * sum - 1.0 };
             seen.push((own, faces));
             worst = LinearBound { start: worst.start.max(own.map_or(0.0, |q| q.half_unit())), gain: worst.gain.max(gain), per_step: worst.per_step.max(per_step) };
@@ -347,21 +390,16 @@ impl VertexModel for MixedDiffusion {
     fn update(&self, v: usize, _step: u64, u: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
         // the neighbours come axis by axis, the lower one first: the order of the built-in solver's sums
         let own = self.format[v];
-        let mut acc = 0.0;
-        for (i, nb) in self.neighbours(v).into_iter().enumerate() {
-            let (other, format) = match nb {
-                Neighbour::Unit(w) => (Some(input(w)), face_format(own, self.format[w])),
-                Neighbour::Zero => (Some(0.0), own),
-                Neighbour::None => (None, own),
+        let mut gained = [0.0; 6];
+        for (slot, (i, nb)) in gained.iter_mut().zip(self.neighbours(v).into_iter().enumerate()) {
+            let (x, format) = match nb {
+                Neighbour::Unit(w) => (input(w), face_format(own, self.format[w])),
+                Neighbour::Zero => (0.0, own),
+                Neighbour::None => continue,
             };
-            let gained = match other {
-                Some(x) if i % 2 == 0 => -self.flux(format, x, *u),
-                Some(x) => self.flux(format, *u, x),
-                None => 0.0,
-            };
-            acc = if i == 0 { gained } else { acc + gained };
+            *slot = if i % 2 == 0 { -self.flux(format, x, *u) } else { self.flux(format, *u, x) };
         }
-        self.advance(v, *u, None, acc)
+        self.after(v, *u, &gained[..2 * self.ndim])
     }
 }
 
@@ -385,15 +423,49 @@ impl FluxRule for MixedDiffusion {
     fn edge(&self, v: usize, u_lo: f64, u_hi: f64, _first: bool) -> f64 {
         self.flux(self.format[v], u_lo, u_hi)
     }
-    fn add(&self, _v: usize, a: f64, b: f64) -> f64 {
-        // whole numbers of units of the unit's format, below 2^53 of them: exact
-        a + b
+    fn step(&self, v: usize, u: f64, _before: Option<f64>, gained: &[f64]) -> f64 {
+        self.after(v, u, gained)
     }
-    fn advance(&self, v: usize, u: f64, _before: Option<f64>, acc: f64) -> f64 {
-        let next = u + acc;
-        if let Some(q) = self.format[v] {
-            q.to_fixed(next).expect("a result outside the fixed-point format");
+}
+
+/// The smallest fraction found here that is not below `x`, exact when it has a denominator of at most `2^100`; `None` for a
+/// number that is not finite or too large for it.
+fn at_least(x: f64) -> Option<Ratio> {
+    if !(0.0..1e30).contains(&x) {
+        return None;
+    }
+    let mut den = 1u128;
+    // 20 bits of the number are enough for a bound
+    while x * (den as f64) < 1048576.0 && den < 1 << 100 {
+        den *= 2;
+    }
+    Some(crate::matching::ratio((x * den as f64).ceil() as u128, den))
+}
+
+/// The bound a plan records for a problem with parts in fixed point, worked out for the formats of its parts, and the
+/// magnitude it assumes: at least [`MixedDiffusion::error_bound`] after the problem's steps. `None` when no part is in
+/// fixed point or the bound is not finite.
+pub fn plan_bound(file: &ProblemFile, plan: &crate::plan::PartitionPlan) -> Result<Option<Ratio>, SplitError> {
+    let mut formats: Vec<Option<Q>> = std::vec![None; file.instance.points()];
+    for part in &plan.parts {
+        let Some(numeric) = crate::device_map::Numeric::from_name(&part.target.1) else { continue };
+        let q = Q::of(&numeric)?;
+        for v in part.units.iter().flat_map(|&(a, b)| a..=b) {
+            if let Some(slot) = formats.get_mut(v as usize) {
+                *slot = q;
+            }
         }
-        next
     }
+    if formats.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    // (a problem the fixed-point run refuses has no bound; the run says why)
+    let Ok(model) = MixedDiffusion::new(file, formats) else { return Ok(None) };
+    Ok(at_least(model.error_bound(file.steps)?))
+}
+
+/// The largest magnitude of an initial value of `file`, as a fraction that is not below it.
+pub fn assumed_magnitude(file: &ProblemFile) -> Result<Option<Ratio>, SplitError> {
+    let largest = file.initial_state()?.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    Ok(crate::rational::Rational::parse(&format!("{largest}")).or_else(|| at_least(largest)))
 }
