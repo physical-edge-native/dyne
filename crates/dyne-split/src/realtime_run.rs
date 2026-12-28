@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 
 use flow3d_core::{equilibrium, opp, post_collision, Cell, C, Q};
 
-use crate::builtin_run::{coefficient, run_builtin, run_builtin_single, unsupported, BuiltinRun, Grid, Nb};
+use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_single, unsupported, BuiltinRun, Grid, Nb};
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
 use crate::template::{Boundary, ProblemInstance};
@@ -281,7 +281,7 @@ pub fn run_builtin_realtime(
             states.push(f.iter().flatten().copied().collect());
         }
     } else {
-        let k = coefficient(kind, instance)?;
+        let k = face_coefficients(kind, instance, &grid, n)?;
         let leapfrog = kind != "heat";
         let fixed = instance.boundary == Boundary::Fixed;
         let neighbour = |v: usize, a: usize, sign: i32| {
@@ -290,16 +290,16 @@ pub fn run_builtin_realtime(
             grid.nb(v, off)
         };
         // the cut faces, grouped by the flow that carries their fluxes, in a fixed order
-        let mut cuts: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // (lo, hi, owner, value flow, flux flow)
+        let mut cuts: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new(); // (lo, hi, owner, value flow, flux flow, axis)
         for lo in 0..n {
             for a in 0..ndim {
                 if let Nb::Unit(hi) = neighbour(lo, a, 1) {
-                    if part[lo] != part[hi] {
+                    if part[lo] != part[hi] && !k.closed(lo, a) {
                         let (owner, other) = (part[lo].min(part[hi]), part[lo].max(part[hi]));
                         // run_builtin's one step above has checked that both flows exist
                         let value_flow = flow_of(other, owner).expect("checked by the exact step");
                         let flux_flow = flow_of(owner, other).expect("checked by the exact step");
-                        cuts.push((lo, hi, owner, value_flow, flux_flow));
+                        cuts.push((lo, hi, owner, value_flow, flux_flow, a));
                     }
                 }
             }
@@ -307,7 +307,7 @@ pub fn run_builtin_realtime(
         let mut cur = initial.to_vec();
         let mut prev = initial.to_vec();
         for step in 0..steps {
-            let ks = if leapfrog && step == 0 { 0.5 * k } else { k };
+            let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
             // 1. the higher-numbered parts send their border values
             for (i, fl) in table.flows.iter().enumerate() {
                 if cuts.iter().any(|c| c.3 == i) {
@@ -318,7 +318,7 @@ pub fn run_builtin_realtime(
             let mut owner_flux: BTreeMap<(usize, usize), f64> = BTreeMap::new();
             let mut outgoing: Vec<Vec<f64>> = vec![Vec::new(); table.flows.len()];
             let mut value_seen = vec![false; table.flows.len()];
-            for &(lo, hi, owner, value_flow, flux_flow) in &cuts {
+            for &(lo, hi, owner, value_flow, flux_flow, axis) in &cuts {
                 if !value_seen[value_flow] {
                     value_seen[value_flow] = true;
                     channels[value_flow].deliver(step);
@@ -331,7 +331,7 @@ pub fn run_builtin_realtime(
                     None => initial[theirs],
                 };
                 let (u_lo, u_hi) = if part[lo] == owner { (cur[lo], other_value) } else { (other_value, cur[hi]) };
-                let f = ks * (u_hi - u_lo);
+                let f = ks(k.up[lo][axis]) * (u_hi - u_lo);
                 owner_flux.insert((lo, hi), f);
                 outgoing[flux_flow].push(f);
             }
@@ -344,7 +344,7 @@ pub fn run_builtin_realtime(
             let mut other_flux: BTreeMap<(usize, usize), f64> = BTreeMap::new();
             let mut flux_seen = vec![false; table.flows.len()];
             let mut position = vec![0usize; table.flows.len()];
-            for &(lo, hi, _, _, flux_flow) in &cuts {
+            for &(lo, hi, _, _, flux_flow, _) in &cuts {
                 if !flux_seen[flux_flow] {
                     flux_seen[flux_flow] = true;
                     channels[flux_flow].deliver(step);
@@ -355,9 +355,11 @@ pub fn run_builtin_realtime(
                 other_flux.insert((lo, hi), channels[flux_flow].latest.as_ref().map_or(0.0, |(_, payload)| payload[at]));
             }
             // 4. the update, as in the exact run
-            let face = |lo: usize, hi: usize, me: usize| -> f64 {
-                if part[lo] == part[hi] {
-                    ks * (cur[hi] - cur[lo])
+            let face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
+                if k.closed(lo, a) {
+                    0.0
+                } else if part[lo] == part[hi] {
+                    ks(k.up[lo][a]) * (cur[hi] - cur[lo])
                 } else if part[me] == part[lo].min(part[hi]) {
                     owner_flux[&(lo, hi)]
                 } else {
@@ -370,13 +372,14 @@ pub fn run_builtin_realtime(
                 let mut acc = 0.0f64;
                 for a in 0..ndim {
                     let low = match neighbour(v, a, -1) {
-                        Nb::Unit(w) => -face(w, v, v),
-                        Nb::None if fixed => -(ks * (u - 0.0)),
+                        Nb::Unit(w) if k.closed(w, a) => 0.0,
+                        Nb::Unit(w) => -face(w, v, a, v),
+                        Nb::None if fixed => -(ks(k.own[v]) * (u - 0.0)),
                         _ => 0.0,
                     };
                     let high = match neighbour(v, a, 1) {
-                        Nb::Unit(w) => face(v, w, v),
-                        Nb::None if fixed => ks * (0.0 - u),
+                        Nb::Unit(w) => face(v, w, a, v),
+                        Nb::None if fixed => ks(k.own[v]) * (0.0 - u),
                         _ => 0.0,
                     };
                     acc = if a == 0 { low + high } else { (acc + low) + high };
