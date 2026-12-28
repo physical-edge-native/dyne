@@ -1510,6 +1510,28 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     if settings.outputs.is_some() {
         return Err(SplitError::mode_unsupported("task train", "--outputs is for inference; a training step gives losses and parameters (--stats)"));
     }
+    let (plan, input, devices, split) = training_of(dir)?;
+    let steps = TrainSettings { steps: settings.steps.unwrap_or(1), rate: settings.rate, input_seed: settings.input_seed, target_seed: settings.target_seed, verify_single: settings.verify_single, inputs: settings.inputs.clone(), input_ranges: settings.input_ranges.clone() };
+    let report = train(&input, &devices, &split, &steps)?;
+    // the hashes of the graph, the devices and the settings determine a plan; its interfaces are not compared,
+    // because `dyne train` writes on them what a step sent
+    // (where a part's state is saved is not the split's: a plan prepared for the loss of a device names it)
+    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| crate::plan::PlanPart { checkpoint_on: Vec::new(), ..x.clone() }).collect::<Vec<_>>();
+    if split_only(&report.partitioned.plan) != split_only(&plan) || report.partitioned.plan.input != plan.input {
+        return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("splitting the directory's model again with the options of {TASK_FILE} does not give it")));
+    }
+    let mut text = report.text.clone();
+    text += &format!("{} parts ran {} steps; sha256 of the final values {}\n", plan.parts.len(), steps.steps, report.parameters_sha256);
+    if let Some(v) = report.verified {
+        text += &if split.train_guarantee.as_deref() == Some("deterministic") { format!("the same bits when the split run is repeated: {}\n", yes(v)) } else { format!("equal to one device bit for bit: {}\n", yes(v)) };
+    }
+    let traffic = Some(crate::traffic::training_traffic(&report.partitioned.plan, crate::traffic::step_rate(&report.partitioned.demand))?);
+    Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, traffic, training: Some(report.to_json(&split)), ..RunReport::default() })
+}
+
+/// What an output directory for training holds: its plan, the model as the split read it, the devices, and the
+/// settings of the split ([`TASK_FILE`]).
+pub(crate) fn training_of(dir: &Path) -> Result<(PartitionPlan, Input, DeviceMapInput, PartitionSettings), SplitError> {
     let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
     let (options, flags) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
     let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1529,20 +1551,7 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
         Some((_, n)) => DeviceMapInput::from_arg(Some(n))?,
         None => DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?,
     };
-    let steps = TrainSettings { steps: settings.steps.unwrap_or(1), rate: settings.rate, input_seed: settings.input_seed, target_seed: settings.target_seed, verify_single: settings.verify_single, inputs: settings.inputs.clone(), input_ranges: settings.input_ranges.clone() };
-    let report = train(&input, &devices, &split, &steps)?;
-    // the hashes of the graph, the devices and the settings determine a plan; its interfaces are not compared,
-    // because `dyne train` writes on them what a step sent
-    if report.partitioned.plan.parts != plan.parts || report.partitioned.plan.input != plan.input {
-        return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("splitting the directory's model again with the options of {TASK_FILE} does not give it")));
-    }
-    let mut text = report.text.clone();
-    text += &format!("{} parts ran {} steps; sha256 of the final values {}\n", plan.parts.len(), steps.steps, report.parameters_sha256);
-    if let Some(v) = report.verified {
-        text += &if split.train_guarantee.as_deref() == Some("deterministic") { format!("the same bits when the split run is repeated: {}\n", yes(v)) } else { format!("equal to one device bit for bit: {}\n", yes(v)) };
-    }
-    let traffic = Some(crate::traffic::training_traffic(&report.partitioned.plan, crate::traffic::step_rate(&report.partitioned.demand))?);
-    Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, traffic, training: Some(report.to_json(&split)), ..RunReport::default() })
+    Ok((plan, input, devices, split))
 }
 
 /// The operator graph of an output directory's model: with the shapes that were fixed, and with the parts another
@@ -2772,13 +2781,26 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
         }
         "run" if option("--runtime").is_some() || option("--record").is_some() => {
             // a run under self-healing, with events, statistics and a record (heal_cmd)
-            allowed(&["--steps", "--verify-single", "--runtime", "--stats", "--record"])?;
+            allowed(&["--steps", "--verify-single", "--runtime", "--stats", "--record", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"])?;
+            // what a training step is made with, for a directory of the task `train`
+            let given = ["--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].into_iter().find(|n| option(n).is_some());
+            let plain = TrainSettings::default();
+            let training = TrainSettings {
+                rate: rate()?.unwrap_or(plain.rate),
+                input_seed: number("--input-seed")?.unwrap_or(plain.input_seed),
+                target_seed: number("--target-seed")?.unwrap_or(plain.target_seed),
+                inputs: option("--inputs").map(PathBuf::from),
+                input_ranges: ranges()?,
+                ..plain
+            };
             let args = crate::heal_cmd::RunArgs {
                 steps: number("--steps")?,
                 runtime: option("--runtime").map(PathBuf::from),
                 stats: option("--stats").map(PathBuf::from),
                 record: option("--record").map(PathBuf::from),
                 verify_single: set.contains(&"--verify-single"),
+                training,
+                training_option: given.map(str::to_string),
             };
             let text = crate::heal_cmd::run(&one("output directory")?, &args)?;
             if text.contains("bit for bit: NO") {
