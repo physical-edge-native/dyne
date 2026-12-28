@@ -1559,6 +1559,14 @@ impl PartitionPlan {
                 }
             }
         }
+        // a suspended unit is in no part: it gets the number after the last part's (crate::suspend)
+        for (u, _, _) in &self.suspended {
+            let u = *u as usize;
+            if u >= units || part[u] != usize::MAX {
+                return Err(SplitError::plan_invalid("REQ-PLAN-1", "suspended", format!("the suspended unit {u} is outside the graph or in a part")));
+            }
+            part[u] = self.parts.len();
+        }
         if let Some(u) = part.iter().position(|&p| p == usize::MAX) {
             return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", format!("unit {u} is in no part")));
         }
@@ -1576,6 +1584,11 @@ impl PartitionPlan {
     /// period delivers the value before it is read.
     pub fn exchange_table(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
         use crate::exec::{ExchangeTable, Flow as TableFlow};
+        if !self.suspended.is_empty() {
+            // the table of the units that are computed, with the suspended ones on one more part that exchanges
+            // nothing
+            return crate::suspend::exchange_table(self, demand);
+        }
         let n = demand.units.len();
         let part = self.part_of_units(n)?;
         let interval = demand.intervals()?;
