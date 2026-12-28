@@ -547,7 +547,7 @@ fn suspended_decision(left_out: &[Suspended]) -> Decision {
 ///
 /// If the alive devices fall into two or more groups that cannot reach each other, the plan is made for the group
 /// with the largest total speed (`flops`; for equal totals, the one with the device of the smallest id;
-/// [`running_group`]). A group of cloud devices only is never chosen over one with a device on site: the cloud
+/// `running_group`). A group of cloud devices only is never chosen over one with a device on site: the cloud
 /// helps, and what is on site goes on without it (REQ-MAP-10). The
 /// alive devices outside it are returned and recorded in the plan's `decisions`. The plan's `resource.yaml` is
 /// `resource` as it is: those devices stay alive in it.
