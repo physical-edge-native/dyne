@@ -559,10 +559,15 @@ fn fraction(key: &str, value: &str) -> Result<(u64, u64), SplitError> {
     Ok((num / g, den / g))
 }
 
+/// A number of seconds, watts or the like, as a device map writes one: `0.10`, `1/10` or `1e-15`, kept exactly.
+fn quantity(key: &str, value: &str) -> Result<Ratio, SplitError> {
+    Ratio::parse(value).ok_or_else(|| bad_input(&format!("settings.{key}"), format!("\"{value}\" is not a number such as 0.10, 1/10 or 1e-6")))
+}
+
 impl Settings {
     /// Sets one setting from text, as a command line or a configuration file gives it: `parts` (`all` or `auto`),
     /// `mode` (`exact` or `realtime`), `balance_tolerance`, `memory_share` and `deadline_s` (a number such as
-    /// `0.10` or `1/10`, kept exactly; `deadline_s` also `none`), `power_budget_w` (watts, or `none`), `energy_weight`, `latency_factor` (a whole number), `sharing`
+    /// `0.10` or `1/10`, kept exactly; `deadline_s`, `power_budget_w` and `energy_weight` also `1e-6`; `deadline_s` also `none`), `power_budget_w` (watts, or `none`), `energy_weight`, `latency_factor` (a whole number), `sharing`
     /// (`wired=pair|shared,wireless=pair|shared`). An unknown
     /// key or a value that cannot be read is `E_BAD_INPUT`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), SplitError> {
@@ -585,11 +590,11 @@ impl Settings {
                 self.deadline_s = if value.trim() == "none" {
                     None
                 } else {
-                    let (n, d) = fraction(key, value)?;
-                    if n == 0 {
+                    let t = quantity(key, value)?;
+                    if t.is_zero() {
                         return Err(bad_input("settings.deadline_s", "the deadline must be positive".to_string()));
                     }
-                    Some(ratio(n as u128, d as u128))
+                    Some(t)
                 }
             }
             "sharing" => self.sharing = crate::device_graph::Sharing::parse(value)?,
@@ -597,14 +602,10 @@ impl Settings {
                 self.power_budget_w = if value.trim() == "none" {
                     None
                 } else {
-                    let (n, d) = fraction(key, value)?;
-                    Some(ratio(n as u128, d as u128))
+                    Some(quantity(key, value)?)
                 }
             }
-            "energy_weight" => {
-                let (n, d) = fraction(key, value)?;
-                self.energy_weight = ratio(n as u128, d as u128);
-            }
+            "energy_weight" => self.energy_weight = quantity(key, value)?,
             "latency_factor" => self.latency_factor = value.trim().parse().map_err(|_| bad_input("settings.latency_factor", format!("\"{value}\" is not a whole number")))?,
             "balance_tolerance" => self.balance_tolerance = fraction(key, value)?,
             "memory_share" => self.memory_share = fraction(key, value)?,
@@ -815,6 +816,8 @@ pub struct InterfaceInfo {
     pub strength_max: Ratio,
     /// Among the cut edges that carry a coefficient factor: the smallest and largest factor.
     pub factor_range: Option<(Ratio, Ratio)>,
+    /// The smallest time scale of a cut edge, in seconds; `None` when all are without one.
+    pub timescale_min: Option<Ratio>,
     /// Among the cut edges that carry a base strength: the smallest and largest.
     pub base_range: Option<(Ratio, Ratio)>,
 }
@@ -970,6 +973,9 @@ struct Ctx<'a> {
     /// when units and devices have positions: for every block and device, the sum of the distances from the
     /// block's units to the device in micrometres, row-major over all devices
     block_dist: Option<Vec<u128>>,
+    /// what the first placement goes by where some units or devices have only a zone: the same with 0 between a unit
+    /// and a device of its zone and [`OTHER_ZONE`] to any other. `None`: it goes by `block_dist`
+    block_place: Option<Vec<u128>>,
     /// undirected neighbours between blocks
     block_nb: Lists,
     /// the block every edge's target is in: what the evaluation reads for every edge, kept apart from the edges
@@ -2309,18 +2315,35 @@ fn exhaustive(ctx: &Ctx) -> Option<(Vec<usize>, Objective)> {
     let mut digits = vec![0usize; nb];
     let mut assign: Vec<usize> = vec![ctx.used[0]; nb];
     let mut best: Option<(Vec<usize>, Objective)> = None;
+    // the others that only the exact sums of the strengths can tell from the best ([`exact_strengths`]), at most two
+    let mut close: Vec<Candidate> = Vec::new();
+    // (a strength is rounded down by less than one unit, before it is multiplied by the edge's bytes)
+    let rounding: u128 = ctx.demand.edges.iter().map(|e| e.bytes.max(1) as u128).sum();
+    let within_rounding = |x: &Objective, y: &Objective| {
+        (x.excess, &x.deviations, x.weighted, x.e_cut, &x.t_exact) == (y.excess, &y.deviations, y.weighted, y.e_cut, &y.t_exact) && x.cut_strength_bytes.abs_diff(y.cut_strength_bytes) <= rounding
+    };
     loop {
         if (0..nb).all(|b| ctx.allowed(b, assign[b])) {
             if let Some(o) = ctx.key(&assign) {
                 if best.as_ref().is_none_or(|(ba, bo)| better(ctx, &o, &assign, bo, ba)) {
+                    // what was the best stays as long as only the rounding of the strengths may tell the two apart
+                    close.extend(best.take().map(|(assign, objective)| Candidate { label: String::new(), assign, objective }));
+                    close.retain(|c| within_rounding(&c.objective, &o));
                     best = Some((assign.clone(), o));
+                } else if close.len() < 2 && best.as_ref().is_some_and(|(_, bo)| within_rounding(&o, bo)) {
+                    close.push(Candidate { label: String::new(), assign: assign.clone(), objective: o });
                 }
             }
         }
         let mut i = nb;
         loop {
             if i == 0 {
-                return best;
+                let (assign, objective) = best?;
+                close.insert(0, Candidate { label: String::new(), assign, objective });
+                close.truncate(3);
+                exact_strengths(ctx, &mut close);
+                let first = close.swap_remove(0);
+                return Some((first.assign, first.objective));
             }
             i -= 1;
             if digits[i] + 1 < ctx.used.len() {
@@ -2691,6 +2714,21 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     } else {
         None
     };
+    // units and devices of which one has no position are near when their zones are the same (REQ-MAP-4)
+    let by_zone = |u: &DemandUnit, d: &SupplyDevice| (u.pos.is_none() || d.pos.is_none()) && u.zone.is_some() && d.zone.is_some();
+    let zoned = demand.units.iter().any(|u| u.zone.is_some()) && used.iter().any(|&d| supply.devices[d].zone.is_some());
+    let block_place = if zoned && demand.units.iter().any(|u| used.iter().any(|&d| by_zone(u, &supply.devices[d]))) {
+        let mut place = block_dist.clone().unwrap_or_else(|| vec![0u128; nb * nd_all]);
+        for (u, x) in demand.units.iter().enumerate().filter(|(_, x)| x.zone.is_some()) {
+            for &d in used.iter().filter(|&&d| by_zone(x, &supply.devices[d]) && supply.devices[d].zone != x.zone) {
+                let p = &mut place[block_of[u] * nd_all + d];
+                *p = p.saturating_add(OTHER_ZONE);
+            }
+        }
+        Some(place)
+    } else {
+        None
+    };
     let block_nb = Lists::of_pairs(nb, || {
         (0..demand.edges.len()).map(|i| (block_of[demand.edges.src(i)], block_of[demand.edges.dst(i)])).filter(|(a, b)| a != b).flat_map(|(a, b)| [(a, b), (b, a)])
     })
@@ -2856,6 +2894,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         link_order,
         edge_link,
         block_dist,
+        block_place,
         block_nb,
         edge_block,
         near_start,
@@ -3213,18 +3252,36 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     if !exhaustive_done {
         // the first solution when units and devices have positions: every group on its nearest device that may
         // hold it (REQ-MAP-4); the steps below start from it as from any other candidate
-        if let Some(dist) = &ctx.block_dist {
+        if let Some(dist) = ctx.block_place.as_ref().or(ctx.block_dist.as_ref()) {
             let nd = ctx.supply.devices.len();
             let mut a = vec![ctx.used[0]; nb];
+            // with zones: the groups that are equally near to the same several devices (all those of a zone)
+            let mut shared: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
             for (b, x) in a.iter_mut().enumerate() {
-                let mut best: Option<(u128, usize)> = None;
-                for &d in &ctx.used {
-                    if ctx.supply.devices[d].pos.is_some() && ctx.allowed(b, d) && best.is_none_or(|k| (dist[b * nd + d], d) < k) {
-                        best = Some((dist[b * nd + d], d));
-                    }
+                let near = |d: usize| dist[b * nd + d];
+                let located = |d: usize| ctx.supply.devices[d].pos.is_some() || (ctx.block_place.is_some() && ctx.supply.devices[d].zone.is_some());
+                let may: Vec<usize> = ctx.used.iter().copied().filter(|&d| located(d) && ctx.allowed(b, d)).collect();
+                let Some(least) = may.iter().map(|&d| near(d)).min() else { continue };
+                let nearest: Vec<usize> = may.into_iter().filter(|&d| near(d) == least).collect();
+                *x = nearest[0];
+                if ctx.block_place.is_some() && nearest.len() > 1 {
+                    shared.entry(nearest).or_default().push(b);
                 }
-                if let Some((_, d)) = best {
-                    *x = d;
+            }
+            // they are divided among those devices in their order, by the devices' speeds
+            for (devs, groups) in shared {
+                let speed: u128 = devs.iter().map(|&d| ctx.supply.devices[d].flops.max(1) as u128).sum();
+                let total: u128 = groups.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
+                let (mut k, mut share, mut before) = (0, ctx.supply.devices[devs[0]].flops.max(1) as u128, 0u128);
+                for b in groups {
+                    let size = ctx.size(b);
+                    // the middle of the group decides whose it is
+                    while k + 1 < devs.len() && mul_wide(2 * before + size, speed) > mul_wide(2 * total, share) {
+                        k += 1;
+                        share += ctx.supply.devices[devs[k]].flops.max(1) as u128;
+                    }
+                    a[b] = devs[k];
+                    before += size;
                 }
             }
             ctx.repair(&mut a);
@@ -3337,6 +3394,68 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     }
     Ok(cands)
 }
+
+/// The first tie rule over again, exactly, for the last candidates (at most three) of the same step time (24.4 item 3
+/// of the instructions). The search compares sums of strength times bytes that were rounded down to 64.64 fixed
+/// point edge by edge; over many edges that can tell equal sums apart, or take the larger for the smaller.
+fn exact_strengths(ctx: &Ctx, cands: &mut [Candidate]) {
+    let n = {
+        let Some(first) = cands.first().map(|c| &c.objective) else { return };
+        let same = |o: &Objective| (o.excess, &o.deviations, o.weighted, o.e_cut, &o.t_exact) == (first.excess, &first.deviations, first.weighted, first.e_cut, &first.t_exact);
+        cands.iter().take(3).take_while(|c| same(&c.objective)).count()
+    };
+    if n < 2 {
+        return;
+    }
+    let Some(sums) = cands[..n].iter().map(|c| cut_strength(ctx, &c.assign)).collect::<Option<Vec<StepTime>>>() else { return };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&x, &y| {
+        sums[x].cmp(&sums[y]).then_with(|| {
+            let key = |k: usize| {
+                let o = &cands[k].objective;
+                (o.bytes, o.deviation, o.distance, &cands[k].assign)
+            };
+            key(x).cmp(&key(y))
+        })
+    });
+    for i in 0..n {
+        // bring the i-th of the order to its place; what stood there moves to where that one was
+        let mut from = order[i];
+        while from < i {
+            from = order[from];
+        }
+        cands.swap(i, from);
+    }
+}
+
+/// The exact sum over the cut edges of strength times bytes (of strength alone for a field solved by iteration), as
+/// fractions; `None` when one of them leaves 128 bits.
+fn cut_strength(ctx: &Ctx, assign: &[usize]) -> Option<StepTime> {
+    let mut by_den: BTreeMap<u128, u128> = BTreeMap::new();
+    let mut sum: Vec<(u128, u128)> = Vec::new();
+    for e in &ctx.demand.edges {
+        if assign[ctx.block_of[e.src]] == assign[ctx.block_of[e.dst]] {
+            continue;
+        }
+        let iterative = [e.src, e.dst].iter().any(|&u| ctx.demand.fields[ctx.demand.units[u].field].iterative);
+        let num = e.strength.num().checked_mul(if iterative { 1 } else { e.bytes as u128 })?;
+        let slot = by_den.entry(e.strength.den()).or_insert(0);
+        match slot.checked_add(num) {
+            Some(x) => *slot = x,
+            None => sum.push((core::mem::replace(slot, num), e.strength.den())),
+        }
+        // many different denominators would make one very long number
+        if by_den.len() > 256 {
+            return None;
+        }
+    }
+    sum.extend(by_den.into_iter().map(|(den, num)| (num, den)));
+    Some(StepTime::Sum(sum))
+}
+
+/// How far a device of another zone counts for the first placement, in micrometres: a million kilometres, farther
+/// than any position.
+const OTHER_ZONE: u128 = 1_000_000_000_000_000;
 
 /// The most candidates that are looked at again ([`improve`]), and that are in the result: the chosen one and three
 /// alternatives.
@@ -3743,6 +3862,8 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
         }
     };
+    let mut cands = cands;
+    exact_strengths(&ctx, &mut cands);
     let mut m = describe(&ctx, &cands)?;
     // for a large model these are most of the memory in use, and a second matching may follow
     let used = ctx.used.clone();
@@ -3954,6 +4075,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         cut_edges: u64,
         cut_sb: u128,
         strength: Option<(Ratio, Ratio)>,
+        timescale: Option<Ratio>,
         factor: Option<(Ratio, Ratio)>,
         base: Option<(Ratio, Ratio)>,
         rate: Ratio,
@@ -3996,6 +4118,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             cut_edges: 0,
             cut_sb: 0,
             strength: None,
+            timescale: None,
             factor: None,
             base: None,
             rate: Ratio::ZERO,
@@ -4036,6 +4159,11 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         a.cut_edges += 1;
         a.cut_sb = a.cut_sb.saturating_add(fixed(e.strength).saturating_mul(e.bytes as u128));
         widen(&mut a.strength, e.strength);
+        if let Timescale::Seconds(t) = e.timescale_s {
+            if a.timescale.is_none_or(|x| t < x) {
+                a.timescale = Some(t);
+            }
+        }
         if let Some(f) = e.factor {
             widen(&mut a.factor, f);
         }
@@ -4142,6 +4270,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             strength_min: smin,
             strength_max: smax,
             factor_range: x.factor,
+            timescale_min: x.timescale,
             base_range: x.base,
         });
     }

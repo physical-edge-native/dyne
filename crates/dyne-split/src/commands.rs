@@ -2718,7 +2718,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
 /// commands print on the standard error output: `{"code":"W_…","message":…,"details":{…}}`.
 pub fn plan_warnings(plan: &PartitionPlan) -> Vec<Warning> {
-    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance, WarningCode::Fallback];
+    let codes = [WarningCode::StrongCut, WarningCode::Degraded, WarningCode::LatencyMargin, WarningCode::Imbalance, WarningCode::Fallback, WarningCode::StabilityUnverified];
     plan.decisions
         .iter()
         .filter_map(|d| {

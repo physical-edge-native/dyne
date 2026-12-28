@@ -943,7 +943,7 @@ pub fn build_plan_with_means(
         task_metric: None,
         conversion: None,
         conservation,
-        stability: options.stability.clone(),
+        stability: if realtime && (!interfaces.is_empty() || global.is_some()) { with_late_values(&options.stability) } else { options.stability.clone() },
         recovery: None,
         training: if options.task == "train" { Some(options.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string())) } else { None },
         fixed_point: options.fixed_point_run.and_then(|(steps, operations, magnitude)| {
@@ -1401,6 +1401,21 @@ fn decisions(
                 text: format!("Flux edges are cut here: each of the {} faces has one flux, computed by part {}; one side subtracts it and the other adds the same value.", pi.variables, pi.a),
             });
         }
+        // realtime mode: the fastest cut edge against the latency of the way (REQ-SP-2 asks for `latency_factor` times)
+        let needed = pi.latency_s.checked_mul(Ratio::from_int(settings.latency_factor.max(1)));
+        let ample = needed.and_then(|x| x.checked_mul(Ratio::from_int(LATENCY_MARGIN)));
+        if let (true, Some(t), Some(needed), Some(ample)) = (settings.mode == crate::matching::Mode::Realtime, info.timescale_min, needed, ample) {
+            if t < ample {
+                out.push(Decision {
+                    interface: Some(pi.id),
+                    rule: "W_LATENCY_MARGIN".to_string(),
+                    source: vec!["equation".to_string(), "device".to_string()],
+                    evidence: vec![("timescale_min_s".to_string(), t.text()), ("latency_s".to_string(), pi.latency_s.text()), ("required_s".to_string(), needed.text())],
+                    alternatives: Vec::new(),
+                    text: format!("The fastest edge cut here has a time scale of {} s; the latency of the way asks for at least {} s, and less than {LATENCY_MARGIN} times that is a small margin.", t.to_f64(), needed.to_f64()),
+                });
+            }
+        }
         if fx(info.strength_max) / k >= mean_strength && fx(info.strength_max) != mean_strength && mean_strength > 0 {
             out.push(Decision {
                 interface: Some(pi.id),
@@ -1411,6 +1426,16 @@ fn decisions(
                 text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In exact mode this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
             });
         }
+    }
+    if settings.mode == crate::matching::Mode::Realtime && options.stability.status == "verified" && (!interfaces.is_empty() || global.is_some()) {
+        out.push(Decision {
+            interface: None,
+            rule: "W_STABILITY_UNVERIFIED".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), options.stability.method.clone())],
+            alternatives: Vec::new(),
+            text: format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound."),
+        });
     }
     for &(a, b) in &m.order {
         let id = |f: usize| options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]);
@@ -2408,6 +2433,25 @@ pub(crate) fn exchange_values(demand: &mut Demand) {
         f.conserved = None;
     }
 }
+
+/// The stability record of a split that runs in realtime mode (REQ-ST-3): the condition was checked for a step that
+/// uses its neighbours' newest values. Here they can arrive late, and with that the same step can grow without bound
+/// (the wave equation does), so nothing is verified.
+pub(crate) fn with_late_values(exact: &Stability) -> Stability {
+    let mut s = exact.clone();
+    if s.status == "verified" {
+        s.status = "unverified".to_string();
+        s.evidence.push(("realtime".to_string(), LATE_VALUES.to_string()));
+    }
+    s
+}
+
+/// Why a realtime split's stability is not verified.
+pub(crate) const LATE_VALUES: &str = "neighbours' values arrive late; the condition was checked for a step with their newest values";
+
+/// A cut edge's time scale is close to what the latency allows when it is below this many times the required
+/// `latency_factor` times the latency (`W_LATENCY_MARGIN`).
+const LATENCY_MARGIN: u64 = 2;
 
 /// What a template's stability conditions give for a problem's values, and the most small steps a place takes
 /// within one step (REQ-ST-5; 1 without). `E_UNSTABLE` when a condition does not hold, `E_STABILITY_UNVERIFIED`
