@@ -133,3 +133,24 @@ fn a_classical_part_exact_coefficients_and_a_missing_global_model_run_as_in_memo
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_converted_directory_runs_split_before_and_after_dyne_replace() {
+    let dir = scratch("replace");
+    let (heat, out) = (dir.join("heat.toml"), dir.join("out"));
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [6, 4]\nspacing = 0.05\ndt = 0.001\nsteps = 4\n\n[coefficients]\nalpha = 0.5\n").unwrap();
+    let command = |args: &[&str]| dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+    let (heat, at) = (heat.to_str().unwrap(), out.to_str().unwrap());
+    command(&["partition", heat, "--devices", "2", "--ai-mode", "structure-native", "--direct-conversion", "forbid", "--metric-threshold", "none", "--max-steps", "5", "--data-gen", "seed=3,count=16", "-o", at]);
+    let before = stats(&out);
+    // the problem's own steps, from its own initial values
+    assert_eq!((before.steps, before.equal_to_single), (4, Some(true)));
+    command(&["replace", at, "--part", "1", "--solver", heat]);
+    let after = stats(&out);
+    assert_eq!((after.steps, after.equal_to_single), (4, Some(true)));
+    assert_eq!(before.measured, after.measured);
+    assert_ne!(before.values_sha256, after.values_sha256);
+    let solvers: Vec<String> = Loaded::from_dir(&out).unwrap().plan.parts.iter().map(|p| p.solver.clone()).collect();
+    assert_eq!((solvers.len(), solvers[1].as_str()), (2, "classical"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

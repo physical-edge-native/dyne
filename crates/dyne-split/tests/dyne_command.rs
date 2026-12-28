@@ -663,6 +663,18 @@ fn the_realtime_mode_goes_to_the_matcher() {
     ok(&["partition", s(&slower), "--devices", "3", "-o", s(&exact_slower)]);
     assert_ne!(sha(&report), sha(&ok(&["run", s(&exact_slower)])));
     assert_eq!(ok(&["run", s(&out_slower), "--verify-single"]), report);
+    // a slow sender: the same problem and network, devices that need most of a step for their part, so that
+    // computation and latency together pass one step and every message comes one step later than from fast ones
+    let late = |flops: &str| -> u64 {
+        let map = dir.join("speed.yaml");
+        std::fs::write(&map, format!("networks:\n  - {{id: lan, kind: wired, devices: [a, b], latency_s: 0.0005}}\ndevices:\n  - {{id: a, class: cpu, flops: {flops}}}\n  - {{id: b, class: cpu, flops: {flops}}}\n")).unwrap();
+        let out = dir.join(format!("speed-{flops}"));
+        ok(&["partition", s(&slower), "--devices", s(&map), "--mode", "realtime", "--set", "deadline_s=1", "-o", s(&out)]);
+        let ran = ok(&["run", s(&out)]);
+        between(&ran, " sent, ", " late").parse().unwrap()
+    };
+    assert_eq!(late("10000000000"), 0);
+    assert!(late("1500000") > 0);
     // another kind of input has no realtime run here
     fails(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--task", "train", "-o", s(&none)], "E_MODE_UNSUPPORTED");
     std::fs::remove_dir_all(&dir).unwrap();

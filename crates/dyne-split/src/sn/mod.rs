@@ -39,6 +39,7 @@ pub mod check;
 pub mod command;
 pub mod data;
 pub mod direct;
+pub mod kept;
 pub mod model;
 pub mod neighbors;
 pub mod places;

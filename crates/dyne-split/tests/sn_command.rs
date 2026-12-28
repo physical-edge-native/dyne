@@ -268,3 +268,65 @@ fn the_places_of_elements_are_read_from_text() {
         assert!(e.code.as_str() == "E_BAD_INPUT" && e.to_json().contains("line 2"), "{wrong}: {}", e.to_json());
     }
 }
+
+/// The output of a conversion holds what it was made from, so `dyne replace` can make it again and put a step of
+/// the heat solver in place of a part's small model; replacements add up, and files named by options are kept.
+#[test]
+fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
+    let dir = scratch("replace-converted");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let out = dir.join("out");
+    let options = ["--devices", "2", "--ai-mode", "structure-native", "--data-gen", "seed=3,count=16", "--direct-conversion", "forbid", "--max-steps", "3", "--metric-threshold", "none"];
+    let mut args = vec!["partition", s(&heat), "-o", s(&out)];
+    args.extend(options);
+    run(&args).unwrap();
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap();
+    let (plan, other) = (read("plan.json"), read("parts/part-0001.weights.json"));
+    // the input's own file need not be there any more
+    let solver = dir.join("solver.toml");
+    std::fs::rename(&heat, &solver).unwrap();
+    let text = run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap();
+    assert!(text.starts_with("part 0: the small model replaced"), "{text}");
+    assert_ne!(read("plan.json"), plan);
+    assert!(read("parts/part-0000.weights.json").contains("\"solver\":\"classical\""));
+    assert_eq!(read("parts/part-0001.weights.json"), other);
+    run(&["verify", s(&out)]).unwrap();
+    // the second replacement builds on the first
+    run(&["replace", s(&out), "--part", "1", "--solver", s(&solver)]).unwrap();
+    run(&["verify", s(&out)]).unwrap();
+    assert!(read("parts/part-0000.weights.json").contains("\"solver\":\"classical\"") && read("parts/part-0001.weights.json").contains("\"solver\":\"classical\""));
+    assert!(read("conversion.json").contains("\"replaced\":[[0,\"conversion/solver-0000.toml\"],[1,\"conversion/solver-0001.toml\"]]"), "{}", read("conversion.json"));
+    // refused, with nothing changed: another grid, a network, no such part, a plan the options do not give
+    let (now, small, net) = (read("plan.json"), dir.join("small.toml"), dir.join("nn.dynm"));
+    std::fs::write(&small, "[problem]\nkind = \"heat\"\ngrid = [3]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n[coefficients]\nalpha = 0.5\n").unwrap();
+    std::fs::write(&net, b"DYNM").unwrap();
+    for (solver, part, code) in [(&small, "0", "E_INTERFACE_MISMATCH"), (&net, "0", "E_MODE_UNSUPPORTED"), (&solver, "2", "E_BAD_INPUT")] {
+        assert_eq!(run(&["replace", s(&out), "--part", part, "--solver", s(solver)]).unwrap_err().code.as_str(), code);
+        assert_eq!(read("plan.json"), now);
+    }
+    std::fs::write(out.join("conversion.json"), read("conversion.json").replace("seed=3", "seed=4")).unwrap();
+    assert_eq!(run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    // the files the options name, the data and the device map, are kept: the originals may be gone
+    let (map, data) = (dir.join("map.yaml"), dir.join("inputs.txt"));
+    let rows: Vec<String> = common::numbers_in(7, 16 * 24, -1.0, 1.0).chunks(24).map(|x| x.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ")).collect();
+    std::fs::write(&data, rows.join("\n")).unwrap();
+    std::fs::write(&map, "networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let from_file = dir.join("from-file");
+    let mut args = vec!["partition", s(&solver), "--devices", s(&map), "-o", s(&from_file)];
+    args.extend(options[2..].iter().map(|&o| match o {
+        "--data-gen" => "--data",
+        "seed=3,count=16" => s(&data),
+        o => o,
+    }));
+    run(&args).unwrap();
+    std::fs::remove_file(&map).unwrap();
+    std::fs::remove_file(&data).unwrap();
+    run(&["replace", s(&from_file), "--part", "1", "--solver", s(&solver)]).unwrap();
+    run(&["verify", s(&from_file)]).unwrap();
+    // the output of an exact split is not a converted model
+    let exact = dir.join("exact");
+    run(&["partition", s(&solver), "--devices", "2", "-o", s(&exact)]).unwrap();
+    assert_eq!(run(&["replace", s(&exact), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    let _ = std::fs::remove_dir_all(&dir);
+}

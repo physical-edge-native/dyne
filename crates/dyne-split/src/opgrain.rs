@@ -119,28 +119,27 @@ pub fn grain_of(g: &OpGraph, setting: GrainSetting) -> SplitResult<Grain> {
 
 /// What the plan records about its units.
 pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
-    match grain {
-        Grain::Element if g.fallback.is_empty() => format!("ONNX model read as a graph of operators: one unit per point, {} points", g.points()),
-        Grain::Element => format!(
-            "ONNX model read as a graph of operators: one unit per point, {} points; {} part(s) run by another runtime are one unit each; sha256 of {UNITS_FILE} {}",
+    let blocks = g.fallback.len();
+    let mut text = match grain {
+        Grain::Element => format!("ONNX model read as a graph of operators: one unit per point, {} points", g.points()),
+        Grain::Along { axis } => format!(
+            "ONNX model read as a graph of operators: one unit per operator and position along axis {axis} of the inputs, {} units for {} points (about {} readings)",
+            c.graph.len(),
             g.points(),
-            g.fallback.len(),
-            crate::sha256::sha256_hex(units_text(&c.unit_of_point).as_bytes())
+            readings(g)
         ),
-        Grain::Along { axis } => {
-            let mut text = format!(
-                "ONNX model read as a graph of operators: one unit per operator and position along axis {axis} of the inputs, {} units for {} points (about {} readings)",
-                c.graph.len(),
-                g.points(),
-                readings(g)
-            );
-            if !c.shared.is_empty() {
-                let bytes: u64 = c.shared.iter().map(|s| s.bytes).sum();
-                text += &format!("; {} stored tensors that several units read ({bytes} bytes in all) are in the graph as shared weights, of which a part keeps one copy", c.shared.len());
-            }
-            text + &format!("; sha256 of {UNITS_FILE} {}", crate::sha256::sha256_hex(units_text(&c.unit_of_point).as_bytes()))
-        }
+    };
+    if blocks > 0 {
+        text += &format!("; {blocks} part(s) run by another runtime are one unit each");
     }
+    if matches!(grain, Grain::Along { .. }) && !c.shared.is_empty() {
+        let bytes: u64 = c.shared.iter().map(|s| s.bytes).sum();
+        text += &format!("; {} stored tensors that several units read ({bytes} bytes in all) are in the graph as shared weights, of which a part keeps one copy", c.shared.len());
+    }
+    if blocks > 0 || grain != Grain::Element {
+        text += &format!("; sha256 of {UNITS_FILE} {}", crate::sha256::sha256_hex(units_text(&c.unit_of_point).as_bytes()));
+    }
+    text
 }
 
 /// The coupling graphs already made of one model, by the optimizer of a training step (`None`: inference):
@@ -155,8 +154,7 @@ impl std::fmt::Debug for Made {
 }
 
 impl Made {
-    /// The coupling graph of `g` for one inference, or for one training step with `optimizer`. A fallback block is
-    /// one unit at every grain; such a model is not trained ([`crate::fallback::require`]).
+    /// The coupling graph of `g` for one inference, or for one training step with `optimizer`.
     pub fn coupling(&self, g: &OpGraph, grain: Grain, optimizer: Option<Optimizer>) -> SplitResult<Arc<OpCoupling>> {
         let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, c)) = made.iter().find(|(o, _)| *o == optimizer) {
@@ -193,8 +191,16 @@ pub fn units_text(unit_of_point: &[UnitId]) -> String {
     text
 }
 
+/// The fallback block whose output a range of points is, if it is one.
+fn range_block(g: &OpGraph, range: &crate::opgraph::PointRange) -> Option<usize> {
+    match range.node.map(|k| &g.nodes[k].op) {
+        Some(Op::Fallback { block, .. }) => Some(*block),
+        _ => None,
+    }
+}
+
 /// Reads [`units_text`] back for the model `g`, and checks it: one unit for every point, every unit from 0 to the
-/// largest has a point, and a unit's points are all of one operator (or one input, or one fallback block).
+/// largest has a point, and a unit's points are all of one operator, one input, or one part another runtime runs.
 pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<Vec<UnitId>> {
     let bad = |why: String| SplitError::bad_input(UNITS_FILE, why);
     let points = g.points();
@@ -217,15 +223,11 @@ pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<Vec<UnitId>> {
     let mut range_of_unit = std::vec![usize::MAX; units];
     let ranges = g.point_ranges();
     for (r, range) in ranges.iter().enumerate() {
-        // the outputs of a fallback block are several ranges and one unit: they count as its first range
-        let block = |k: Option<usize>| match k.map(|k| &g.nodes[k].op) {
-            Some(Op::Fallback { block, .. }) => Some(*block),
-            _ => None,
-        };
-        let r = block(range.node).and_then(|b| ranges.iter().position(|o| block(o.node) == Some(b))).unwrap_or(r);
         for &u in &out[range.first..range.first + range.len] {
             let slot = &mut range_of_unit[u as usize];
-            if *slot != usize::MAX && *slot != r {
+            // all outputs of a part another runtime runs are one unit
+            let block = |r: usize| range_block(g, &ranges[r]);
+            if *slot != usize::MAX && *slot != r && (block(r).is_none() || block(r) != block(*slot)) {
                 return Err(bad(format!("unit {u} has points of two operators")));
             }
             *slot = r;

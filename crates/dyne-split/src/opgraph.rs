@@ -41,6 +41,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult, UnsupportedOp};
+use crate::numbers::{Numbers, Reader};
 use crate::onnx_ops;
 use crate::onnx_run::{Attr, Dtype, Model, Node};
 
@@ -172,11 +173,130 @@ pub enum Kind {
     /// Given when the model is run.
     Input,
     /// Stored in the model. `param`: a training step updates it.
-    Const { data: Vec<f64>, param: bool },
+    Const { data: Numbers, param: bool },
     /// Computed by node `nodes[k]`.
     Node(usize),
-    /// Element `e` is element `map[e].1` of value `map[e].0`, which is never itself a view.
-    View(Vec<(u32, u32)>),
+    /// Every element is an element of another value, which is never itself a view.
+    View(Elements),
+}
+
+/// Which element of which value every element of a view is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Elements {
+    /// Element `e` is element `list[e].1` of value `list[e].0`.
+    List(Vec<(u32, u32)>),
+    /// The elements lie at even distances in one value: a transposed, reshaped or sliced weight, without a list.
+    Even(Even),
+}
+
+/// Elements at even distances in value `root`: element `e`, written as the index `(i0, i1, …)` into `dims` (the last
+/// varies fastest), is element `first + i0 * steps[0] + i1 * steps[1] + …`. In the shortest form: no dimension of 1,
+/// and no two neighbours that are one dimension. So a reshaped view is the same `Even`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Even {
+    root: ValueId,
+    first: usize,
+    dims: Vec<usize>,
+    steps: Vec<isize>,
+}
+
+impl Even {
+    fn new(root: ValueId, first: usize, dims: &[usize], steps: &[isize]) -> Even {
+        let mut out = Even { root, first, dims: Vec::new(), steps: Vec::new() };
+        for (&d, &s) in dims.iter().zip(steps) {
+            match (out.dims.last_mut(), out.steps.last_mut()) {
+                _ if d == 1 => {}
+                (Some(outer), Some(step)) if *step == s * d as isize => {
+                    *outer *= d;
+                    *step = s;
+                }
+                _ => {
+                    out.dims.push(d);
+                    out.steps.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.dims.iter().product()
+    }
+
+    #[inline]
+    fn at(&self, e: usize) -> usize {
+        // the two cases of a stored matrix, plain and transposed, without the loop
+        match (&self.dims[..], &self.steps[..]) {
+            ([_], &[s]) => self.first.wrapping_add_signed(e as isize * s),
+            (&[_, d], &[s0, s1]) => self.first.wrapping_add_signed((e / d) as isize * s0 + (e % d) as isize * s1),
+            (dims, steps) => {
+                let (mut rest, mut at) = (e, self.first);
+                for (&d, &s) in dims.iter().zip(steps).rev() {
+                    at = at.wrapping_add_signed((rest % d) as isize * s);
+                    rest /= d;
+                }
+                at
+            }
+        }
+    }
+
+    /// The distance between neighbours along each dimension of a tensor of shape `dims` whose elements, in
+    /// order, are these; `None` if along some dimension they are not at one distance.
+    fn steps_over(&self, dims: &[usize]) -> Option<Vec<isize>> {
+        let mut out = vec![0isize; dims.len()];
+        let mut mine = self.dims.iter().zip(&self.steps).rev();
+        // what is left of the current dimension of `self`, and the distance between its remaining positions
+        let (mut left, mut step) = (1usize, 0isize);
+        for k in (0..dims.len()).rev() {
+            if dims[k] == 1 {
+                continue;
+            }
+            if left == 1 {
+                let (&d, &s) = mine.next()?;
+                (left, step) = (d, s);
+            }
+            if left % dims[k] != 0 {
+                return None;
+            }
+            out[k] = step;
+            left /= dims[k];
+            step *= dims[k] as isize;
+        }
+        (left == 1).then_some(out)
+    }
+}
+
+impl Elements {
+    /// The value and the element of it that element `e` is.
+    #[inline]
+    pub fn get(&self, e: usize) -> (ValueId, usize) {
+        match self {
+            Elements::List(list) => (list[e].0 as usize, list[e].1 as usize),
+            Elements::Even(v) => (v.root, v.at(e)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Elements::List(list) => list.len(),
+            Elements::Even(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The values that elements are taken from, each at least once.
+    pub fn roots(&self) -> impl Iterator<Item = ValueId> + '_ {
+        let (list, one) = match self {
+            Elements::List(list) => (&list[..], None),
+            Elements::Even(v) => (&[][..], (v.len() > 0).then_some(v.root)),
+        };
+        // a list runs through one value for long stretches
+        let changes = list.iter().enumerate().filter(move |&(e, &(r, _))| e == 0 || list[e - 1].0 != r).map(|(_, &(r, _))| r as usize);
+        changes.chain(one)
+    }
 }
 
 /// A tensor of the graph.
@@ -451,12 +571,15 @@ fn bad(at: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(at, reason)
 }
 
+/// The size from which [`OpGraph::from_onnx_file`] leaves a stored tensor in its file.
+pub const LEAVE_BYTES: u64 = 1 << 20;
+
 impl OpGraph {
     /// The value and element that element `e` of value `v` is (itself unless `v` is a view).
     #[inline]
     pub fn root(&self, v: ValueId, e: usize) -> (usize, usize) {
         match &self.values[v].kind {
-            Kind::View(map) => (map[e].0 as usize, map[e].1 as usize),
+            Kind::View(map) => map.get(e),
             _ => (v, e),
         }
     }
@@ -505,7 +628,7 @@ impl OpGraph {
     /// stops with `E_BAD_INPUT` naming the node; indices that are not constants where the graph's form depends
     /// on them (`Gather` and `ScatterND` of computed values, shapes, axes) stop with `E_DYNAMIC_SHAPE`.
     pub fn from_onnx(bytes: &[u8], input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
-        OpGraph::from_onnx_in(bytes, None, input_shapes, &[])
+        OpGraph::from_onnx_in(bytes, None, input_shapes, &[], None)
     }
 
     /// [`OpGraph::from_onnx`] for a model with operators Dyne does not implement: `blocks` are its fallback
@@ -514,10 +637,10 @@ impl OpGraph {
     /// for it (`E_DYNAMIC_SHAPE` if it declares none). An operator that is neither read here nor in a block
     /// still stops with `E_UNSUPPORTED_OP`. `dir`: the model's directory, for weights in separate files.
     pub fn from_onnx_with_fallback(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock]) -> SplitResult<OpGraph> {
-        OpGraph::from_onnx_in(bytes, dir, input_shapes, blocks)
+        OpGraph::from_onnx_in(bytes, dir, input_shapes, blocks, None)
     }
 
-    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock]) -> SplitResult<OpGraph> {
+    fn from_onnx_in(bytes: &[u8], dir: Option<&std::path::Path>, input_shapes: &[(&str, &[usize])], blocks: &[crate::fallback::FallbackBlock], leave_from: Option<u64>) -> SplitResult<OpGraph> {
         let coverage = onnx_ops::scan_bytes(bytes)?;
         if blocks.is_empty() {
             let unsupported: Vec<UnsupportedOp> = coverage
@@ -534,7 +657,7 @@ impl OpGraph {
         if !(onnx_ops::OPSET_MIN..=onnx_ops::OPSET_MAX).contains(&version) {
             return Err(SplitError::unsupported_opset(version, onnx_ops::OPSET_MIN, onnx_ops::OPSET_MAX));
         }
-        let model = Model::parse_in(bytes, dir)?;
+        let model = Model::parse_leaving(bytes, dir, leave_from)?;
         // one format for all floating-point numbers of the model
         let mut formats: Vec<Format> = Vec::new();
         let mut note = |f: Format| {
@@ -557,6 +680,9 @@ impl OpGraph {
                 Dtype::F64 => note(Format::F64),
                 Dtype::I64 => {}
             }
+        }
+        for t in model.left.values() {
+            note(if t.dtype == Dtype::F32 { Format::F32 } else { Format::F64 });
         }
         for n in &model.nodes {
             if let Some(Attr::Tensor(t)) = n.attrs.get("value") {
@@ -604,13 +730,18 @@ impl OpGraph {
         // the constants in the order of the file (the map is sorted by name; the scan kept the order)
         let mut seen: Vec<&str> = Vec::new();
         for (name, _) in &coverage.constants {
-            let Some(t) = model.constants.get(name) else { continue };
             if seen.contains(&name.as_str()) {
                 continue;
             }
             seen.push(name.as_str());
+            if let Some(t) = model.left.get(name) {
+                let v = b.push(name, t.dims.clone(), false, Kind::Const { data: t.numbers.clone(), param: true });
+                b.g.params.push(v);
+                continue;
+            }
+            let Some(t) = model.constants.get(name) else { continue };
             let int = t.dtype == Dtype::I64;
-            let v = b.push(name, t.dims.clone(), int, Kind::Const { data: t.data.clone(), param: !int });
+            let v = b.push(name, t.dims.clone(), int, Kind::Const { data: t.data.clone().into(), param: !int });
             if !int {
                 b.g.params.push(v);
             }
@@ -695,7 +826,7 @@ impl OpGraph {
         for n in &g.nodes {
             for v in n.op.operands() {
                 match &g.values[v].kind {
-                    Kind::View(map) => map.iter().for_each(|&(r, _)| read[r as usize] = true),
+                    Kind::View(map) => map.roots().for_each(|r| read[r] = true),
                     _ => read[v] = true,
                 }
             }
@@ -717,10 +848,21 @@ impl OpGraph {
     }
 
     /// [`OpGraph::from_onnx`] of a file. Weights the model keeps in separate files (ONNX's external data) are read
-    /// from the model's directory.
+    /// from the model's directory. Stored floating-point tensors of [`LEAVE_BYTES`] or more, in the model's file or in
+    /// a separate one, are not read into memory but left there ([`crate::numbers::Numbers::Stored`]); the files must
+    /// stay as they are while the graph is used. A graph read this way gives the same bits as one in memory.
     pub fn from_onnx_file(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])]) -> SplitResult<OpGraph> {
+        OpGraph::from_onnx_file_leaving(path, input_shapes, Some(LEAVE_BYTES))
+    }
+
+    /// [`OpGraph::from_onnx_file`] with the size from which a tensor is left in its file (`None`: all are read).
+    pub fn from_onnx_file_leaving(path: impl AsRef<std::path::Path>, input_shapes: &[(&str, &[usize])], leave_from: Option<u64>) -> SplitResult<OpGraph> {
         let path = path.as_ref();
-        OpGraph::from_onnx_in(&std::fs::read(path).map_err(|e| SplitError::io(path, &e))?, path.parent(), input_shapes, &[])
+        let bytes = match leave_from {
+            Some(limit) => crate::numbers::leave_weights(path, limit)?,
+            None => std::fs::read(path).map_err(|e| SplitError::io(path, &e))?,
+        };
+        OpGraph::from_onnx_in(&bytes, path.parent(), input_shapes, &[], leave_from)
     }
 
     /// Whether any element of `v` is given at run time or computed (not stored in the model).
@@ -728,23 +870,38 @@ impl OpGraph {
         match &self.values[v].kind {
             Kind::Input | Kind::Node(_) => true,
             Kind::Const { .. } => false,
-            Kind::View(map) => map.iter().any(|&(r, _)| !matches!(self.values[r as usize].kind, Kind::Const { .. })),
+            Kind::View(map) => map.roots().any(|r| !matches!(self.values[r].kind, Kind::Const { .. })),
         }
     }
 
-    /// The numbers of `v` if all of them are stored in the model.
+    /// The numbers of `v` if all of them are stored in the model (read from their file if they were left there;
+    /// `None` also if that fails, and a run then says why).
     pub fn stored(&self, v: ValueId) -> Option<Vec<f64>> {
         match &self.values[v].kind {
-            Kind::Const { data, .. } => Some(data.clone()),
-            Kind::View(map) => map
-                .iter()
-                .map(|&(r, e)| match &self.values[r as usize].kind {
-                    Kind::Const { data, .. } => Some(data[e as usize]),
-                    _ => None,
-                })
-                .collect(),
+            Kind::Const { data, .. } => data.to_vec().ok(),
+            Kind::View(_) if self.is_variable(v) => None,
+            Kind::View(map) => {
+                let mut readers: BTreeMap<ValueId, Reader<'_>> = BTreeMap::new();
+                for r in map.roots() {
+                    if let Kind::Const { data, .. } = &self.values[r].kind {
+                        readers.entry(r).or_insert_with(|| data.reader(usize::MAX));
+                    }
+                }
+                let out = (0..map.len())
+                    .map(|e| {
+                        let (r, re) = map.get(e);
+                        readers.get_mut(&r).expect("a root").get(re)
+                    })
+                    .collect();
+                readers.into_values().try_for_each(Reader::finish).ok().map(|()| out)
+            }
             _ => None,
         }
+    }
+
+    /// Whether some stored numbers of the model are left in their file ([`OpGraph::from_onnx_file`]).
+    pub fn leaves_weights(&self) -> bool {
+        self.values.iter().any(|v| matches!(&v.kind, Kind::Const { data: Numbers::Stored(_), .. }))
     }
 }
 
@@ -915,12 +1072,40 @@ impl Builder {
                 (r as u32, re as u32)
             })
             .collect();
-        self.push(name, dims, int, Kind::View(map))
+        self.push(name, dims, int, Kind::View(Elements::List(map)))
+    }
+
+    /// Where the elements of `v` are, if they lie at even distances in one stored tensor: the tensor, the first
+    /// element, and the distance between neighbours along each dimension of `v`. Weights are followed this way, so
+    /// that a transposed matrix needs no list as long as the matrix.
+    fn even(&self, v: ValueId) -> Option<(ValueId, usize, Vec<isize>)> {
+        let value = &self.g.values[v];
+        match &value.kind {
+            Kind::Const { .. } => Some((v, 0, strides_of(&value.dims).into_iter().map(|s| s as isize).collect())),
+            Kind::View(Elements::Even(x)) => x.steps_over(&value.dims).map(|steps| (x.root, x.first, steps)),
+            _ => None,
+        }
+    }
+
+    /// A view of stored numbers at even distances ([`Builder::even`]).
+    fn even_view(&mut self, like: ValueId, name: &str, dims: Vec<usize>, first: usize, steps: &[isize], root: ValueId) -> ValueId {
+        let int = self.g.values[like].int;
+        let elements = Elements::Even(Even::new(root, first, &dims, steps));
+        self.push(name, dims, int, Kind::View(elements))
     }
 
     /// The same elements in the same order under another shape.
     fn reshaped(&mut self, name: &str, v: ValueId, dims: Vec<usize>) -> ValueId {
         let n = self.g.values[v].len();
+        let same = match &self.g.values[v].kind {
+            Kind::Const { .. } => Some(Even::new(v, 0, &[n], &[1])),
+            Kind::View(Elements::Even(x)) => Some(x.clone()),
+            _ => None,
+        };
+        if let Some(x) = same {
+            let int = self.g.values[v].int;
+            return self.push(name, dims, int, Kind::View(Elements::Even(x)));
+        }
         self.view(v, name, dims, (0..n).map(|e| (v, e)).collect())
     }
 
@@ -939,9 +1124,10 @@ impl Builder {
         let out = self.push(name, dims, false, Kind::Node(self.g.nodes.len()));
         self.g.nodes.push(OpNode { name: n.name.clone(), onnx_op: n.op.clone(), op, out });
         if !variable {
-            let uses_param = operands.iter().any(|&v| {
-                let len = self.g.values[v].len();
-                (0..len).any(|e| matches!(self.g.values[self.g.root(v, e).0].kind, Kind::Const { param: true, .. }))
+            let is_param = |v: ValueId| matches!(self.g.values[v].kind, Kind::Const { param: true, .. }) && self.g.values[v].len() > 0;
+            let uses_param = operands.iter().any(|&v| match &self.g.values[v].kind {
+                Kind::View(map) => map.roots().any(is_param),
+                _ => is_param(v),
             });
             if uses_param && self.g.nodes.last().is_some_and(|n| !n.op.is_elementwise()) {
                 return Ok(out);
@@ -951,7 +1137,7 @@ impl Builder {
             }
             let data = crate::oprun::fold(&self.g, self.g.nodes.len() - 1)?;
             self.g.nodes.pop();
-            self.g.values[out].kind = Kind::Const { data, param: false };
+            self.g.values[out].kind = Kind::Const { data: data.into(), param: false };
         }
         Ok(out)
     }
@@ -1044,7 +1230,7 @@ impl Builder {
             });
             data.push(exact(r).ok_or_else(|| bad(&at, format!("{} of the whole numbers {x} and {y}", n.op)))? as f64);
         }
-        self.push(&n.outputs[0], dims, true, Kind::Const { data, param: false });
+        self.push(&n.outputs[0], dims, true, Kind::Const { data: data.into(), param: false });
         Ok(())
     }
 
@@ -1063,7 +1249,7 @@ impl Builder {
     /// A stored number of the model's format (a constant of a decomposed operator's formula).
     fn number(&mut self, v: f64) -> ValueId {
         let v = self.g.format.r(v);
-        self.push("", vec![], false, Kind::Const { data: vec![v], param: false })
+        self.push("", vec![], false, Kind::Const { data: vec![v].into(), param: false })
     }
 
     /// `Gelu`, taken apart as ONNX defines it: `x * (0.5 * (1 + erf(x / sqrt(2))))`, or with `tanh`:
@@ -1126,7 +1312,7 @@ impl Builder {
                 return Err(bad(&at, format!("the mean over no element (input of shape {d:?})")));
             }
             let count = dims.iter().product();
-            self.push(&out_name, dims, false, Kind::Const { data: vec![0.0; count], param: false });
+            self.push(&out_name, dims, false, Kind::Const { data: vec![0.0; count].into(), param: false });
             return Ok(());
         }
         let (offs, all_base) = rows_over(&d, &axes);
@@ -1190,6 +1376,10 @@ impl Builder {
         let dims = self.dims(v).to_vec();
         let strides = strides_of(&dims);
         let out_dims: Vec<usize> = perm.iter().map(|&p| dims[p]).collect();
+        if let Some((root, first, steps)) = self.even(v) {
+            let steps: Vec<isize> = perm.iter().map(|&p| steps[p]).collect();
+            return self.even_view(v, "", out_dims, first, &steps, root);
+        }
         let total: usize = dims.iter().product();
         let mut src = Vec::with_capacity(total);
         let mut counter = vec![0usize; dims.len()];
@@ -1251,7 +1441,7 @@ impl Builder {
                 let clamp = |x: i64| (if x < 0 { x + rank } else { x }).clamp(0, rank) as usize;
                 let (start, end) = (clamp(n.int("start", 0)?), clamp(n.int("end", rank)?));
                 let data: Vec<f64> = self.dims(v)[start..end.max(start)].iter().map(|&d| d as f64).collect();
-                self.push(&out_name, vec![data.len()], true, Kind::Const { data, param: false });
+                self.push(&out_name, vec![data.len()], true, Kind::Const { data: data.into(), param: false });
                 Ok(())
             }
             "Expand" => {
@@ -1299,7 +1489,7 @@ impl Builder {
                     Some(_) => return Err(bad(&at, "value must be a tensor of one element")),
                 };
                 let count = shape.iter().product();
-                self.push(&out_name, shape, int, Kind::Const { data: vec![value; count], param: false });
+                self.push(&out_name, shape, int, Kind::Const { data: vec![value; count].into(), param: false });
                 Ok(())
             }
             "Range" => {
@@ -1321,7 +1511,7 @@ impl Builder {
                 let count = ((limit - start) / delta).ceil().max(0.0) as usize;
                 let f = self.g.format;
                 let data: Vec<f64> = (0..count).map(|k| if int { start + k as f64 * delta } else { f.a(start, f.m(k as f64, delta)) }).collect();
-                self.push(&out_name, vec![count], int, Kind::Const { data, param: false });
+                self.push(&out_name, vec![count], int, Kind::Const { data: data.into(), param: false });
                 Ok(())
             }
             "Split" => {
@@ -1356,6 +1546,13 @@ impl Builder {
                 for (k, &size) in parts.iter().enumerate() {
                     let mut dims = d.clone();
                     dims[axis] = size;
+                    if let Some((root, at, steps)) = self.even(v).filter(|_| size > 0) {
+                        if !n.outputs[k].is_empty() {
+                            self.even_view(v, &n.outputs[k].clone(), dims, at.wrapping_add_signed(first as isize * steps[axis]), &steps, root);
+                        }
+                        first += size;
+                        continue;
+                    }
                     let mut src = Vec::with_capacity(outer * size * inner);
                     for o in 0..outer {
                         src.extend((0..size * inner).map(|e| (v, (o * d[axis] + first) * inner + e)));
@@ -1459,12 +1656,12 @@ impl Builder {
                         let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of whole numbers to floating point is read for constants only"))?;
                         let f = self.g.format;
                         let dims = self.dims(v).to_vec();
-                        self.push(&out_name, dims, false, Kind::Const { data: data.iter().map(|&x| f.r(x)).collect(), param: false });
+                        self.push(&out_name, dims, false, Kind::Const { data: data.iter().map(|&x| f.r(x)).collect::<Vec<f64>>().into(), param: false });
                     }
                     (7, false) => {
                         let data = self.g.stored(v).ok_or_else(|| bad(&at, "a Cast of floating point to whole numbers is read for constants only"))?;
                         let dims = self.dims(v).to_vec();
-                        self.push(&out_name, dims, true, Kind::Const { data: data.iter().map(|&x| x.trunc()).collect(), param: false });
+                        self.push(&out_name, dims, true, Kind::Const { data: data.iter().map(|&x| x.trunc()).collect::<Vec<f64>>().into(), param: false });
                     }
                     _ => return Err(SplitError::unsupported_dtype(crate::onnx_run::onnx_type_name(to as u64), at)),
                 }
@@ -1480,7 +1677,7 @@ impl Builder {
                     (None, None, None, None, Some(Attr::Ints(v))) => (vec![v.len()], true, v.iter().map(|&x| x as f64).collect()),
                     _ => return Err(bad(&at, "a Constant must have exactly one of value, value_float, value_floats, value_int, value_ints")),
                 };
-                self.push(&out_name, dims, int, Kind::Const { data, param: false });
+                self.push(&out_name, dims, int, Kind::Const { data: data.into(), param: false });
                 Ok(())
             }
             "Flatten" => {
@@ -1635,6 +1832,12 @@ impl Builder {
                     range[a] = (start, step, count as usize);
                 }
                 let dims: Vec<usize> = range.iter().map(|r| r.2).collect();
+                if let Some((root, first, along)) = self.even(v).filter(|_| dims.iter().all(|&c| c > 0)) {
+                    let first = range.iter().zip(&along).fold(first, |at, (r, &s)| at.wrapping_add_signed(r.0 as isize * s));
+                    let along: Vec<isize> = range.iter().zip(&along).map(|(r, &s)| r.1 as isize * s).collect();
+                    self.even_view(v, &out_name, dims, first, &along, root);
+                    return Ok(());
+                }
                 let strides = strides_of(&d);
                 let total: usize = dims.iter().product();
                 let mut src = Vec::with_capacity(total);
@@ -2249,12 +2452,12 @@ impl Builder {
         let root = match &self.g.values[v].kind {
             Kind::Const { param: true, .. } => v,
             Kind::View(map) => {
-                let r = map.first()?.0;
-                let whole = map.len() == self.g.values[r as usize].len() && map.iter().all(|&(x, _)| x == r);
-                if !whole || !matches!(self.g.values[r as usize].kind, Kind::Const { param: true, .. }) {
+                let r = map.roots().next()?;
+                let whole = map.len() == self.g.values[r].len() && map.roots().all(|x| x == r);
+                if !whole || !matches!(self.g.values[r].kind, Kind::Const { param: true, .. }) {
                     return None;
                 }
-                r as usize
+                r
             }
             _ => return None,
         };
@@ -2298,18 +2501,18 @@ impl Builder {
                     if let (Some(wr), Some(own_b)) = (self.own_param(w).filter(|&r| r == w), own_b) {
                         let per_channel = self.g.values[wr].len() / xd[1];
                         if let Kind::Const { data, .. } = &mut self.g.values[wr].kind {
-                            for (e, v) in data.iter_mut().enumerate() {
+                            for (e, v) in data.held_mut()?.iter_mut().enumerate() {
                                 *v = f.m(*v, a[e / per_channel]);
                             }
                         }
                         let b_new = match own_b {
                             Some(b) => {
                                 let old = self.g.stored(b).expect("a parameter");
-                                self.g.values[b].kind = Kind::Const { data: new_bias(Some(&old)), param: true };
+                                self.g.values[b].kind = Kind::Const { data: new_bias(Some(&old)).into(), param: true };
                                 b
                             }
                             None => {
-                                let v = self.push(&folded_bias_name, vec![xd[1]], false, Kind::Const { data: new_bias(None), param: true });
+                                let v = self.push(&folded_bias_name, vec![xd[1]], false, Kind::Const { data: new_bias(None).into(), param: true });
                                 self.g.params.push(v);
                                 v
                             }
@@ -2330,6 +2533,7 @@ impl Builder {
                         // element (k, j) of the matrix is scaled by channel j, wherever it is stored
                         let places: Vec<(usize, usize)> = (0..self.g.values[wv].len()).map(|e| (self.g.root(wv, e).1, e % cols)).collect();
                         if let Kind::Const { data, .. } = &mut self.g.values[wr].kind {
+                            let data = data.held_mut()?;
                             for (re, ch) in places {
                                 data[re] = f.m(data[re], a[ch]);
                             }
@@ -2337,11 +2541,11 @@ impl Builder {
                         let c_new = match own_c {
                             Some(c) => {
                                 let old = self.g.stored(c).expect("a parameter");
-                                self.g.values[c].kind = Kind::Const { data: new_bias(Some(&old)), param: true };
+                                self.g.values[c].kind = Kind::Const { data: new_bias(Some(&old)).into(), param: true };
                                 c
                             }
                             None => {
-                                let v = self.push(&folded_bias_name, vec![cols], false, Kind::Const { data: new_bias(None), param: true });
+                                let v = self.push(&folded_bias_name, vec![cols], false, Kind::Const { data: new_bias(None).into(), param: true });
                                 self.g.params.push(v);
                                 v
                             }
@@ -2396,7 +2600,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
             }
             if t.dtype == Dtype::I64 || all_stored {
                 let data = if t.dtype == Dtype::I64 { t.data.clone() } else { t.data.iter().map(|&v| format.round(v)).collect() };
-                b.push(name, t.dims.clone(), t.dtype == Dtype::I64, Kind::Const { data, param: false });
+                b.push(name, t.dims.clone(), t.dtype == Dtype::I64, Kind::Const { data: data.into(), param: false });
             } else {
                 let v = b.push(name, t.dims.clone(), false, Kind::Input);
                 b.g.inputs.push(v);
