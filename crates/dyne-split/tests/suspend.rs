@@ -252,6 +252,10 @@ fn losing_the_global_component_is_degraded_operation_and_ends_when_the_device_is
         }
     };
     go(&mut run, 10);
+    // what was sent is what the plan says, in every class
+    let sent = run.traffic(None).unwrap();
+    assert!(!sent.total.summary.is_zero());
+    assert_eq!((sent.total.interface, sent.total.summary), (plan.traffic.total.interface, plan.traffic.total.summary));
     // with every device there, the global unit is computed like the others
     assert!(run.state().iter().all(|&x| x == 10.0), "{:?}", run.state());
     run.lose("far");
