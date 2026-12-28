@@ -694,6 +694,9 @@ pub struct InterfaceInfo {
     pub b_to_a: Direction,
     /// The fastest update rate among the units on the interface.
     pub rate_hz: Ratio,
+    /// What the interface carries on average, both directions together: a value that units of different rates
+    /// exchange counts at the slower one's rate.
+    pub bytes_per_second: Ratio,
     /// The devices passed, both ends included, and the networks used.
     pub link: Vec<usize>,
     pub networks: Vec<usize>,
@@ -3364,6 +3367,9 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         values: [BTreeMap<usize, u64>; 2],
         pair_period: BTreeMap<(usize, usize), u64>,
         readers: [BTreeMap<usize, u64>; 2],
+        // per direction: the period of every unit whose value is sent, and the fluxes' bytes per common period
+        unit_period: [BTreeMap<usize, u64>; 2],
+        flux_rated: [u128; 2],
         // a face read from both sides, and faces read from one side only, by the direction of the reading
         two_way_face: bool,
         one_way_face: [bool; 2],
@@ -3406,6 +3412,8 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             values: [BTreeMap::new(), BTreeMap::new()],
             pair_period: BTreeMap::new(),
             readers: [BTreeMap::new(), BTreeMap::new()],
+            unit_period: [BTreeMap::new(), BTreeMap::new()],
+            flux_rated: [0, 0],
             two_way_face: false,
             one_way_face: [false, false],
             period: [None, None],
@@ -3424,9 +3432,14 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let entry = a.dirs[dir].entry(e.src).or_insert((0, u32::MAX));
         entry.0 = entry.0.max(e.bytes);
         entry.1 = entry.1.min(e.span.max(1));
+        // an edge between units of different rates is exchanged at the slower one's
+        let p = ctx.interval[e.src].max(ctx.interval[e.dst]);
         if ctx.sends_flux(i, ps, pd) {
             a.flux_bytes[dir] += e.bytes;
+            a.flux_rated[dir] += e.bytes as u128 * (ctx.interval_lcm / p) as u128;
         } else {
+            let up = a.unit_period[dir].entry(e.src).or_insert(p);
+            *up = gcd(*up as u128, p as u128) as u64;
             let v = a.values[dir].entry(e.src).or_insert(0);
             *v = (*v).max(e.bytes);
         }
@@ -3436,7 +3449,6 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             _ => {}
         }
         let (is, id) = (ctx.interval[e.src], ctx.interval[e.dst]);
-        let p = is.max(id);
         a.period[dir] = Some(a.period[dir].map_or(p, |q| gcd(q as u128, p as u128) as u64));
         let rd = a.readers[dir].entry(e.dst).or_insert(0);
         *rd = (*rd).max(e.bytes);
@@ -3508,12 +3520,15 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         parts[b].memory_bytes += room(0, &a_to_b);
         parts[a].memory_bytes += room(1, &b_to_a);
         let variables = if x.flux { x.faces.len() as u64 } else { (a_to_b.units.len() + b_to_a.units.len()) as u64 };
-        // bits per second on every network of the path: bytes * 8 * step rate / period, per direction
-        for dir in [&a_to_b, &b_to_a] {
+        // bits per second on every network of the path, per direction: every value at its own period
+        let mut bytes_per_second = Ratio::ZERO;
+        for (k, dir) in [&a_to_b, &b_to_a].into_iter().enumerate() {
             if dir.bytes == 0 {
                 continue;
             }
-            let add = ratio(dir.bytes as u128 * 8 * step_rate.num(), step_rate.den() * dir.period_steps as u128);
+            let rated = x.flux_rated[k] + x.values[k].iter().map(|(u, &v)| v as u128 * (ctx.interval_lcm / x.unit_period[k][u]) as u128).sum::<u128>();
+            let add = ratio(rated * 8 * step_rate.num(), step_rate.den() * ctx.interval_lcm as u128);
+            bytes_per_second = bytes_per_second.checked_add(ratio(rated * step_rate.num(), step_rate.den() * ctx.interval_lcm as u128)).expect("an interface's load fits");
             for &nw in &path.networks {
                 let cur = net_bits[nw];
                 net_bits[nw] = cur.checked_add(add).expect("a network's load fits");
@@ -3538,6 +3553,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             a_to_b,
             b_to_a,
             rate_hz: x.rate,
+            bytes_per_second,
             link: path.devices.clone(),
             networks: path.networks.clone(),
             field_periods: x.pair_period.iter().map(|(&(fs, fd), &p)| (fs, fd, p)).collect(),

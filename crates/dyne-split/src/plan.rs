@@ -284,7 +284,8 @@ pub struct PlanGlobal {
     pub summary_dimension: u64,
     pub correction_per_part: u64,
     pub period_steps: u64,
-    /// `each_iteration`: one summary up and one correction down per iteration of the field's solve.
+    /// `each_iteration`: one summary up and one correction down per iteration of the field's solve. `each_step`: one
+    /// of each every `period_steps` steps, at the slower rate of the units on the two sides.
     pub per_step: String,
     /// Bytes of one summary and of one correction.
     pub bytes_per_part: u64,
@@ -727,8 +728,7 @@ pub fn build_plan_with_means(
         // watts = bytes * 8 * exchanges per second * joules per bit summed over the path (REQ-MAP-6), one exchange
         // per step counted for an iterative field
         let energy = i.networks.iter().fold(Ratio::ZERO, |e, &n| e.checked_add(supply.networks[n].energy_j_per_bit).unwrap_or(e));
-        let per_second = ratio(i.bytes() as u128 * 8 * step.num(), step.den() * period as u128);
-        let power_w = per_second.checked_mul(energy).unwrap_or(Ratio::ZERO);
+        let power_w = i.bytes_per_second.checked_mul(Ratio::from_int(8)).and_then(|x| x.checked_mul(energy)).unwrap_or(Ratio::ZERO);
         let add = |x: Ratio, y: Ratio| x.checked_add(y).unwrap_or(x);
         let latency_s = i.networks.iter().fold(Ratio::ZERO, |l, &n| add(l, ratio(supply.networks[n].latency_ns as u128, 1_000_000_000)));
         let transfer_s = i.networks.iter().fold(Ratio::ZERO, |t, &n| add(t, ratio(i.bytes() as u128 * 8, supply.networks[n].capacity_bps.max(1) as u128)));
@@ -1803,9 +1803,22 @@ impl PartitionPlan {
                 }
             }
         }
+        // The period that suits all edges of a pair of fields, per interface. Where the plan states it, every edge is
+        // exchanged at its own period, the slower of its two units' rates; where the plan states a shorter one, the
+        // plan's is followed.
+        let mut natural: alloc::collections::BTreeMap<(usize, usize, usize), u64> = Default::default();
+        for e in &demand.edges {
+            let (ps, pd) = (part[e.src], part[e.dst]);
+            if let (true, Some(&k)) = (ps != pd, of_pair.get(&(ps.min(pd), ps.max(pd)))) {
+                let g = natural.entry((k, demand.units[e.src].field, demand.units[e.dst].field)).or_insert(0);
+                *g = gcd(*g, interval[e.src].max(interval[e.dst]));
+            }
+        }
+        // per (interface, direction, sending unit): the period that serves all its readers there, whether one of them
+        // reads it in the first step of its period, and the smallest span of its cut edges
+        let mut sent: alloc::collections::BTreeMap<(usize, usize, usize), (u64, bool, u32)> = Default::default();
         // per (interface, direction, field of the sending units, period, phase): unit -> smallest span of its cut
-        // edges. A pair of fields has its own period (the plan's `field_periods`); pairs that share the sending
-        // field, the period and the phase travel in one exchange.
+        // edges. Values that share the sending field, the period and the phase travel in one exchange.
         let mut groups: alloc::collections::BTreeMap<(usize, usize, usize, u64, u64), alloc::collections::BTreeMap<usize, u32>> = Default::default();
         for e in &demand.edges {
             let (ps, pd) = (part[e.src], part[e.dst]);
@@ -1847,10 +1860,15 @@ impl PartitionPlan {
                     format!("a period of {period} steps does not deliver edge ({}, {}) in time (its units update every {is} and {id} steps)", e.src, e.dst),
                 ));
             }
-            // a faster unit feeding a slower one is read in the last step of the period, anything else in the first
-            let phase = if is < id { period - 1 } else { 0 };
-            let span = groups.entry((k, dir, fs, period, phase)).or_default().entry(e.src).or_insert(u32::MAX);
-            *span = (*span).min(e.span.max(1));
+            let period = if natural.get(&(k, fs, fd)) == Some(&period) { is.max(id) } else { period };
+            let s = sent.entry((k, dir, e.src)).or_insert((0, false, u32::MAX));
+            *s = (gcd(s.0, period), s.1 || is >= id, s.2.min(e.span.max(1)));
+        }
+        for ((k, dir, u), (period, first, span)) in sent {
+            // a faster unit feeding slower ones is read in the last step of the period; a reader as fast as the unit
+            // gets every new value in the step after it was made, which serves the slower ones too
+            let phase = if first { 0 } else { period - 1 };
+            groups.entry((k, dir, demand.units[u].field, period, phase)).or_default().insert(u, span);
         }
         let mut flows: Vec<TableFlow> = Vec::new();
         for ((k, dir, _, period, phase), units) in groups {
@@ -2138,6 +2156,18 @@ fn partition_with_global_units(
         return Err(SplitError::global_without_coarse(global_ids.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(",")));
     };
     let step = out.matching.step_rate_hz;
+    // one period for the whole exchange with the global units, the longest that suits every coupling with them: a
+    // coupling between units of different rates is exchanged at the slower one's
+    let mut period = 0u64;
+    for c in graph.couplings().iter().filter(|c| is_global(c.src) != is_global(c.dst)) {
+        let (a, b) = (graph.unit(c.src).rate_hz, graph.unit(c.dst).rate_hz);
+        let slower = if a < b { a } else { b };
+        let (num, den) = (step.num() * slower.den(), step.den() * slower.num());
+        // a rate that the step rate is no multiple of (a global unit faster than every part's): the step's
+        period = gcd(period, if den != 0 && num % den == 0 { (num / den) as u64 } else { 1 });
+    }
+    let period = period.max(1);
+    let exchanges = ratio(step.num(), step.den() * period as u128);
     let mut links = Vec::new();
     let mut bytes_per_part = 0u64;
     for k in 0..nparts {
@@ -2149,13 +2179,13 @@ fn partition_with_global_units(
         }
         let path = supply.paths[part_device[k]][d].as_ref().expect("checked above");
         links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
-        // one summary up and one correction down per step
-        let per_second = ratio(both as u128 * step.num(), step.den());
+        // one summary up and one correction down per period
+        let per_second = ratio(both as u128 * exchanges.num(), exchanges.den());
         let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
         plus(&mut out.plan.traffic.total.summary, per_second);
         for &n in &path.networks {
             plus(&mut out.plan.traffic.networks[n].1.summary, per_second);
-            let bits = ratio(both as u128 * 8 * step.num(), step.den());
+            let bits = ratio(both as u128 * 8 * exchanges.num(), exchanges.den());
             out.plan.networks[n].load_bps = out.plan.networks[n].load_bps.saturating_add(bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64);
         }
     }
@@ -2173,7 +2203,7 @@ fn partition_with_global_units(
         summary_per_part: up.iter().map(|m| m.len() as u64).max().unwrap_or(0),
         summary_dimension: global_units.len() as u64,
         correction_per_part: down.iter().map(|m| m.len() as u64).max().unwrap_or(0),
-        period_steps: 1,
+        period_steps: period,
         per_step: "each_step".to_string(),
         bytes_per_part,
         links,
