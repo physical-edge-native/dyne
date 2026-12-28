@@ -235,6 +235,11 @@ pub struct Model {
     /// place, not weights.
     pub outside: Vec<f64>,
     pub local: Local,
+    /// The places whose part computes with a classical solver instead of the weights in `local`
+    /// ([`crate::sn::Converted::replace_solver`]): their coefficients, by place. Such a place reads the same
+    /// neighbours' values and gives the same outputs as before; it does not apply the global model's correction,
+    /// which was made for a small model. Empty after [`crate::sn::convert`].
+    pub classical: std::collections::BTreeMap<usize, Weights>,
     /// How many times the small models exchange values and compute: the output of one round is the input of the
     /// next.
     pub rounds: u32,
@@ -303,6 +308,11 @@ impl Model {
         (0..self.len()).filter(|&i| self.part_of_place[i] == p).collect()
     }
 
+    /// The weights place `i` computes with: its part's classical solver, or `local`.
+    pub fn weights_of(&self, i: usize) -> &Weights {
+        self.classical.get(&i).unwrap_or_else(|| self.local.of(i))
+    }
+
     /// The output values of place `i` from the values `u` of the places and the correction `g` of its part.
     /// Reads the values of place `i` and of its neighbours only.
     pub fn place_output(&self, i: usize, u: &[f64], g: f64) -> Vec<f64> {
@@ -310,7 +320,8 @@ impl Model {
         let (ci, co) = (self.values_in, self.values_out);
         let of = |p: usize| &u[p * ci..(p + 1) * ci];
         let own = of(i);
-        match self.local.of(i) {
+        let g = if self.classical.contains_key(&i) { 0.0 } else { g };
+        match self.weights_of(i) {
             Weights::Linear(w) => {
                 let mut sum = vec![0.0f64; co];
                 for &j in &self.neighbors[i] {

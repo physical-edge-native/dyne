@@ -559,6 +559,7 @@ mod tests {
             *w = rng.symmetric();
         }
         Model {
+            classical: Default::default(),
             format,
             part_of_place: vec![0, 0, 1, 0, 1, 1],
             parts: 2,
