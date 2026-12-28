@@ -8,7 +8,7 @@
 //! | test | weights | one layer | `Limits::memory_bytes` (sizes the bands) | runs per layer | budget for the peak | measured peak |
 //! |---|---|---|---|---|---|---|
 //! | every run | 6.25 MiB | 4 MiB | 1 MiB | 16 | 3 MiB | 2.5 MiB |
-//! | `--ignored`, in a release build | 225 MiB | 64 MiB | 32 MiB | 64 (the default) | 32 MiB | 27.3 MiB |
+//! | `--ignored`, in a release build | 225 MiB | 64 MiB | 32 MiB | 32 (the default) | 24 MiB | 19.6 MiB |
 //!
 //! The edge limit is the default in both (2^20 couplings); both models are above it, so the matcher works on
 //! runs of rows. Most of the peak is the matcher's own memory for the runs (it does not depend on the size of
@@ -108,7 +108,7 @@ fn a_model_of_six_mebibytes_is_imported_split_and_run_within_three() {
 
 #[test]
 #[ignore = "writes 225 MiB and wants a release build: cargo test --release -p dyne-split --test dense_stream_memory -- --ignored"]
-fn a_model_of_225_mebibytes_is_imported_split_and_run_within_32() {
+fn a_model_of_225_mebibytes_is_imported_split_and_run_within_24() {
     let peak = peak_of("memory-large", 4096, 3, 32 * MIB as u64, dyne_split::dense_stream::DEFAULT_RUNS_PER_LAYER);
-    assert!(peak <= 32 * MIB, "{peak} bytes held at one time; the budget is 32 MiB and one layer is 64 MiB");
+    assert!(peak <= 24 * MIB, "{peak} bytes held at one time; the budget is 24 MiB and one layer is 64 MiB");
 }
