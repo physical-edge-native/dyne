@@ -191,6 +191,9 @@ pub struct Prepared {
     pub checkpoint_on: Vec<Vec<String>>,
     /// Units that are not placed ([`HealSettings::allow_suspended`]).
     pub suspended: Vec<Suspended>,
+    /// The matcher's settings the plans were made with, for the plans made while running. `None`: made by
+    /// [`prepare_with`] without `suspend`, which does not see them.
+    pub matcher: Option<crate::matching::Settings>,
 }
 
 /// Why the running plan was replaced.
@@ -328,6 +331,11 @@ pub struct RunStats {
     pub direction_switches: Vec<u64>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
+    /// What the parts sent in bytes per second, in the plan's classes ([`crate::traffic`]), over all plans that
+    /// ran, each weighted by its steps; a step that was computed again counts again. Heartbeats, saved states and
+    /// messages sent again (counted in `interfaces`) are not in it. `None` for a run of no steps.
+    #[cfg(feature = "std")]
+    pub traffic: Option<crate::plan::Traffic>,
 }
 
 /// Something the run tells the outside while it goes on.
@@ -404,7 +412,17 @@ pub fn checkpoint_devices(part: &Partitioned, resource: &Resource, replicas: usi
         for (d, dev) in graph.devices.iter().enumerate() {
             let limit = (dev.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128) as u64;
             if held[d] > limit {
-                return Err(SplitError::infeasible_memory(held[d], limit));
+                let saves = held[d] - part.plan.parts.iter().filter(|p| p.device == dev.id).map(|p| p.memory_bytes).sum::<u64>();
+                let mut e = SplitError::infeasible_memory(held[d], limit);
+                e.message = alloc::format!(
+                    "device {} needs {} bytes and {limit} are available: {saves} of them are for saved states (its own part's last state and those of the parts that save on it, --recovery rollback with --replicas {replicas}). Less is needed with a smaller --replicas, or with --recovery reconstruct or none, which save nothing; --set memory_share= says how much of a memory may be used",
+                    dev.id, held[d]
+                );
+                if let crate::error::Json::Object(details) = &mut e.details {
+                    details.insert("device".to_string(), crate::error::Json::Str(dev.id.clone()));
+                    details.insert("saved_states_bytes".to_string(), crate::error::Json::UInt(saves));
+                }
+                return Err(e);
             }
         }
     }
@@ -844,7 +862,7 @@ pub fn prepare_with(
         });
     }
     let suspended = partitioned.plan.suspended.iter().map(|(unit, reason, text)| Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
-    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended })
+    Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended, matcher: any_suspend.map(|s| s.matcher.clone()) })
 }
 
 /// The matcher's settings of a split; realtime if either `--mode realtime` or `--set mode=realtime` asked for it.
@@ -873,7 +891,9 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, matcher: matcher_of(settings), split: &split_graph }),
         _ => None,
     };
-    prepare_with(devices, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
+    let mut prepared = prepare_with(devices, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())?;
+    prepared.matcher = Some(matcher_of(settings));
+    Ok(prepared)
 }
 
 impl Prepared {

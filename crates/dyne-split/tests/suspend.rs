@@ -252,6 +252,10 @@ fn losing_the_global_component_is_degraded_operation_and_ends_when_the_device_is
         }
     };
     go(&mut run, 10);
+    // what was sent is what the plan says, in every class
+    let sent = run.traffic(None).unwrap();
+    assert!(!sent.total.summary.is_zero());
+    assert_eq!((sent.total.interface, sent.total.summary), (plan.traffic.total.interface, plan.traffic.total.summary));
     // with every device there, the global unit is computed like the others
     assert!(run.state().iter().all(|&x| x == 10.0), "{:?}", run.state());
     run.lose("far");
@@ -374,7 +378,8 @@ fn an_absent_robot_suspends_its_units_and_leaves_the_cloud_placement_alone() {
 
 /// Units that only the cloud device finishes in time. While it is there, a slow one is on it and a fast one, whose
 /// couplings cannot wait for the way, is suspended (`cloud`). When it is lost, the slow one waits too (`deadline`),
-/// and the global component is away; when it is back, both go on.
+/// and the global component is away; when it is back, both go on. The run knows the mode and the deadline from the
+/// split it was given.
 #[test]
 fn units_that_no_device_finishes_in_time_wait_until_one_can() {
     use dyne_split::coupling::FieldRole;
@@ -421,8 +426,7 @@ fn units_that_no_device_finishes_in_time_wait_until_one_can() {
     let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
     let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings)))
         .unwrap()
-        .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)))
-        .with_matcher(dyne_split::heal::matcher_of(&settings));
+        .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)));
     let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
         while run.next_step() < until {
             run.step().unwrap();
@@ -723,4 +727,33 @@ fn the_loss_of_an_unused_device_keeps_the_plan() {
             assert!(p.decisions.iter().any(|d| d.evidence.contains(&("holds".to_string(), "nothing".to_string()))));
         }
     }
+}
+
+/// A device that `device.yaml` lists for the first time while running is there, like those listed at the start: it
+/// gets a part and keeps it, and the plan is the one of a split with the device from the start.
+#[test]
+fn a_device_listed_while_running_joins_and_stays() {
+    let (graph, six, settings) = six_on_a_cable();
+    let five_yaml = six.yaml.replace(", f]", "]").replace("  - {id: f, class: cpu}\n", "");
+    let input = Input::Graph { graph: graph.clone() };
+    let heal = HealSettings::default();
+    let five = DeviceMapInput::from_yaml(&five_yaml).unwrap();
+    let prepared = partition_with_fallbacks(&input, &five, &settings, &heal).unwrap();
+    let clock = MockClock::new();
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+    let mut run = HealRun::new(prepared, five, heal.clone(), stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+    let text = std::rc::Rc::new(std::cell::RefCell::new(five_yaml));
+    let reads = text.clone();
+    run.keeper().set_source(Box::new(move || Ok(reads.borrow().clone())));
+    for round in 0..400 {
+        if round == 20 {
+            *text.borrow_mut() = six.yaml.clone();
+        }
+        run.step().unwrap();
+        clock.advance_ms(10);
+    }
+    let fresh = partition_with_fallbacks(&input, &six, &settings, &heal).unwrap().partitioned.plan;
+    assert!(run.plan().parts.iter().any(|p| p.device == "f"));
+    assert_eq!((&run.plan().parts, &run.plan().interfaces), (&fresh.parts, &fresh.interfaces));
+    assert!(run.stats().rewrites.iter().all(|r| r.cause == dyne_split::heal::Cause::DeviceMapChanged), "{:?}", run.stats().rewrites);
 }
