@@ -92,6 +92,14 @@ pub trait Stepper {
     }
 }
 
+/// A shape from a voxel file leaves grid points without a unit, which the steppers do not handle.
+fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
+    if file.voxel.is_some() {
+        return Err(SplitError::mode_unsupported("self-healing run", "a problem with a voxel file cannot yet be run under self-healing"));
+    }
+    Ok(())
+}
+
 /// The transport of a quantity by a flow (`advection_upwind`) as a [`Stepper`]. The velocity follows the
 /// problem's schedule. A step whose flow runs against the direction the plan was made for needs values the
 /// plan's one-way exchange does not deliver; it is then computed with the exchange the plan prepared for that
@@ -104,11 +112,11 @@ pub struct AdvectionStepper {
 }
 
 impl AdvectionStepper {
-    pub fn from_problem(file: &crate::problem_file::ProblemFile) -> AdvectionStepper {
-        let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
-        let n = g(0) * g(1) * g(2);
-        let initial = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))])).collect();
-        AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial }
+    /// From a problem file, with its initial values (the file's, which must have been loaded, or the pattern's).
+    pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<AdvectionStepper, SplitError> {
+        no_voxels(file)?;
+        let initial = file.initial_state().map_err(SplitError::from)?;
+        Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial })
     }
 
     /// The velocity at `step`.
@@ -160,11 +168,10 @@ impl BuiltinStepper {
         if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
             return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
         }
-        let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
-        let n = g(0) * g(1) * g(2);
-        let pattern = (0..n).map(|p| file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]));
-        // the same initial values as `dyne run`: for lbm the pattern is a small change of the density 1
-        let initial = if file.kind == "lbm" { pattern.map(|x| 1.0 + 0.01 * x).collect() } else { pattern.collect() };
+        no_voxels(file)?;
+        let given = file.initial_state().map_err(SplitError::from)?;
+        // the same initial values as `dyne run`: for lbm the values given are a small change of the density 1
+        let initial = if file.kind == "lbm" { given.iter().map(|x| 1.0 + 0.01 * x).collect() } else { given };
         Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial })
     }
 
@@ -309,8 +316,6 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     suspend: Option<(crate::coupling::CouplingGraph, GraphSplitFn<'a>)>,
     /// The last step used the exchange the plan prepared for a reversed flow.
     other_way: bool,
-    /// The units of fields with the role global.
-    global_units: Vec<u64>,
 }
 
 /// A wrong computation, for trying out the record.
@@ -339,9 +344,25 @@ fn alloc_format(e: &SplitError) -> String {
     std::format!("{}: {}", e.code.as_str(), e.message)
 }
 
-/// The device of every unit; the empty name for a suspended unit.
+/// The device of every unit; the empty name for a suspended unit. The units of a global component the graph
+/// names are on the global component's device.
 fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
-    Ok(crate::suspend::part_of_units(plan, n)?.into_iter().map(|p| plan.parts.get(p).map(|x| x.device.clone()).unwrap_or_default()).collect())
+    let mut owner: Vec<String> = crate::suspend::part_of_units(plan, n)?.into_iter().map(|p| plan.parts.get(p).map(|x| x.device.clone()).unwrap_or_default()).collect();
+    if let Some(g) = &plan.global {
+        for u in g.units.iter().flat_map(|&(a, b)| a..=b) {
+            owner[u as usize] = g.device.clone();
+        }
+    }
+    Ok(owner)
+}
+
+/// Whether two plans keep the global component in the same place (or both have none).
+fn same_global(a: &PartitionPlan, b: &PartitionPlan) -> bool {
+    match (&a.global, &b.global) {
+        (Some(x), Some(y)) => x.device == y.device && x.units == y.units,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// The split of another graph over a device map, for leaving units out ([`crate::heal::Suspend`]).
@@ -391,7 +412,6 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             installed: Vec::new(),
             suspend: None,
             other_way: false,
-            global_units: Vec::new(),
             prepared,
         };
         run.sums = run.part_sums();
@@ -411,13 +431,6 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// was made from; `split` splits the graph of the units that stay.
     pub fn with_suspension(mut self, graph: crate::coupling::CouplingGraph, split: GraphSplitFn<'a>) -> Self {
         self.suspend = Some((graph, split));
-        self
-    }
-
-    /// The units of fields with the role global ([`crate::heal::global_units_of`]): a device that holds nothing
-    /// else can be lost without stopping the run.
-    pub fn with_global_units(mut self, units: Vec<u64>) -> Self {
-        self.global_units = units;
         self
     }
 
@@ -582,7 +595,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // while running, a unit nobody can take is suspended, never an error
         let heal = HealSettings { allow_no_fallback: true, allow_suspended: self.suspend.is_some(), ..self.heal.clone() };
         let suspend = self.suspend.as_ref().map(|(graph, split)| crate::heal::Suspend { graph, split: &**split });
-        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref(), &self.global_units)
+        prepare_with(&self.keeper.devices(), &self.mode, self.memory_share, &heal, &*self.split, suspend.as_ref())
     }
 
     /// Puts `next` in place of the running plan at the current step.
@@ -695,16 +708,19 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if plan.global.as_ref().is_some_and(|g| g.device == device) {
             self.open_degraded("no_global", Vec::new());
         }
-        if plan.parts.iter().all(|p| p.device != device) && self.prepared.fallbacks.iter().any(|f| f.failed_device == device && f.partitioned.plan.parts == plan.parts) {
-            // it held the global component only, and the prepared plan is the same parts without its answers:
-            // nothing moves; the run is degraded until the device is back
-            let devices = plan.parts.iter().map(|p| p.device.clone()).collect();
-            self.stats.switches.push(Switch { step: self.step, at_ns, cause: Cause::DeviceLost(device.to_string()), to: SwitchTo::Fallback, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices });
-            return Ok(());
-        }
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
+            let cause = Cause::DeviceLost(device.to_string());
+            // it held the global component only, and nothing else can hold it: the others go on without it
+            if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
+                let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new() };
+                if self.mode == "realtime" {
+                    self.pending = Some(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: None, decided_ns: at_ns });
+                    return Ok(());
+                }
+                return self.install(next, cause, SwitchTo::Fallback, at_ns);
+            }
             // it carried no part: the plan is made again like after any other change
-            return self.rebuild(Cause::DeviceLost(device.to_string()), at_ns);
+            return self.rebuild(cause, at_ns);
         };
         let fallback = match self.prepared.fallbacks.iter().find(|f| f.failed_device == device).cloned() {
             Some(f) => f,
@@ -755,7 +771,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         };
         let (new, old) = (&next.partitioned.plan, self.plan());
-        if new.same_split(old) {
+        if new.same_split(old) && same_global(new, old) {
             self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices: old.parts.iter().map(|p| p.device.clone()).collect() });
             // the fallback plans are kept up to date all the same
             self.prepared.fallbacks = next.fallbacks;
@@ -771,12 +787,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     fn handle(&mut self, r: &Rewrite) -> Result<(), SplitError> {
         self.stats.rewrites.push(r.clone());
-        if let Cause::DeviceReturned(d) = &r.cause {
-            if self.plan().global.as_ref().is_some_and(|g| &g.device == d) {
-                let at = self.step;
-                self.close_degraded("no_global", at);
-            }
-        }
+
         match &r.cause {
             Cause::DeviceLost(d) => {
                 let d = d.clone();

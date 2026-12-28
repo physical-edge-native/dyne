@@ -498,69 +498,23 @@ pub fn partition_observed(
     Ok((part, unreachable))
 }
 
-/// The units of the fields with the role global, in the order of their ids.
-pub fn global_units_of(graph: &crate::coupling::CouplingGraph) -> Vec<u64> {
-    let fields = graph.global_fields();
-    graph.units().iter().filter(|u| fields.contains(&u.field)).map(|u| u.id).collect()
-}
-
-/// Whether `device` holds nothing but the global component in this plan: it has no part and is the plan's
-/// global component's device, or all the units of its parts are units of a field with the role global.
-fn holds_only_global(part: &Partitioned, device: &str, global_units: &[u64]) -> bool {
-    let mine: Vec<&crate::plan::PlanPart> = part.plan.parts.iter().filter(|p| p.device == device).collect();
-    if mine.is_empty() {
-        return part.plan.global.as_ref().is_some_and(|g| g.device == device);
+/// Takes the global component out of a plan whose global device is lost and that nothing else can hold: the
+/// units the component held (if the graph names them) are listed as suspended with the reason `global`, its
+/// traffic is no longer counted, and a `W_DEGRADED` decision says why. `kind` and `structure_native` stay as
+/// they are: they are about the structure, and the loss is a temporary state.
+fn lose_global(plan: &mut crate::plan::PartitionPlan, device: &str, why: &SplitError) {
+    let Some(global) = plan.global.take() else { return };
+    for u in global.units.iter().flat_map(|&(a, b)| a..=b) {
+        plan.suspended.push((u, "global".to_string(), alloc::format!("unit {u} belongs to the global component, whose device {device} is lost and which no other device can hold")));
     }
-    mine.iter().all(|p| p.units.iter().flat_map(|&(a, b)| a..=b).all(|u| global_units.contains(&u)))
-}
-
-/// The plan to go on with when the device that holds only the global component is lost and nothing else can
-/// hold it: the other parts as they are; the lost device's parts are taken out and their units listed as
-/// suspended with the reason `global`; interfaces to those parts are dropped; a `W_DEGRADED` decision says so.
-fn degraded_without(main: &Partitioned, device: &str, without: &Resource, why: &SplitError, checkpoint_on: &[Vec<String>]) -> Result<Fallback, SplitError> {
-    let mut part = main.clone();
-    let plan = &mut part.plan;
-    let gone: Vec<usize> = plan.parts.iter().filter(|p| p.device == device).map(|p| p.id).collect();
-    let mut new_id = alloc::vec![usize::MAX; plan.parts.len()];
-    let mut kept = Vec::new();
-    let mut saves = Vec::new();
-    for p in plan.parts.drain(..) {
-        if gone.contains(&p.id) {
-            for u in p.units.iter().flat_map(|&(a, b)| a..=b) {
-                plan.suspended.push((u, "global".to_string(), alloc::format!("unit {u} belongs to the global component, whose device {device} is lost and which no other device can hold")));
-            }
-        } else {
-            new_id[p.id] = kept.len();
-            saves.push(checkpoint_on.get(p.id).cloned().unwrap_or_default().into_iter().filter(|d| d != device).collect::<Vec<_>>());
-            kept.push(crate::plan::PlanPart { id: kept.len(), ..p });
-        }
-    }
-    if kept.is_empty() {
-        return Err(SplitError::no_fallback(device, "nothing but the global component is in the plan"));
-    }
-    plan.parts = kept;
     plan.suspended.sort();
-    let mut new_interface = alloc::vec![usize::MAX; plan.interfaces.len()];
-    let mut interfaces = Vec::new();
-    for i in plan.interfaces.drain(..) {
-        if new_id[i.a] != usize::MAX && new_id[i.b] != usize::MAX {
-            new_interface[i.id] = interfaces.len();
-            let owner = i.owner.map(|o| new_id[o]);
-            interfaces.push(crate::plan::PlanInterface { id: interfaces.len(), a: new_id[i.a], b: new_id[i.b], owner, ..i });
-        }
+    for (net, (_, row)) in plan.networks.iter_mut().zip(plan.traffic.networks.iter_mut()) {
+        // bytes per second against bits per second, rounded down so that the load is never counted too small
+        let bits = row.summary.num().saturating_mul(8) / row.summary.den();
+        net.load_bps = net.load_bps.saturating_sub(bits.min(u64::MAX as u128) as u64);
+        row.summary = Rational::ZERO;
     }
-    plan.interfaces = interfaces;
-    plan.part_order = plan.part_order.iter().filter(|(a, b)| new_id[*a] != usize::MAX && new_id[*b] != usize::MAX).map(|&(a, b)| (new_id[a], new_id[b])).collect();
-    plan.decisions.retain(|d| d.interface.is_none_or(|i| new_interface.get(i).is_some_and(|&n| n != usize::MAX)));
-    for d in plan.decisions.iter_mut() {
-        d.interface = d.interface.map(|i| new_interface[i]);
-    }
-    for (p, on) in plan.parts.iter_mut().zip(&saves) {
-        p.checkpoint_on = on.clone();
-    }
-    plan.fallbacks.clear();
-    plan.single_points.clear();
-    plan.input.devices_sha256 = without.sha256();
+    plan.traffic.total.summary = Rational::ZERO;
     plan.decisions.push(Decision {
         interface: None,
         rule: "W_DEGRADED".to_string(),
@@ -569,8 +523,35 @@ fn degraded_without(main: &Partitioned, device: &str, without: &Resource, why: &
         alternatives: Vec::new(),
         text: alloc::format!("without device {device} the global component has no device ({}); the parts go on without it, with reduced accuracy, until it is back", why.code.as_str()),
     });
-    part.resource_yaml = without.to_yaml();
-    Ok(Fallback { failed_device: device.to_string(), path: fallback_path(device), partitioned: part, unreachable: Vec::new(), checkpoint_on: saves })
+}
+
+/// The plan to go on with when the device of the global component is lost and the split without it failed with
+/// `why`. If the device held no part, it is the plan `main` without the global component. If it held a part
+/// too, the other units are split again without the units of the global component (`suspend` must be there for
+/// that); `None` if that cannot be done either.
+fn degraded_without(main: &Partitioned, devices: &DeviceMapInput, without: &Resource, device: &str, why: &SplitError, suspend: Option<&Suspend>) -> Option<(Partitioned, Vec<String>)> {
+    let global = main.plan.global.as_ref().filter(|g| g.device == device)?;
+    if main.plan.parts.iter().all(|p| p.device != device) {
+        let mut part = main.clone();
+        lose_global(&mut part.plan, device, why);
+        part.resource_yaml = without.to_yaml();
+        part.plan.input.devices_sha256 = without.sha256();
+        return Some((part, Vec::new()));
+    }
+    let s = suspend.filter(|_| !global.units.is_empty())?;
+    let text = |u: u64| alloc::format!("unit {u} belongs to the global component, whose device {device} is lost and which no other device can hold");
+    let left_out: Vec<Suspended> = global.units.iter().flat_map(|&(a, b)| a..=b).map(|u| Suspended { unit: u, reason: "global".to_string(), text: text(u) }).collect();
+    let (reduced, old) = crate::suspend::without(s.graph, &left_out).ok()?;
+    let (mut part, unreachable) = partition_observed(devices, without, &|d| (s.split)(&reduced, d), None).ok()?;
+    crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
+    part.demand = crate::matching::Demand::from_graph(s.graph);
+    // the structure is the main plan's; only its global component is away
+    part.plan.kind = main.plan.kind.clone();
+    part.plan.structure_native = main.plan.structure_native;
+    part.plan.global = Some(crate::plan::PlanGlobal { units: Vec::new(), ..global.clone() });
+    // (nothing of its traffic was counted in the split without it)
+    lose_global(&mut part.plan, device, why);
+    Some((part, unreachable))
 }
 
 /// Splits over `devices` with `split` (an ordinary split: [`crate::commands::partition`],
@@ -580,11 +561,10 @@ fn degraded_without(main: &Partitioned, device: &str, without: &Resource, why: &
 /// alive ([`partition_observed`]). When that fails, when the recovery is `rollback` and no device of the fallback
 /// plan holds a save of the lost device's part, or when the saves do not fit in memory, the device is a single
 /// point of failure: `E_NO_FALLBACK`, or an entry of [`Prepared::single_points`] with
-/// [`HealSettings::allow_no_fallback`]. One case is not a failure: a device that holds the global component and
-/// no part. If the global component has no other device, the fallback plan is the same parts going on without
-/// its answers, with a `W_DEGRADED` decision.
+/// [`HealSettings::allow_no_fallback`]. Losing the global component alone is not a failure: if no other device
+/// can hold it, the fallback plan goes on without it, with a `W_DEGRADED` decision. Only when an ordinary unit
+/// has nowhere to go is the device a single point of failure.
 ///
-/// `global_units` are the units of fields with the role global ([`global_units_of`]).
 /// `mode` is the plan's mode (`exact` or `realtime`), for the default way of restoring state; `memory_share` is the
 /// matcher's ([`crate::matching::Settings::memory_share`]).
 pub fn prepare_with(
@@ -594,9 +574,9 @@ pub fn prepare_with(
     heal: &HealSettings,
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
     suspend: Option<&Suspend>,
-    global_units: &[u64],
 ) -> Result<Prepared, SplitError> {
     // units are left out only where the settings allow it (a first split: only on request)
+    let any_suspend = suspend;
     let suspend = suspend.filter(|_| heal.allow_suspended);
     let base = devices.resource()?;
     let (mut partitioned, _) = partition_observed(devices, &base, split, suspend)?;
@@ -609,11 +589,7 @@ pub fn prepare_with(
     for lost in base.devices.iter().filter(|d| d.observed.alive) {
         let mut without = base.clone();
         without.set_alive(&lost.id, false)?;
-        let made = (|| -> Result<Fallback, SplitError> {
-            if !without.devices.iter().any(|d| d.observed.alive) {
-                return Err(SplitError::no_fallback(lost.id.clone(), "no other device remains"));
-            }
-            let (part, unreachable) = partition_observed(devices, &without, split, suspend)?;
+        let as_fallback = |(part, unreachable): (Partitioned, Vec<String>)| -> Result<Fallback, SplitError> {
             // a unit wired to a device stays there: a plan that puts it elsewhere is not a plan for this loss
             let of = crate::suspend::part_of_units(&part.plan, part.demand.units.len())?;
             for (u, x) in part.demand.units.iter().enumerate() {
@@ -640,14 +616,20 @@ pub fn prepare_with(
                 part.plan.guarantees.recovery = Some("approximate".to_string());
             }
             Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
-        })();
+        };
+        let made = if without.devices.iter().any(|d| d.observed.alive) {
+            partition_observed(devices, &without, split, suspend).and_then(&as_fallback).or_else(|e| {
+                // the global component alone has nowhere to go: degraded operation, not a stop
+                match degraded_without(&partitioned, devices, &without, &lost.id, &e, any_suspend) {
+                    Some(part) => as_fallback(part).map_err(|_| e),
+                    None => Err(e),
+                }
+            })
+        } else {
+            Err(SplitError::no_fallback(lost.id.clone(), "no other device remains"))
+        };
         match made {
             Ok(f) => fallbacks.push(f),
-            // the device holds nothing but the global component (units of a field with the role global, or the
-            // plan's global component): losing it is degraded operation, not a stop
-            Err(e) if holds_only_global(&partitioned, &lost.id, global_units) => {
-                fallbacks.push(degraded_without(&partitioned, &lost.id, &without, &e, &checkpoint_on)?);
-            }
             Err(e) if heal.allow_no_fallback => single_points.push(SinglePoint { device: lost.id.clone(), code: e.code.as_str().to_string(), reason: e.message.clone() }),
             Err(e) if e.code == ErrorCode::NoFallback => return Err(e),
             Err(e) => return Err(SplitError::no_fallback(lost.id.clone(), alloc::format!("{}: {}", e.code.as_str(), e.message))),
@@ -690,8 +672,7 @@ pub fn partition_with_fallbacks(
         crate::commands::Input::Graph { graph } => Some(Suspend { graph, split: &split_graph }),
         _ => None,
     };
-    let global_units = global_units_of(&crate::commands::graph_for(input, settings)?);
-    prepare_with(devices, &settings.mode, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref(), &global_units)
+    prepare_with(devices, &settings.mode, settings.matcher.memory_share, &heal, &|d| crate::commands::partition(input, d, settings), suspend.as_ref())
 }
 
 impl Prepared {
