@@ -275,7 +275,7 @@ fn a_run_that_does_not_stay_finite_is_not_called_equal() {
     for events in [" []", "\n  - {at_s: 0, stop_device: b}"] {
         let o = go(events, "6");
         let e = text(&o.stderr);
-        assert!(!o.status.success() && e.contains("did not stay finite") && e.contains("bit for bit: NO"), "{events}: {e} {}", text(&o.stdout));
+        assert!(!o.status.success() && e.contains("the run gave a value that is not finite") && e.contains("bit for bit: NO"), "{events}: {e} {}", text(&o.stdout));
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

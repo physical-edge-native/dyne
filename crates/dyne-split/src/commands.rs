@@ -3346,7 +3346,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 return Err(not_converged(&text));
             }
             if text.contains("bit for bit: NO") {
-                return Err(SplitError::mode_unsupported("exact", format!("the run does not equal one device ({})", text.replace('\n', "; "))));
+                let why = if text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the run does not equal one device" };
+                return Err(SplitError::mode_unsupported("exact", format!("{why} ({})", text.replace('\n', "; "))));
             }
             Ok(text)
         }
