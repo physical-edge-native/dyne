@@ -117,10 +117,10 @@ fn a_part_that_receives_too_much_is_refused() {
     assert!(lbm_solver_for(641, 0).is_err() && lbm_solver_for(1, 257).is_err());
 }
 
-/// Both sides of a cut collide the cells that cross it, so a module with another `tau` is no replacement; one with
-/// other initial densities is.
+/// Both sides of a cut collide the cells that cross it, so a module with another `tau` is no replacement. Nor is one
+/// with other initial densities: they belong to the problem file. The part's own module is.
 #[test]
-fn a_module_with_another_relaxation_time_is_no_replacement() {
+fn a_module_with_another_relaxation_time_or_start_is_no_replacement() {
     let grid = [4, 3, 3];
     let halves = split(grid, |x, _, _| x / 2);
     let solver = lbm_solver_for(LBM_SIZES[0].0, 0).unwrap();
@@ -132,7 +132,9 @@ fn a_module_with_another_relaxation_time_is_no_replacement() {
         modules(solver, Arithmetic::F64, &file, &halves).swap_remove(1).bytes
     };
     let ours = of("0.8", false);
-    check_replacement(&ours, &of("0.8", true)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    check_replacement(&ours, &of("0.8", false)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let e = check_replacement(&ours, &of("0.8", true)).unwrap_err();
+    assert!(e.code.as_str() == "E_INTERFACE_MISMATCH" && e.to_json().contains("start_value"), "{}", e.to_json());
     assert_eq!(check_replacement(&ours, &of("0.9", false)).unwrap_err().code.as_str(), "E_INTERFACE_MISMATCH");
 }
 
