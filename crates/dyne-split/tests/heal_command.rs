@@ -291,3 +291,30 @@ fn a_flow_that_reverses_switches_direction_and_one_that_stays_turned_is_split_ag
     assert!(read(&dir.join("slow.json")).contains("\"flow_resplits\":0"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A problem whose initial values come from a file runs under self-healing from those values, and its record is
+/// replayed without the file.
+#[test]
+fn initial_values_from_a_file_are_used_by_the_self_healing_run() {
+    let dir = scratch("initial");
+    let bytes: Vec<u8> = (0..24).flat_map(|i| ((i * i % 7) as f64 * 0.125).to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+    let problem = format!(
+        "[problem]\nkind = \"heat\"\ngrid = [24]\nspacing = 0.05\ndt = 0.001\nsteps = 30\n\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n\n[coefficients]\nalpha = 0.5\n",
+        dyne_split::sha256::sha256_hex(&bytes)
+    );
+    std::fs::write(dir.join("rod.toml"), problem).unwrap();
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    let out = dir.join("out");
+    ok(&["partition", s(&dir.join("rod.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out), "--checkpoint-interval", "8"]);
+    let plain = ok(&["run", s(&out)]);
+    std::fs::write(dir.join("runtime.yaml"), "events:\n  - {step: 12, stop_device: b}\n").unwrap();
+    let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--record", s(&dir.join("rec")), "--verify-single"]);
+    assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
+    // the plain run of the same directory loads the file too: the same final values
+    let hash = |t: &str| t.lines().find(|l| l.contains("sha256 of the final values")).unwrap().rsplit(' ').next().unwrap().to_string();
+    assert_eq!(hash(&ran), hash(&plain));
+    std::fs::remove_file(out.join("start.f64")).ok();
+    assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

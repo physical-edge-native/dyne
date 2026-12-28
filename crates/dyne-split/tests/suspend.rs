@@ -191,46 +191,101 @@ fn a_remade_plan_uses_where_a_device_was_observed() {
     assert_eq!(run.state()[5], 50.0);
 }
 
-/// A device that holds the global component and no part: losing it is degraded operation, not a stop.
-#[test]
-fn losing_the_device_of_the_global_component_alone_is_degraded_not_a_failure() {
+/// A chain of eight units, its ends wired to `a` and `b`, and a ninth unit: a field with the role global that
+/// the chain's ends feed and read. Only the cloud device has the memory for it.
+fn with_a_global_unit() -> CouplingGraph {
     use dyne_split::coupling::FieldRole;
     let rate = Rational::new(100, 1).unwrap();
     let mut units: Vec<Unit> = (0..8).map(|u| Unit::new(u, 0, 100, 64, rate)).collect();
-    // one unit of a field with the role global, too heavy for anything but the cloud
-    units.push(Unit::new(8, 1, 5_000_000_000, 64, rate));
-    let mut couplings = Vec::new();
-    for u in 0..7u64 {
-        for (a, b) in [(u, u + 1), (u + 1, u)] {
-            couplings.push(Coupling::new(a, b, Rational::new(1, 4).unwrap(), Timescale::Seconds(Rational::new(1, 100).unwrap()), Kind::Info, 8));
-        }
-    }
+    units[0].pin = Some("a".to_string());
+    units[7].pin = Some("b".to_string());
+    units.push(Unit::new(8, 1, 100, 1_000_000_000, rate));
+    let mut pairs: Vec<(u64, u64)> = (0..7).map(|u| (u, u + 1)).collect();
+    pairs.extend([(0, 8), (7, 8)]);
+    let info = |a, b| Coupling::new(a, b, Rational::new(1, 4).unwrap(), Timescale::Seconds(Rational::new(1, 100).unwrap()), Kind::Info, 8);
+    let couplings = pairs.iter().flat_map(|&(a, b)| [info(a, b), info(b, a)]).collect();
     let mut global = Field::new(1, Reach::Finite { hops: 1 });
     global.role = FieldRole::Global;
-    let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap();
-    let input = Input::Graph { graph };
-    let yaml = "networks:\n  - {id: cable, kind: wired, devices: [a, b, far]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: far, class: gpu, location: cloud}\n";
+    CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap()
+}
+
+/// Losing the device of the global component is degraded operation, not a stop: the parts go on without it, and
+/// it is taken up again when the device is back.
+#[test]
+fn losing_the_global_component_is_degraded_operation_and_ends_when_the_device_is_back() {
+    let graph = with_a_global_unit();
+    let input = Input::Graph { graph: graph.clone() };
+    let yaml = "networks:\n  - {id: cable, kind: wired, devices: [a, b, far]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 1000000}\n  - {id: b, class: cpu, memory_bytes: 1000000}\n  - {id: far, class: gpu, location: cloud}\n";
     let devices = DeviceMapInput::from_yaml(yaml).unwrap();
     let mut settings = PartitionSettings::default();
     settings.matcher.parts = dyne_split::matching::Parts::Auto;
-    // a step must be done in a hundredth of a second: only the cloud device is fast enough for the global unit
-    settings.mode = "realtime".to_string();
-    settings.set("deadline_s", "0.01").unwrap();
-    let heal = HealSettings { recovery: Some(Recovery::None), ..HealSettings::default() };
+    // (a and b hold a wired unit each, so their loss has no plan; the cloud device's has)
+    let heal = HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let plan = prepared.partitioned.plan.clone();
+    let global = plan.global.as_ref().expect("a global component");
+    assert_eq!((global.device.as_str(), global.units.as_slice()), ("far", &[(8, 8)][..]));
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "far").unwrap_or_else(|| panic!("{:?}", prepared.single_points));
+    let without = &f.partitioned.plan;
+    assert_eq!(without.parts, plan.parts);
+    assert!(without.global.is_none() && without.global_lost());
+    assert_eq!(without.suspended.iter().map(|s| (s.0, s.1.as_str())).collect::<Vec<_>>(), [(8, "global")]);
+    // the structure is what it was; the plan passes the ordinary check and survives its file
+    assert_eq!((without.kind.as_str(), without.structure_native), (plan.kind.as_str(), plan.structure_native));
+    without.verify(&f.partitioned.demand).unwrap();
+    assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&without.to_json()).unwrap(), without);
+    // nothing goes to the lost device any more, and it is not counted
+    assert!(plan.traffic.total.summary > Rational::ZERO && without.traffic.total.summary == Rational::ZERO);
+    assert!(without.networks[0].load_bps < plan.networks[0].load_bps);
+    // a plan that merely lacks its global component does not pass
+    let mut wrong = plan.clone();
+    wrong.global = None;
+    assert!(wrong.verify(&f.partitioned.demand).is_err());
+
+    let clock = MockClock::new();
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+    let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
+        while run.next_step() < until {
+            run.step().unwrap();
+            clock.advance_ms(10);
+        }
+    };
+    go(&mut run, 10);
+    // with every device there, the global unit is computed like the others
+    assert!(run.state().iter().all(|&x| x == 10.0), "{:?}", run.state());
+    run.lose("far");
+    go(&mut run, 60);
+    assert!(run.plan().global_lost());
+    assert!(run.state()[..8].iter().all(|&x| x == 60.0) && run.state()[8] == 10.0, "{:?}", run.state());
+    assert!(run.stats().rollbacks.is_empty());
+    assert!(run.stats().degraded.iter().any(|d| d.reason == "no_global" && d.until_step.is_none()));
+    run.bring_back("far");
+    go(&mut run, 100);
+    assert_eq!(run.plan().global.as_ref().map(|g| g.device.as_str()), Some("far"));
+    assert!(run.state()[8] > 10.0 && run.state()[0] == 100.0, "{:?}", run.state());
+    assert!(run.stats().degraded.iter().all(|d| d.until_step.is_some()), "{:?}", run.stats().degraded);
+}
+
+/// The device of the global component also holds a part: its units move, the global units wait.
+#[test]
+fn losing_the_global_components_device_with_a_part_moves_the_part() {
+    let mut units = with_a_global_unit().units().to_vec();
+    // the chain is free: the plan for all devices puts it on the fastest, the cloud device
+    units.iter_mut().for_each(|u| u.pin = None);
+    let graph = CouplingGraph::new(with_a_global_unit().fields().to_vec(), units, with_a_global_unit().couplings().to_vec()).unwrap();
+    let input = Input::Graph { graph };
+    let devices = DeviceMapInput::from_yaml("networks:\n  - {id: cable, kind: wired, devices: [a, far]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 1000000}\n  - {id: far, class: gpu, location: cloud}\n").unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    let heal = HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() };
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
     let plan = &prepared.partitioned.plan;
-    // the global unit is a part of its own on the cloud device
-    assert!(plan.parts.iter().any(|p| p.device == "far" && p.units == [(8, 8)]), "{}", plan.to_json());
-    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "far").expect("a fallback plan for the cloud device");
-    let fp = &f.partitioned.plan;
-    // the other parts as they are; the global unit waits
-    assert!(fp.parts.iter().all(|p| p.device != "far"));
-    assert_eq!(fp.parts.iter().map(|p| p.units.clone()).collect::<Vec<_>>(), plan.parts.iter().filter(|p| p.device != "far").map(|p| p.units.clone()).collect::<Vec<_>>());
-    assert_eq!(fp.suspended.iter().map(|s| (s.0, s.1.as_str())).collect::<Vec<_>>(), [(8, "global")]);
-    assert!(fp.decisions.iter().any(|d| d.rule == "W_DEGRADED" && d.evidence.contains(&("global_component".to_string(), "lost".to_string()))));
-    assert!(prepared.single_points.is_empty());
-    // a device with ordinary units gets an ordinary fallback plan: nothing waits
-    let other = prepared.fallbacks.iter().find(|f| f.failed_device == "a").unwrap();
-    assert!(other.partitioned.plan.suspended.is_empty());
-    assert!(other.partitioned.plan.parts.iter().all(|p| p.device != "a"));
+    assert!(plan.parts.iter().any(|p| p.device == "far") && plan.global.as_ref().is_some_and(|g| g.device == "far"), "{}", plan.to_json());
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "far").unwrap_or_else(|| panic!("{:?}", prepared.single_points));
+    let without = &f.partitioned.plan;
+    assert!(without.global_lost());
+    assert_eq!(without.parts.iter().map(|p| (p.device.as_str(), p.units.clone())).collect::<Vec<_>>(), [("a", vec![(0, 7)])]);
+    assert_eq!(without.kind, plan.kind);
+    without.verify(&f.partitioned.demand).unwrap();
 }
