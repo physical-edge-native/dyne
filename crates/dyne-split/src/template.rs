@@ -30,8 +30,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::coupling::{Coupling, CouplingGraph, ExchangeForm, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
+use crate::coupling::{Coupling, CouplingGraph, CouplingList, ExchangeForm, Field, GraphError, Kind, Reach, Solve, Timescale, Unit};
 use crate::json;
+use crate::pair_list::Collector;
 use crate::rational::Rational;
 
 /// A formula in the problem's values: `scale * product(variable ^ power)`, optionally under a square root.
@@ -781,7 +782,7 @@ fn couple(
     unit_of: &[Vec<Option<u64>>],
     only: Option<&[bool]>,
     notes: &mut Vec<String>,
-) -> Result<(Vec<Coupling>, Vec<FieldProvenance>, Vec<Vec<u32>>), GraphError> {
+) -> Result<(CouplingList, Vec<FieldProvenance>, Vec<Vec<u32>>), GraphError> {
     // couplings
     struct Job<'a> {
         from: usize,
@@ -799,7 +800,7 @@ fn couple(
     for (k, l) in template.links.iter().enumerate() {
         jobs.push(Job { from: l.from, to: l.to, entry: &l.entry, kind: l.kind, place: format!("links[{k}]") });
     }
-    let mut couplings: Vec<Coupling> = Vec::new();
+    let mut couplings = Collector::after(CouplingList::default(), 0);
     let mut removed_at: Vec<Vec<u32>> = vec![vec![0u32; instance.points()]; template.fields.len()];
     let mut prov: Vec<FieldProvenance> = (0..template.fields.len())
         .map(|i| FieldProvenance { field: i as u32, possible: 0, made: 0, removed_by_geometry: 0, removed_by_coefficient: 0 })
@@ -897,8 +898,8 @@ let note = format!("field {}: a time scale has a square root; where it is not ex
             }
         }
     }
-    // two entries (or an entry and a link) that give the same (src, dst) are refused by CouplingGraph::new
-    Ok((couplings, prov, removed_at))
+    // two entries (or an entry and a link) that give the same (src, dst) are refused by the graph
+    Ok((couplings.finish(), prov, removed_at))
 }
 
 /// The graph from the unit numbering and the couplings.
@@ -908,7 +909,7 @@ fn finish(
     ctx: &Ctx<'_>,
     unit_of: Vec<Vec<Option<u64>>>,
     next: u64,
-    couplings: Vec<Coupling>,
+    couplings: CouplingList,
     prov: Vec<FieldProvenance>,
     removed_by_geometry_at: Vec<Vec<u32>>,
     notes: Vec<String>,
@@ -1007,7 +1008,7 @@ fn finish(
             unit.pin = m.pin.clone();
         }
     }
-    let graph = CouplingGraph::new(fields, units, couplings)?;
+    let graph = CouplingGraph::from_list(fields, units, couplings)?;
     Ok(Instantiated {
         graph,
         template_sha256: template.sha256_hex(),
@@ -1119,7 +1120,7 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
     }
     let mut notes = old.notes.clone();
     let (unit_of, next) = number_units(template, &ctx);
-    let (mut couplings, added, removed_new) = couple(template, new_instance, &ctx, &unit_of, Some(&affected), &mut notes)?;
+    let (couplings, added, removed_new) = couple(template, new_instance, &ctx, &unit_of, Some(&affected), &mut notes)?;
     let (_, taken, _) = couple(template, old_instance, &old_ctx, &old.unit_of, Some(&affected), &mut Vec::new())?;
     // the per-place counts: the old ones where nothing was computed again, the new ones elsewhere
     let mut removed_at = old.removed_by_geometry_at.clone();
@@ -1140,6 +1141,7 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         }
     }
     let mut reused = 0u64;
+    let mut couplings = Collector::after(couplings, 0);
     for c in old.graph.couplings() {
         let (df, dp) = place[c.dst as usize];
         if affected[dp] {
@@ -1165,7 +1167,7 @@ pub fn rebuild(template: &Template, old_instance: &ProblemInstance, old: &Instan
         };
         *p = FieldProvenance { field: p.field, possible, made, removed_by_geometry: geometry, removed_by_coefficient: coefficient };
     }
-    let result = finish(template, new_instance, &ctx, unit_of, next, couplings, prov, removed_at, notes)?;
+    let result = finish(template, new_instance, &ctx, unit_of, next, couplings.finish(), prov, removed_at, notes)?;
     Ok(Rebuilt {
         result,
         full: false,

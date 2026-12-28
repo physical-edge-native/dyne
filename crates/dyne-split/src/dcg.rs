@@ -215,6 +215,22 @@ pub fn to_text(g: &CouplingGraph) -> String {
     write(g, true)
 }
 
+/// Writes [`to_text`] into `out` piece by piece: the text of a large graph is several times the graph.
+#[cfg(feature = "std")]
+pub fn write_text(g: &CouplingGraph, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut result = Ok(());
+    let rest = write_in_pieces(g, true, &mut |o| {
+        if o.len() >= 1 << 16 {
+            if result.is_ok() {
+                result = out.write_all(o.as_bytes());
+            }
+            o.clear();
+        }
+    });
+    result?;
+    out.write_all(rest.as_bytes())
+}
+
 /// The canonical bytes of a graph's content: [`to_text`] without labels.
 pub fn canonical(g: &CouplingGraph) -> String {
     write(g, false)
@@ -776,5 +792,11 @@ mod tests {
         let g = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, links).unwrap();
         assert!(canonical(&g).len() > 5 << 16);
         assert_eq!(sha256_hex(&g), crate::sha256::sha256_hex(canonical(&g).as_bytes()));
+        #[cfg(feature = "std")]
+        {
+            let mut written = Vec::new();
+            write_text(&g, &mut written).unwrap();
+            assert_eq!(written, to_text(&g).as_bytes());
+        }
     }
 }

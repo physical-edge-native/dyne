@@ -774,6 +774,15 @@ mod output {
             fs::write(&path, bytes).map_err(|e| SplitError::io(&path, &e))
         }
 
+        /// [`StagedDir::write`] for a file that is better written piece by piece than held in memory.
+        pub fn write_with(&self, relative: impl AsRef<Path>, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> SplitResult<()> {
+            let path = self.tmp.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| SplitError::io(parent, &e))?;
+            }
+            fs::File::create(&path).and_then(|mut f| write(&mut f)).map_err(|e| SplitError::io(&path, &e))
+        }
+
         /// Moves the outputs to the destination. If the destination does not exist, the temporary directory is
         /// renamed to it (one step). If it exists, each top-level entry of the temporary directory replaces the
         /// entry of the same name there, and entries of other names stay.
