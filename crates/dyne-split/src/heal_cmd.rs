@@ -255,7 +255,7 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
         more.push((crate::commands::TASK_FILE.to_string(), crate::sn::kept::options_text(options, flags).into_bytes()));
     }
     more.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
-    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, crate::commands::graph_of(input, settings, &prepared.partitioned)?.as_ref())?;
     Ok(prepared.partitioned)
 }
 

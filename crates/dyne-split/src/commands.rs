@@ -176,6 +176,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use std::format;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::vec;
@@ -885,7 +886,8 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             let analysed = net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?;
             // the model's own data type wins over the devices' number formats
             let model_dtype = Some(if net.weights_f32 { crate::device_map::Numeric::F32 } else { crate::device_map::Numeric::F64 });
-            crate::dense_stream::partition(net, &analysed, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") })
+            let part = crate::dense_stream::partition(net, &analysed, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { model_dtype, ..with("neural") })?;
+            Ok(Partitioned { graph: Some(std::sync::Arc::new(analysed.graph)), ..part })
         }
         // a graph given directly: the plan alone, no stability, and nothing in the plan that says how it came here,
         // so that the command and a call of `partition_graph` with `Provenance::direct()` give the same bytes
@@ -902,26 +904,29 @@ pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &
 /// [`write_output`] with more files (`(relative path, content)`: the fallback plans), in the same all-or-nothing
 /// step.
 pub fn write_output_with(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, String)]) -> Result<(), SplitError> {
-    write_output_of(dir, input, devices, part, more, &graph_of(input, &PartitionSettings::default(), part)?)
+    write_output_of(dir, input, devices, part, more, graph_of(input, &PartitionSettings::default(), part)?.as_ref())
 }
 
 /// The coupling graph `part` is a split of: for a model of operators the one the split carries, for the task
 /// `train` the network's training graph ([`crate::train::training_graph`]), else the input's own ([`Input::graph`]).
-pub fn graph_of(input: &Input, settings: &PartitionSettings, part: &Partitioned) -> Result<CouplingGraph, SplitError> {
-    match (&part.operators, settings.task.as_str(), input) {
-        (Some(c), _, _) => Ok(c.graph.clone()),
+pub fn graph_of<'a>(input: &Input, settings: &PartitionSettings, part: &'a Partitioned) -> Result<Cow<'a, CouplingGraph>, SplitError> {
+    if let Some(graph) = &part.graph {
+        return Ok(Cow::Borrowed(graph));
+    }
+    Ok(Cow::Owned(match (&part.operators, settings.task.as_str(), input) {
+        (Some(c), _, _) => return Ok(Cow::Borrowed(&c.graph)),
         (None, "train", Input::Network { bytes }) => {
             let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
-            crate::train::training_graph(&net, Rational::ONE, settings.batch, settings.optimizer()?)
+            crate::train::training_graph(&net, Rational::ONE, settings.batch, settings.optimizer()?)?
         }
         // a plan with pruned weights says so itself: the graph is made again without them
-        (None, _, Input::Network { bytes }) if is_pruned(&part.plan) => crate::blocks::dense_graph_with(&dense_of(bytes, "model")?, Rational::ONE, true),
+        (None, _, Input::Network { bytes }) if is_pruned(&part.plan) => crate::blocks::dense_graph_with(&dense_of(bytes, "model")?, Rational::ONE, true)?,
         (None, _, Input::Onnx { net, .. }) if is_pruned(&part.plan) => {
             let net = crate::dense_stream::DenseStream { prune_zero_weights: true, ..net.clone() };
-            Ok(net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?.graph)
+            net.analyse(Rational::ONE, &crate::dense_stream::Limits::default())?.graph
         }
-        _ => input.graph(),
-    }
+        _ => input.graph()?,
+    }))
 }
 
 /// Whether a plan was made with `prune_zero_weights`.
@@ -1891,7 +1896,7 @@ pub fn run_partitioned(input: &Input, part: &Partitioned, settings: &RunSettings
         Input::Body { .. } | Input::Onnx { .. } => Model::None,
         Input::Operators { graph, path, .. } => Model::Operators(graph.clone(), unit_of_point(part).cloned(), path.clone()),
     };
-    run_plan(&part.plan, &graph_of(input, &PartitionSettings::default(), part)?, &model, Some(&part.resource_yaml), settings)
+    run_plan(&part.plan, graph_of(input, &PartitionSettings::default(), part)?.as_ref(), &model, Some(&part.resource_yaml), settings)
 }
 
 /// The fixed-point format of every device of a `resource.yaml` that names one (REQ-MAP-3), by device id.
@@ -2924,7 +2929,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                     let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
                     // and one with other settings than the defaults keeps them, for `dyne verify`
                     kept.extend(crate::verify_rules::settings_file(&settings));
-                    write_output_of(&out, &input, &devices, &part, &kept, &graph_of(&input, &settings, &part)?)?;
+                    write_output_of(&out, &input, &devices, &part, &kept, graph_of(&input, &settings, &part)?.as_ref())?;
                     part
                 }
             };
@@ -2960,7 +2965,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let flags: Vec<&str> = set.iter().copied().filter(|f| *f != "--verify-single").collect();
             let mut more = vec![("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&split_only, &flags))];
             more.extend(crate::verify_rules::settings_file(&settings));
-            write_output_of(&out, &input, &devices, &report.partitioned, &more, &graph_of(&input, &settings, &report.partitioned)?)?;
+            write_output_of(&out, &input, &devices, &report.partitioned, &more, graph_of(&input, &settings, &report.partitioned)?.as_ref())?;
             report_warnings(&report.partitioned.plan);
             if report.verified == Some(false) {
                 return Err(SplitError::mode_unsupported("task train", format!("the split training does not keep its guarantee ({})", report.text.trim_end().replace('\n', "; "))));
