@@ -70,8 +70,13 @@ use crate::sha256::sha256_hex;
 pub enum Original {
     /// `y = A x + b`.
     Linear(LinearModel),
-    /// A dense network with as many inputs and outputs as there are places.
+    /// A dense network.
     Network(Network),
+    /// A model that is not evaluated here: it is known through recorded pairs of inputs and outputs (made by
+    /// running it elsewhere, for example by the script that exported it). The data of the conversion must then
+    /// be given with the outputs ([`Data::Given`] with answers); the converted model is trained on them and
+    /// measured against them.
+    Recorded { format: Format, inputs: usize, outputs: usize },
 }
 
 impl Original {
@@ -91,6 +96,8 @@ impl Original {
                     _ => Err(SplitError::bad_input("model", "the model has no input or no output")),
                 }
             }
+            Original::Recorded { inputs, outputs, .. } if *inputs > 0 && *outputs > 0 => Ok((*inputs, *outputs)),
+            Original::Recorded { .. } => Err(SplitError::bad_input("model", "the model has no input or no output")),
         }
     }
 
@@ -109,6 +116,7 @@ impl Original {
         match self {
             Original::Linear(m) => m.format,
             Original::Network(net) => net.arithmetic.format,
+            Original::Recorded { format, .. } => *format,
         }
     }
 
@@ -117,6 +125,7 @@ impl Original {
         match self {
             Original::Linear(m) => Some(m.clone()),
             Original::Network(net) => LinearModel::of_network(net),
+            Original::Recorded { .. } => None,
         }
     }
 
@@ -130,6 +139,7 @@ impl Original {
                 Ok(m.eval(x))
             }
             Original::Network(net) => Ok(crate::dense::infer(net, core::slice::from_ref(&x.to_vec()))?.remove(0)),
+            Original::Recorded { .. } => Err(SplitError::mode_unsupported("structure-native", "a recorded model is not evaluated here; its outputs come with the data")),
         }
     }
 }
@@ -542,11 +552,18 @@ fn initial_global(format: Format, dim: usize, hidden: usize, seed: u64) -> Globa
 
 /// The outputs of the original and of the converted model on the data set aside, and the measure.
 fn measure(original: &Original, model: &Model, samples: &data::Samples) -> SplitResult<(String, f64)> {
-    let mut want = Vec::with_capacity(samples.held_out.len());
     let mut got = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
-        want.push(original.eval(x)?);
         got.push(model.run(x)?.outputs);
+    }
+    if matches!(original, Original::Recorded { .. }) {
+        // the recorded outputs are the original's outputs
+        let recorded = samples.held_out_answers.as_ref().ok_or_else(|| SplitError::bad_input("data", "a recorded model needs data with its outputs"))?;
+        return Ok(("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, recorded)));
+    }
+    let mut want = Vec::with_capacity(samples.held_out.len());
+    for x in &samples.held_out {
+        want.push(original.eval(x)?);
     }
     Ok(match &samples.held_out_answers {
         None => ("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, &want)),
@@ -744,10 +761,17 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         sharing.shared = true;
         sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
         model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph), values_in, values_out)));
-        let mut want = Vec::with_capacity(samples.train.len());
-        for x in &samples.train {
-            want.push(original.eval(x)?);
-        }
+        let want = match (original, &samples.train_answers) {
+            (Original::Recorded { .. }, Some(recorded)) => recorded.clone(),
+            (Original::Recorded { .. }, None) => return Err(SplitError::bad_input("data", "a recorded model needs data with its outputs")),
+            _ => {
+                let mut want = Vec::with_capacity(samples.train.len());
+                for x in &samples.train {
+                    want.push(original.eval(x)?);
+                }
+                want
+            }
+        };
         let mut name = String::new();
         let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, &mut |m: &Model| {
             let (metric, value) = measure(original, m, &samples)?;

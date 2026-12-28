@@ -192,6 +192,14 @@ pub struct Demand {
     pub fields: Vec<DemandField>,
 }
 
+const RUNTIME_PREFIX: &str = "runtime:";
+
+/// A runtime as a capability of a device, in the list the required rule checks: a device's sensors and its
+/// runtimes are both things a unit can require of the device that runs it ([`SupplyDevice::sensors`]).
+pub fn runtime_capability(runtime: &str) -> String {
+    format!("{RUNTIME_PREFIX}{runtime}")
+}
+
 /// One device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SupplyDevice {
@@ -1940,9 +1948,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         }
     }
     if let Some((u, s)) = missing.first() {
-        // a runtime that no device has is reported as what it is (the fallback's own error)
-        if let Some(e) = crate::fallback::no_runtime(*u as u64, s) {
-            return Err(e);
+        // a runtime that no device has is reported as what it is
+        if let Some(runtime) = s.strip_prefix(RUNTIME_PREFIX) {
+            return Err(SplitError::no_runtime_device(*u as u64, runtime));
         }
         let mut e = SplitError::no_sensor_device(*u as u64, s.clone());
         if let crate::error::Json::Object(details) = &mut e.details {
@@ -3104,7 +3112,7 @@ impl Demand {
                     pin: u.pin.clone(),
                     group: u.group,
                     // a runtime the unit requires is a capability of the device, checked as a sensor is
-                    sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(crate::fallback::capability)),
+                    sensor: u.sensor.clone().or_else(|| u.requires.as_deref().map(runtime_capability)),
                     zone: u.zone.clone(),
                     pos: u.pos,
                 })
@@ -3170,7 +3178,7 @@ impl Supply {
                 flops: whole(d.flops).max(1),
                 memory_bytes: d.memory_bytes,
                 cloud: d.location == crate::device_map::Location::Cloud,
-                sensors: crate::fallback::capabilities(&d.sensors, d.class),
+                sensors: d.sensors.iter().cloned().chain(d.runtimes.iter().map(|r| runtime_capability(r))).collect(),
                 class: d.class,
                 numeric: d.numeric,
                 zone: d.zone.clone(),

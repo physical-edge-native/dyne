@@ -11,7 +11,7 @@ use dyne_split::exec::ExchangeTable;
 use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_instance, PlanOptions};
 use dyne_split::rational::Rational;
-use dyne_split::realtime_run::{arrival_after, missed_by_interface, resent_by_interface, run_builtin_realtime, run_builtin_resending, Drops, RealtimeOptions, StrengthObserver, TOLERANCE, TOLERANCE_FIXED_POINT};
+use dyne_split::realtime_run::{arrival_after, arrival_time, missed_by_interface, resent_by_interface, run_builtin_realtime, run_builtin_resending, Drops, RealtimeOptions, StrengthObserver, TOLERANCE, TOLERANCE_FIXED_POINT};
 use dyne_split::template::ProblemInstance;
 
 fn r(n: u128, d: u128) -> Rational {
@@ -125,8 +125,9 @@ fn drops_by_rate_and_seed_and_the_observed_strength() {
     let (kind, inst, initial) = problems().remove(0);
     let t = table(kind, &inst, 4);
     let drops = Drops { rate: r(1, 5), seed: 7 };
-    // real time: a dropped message is missed; a delay of a tenth of a step makes every message one step late
-    let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(arrival_after(r(1, 10), s)) };
+    // real time: a dropped message is missed; computing for 19/20 of a step and a delay of a tenth of a step make
+    // every message one step late
+    let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(arrival_time(r(1, 10), r(19, 20), s)) };
     let run = run_builtin_realtime(kind, &inst, &initial, &t, 200, &RealtimeOptions { tolerance: 1e-2, arrival: &arrival }).unwrap();
     assert!(run.within && run.final_error > 0.0, "final error {}", run.final_error);
     let sent: u64 = run.deliveries.iter().map(|d| d.sent).sum();
@@ -140,8 +141,13 @@ fn drops_by_rate_and_seed_and_the_observed_strength() {
     assert_eq!(again.states, run.states);
     let other = Drops { rate: r(1, 5), seed: 8 };
     assert!((0..200).any(|s| other.lost(0, s, 0) != drops.lost(0, s, 0)));
+    // computation time plus delay below one period: in time; from one period on, late by the whole periods
     assert_eq!(arrival_after(Rational::ZERO, 5), 5);
-    assert_eq!(arrival_after(r(5, 2), 5), 8);
+    assert_eq!(arrival_after(r(1, 100), 5), 5);
+    assert_eq!(arrival_after(r(5, 2), 5), 7);
+    assert_eq!(arrival_time(r(1, 100), r(1, 2), 5), 5);
+    assert_eq!(arrival_time(r(1, 100), r(99, 100), 5), 6);
+    assert_eq!(arrival_time(r(5, 2), Rational::ONE, 5), 8);
     // exact: the same drops are sent again; the bits stay
     let exact = run_builtin(kind, &inst, &initial, Some(&t), 50).unwrap();
     let (resent_run, resends) = run_builtin_resending(kind, &inst, &initial, &t, 50, &|i, s, a| drops.lost(i, s, a), 64).unwrap();
@@ -218,4 +224,40 @@ fn heat_with_a_coefficient_per_place_runs_in_real_time() {
     let late = |_: usize, s: u64| Some(s + 1);
     let run = run_builtin_realtime(kind, &inst, &initial, &t, 30, &RealtimeOptions { tolerance: TOLERANCE_FIXED_POINT, arrival: &late }).unwrap();
     assert!(run.final_error > 0.0 && run.within, "error {}", run.final_error);
+}
+
+/// A real-time run continued from a saved state: with messages in time it is the exact run continued, and the
+/// state it returns continues again.
+#[test]
+fn a_real_time_run_goes_on_from_a_saved_state() {
+    use dyne_split::builtin_run::{run_builtin_from, BuiltinState};
+    use dyne_split::realtime_run::run_builtin_realtime_from;
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let whole = run_builtin(kind, &inst, &initial, Some(&t), 30).unwrap();
+        let (_, saved) = run_builtin_from(kind, &inst, &BuiltinState::initial(kind, &initial), Some(&t), 12).unwrap();
+        assert_eq!(saved.step, 12);
+        let in_time = |_: usize, s: u64| Some(s);
+        let options = RealtimeOptions { tolerance: TOLERANCE, arrival: &in_time };
+        let (a, mid) = run_builtin_realtime_from(kind, &inst, &saved, &t, 8, &options).unwrap();
+        assert_eq!(mid.step, 20);
+        assert_eq!(a.states[..], whole.states[12..20], "{kind}");
+        let (b, end) = run_builtin_realtime_from(kind, &inst, &mid, &t, 10, &options).unwrap();
+        assert_eq!(b.states[..], whole.states[20..30], "{kind}");
+        assert_eq!((end.step, &end.values), (30, &whole.states[29]));
+        assert_eq!((a.final_error, b.final_error), (0.0, 0.0));
+        // late messages: every send step the rule sees is one of this run's
+        let seen = std::cell::RefCell::new(Vec::new());
+        let late = |_: usize, s: u64| {
+            seen.borrow_mut().push(s);
+            Some(s + 1)
+        };
+        let (c, after) = run_builtin_realtime_from(kind, &inst, &saved, &t, 8, &RealtimeOptions { tolerance: 1e-2, arrival: &late }).unwrap();
+        assert!(seen.borrow().iter().all(|&s| (12..20).contains(&s)));
+        assert!(c.final_error > 0.0 && c.within, "{kind}: error {}", c.final_error);
+        assert_eq!((after.step, &after.values), (20, &c.states[7]));
+        // no steps: the state comes back
+        let (none, same) = run_builtin_realtime_from(kind, &inst, &saved, &t, 0, &options).unwrap();
+        assert!(none.states.is_empty() && same == saved);
+    }
 }

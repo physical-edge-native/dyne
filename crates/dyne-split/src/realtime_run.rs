@@ -37,9 +37,9 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use flow3d_core::{equilibrium, opp, post_collision, Cell, C, Q};
+use flow3d_core::{opp, post_collision, Cell, C, Q};
 
-use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_single, unsupported, BuiltinRun, Grid, Nb};
+use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_from, run_builtin_single, unsupported, BuiltinRun, BuiltinState, Grid, Nb};
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
 use crate::template::{Boundary, ProblemInstance};
@@ -183,6 +183,55 @@ pub fn run_builtin_realtime(
     let reference = run_builtin_single(kind, instance, initial, steps)?;
     // the checks of the table against the problem: one exact step
     run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
+    let state = BuiltinState::initial(kind, initial);
+    realtime_started(kind, instance, &state, reference, table, steps, options)
+}
+
+/// [`run_builtin_realtime`] continued: runs the steps `state.step .. state.step + steps` from `state` (a saved
+/// state of an exact or a real-time run), under `table`, and returns the run and the state after it. Nothing is
+/// in flight at the start: until a message of this run arrives, a part goes on with the other parts' values of
+/// `state` (the saved state is what all parts have in common), and with a flux of zero where it does not own the
+/// face. The steps' numbers given to `arrival` go on from `state.step`. The error is measured against the exact
+/// single-device run continued from the same state.
+pub fn run_builtin_realtime_from(
+    kind: &str,
+    instance: &ProblemInstance,
+    state: &BuiltinState,
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<(RealtimeRun, BuiltinState), SplitError> {
+    // the reference and the checks, through the exact run continued from the state
+    let reference = run_builtin_from(kind, instance, state, None, steps)?.0.states;
+    run_builtin_from(kind, instance, state, Some(table), steps.min(1))?;
+    let run = realtime_started(kind, instance, state, reference, table, steps, options)?;
+    let leapfrog = kind == "wave" || kind == "vibration";
+    let after = match run.states.len() {
+        0 => state.clone(),
+        len => BuiltinState {
+            step: state.step + steps,
+            values: run.states[len - 1].clone(),
+            previous: match (leapfrog, len) {
+                (false, _) => Vec::new(),
+                (true, 1) => state.values.clone(),
+                (true, _) => run.states[len - 2].clone(),
+            },
+        },
+    };
+    Ok((run, after))
+}
+
+fn realtime_started(
+    kind: &str,
+    instance: &ProblemInstance,
+    state: &BuiltinState,
+    reference: Vec<Vec<f64>>,
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<RealtimeRun, SplitError> {
+    let first = state.step;
+    let initial: &[f64] = &state.values;
     let made = crate::entries::builtin(kind, instance)?;
     let n = made.graph.len();
     let g = |a: usize| instance.grid.get(a).copied().unwrap_or(1) as usize;
@@ -237,16 +286,9 @@ pub fn run_builtin_realtime(
             post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out);
             out
         };
-        let start: Vec<[f64; Q]> = initial
-            .iter()
-            .map(|&rho| {
-                let mut e = [0.0; Q];
-                equilibrium(rho, [0.0; 3], &mut e);
-                e
-            })
-            .collect();
+        let start: Vec<[f64; Q]> = initial.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
         let mut f = start.clone();
-        for step in 0..steps {
+        for step in first..first + steps {
             for (i, fl) in table.flows.iter().enumerate() {
                 let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u]).collect();
                 send(i, step, payload, &mut channels, &mut deliveries)?;
@@ -305,8 +347,8 @@ pub fn run_builtin_realtime(
             }
         }
         let mut cur = initial.to_vec();
-        let mut prev = initial.to_vec();
-        for step in 0..steps {
+        let mut prev = if leapfrog { state.previous.clone() } else { initial.to_vec() };
+        for step in first..first + steps {
             let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
             // 1. the higher-numbered parts send their border values
             for (i, fl) in table.flows.iter().enumerate() {
@@ -398,16 +440,27 @@ pub fn run_builtin_realtime(
     Ok(RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within, deliveries })
 }
 
-/// The arrival step of a message sent for step `s` over a path with the delay `delay_steps` (the path's delay
-/// divided by the time step): a message is used from the first step that starts after it has arrived, so even a
-/// short delay makes it available one step later, `s + floor(delay_steps) + 1`. A delay of zero is the exact
-/// mode's hand-over: the step itself.
-pub fn arrival_after(delay_steps: crate::rational::Rational, s: u64) -> u64 {
-    if delay_steps.is_zero() {
-        s
-    } else {
-        s + (delay_steps.num() / delay_steps.den()) as u64 + 1
+/// The arrival step of a message with the values for step `s`, in steps: `s + floor(compute_steps + delay_steps)`.
+///
+/// The values a part needs at step `s` are those the sender computed in the step before. The sender starts that
+/// step one period before step `s` starts, has the values after its computation time (`compute_steps`, the
+/// device's computation time for a step divided by the period), and they travel for the path's delay
+/// (`delay_steps`, the delay divided by the period). A message is used from the first step that starts after it
+/// has arrived. So while computation time plus delay is below one period the message is in time (the step
+/// itself, as in the exact mode); it is one step late from one period on, two from two.
+pub fn arrival_time(delay_steps: crate::rational::Rational, compute_steps: crate::rational::Rational, s: u64) -> u64 {
+    match compute_steps.checked_add(delay_steps) {
+        Some(x) => s.saturating_add((x.num() / x.den()).min(u64::MAX as u128) as u64),
+        // too large for exact fractions: never in this run
+        None => u64::MAX,
     }
+}
+
+/// [`arrival_time`] with a computation time of zero, for where none is known: `s + floor(delay_steps)`. (Until
+/// 2026-12-28 this function counted a value as sent when the next step starts, which made any delay above zero
+/// one step late: `s + floor(delay_steps) + 1`. That is `arrival_time` with a computation time of one period.)
+pub fn arrival_after(delay_steps: crate::rational::Rational, s: u64) -> u64 {
+    arrival_time(delay_steps, crate::rational::Rational::ZERO, s)
 }
 
 /// Messages dropped on purpose, for tests: each send is lost with the probability `rate`, decided by a fixed
