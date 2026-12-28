@@ -190,6 +190,41 @@ pub struct Demand {
     pub units: Vec<DemandUnit>,
     pub edges: Vec<DemandEdge>,
     pub fields: Vec<DemandField>,
+    /// Weights that several units use (a convolution's kernel): in no unit's `memory`. A device holds each of
+    /// them once if it has one of the units.
+    pub shared: Vec<DemandShared>,
+    /// For units that hold several values of which their readers read different ones: what each sends, in
+    /// increasing order of the sending unit. A part gets the sum of a unit's entries that have a reader in it; a
+    /// unit without entries sends the largest of its edges into the part.
+    pub sends: Vec<DemandSends>,
+}
+
+/// Some of the values one unit sends: those that exactly `readers` read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemandSends {
+    pub src: usize,
+    pub bytes: u64,
+    /// The units that read them, as inclusive ranges in increasing order.
+    pub readers: Vec<(usize, usize)>,
+}
+
+impl Demand {
+    /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
+    pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
+        let first = self.sends.partition_point(|x| x.src < src);
+        let own = self.sends[first..].iter().take_while(|x| x.src == src);
+        let mut any = false;
+        let sum = own.inspect(|_| any = true).filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum();
+        any.then_some(sum)
+    }
+}
+
+/// Weights that several units use, held once by every device that has one of the units.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemandShared {
+    pub bytes: u64,
+    /// The units, as inclusive ranges in increasing order.
+    pub units: Vec<(usize, usize)>,
 }
 
 const RUNTIME_PREFIX: &str = "runtime:";
@@ -747,6 +782,10 @@ struct Ctx<'a> {
     /// a block's compute per `interval_lcm` steps: every unit's compute times how often it is updated in them
     block_compute: Vec<u128>,
     block_memory: Vec<u64>,
+    /// a block's memory with all the shared weights it uses: what a device needs that holds only this block
+    block_alone: Vec<u64>,
+    /// the shared weights: their bytes and the blocks that use them, in increasing order
+    shared: Vec<(u64, Vec<usize>)>,
     /// the balance tolerance in force (`parts = all`), as (numerator, denominator)
     balance: Option<(u128, u128)>,
     /// the common denominator of `T`, and what one unit of each term is worth over it: one unit of a device's
@@ -789,6 +828,13 @@ struct Ctx<'a> {
     block_nb: Vec<Vec<usize>>,
     /// edge strengths as fixed point
     edge_fixed: Vec<u128>,
+    /// the block every edge's target is in: what the evaluation reads for every edge, kept apart from the edges
+    /// themselves, which it reads only where an edge is cut
+    edge_block: Vec<u32>,
+    /// every block's neighbours by its outgoing edges, each once, with what cutting the edges to it costs the
+    /// halving (bytes, or in realtime mode their weight in the error estimate): `near_start[b]..near_start[b + 1]`
+    near_start: Vec<usize>,
+    near: Vec<(u32, u128)>,
     /// `edge_start[u]..edge_start[u + 1]`: the edges whose source is unit `u` (edges are sorted by src)
     edge_start: Vec<usize>,
     limit: u64,
@@ -919,6 +965,17 @@ impl<'a> Ctx<'a> {
                 return Err(e);
             }
         }
+        // shared weights: once on every device that has a unit using them
+        for (bytes, users) in &self.shared {
+            let mut has = vec![false; nd];
+            for &b in users {
+                let d = dev_of_block[b];
+                if !has[d] {
+                    has[d] = true;
+                    mem[d] = mem[d].saturating_add(*bytes);
+                }
+            }
+        }
         // values sent: each unit once to every other device that reads it
         let mut pair = vec![0u64; nd * nd];
         let mut cut_sb: u128 = 0;
@@ -932,15 +989,13 @@ impl<'a> Ctx<'a> {
         let mut seen: Vec<(usize, u64, u64)> = Vec::new();
         // bytes per `interval_lcm` steps from device a to device b
         let mut rated = vec![0u128; nd * nd];
-        let mut i = 0;
-        while i < edges.len() {
-            let src = edges[i].src;
+        for src in 0..self.block_of.len() {
             let ds = dev_of_block[self.block_of[src]];
             seen.clear();
-            while i < edges.len() && edges[i].src == src {
-                let e = &edges[i];
-                let dd = dev_of_block[self.block_of[e.dst]];
+            for i in self.edge_start[src]..self.edge_start[src + 1] {
+                let dd = dev_of_block[self.edge_block[i] as usize];
                 if dd != ds {
+                    let e = &edges[i];
                     cut_sb = cut_sb.saturating_add(self.edge_tie[i]);
                     if let Some(&k) = self.edge_link.get(i) {
                         if k != u32::MAX {
@@ -962,7 +1017,6 @@ impl<'a> Ctx<'a> {
                         pair[ds * nd + dd] += e.bytes;
                         rated[ds * nd + dd] += e.bytes as u128 * (self.interval_lcm / period) as u128;
                         mem[dd] = mem[dd].saturating_add(e.bytes);
-                        i += 1;
                         continue;
                     }
                     match seen.iter_mut().find(|(d, _, _)| *d == dd) {
@@ -973,7 +1027,13 @@ impl<'a> Ctx<'a> {
                         None => seen.push((dd, e.bytes, period)),
                     }
                 }
-                i += 1;
+            }
+            if !self.demand.sends.is_empty() {
+                for x in seen.iter_mut() {
+                    if let Some(b) = self.demand.listed_bytes(src, x.0, &|u| dev_of_block[self.block_of[u]]) {
+                        x.1 = b;
+                    }
+                }
             }
             for &(dd, b, p) in &seen {
                 pair[ds * nd + dd] += b;
@@ -1606,23 +1666,12 @@ fn ctx_limit(ctx: &Ctx) -> u64 {
 /// devices, plus the bytes between each half and the blocks outside times the cheapest path to those blocks'
 /// devices. So a half goes next to the blocks whose devices it reaches cheaply. `only` restricts the choice to
 /// one order.
-fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool) -> Option<Vec<usize>> {
+fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool) -> Option<Vec<usize>> {
     let nb = ctx.blocks.len();
     if chain.len() > nb {
         return None;
     }
     let mut assign = vec![usize::MAX; nb];
-    // position of every block in every order
-    let pos: Vec<Vec<usize>> = orders
-        .iter()
-        .map(|(_, o)| {
-            let mut p = vec![0; nb];
-            for (i, &b) in o.iter().enumerate() {
-                p[b] = i;
-            }
-            p
-        })
-        .collect();
     // the cheapest path between two sets of devices
     let reach = |x: &[usize], y: &[usize]| -> u128 {
         let mut best = u128::MAX;
@@ -1638,7 +1687,9 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
     let mut group_of = vec![0usize; nb];
     // 0: outside the set being halved, 1: left, 2: right
     let mut side = vec![0u8; nb];
+    // every set is kept sorted along the order it was last cut by; the first one along the first order
     let mut stack: Vec<(Vec<usize>, usize)> = vec![((0..nb).collect(), 0)];
+    let mut slots: Vec<usize> = Vec::new();
     while let Some((set, gid)) = stack.pop() {
         let devs = groups[gid].clone();
         if devs.len() == 1 {
@@ -1664,14 +1715,26 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
         let total: u128 = set.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
         let between = reach(left, right);
         // the cheapest path from each half to every outside group, worked out when first needed
-        let mut to_group: BTreeMap<(u8, usize), u128> = BTreeMap::new();
+        let mut to_group: Vec<[Option<u128>; 2]> = vec![[None; 2]; groups.len()];
         let mut best: Option<(u128, Vec<usize>, Vec<usize>)> = None;
         for (oi, p) in pos.iter().enumerate() {
             if only.is_some_and(|o| o != oi) {
                 continue;
             }
-            let mut sorted = set.clone();
-            sorted.sort_by_key(|&b| p[b]);
+            // the set along this order: by its positions, or for a large part of all groups by going through
+            // the order itself
+            let mut sorted: Vec<usize>;
+            if set.len() * 8 >= nb {
+                slots.clear();
+                slots.resize(nb, usize::MAX);
+                for &b in &set {
+                    slots[p[b]] = b;
+                }
+                sorted = slots.iter().copied().filter(|&b| b != usize::MAX).collect();
+            } else {
+                sorted = set.clone();
+                sorted.sort_unstable_by_key(|&b| p[b]);
+            }
             for backwards in [false, true] {
                 if backwards {
                     sorted.reverse();
@@ -1696,26 +1759,19 @@ fn bisect(ctx: &Ctx, orders: &[(String, Vec<usize>)], chain: &[usize], weight: &
                     side[b] = 2;
                 }
                 let mut cost = 0u128;
+                // (counted from both ends when the edges go both ways, which is the same for every choice)
                 for &b in &set {
-                    for &u in &ctx.blocks[b] {
-                        for (i, e) in ctx.demand.edges[ctx.edge_start[u]..ctx.edge_start[u + 1]].iter().enumerate() {
-                            let ob = ctx.block_of[e.dst];
-                            if ob == b {
-                                continue;
+                    let own = side[b];
+                    for &(ob, amount) in &ctx.near[ctx.near_start[b]..ctx.near_start[b + 1]] {
+                        let per_byte = match side[ob as usize] {
+                            0 => {
+                                let g = group_of[ob as usize];
+                                *to_group[g][own as usize - 1].get_or_insert_with(|| reach(if own == 1 { left } else { right }, &groups[g]))
                             }
-                            // realtime mode: what cutting the edge adds to the error estimate counts, not its bytes
-                            let amount = if ctx.realtime { 1 + (ctx.edge_e[ctx.edge_start[u] + i] >> 32) } else { e.bytes as u128 };
-                            let per_byte = match side[ob] {
-                                0 => {
-                                    let g = group_of[ob];
-                                    *to_group.entry((side[b], g)).or_insert_with(|| reach(if side[b] == 1 { left } else { right }, &groups[g]))
-                                }
-                                x if x != side[b] => between,
-                                _ => 0,
-                            };
-                            // counted from both ends when the edges go both ways, which is the same for every choice
-                            cost = cost.saturating_add(amount.saturating_mul(per_byte));
-                        }
+                            x if x != own => between,
+                            _ => continue,
+                        };
+                        cost = cost.saturating_add(amount.saturating_mul(per_byte));
                     }
                 }
                 for &b in &set {
@@ -1974,6 +2030,22 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         }
     }
+    let shared: Vec<(u64, Vec<usize>)> = demand
+        .shared
+        .iter()
+        .map(|w| {
+            let mut users: Vec<usize> = w.units.iter().flat_map(|&(a, b)| a..=b).map(|u| block_of[u]).collect();
+            users.sort_unstable();
+            users.dedup();
+            (w.bytes, users)
+        })
+        .collect();
+    let mut block_alone = block_memory.clone();
+    for (bytes, users) in &shared {
+        for &b in users {
+            block_alone[b] = block_alone[b].saturating_add(*bytes);
+        }
+    }
     // the rules are looked at in the order in which their errors are reported: units fixed to different devices
     // (above), then sensors, then groups too large for any device
     // A unit with a sensor goes to a device that can read it: one in the unit's zone if it has a zone, else the
@@ -2023,9 +2095,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     for (b, us) in blocks.iter().enumerate() {
         // a block of more than one unit must fit some device (REQ-SP-1)
         let largest = used.iter().map(|&d| mem_limit[d]).max().unwrap_or(0);
-        if !merge_uncuttable && us.len() > 1 && block_memory[b] > largest {
+        if !merge_uncuttable && us.len() > 1 && block_alone[b] > largest {
             let group = us.iter().find_map(|&u| demand.units[u].group);
-            return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_memory[b], largest));
+            return Err(SplitError::constraint_too_large(group.unwrap_or(us[0] as u64), block_alone[b], largest));
         }
     }
     // one-way couplings between fields, and an order of the fields that follows them
@@ -2192,6 +2264,36 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             }
         })
         .collect();
+    let edge_block: Vec<u32> = demand.edges.iter().map(|e| block_of[e.dst] as u32).collect();
+    let mut near_start = Vec::with_capacity(nb + 1);
+    let mut near: Vec<(u32, u128)> = Vec::with_capacity(demand.edges.len());
+    near_start.push(0);
+    for (b, us) in blocks.iter().enumerate() {
+        let first = near.len();
+        for &u in us {
+            for i in edge_start[u]..edge_start[u + 1] {
+                if edge_block[i] as usize != b {
+                    near.push((edge_block[i], if realtime { 1 + (edge_e[i] >> 32) } else { demand.edges[i].bytes as u128 }));
+                }
+            }
+        }
+        near[first..].sort_unstable_by_key(|&(o, _)| o);
+        let mut last = first;
+        for k in first..near.len() {
+            if k > first && near[last].0 == near[k].0 {
+                near[last].1 = near[last].1.saturating_add(near[k].1);
+            } else {
+                if k > first {
+                    last += 1;
+                }
+                near[last] = near[k];
+            }
+        }
+        if near.len() > first {
+            near.truncate(last + 1);
+        }
+        near_start.push(near.len());
+    }
     let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for b in 0..nb {
         let fits = |d: usize| {
@@ -2199,7 +2301,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
             let in_time = !realtime
                 || settings.deadline_s.is_some()
                 || mul_wide(block_compute[b], step_rate.num()) <= mul_wide(supply.devices[d].flops.max(1) as u128 * interval_lcm as u128, step_rate.den());
-            in_time && block_memory[b] <= mem_limit[d]
+            in_time && block_alone[b] <= mem_limit[d]
         };
         if used.iter().any(|&d| !fits(d)) {
             let devs: Vec<usize> = used.iter().copied().filter(|&d| fits(d)).collect();
@@ -2226,6 +2328,8 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         blocks,
         block_compute,
         block_memory,
+        block_alone,
+        shared,
         block_pin,
         block_sensors,
         block_devices,
@@ -2238,6 +2342,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_dist,
         block_nb,
         edge_fixed,
+        edge_block,
+        near_start,
+        near,
         edge_start,
         limit: settings.exhaustive_limit,
         interval,
@@ -2400,7 +2507,25 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     }
     let nd = ctx.supply.devices.len();
     // every candidate built with the given shares of the compute per device
+    // position of every block in every order
+    let pos: Vec<Vec<usize>> = orders
+        .iter()
+        .map(|(_, o)| {
+            let mut p = vec![0; nb];
+            for (i, &b) in o.iter().enumerate() {
+                p[b] = i;
+            }
+            p
+        })
+        .collect();
+    let built: core::cell::RefCell<Vec<(Vec<u128>, bool)>> = core::cell::RefCell::new(Vec::new());
     let build = |weight: &[u128], sized: &str, cands: &mut Vec<Candidate>| {
+        // the same shares again would give the same candidates again
+        let shares = (weight.to_vec(), ctx.by_count.get());
+        if built.borrow().contains(&shares) {
+            return;
+        }
+        built.borrow_mut().push(shares);
         for (oname, order) in &orders {
             let mut rev = order.clone();
             rev.reverse();
@@ -2418,7 +2543,7 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             // halving along the order with the fewest bytes across at each level, and along each order alone
             for only in core::iter::once(None).chain((0..orders.len()).map(Some)) {
                 for later in [false, true] {
-                    if let Some(mut a) = bisect(ctx, &orders, devs, weight, only, later) {
+                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later) {
                         ctx.repair(&mut a);
                         if pinned_ok(&a) {
                             if let Some(o) = ctx.key(&a) {
@@ -2534,20 +2659,36 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
         // on the first that still has room), so that a later rule is named when the memory can be kept.
         let mut by_memory: Vec<usize> = (0..nb).collect();
         by_memory.sort_by(|&x, &y| ctx.block_memory[y].cmp(&ctx.block_memory[x]).then(x.cmp(&y)));
+        // (with shared weights: which of them each group uses, and which each device has already)
+        let mut uses: Vec<Vec<usize>> = vec![Vec::new(); if ctx.shared.is_empty() { 0 } else { nb }];
+        for (w, (_, users)) in ctx.shared.iter().enumerate() {
+            for &b in users {
+                uses[b].push(w);
+            }
+        }
         for most_room in [true, false] {
             let mut room: Vec<u64> = ctx.mem_limit.clone();
+            let mut has: Vec<Vec<bool>> = vec![vec![false; ctx.shared.len()]; nd];
             let mut a = vec![ctx.used[0]; nb];
             for &b in &by_memory {
-                let allowed = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d));
+                // what the group needs on a device: its own memory and the shared weights not there yet
+                let needs = |d: usize, has: &[Vec<bool>]| -> u64 {
+                    let more = uses.get(b).map_or(0, |ws| ws.iter().filter(|&&w| !has[d][w]).fold(0u64, |x, &w| x.saturating_add(ctx.shared[w].0)));
+                    ctx.block_memory[b].saturating_add(more)
+                };
+                let allowed: Vec<usize> = ctx.used.iter().copied().filter(|&d| ctx.allowed(b, d)).collect();
+                let left = |d: usize| room[d] as i128 - needs(d, &has) as i128;
                 let pick = if most_room {
-                    allowed.max_by(|&x, &y| room[x].cmp(&room[y]).then(y.cmp(&x)))
+                    allowed.iter().copied().max_by(|&x, &y| left(x).cmp(&left(y)).then(y.cmp(&x)))
                 } else {
-                    let all: Vec<usize> = allowed.collect();
-                    all.iter().copied().find(|&d| room[d] >= ctx.block_memory[b]).or(all.first().copied())
+                    allowed.iter().copied().find(|&d| left(d) >= 0).or(allowed.first().copied())
                 };
                 if let Some(d) = pick {
                     a[b] = d;
-                    room[d] = room[d].saturating_sub(ctx.block_memory[b]);
+                    room[d] = room[d].saturating_sub(needs(d, &has));
+                    for &w in uses.get(b).into_iter().flatten() {
+                        has[d][w] = true;
+                    }
                 }
             }
             if let Some(e) = ctx.eval(&a) {
@@ -2613,7 +2754,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     // for the way to it, a device too small for any group of units) is not used: recorded, not an error
     {
         let probe = context(demand, supply, settings, all.clone(), false)?;
-        let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_memory[b] <= probe.mem_limit[d])).collect();
+        let usable: Vec<usize> = all.iter().copied().filter(|&d| (0..probe.blocks.len()).any(|b| probe.allowed(b, d) && probe.block_alone[b] <= probe.mem_limit[d])).collect();
         if usable.len() < all.len() && !usable.is_empty() {
             drop(probe);
             let mut m = match_within(demand, supply, settings, usable.clone())?;
@@ -2864,7 +3005,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             // When everything together (every unit and every value that could be received) fits the smallest
             // device, no memory limit decides anything and the matching without them would repeat the first.
-            let everything = demand.units.iter().fold(0u64, |x, u| x.saturating_add(u.memory)).saturating_add(demand.edges.iter().fold(0u64, |x, e| x.saturating_add(e.bytes)));
+            let everything = demand.units.iter().fold(0u64, |x, u| x.saturating_add(u.memory)).saturating_add(demand.edges.iter().fold(0u64, |x, e| x.saturating_add(e.bytes))).saturating_add(demand.shared.iter().fold(0u64, |x, w| x.saturating_add(w.bytes)));
             let share = |d: &SupplyDevice| (d.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
             let roomy_already = supply.devices.iter().filter(|d| d.alive).all(|d| everything <= share(d));
             m.capacity_dependent = Some(if roomy_already {
@@ -2963,6 +3104,15 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         match p.units.last_mut() {
             Some(last) if last.1 + 1 == u => last.1 = u,
             _ => p.units.push((u, u)),
+        }
+    }
+    for w in &demand.shared {
+        let mut has = vec![false; parts.len()];
+        for u in w.units.iter().flat_map(|&(a, b)| a..=b) {
+            if !has[part[u]] {
+                has[part[u]] = true;
+                parts[part[u]].memory_bytes += w.bytes;
+            }
         }
     }
     let unused_devices: Vec<usize> = (0..nd).filter(|&d| part_of_device[d] == usize::MAX).collect();
@@ -3078,6 +3228,17 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
     }
     let mut interfaces: Vec<InterfaceInfo> = Vec::new();
     let mut net_bits: Vec<Ratio> = vec![Ratio::ZERO; supply.networks.len()];
+    if !demand.sends.is_empty() {
+        for (&(a, b), x) in acc.iter_mut() {
+            for (dir, to) in [(0, b), (1, a)] {
+                for (&u, v) in x.values[dir].iter_mut() {
+                    if let Some(bytes) = demand.listed_bytes(u, to, &|w| part[w]) {
+                        *v = bytes;
+                    }
+                }
+            }
+        }
+    }
     for ((a, b), x) in acc {
         let (da, db) = (parts[a].device, parts[b].device);
         let path = supply.paths[da][db].as_ref().expect("checked by the evaluation");
@@ -3275,6 +3436,8 @@ impl Demand {
                     flux_form: f.form == crate::coupling::ExchangeForm::Flux,
                 })
                 .collect(),
+            shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
+            sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
         }
     }
 }

@@ -34,6 +34,19 @@ fn write_model(path: &Path) {
     std::fs::write(path, model(&nodes, &constants, &[4, 1, 3], false)).unwrap();
 }
 
+/// Two nodes for the runtime that make one part with two outputs: `Sinh`, and `Cosh` of its result, both read.
+fn write_model_with_two_outputs(path: &Path) {
+    let c = tensor("c", &[6, 2], &numbers(4, 12), false);
+    let nodes = [
+        node("Relu", &["x"], "r", &[]),
+        node("Sinh", &["r"], "s", &[]),
+        node("Cosh", &["s"], "k", &[]),
+        node("Add", &["s", "k"], "sum", &[]),
+        node("MatMul", &["sum", "c"], "y", &[]),
+    ];
+    std::fs::write(path, model(&nodes, &[c], &[1, 4, 6], false)).unwrap();
+}
+
 fn split(dir: &Path, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<PathBuf, dyne_split::error::SplitError> {
     let path = dir.join("model.onnx");
     write_model(&path);
@@ -70,6 +83,38 @@ fn the_command_splits_a_model_with_a_part_for_onnx_runtime() {
         assert_eq!(e.code, ErrorCode::UnsupportedOp);
         assert!(e.to_json().contains("built without ONNX Runtime"), "{}", e.to_json());
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_for_onnx_runtime_is_one_unit_at_every_grain() {
+    let dir = scratch("grain");
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let mut results = Vec::new();
+    for (k, grain) in ["element", "axis:1", "axis:2"].into_iter().enumerate() {
+        let settings = PartitionSettings { grain: dyne_split::opgrain::GrainSetting::parse(grain).unwrap(), ..PartitionSettings::default() };
+        let path = dir.join("model.onnx");
+        write_model_with_two_outputs(&path);
+        let input = settings.read_input_on(&path, Some(&devices)).unwrap();
+        let part = commands::partition(&input, &devices, &settings).unwrap();
+        assert_eq!(part.plan.fallback_blocks.len(), 1, "{grain}");
+        assert_eq!((part.plan.fallback_blocks[0].operators.join(" "), part.plan.fallback_blocks[0].nodes.len()), ("Cosh Sinh".to_string(), 2));
+        let out = dir.join(format!("out{k}"));
+        commands::write_output(&out, &input, &devices, &part).unwrap();
+        commands::verify(&out).unwrap();
+        // the units file names one unit for the 2 x 24 points of the part's two outputs
+        let units = std::fs::read_to_string(out.join("model.units")).unwrap();
+        assert!(units.lines().any(|l| l == format!("{} 48", part.plan.fallback_blocks[0].unit)), "{grain}: {units}");
+        let run = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() });
+        if cfg!(feature = "onnxruntime") {
+            let run = run.unwrap();
+            assert_eq!(run.equal_to_single, Some(true), "{grain}");
+            results.push(run.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        } else {
+            assert_eq!(run.map(|_| ()).unwrap_err().code, ErrorCode::UnsupportedOp);
+        }
+    }
+    assert!(results.windows(2).all(|w| w[0] == w[1]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

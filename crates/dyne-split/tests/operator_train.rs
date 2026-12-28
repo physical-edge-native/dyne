@@ -1,0 +1,120 @@
+//! Training a model of operators on the split of a plan (issue #561): the guarantees, the optimizers and what is
+//! sent.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-28.
+
+mod common;
+
+use common::*;
+use dyne_split::commands::{Input as Source, PartitionSettings, TrainSettings};
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::operator_train::{optimizer_state, parameters, train, train_step};
+use dyne_split::train::{Hyper, Optimizer};
+
+/// A convolution, a rectifier, a global average and a dense layer on a batch of two.
+fn model(name: &str) -> (std::path::PathBuf, Source) {
+    let constants = [tensor("w", &[3, 2, 3, 3], &numbers(1, 54), false), tensor("b", &[3], &numbers(2, 3), false), tensor("d", &[2, 3], &numbers(3, 6), false), tensor("e", &[2], &numbers(4, 2), false)];
+    let nodes = [
+        node("Conv", &["x", "w", "b"], "c", &[ints_attr("pads", &[1, 1, 1, 1])]),
+        node("Relu", &["c"], "r", &[]),
+        node("GlobalAveragePool", &["r"], "g", &[]),
+        node("Flatten", &["g"], "f", &[]),
+        node("Gemm", &["f", "d", "e"], "y", &[int_attr("transB", 1)]),
+    ];
+    let bytes = model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[Some(2), Some(2), Some(3), Some(3)] }], &["y"], false, 20);
+    let path = std::env::temp_dir().join(format!("dyne-operator-train-{}-{name}.onnx", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let source = Source::read(&path).unwrap();
+    assert!(matches!(source, Source::Operators { .. }));
+    (path, source)
+}
+
+fn settings(optimizer: &str, guarantee: &str) -> PartitionSettings {
+    let mut s = PartitionSettings::default();
+    s.optimizer = optimizer.to_string();
+    s.train_guarantee = Some(guarantee.to_string());
+    s
+}
+
+#[test]
+fn every_optimizer_and_guarantee_trains_on_the_split_with_the_bits_of_one_device() {
+    let (path, source) = model("all");
+    let run = TrainSettings { steps: 4, verify_single: true, ..TrainSettings::default() };
+    let mut results = Vec::new();
+    for optimizer in ["sgd", "momentum", "adam"] {
+        for guarantee in ["bit_exact", "deterministic"] {
+            let three = train(&source, &DeviceMapInput::from_nodes(3).unwrap(), &settings(optimizer, guarantee), &run).unwrap();
+            assert_eq!(three.verified, Some(true), "{}", three.text);
+            assert_eq!(three.losses.len(), 4);
+            let plan = &three.partitioned.plan;
+            assert_eq!((plan.task.as_str(), plan.guarantees.training.as_deref(), plan.parts.len()), ("train", Some(guarantee), 3));
+            // what went forward and back is on the interfaces, and the plan survives its file
+            assert!(plan.interfaces.iter().any(|i| i.training.is_some_and(|(f, b)| f > 0 && b > 0)), "{}", three.text);
+            // parts that only share the convolution's weights have no interface: said in the plan, with the bytes
+            let apart = plan.decisions.iter().filter(|d| d.rule == "REQ-AI-2" && d.evidence.iter().any(|(k, v)| k == "backward_bytes" && v != "0")).count();
+            assert_eq!(apart, three.text.matches("have no interface and exchange").count());
+            assert!(apart > 0, "{}", three.text);
+            assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
+            // one device ends with the same parameters
+            let one = train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings(optimizer, guarantee), &run).unwrap();
+            assert_eq!(one.parameters_sha256, three.parameters_sha256);
+            assert_eq!(one.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(), three.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>());
+            if guarantee == "deterministic" {
+                assert!(three.text.contains("loss 0e0 relative, parameters 0e0 relative L2"), "{}", three.text);
+            }
+            results.push(three.parameters_sha256);
+        }
+    }
+    // the guarantee does not change the result here, the optimizer does
+    assert_eq!((results[0] == results[1], results[2] == results[3], results[4] == results[5]), (true, true, true));
+    assert!(results[0] != results[2] && results[2] != results[4] && results[0] != results[4]);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn training_lowers_the_loss_and_the_optimizers_follow_their_rules() {
+    let (path, source) = model("rules");
+    let run = TrainSettings { steps: 60, rate: dyne_split::rational::Rational::new(1, 10).unwrap(), ..TrainSettings::default() };
+    let report = train(&source, &DeviceMapInput::from_nodes(2).unwrap(), &settings("sgd", "bit_exact"), &run).unwrap();
+    assert!(report.losses[59] < 0.7 * report.losses[0], "{:?}", report.losses);
+    assert_eq!(report.verified, None);
+
+    let Source::Operators { graph: g, .. } = &source else { unreachable!() };
+    let data = |v: usize, seed| dyne_split::onnx_run::Tensor { name: String::new(), dtype: dyne_split::onnx_run::Dtype::F32, dims: g.values[v].dims.clone(), data: numbers(seed, g.values[v].len()).iter().map(|&x| x as f32 as f64).collect() };
+    let (x, t) = (data(g.inputs[0], 7), data(g.outputs[0], 8));
+    let before = parameters(g);
+    let step = |optimizer| train_step(g, &[x.clone()], &[t.clone()], 0.1, &Hyper::default(), &optimizer_state(g, optimizer)).unwrap();
+    // plain descent is the operators' own step; momentum's first step is the same, from a velocity of zero
+    let (sgd, _) = step(Optimizer::Sgd);
+    assert!(sgd.same_bits(&dyne_split::oprun::sgd_step(g, &[x.clone()], &[t.clone()], 0.1).unwrap()));
+    let (momentum, state) = step(Optimizer::Momentum);
+    assert!(momentum.same_bits(&sgd));
+    assert_eq!(state.first.as_ref().unwrap().layers[0].w, sgd.gradients[0].data);
+    // Adam's first step moves every parameter by the rate, against the sign of its gradient
+    let (adam, _) = step(Optimizer::Adam);
+    for (k, b) in before.iter().enumerate() {
+        for (i, &p) in b.data.iter().enumerate() {
+            let g = adam.gradients[k].data[i];
+            if g.abs() > 1e-4 {
+                assert!((adam.updated[k].data[i] - (p - 0.1 * g.signum())).abs() < 1e-4, "parameter {k}, element {i}");
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn what_cannot_be_trained_is_an_error() {
+    let (path, source) = model("errors");
+    let devices = DeviceMapInput::from_nodes(2).unwrap();
+    let code = |s: &PartitionSettings, r: &TrainSettings| train(&source, &devices, s, r).unwrap_err().code.as_str().to_string();
+    let mut batch = settings("sgd", "bit_exact");
+    batch.batch = 3;
+    assert_eq!(code(&batch, &TrainSettings::default()), "E_BAD_INPUT");
+    batch.batch = 2;
+    train(&source, &devices, &batch, &TrainSettings::default()).unwrap();
+    assert_eq!(code(&settings("sgd", "bit_exact"), &TrainSettings { steps: 0, ..TrainSettings::default() }), "E_BAD_INPUT");
+    let small = DeviceMapInput::from_yaml("networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 512}\n  - {id: b, class: mcu, memory_bytes: 512}\n").unwrap();
+    assert_eq!(train(&source, &small, &settings("adam", "bit_exact"), &TrainSettings::default()).unwrap_err().code.as_str(), "E_INFEASIBLE_MEMORY");
+    std::fs::remove_file(path).unwrap();
+}

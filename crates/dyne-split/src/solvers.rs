@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 
 use crate::error::SplitError;
 use crate::exec::VertexModel;
-use crate::problem_file::{Initial, ProblemFile};
+use crate::problem_file::ProblemFile;
 use crate::rational::Rational;
 use crate::template::Boundary;
 
@@ -52,10 +52,10 @@ enum Step {
 pub struct GridSolver {
     step: Step,
     dims: [usize; 3],
-    grid: Vec<u32>,
     ndim: usize,
     boundary: Boundary,
-    initial: Initial,
+    /// The values before the first step, one per grid point.
+    initial: Vec<f64>,
     /// Per axis: `r_a`, `s` or `C_a`; for the fourth-order step `K` in `k[0]`; for the pair the driven field's `r`.
     k: [f64; 3],
     /// Upwind: the upstream neighbour is the upper one (the flow runs in the negative direction).
@@ -77,6 +77,7 @@ impl GridSolver {
         let inst = &file.instance;
         // an unstable problem is not run (REQ-ST-2)
         crate::template::check_stability(&file.template(), inst, false)?;
+        crate::template::whole_steps_only(&file.template(), inst)?;
         if inst.solid.is_some() {
             return Err(unsupported("solid cells"));
         }
@@ -101,10 +102,9 @@ impl GridSolver {
         let mut s = GridSolver {
             step: Step::Diffusion,
             dims: [0; 3],
-            grid: inst.grid.clone(),
             ndim,
             boundary: inst.boundary,
-            initial: file.initial,
+            initial: file.initial_state()?,
             k: [0.0; 3],
             flow_negative: inst.flow_negative,
             source_r: 0.0,
@@ -209,7 +209,7 @@ impl VertexModel for GridSolver {
     type State = (f64, f64);
 
     fn init(&self, v: usize) -> (f64, f64) {
-        (self.initial.value(&self.grid, self.coords(v % self.points())), 0.0)
+        (self.initial[v % self.points()], 0.0)
     }
 
     fn value(&self, _v: usize, s: &(f64, f64)) -> f64 {

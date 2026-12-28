@@ -1264,6 +1264,19 @@ pub struct StabilityCheck {
     pub max_substeps: u32,
 }
 
+/// For a run that takes whole steps everywhere: `E_MODE_UNSUPPORTED` when places of the instance need small steps
+/// of their own ([`substeps`]); with whole steps such a run would not be stable. Those problems run with
+/// [`crate::multirate_run`].
+pub fn whole_steps_only(template: &Template, instance: &ProblemInstance) -> Result<(), crate::error::SplitError> {
+    if !instance.local_time_steps {
+        return Ok(());
+    }
+    match check_stability(template, instance, true)?.max_substeps {
+        1 => Ok(()),
+        m => Err(crate::error::SplitError::mode_unsupported("exact", format!("some places need {m} small steps within one step (local_time_steps), and this run takes whole steps only: multirate_run is for them"))),
+    }
+}
+
 /// How many small steps each grid point of each field takes within one step when the instance allows local time
 /// steps: `substeps[field][grid point]`. A place where a stability condition `value <= limit` does not hold with
 /// the whole time step is a fast place; every fast place of a field takes the same number `m` of steps of

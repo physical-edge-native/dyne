@@ -66,13 +66,14 @@ Choices marked *provisional* wait for the maintainer.
   state and step.
 - The run is a simulation in one process. Nothing here was measured on boards; real delays, real radio loss and
   the cost of sending a save are outside it.
-- Suspended units cover units pinned to a device and units that need a sensor (with their constraint groups and
-  raw-data couplings), for a coupling graph given directly. Units that miss a deadline or need the cloud are not
-  suspended yet, and `dyne verify` does not read a plan with suspended units yet.
+- Suspended units cover units pinned to a device, units that need a sensor (with their constraint groups and raw-data
+  couplings) and, in the realtime mode, units that no device finishes within the deadline (`deadline`) or that only a
+  cloud device finishes to which the way is too slow (`cloud`). Only for a coupling graph given directly.
 - The loss of the global component's actor alone is run for an iterated solve (`dyne run --runtime` on a poisson
   problem); the step-by-step run (`HealRun`) only tracks it (`W_DEGRADED` from the notice to the switch).
 - In the realtime mode the built-in solvers (heat, wave, vibration, lattice Boltzmann) use the last value that has
   arrived, with the latency of each way; a carried quantity (`advection_upwind`) and the stand-in update of a graph
   still take every message as in time.
 - A problem with a voxel file does not run under self-healing.
-- One loss at a time is prepared for. A second loss while the global component is away stops the run.
+- One loss at a time is prepared for. After a second loss a plan is made at that moment, which only a coupling graph
+  given directly can do with units left waiting; otherwise the run stops with `E_NO_FALLBACK`.

@@ -371,3 +371,130 @@ fn an_absent_robot_suspends_its_units_and_leaves_the_cloud_placement_alone() {
     assert_eq!(of(&plan, 0).as_deref(), Some("box"));
     assert!(plan.decisions.iter().any(|d| d.rule == "W_DEGRADED"));
 }
+
+/// Units that only the cloud device finishes in time. While it is there, a slow one is on it and a fast one, whose
+/// couplings cannot wait for the way, is suspended (`cloud`). When it is lost, the slow one waits too (`deadline`),
+/// and the global component is away; when it is back, both go on.
+#[test]
+fn units_that_no_device_finishes_in_time_wait_until_one_can() {
+    use dyne_split::coupling::FieldRole;
+    let rate = Rational::new(10, 1).unwrap();
+    // 0..3: the site's light chain; 3: heavy, slow couplings; 4: heavy, fast couplings; 5: the global component
+    let mut units: Vec<Unit> = (0..5).map(|u| Unit::new(u, 0, 1_000, 64, rate)).collect();
+    units[0].pin = Some("gate".to_string());
+    units[3].compute = 10_000_000_000;
+    units[4].compute = 10_000_000_000;
+    units.push(Unit::new(5, 1, 10_000_000_000, 64, rate));
+    let mut couplings = Vec::new();
+    for (a, b, tenths) in [(0u64, 1u64, 10u128), (1, 2, 10), (2, 3, 100), (2, 4, 1), (2, 5, 100)] {
+        for (x, y) in [(a, b), (b, a)] {
+            couplings.push(Coupling::new(x, y, Rational::new(1, 4).unwrap(), Timescale::Seconds(Rational::new(tenths, 10).unwrap()), Kind::Info, 8));
+        }
+    }
+    let mut global = Field::new(1, Reach::Finite { hops: 1 });
+    global.role = FieldRole::Global;
+    let graph = CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 }), global], units, couplings).unwrap();
+    let input = Input::Graph { graph: graph.clone() };
+    let devices = DeviceMapInput::from_yaml("networks:\n  - {id: uplink, kind: wired, latency_s: 0.05, devices: [gate, far]}\ndevices:\n  - {id: gate, class: cpu}\n  - {id: far, class: gpu, location: cloud}\n").unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.mode = "realtime".to_string();
+    settings.set("deadline_s", "0.1").unwrap();
+    settings.allow_suspended = true;
+    let heal = HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, allow_suspended: true, ..HealSettings::default() };
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let waiting = |plan: &dyne_split::plan::PartitionPlan| plan.suspended.iter().map(|s| (s.0, s.1.clone())).collect::<Vec<_>>();
+    let named = |list: &[(u64, &str)]| list.iter().map(|&(u, r)| (u, r.to_string())).collect::<Vec<_>>();
+    let plan = prepared.partitioned.plan.clone();
+    assert_eq!(waiting(&plan), named(&[(4, "cloud")]));
+    assert_eq!(plan.global.as_ref().map(|g| g.device.as_str()), Some("far"));
+    assert!(plan.parts.iter().any(|p| p.device == "far" && p.units == [(3, 3)]), "{}", plan.to_json());
+    // prepared for the loss of the cloud device
+    let f = prepared.fallbacks.iter().find(|f| f.failed_device == "far").unwrap_or_else(|| panic!("{:?}", prepared.single_points));
+    let without = &f.partitioned.plan;
+    assert_eq!(waiting(without), named(&[(3, "deadline"), (4, "deadline"), (5, "global")]));
+    assert!(without.global_lost());
+    assert_eq!(without.kind, plan.kind);
+    without.verify(&f.partitioned.demand).unwrap();
+    assert_eq!(&dyne_split::plan::PartitionPlan::from_json(&without.to_json()).unwrap(), without);
+
+    let clock = MockClock::new();
+    let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings)))
+        .unwrap()
+        .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)))
+        .with_matcher(dyne_split::heal::matcher_of(&settings));
+    let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
+        while run.next_step() < until {
+            run.step().unwrap();
+            clock.advance_ms(10);
+        }
+    };
+    go(&mut run, 10);
+    assert_eq!(run.state(), [10.0, 10.0, 10.0, 10.0, 0.0, 10.0]);
+    run.lose("far");
+    go(&mut run, 80);
+    assert_eq!(waiting(run.plan()), named(&[(3, "deadline"), (4, "deadline"), (5, "global")]));
+    assert_eq!(&run.state()[..3], [80.0; 3]);
+    assert_eq!(run.state()[4], 0.0);
+    let held = (run.state()[3], run.state()[5]);
+    assert!(run.stats().degraded.iter().any(|d| d.reason == "no_global" && d.until_step.is_none()));
+    go(&mut run, 90);
+    assert_eq!((run.state()[3], run.state()[5]), held);
+    run.bring_back("far");
+    go(&mut run, 140);
+    assert_eq!(waiting(run.plan()), named(&[(4, "cloud")]));
+    assert!(run.state()[3] > held.0 && run.state()[5] > held.1);
+    let open: Vec<_> = run.stats().degraded.iter().filter(|d| d.until_step.is_none()).map(|d| (d.reason.as_str(), d.units.clone())).collect();
+    assert_eq!(open, [("suspended", vec![4])]);
+}
+
+/// A second loss while the global component is away: the run goes on degraded, and a unit that only the second
+/// device could take waits too. Everything is taken up again when the devices are back.
+#[test]
+fn a_second_loss_while_the_global_component_is_away_does_not_stop_the_run() {
+    let graph = with_a_global_unit();
+    let input = Input::Graph { graph: graph.clone() };
+    let yaml = "networks:\n  - {id: cable, kind: wired, devices: [a, b, c, far]}\ndevices:\n  - {id: a, class: cpu, memory_bytes: 1000000}\n  - {id: b, class: cpu, memory_bytes: 1000000}\n  - {id: c, class: cpu, memory_bytes: 1000000}\n  - {id: far, class: gpu, location: cloud}\n";
+    let devices = DeviceMapInput::from_yaml(yaml).unwrap();
+    let mut settings = PartitionSettings::default();
+    settings.matcher.parts = dyne_split::matching::Parts::Auto;
+    for (recovery, second) in [(Recovery::None, "b"), (Recovery::Rollback, "b"), (Recovery::Rollback, "a")] {
+        let heal = HealSettings { recovery: Some(recovery), checkpoint_interval: 5, allow_no_fallback: true, ..HealSettings::default() };
+        let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+        assert_eq!(prepared.partitioned.plan.global.as_ref().map(|g| g.device.as_str()), Some("far"));
+        let clock = MockClock::new();
+        let stepper = CountingStepper::new(&Demand::from_graph(&graph)).unwrap();
+        let mut run = HealRun::new(prepared, devices.clone(), heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings)))
+            .unwrap()
+            .with_suspension(graph.clone(), Box::new(|g, d| partition(&Input::Graph { graph: g.clone() }, d, &settings)));
+        let go = |run: &mut HealRun<MockClock, CountingStepper>, until: u64| {
+            for _ in 0..2_000 {
+                if run.next_step() >= until {
+                    return;
+                }
+                run.step().unwrap_or_else(|e| panic!("{recovery:?}, then {second}: {}", e.to_json()));
+                clock.advance_ms(10);
+            }
+            panic!("the run never went on");
+        };
+        go(&mut run, 10);
+        run.lose("far");
+        go(&mut run, 60);
+        assert!(run.plan().global_lost());
+        run.lose(second);
+        go(&mut run, 120);
+        let wired = if second == "b" { 7 } else { 0 };
+        let mut waiting: Vec<(u64, &str)> = run.plan().suspended.iter().map(|s| (s.0, s.1.as_str())).collect();
+        waiting.sort();
+        let mut expected = vec![(wired, "pinned"), (8, "global")];
+        expected.sort();
+        assert_eq!(waiting, expected, "{recovery:?}, then {second}");
+        assert!((0..8).filter(|&u| u != wired as usize).all(|u| run.state()[u] == 120.0), "{:?}", run.state());
+        run.plan().verify(&Demand::from_graph(&graph)).unwrap();
+        run.bring_back(second);
+        run.bring_back("far");
+        go(&mut run, 180);
+        assert!(run.plan().suspended.is_empty() && run.plan().global.is_some());
+        assert!(run.stats().degraded.iter().all(|d| d.until_step.is_some()));
+    }
+}

@@ -89,6 +89,7 @@ impl MixedDiffusion {
         if inst.solid.is_some() {
             return Err(no("solid cells"));
         }
+        crate::template::whole_steps_only(&file.template(), inst)?;
         let c = inst.coefficients.get("alpha").ok_or_else(|| SplitError::bad_input("coefficients.alpha", "this coefficient is required"))?;
         if c.values.is_some() {
             return Err(no("a coefficient given per place"));

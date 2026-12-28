@@ -539,7 +539,7 @@ fn the_statistics_of_a_run_as_a_file() {
     let printed = ok(&["run", s(&out), "--steps", "7", "--verify-single", "--stats", s(&stats)]);
     let json = read(&stats);
     assert!(json.starts_with("{\"equal_to_single\":true,\"interfaces\":[{\"bytes_per_exchange\":") && json.ends_with("\"}\n"), "{json}");
-    assert!(json.contains(",\"steps\":7,\"values\":["));
+    assert!(json.contains(",\"steps\":7,\"traffic\":{\"networks\":["));
     // the file states what the command printed: the digest, and every interface's exchanges
     let sha = printed.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
     assert!(json.contains(&format!("\"values_sha256\":\"{sha}\"")));
@@ -767,6 +767,18 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     let json = read(&stats);
     assert!(json.starts_with("{\"equal_to_single\":true,\"interfaces\":[{\"bytes_per_exchange\":") && json.contains("\"steps\":60,"), "{json}");
     assert_eq!(json.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').count(), 64);
+    // with a file of initial values the mixed run starts from it: insulated walls keep its sum
+    let start: Vec<f64> = (0..64).map(|p| ((p * 29 + 5) % 64) as f64 / 8.0).collect();
+    let bytes: Vec<u8> = start.iter().flat_map(|x| x.to_le_bytes()).collect();
+    std::fs::write(dir.join("start.f64"), &bytes).unwrap();
+    let named = dir.join("named.toml");
+    std::fs::write(&named, format!("{}\n[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", read(&heat), dyne_split::sha256::sha256_hex(&bytes))).unwrap();
+    let from_file = dir.join("from-file");
+    ok(&["partition", s(&named), "--devices", "4", "-o", s(&from_file)]);
+    ok(&["replace", s(&from_file), "--part", "2", "--solver", s(&solver)]);
+    ok(&["run", s(&from_file), "--verify-single", "--stats", s(&stats)]);
+    let sum: f64 = read(&stats).split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse::<f64>().unwrap()).sum();
+    assert!((sum - start.iter().sum::<f64>()).abs() < 1e-10, "{sum}");
     // wrong uses
     let artifact = out.join("parts").join("part-0000.json");
     fails(&["replace", s(&out), "--part", "2", "--solver", s(&solver), "--artifact", s(&artifact)], "E_BAD_INPUT");
@@ -821,5 +833,97 @@ fn initial_values_from_a_file_go_with_the_problem() {
     let none = dir.join("none");
     fails(&["partition", s(&heat), "--devices", "3", "-o", s(&none)], "E_BAD_INPUT");
     assert!(!none.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The value of `key` in one line of JSON whose keys are in alphabetical order: the text up to the next key.
+fn between<'a>(json: &'a str, from: &str, to: &str) -> &'a str {
+    json.split(from).nth(1).unwrap_or_else(|| panic!("{from} in {json}")).split(to).next().unwrap()
+}
+
+#[test]
+fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iterations() {
+    let dir = scratch("solve");
+    let poisson = dir.join("poisson.toml");
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let stats = dir.join("stats.json");
+    let solve = |name: &str, set: &[&str]| -> (String, String) {
+        let out = dir.join(name);
+        let mut args = vec!["partition", s(&poisson), "--devices", "4", "-o", s(&out)];
+        args.extend(set.iter().flat_map(|x| ["--set", x]));
+        ok(&args);
+        ok(&["verify", s(&out)]);
+        (ok(&["run", s(&out), "--verify-single", "--stats", s(&stats)]), read(&stats))
+    };
+    let iterations = |json: &str| between(json, "\"iterations\":", ",").parse::<u64>().unwrap();
+    let (printed, usual) = solve("usual", &[]);
+    assert!(printed.contains(" iterations) bit for bit: yes") && printed.contains("without its correction: "), "{printed}");
+    assert!(usual.contains("\"solve\":{\"converged\":true,") && usual.contains("\"global\":true"), "{usual}");
+    // the global component saves iterations, and its messages are counted: 4 summaries at every residual check
+    let without: u64 = between(&usual, "\"without_global\":{\"converged\":true,\"iterations\":", "}").parse().unwrap();
+    assert!(iterations(&usual) < without, "{usual}");
+    let sweeps: u64 = between(&usual, "\"sweeps\":", ",").parse().unwrap();
+    assert_eq!(sweeps + 1, iterations(&usual));
+    assert_eq!(between(&usual, "\"summaries\":", ","), (4 * iterations(&usual)).to_string());
+    assert!(between(&usual, "\"traffic\":", ",\"values\":").contains("\"summary\":\"") && !between(&usual, "\"traffic\":", ",\"values\":").ends_with("\"summary\":\"0/1\""), "{usual}");
+    // a smaller tolerance takes more iterations and is the plan's; the settings change the plan's settings hash
+    let (_, close) = solve("close", &["solve_tolerance=1e-10"]);
+    assert!(iterations(&close) > iterations(&usual) && close.contains("\"tolerance\":1e-10"), "{close}");
+    let (one, other) = (read(&dir.join("usual").join("plan.json")), read(&dir.join("close").join("plan.json")));
+    assert!(other.contains("\"tolerance\":\"1/10000000000\""), "{other}");
+    assert_ne!(between(&one, "\"config_sha256\":\"", "\""), between(&other, "\"config_sha256\":\"", "\""));
+    // too few exchanges: the run says it did not converge, and fails when it is to be verified
+    let few = dir.join("few");
+    ok(&["partition", s(&poisson), "--devices", "4", "--set", "solve_max_exchanges=5", "-o", s(&few)]);
+    assert!(ok(&["run", s(&few), "--stats", s(&stats)]).contains("within the plan's tolerance: NO"));
+    assert!(read(&stats).contains("\"solve\":{\"converged\":false,"));
+    assert!(!dyne(&["run", s(&few), "--verify-single"]).status.success());
+    // values that mean nothing, a problem that is not solved by iteration, and a split without an interface
+    let none = dir.join("none");
+    for set in ["solve_tolerance=0", "solve_tolerance=1", "solve_tolerance=x", "solve_max_exchanges=0"] {
+        fails(&["partition", s(&poisson), "--devices", "4", "--set", set, "-o", s(&none)], "E_BAD_INPUT");
+    }
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    fails(&["partition", s(&heat), "--devices", "2", "--set", "solve_tolerance=1e-8", "-o", s(&none)], "E_BAD_INPUT");
+    fails(&["partition", s(&poisson), "--devices", "1", "--set", "solve_tolerance=1e-8", "-o", s(&none)], "E_MODE_UNSUPPORTED");
+    // a heat run in the exact mode sends what its plan states, class by class
+    let out = dir.join("heat");
+    ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+    ok(&["run", s(&out), "--steps", "7", "--stats", s(&stats)]);
+    let planned = read(&out.join("plan.json"));
+    let measured = read(&stats);
+    let measured = between(&measured, "\"traffic\":", ",\"values\":");
+    assert!(measured.contains("\"interface\":\"") && planned.contains(&format!("\"traffic\":{measured}")), "{measured}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn places_that_need_small_steps_get_them_in_the_run() {
+    let dir = scratch("local-steps");
+    let rod = dir.join("rod.toml");
+    // six places conduct 15 times better than the rest: a whole step there is three times the stable one
+    let alpha: Vec<&str> = (0..24).map(|p| if (9..15).contains(&p) { "1.5" } else { "0.1" }).collect();
+    let text = format!("[problem]\nkind = \"heat\"\ngrid = [24]\nspacing = 1\ndt = 1\nsteps = 200\nlocal_time_steps = true\n\n[coefficients]\nalpha = {{ values = [{}] }}\n", alpha.join(", "));
+    std::fs::write(&rod, &text).unwrap();
+    let (out, stats) = (dir.join("out"), dir.join("stats.json"));
+    ok(&["partition", s(&rod), "--devices", "3", "-o", s(&out)]);
+    assert!(read(&out.join("plan.json")).contains("multirate-local-cfl"));
+    let printed = ok(&["run", s(&out), "--verify-single", "--stats", s(&stats)]);
+    assert!(printed.contains("local time steps: 6 of 24 places take 3 small steps within one step"), "{printed}");
+    assert!(printed.trim_end().ends_with("bit for bit: yes"), "{printed}");
+    let json = read(&stats);
+    assert!(json.contains("\"substeps\":3,"), "{json}");
+    // insulated ends: the heat stays (8 places started at 1), and a stable step makes no new extreme
+    let values: Vec<f64> = between(&json, "\"values\":[", "]").split(',').map(|x| x.parse().unwrap()).collect();
+    assert!((values.iter().sum::<f64>() - 8.0).abs() < 1e-12, "{values:?}");
+    assert!(values.iter().all(|v| (0.0..=1.0).contains(v)), "{values:?}");
+    // the runs that take whole steps only refuse the problem instead of running it unstably
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+    fails(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED");
+    // without the permission the problem is not split at all
+    let plain = dir.join("plain.toml");
+    std::fs::write(&plain, text.replace("local_time_steps = true\n", "")).unwrap();
+    fails(&["partition", s(&plain), "--devices", "3", "-o", s(&dir.join("none"))], "E_UNSTABLE");
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -251,6 +251,7 @@ fn unit_step(l: &Layout<'_>, v: usize, u: f64, own: Option<&Network>, flux: &mut
 pub fn run_mixed_single(instance: &ProblemInstance, initial: &[f64], part_of_unit: &[usize], solvers: &[Option<Network>], steps: u64) -> SplitResult<Vec<Vec<f64>>> {
     let made = crate::entries::builtin("heat", instance)?;
     crate::template::check_stability(&crate::entries::builtin_template("heat").expect("built in"), instance, true)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template("heat").expect("built in"), instance)?;
     let l = layout(instance, &made)?;
     check_inputs(l.n, initial, part_of_unit, solvers)?;
     let mut cur = initial.to_vec();
@@ -287,6 +288,7 @@ pub struct MixedRun {
 pub fn run_mixed(instance: &ProblemInstance, initial: &[f64], part_of_unit: &[usize], solvers: &[Option<Network>], steps: u64) -> SplitResult<MixedRun> {
     let made = crate::entries::builtin("heat", instance)?;
     crate::template::check_stability(&crate::entries::builtin_template("heat").expect("built in"), instance, true)?;
+    crate::template::whole_steps_only(&crate::entries::builtin_template("heat").expect("built in"), instance)?;
     let l = layout(instance, &made)?;
     check_inputs(l.n, initial, part_of_unit, solvers)?;
     let parts = solvers.len();
@@ -472,25 +474,25 @@ pub fn compensated_sum(values: &[f64]) -> f64 {
 pub fn run_dir(dir: &Path, steps: Option<u64>, verify_single: bool) -> SplitResult<Option<MixedReport>> {
     let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
     let Some(solvers) = solvers(dir, &plan)? else { return Ok(None) };
-    let file = crate::problem_file::parse(&read_text(&dir.join("problem.toml"))?).map_err(SplitError::from)?;
+    let file = crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?;
     let n: usize = file.instance.grid.iter().map(|&g| g as usize).product();
-    let g = |a: usize| file.instance.grid.get(a).copied().unwrap_or(1) as usize;
     let made = crate::entries::builtin("heat", &file.instance)?;
     // initial values per grid point, then per unit
+    let start = file.initial_state()?;
     let mut initial = vec![0.0f64; made.graph.len()];
     for p in 0..n {
         if let Some(u) = made.unit_of[0][p] {
-            initial[u as usize] = file.initial.value(&file.instance.grid, [p % g(0), p / g(0) % g(1), p / (g(0) * g(1))]);
+            initial[u as usize] = start[p];
         }
     }
     let part_of_unit = plan.part_of_units(made.graph.len())?;
     let steps = steps.unwrap_or(file.steps);
     let run = run_mixed(&file.instance, &initial, &part_of_unit, &solvers, steps)?;
-    let start = compensated_sum(&initial);
+    let start_sum = compensated_sum(&initial);
     let mut drift = 0.0f64;
     for s in &run.states {
-        let d = (compensated_sum(s) - start).abs();
-        drift = drift.max(if start != 0.0 { d / start.abs() } else { d });
+        let d = (compensated_sum(s) - start_sum).abs();
+        drift = drift.max(if start_sum != 0.0 { d / start_sum.abs() } else { d });
     }
     let equal = if verify_single { Some(run_mixed_single(&file.instance, &initial, &part_of_unit, &solvers, steps)?.iter().zip(&run.states).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()))) } else { None };
     let values = run.states.last().cloned().unwrap_or(initial);

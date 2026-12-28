@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
-//!      [--places NXxNYxNZ | --places-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
+//!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
 //!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
 //!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
 //!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
@@ -14,7 +14,15 @@
 //! a mesh with their edges, the positions of an image's patches, or any other places); one of the two is
 //! required. A `heat` problem (`.toml`): the original model is one explicit step of the
 //! solver, read off by running the single-device solver on unit inputs; the places, their positions and their
-//! couplings are the problem's coupling graph.
+//! couplings are the problem's coupling graph. An ONNX model (`.onnx`) with places like a network's: it is known
+//! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
+//! dyne_export.pairs` writes one by running the model in ONNX Runtime).
+//!
+//! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
+//! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
+//! ([`Elements::from_text`]).
+//!
+//! **The data file** is text or a NumPy array file, by its content ([`Data::from_bytes`]).
 //!
 //! **The output directory** holds `plan.json` ([`Converted::plan_json`]), a description and a weights file per
 //! part, `global.json` (unless the global model was forbidden), `neighbors.json`, `resource.yaml`, `device.yaml`,
@@ -31,15 +39,15 @@ use crate::device_map::DeviceMapInput;
 use crate::error::{SplitError, SplitResult, StagedDir};
 use crate::num::Format;
 use crate::rational::Rational;
-use crate::sn::{convert, Converted, Data, Distribution, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
+use crate::sn::{convert, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 15] =
-    ["--places-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 16] =
+    ["--places-file", "--elements-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 1] = ["--recurrent"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--places NXxNYxNZ | --places-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--places NXxNYxNZ | --places-file FILE] [--elements-file FILE] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -120,6 +128,8 @@ pub struct Arguments {
     pub places: Option<[usize; 3]>,
     /// The path of `--places-file`: a declaration of places ([`Places::from_text`]).
     pub places_file: Option<String>,
+    /// The path of `--elements-file`: the place of every element ([`Elements::from_text`]).
+    pub elements_file: Option<String>,
     /// The path of `--data`, read by [`partition`] once the number of places is known.
     pub data_file: Option<String>,
 }
@@ -142,6 +152,9 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     }
     if let Some(v) = option("--max-steps") {
         s.max_steps = whole("--max-steps", &v)?;
+    }
+    if let Some(v) = option("--batch") {
+        s.batch = whole("--batch", &v)?;
     }
     if let Some(v) = option("--summary-dim") {
         s.summary_dim = whole("--summary-dim", &v)?;
@@ -187,7 +200,7 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     if places.is_some() && places_file.is_some() {
         return Err(bad("--places-file", "--places and --places-file: give one of the two"));
     }
-    Ok(Arguments { settings: s, places, places_file, data_file })
+    Ok(Arguments { settings: s, places, places_file, elements_file: option("--elements-file"), data_file })
 }
 
 /// One explicit step of the built-in heat solver as a linear model: the single-device solver run for one step on
@@ -218,15 +231,20 @@ pub fn heat_step(instance: &crate::template::ProblemInstance) -> SplitResult<Lin
 /// The original model and the places of an input (see the module's description). `E_MODE_UNSUPPORTED` for an
 /// input that has neither.
 pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places>) -> SplitResult<(Original, Places, &'static str)> {
+    let given = || match (declared.clone(), grid) {
+        (Some(p), _) => Ok(p),
+        (None, Some(shape)) => Places::grid(shape, 1.0),
+        (None, None) => Err(bad("--places", "a network's places are not in its file: give a grid (--places 8x8) or a declaration of places (--places-file FILE)")),
+    };
     match input {
         Input::Network { bytes } => {
             let net = crate::dense::Network::from_mlp(&*crate::commands::load_network(bytes, "model")?)?;
-            let places = match (declared, grid) {
-                (Some(p), _) => p,
-                (None, Some(shape)) => Places::grid(shape, 1.0)?,
-                (None, None) => return Err(bad("--places", "a network's places are not in its file: give a grid (--places 8x8) or a declaration of places (--places-file FILE)")),
-            };
-            Ok((Original::Network(net), places, "neural"))
+            Ok((Original::Network(net), given()?, "neural"))
+        }
+        // known through the pairs in the data; only the numbers of its inputs and outputs are read here
+        Input::Operators { graph, .. } => {
+            let count = |ids: &[usize]| ids.iter().map(|&v| graph.values[v].len()).sum();
+            Ok((Original::Recorded { format: graph.format, inputs: count(&graph.inputs), outputs: count(&graph.outputs) }, given()?, "neural"))
         }
         Input::Problem { file, .. } if file.kind == "heat" => {
             if grid.is_some() || declared.is_some() {
@@ -236,31 +254,67 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
             Ok((Original::Linear(heat_step(&file.instance)?), Places::from_coupling_graph(&graph)?, "classical"))
         }
         Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the heat solver or a network; the equation {:?} is not converted", file.kind))),
-        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm) or a heat problem (.toml)")),
+        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a heat problem (.toml)")),
     }
 }
 
 /// `dyne partition --ai-mode structure-native`, without writing anything. `base` is the directory `--data` is
 /// relative to.
 pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
-    let declared = match &arguments.places_file {
-        Some(path) => Some(Places::from_text(&std::fs::read_to_string(path).map_err(|e| SplitError::io(Path::new(path), &e))?)?),
-        None => None,
-    };
+    let declared = arguments.places_file.as_ref().map(|path| Places::from_text(&read_text(path)?)).transpose()?;
     let (model, places, solver) = original(input, arguments.places, declared)?;
     let mut settings = arguments.settings.clone();
     settings.matcher = matcher.clone();
     settings.solver = solver.to_string();
+    if let Some(path) = &arguments.elements_file {
+        settings.elements = Some(Elements::from_text(&read_text(path)?)?);
+    }
     if let Some(path) = &arguments.data_file {
-        let text = std::fs::read_to_string(path).map_err(|e| SplitError::io(Path::new(path), &e))?;
-        let (values_in, values_out) = model.values_per_place(places.len())?;
-        settings.data = Data::from_text(&text, places.len() * values_in, places.len() * values_out)?;
+        let (inputs, outputs) = model.elements()?;
+        settings.data = read_data(path, inputs, outputs)?;
     }
     convert(&model, &places, devices, &settings)
 }
 
+fn read_text(path: &str) -> SplitResult<String> {
+    std::fs::read_to_string(path).map_err(|e| SplitError::io(Path::new(path), &e))
+}
+
+fn read_data(path: &str, inputs: usize, outputs: usize) -> SplitResult<Data> {
+    Data::from_bytes(&std::fs::read(path).map_err(|e| SplitError::io(Path::new(path), &e))?, inputs, outputs)
+}
+
+/// The conversion of a model that is known through recorded pairs alone, without its file: the places
+/// (`--places` or `--places-file`), the elements' places (`--elements-file`, which also says how many inputs and
+/// outputs the model has) and the pairs (`--data`) are all required; the model computes in `format`.
+pub fn partition_recorded(format: Format, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
+    let places = match (&arguments.places_file, arguments.places) {
+        (Some(path), _) => Places::from_text(&read_text(path)?)?,
+        (None, Some(shape)) => Places::grid(shape, 1.0)?,
+        (None, None) => return Err(bad("--places", "give a grid (--places 8x8) or a declaration of places (--places-file FILE)")),
+    };
+    let elements = arguments.elements_file.as_ref().ok_or_else(|| bad("--elements-file", "required: it says which place every input and output of the recorded model belongs to"))?;
+    let elements = Elements::from_text(&read_text(elements)?)?;
+    let data = arguments.data_file.as_ref().ok_or_else(|| bad("--data", "required: the recorded inputs and outputs"))?;
+    let (inputs, outputs) = (elements.inputs.len(), elements.outputs.len());
+    let mut settings = arguments.settings.clone();
+    settings.matcher = matcher.clone();
+    settings.data = read_data(data, inputs, outputs)?;
+    settings.elements = Some(elements);
+    convert(&Original::Recorded { format, inputs, outputs }, &places, devices, &settings)
+}
+
 /// Writes the output directory (see the module's description), all of it or nothing.
 pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, converted: &Converted) -> SplitResult<()> {
+    match input {
+        Input::Problem { text, .. } => write_files(dir, devices, converted, &[("problem.toml", text.as_bytes())]),
+        Input::Network { bytes } => write_files(dir, devices, converted, &[("model.dynm", bytes)]),
+        _ => write_files(dir, devices, converted, &[]),
+    }
+}
+
+/// [`write_output`] with the files to put beside the conversion's own: `(name, content)`.
+pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
     let staged = StagedDir::begin(dir)?;
     staged.write("plan.json", converted.plan_json().as_bytes())?;
     for (name, text) in &converted.artifacts {
@@ -269,10 +323,8 @@ pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, convert
     staged.write("resource.yaml", converted.resource_yaml.as_bytes())?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(&converted.coupling).as_bytes())?;
-    match input {
-        Input::Problem { text, .. } => staged.write("problem.toml", text.as_bytes())?,
-        Input::Network { bytes } => staged.write("model.dynm", bytes)?,
-        _ => {}
+    for (name, bytes) in more {
+        staged.write(name, bytes)?;
     }
     staged.commit()
 }
@@ -315,7 +367,8 @@ pub fn from_command_line(
     out: &Path,
 ) -> SplitResult<Option<String>> {
     if settings.ai_mode != "structure-native" {
-        return match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| OPTIONS.contains(k) || FLAGS.contains(k)) {
+        // the flag `--recurrent` is the exact split's too: `commands::partition` reads it
+        return match options.iter().map(|(k, _)| *k).find(|k| OPTIONS.contains(k)) {
             Some(k) => Err(bad(k, "an option of --ai-mode structure-native")),
             None => Ok(None),
         };
