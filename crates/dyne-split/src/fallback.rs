@@ -552,6 +552,23 @@ pub fn check_placement(blocks: &[(u64, FallbackBlock)], devices: &crate::device_
 /// |expected|)`, the measure of a whole model against ONNX Runtime.
 pub const TOLERANCE: (u128, u128) = (1, 10_000);
 
+/// The figures of the decision `W_FALLBACK`.
+fn evidence(blocks: usize, nodes: usize) -> Vec<(String, String)> {
+    vec![("blocks".to_string(), blocks.to_string()), ("nodes".to_string(), nodes.to_string()), ("tolerance".to_string(), format!("{}/{}", TOLERANCE.0, TOLERANCE.1))]
+}
+
+/// Whether the plan says with one `W_FALLBACK`, and with its own figures, that ONNX Runtime runs parts of the model, and
+/// says nothing of it when there are none.
+pub(crate) fn is_said(plan: &crate::plan::PartitionPlan) -> bool {
+    let said: Vec<&Vec<(String, String)>> = plan.decisions.iter().filter(|d| d.rule == crate::error::WarningCode::Fallback.as_str()).map(|d| &d.evidence).collect();
+    let nodes = plan.fallback_blocks.iter().map(|b| b.nodes.len()).sum();
+    match said[..] {
+        [] => plan.fallback_blocks.is_empty(),
+        [figures] => !plan.fallback_blocks.is_empty() && *figures == evidence(plan.fallback_blocks.len(), nodes),
+        _ => false,
+    }
+}
+
 /// Writes the blocks into a plan made for a graph in which unit `blocks[k].0` stands for block `blocks[k].1`:
 /// `fallback_blocks` with the device each was placed on, the guarantee of equivalence as a tolerance
 /// ([`TOLERANCE`]), and a decision `W_FALLBACK`. Returns the warning to print, or `None` without blocks (the plan
@@ -593,7 +610,7 @@ pub fn record(partitioned: &mut crate::plan::Partitioned, blocks: &[(u64, Fallba
         interface: None,
         rule: crate::error::WarningCode::Fallback.as_str().to_string(),
         source: vec!["equation".to_string(), "device".to_string()],
-        evidence: vec![("blocks".to_string(), blocks.len().to_string()), ("nodes".to_string(), nodes.to_string()), ("tolerance".to_string(), format!("{}/{}", TOLERANCE.0, TOLERANCE.1))],
+        evidence: evidence(blocks.len(), nodes),
         alternatives: Vec::new(),
         text: text.clone(),
     });

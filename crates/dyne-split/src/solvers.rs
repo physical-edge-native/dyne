@@ -89,7 +89,7 @@ impl GridSolver {
         }
         let ndim = inst.grid.len();
         let coef = |name: &str| -> Result<Rational, SplitError> {
-            let c = inst.coefficients.get(name).ok_or_else(|| SplitError::bad_input(format!("coefficients.{name}"), "this coefficient is required"))?;
+            let c = inst.coefficients.get(name).ok_or_else(|| SplitError::bad_input(format!("[coefficients] {name}"), "this coefficient is required"))?;
             if c.values.is_some() {
                 return Err(unsupported("a coefficient given per place"));
             }

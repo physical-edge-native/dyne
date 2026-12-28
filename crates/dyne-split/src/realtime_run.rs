@@ -371,6 +371,7 @@ pub fn run_heat_realtime_fixed(
         cur = (0..n).map(|v| model.update(v, step, &cur[v], &|u| if table.part[u] == table.part[v] { cur[u] } else { known[table.part[v]][&u] })).collect();
         states.push(cur.clone());
     }
+    model.check_states(&states)?;
     let error: Vec<f64> = states.iter().zip(&reference).map(|(x, r)| relative_l2(x, r)).collect();
     let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
     let final_error = error.last().copied().unwrap_or(0.0);

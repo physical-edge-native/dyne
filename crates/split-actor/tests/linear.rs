@@ -314,3 +314,48 @@ fn an_output_directory_with_modules_for_the_microcontrollers() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The boards compute what the PC does at the edges of a format: a coefficient that would round over the stability
+/// limit, and large fluxes that cancel in a unit of a fine format.
+#[test]
+fn the_modules_agree_at_the_edges_of_a_format() {
+    let q = |i, f| Some(Q::new(i, f).unwrap());
+    let run_of = |grid: &str, alpha: &str, boundary: &str, start: &[f64], device: Vec<usize>, formats: &[Option<Q>], steps: u64| {
+        let bytes_of: Vec<u8> = start.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let text = format!(
+            "[problem]\nkind = \"heat\"\ngrid = {grid}\nspacing = 0.1\ndt = 0.0025\nsteps = 1\n[coefficients]\nalpha = {alpha}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+            sha256_hex(&bytes_of)
+        );
+        let mut file = parse(&text).unwrap();
+        file.apply_initial(&bytes_of).unwrap();
+        let model = MixedDiffusion::new(&file, device.iter().map(|&d| formats[d]).collect()).unwrap();
+        let split = Split { device };
+        let modules = part_modules(&actor(), &model, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let (got, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.1, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let expected = run(&model.problem(), &split, &model, steps).unwrap().values;
+        assert!(same_bits(&got, &expected), "{grid} {alpha}");
+        got
+    };
+    let checkerboard: Vec<f64> = (0..64).map(|v| if (v % 4 + v / 4 % 4 + v / 16) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let got = run_of("[4, 4, 4]", "0.6664", "periodic", &checkerboard, (0..64).map(|v| v / 32).collect(), &[q(7, 8); 2], 100);
+    assert!(got.iter().all(|x| x.abs() <= 1.0));
+    let big = (1u64 << 30) as f64;
+    run_of("[3, 2]", "0.4", "insulated", &[0.0, 1.1, big, 0.0, -big, 0.0], vec![0, 0, 1, 1, 2, 0], &[q(8, 44), q(40, 12), q(40, 12)], 1);
+}
+
+/// A module of another number format does not exchange in the same form: both sides of a cut work out its flux, each
+/// from the formats it was told.
+#[test]
+fn a_module_of_another_format_is_not_a_replacement() {
+    use dyne_split::part_module::check_replacement;
+    let q = |i, f| Some(Q::new(i, f).unwrap());
+    let modules = |second: Option<Q>| {
+        let model = heat("[6]", 6, "0.2", "insulated", &|v| if v < 3 { q(15, 16) } else { second });
+        part_modules(&actor(), &model, &Split { device: (0..6).map(|v| v / 3).collect() }).unwrap()
+    };
+    let (same, other) = (modules(q(15, 16)), modules(q(9, 4)));
+    check_replacement(&same[1].bytes, &same[1].bytes).unwrap();
+    assert_eq!(check_replacement(&same[1].bytes, &other[1].bytes).unwrap_err().code.as_str(), "E_INTERFACE_MISMATCH");
+    // the neighbour, whose own format is the same, was told another one for its link
+    assert_eq!(check_replacement(&same[0].bytes, &other[0].bytes).unwrap_err().code.as_str(), "E_INTERFACE_MISMATCH");
+}

@@ -630,6 +630,13 @@ pub(crate) fn saves_of(dir: &Path, plan: &PartitionPlan) -> Result<Option<crate:
 /// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
 /// a device without a fallback plan, and the settings its `plan` was split with.
 fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
+    let (heal, mut settings, prepared) = healing_stated(dir, plan)?;
+    // the solver of `--actor` is not among the settings that are kept: it is in the modules themselves
+    settings.actor = crate::part_module::given_solver(dir, plan)?;
+    Ok((heal, settings, prepared))
+}
+
+fn healing_stated(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
     let path = dir.join("healing.yaml");
     if !path.exists() {
         // the settings of the split, kept beside the plan when they are not the defaults

@@ -243,16 +243,36 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
         // a vector, and a product whose rows are part stored, part given (walked)
         onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[6, 2], &numbers(4, 12), false)], &[6]),
         onnx(&[node("Concat", &["x", "k"], "xk", &[int_attr("axis", 1)]), node("MatMul", &["xk", "w"], "y", &[])], &[tensor("k", &[3, 2], &numbers(5, 6), false), tensor("w", &[4, 2], &numbers(6, 8), false)], &[3, 2]),
+        // a product of two stored tensors, one of them read twice, which couples nothing: only who keeps them matters
+        onnx(&[node("MatMul", &["k", "w"], "h", &[]), node("MatMul", &["x", "w"], "z", &[]), node("Add", &["z", "h"], "y", &[])], &[tensor("k", &[3, 4], &numbers(7, 12), false), tensor("w", &[4, 2], &numbers(8, 8), false)], &[3, 4]),
+        // element-by-element operators over broadcast, transposed, joined and gathered operands, a tensor read twice
+        onnx(
+            &[
+                node("Transpose", &["x"], "t", &[ints_attr("perm", &[0, 2, 1])]),
+                node("Add", &["x", "row"], "a", &[]),
+                node("Mul", &["t", "column"], "b", &[]),
+                node("Transpose", &["b"], "bt", &[ints_attr("perm", &[0, 2, 1])]),
+                node("Sub", &["a", "bt"], "c", &[]),
+                node("ReduceMean", &["c"], "m", &[ints_attr("axes", &[2]), int_attr("keepdims", 1)]),
+                node("Mul", &["m", "c"], "d", &[]),
+                node("Gather", &["d", "some"], "e", &[int_attr("axis", 1)]),
+                node("Concat", &["e", "d"], "f", &[int_attr("axis", 1)]),
+                node("Mul", &["f", "f"], "s", &[]),
+                node("Sigmoid", &["s"], "y", &[]),
+            ],
+            &[tensor("row", &[4], &numbers(9, 4), false), tensor("column", &[4, 1], &numbers(10, 4), false), int_tensor("some", &[3], &[2, 0, 2])],
+            &[2, 3, 4],
+        ),
     ];
     // a weight of zero still makes a coupling
     graphs.push(onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, 0.0, 0.0, -1.5], false)], &[3, 2]));
     for (k, g) in graphs.iter().enumerate() {
-        for axis in 0..4 {
+        for grain in (0..4).map(|axis| Grain::Along { axis }).chain([Grain::Element]) {
             for train in [false, true] {
-                let options = Options { rate_hz: hz(), grain: Grain::Along { axis }, train, recompute: 0 };
+                let options = Options { rate_hz: hz(), grain, train, recompute: 0 };
                 let (rows, walked) = (coupling_graph(g, &options).unwrap(), coupling_graph_walked(g, &options).unwrap());
                 assert!(!rows.graph.units().is_empty());
-                assert_eq!(rows, walked, "model {k}, axis {axis}");
+                assert_eq!(rows, walked, "model {k}, {grain:?}");
             }
         }
     }

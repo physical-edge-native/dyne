@@ -122,3 +122,97 @@ fn the_owners_flux_is_applied_on_both_sides_and_nothing_is_lost() {
         }
     }
 }
+
+/// Heat from given initial values, split over `formats.len()` devices as `device` says.
+fn from_values(grid: &str, spacing_dt: (&str, &str), alpha: &str, boundary: &str, steps: u64, values: &[f64], device: &[usize], formats: &[Option<Q>]) -> (ProblemFile, MixedDiffusion, dyne_split::exec::ExchangeTable) {
+    let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let text = format!(
+        "[problem]\nkind = \"heat\"\ngrid = {grid}\nspacing = {}\ndt = {}\nsteps = {steps}\n[coefficients]\nalpha = {alpha}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+        spacing_dt.0,
+        spacing_dt.1,
+        dyne_split::sha256::sha256_hex(&bytes)
+    );
+    let mut file = parse(&text).unwrap();
+    file.apply_initial(&bytes).unwrap();
+    let model = MixedDiffusion::new(&file, device.iter().map(|&d| formats[d]).collect()).unwrap();
+    let table = dyne_split::exec::ExchangeTable::from_split(&file.graph().unwrap().graph.to_problem(), &Split { device: device.to_vec() }).unwrap();
+    (file, model, table)
+}
+
+/// A stable coefficient just below 1/6 has its nearest q7.8 number above it (43/256): computed with that, a
+/// checkerboard grows. The step takes the largest number that is stable, and the values stay within the first ones.
+#[test]
+fn a_coefficient_near_the_stability_limit_is_not_rounded_over_it() {
+    let start: Vec<f64> = (0..64).map(|v| if (v % 4 + v / 4 % 4 + v / 16) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let device: Vec<usize> = (0..64).map(|v| v / 32).collect();
+    let q = Some(Q { int_bits: 7, frac_bits: 8 });
+    let (file, model, table) = from_values("[4, 4, 4]", ("0.1", "0.0025"), "0.6664", "periodic", 250, &start, &device, &[q, q]);
+    let run = dyne_split::builtin_run::run_heat_fixed(&model, &file.instance, &start, &table, 250).unwrap();
+    assert!(run.states.iter().flatten().all(|x| x.abs() <= 1.0));
+    let floating = run_single(&file.graph().unwrap().graph.to_problem(), &model.floating(), 250).unwrap().values;
+    assert!(largest_difference(run.states.last().unwrap(), &floating) <= model.error_bound(250).unwrap());
+}
+
+/// Two large fluxes that cancel in a unit of a fine format: added as `f64` they lose its last bits. The sum is one of
+/// whole numbers, and the total stays what it was.
+#[test]
+fn large_fluxes_that_cancel_lose_nothing() {
+    let big = (1u64 << 30) as f64;
+    let start = [0.0, 1.1, big, 0.0, -big, 0.0];
+    let (fine, coarse) = (Some(Q { int_bits: 8, frac_bits: 44 }), Some(Q { int_bits: 40, frac_bits: 12 }));
+    // units 1 and 5, between the two large values, are on the fine device; 3 has only one of them beside it
+    let device = [0, 0, 1, 1, 2, 0];
+    let (file, model, table) = from_values("[3, 2]", ("0.1", "0.0025"), "0.4", "insulated", 1, &start, &device, &[fine, coarse, coarse]);
+    let run = dyne_split::builtin_run::run_heat_fixed(&model, &file.instance, &start, &table, 1).unwrap();
+    let total = |x: &[f64]| x.iter().map(|x| (x * (1u64 << 44) as f64) as i128).sum::<i128>();
+    let first: Vec<f64> = (0..6).map(|v| dyne_split::exec::VertexModel::init(&model, v)).collect();
+    assert_eq!(total(&run.states[0]), total(&first));
+}
+
+/// A value that leaves a format ends the run with an error that says so, in every kind of run; nothing panics.
+#[test]
+fn a_value_that_leaves_its_format_is_an_error() {
+    let q = |i, f| Some(Q { int_bits: i, frac_bits: f });
+    let hot: Vec<f64> = (0..12).map(|v| if v < 6 { 100.0 } else { 0.0 }).collect();
+    let device: Vec<usize> = (0..12).map(|v| v / 6).collect();
+    let full = [7.99975586; 12];
+    // beside f64, beside a wider format, and four fluxes that round up to the format's limit
+    for (start, alpha, formats) in [(&hot[..], "1.0", [None, q(3, 12)]), (&hot[..], "1.0", [q(15, 16), q(3, 12)]), (&[&full[..6], &[-7.99975586; 6][..]].concat()[..], "1.0", [q(3, 12), q(3, 12)])] {
+        let (file, model, table) = from_values("[12]", ("0.1", "0.0025"), alpha, "insulated", 40, start, &device, &formats);
+        let arrival = |_: usize, s: u64| Some(s);
+        let options = dyne_split::realtime_run::RealtimeOptions { tolerance: 1.0, arrival: &arrival };
+        let exact = dyne_split::builtin_run::run_heat_fixed(&model, &file.instance, start, &table, 40).map(|r| r.states);
+        let late = dyne_split::realtime_run::run_heat_realtime_fixed(&model, &file.instance, start, &table, 40, &options).map(|r| r.states);
+        for run in [exact, late] {
+            match run {
+                Err(e) => assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("left a fixed-point format"), "{}", e.to_json()),
+                // (values that start inside a format stay inside it when all are in it)
+                Ok(states) => assert!(formats == [q(3, 12), q(3, 12)] && states.iter().flatten().all(|x| x.abs() < 8.0)),
+            }
+        }
+    }
+}
+
+/// The bound a plan records as worked out is one: the measured difference is within it where it is above the short
+/// form. And a problem with a tiny largest value has one too.
+#[test]
+fn a_plans_worked_out_bound_holds() {
+    use dyne_split::commands::{partition, Input, PartitionSettings};
+    let map = dyne_split::device_map::DeviceMapInput::from_yaml("networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu, numeric: q9.8, flops: 1000}\n  - {id: b, class: cpu, numeric: q9.8, flops: 1000}\n").unwrap();
+    let start: Vec<f64> = (0..16).map(|v| if v < 8 { 300.0 } else { 20.0 }).collect();
+    let q = Some(Q { int_bits: 9, frac_bits: 8 });
+    let (file, model, table) = from_values("[16]", ("0.1", "0.0025"), "0.7", "insulated", 20, &start, &(0..16).map(|v| v / 8).collect::<Vec<_>>(), &[q, q]);
+    let made = partition(&Input::Problem { file: file.clone(), text: String::new() }, &map, &PartitionSettings::default()).unwrap();
+    let recorded = made.plan.guarantees.fixed_point.unwrap();
+    let run = dyne_split::builtin_run::run_heat_fixed(&model, &file.instance, &start, &table, 20).unwrap();
+    let one = run_single(&file.graph().unwrap().graph.to_problem(), &model.floating(), 20).unwrap().values;
+    let measured = largest_difference(run.states.last().unwrap(), &one);
+    let bound = recorded.bound_worked_out.unwrap().to_f64();
+    assert!(measured > recorded.bound.to_f64() && measured <= bound && bound >= model.error_bound(20).unwrap(), "{measured} {bound}");
+    let tiny: Vec<f64> = start.iter().map(|x| x * 1e-25 / 900.0).collect();
+    let (file, ..) = from_values("[16]", ("0.1", "0.0025"), "0.7", "insulated", 20, &tiny, &[0; 16], &[q]);
+    let made = partition(&Input::Problem { file, text: String::new() }, &map, &PartitionSettings::default()).unwrap();
+    let recorded = made.plan.guarantees.fixed_point.unwrap();
+    let largest = tiny.iter().fold(0.0f64, |m, x| m.max(*x));
+    assert!(recorded.magnitude.to_f64() >= largest && recorded.magnitude.to_f64() < 1.01 * largest && recorded.bound_worked_out.is_some());
+}

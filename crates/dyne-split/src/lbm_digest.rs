@@ -100,7 +100,7 @@ fn setup(instance: &ProblemInstance) -> Result<([usize; 3], f64, bool), SplitErr
         return Err(unsupported("a fixed boundary"));
     }
     crate::template::check_stability(&crate::template::equations::lbm(), instance, false)?;
-    let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("coefficients.tau", "this coefficient is required"))?;
+    let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
     if tau.values.is_some() {
         return Err(unsupported("a coefficient given per place"));
     }

@@ -599,9 +599,145 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     Ok(g)
 }
 
-/// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too.
+/// The top level of a `.dcg` text read piece by piece: a large graph's file has gigabytes, and ten times that as a
+/// tree of JSON values.
+#[cfg(feature = "std")]
+struct TopLevel<R> {
+    from: R,
+    piece: Vec<u8>,
+    /// What of `piece` is read and not taken yet.
+    left: core::ops::Range<usize>,
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read> TopLevel<R> {
+    fn next(&mut self) -> Option<u8> {
+        if self.left.is_empty() {
+            self.left = 0..self.from.read(&mut self.piece).ok()?;
+        }
+        self.left.next().map(|at| self.piece[at])
+    }
+
+    /// The next character that is not white space.
+    fn mark(&mut self) -> Option<u8> {
+        loop {
+            match self.next()? {
+                b' ' | b'\n' | b'\r' | b'\t' => {}
+                c => return Some(c),
+            }
+        }
+    }
+
+    /// The value that starts with `first`, and the character after it that is not white space.
+    fn value(&mut self, first: u8, text: &mut Vec<u8>) -> Option<(Value, u8)> {
+        text.clear();
+        let (mut c, mut depth, mut quoted) = (first, 0usize, false);
+        loop {
+            match c {
+                b'\\' if quoted => {
+                    text.push(c);
+                    c = self.next()?;
+                }
+                b'"' => quoted = !quoted,
+                _ if quoted => {}
+                b'[' | b'{' => depth += 1,
+                b',' | b':' | b']' | b'}' if depth == 0 => break,
+                b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            text.push(c);
+            c = self.next()?;
+        }
+        Some((json::parse(core::str::from_utf8(text).ok()?).ok()?, c))
+    }
+}
+
+/// [`from_text`] of a text read piece by piece, every row turned into its part of the graph as it comes. `None` for a
+/// text with anything wrong in it: what, [`from_text`] says.
+#[cfg(feature = "std")]
+fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
+    let mut r = TopLevel { from, piece: alloc::vec![0; 1 << 16], left: 0..0 };
+    let mut text = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let (mut fields, mut units, mut couplings) = (Vec::new(), Vec::new(), crate::pair_list::Collector::after(Default::default(), 0));
+    let (mut blocks, mut shared, mut sends, mut held, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    if r.mark()? != b'{' {
+        return None;
+    }
+    loop {
+        let quote = r.mark()?;
+        let (Value::Str(key), b':') = r.value(quote, &mut text)? else { return None };
+        if seen.contains(&key) {
+            return None;
+        }
+        let first = r.mark()?;
+        let after = if key == "version" {
+            let (version, after) = r.value(first, &mut text)?;
+            if version.as_u64() != Some(VERSION) {
+                return None;
+            }
+            after
+        } else {
+            if first != b'[' {
+                return None;
+            }
+            let mut c = r.mark()?;
+            let mut i = 0;
+            while c != b']' {
+                let (row, after) = r.value(c, &mut text)?;
+                match key.as_str() {
+                    "fields" => fields.push(field_of(&row, i).ok()?),
+                    "units" => units.push(unit_of(&row, i).ok()?),
+                    "couplings" => {
+                        let row = coupling_of(&row, i).ok()?;
+                        if row.src.max(row.dst) > u64::from(u32::MAX) {
+                            return None;
+                        }
+                        couplings.push(row);
+                    }
+                    "blocks" => blocks.push(block_of(&row, i).ok()?),
+                    "shared" => shared.push(shared_of(&row, i).ok()?),
+                    "sends" => sends.push(sends_of(&row, i).ok()?),
+                    "held" => held.push(held_of(&row, i).ok()?),
+                    "weights" => weights.push(weights_of(&row, i).ok()?),
+                    _ => return None,
+                }
+                i += 1;
+                c = match after {
+                    b',' => match r.mark()? {
+                        // a comma with nothing after it
+                        b']' => return None,
+                        c => c,
+                    },
+                    b']' => b']',
+                    _ => return None,
+                };
+            }
+            r.mark()?
+        };
+        seen.push(key);
+        match after {
+            b',' => {}
+            b'}' => break,
+            _ => return None,
+        }
+    }
+    // nothing after it, and nothing left out
+    if r.mark().is_some() || !["version", "fields", "units", "couplings"].iter().all(|k| seen.iter().any(|s| s == k)) {
+        return None;
+    }
+    let couplings = couplings.finish();
+    let g = if blocks.is_empty() { CouplingGraph::from_list(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings.to_vec(), blocks) };
+    g.and_then(|g| g.with_shared(shared)).and_then(|g| g.with_sends(sends)).and_then(|g| g.with_held(held)).and_then(|g| g.with_weights(weights)).ok()
+}
+
+/// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too. The file is read piece by
+/// piece; a file with an error is read again as one text, which names the place.
 #[cfg(feature = "std")]
 pub fn read_file(path: &std::path::Path) -> Result<CouplingGraph, GraphError> {
+    if let Some(g) = std::fs::File::open(path).ok().and_then(from_pieces) {
+        return Ok(g);
+    }
     match std::fs::read_to_string(path) {
         Ok(text) => from_text(&text),
         Err(e) => bad(&format!("{}", path.display()), format!("cannot read the file: {e}")),
@@ -644,6 +780,55 @@ mod tests {
         c[0].raw = true;
         c[3].span = 2;
         (vec![heat, p, d], units, c)
+    }
+
+    /// Read piece by piece a text gives the graph the whole text gives, however it is written, and nothing where the
+    /// whole text is refused.
+    #[test]
+    fn a_text_read_in_pieces_is_the_text_read_whole() {
+        // hands out a few bytes at a time
+        struct Slow<'a>(&'a [u8]);
+        impl std::io::Read for Slow<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(7).min(out.len());
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let (f, u, c) = sample();
+        let g = CouplingGraph::new(f, u, c)
+            .and_then(|g| g.with_shared(vec![crate::coupling::SharedWeights::of_units(12, [0, 1, 3])]))
+            .and_then(|g| g.with_held(vec![crate::coupling::Held { unit: 2, bytes: 5, first: 0, last: 3 }]))
+            .and_then(|g| g.with_weights(vec![crate::coupling::StoredNumbers { count: 3, dtype: crate::num::Format::F32, sha256: "0a".repeat(32) }]))
+            .unwrap();
+        let text = to_text(&g);
+        let both = |text: &str| (from_pieces(Slow(text.as_bytes())), from_text(text).ok());
+        assert_eq!(both(&text), (Some(g.clone()), Some(g.clone())));
+        // white space anywhere, and a name with every sign that has a meaning outside a string
+        let spaced = text.replace(',', " ,\n\t").replace(':', " : ").replace('[', "[ ").replace("temperature", "a \\\\ ]}, [{ \\\"");
+        let (pieces, whole) = both(&spaced);
+        assert!(pieces.is_some() && pieces == whole && pieces != Some(g));
+        // every text that is cut off, and texts with one sign changed: both refuse them, or both read the same
+        let mut refused = 0;
+        for at in 0..text.trim_end().len() {
+            let mut cut = String::from(&text[..at]);
+            assert_eq!(both(&cut), (None, None), "cut at {at}");
+            for sign in [",", "]", "}", "\"", "x", "7"] {
+                cut.truncate(at);
+                cut += sign;
+                cut += &text[at + 1..];
+                let (pieces, whole) = both(&cut);
+                assert_eq!(pieces, whole, "{sign} at {at}");
+                refused += usize::from(whole.is_none());
+            }
+        }
+        assert!(refused > text.len());
+        for (from, to) in [("\"units\"", "\"fields\""), ("\"version\":1", "\"version\":2"), ("\"shared\"", "\"other\"")] {
+            assert!(text.contains(from));
+            assert_eq!(both(&text.replace(from, to)), (None, None));
+        }
+        assert_eq!(both(&(text.clone() + "x")), (None, None));
     }
 
     #[test]
