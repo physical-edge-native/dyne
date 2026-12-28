@@ -209,50 +209,39 @@ pub fn coupling_graph_with_blocks(g: &OpGraph, options: &Options) -> SplitResult
 /// held as blocks, `block_reads[b][s]` the one value block `b` reads of its sending unit number `s`.
 fn unit_sends<E>(
     edges: &BTreeMap<(UnitId, UnitId), E>,
-    sources: impl Fn(&E) -> &BTreeSet<(u32, u32)>,
+    sources: impl Fn(&E) -> &Runs,
     blocks: &[crate::blocks::Block],
     block_reads: &[Vec<(u32, u32)>],
     bytes: &dyn Fn(u32) -> u64,
 ) -> Vec<UnitSends> {
     // the values blocks read of each unit
-    let mut by_block: BTreeMap<UnitId, Vec<(usize, (u32, u32))>> = BTreeMap::new();
+    let mut by_block: BTreeMap<UnitId, Vec<(usize, Runs)>> = BTreeMap::new();
     for (b, reads) in block_reads.iter().enumerate() {
-        for (s, &value) in reads.iter().enumerate() {
-            by_block.entry(blocks[b].src_first + s as u64).or_default().push((b, value));
+        for (s, &(v, e)) in reads.iter().enumerate() {
+            by_block.entry(blocks[b].src_first + s as u64).or_default().push((b, Runs::one(v, e)));
         }
     }
-    let mut out = Vec::new();
-    let mut one_unit = |src: UnitId, reads: &[(UnitId, &BTreeSet<(u32, u32)>)]| {
-        let in_blocks = by_block.get(&src).map_or(&[][..], |v| &v[..]);
-        // a chain: sorted by size, each set is contained in the next (a block reads one value of the unit)
-        let singles: Vec<BTreeSet<(u32, u32)>> = in_blocks.iter().map(|&(_, value)| BTreeSet::from([value])).collect();
-        let mut sets: Vec<&BTreeSet<(u32, u32)>> = reads.iter().map(|r| r.1).chain(singles.iter()).collect();
-        sets.sort_by_key(|s| s.len());
-        if sets.windows(2).all(|w| w[0].is_subset(w[1])) {
-            return;
-        }
-        let mut readers: BTreeMap<(u32, u32), BTreeSet<UnitId>> = BTreeMap::new();
-        for (dst, values) in reads {
-            for &value in values.iter() {
-                readers.entry(value).or_default().insert(*dst);
-            }
-        }
-        for &(b, value) in in_blocks {
-            let block = &blocks[b];
-            readers.entry(value).or_default().extend((block.dst_first..block.dst_first + block.dst_count).filter(|&dst| block.covers(src, dst)));
-        }
-        let mut grouped: BTreeMap<BTreeSet<UnitId>, u64> = BTreeMap::new();
-        for ((v, _), who) in readers {
-            *grouped.entry(who).or_insert(0) += bytes(v);
-        }
-        out.extend(grouped.into_iter().map(|(who, bytes)| UnitSends { src, bytes, readers: who.into_iter().collect() }));
-    };
-    let mut units: BTreeMap<UnitId, Vec<(UnitId, &BTreeSet<(u32, u32)>)>> = by_block.keys().map(|&u| (u, Vec::new())).collect();
+    let mut units: BTreeMap<UnitId, Vec<(UnitId, &Runs)>> = by_block.keys().map(|&u| (u, Vec::new())).collect();
     for (&(src, dst), e) in edges {
         units.entry(src).or_default().push((dst, sources(e)));
     }
-    for (src, reads) in &units {
-        one_unit(*src, reads);
+    let mut out = Vec::new();
+    for (&src, reads) in &units {
+        let in_blocks = by_block.get(&src).map_or(&[][..], |v| &v[..]);
+        // a chain: sorted by size, each set is contained in the next (a block reads one value of the unit)
+        let mut sets: Vec<&Runs> = reads.iter().map(|r| r.1).chain(in_blocks.iter().map(|b| &b.1)).collect();
+        sets.sort_by_key(|s| s.len());
+        if sets.windows(2).all(|w| w[0].is_subset(w[1])) {
+            continue;
+        }
+        let of_blocks = in_blocks.iter().map(|(b, value)| {
+            let block = &blocks[*b];
+            ((block.dst_first..block.dst_first + block.dst_count).filter(|&dst| block.covers(src, dst)).collect::<Vec<_>>(), value)
+        });
+        let sets: Vec<(Vec<UnitId>, &Runs)> = reads.iter().map(|&(dst, values)| (vec![dst], values)).chain(of_blocks).collect();
+        let mut grouped: BTreeMap<Vec<UnitId>, u64> = BTreeMap::new();
+        Runs::by_members(&sets, |v, count, who| *grouped.entry(who).or_insert(0) += count * bytes(v));
+        out.extend(grouped.into_iter().map(|(readers, bytes)| UnitSends { src, bytes, readers }));
     }
     out
 }

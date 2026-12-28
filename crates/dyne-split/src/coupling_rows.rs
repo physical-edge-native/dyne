@@ -11,7 +11,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::vec;
 use std::vec::Vec;
@@ -50,6 +50,52 @@ impl Runs {
             self.0 = other.0.clone();
         } else {
             other.0.iter().for_each(|&r| self.insert_run(r));
+        }
+    }
+
+    pub fn one(value: u32, element: u32) -> Runs {
+        Runs(vec![(value, element, element + 1)])
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> u64 {
+        self.counts().map(|c| c.1).sum()
+    }
+
+    pub fn is_subset(&self, of: &Runs) -> bool {
+        // no two runs touch, so a run that is contained is contained in one
+        self.0.iter().all(|r| {
+            let k = of.0.partition_point(|o| (o.0, o.1) <= (r.0, r.1));
+            k > 0 && of.0[k - 1].0 == r.0 && r.2 <= of.0[k - 1].2
+        })
+    }
+
+    /// Splits the elements of all `sets` by who has them: calls `visit(value, how many elements, members)` for
+    /// stretches of elements with the same members, a member being one of the units that go with a set, sorted and
+    /// each once.
+    pub fn by_members(sets: &[(Vec<UnitId>, &Runs)], mut visit: impl FnMut(u32, u64, Vec<UnitId>)) {
+        // where a set starts and where it ends, in the order of the elements
+        let mut edges: Vec<(u32, u32, bool, usize)> = Vec::new();
+        for (k, (_, runs)) in sets.iter().enumerate() {
+            for &(v, from, to) in &runs.0 {
+                edges.extend([(v, from, true, k), (v, to, false, k)]);
+            }
+        }
+        edges.sort_unstable();
+        let mut inside: BTreeSet<usize> = BTreeSet::new();
+        for (n, &(v, at, start, k)) in edges.iter().enumerate() {
+            if start {
+                inside.insert(k);
+            } else {
+                inside.remove(&k);
+            }
+            // the last run of a value ends the last set inside, so what follows is of the same value
+            if let (false, Some(next)) = (inside.is_empty(), edges.get(n + 1)) {
+                if next.1 > at {
+                    let members: BTreeSet<UnitId> = inside.iter().flat_map(|&k| sets[k].0.iter().copied()).collect();
+                    visit(v, u64::from(next.1 - at), members.into_iter().collect());
+                }
+            }
         }
     }
 
@@ -249,7 +295,6 @@ impl ByUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn runs_hold_the_elements_given_in_any_order() {
@@ -270,6 +315,18 @@ mod tests {
             assert_eq!(held, set.into_iter().collect::<Vec<_>>());
             assert!(runs.0.windows(2).all(|w| w[0].0 < w[1].0 || w[0].2 < w[1].1), "two runs touch");
         }
+    }
+
+    #[test]
+    fn elements_are_split_by_who_has_them() {
+        let runs = |r: &[(u32, u32, u32)]| Runs(r.to_vec());
+        let (a, b, c) = (runs(&[(0, 0, 4), (1, 5, 7)]), runs(&[(0, 2, 6)]), runs(&[(0, 2, 4)]));
+        assert!(c.is_subset(&a) && c.is_subset(&b) && a.is_subset(&a) && !a.is_subset(&b) && !b.is_subset(&a) && !a.is_subset(&c));
+        assert_eq!((a.len(), Runs::one(3, 9).len()), (6, 1));
+        let mut seen = Vec::new();
+        // the third set goes with two units, one of which has another set too
+        Runs::by_members(&[(vec![7], &a), (vec![3], &b), (vec![3, 5], &c)], |v, n, who| seen.push((v, n, who)));
+        assert_eq!(seen, [(0, 2, vec![7]), (0, 2, vec![3, 5, 7]), (0, 2, vec![3]), (1, 2, vec![7])]);
     }
 
     #[test]
