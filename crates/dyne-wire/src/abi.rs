@@ -476,7 +476,8 @@ pub mod split {
     /// `dyne_split::fixed_run::MixedDiffusion`. Grid, boundary, `r` and initial values as for [`MODEL_FLUX`]. The
     /// flux `r·(u_high − u_low)` of a face is computed in the coarser format of its two vertices (the larger
     /// [`CFG_INT_BITS`], the smaller [`CFG_FRAC_BITS`]; fixed point before `f64`): `r` and the two values are
-    /// converted to it, to the nearest, and the product is rounded to the nearest. So a device and its neighbour
+    /// converted to it, to the nearest (an `r` of at most `1 / (2 × dimensions)`, the limit of a stable step, to one that is not above it either), and the
+    /// product is rounded to the nearest. So a device and its neighbour
     /// compute the same flux from the same two values. The neighbours' formats are [`CFG_PEER_INT_BITS`] and
     /// [`CFG_PEER_FRAC_BITS`]. With [`CFG_FRAC_BITS`] above 0 a value is a whole number of units `2^-frac` below
     /// `2^int`, and a result outside a format ends the run with [`STEP_OUT_OF_RANGE`].

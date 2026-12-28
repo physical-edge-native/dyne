@@ -589,6 +589,16 @@ pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, convert
 
 /// [`write_output`] with the files to put beside the conversion's own: `(name, content)`.
 pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
+    staged_files(dir, devices, converted, more)?.commit_output()
+}
+
+/// [`write_files`] into the directory of the same conversion after a change of one part: its other files, as the copy
+/// of the input, stay.
+pub(crate) fn update_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
+    staged_files(dir, devices, converted, more)?.commit()
+}
+
+fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<StagedDir> {
     let staged = StagedDir::begin(dir)?;
     staged.write("plan.json", converted.plan_json().as_bytes())?;
     for (name, text) in &converted.artifacts {
@@ -601,7 +611,7 @@ pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, 
     for (name, bytes) in more {
         staged.write(name, bytes)?;
     }
-    staged.commit()
+    Ok(staged)
 }
 
 /// The settings of the split when they are not the defaults, for `dyne verify`.

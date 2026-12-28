@@ -2136,18 +2136,6 @@ pub struct Advance {
 }
 
 impl Advance {
-    /// What a step leaves behind, without its gradients.
-    pub(crate) fn of(step: Step, f: Format) -> Advance {
-        let mut hash = crate::sha256::Sha256::new();
-        for piece in step.gradients.iter().flat_map(|t| t.data.chunks(4096)) {
-            hash.update(&piece.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
-        }
-        let finite = |tensors: &[Tensor]| tensors.iter().all(|t| t.data.iter().all(|x| x.is_finite()));
-        let (gradients_finite, updated_finite) = (finite(&step.gradients), finite(&step.updated));
-        let updated = step.updated.into_iter().map(|t| if f == Format::F32 { crate::numbers::Numbers::Narrow(t.data.iter().map(|&x| x as f32).collect()) } else { t.data.into() }).collect();
-        Advance { loss: step.loss, updated, gradients_sha256: hash.finish_hex(), gradients_finite, updated_finite }
-    }
-
     /// Whether every gradient, every updated parameter and the loss have the same bits as in `other`.
     pub fn same_bits(&self, other: &Advance) -> bool {
         let same = |a: &crate::numbers::Numbers, b: &crate::numbers::Numbers| {
@@ -2158,22 +2146,81 @@ impl Advance {
     }
 }
 
-/// [`finish`], with every parameter's new numbers written over its gradient.
-fn finish_in_place(st: &mut State<'_>, rate: f64, loss: f64) -> Advance {
+/// What an optimizer keeps between the steps of [`advance`], in the model's number format: per parameter its velocity
+/// (momentum) or the mean of its gradients and of their squares (Adam).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kept {
+    pub optimizer: crate::train::Optimizer,
+    pub powers: (f64, f64),
+    pub first: Vec<crate::numbers::Numbers>,
+    pub second: Vec<crate::numbers::Numbers>,
+}
+
+impl Kept {
+    /// Before the first step: zeros.
+    pub fn new(g: &OpGraph, optimizer: crate::train::Optimizer) -> Kept {
+        use crate::numbers::Numbers;
+        let zeros = |yes: bool| {
+            let of = |&v: &usize| if g.format == Format::F32 { Numbers::Narrow(vec![0.0; g.values[v].len()]) } else { Numbers::Held(vec![0.0; g.values[v].len()]) };
+            if yes { g.params.iter().map(of).collect() } else { Vec::new() }
+        };
+        let n = optimizer.state_per_weight();
+        Kept { optimizer, powers: (1.0, 1.0), first: zeros(n >= 1), second: zeros(n >= 2) }
+    }
+}
+
+/// One training step with the optimizer of `kept`, which moves on: on one device, or with the points spread over
+/// `devices`; then the second value is what they sent and held, with an empty [`SplitStep::step`].
+pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept) -> SplitResult<(Advance, Option<SplitStep>)> {
+    let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;
+    kept.powers = powers;
+    let mut end = |st: &mut State<'a>, _: f64, loss: f64| finish_in_place(st, &rule, kept, loss);
+    match devices {
+        None => {
+            let mut st = prepare(g, inputs, None, true)?;
+            let loss = run_backward(&mut st, targets, rate)?;
+            Ok((end(&mut st, rate, loss), None))
+        }
+        Some(devices) => split_step(g, devices, inputs, targets, rate, end).map(|(step, sent)| (step, Some(sent))),
+    }
+}
+
+/// [`finish`] with the update of `rule`, every parameter's new numbers written over its gradient.
+fn finish_in_place(st: &mut State<'_>, rule: &crate::train::Rule, kept: &mut Kept, loss: f64) -> Advance {
     use crate::numbers::Numbers;
-    let (g, f) = (st.g, st.f);
+    fn open(all: &mut [Numbers], k: usize) -> Held<'static> {
+        match all.get_mut(k).map(|x| std::mem::replace(x, Numbers::Held(Vec::new()))) {
+            Some(Numbers::Narrow(x)) => Held::Narrow(Cow::Owned(x)),
+            Some(Numbers::Held(x)) => Held::Wide(Cow::Owned(x)),
+            _ => Held::NONE,
+        }
+    }
+    let numbers_of = |x: Held<'_>| match x {
+        Held::Wide(x) => Numbers::Held(x.into_owned()),
+        Held::Narrow(x) => Numbers::Narrow(x.into_owned()),
+    };
+    let g = st.g;
     let mut hash = crate::sha256::Sha256::new();
     let (mut gradients_finite, mut updated_finite, mut bytes) = (true, true, Vec::new());
     let updated = g
         .params
         .iter()
-        .map(|&v| {
+        .enumerate()
+        .map(|(k, &v)| {
+            let (mut first_kept, mut second_kept) = (open(&mut kept.first, k), open(&mut kept.second, k));
             let (mut numbers, old) = (std::mem::replace(&mut st.grad[v], Held::NONE), std::mem::replace(&mut st.val[v], Held::NONE));
             for first in (0..old.len()).step_by(4096) {
                 bytes.clear();
                 for e in first..old.len().min(first + 4096) {
                     let gradient = numbers.get(e);
-                    let new = f.s(old.get(e), f.m(f.r(rate), gradient));
+                    let (mut one, mut two) = (if first_kept.len() > 0 { first_kept.get(e) } else { 0.0 }, if second_kept.len() > 0 { second_kept.get(e) } else { 0.0 });
+                    let new = rule.each(old.get(e), gradient, &mut one, &mut two);
+                    if first_kept.len() > 0 {
+                        first_kept.set(e, one);
+                    }
+                    if second_kept.len() > 0 {
+                        second_kept.set(e, two);
+                    }
                     gradients_finite &= gradient.is_finite();
                     updated_finite &= new.is_finite();
                     bytes.extend_from_slice(&gradient.to_le_bytes());
@@ -2181,10 +2228,12 @@ fn finish_in_place(st: &mut State<'_>, rate: f64, loss: f64) -> Advance {
                 }
                 hash.update(&bytes);
             }
-            match numbers {
-                Held::Wide(x) => Numbers::Held(x.into_owned()),
-                Held::Narrow(x) => Numbers::Narrow(x.into_owned()),
+            for (all, x) in [(&mut kept.first, first_kept), (&mut kept.second, second_kept)] {
+                if let Some(slot) = all.get_mut(k) {
+                    *slot = numbers_of(x);
+                }
             }
+            numbers_of(numbers)
         })
         .collect();
     Advance { loss, updated, gradients_sha256: hash.finish_hex(), gradients_finite, updated_finite }
@@ -2201,9 +2250,8 @@ pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -
 
 /// [`sgd_step`] without its gradients, in less memory.
 pub fn sgd_advance(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Advance> {
-    let mut st = prepare(g, inputs, None, true)?;
-    let loss = run_backward(&mut st, targets, rate)?;
-    Ok(finish_in_place(&mut st, rate, loss))
+    let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
+    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none).map(|x| x.0)
 }
 
 /// The result of one training step of a split model.
@@ -2236,8 +2284,9 @@ pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, 
 
 /// [`sgd_step_split`] without its gradients, in less memory. The second value is what the devices sent and held, with an
 /// empty [`SplitStep::step`].
-pub fn sgd_advance_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<(Advance, SplitStep)> {
-    split_step(g, device_of_point.into(), inputs, targets, rate, finish_in_place)
+pub fn sgd_advance_split<'a>(g: &'a OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<(Advance, SplitStep)> {
+    let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
+    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none).map(|x| (x.0, x.1.expect("a split")))
 }
 
 /// [`sgd_step_split`] with every product and `Softmax` computed element by element, which is slow: the definition the

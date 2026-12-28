@@ -18,6 +18,8 @@ dyne run out/ --verify-single
 | `level-3-mcus.yaml` | a CPU's work on microcontrollers | 8 parts; equal to one device bit for bit |
 | `too-few-mcus.yaml` | not enough devices | stops with `E_INFEASIBLE_MEMORY`, naming the bytes needed and available |
 
-A part may use 90 % of its device's memory. The classes here differ in name and default speed only: the sizes are
-small so that the example runs in a second, and nothing in the splitter is specific to a level.
+A part may use 90 % of its device's memory. The GPUs and CPUs here are made small so that the example runs in a
+second. The microcontrollers have the 262144 bytes of a common chip: a part there is a WebAssembly module, which asks
+for one or two pages of 64 KiB and holds at most 2048 points, so two boards are the least for this model (the plan's
+`parts[].memory` lists what a module's memory is made of). Nothing in the splitter is specific to a level.
 `crates/dyne-split/tests/dyne_command.rs` runs all five.

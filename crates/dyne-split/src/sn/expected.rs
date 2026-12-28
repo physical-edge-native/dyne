@@ -47,14 +47,7 @@ pub fn expected_plan(dir: &Path, plan: &PartitionPlan) -> SplitResult<PartitionP
         return Err(SplitError::bad_input("plan.json", "the directory is not the output of a conversion"));
     };
     // the warnings, and what is said of every interface, are figures; the rest of the reasons are the search's words
-    let figures = |p: &PartitionPlan| -> Vec<(Option<usize>, String, Vec<(String, String)>)> {
-        p.decisions.iter().filter(|d| d.interface.is_some() || d.rule.starts_with("W_")).map(|d| (d.interface, d.rule.clone(), d.evidence.clone())).collect()
-    };
-    let (says, gives) = (figures(plan), figures(&made));
-    if says != gives {
-        let k = says.iter().zip(&gives).take_while(|(a, b)| a == b).count();
-        return Err(SplitError::plan_invalid("REQ-SP-8", "decisions", format!("the plan says {:?}, its files give {:?}", says.get(k), gives.get(k))));
-    }
+    crate::verify_rules::same_reasons(plan, &made)?;
     made.decisions.clone_from(&plan.decisions);
     made.analysis.notes.clone_from(&plan.analysis.notes);
     Ok(made)

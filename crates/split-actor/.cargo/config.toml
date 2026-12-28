@@ -1,0 +1,5 @@
+# The solver calls nothing deep: 8 KiB of stack instead of the linker's 1 MiB. Without this a module declares 18 pages
+# of memory (1,179,648 bytes), which no microcontroller here can give it; with it, 2. RUSTFLAGS in the environment
+# replaces these flags, so set it with the stack size too. Issue #561.
+[target.wasm32-unknown-unknown]
+rustflags = ["-Clink-arg=-zstack-size=8192"]

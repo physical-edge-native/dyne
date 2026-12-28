@@ -201,7 +201,7 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     let mut files = kept.files();
     files.extend(healing);
     let more: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
-    command::write_files(dir, &devices, &after, &more)?;
+    command::update_files(dir, &devices, &after, &more)?;
     // (writing the directory leaves a file alone that is not written again)
     let old = dir.join("healing.yaml");
     if !files.iter().any(|(name, _)| name == "healing.yaml") && old.exists() {

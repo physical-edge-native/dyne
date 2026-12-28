@@ -9,6 +9,8 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use core::cell::Cell;
 use core::ops::{Index, Range};
 
 /// See the module documentation. Two lists with the same entries are equal: neighbouring runs always differ.
@@ -113,6 +115,133 @@ impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for RunList<T> {
     }
 }
 
+/// A list of whole numbers kept as stretches of equal steps: `7 7 7 7`, `100 101 102 ...`, `0 512 1024 ...` are one
+/// stretch each. For the point, the unit and the position of every element of a value, which are mostly such
+/// stretches; a list without any order takes 6 bytes an entry instead of 4. Filled from its start to its end.
+///
+/// Reading remembers the last stretch, so that readings next to each other do not search.
+#[cfg(feature = "std")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StepList {
+    stretches: Vec<Stretch>,
+    last: Cell<usize>,
+}
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    first: u32,
+    /// Added from one entry to the next, modulo 2^32, so that it may also fall.
+    step: u32,
+    /// One past its last position.
+    end: u32,
+}
+
+#[cfg(feature = "std")]
+impl StepList {
+    /// `first`, `first + 1`, ..., `len` of them.
+    pub fn counting(first: u32, len: usize) -> StepList {
+        StepList { stretches: if len > 0 { alloc::vec![Stretch { first, step: 1, end: len as u32 }] } else { Vec::new() }, last: Cell::new(0) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.stretches.last().map_or(0, |s| s.end as usize)
+    }
+
+    fn start(&self, k: usize) -> usize {
+        if k == 0 { 0 } else { self.stretches[k - 1].end as usize }
+    }
+
+    /// Adds `n` entries, `first`, `first + step`, ...
+    pub fn push_steps(&mut self, first: u32, step: u32, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let len = self.len();
+        self.push(first);
+        if n > 1 {
+            // (the entry pushed ends a stretch: it goes on with this step, or a new one starts with the next entry)
+            let k = self.stretches.len() - 1;
+            let alone = len == self.start(k);
+            let s = &mut self.stretches[k];
+            if alone || s.step == step {
+                s.step = step;
+                s.end = (len + n) as u32;
+            } else {
+                self.stretches.push(Stretch { first: first.wrapping_add(step), step, end: (len + n) as u32 });
+            }
+        }
+    }
+
+    /// The entries from `i` on that are at one step: `(entry, step, how many)`.
+    pub fn stretch(&self, i: usize) -> Option<(u32, u32, usize)> {
+        let x = self.get(i)?;
+        let s = &self.stretches[self.last.get()];
+        Some((x, s.step, s.end as usize - i))
+    }
+
+    pub fn push(&mut self, x: u32) {
+        let len = self.len() as u32;
+        if let Some(k) = self.stretches.len().checked_sub(1) {
+            let n = len - self.start(k) as u32;
+            let s = &mut self.stretches[k];
+            if n == 1 {
+                s.step = x.wrapping_sub(s.first);
+            }
+            if s.first.wrapping_add(s.step.wrapping_mul(n)) == x {
+                s.end += 1;
+                return;
+            }
+        }
+        self.stretches.push(Stretch { first: x, step: 0, end: len + 1 });
+    }
+
+    pub fn get(&self, i: usize) -> Option<u32> {
+        let holds = |k: usize| k < self.stretches.len() && self.start(k) <= i && i < self.stretches[k].end as usize;
+        let mut k = self.last.get();
+        if !holds(k) {
+            if i >= self.len() {
+                return None;
+            }
+            k += 1;
+            if !holds(k) {
+                // stretches of one length are found at once
+                k = (i as u64 * self.stretches.len() as u64 / self.len() as u64) as usize;
+                if !holds(k) {
+                    k = self.stretches.partition_point(|s| s.end as usize <= i);
+                }
+            }
+            self.last.set(k);
+        }
+        let s = &self.stretches[k];
+        Some(s.first.wrapping_add(s.step.wrapping_mul((i - self.start(k)) as u32)))
+    }
+
+    /// The entry at `i`; panics outside the list, as a slice does.
+    pub fn at(&self, i: usize) -> u32 {
+        self.get(i).expect("a position inside the list")
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.len()).map(|i| self.at(i))
+    }
+
+    /// How many stretches the list takes.
+    #[cfg(test)]
+    fn stretches(&self) -> usize {
+        self.stretches.len()
+    }
+}
+
+#[cfg(feature = "std")]
+impl FromIterator<u32> for StepList {
+    fn from_iter<I: IntoIterator<Item = u32>>(entries: I) -> StepList {
+        let mut out = StepList::default();
+        entries.into_iter().for_each(|x| out.push(x));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +273,43 @@ mod tests {
             assert_eq!(r.map(|_| 0u8).runs().count(), usize::from(!v.is_empty()));
         }
         assert!(lists[4].iter().copied().collect::<RunList<u64>>() == [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_step_list_is_the_list_of_its_entries_read_in_any_order() {
+        let mut state = 5u64;
+        let mut next = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for _ in 0..300 {
+            // stretches of any step, up and down, mixed with entries without order and with the largest number
+            let mut v: Vec<u32> = Vec::new();
+            for _ in 0..next(8) {
+                let (first, step, n) = (next(50) as u32, next(5) as i64 - 2, next(9) as i64);
+                v.extend((0..n).map(|k| if first == 0 { u32::MAX } else { (100 + i64::from(first) + k * step) as u32 }));
+            }
+            let mut list: StepList = v.iter().copied().collect();
+            assert_eq!((list.len(), list.get(v.len())), (v.len(), None));
+            assert_eq!(list.iter().collect::<Vec<_>>(), v);
+            for _ in 0..if v.is_empty() { 0 } else { 60 } {
+                let i = next(v.len() as u64 + 2) as usize;
+                assert_eq!(list.get(i), v.get(i).copied(), "entry {i} of {v:?}");
+                if let Some((x, step, n)) = list.stretch(i) {
+                    assert!((0..n).all(|k| v[i + k] == x.wrapping_add(step.wrapping_mul(k as u32))), "from {i} in {v:?}");
+                }
+            }
+            // entries added as a stretch are those entries, whatever stood before
+            let (first, step, n) = (next(120) as u32, (next(5) as u32).wrapping_sub(2), next(5) as usize);
+            v.extend((0..n as u32).map(|k| first.wrapping_add(step.wrapping_mul(k))));
+            list.push_steps(first, step, n);
+            list.push(7);
+            v.push(7);
+            assert_eq!(list.iter().collect::<Vec<_>>(), v);
+        }
+        let list = |f: &dyn Fn(u32) -> u32| (0..5120).map(f).collect::<StepList>().stretches();
+        assert_eq!([list(&|_| 7), list(&|i| 100 + i), list(&|i| 512 * i), list(&|i| 9000 - i), list(&|i| i / 512)], [1, 1, 1, 1, 10]);
+        assert_eq!(StepList::counting(4, 3).iter().collect::<Vec<_>>(), [4, 5, 6]);
+        assert_eq!(StepList::counting(4, 0).get(0), None);
     }
 }

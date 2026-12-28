@@ -36,15 +36,15 @@ fn heat_and_wave_keep_their_bits() {
     assert_eq!(got, (vec![1337147033, 3914189675, 3002161618], vec![3755236870, 3993291843, 3109289172]), "{got:?}");
 }
 
-/// The linear memory the module declares, in pages of 64 KiB (with the linker's default
-/// stack of 1 MiB; CI checks the device build with a stack of 8 KiB, 2 pages).
+/// The linear memory the module declares, in pages of 64 KiB, with the stack of 8 KiB that `.cargo/config.toml` sets
+/// (18 pages with the linker's default of 1 MiB, until 2026-12-28).
 #[test]
 fn the_module_declares_the_same_memory() {
     let engine = wasmi::Engine::default();
     let module = wasmi::Module::new(&engine, actor()).unwrap();
     let mut store = wasmi::Store::new(&engine, ());
     let instance = wasmi::Linker::<()>::new(&engine).instantiate(&mut store, &module).unwrap().start(&mut store).unwrap();
-    assert_eq!(instance.get_memory(&store, "memory").unwrap().size(&store), 18);
+    assert_eq!(instance.get_memory(&store, "memory").unwrap().size(&store), 2);
 }
 
 /// The numbers other repositories and configurations already written rely on.

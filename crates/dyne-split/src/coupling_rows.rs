@@ -20,60 +20,93 @@ use crate::coupling::UnitId;
 use crate::rational::Rational;
 
 /// A set of elements of values, as runs of elements next to each other: (value, first, one past the last), sorted.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Runs(Vec<(u32, u32, u32)>);
+/// Most couplings read one run, and a large model has millions of couplings: one run takes no list of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Runs {
+    One(Run),
+    /// Not one run: none, or several.
+    List(Vec<Run>),
+}
+
+type Run = (u32, u32, u32);
+
+impl Default for Runs {
+    fn default() -> Runs {
+        Runs::List(Vec::new())
+    }
+}
 
 impl Runs {
+    fn from_list(runs: Vec<Run>) -> Runs {
+        match runs[..] {
+            [run] => Runs::One(run),
+            _ => Runs::List(runs),
+        }
+    }
+
+    fn runs(&self) -> &[Run] {
+        match self {
+            Runs::One(run) => std::slice::from_ref(run),
+            Runs::List(runs) => runs,
+        }
+    }
+
     pub fn insert(&mut self, value: u32, element: u32) {
         self.insert_run((value, element, element + 1));
     }
 
-    fn insert_run(&mut self, run: (u32, u32, u32)) {
+    fn insert_run(&mut self, run: Run) {
         let (v, mut from, mut to) = run;
+        let runs = self.runs();
         // the runs that touch the new one: from the first that ends at or after its start ...
-        let first = self.0.partition_point(|r| (r.0, r.2) < (v, from));
+        let first = runs.partition_point(|r| (r.0, r.2) < (v, from));
         // ... to the last that starts at or before its end
-        let last = first + self.0[first..].partition_point(|r| (r.0, r.1) <= (v, to));
+        let last = first + runs[first..].partition_point(|r| (r.0, r.1) <= (v, to));
         if first < last {
-            from = from.min(self.0[first].1);
-            to = to.max(self.0[last - 1].2);
-            if last - first == 1 {
-                self.0[first] = (v, from, to);
-                return;
+            from = from.min(runs[first].1);
+            to = to.max(runs[last - 1].2);
+        }
+        let run = (v, from, to);
+        match self {
+            Runs::One(one) if first < last => *one = run,
+            Runs::One(one) => *self = Runs::List(if first == 0 { vec![run, *one] } else { vec![*one, run] }),
+            Runs::List(list) if last - first == 1 => list[first] = run,
+            Runs::List(list) if last - first == list.len() => *self = Runs::One(run),
+            Runs::List(list) => {
+                list.splice(first..last, [run]);
             }
         }
-        self.0.splice(first..last, [(v, from, to)]);
     }
 
     pub fn insert_all(&mut self, other: &Runs) {
-        if self.0.is_empty() {
-            self.0 = other.0.clone();
+        if self.runs().is_empty() {
+            *self = other.clone();
         } else {
-            other.0.iter().for_each(|&r| self.insert_run(r));
+            other.runs().iter().for_each(|&r| self.insert_run(r));
         }
     }
 
     /// Elements in any order, repeated or not.
     pub fn of(mut elements: Vec<(u32, u32)>) -> Runs {
         elements.sort_unstable();
-        let mut runs = Runs::default();
+        let mut runs: Vec<Run> = Vec::new();
         for (v, e) in elements {
             // sorted: an element lies in the last run, continues it, or starts a new one
-            match runs.0.last_mut() {
+            match runs.last_mut() {
                 Some(r) if r.0 == v && e <= r.2 => r.2 = r.2.max(e + 1),
-                _ => runs.0.push((v, e, e + 1)),
+                _ => runs.push((v, e, e + 1)),
             }
         }
-        runs
+        Runs::from_list(runs)
     }
 
     /// The first `len` elements of a value.
     pub fn whole(value: u32, len: u32) -> Runs {
-        Runs(if len > 0 { vec![(value, 0, len)] } else { Vec::new() })
+        if len > 0 { Runs::One((value, 0, len)) } else { Runs::default() }
     }
 
     pub fn one(value: u32, element: u32) -> Runs {
-        Runs(vec![(value, element, element + 1)])
+        Runs::One((value, element, element + 1))
     }
 
     /// The number of elements.
@@ -83,9 +116,10 @@ impl Runs {
 
     pub fn is_subset(&self, of: &Runs) -> bool {
         // no two runs touch, so a run that is contained is contained in one
-        self.0.iter().all(|r| {
-            let k = of.0.partition_point(|o| (o.0, o.1) <= (r.0, r.1));
-            k > 0 && of.0[k - 1].0 == r.0 && r.2 <= of.0[k - 1].2
+        let of = of.runs();
+        self.runs().iter().all(|r| {
+            let k = of.partition_point(|o| (o.0, o.1) <= (r.0, r.1));
+            k > 0 && of[k - 1].0 == r.0 && r.2 <= of[k - 1].2
         })
     }
 
@@ -96,7 +130,7 @@ impl Runs {
         // where a set starts and where it ends, in the order of the elements
         let mut edges: Vec<(u32, u32, bool, usize)> = Vec::new();
         for (k, (_, runs)) in sets.iter().enumerate() {
-            for &(v, from, to) in &runs.0 {
+            for &(v, from, to) in runs.runs() {
                 edges.extend([(v, from, true, k), (v, to, false, k)]);
             }
         }
@@ -120,7 +154,7 @@ impl Runs {
 
     /// The elements of every run: (value, how many).
     pub fn counts(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
-        self.0.iter().map(|r| (r.0 as usize, u64::from(r.2 - r.1)))
+        self.runs().iter().map(|r| (r.0 as usize, u64::from(r.2 - r.1)))
     }
 }
 
@@ -203,10 +237,38 @@ pub(crate) struct Side<'a> {
 /// The unit an element belongs to, if any, and whether it takes gradient terms.
 type UnitOf<'a> = &'a dyn Fn((usize, usize)) -> Option<(UnitId, bool)>;
 
-/// What each unit reads from the operand `side` of a product, `partner` being the other operand. `outputs` holds,
-/// for every output element, (its unit, the line it reads of `side`, the line it reads of `partner`), and is
-/// sorted here. The strength of a reading is the magnitude of the stored number the element is multiplied by, or 1.
-pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut outputs: Vec<(UnitId, u32, u32)>, unit_of: UnitOf<'_>) -> Result<Vec<(UnitId, Rc<Vec<Read>>)>, Refused> {
+/// Output elements of a product next to each other: they belong to one unit and read one line of an operand, and
+/// `lines` lines of the other one from `partner` on, one each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Outputs {
+    pub unit: UnitId,
+    pub line: u32,
+    pub partner: u32,
+    pub lines: u32,
+}
+
+impl Outputs {
+    /// Adds one output element to the list.
+    pub fn push(list: &mut Vec<Outputs>, unit: UnitId, line: u32, partner: u32) {
+        match list.last_mut() {
+            Some(o) if (o.unit, o.line, o.partner + o.lines) == (unit, line, partner) => o.lines += 1,
+            _ => list.push(Outputs { unit, line, partner, lines: 1 }),
+        }
+    }
+
+    pub fn partners(&self) -> std::ops::Range<u32> {
+        self.partner..self.partner + self.lines
+    }
+
+    /// The same elements seen from the other operand.
+    pub fn turned(list: &[Outputs]) -> Vec<Outputs> {
+        list.iter().flat_map(|o| o.partners().map(|l| Outputs { unit: o.unit, line: l, partner: o.line, lines: 1 })).collect()
+    }
+}
+
+/// What each unit reads from the operand `side` of a product, `partner` being the other operand. `outputs` holds
+/// every output element once, `line` being that of `side`, and is sorted here. The strength of a reading is the magnitude of the stored number the element is multiplied by, or 1.
+pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut outputs: Vec<Outputs>, unit_of: UnitOf<'_>) -> Result<Vec<(UnitId, Rc<Vec<Read>>)>, Refused> {
     outputs.sort_unstable();
     // per different list of partner lines: the strength of a reading at every position along the line
     let mut weights: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
@@ -215,16 +277,17 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
     // per different list of (line, its strengths): what is read, by unit
     let mut results: BTreeMap<Vec<(u32, usize)>, Rc<Vec<Read>>> = BTreeMap::new();
     let mut out = Vec::new();
-    for of_unit in outputs.chunk_by(|a, b| a.0 == b.0) {
+    for of_unit in outputs.chunk_by(|a, b| a.unit == b.unit) {
         let mut key: Vec<(u32, usize)> = Vec::new();
-        for of_line in of_unit.chunk_by(|a, b| a.1 == b.1) {
+        for of_line in of_unit.chunk_by(|a, b| a.line == b.line) {
+            let elements: u32 = of_line.iter().map(|o| o.lines).sum();
             // without stored numbers only the number of readings matters
-            let list: Vec<u32> = if partner.stored.is_some() { of_line.iter().map(|o| o.2).collect() } else { vec![of_line.len() as u32] };
+            let list: Vec<u32> = if partner.stored.is_some() { of_line.iter().flat_map(Outputs::partners).collect() } else { vec![elements] };
             let id = match weights.get(&list) {
                 Some(&id) => id,
                 None => {
                     let sums = match partner.stored {
-                        None => vec![Sum::count(of_line.len() as u64); inner],
+                        None => vec![Sum::count(u64::from(elements)); inner],
                         Some(number) => {
                             let mut sums = vec![Sum::ZERO; inner];
                             for &line in &list {
@@ -235,12 +298,12 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
                             sums
                         }
                     };
-                    strengths.push((sums, of_line.len() as u64));
+                    strengths.push((sums, u64::from(elements)));
                     weights.insert(list, strengths.len() - 1);
                     strengths.len() - 1
                 }
             };
-            key.push((of_line[0].1, id));
+            key.push((of_line[0].line, id));
         }
         let reads = match results.get(&key) {
             Some(r) => r.clone(),
@@ -257,7 +320,7 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
                 r
             }
         };
-        out.push((of_unit[0].0, reads));
+        out.push((of_unit[0].unit, reads));
     }
     Ok(out)
 }
@@ -320,19 +383,20 @@ mod tests {
                 if n == 1 {
                     runs.insert(v, e);
                 } else {
-                    runs.insert_all(&Runs(vec![(v, e, e + n)]));
+                    runs.insert_all(&Runs::One((v, e, e + n)));
                 }
                 set.extend((e..e + n).map(|x| (v, x)));
             }
-            let held: Vec<(u32, u32)> = runs.0.iter().flat_map(|r| (r.1..r.2).map(move |e| (r.0, e))).collect();
+            let held: Vec<(u32, u32)> = runs.runs().iter().flat_map(|r| (r.1..r.2).map(move |e| (r.0, e))).collect();
             assert_eq!(held, set.into_iter().collect::<Vec<_>>());
-            assert!(runs.0.windows(2).all(|w| w[0].0 < w[1].0 || w[0].2 < w[1].1), "two runs touch");
+            assert_eq!(matches!(runs, Runs::One(_)), runs.runs().len() == 1);
+            assert!(runs.runs().windows(2).all(|w| w[0].0 < w[1].0 || w[0].2 < w[1].1), "two runs touch");
         }
     }
 
     #[test]
     fn elements_are_split_by_who_has_them() {
-        let runs = |r: &[(u32, u32, u32)]| Runs(r.to_vec());
+        let runs = |r: &[Run]| Runs::from_list(r.to_vec());
         let (a, b, c) = (runs(&[(0, 0, 4), (1, 5, 7)]), runs(&[(0, 2, 6)]), runs(&[(0, 2, 4)]));
         assert!(c.is_subset(&a) && c.is_subset(&b) && a.is_subset(&a) && !a.is_subset(&b) && !b.is_subset(&a) && !a.is_subset(&c));
         assert_eq!((a.len(), Runs::one(3, 9).len()), (6, 1));
