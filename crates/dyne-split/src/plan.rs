@@ -2448,7 +2448,11 @@ fn partition_or_describe(
     let explained = |mut e: SplitError| {
         if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
             let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
-            e.message = format!("{} (these are bytes of the units' values; a part on a microcontroller is a module that holds at most {most} units{})", e.message, if too_small.is_empty() { String::new() } else { format!("; {}", too_small.join("; ")) });
+            e.message = if too_small.is_empty() {
+                format!("{} (these are bytes of the units' values; a part on a microcontroller is a module that holds at most {most} units)", e.message)
+            } else {
+                format!("a part on a microcontroller is a module, and not every device has room for one: {}. In bytes of the units' values: {}", too_small.join("; "), e.message)
+            };
         }
         e
     };

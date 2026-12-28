@@ -902,7 +902,9 @@ pub fn modules_text(made: &crate::plan::Partitioned) -> String {
     for part in &made.plan.parts {
         if let Some((name, bytes)) = made.modules.iter().find(|(name, _)| Some(name) == part.artifact.as_ref()) {
             text += &format!("part {} on {}: {name} ({} bytes)", part.id, part.device, bytes.len());
-            text += &module_memory(bytes).map_or(String::new(), |m| format!(", asks for {} bytes of memory", m.linear));
+            if let Some(m) = &part.module {
+                text += &format!(", asks for {} bytes of memory: {} that it declares and {} for its code", m.total(), m.total() - m.code, m.code);
+            }
             text += "\n";
         }
     }
