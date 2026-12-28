@@ -131,7 +131,7 @@ class DyneFromPython(unittest.TestCase):
 
     def test_settings_are_the_commands(self):
         by_python = dyne.partition(self.heat, self.map, os.path.join(self.dir, "py"), task="infer", allow_unverified=True,
-                                   allow_suspended=True, input_shape=[1, 8], settings={"parts": "auto", "balance_tolerance": "0.25"})
+                                   allow_suspended=True, settings={"parts": "auto", "balance_tolerance": "0.25"})
         by_command = os.path.join(self.dir, "cli")
         subprocess.run([dyne.binary(), "partition", self.heat, "--devices", self.map, "-o", by_command, "--set", "parts=auto",
                         "--set", "balance_tolerance=0.25"], check=True, stdout=subprocess.DEVNULL)
@@ -143,6 +143,16 @@ class DyneFromPython(unittest.TestCase):
         self.assertEqual(e.exception.code, "E_BAD_INPUT")
         with self.assertRaises(dyne.DyneError) as e:
             dyne.partition(self.heat, self.map, os.path.join(self.dir, "no"), task="train", train_guarantee="deterministic")
+        self.assertEqual(e.exception.code, "E_MODE_UNSUPPORTED")
+        # what the input does not use is refused: a problem states its shape and its initial values
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.partition(self.heat, self.map, os.path.join(self.dir, "no"), input_shape=[1, 8])
+        self.assertEqual(e.exception.code, "E_BAD_INPUT")
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.run(plain.directory, input_ranges={"ids": (0, 9)})
+        self.assertIn("--input-range", str(e.exception))
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.run(plain.directory, inputs=self.dir)
         self.assertEqual(e.exception.code, "E_MODE_UNSUPPORTED")
 
 
